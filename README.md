@@ -1,0 +1,31 @@
+# Agent Connect: Re:Code
+
+A cross-platform desktop **Guildhouse Campus** for orchestrating Claude Code, Codex, ACP agents (`agy acp`, Gemini CLI, OpenCode), and BYOK models side by side — powered by a pure-Rust core daemon, Tauri v2 desktop shell, React + TypeScript UI, and PixiJS v8 2.5D isometric renderer.
+
+## Architecture Overview
+
+- **Pure Rust Core Daemon (`crates/agc-daemon`)**: Single authority owning the 5-axis runtime state machine, SQLite WAL event/ledger store, Git worktrees, private local IPC (Named Pipe / UDS), Daemon Command Registry, Approval Queue, Inter-Agent Broker, and Remote Companion server (`axum`).
+- **Domain & Contracts (`crates/agc-core`)**: Strictly isolated domain models, 5-axis runtime types, SQLite WAL migrations, causal-chain anti-wake-storm types, 4 separated measurement ledgers, and policy/auth contracts.
+- **Harness Drivers (`crates/agc-drivers`)**: Versioned `AgentDriver` trait, normalized protocol events/requests, capabilities manifest, and driver registry (`CodexDriver`, `ClaudeCodeDriver`, `GenericAcpDriver`, `ByokApiDriver`).
+- **Stdio MCP Shim & CLI (`crates/agc-cli`)**: The `agc` binary exposing `agc mcp serve` (uniform stdio MCP shim over private local IPC) and `agc world|board|stats` subcommands.
+- **Desktop Shell (`apps/desktop/src-tauri`)**: Tauri v2 wrapper with narrow IPC commands, system tray lifecycle, strict CSP, and isolated unprivileged secondary preview WebView.
+- **Shared Frontend Contracts (`packages/shared-types`)**: Strict TypeScript DTOs mirroring Rust IPC, HTTP, and WebSocket contracts.
+- **Frontend Web App (`apps/web`)**: Vite + React + TypeScript + Tailwind CSS + Zustand + PixiJS v8 + Lucide icons.
+
+See [`docs/contracts.md`](./docs/contracts.md) for module boundaries, wire contracts, SQLite schema overview, and coding standards.
+
+## Quick Verification
+
+```powershell
+# Rust workspace
+cargo check --workspace
+
+# TypeScript / Frontend workspace
+pnpm install
+pnpm -r typecheck
+```
+
+## Licensing
+
+- **Source code:** [MIT](./LICENSE)
+- **Default art packs:** `CC BY-NC-SA 4.0` — see [`NOTICE.md`](./NOTICE.md) for provenance details and modular pack boundaries.

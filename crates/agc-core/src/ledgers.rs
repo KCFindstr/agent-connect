@@ -1,0 +1,106 @@
+//! Four strictly separated measurement ledgers (§5.3, §8.2):
+//! 1. Provider Quota Ledger (`account_quotas`)
+//! 2. Usage & Cost Ledger (`usage_samples`)
+//! 3. Context Fill State (`session_context_metrics`)
+//! 4. Model-Family Career & Rewards (`reward_events` + derived `model_career_view`)
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::domain::HarnessKind;
+use crate::ids::SeatId;
+
+/// Honesty / confidence level for provider account quota readings (§5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaConfidence {
+    Authoritative,
+    Estimated,
+    Stale,
+    Unavailable,
+}
+
+/// Ledger 1: Provider Account Quota record (`account_quotas`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountQuotaRecord {
+    pub provider: String,
+    pub account_id: String,
+    pub limit_bucket: String,
+    /// Fraction in `[0.0, 1.0]` when available.
+    pub utilization: Option<f64>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub source: String,
+    pub observed_at: DateTime<Utc>,
+    pub confidence: QuotaConfidence,
+}
+
+/// Ledger 2: Deduplicated Usage & Cost sample (`usage_samples`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSample {
+    pub id: String,
+    pub seat_id: SeatId,
+    pub harness: HarnessKind,
+    pub model_slug: String,
+    pub harness_turn_id: String,
+    pub child_id: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub estimated_cost_usd: Option<f64>,
+    pub is_cumulative: bool,
+    pub observed_at: DateTime<Utc>,
+}
+
+/// Ledger 3: Live Session Context Window Fill State (`session_context_metrics`).
+/// Strictly separate from account-level quota!
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextMetrics {
+    pub seat_id: SeatId,
+    pub harness_session_id: String,
+    pub context_tokens_used: u64,
+    pub context_window_limit: u64,
+    pub fill_ratio: f64,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Snack / reward treat types awarded by the Guild Master (§8.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnackType {
+    GuildCoin,
+    ManaParfait,
+    HoneyScone,
+    MvpCrown,
+}
+
+/// Ledger 4a: Immutable append-only reward event (`reward_events`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewardEvent {
+    pub reward_id: String,
+    pub harness: HarnessKind,
+    pub model_slug: String,
+    pub canonical_model_family: String,
+    pub seat_id: SeatId,
+    pub amount: i64,
+    pub snack_type: SnackType,
+    pub rating: Option<u8>,
+    pub note: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Ledger 4b: Derived aggregate career summary (`model_career_view`).
+/// `coins_balance` is strictly derived from `reward_events`, never a mutable counter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCareerView {
+    pub canonical_model_family: String,
+    pub coins_balance: i64,
+    pub total_rewards_count: u64,
+    pub average_rating: Option<f64>,
+    pub last_rewarded_at: Option<DateTime<Utc>>,
+}

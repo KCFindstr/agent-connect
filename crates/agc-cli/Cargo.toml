@@ -1,0 +1,20 @@
+[package]
+name = "agc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "agc binary: uniform stdio MCP shim (`agc mcp serve`) and local CLI (`world`, `board`, `stats`)."
+
+[[bin]]
+name = "agc"
+path = "src/main.rs"
+
+[dependencies]
+agc-core.workspace = true
+agc-daemon.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

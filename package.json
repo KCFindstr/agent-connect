@@ -1,0 +1,12 @@
+{
+  "name": "agent-connect-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@12.14.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @agc/web dev",
+    "build:web": "pnpm --filter @agc/web build",
+    "typecheck": "pnpm -r typecheck"
+  }
+}
