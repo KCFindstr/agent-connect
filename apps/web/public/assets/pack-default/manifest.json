@@ -1,0 +1,530 @@
+{
+  "schemaVersion": "1.0.0",
+  "packId": "pack-default",
+  "name": "Agent Connect: Re:Code \u2014 Default Sunlit Guildhouse Pack",
+  "license": "CC BY-NC-SA 4.0",
+  "style": "Princess Connect! Re:Dive\u2013inspired sunlit anime Guildhouse (#4A3528 cel lineart)",
+  "manifests": {
+    "rigs": "rigs.json",
+    "furniture": "furniture.json"
+  },
+  "stats": {
+    "totalWebpCount": 62,
+    "totalBytes": 1571736,
+    "countsByCategory": {
+      "characters": 38,
+      "tiles": 5,
+      "furniture": 10,
+      "portraits": 3,
+      "icons": 6
+    }
+  },
+  "assets": {
+    "characters": [
+      {
+        "id": "claude_armFar",
+        "file": "characters/claude/armFar.webp",
+        "width": 190,
+        "height": 260,
+        "bytes": 13030,
+        "sha256": "9fbd8555ca290252"
+      },
+      {
+        "id": "claude_armNear",
+        "file": "characters/claude/armNear.webp",
+        "width": 186,
+        "height": 260,
+        "bytes": 12796,
+        "sha256": "c41c175c19d67c70"
+      },
+      {
+        "id": "claude_backHair",
+        "file": "characters/claude/backHair.webp",
+        "width": 260,
+        "height": 251,
+        "bytes": 20786,
+        "sha256": "d59709dd078a3a6b"
+      },
+      {
+        "id": "claude_backHead",
+        "file": "characters/claude/backHead.webp",
+        "width": 229,
+        "height": 260,
+        "bytes": 23068,
+        "sha256": "b73f77da1bd04294"
+      },
+      {
+        "id": "claude_backLeg",
+        "file": "characters/claude/backLeg.webp",
+        "width": 74,
+        "height": 260,
+        "bytes": 6210,
+        "sha256": "18ab6680ccd5520b"
+      },
+      {
+        "id": "claude_backTorso",
+        "file": "characters/claude/backTorso.webp",
+        "width": 219,
+        "height": 260,
+        "bytes": 21162,
+        "sha256": "fb190928abb0e4dc"
+      },
+      {
+        "id": "claude_book",
+        "file": "characters/claude/book.webp",
+        "width": 169,
+        "height": 240,
+        "bytes": 9106,
+        "sha256": "1c7d5f42f3816e1f"
+      },
+      {
+        "id": "claude_drag",
+        "file": "characters/claude/drag.webp",
+        "width": 228,
+        "height": 300,
+        "bytes": 24934,
+        "sha256": "1915de0262a25f03"
+      },
+      {
+        "id": "claude_head",
+        "file": "characters/claude/head.webp",
+        "width": 251,
+        "height": 260,
+        "bytes": 22466,
+        "sha256": "6852c72abe0b7bd6"
+      },
+      {
+        "id": "claude_legFar",
+        "file": "characters/claude/legFar.webp",
+        "width": 92,
+        "height": 260,
+        "bytes": 6678,
+        "sha256": "6e791dd805b23d0a"
+      },
+      {
+        "id": "claude_legNear",
+        "file": "characters/claude/legNear.webp",
+        "width": 86,
+        "height": 260,
+        "bytes": 6330,
+        "sha256": "44bbe519ac6fc274"
+      },
+      {
+        "id": "claude_torso",
+        "file": "characters/claude/torso.webp",
+        "width": 231,
+        "height": 260,
+        "bytes": 22352,
+        "sha256": "0fd017ec87056193"
+      },
+      {
+        "id": "gemini_armFar",
+        "file": "characters/gemini/armFar.webp",
+        "width": 177,
+        "height": 256,
+        "bytes": 9608,
+        "sha256": "1893d66904310536"
+      },
+      {
+        "id": "gemini_armNear",
+        "file": "characters/gemini/armNear.webp",
+        "width": 187,
+        "height": 260,
+        "bytes": 12734,
+        "sha256": "0558d60ae457b5ac"
+      },
+      {
+        "id": "gemini_backHair",
+        "file": "characters/gemini/backHair.webp",
+        "width": 260,
+        "height": 244,
+        "bytes": 20434,
+        "sha256": "b6eed875fad7109a"
+      },
+      {
+        "id": "gemini_backHead",
+        "file": "characters/gemini/backHead.webp",
+        "width": 188,
+        "height": 260,
+        "bytes": 22294,
+        "sha256": "52ee08a382001026"
+      },
+      {
+        "id": "gemini_backLeg",
+        "file": "characters/gemini/backLeg.webp",
+        "width": 117,
+        "height": 260,
+        "bytes": 10870,
+        "sha256": "f324551590170ade"
+      },
+      {
+        "id": "gemini_backTorso",
+        "file": "characters/gemini/backTorso.webp",
+        "width": 220,
+        "height": 260,
+        "bytes": 18612,
+        "sha256": "9347a9c6a6d23b39"
+      },
+      {
+        "id": "gemini_drag",
+        "file": "characters/gemini/drag.webp",
+        "width": 226,
+        "height": 300,
+        "bytes": 28250,
+        "sha256": "985c92c0cde61e3f"
+      },
+      {
+        "id": "gemini_head",
+        "file": "characters/gemini/head.webp",
+        "width": 257,
+        "height": 260,
+        "bytes": 24406,
+        "sha256": "1acad37778d38076"
+      },
+      {
+        "id": "gemini_head_left",
+        "file": "characters/gemini/head_left.webp",
+        "width": 257,
+        "height": 260,
+        "bytes": 24360,
+        "sha256": "dc51045b3e4f1621"
+      },
+      {
+        "id": "gemini_legFar",
+        "file": "characters/gemini/legFar.webp",
+        "width": 108,
+        "height": 260,
+        "bytes": 8414,
+        "sha256": "5484edc25e54cd89"
+      },
+      {
+        "id": "gemini_legNear",
+        "file": "characters/gemini/legNear.webp",
+        "width": 102,
+        "height": 260,
+        "bytes": 9126,
+        "sha256": "3225f89f892b8934"
+      },
+      {
+        "id": "gemini_tail",
+        "file": "characters/gemini/tail.webp",
+        "width": 236,
+        "height": 180,
+        "bytes": 6022,
+        "sha256": "e36c9910ec3c7026"
+      },
+      {
+        "id": "gemini_torso",
+        "file": "characters/gemini/torso.webp",
+        "width": 242,
+        "height": 260,
+        "bytes": 19310,
+        "sha256": "da4e194dc3a9fdc3"
+      },
+      {
+        "id": "gpt_armFar",
+        "file": "characters/gpt/armFar.webp",
+        "width": 181,
+        "height": 260,
+        "bytes": 12410,
+        "sha256": "a18e23a6a731b5f4"
+      },
+      {
+        "id": "gpt_armNear",
+        "file": "characters/gpt/armNear.webp",
+        "width": 180,
+        "height": 260,
+        "bytes": 12206,
+        "sha256": "51585480ef5b6c01"
+      },
+      {
+        "id": "gpt_backHair",
+        "file": "characters/gpt/backHair.webp",
+        "width": 260,
+        "height": 238,
+        "bytes": 20508,
+        "sha256": "7f15e5201543f89e"
+      },
+      {
+        "id": "gpt_backHead",
+        "file": "characters/gpt/backHead.webp",
+        "width": 192,
+        "height": 260,
+        "bytes": 21162,
+        "sha256": "4374309118b49b63"
+      },
+      {
+        "id": "gpt_backLeg",
+        "file": "characters/gpt/backLeg.webp",
+        "width": 74,
+        "height": 260,
+        "bytes": 8488,
+        "sha256": "b91ffe0ba0f49701"
+      },
+      {
+        "id": "gpt_backTorso",
+        "file": "characters/gpt/backTorso.webp",
+        "width": 260,
+        "height": 254,
+        "bytes": 17756,
+        "sha256": "6c058905366dea40"
+      },
+      {
+        "id": "gpt_drag",
+        "file": "characters/gpt/drag.webp",
+        "width": 244,
+        "height": 300,
+        "bytes": 27314,
+        "sha256": "f2956756c8bec9bb"
+      },
+      {
+        "id": "gpt_head",
+        "file": "characters/gpt/head.webp",
+        "width": 238,
+        "height": 260,
+        "bytes": 22020,
+        "sha256": "7e623b195d2c99a2"
+      },
+      {
+        "id": "gpt_legFar",
+        "file": "characters/gpt/legFar.webp",
+        "width": 102,
+        "height": 260,
+        "bytes": 9476,
+        "sha256": "349b24c817736103"
+      },
+      {
+        "id": "gpt_legNear",
+        "file": "characters/gpt/legNear.webp",
+        "width": 102,
+        "height": 260,
+        "bytes": 9476,
+        "sha256": "349b24c817736103"
+      },
+      {
+        "id": "gpt_tail",
+        "file": "characters/gpt/tail.webp",
+        "width": 260,
+        "height": 174,
+        "bytes": 12090,
+        "sha256": "8ed52ef50a7a980a"
+      },
+      {
+        "id": "gpt_torso",
+        "file": "characters/gpt/torso.webp",
+        "width": 231,
+        "height": 260,
+        "bytes": 19020,
+        "sha256": "e1075faa8afba1bb"
+      },
+      {
+        "id": "gpt_wing",
+        "file": "characters/gpt/wing.webp",
+        "width": 260,
+        "height": 180,
+        "bytes": 10690,
+        "sha256": "a3c6dd8b54bf1c82"
+      }
+    ],
+    "tiles": [
+      {
+        "id": "rug_pod",
+        "file": "tiles/rug_pod.webp",
+        "width": 437,
+        "height": 236,
+        "bytes": 23788,
+        "sha256": "b283f466d9103208"
+      },
+      {
+        "id": "tile_stone",
+        "file": "tiles/tile_stone.webp",
+        "width": 415,
+        "height": 222,
+        "bytes": 13860,
+        "sha256": "cfb76576ddebdd56"
+      },
+      {
+        "id": "tile_wood",
+        "file": "tiles/tile_wood.webp",
+        "width": 416,
+        "height": 222,
+        "bytes": 18568,
+        "sha256": "f3680dfe06fba43c"
+      },
+      {
+        "id": "wall_window",
+        "file": "tiles/wall_window.webp",
+        "width": 408,
+        "height": 512,
+        "bytes": 48588,
+        "sha256": "6b050dbb804f63e5"
+      },
+      {
+        "id": "wall_wood",
+        "file": "tiles/wall_wood.webp",
+        "width": 408,
+        "height": 512,
+        "bytes": 46252,
+        "sha256": "3e997605a120c2bd"
+      }
+    ],
+    "furniture": [
+      {
+        "id": "browser_bay",
+        "file": "furniture/browser_bay.webp",
+        "width": 488,
+        "height": 502,
+        "bytes": 54668,
+        "sha256": "e6f8c1e23475636b"
+      },
+      {
+        "id": "chair_back",
+        "file": "furniture/chair_back.webp",
+        "width": 313,
+        "height": 352,
+        "bytes": 24318,
+        "sha256": "da534729a165ac0f"
+      },
+      {
+        "id": "desk_front",
+        "file": "furniture/desk_front.webp",
+        "width": 468,
+        "height": 442,
+        "bytes": 46948,
+        "sha256": "3daae85385fe247c"
+      },
+      {
+        "id": "drawing_corner",
+        "file": "furniture/drawing_corner.webp",
+        "width": 284,
+        "height": 512,
+        "bytes": 43066,
+        "sha256": "b8d7a97230007e7d"
+      },
+      {
+        "id": "prop_cafe",
+        "file": "furniture/prop_cafe.webp",
+        "width": 470,
+        "height": 502,
+        "bytes": 77090,
+        "sha256": "306f451f7bb01fc9"
+      },
+      {
+        "id": "prop_lantern",
+        "file": "furniture/prop_lantern.webp",
+        "width": 147,
+        "height": 512,
+        "bytes": 25878,
+        "sha256": "5790963d907c7a3c"
+      },
+      {
+        "id": "prop_plant",
+        "file": "furniture/prop_plant.webp",
+        "width": 398,
+        "height": 512,
+        "bytes": 80944,
+        "sha256": "d8cbf050ba0cb71b"
+      },
+      {
+        "id": "quest_bell",
+        "file": "furniture/quest_bell.webp",
+        "width": 325,
+        "height": 477,
+        "bytes": 33612,
+        "sha256": "2399908f3cd611a9"
+      },
+      {
+        "id": "research_nook",
+        "file": "furniture/research_nook.webp",
+        "width": 276,
+        "height": 512,
+        "bytes": 43140,
+        "sha256": "1ca5bd28c76e0301"
+      },
+      {
+        "id": "whiteboard",
+        "file": "furniture/whiteboard.webp",
+        "width": 372,
+        "height": 469,
+        "bytes": 40530,
+        "sha256": "77aa1ff278837260"
+      }
+    ],
+    "portraits": [
+      {
+        "id": "portrait_claude",
+        "file": "portraits/portrait_claude.webp",
+        "width": 507,
+        "height": 512,
+        "bytes": 71548,
+        "sha256": "db072e5e448a3e38"
+      },
+      {
+        "id": "portrait_gemini",
+        "file": "portraits/portrait_gemini.webp",
+        "width": 464,
+        "height": 512,
+        "bytes": 76514,
+        "sha256": "ffbf4f45b7981b92"
+      },
+      {
+        "id": "portrait_gpt",
+        "file": "portraits/portrait_gpt.webp",
+        "width": 495,
+        "height": 512,
+        "bytes": 71508,
+        "sha256": "9197730cd1a3a00e"
+      }
+    ],
+    "icons": [
+      {
+        "id": "icon_build",
+        "file": "icons/icon_build.webp",
+        "width": 219,
+        "height": 256,
+        "bytes": 17568,
+        "sha256": "80fbb5620f6a7312"
+      },
+      {
+        "id": "icon_coin",
+        "file": "icons/icon_coin.webp",
+        "width": 247,
+        "height": 256,
+        "bytes": 20974,
+        "sha256": "b0fee0e11b2ec3fa"
+      },
+      {
+        "id": "icon_crown",
+        "file": "icons/icon_crown.webp",
+        "width": 256,
+        "height": 233,
+        "bytes": 23828,
+        "sha256": "bea68b8ae49d8616"
+      },
+      {
+        "id": "icon_quest",
+        "file": "icons/icon_quest.webp",
+        "width": 256,
+        "height": 228,
+        "bytes": 20140,
+        "sha256": "39e95683afa1aaec"
+      },
+      {
+        "id": "icon_shield",
+        "file": "icons/icon_shield.webp",
+        "width": 235,
+        "height": 256,
+        "bytes": 21508,
+        "sha256": "4446d7937ace7443"
+      },
+      {
+        "id": "icon_snack",
+        "file": "icons/icon_snack.webp",
+        "width": 195,
+        "height": 256,
+        "bytes": 20924,
+        "sha256": "26a684daf6df0e31"
+      }
+    ]
+  }
+}

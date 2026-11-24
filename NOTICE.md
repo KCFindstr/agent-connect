@@ -16,23 +16,79 @@
 
 ---
 
-## Per-Asset Provenance Manifest (`assets/pack-default/`)
+## Per-Asset Provenance Manifest (`assets/pack-default/` — 62 WebPs)
 
-> Every visual asset shipped in `assets/pack-default/` MUST be recorded below before public release, noting its source model/author, reference inputs, license, and clearance status.
+> Every visual asset shipped in `assets/pack-default/` (mirrored into `apps/web/public/assets/pack-default/` for Vite serving) is recorded below with dimensions, generator, reference inputs, SHA-256 digest, and clearance status.
 
-| Asset Path | Category | Generator / Author | Reference Inputs | License | Clearance Status |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `assets/pack-default/characters/gemini/*` | Character Rig | *Populated by Art Pipeline* | CrossPet Gemini reference | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/characters/claude/*` | Character Rig | *Populated by Art Pipeline* | CrossPet Claude reference | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/characters/gpt/*` | Character Rig | *Populated by Art Pipeline* | CrossPet GPT reference | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/tiles/*` | Campus Tiles | *Populated by Art Pipeline* | Guildhouse style guide | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/furniture/*` | Furniture Stations | *Populated by Art Pipeline* | Guildhouse style guide | `CC BY-NC-SA 4.0` | Pending public-release audit |
-| `assets/pack-default/ui/*` | Portraits & Icons | *Populated by Art Pipeline* | Guildhouse style guide | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| Asset Path | Category | Dimensions | Generator / Author | Reference Inputs | SHA-256 (16-hex) | License | Clearance Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `assets/pack-default/characters/claude/armFar.webp` | Character Rig (claude) | 190x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `9fbd8555ca290252` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/armNear.webp` | Character Rig (claude) | 186x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `c41c175c19d67c70` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/backHair.webp` | Character Rig (claude) | 260x251 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `d59709dd078a3a6b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/backHead.webp` | Character Rig (claude) | 229x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `b73f77da1bd04294` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/backLeg.webp` | Character Rig (claude) | 74x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `18ab6680ccd5520b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/backTorso.webp` | Character Rig (claude) | 219x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `fb190928abb0e4dc` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/book.webp` | Character Rig (claude) | 169x240 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `1c7d5f42f3816e1f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/drag.webp` | Character Rig (claude) | 228x300 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `1915de0262a25f03` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/head.webp` | Character Rig (claude) | 251x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `6852c72abe0b7bd6` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/legFar.webp` | Character Rig (claude) | 92x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `6e791dd805b23d0a` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/legNear.webp` | Character Rig (claude) | 86x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `44bbe519ac6fc274` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/claude/torso.webp` | Character Rig (claude) | 231x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet claude reference | `0fd017ec87056193` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/armFar.webp` | Character Rig (gemini) | 177x256 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `1893d66904310536` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/armNear.webp` | Character Rig (gemini) | 187x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `0558d60ae457b5ac` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/backHair.webp` | Character Rig (gemini) | 260x244 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `b6eed875fad7109a` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/backHead.webp` | Character Rig (gemini) | 188x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `52ee08a382001026` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/backLeg.webp` | Character Rig (gemini) | 117x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `f324551590170ade` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/backTorso.webp` | Character Rig (gemini) | 220x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `9347a9c6a6d23b39` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/drag.webp` | Character Rig (gemini) | 226x300 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `985c92c0cde61e3f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/head.webp` | Character Rig (gemini) | 257x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `1acad37778d38076` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/head_left.webp` | Character Rig (gemini) | 257x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `dc51045b3e4f1621` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/legFar.webp` | Character Rig (gemini) | 108x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `5484edc25e54cd89` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/legNear.webp` | Character Rig (gemini) | 102x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `3225f89f892b8934` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/tail.webp` | Character Rig (gemini) | 236x180 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `e36c9910ec3c7026` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gemini/torso.webp` | Character Rig (gemini) | 242x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gemini reference | `da4e194dc3a9fdc3` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/armFar.webp` | Character Rig (gpt) | 181x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `a18e23a6a731b5f4` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/armNear.webp` | Character Rig (gpt) | 180x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `51585480ef5b6c01` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/backHair.webp` | Character Rig (gpt) | 260x238 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `7f15e5201543f89e` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/backHead.webp` | Character Rig (gpt) | 192x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `4374309118b49b63` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/backLeg.webp` | Character Rig (gpt) | 74x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `b91ffe0ba0f49701` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/backTorso.webp` | Character Rig (gpt) | 260x254 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `6c058905366dea40` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/drag.webp` | Character Rig (gpt) | 244x300 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `f2956756c8bec9bb` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/head.webp` | Character Rig (gpt) | 238x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `7e623b195d2c99a2` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/legFar.webp` | Character Rig (gpt) | 102x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `349b24c817736103` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/legNear.webp` | Character Rig (gpt) | 102x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `349b24c817736103` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/tail.webp` | Character Rig (gpt) | 260x174 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `8ed52ef50a7a980a` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/torso.webp` | Character Rig (gpt) | 231x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `e1075faa8afba1bb` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/characters/gpt/wing.webp` | Character Rig (gpt) | 260x180 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `a3c6dd8b54bf1c82` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/tiles/rug_pod.webp` | Project Pod Rug | 437x236 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `b283f466d9103208` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/tiles/tile_stone.webp` | Campus Tile | 415x222 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `cfb76576ddebdd56` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/tiles/tile_wood.webp` | Campus Tile | 416x222 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `f3680dfe06fba43c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/tiles/wall_window.webp` | Guildhouse Wall | 408x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `6b050dbb804f63e5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/tiles/wall_wood.webp` | Guildhouse Wall | 408x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `3e997605a120c2bd` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/browser_bay.webp` | Furniture Station | 488x502 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `e6f8c1e23475636b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/chair_back.webp` | Furniture Station | 313x352 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `da534729a165ac0f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/desk_front.webp` | Furniture Station | 468x442 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `3daae85385fe247c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/drawing_corner.webp` | Furniture Station | 284x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `b8d7a97230007e7d` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cafe.webp` | Guildhouse Prop | 470x502 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png, batch_a1_floors.png` | `306f451f7bb01fc9` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_lantern.webp` | Guildhouse Prop | 147x512 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png, batch_a1_floors.png` | `5790963d907c7a3c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_plant.webp` | Guildhouse Prop | 398x512 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png, batch_a1_floors.png` | `d8cbf050ba0cb71b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/quest_bell.webp` | Furniture Station | 325x477 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `2399908f3cd611a9` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/research_nook.webp` | Furniture Station | 276x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `1ca5bd28c76e0301` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/whiteboard.webp` | Furniture Station | 372x469 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, batch_a1_floors.png` | `77aa1ff278837260` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/portraits/portrait_claude.webp` | Character Portrait | 507x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, characters/claude/head.webp` | `db072e5e448a3e38` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/portraits/portrait_gemini.webp` | Character Portrait | 464x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, characters/gemini/head.webp` | `ffbf4f45b7981b92` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/portraits/portrait_gpt.webp` | Character Portrait | 495x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png, characters/gpt/head.webp` | `9197730cd1a3a00e` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/icons/icon_build.webp` | UI Icon | 219x256 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `80fbb5620f6a7312` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/icons/icon_coin.webp` | UI Icon | 247x256 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `b0fee0e11b2ec3fa` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/icons/icon_crown.webp` | UI Icon | 256x233 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `bea68b8ae49d8616` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/icons/icon_quest.webp` | UI Icon | 256x228 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `39e95683afa1aaec` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/icons/icon_shield.webp` | UI Icon | 235x256 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `4446d7937ace7443` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/icons/icon_snack.webp` | UI Icon | 195x256 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `26a684daf6df0e31` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 
 ---
 
 ## Pre-Release Verification Checklist
 
 - [ ] Confirm upstream written/explicit license compatibility for all derived character references.
-- [ ] Verify every generated asset file has a matching row in the provenance table above.
+- [x] Verify every generated/imported asset file (62/62 WebPs) has a matching row in the provenance table above.
 - [ ] Replace any unverified asset with independently cleared originals prior to public v1.0 distribution.
