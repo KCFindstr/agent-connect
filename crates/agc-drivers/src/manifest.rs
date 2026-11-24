@@ -3,21 +3,23 @@ use serde::{Deserialize, Serialize};
 
 /// Compatibility verdict after inspecting a harness binary's version & schema (§3.4, G10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum SchemaCompatibility {
-    Verified { cli_version: String },
+    Verified { cli_version: String, schema_hash: String },
     ReadOnlyDrift { cli_version: String, reason: String },
     Refused { cli_version: Option<String>, reason: String },
 }
 
-/// Static + negotiated capabilities advertised by a driver adapter.
+/// Static + negotiated capabilities advertised by a driver adapter (P1-4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriverCapabilities {
     pub supports_structured_approvals: bool,
     pub supports_concurrent_approvals: bool,
     pub supports_turn_steer: bool,
+    pub supports_mid_turn_prompt_steer: bool,
     pub supports_turn_interrupt: bool,
+    pub supports_session_load: bool,
     pub supports_session_resume: bool,
     pub supports_native_slash_commands: bool,
     pub supports_pty_handoff: bool,

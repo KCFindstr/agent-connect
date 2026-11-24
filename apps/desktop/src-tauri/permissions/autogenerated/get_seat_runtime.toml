@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-seat-runtime"
+description = "Enables the get_seat_runtime command without any pre-configured scope."
+commands.allow = ["get_seat_runtime"]
+
+[[permission]]
+identifier = "deny-get-seat-runtime"
+description = "Denies the get_seat_runtime command without any pre-configured scope."
+commands.deny = ["get_seat_runtime"]

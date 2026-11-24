@@ -24,6 +24,9 @@ export type AutonomyMode = "living" | "work_focused" | "silent";
 /** Seat hierarchy within a Project Pod (§7.2). */
 export type SeatRole = "lead" | "worker";
 
+/** Durable seat lifecycle independent of PixiJS visual animation state (P1-10). */
+export type SeatLifecycleState = "active" | "retired";
+
 /** Workspace trust profile (§3.6). */
 export type TrustProfile = "untrusted" | "user_trusted";
 
@@ -42,6 +45,38 @@ export type SubagentInteractionTier =
   | "approval_and_cancel"
   | "direct_native_thread"
   | "steer_via_lead";
+
+/** Concrete actions supported by a specific subagent / native worker (P1-3). */
+export type SubagentAction =
+  | "approve_or_answer"
+  | "cancel"
+  | "direct_chat"
+  | "direct_steer"
+  | "steer_via_lead";
+
+/** Typed native child handle preserving harness-specific addressing (P1-3). */
+export type ChildAddressHandle =
+  | { kind: "codex_thread"; threadId: string }
+  | { kind: "claude_teammate"; teammateId: string }
+  | { kind: "acp_session"; sessionId: string }
+  | { kind: "agy_worker"; workerName: string }
+  | { kind: "parent_relay_only"; toolUseId: string };
+
+/** Typed dispatch target for human prompts, Project-Talk, and subagent controls (P1-3). */
+export type DispatchTarget =
+  | { kind: "seat"; seatId: SeatId }
+  | { kind: "project_talk"; projectId: ProjectId }
+  | {
+      kind: "subagent_direct";
+      parentSeatId: SeatId;
+      childId: string;
+      handle: ChildAddressHandle;
+    }
+  | {
+      kind: "subagent_steer_via_lead";
+      parentSeatId: SeatId;
+      childId: string;
+    };
 
 export interface GridCoord {
   gx: number;
@@ -103,6 +138,7 @@ export interface SeatInstance {
   canonicalModelFamily: string;
   modelSlug: string;
   seatRole: SeatRole;
+  lifecycleState?: SeatLifecycleState;
   roleMonogram: string | null;
   seatObjectId: ObjectId | null;
   approvalMode: ApprovalMode;
@@ -115,10 +151,13 @@ export interface SeatInstance {
 export interface SubagentSummary {
   childId: string;
   parentSeatId: SeatId;
+  parentChildId?: string | null;
   nickname: string;
   roleLabel: string;
   nativeThreadId: string | null;
+  addressHandle?: ChildAddressHandle;
   interactionTier: SubagentInteractionTier;
+  supportedActions?: SubagentAction[];
   depth: number;
   statusLabel: string;
   activeTool: string | null;

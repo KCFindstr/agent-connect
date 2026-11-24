@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::ids::{
     ArtifactId, DeliveryId, GrantId, PolicyRevision, ProjectId, RootCausalId, SeatId, TaskId,
@@ -25,12 +26,25 @@ pub struct WhiteboardPost {
     pub channel: WhiteboardChannel,
     pub source_instance_id: Option<String>,
     pub native_object_id: Option<String>,
+    pub native_watermark: Option<String>,
     pub author_seat_id: Option<SeatId>,
     pub author_label: String,
     pub content_md: String,
     pub mention_seat_ids: Vec<SeatId>,
     pub root_causal_id: Option<RootCausalId>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Bounded `[Guild]` delta page returned by `board_read()` with durable cursor advancement (P1-8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuildBoardDeltaPage {
+    pub project_id: ProjectId,
+    pub seat_id: SeatId,
+    pub previous_cursor_seq: i64,
+    pub next_cursor_seq: i64,
+    pub truncated_summary: Option<String>,
+    pub posts: Vec<WhiteboardPost>,
 }
 
 /// Quest card lifecycle on the Whiteboard (`whiteboard_tasks`).
@@ -56,13 +70,29 @@ pub struct WhiteboardTask {
     pub title: String,
     pub description_md: String,
     pub status: WhiteboardTaskStatus,
-    pub version: u64,
+    pub version: i64,
     pub claimed_by_seat_id: Option<SeatId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
-/// Immutable SHA-256 content-addressed artifact pinned to a Whiteboard (§6.3).
+/// Explicit provenance for an immutable pinned artifact (P1-9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum ArtifactProvenance {
+    Repository {
+        branch: String,
+        commit_sha: String,
+        rel_path: String,
+    },
+    Generated {
+        producer: String,
+        rel_path: String,
+    },
+}
+
+/// Public immutable SHA-256 content-addressed artifact metadata (`whiteboard_artifacts`, P1-9).
+/// Deliberately omits internal host `blob_path` — clients fetch bytes via authorized `artifactId`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhiteboardArtifact {
@@ -70,12 +100,12 @@ pub struct WhiteboardArtifact {
     pub project_id: ProjectId,
     pub title: String,
     pub sha256: String,
-    pub byte_size: u64,
+    pub byte_size: i64,
     pub mime_type: String,
+    pub provenance: ArtifactProvenance,
     pub source_branch: Option<String>,
     pub source_commit_sha: Option<String>,
     pub source_rel_path: String,
-    pub blob_path: String,
     pub pinned_by_seat_id: Option<SeatId>,
     pub created_at: DateTime<Utc>,
 }
@@ -107,17 +137,19 @@ pub struct OutboxDelivery {
     pub idempotency_key: String,
     pub root_id: RootCausalId,
     pub parent_delivery_id: Option<DeliveryId>,
+    pub branch_ancestors: Vec<SeatId>,
     pub from_seat_id: SeatId,
     pub to_seat_id: SeatId,
     pub effect_kind: MessageMode,
-    pub payload: serde_json::Value,
+    /// Structured JSON object payload (never raw scalar/array, P2-3).
+    pub payload: Map<String, Value>,
     pub policy_revision: PolicyRevision,
     pub status: OutboxDeliveryStatus,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
-/// One-shot scoped grant authorizing a single cross-project interaction (§6.5).
+/// One-shot scoped grant authorizing a single cross-project interaction (§6.5, P1-8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrossProjectGrant {

@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::ids::{ObjectId, PolicyRevision, PresetId, ProjectId, SeatId};
 
@@ -55,6 +56,15 @@ pub enum SeatRole {
     Worker,
 }
 
+/// Durable seat lifecycle independent of PixiJS visual animation state (P1-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatLifecycleState {
+    #[default]
+    Active,
+    Retired,
+}
+
 /// Workspace trust profile for harnesses such as Claude Code (§3.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +99,49 @@ pub enum SubagentInteractionTier {
     SteerViaLead,
 }
 
+/// Concrete actions the UI may offer for a specific subagent / native worker (P1-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentAction {
+    ApproveOrAnswer,
+    Cancel,
+    DirectChat,
+    DirectSteer,
+    SteerViaLead,
+}
+
+/// Typed native child handle preserving harness-specific addressing (P1-3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum ChildAddressHandle {
+    CodexThread { thread_id: String },
+    ClaudeTeammate { teammate_id: String },
+    AcpSession { session_id: String },
+    AgyWorker { worker_name: String },
+    ParentRelayOnly { tool_use_id: String },
+}
+
+/// Typed dispatch target for human prompts, Project-Talk, and subagent controls (P1-3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum DispatchTarget {
+    Seat {
+        seat_id: SeatId,
+    },
+    ProjectTalk {
+        project_id: ProjectId,
+    },
+    SubagentDirect {
+        parent_seat_id: SeatId,
+        child_id: String,
+        handle: ChildAddressHandle,
+    },
+    SubagentSteerViaLead {
+        parent_seat_id: SeatId,
+        child_id: String,
+    },
+}
+
 /// Isometric grid coordinate on the continuous Guild Campus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,7 +171,8 @@ pub struct TownObject {
     pub gz: i32,
     pub rot: u8,
     pub project_id: Option<ProjectId>,
-    pub metadata: serde_json::Value,
+    /// JSON object map (never arbitrary scalar/array, P2-3).
+    pub metadata: Map<String, Value>,
 }
 
 /// Project Pod domain record (`projects`).
@@ -168,6 +222,7 @@ pub struct SeatInstance {
     pub canonical_model_family: String,
     pub model_slug: String,
     pub seat_role: SeatRole,
+    pub lifecycle_state: SeatLifecycleState,
     pub role_monogram: Option<String>,
     pub seat_object_id: Option<ObjectId>,
     pub approval_mode: ApprovalMode,
@@ -183,10 +238,13 @@ pub struct SeatInstance {
 pub struct SubagentSummary {
     pub child_id: String,
     pub parent_seat_id: SeatId,
+    pub parent_child_id: Option<String>,
     pub nickname: String,
     pub role_label: String,
     pub native_thread_id: Option<String>,
+    pub address_handle: ChildAddressHandle,
     pub interaction_tier: SubagentInteractionTier,
+    pub supported_actions: Vec<SubagentAction>,
     pub depth: u8,
     pub status_label: String,
     pub active_tool: Option<String>,

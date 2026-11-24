@@ -1,8 +1,11 @@
+import type { HarnessKind } from "./domain";
 import type {
   CatalogRevision,
   ClientRequestId,
+  ConnGen,
   IsoTimestamp,
   OperationId,
+  PolicyRevision,
   RejectionCode,
   SeatId,
 } from "./ids";
@@ -33,6 +36,24 @@ export type CommandSchedulingPolicy =
   | "immediate_control"
   | "exclusive_pty_lease";
 
+export type CommandArgSchema =
+  | { kind: "none" }
+  | { kind: "freeform"; hint: string }
+  | { kind: "structured"; jsonSchema: Record<string, unknown> };
+
+export type CommandArgs =
+  | { kind: "raw"; text: string }
+  | { kind: "structured"; values: Record<string, unknown> };
+
+export interface CommandCatalogScope {
+  harness: HarnessKind;
+  cliVersion: string;
+  sessionGen: ConnGen;
+  canonicalCwd: string;
+  policyRevision: PolicyRevision;
+  settingsHash: string;
+}
+
 export interface CommandEntry {
   commandId: string;
   displayName: string;
@@ -42,6 +63,7 @@ export interface CommandEntry {
   execClass: CommandExecClass;
   availability: CommandAvailability;
   argHint: string | null;
+  argSchema?: CommandArgSchema;
   hasShellPreExec: boolean;
   unverified: boolean;
   schedulingPolicy: CommandSchedulingPolicy;
@@ -50,12 +72,14 @@ export interface CommandEntry {
 export interface CommandCatalog {
   seatId: SeatId;
   catalogRevision: CatalogRevision;
+  scope?: CommandCatalogScope | null;
   stale: boolean;
   cached: boolean;
   entries: CommandEntry[];
   updatedAt: IsoTimestamp;
 }
 
+/** Completion replacement indices are UTF-16 code units matching JS string slicing (P1-5). */
 export interface CompletionCandidate {
   value: string;
   label: string;
@@ -69,15 +93,42 @@ export interface CommandInvokeRequest {
   catalogRevision: CatalogRevision;
   commandId: string;
   args: string;
+  structuredArgs?: CommandArgs | null;
   clientRequestId: ClientRequestId;
 }
 
+export interface AttributedContextBlock {
+  sourceKind: string;
+  sourceLabel: string;
+  content: string;
+}
+
+export type PromptInputEnvelope =
+  | {
+      kind: "literal_prompt";
+      text: string;
+      attributedContext: AttributedContextBlock[];
+    }
+  | {
+      kind: "registry_command";
+      request: CommandInvokeRequest;
+    };
+
+export type PtyHandoffState =
+  | "awaiting_terminal_boundary"
+  | "ready_to_attach"
+  | "active_pty"
+  | "reconciling"
+  | "completed"
+  | "aborted";
+
+/** Opaque desktop-only PTY lease (never leaks raw argv/cwd spawn recipe, P1-6). */
 export interface TerminalHandoffLease {
   leaseId: string;
   seatId: SeatId;
   commandId: string;
-  argv: string[];
-  cwd: string;
+  state: PtyHandoffState;
+  sameSessionSupported: boolean;
   expiresAt: IsoTimestamp;
 }
 

@@ -1,8 +1,14 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::SubagentSummary;
-use crate::ids::{ApprovalId, ClientRequestId, ConnGen, DaemonEpoch, OperationId, SeatId};
+use crate::error::{CoreError, CoreResult, RejectionCode};
+use crate::ids::{
+    ApprovalId, ClientRequestId, ConnGen, ConnectionId, DaemonEpoch, NativeRequestId, OperationId,
+    PrincipalId, RootCausalId, SeatId,
+};
 
 /// Axis 1a: Transport lifecycle state (§5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -27,13 +33,36 @@ pub enum SessionBindingState {
     Bound,
 }
 
-/// Monotonic fencing tuple carried on every write, approval, and notification (§5.1).
+/// Complete monotonic fencing tuple carried on every write, approval, and notification (P0-2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFence {
+    pub connection_id: ConnectionId,
+    pub seat_id: SeatId,
     pub daemon_epoch: DaemonEpoch,
     pub conn_gen: ConnGen,
     pub harness_session_id: Option<String>,
+}
+
+/// Explicit thread scope for operation slots and driver events (P0-2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum ThreadScope {
+    Lead,
+    Child {
+        child_id: String,
+        native_thread_id: Option<String>,
+    },
+}
+
+impl ThreadScope {
+    /// Deterministic storage key used for per-seat-thread unique active slot enforcement.
+    pub fn storage_key(&self) -> String {
+        match self {
+            Self::Lead => "lead".to_string(),
+            Self::Child { child_id, .. } => format!("child:{child_id}"),
+        }
+    }
 }
 
 /// Axis 2: Durable operation slot state (§5.1).
@@ -54,6 +83,33 @@ impl OperationState {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Interrupted)
     }
+
+    pub fn is_live_slot_holder(self) -> bool {
+        !self.is_terminal()
+    }
+
+    /// Strict finite-state transition guard (§5.1, P0-2).
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use OperationState::*;
+        match (self, next) {
+            (Queued, Dispatching | Interrupted | Failed) => true,
+            (Dispatching, Accepted | Indeterminate | Failed | Interrupted) => true,
+            (Accepted, Cancelling | Indeterminate | Completed | Failed | Interrupted) => true,
+            (Cancelling, Completed | Failed | Interrupted | Indeterminate) => true,
+            (Indeterminate, Completed | Failed | Interrupted) => true,
+            _ => false,
+        }
+    }
+
+    pub fn validate_transition(self, next: Self) -> CoreResult<()> {
+        if self.can_transition_to(next) {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidTransition(format!(
+                "cannot transition operation from {self:?} to {next:?}"
+            )))
+        }
+    }
 }
 
 /// Kind of Guild-dispatched operation occupying a seat's operation slot.
@@ -65,20 +121,29 @@ pub enum OperationKind {
     AgentWake,
     ProjectTalk,
     SubagentDirectTurn,
+    SubagentRelaySteer,
     PtyHandoff,
 }
 
-/// Durable operation record (`operations`).
+/// Durable operation record (`operations`, P0-1 & P0-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperationRecord {
     pub op_id: OperationId,
     pub seat_id: SeatId,
+    pub principal_id: PrincipalId,
     pub client_request_id: ClientRequestId,
+    pub request_digest: String,
+    pub root_causal_id: RootCausalId,
+    pub target_thread: ThreadScope,
     pub kind: OperationKind,
     pub state: OperationState,
+    pub connection_id: Option<ConnectionId>,
+    pub conn_gen: Option<ConnGen>,
+    pub harness_session_id: Option<String>,
     pub harness_turn_id: Option<String>,
     pub daemon_epoch: DaemonEpoch,
+    pub input_ref: Option<String>,
     pub summary: Option<String>,
     pub created_at: DateTime<Utc>,
     pub terminal_at: Option<DateTime<Utc>>,
@@ -104,7 +169,55 @@ pub enum ApprovalChoice {
     Cancel,
 }
 
-/// Approval lifecycle state with atomic Pending -> Decided CAS (§5.1).
+/// Offered choice preserving vendor-native opaque option IDs (e.g., ACP `optionId`, P1-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferedApprovalChoice {
+    pub choice_id: String,
+    pub normalized_choice: ApprovalChoice,
+    pub label: String,
+}
+
+/// Option inside a multi-question interactive prompt (`requestUserInput` / `AskUserQuestion`, P1-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveQuestionOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// Single question item inside a multi-question request (P1-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveQuestion {
+    pub question_id: String,
+    pub prompt: String,
+    pub options: Vec<InteractiveQuestionOption>,
+    pub multi_select: bool,
+    pub allow_freeform: bool,
+    /// When true, client masks input and daemon excludes answer values from logs/replay/broadcasts.
+    pub is_secret: bool,
+}
+
+/// Discriminated pending-request payload unifying approvals and multi-question prompts (P1-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum PendingRequestPayload {
+    ToolApproval {
+        canonical_payload: String,
+        payload_byte_len: u32,
+        canonical_action_digest: String,
+        cwd: Option<String>,
+        risk_class: ApprovalRiskClass,
+        offered_choices: Vec<OfferedApprovalChoice>,
+    },
+    UserInputQuestions {
+        questions: Vec<InteractiveQuestion>,
+    },
+}
+
+/// Legacy compatibility summary state derived from the three independent approval lifecycle axes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalState {
@@ -114,48 +227,118 @@ pub enum ApprovalState {
     ResolvedByVendor,
 }
 
-/// Axis 3: Single concurrent approval or interactive question entry (`approvals`).
+/// Independent Stage 1: Local decision CAS state (P0-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecisionState {
+    Pending,
+    Decided,
+    Expired,
+}
+
+/// Independent Stage 2: Outbound driver delivery status (P0-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDeliveryState {
+    NotSent,
+    DispatchedToDriver,
+    AckedByVendor,
+    DeliveryFailed,
+}
+
+/// Independent Stage 3: Vendor-side resolution status (P0-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VendorResolutionState {
+    Open,
+    ResolvedByVendor,
+    Cancelled,
+}
+
+/// Typed resolution payload for either a tool approval or multi-question prompt (P1-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum PendingRequestResolution {
+    Approval {
+        choice_id: Option<String>,
+        choice: ApprovalChoice,
+    },
+    UserInput {
+        /// Map of `questionId -> selected/entered answer values`.
+        answers: BTreeMap<String, Vec<String>>,
+        contains_secret: bool,
+    },
+}
+
+/// Axis 3: Single concurrent approval or interactive question entry (`approvals`, P0-3 & P1-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRecord {
     pub approval_id: ApprovalId,
+    pub connection_id: ConnectionId,
     pub seat_id: SeatId,
     pub child_id: Option<String>,
     pub daemon_epoch: DaemonEpoch,
     pub conn_gen: ConnGen,
     pub native_request_id: String,
+    pub native_request_key: NativeRequestId,
     pub thread_id: Option<String>,
     pub turn_id: Option<String>,
     pub item_id: Option<String>,
     pub title: String,
-    /// Full canonical, non-truncated command or diff payload (§10.2).
+    /// Full canonical, non-truncated command/diff payload (desktop / authorized full read).
     pub canonical_payload: String,
-    pub payload_byte_len: usize,
+    pub payload_byte_len: u32,
     pub canonical_action_digest: String,
     pub cwd: Option<String>,
     pub risk_class: ApprovalRiskClass,
     pub allowed_choices: Vec<ApprovalChoice>,
+    pub offered_choices: Vec<OfferedApprovalChoice>,
+    pub questions: Vec<InteractiveQuestion>,
+    pub request_payload: PendingRequestPayload,
     pub state: ApprovalState,
+    pub decision_state: ApprovalDecisionState,
+    pub delivery_state: ApprovalDeliveryState,
+    pub vendor_resolution: VendorResolutionState,
     pub chosen: Option<ApprovalChoice>,
     pub decided_by: Option<String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
-/// Axis 4: Workspace writer lease decoupled from process liveness (§5.1).
+/// Axis 4: Workspace writer lease decoupled from process liveness (P0-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceWriterLease {
     pub worktree_path: String,
     pub holder_seat_id: SeatId,
+    pub holder_connection_id: ConnectionId,
     pub lease_epoch: DaemonEpoch,
+    pub process_tree_id: Option<String>,
     pub process_tree_verified_dead: bool,
     pub acquired_at: DateTime<Utc>,
+    pub released_at: Option<DateTime<Utc>>,
 }
 
-/// Axis 5: First-class provider/account auth & quota health state (§5.1).
+impl WorkspaceWriterLease {
+    /// Enforces §5.1 invariant: a lease cannot be released until OS-verified process-tree death.
+    pub fn verify_releasable(&self) -> CoreResult<()> {
+        if !self.process_tree_verified_dead {
+            return Err(CoreError::rejected(
+                RejectionCode::WriterLeaseHeld,
+                format!(
+                    "cannot release writer lease for seat `{}` until process tree is verified dead",
+                    self.holder_seat_id
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Axis 5: First-class provider/account auth & quota health state (§5.1, P0-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum AuthState {
     Ok,
     Expired {
@@ -183,7 +366,7 @@ pub enum DerivedAnimationState {
     AwaitingApproval,
 }
 
-/// Complete 5-axis runtime snapshot for one Seat sent to UI & Companion clients.
+/// Complete 5-axis runtime snapshot for one Seat sent to Desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatRuntimeSnapshot {
@@ -210,7 +393,7 @@ impl SeatRuntimeSnapshot {
     ) -> DerivedAnimationState {
         if pending_approvals
             .iter()
-            .any(|a| a.state == ApprovalState::Pending)
+            .any(|a| a.decision_state == ApprovalDecisionState::Pending)
         {
             return DerivedAnimationState::AwaitingApproval;
         }

@@ -12,14 +12,16 @@ Dependencies are strictly acyclic. Every crate and package owns one well-defined
 crates/agc-core        (zero I/O, zero HTTP/Tauri/harness dependencies)
    ▲            ▲
    │            │
-crates/agc-drivers    (AgentDriver trait, manifests, normalized DriverEvent/DriverRequest)
+crates/agc-drivers    (AgentDriver trait, VerifiedLaunchPlan, FencedDriverEvent, M0 FakeDriver)
    ▲
    │
-crates/agc-daemon     (Unified scheduler, SQLite WAL writer, private IPC, Worktrees, axum Companion)
+crates/agc-daemon     (Single SQLite WAL writer, durable admission, unified scheduler,
+                       private IPC, Worktrees, authenticated axum Companion server)
    ▲            ▲
    │            │
 crates/agc-cli  apps/desktop/src-tauri
-(`agc` binary)  (Tauri v2 shell: narrow IPC, tray, strict CSP, isolated preview WebView)
+(`agc` binary)  (Tauri v2 shell: app-command ACL manifest, narrow IPC, tray shutdown,
+                 strict CSP, isolated origin-locked incognito preview WebView)
 
 packages/shared-types  (1:1 TypeScript mirror of Rust IPC/HTTP/WS contracts)
    ▲
@@ -31,119 +33,125 @@ assets/ & tools/asset-pipeline/   (Art pipeline & modular CC BY-NC-SA 4.0 asset 
 
 ### Hard Isolation Rules
 1. **`crates/agc-core` MUST NEVER depend on** `axum`, `sqlx`, `tauri`, `clap`, or any harness transport. It holds pure data contracts, state-machine invariants, SQL migration DDL (`migrations/0001_init.sql`), and async storage traits.
-2. **`crates/agc-drivers` MUST NEVER depend on** `agc-daemon`, SQLite, or Tauri. Drivers translate wire protocols (Codex JSONL, Claude `stream-json`, ACP JSON-RPC, BYOK SSE) into normalized `DriverEvent` envelopes and accept `DriverRequest` commands.
+2. **`crates/agc-drivers` MUST NEVER depend on** `agc-daemon`, SQLite, or Tauri. Drivers require a `VerifiedLaunchPlan` before spawning and emit `FencedDriverEvent` envelopes across separated guaranteed `control` and coalesced `deltas` channels.
 3. **`crates/agc-daemon` is the SINGLE authoritative runtime writer**:
-   - Owns the single serialized SQLite WAL writer task.
-   - Owns the 5-axis runtime state machine, unified priority scheduler, out-of-repo Git worktrees (`~/.agent-connect/worktrees/<repo-hash>/<seat-id>`), private local IPC (Named Pipe / UDS), and the opt-in `axum` Remote Companion server.
+   - Owns the single serialized SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`) writer connection and monotonic persisted `daemon_epoch`.
+   - Owns durable per-principal idempotent operation admission (`admit_operation`), atomic pending-approval CAS, unified single-mutex priority scheduler, out-of-repo Git worktrees (`~/.agent-connect/worktrees/<repo-hash>/<seat-id>`), private local IPC (Named Pipe / UDS), and the fail-closed opt-in `axum` Remote Companion server.
 4. **`apps/desktop/src-tauri` is a thin privileged shell**:
-   - Exposes narrow `#[tauri::command]` wrappers delegating directly to `DaemonHandle`.
-   - Enforces strict CSP on `main` and **zero Tauri capabilities** on secondary `preview-*` WebViews (`capabilities/default.json` binds exclusively to `windows: ["main"]`).
+   - Generates an explicit **app-command ACL manifest** in `build.rs` and binds minimal explicit permissions (`allow-*` commands + `core:event:default`, `core:window:allow-{show,hide,set-focus}`) strictly to `windows: ["main"]`.
+   - Secondary `preview-*` WebViews receive **zero Tauri capabilities**, require a daemon-registered exact origin (excluding `:1420` dev origin and Companion origins), reject URL credentials, lock every navigation via `on_navigation`, deny popups via `on_new_window`, and isolate storage via `incognito(true)`.
+   - Tray Quit routes through `DaemonHandle::graceful_shutdown()` before exiting; ordinary window close hides to tray.
 5. **`packages/shared-types` is the single frontend contract source of truth**:
-   - `apps/web` imports every domain, runtime, command, whiteboard, ledger, and IPC type exclusively from `@agc/shared-types`. Never duplicate DTO interfaces inside `apps/web`.
+   - `apps/web` imports every domain, runtime, command, whiteboard, ledger, and IPC type exclusively from `@agc/shared-types`.
 
 ---
 
-## 2. Serialization Conventions (Rust ↔ TypeScript)
+## 2. Serialization, Integer & Timestamp Conventions (Rust ↔ SQLite ↔ TypeScript)
 
-| Construct | Rust `serde` Attribute | TypeScript Representation | Example |
+| Construct | Rust `serde` Attribute | TypeScript Representation | Golden Wire Example |
 | :--- | :--- | :--- | :--- |
 | Struct fields | `#[serde(rename_all = "camelCase")]` | `camelCase` interface properties | `seatId`, `daemonEpoch`, `connGen` |
 | Plain string enums | `#[serde(rename_all = "snake_case")]` | `snake_case` string literal union | `"guild_swarm"`, `"auto_workspace"`, `"work_focused"` |
-| Rejection codes | `#[serde(rename_all = "SCREAMING_SNAKE_CASE")]` | `SCREAMING_SNAKE_CASE` union | `"STALE_CATALOG"`, `"STALE_CONN_GEN"` |
-| Tagged unions | `#[serde(tag = "kind", rename_all = "snake_case")]` | Discriminated union on `kind` | `{ kind: "rate_limited", bucket, resetAt }` |
-| Timestamps | `chrono::DateTime<chrono::Utc>` | `IsoTimestamp` (`string`, RFC 3339 UTC) | `"2026-11-24T15:00:00Z"` |
-| Nullable fields | `Option<T>` | `T \| null` | `harnessTurnId: string \| null` |
+| Rejection codes | `#[serde(rename_all = "SCREAMING_SNAKE_CASE")]` | `SCREAMING_SNAKE_CASE` union | `"STALE_CATALOG"`, `"IDEMPOTENCY_CONFLICT"` |
+| **Tagged unions** | **`#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]`** | Discriminated union on `kind` with `camelCase` payload fields | `{"kind":"rate_limited","bucket":"five_hour","resetAt":"2026-11-24T15:00:00Z"}` |
+| Native request IDs | `NativeRequestId` (`Int \| Str`) | `{ kind: "int"; value: number } \| { kind: "str"; value: string }` | `{"kind":"int","value":42}` |
+| Counters & sizes | `i64` bounded to `[0, 9_007_199_254_740_991]` (`2^53 - 1`) | `number` (`<= MAX_SAFE_JS_INT`) | `daemonEpoch`, `connGen`, `seq`, `version`, `byteSize`, token totals |
+| Wire timestamps | `chrono::DateTime<chrono::Utc>` (RFC 3339 UTC) | `IsoTimestamp` (`string`) | `"2026-11-24T15:00:00Z"` |
+| SQLite time ordering | `*_ms INTEGER NOT NULL` (UTC epoch milliseconds) | Not exposed separately; backs `ORDER BY` / `MAX` / expiry | Eliminates variable fractional-second text sort bugs |
+| Errors across IPC/HTTP | `CoreRejection { code, message }` | `CoreRejection` | `{"code":"STALE_CONN_GEN","message":"..."}` |
+
+### Golden Tagged-Union Fixtures (`agc-core` & `agc-daemon` unit-tested)
+- `AuthState::RateLimited`: `{"kind":"rate_limited","bucket":"five_hour","resetAt":"2026-11-24T15:00:00Z"}`
+- `CommandInvokeResponse::Dispatched`: `{"kind":"dispatched","operationId":"op-123"}`
+- `CompanionWsEvent::Hello`: `{"kind":"hello","daemonEpoch":7}`
 
 ---
 
-## 3. Shared Domain & 5-Axis Runtime Contracts
+## 3. Shared Domain, 5-Axis Runtime & Durable Admission Contracts
 
-### 3.1 Core Modes
-- **Project-Pod Collaboration Modes (`CollaborationMode`):** `guild_swarm` (default cross-vendor), `native_team` (single-vendor native cockpit), `hybrid_isolated` (per-seat isolated worktree + Lead bridge).
-- **Per-Seat Approval Modes (`ApprovalMode`):** `manual` (safe default), `auto_workspace`, `full_control` (explicit opt-in, visibly badged).
-- **Per-Seat Autonomy Modes (`AutonomyMode`):** `living`, `work_focused` (coding default; blocks reward stats), `silent` (omits `agc_world` MCP).
-- **Seat Roles (`SeatRole`):** `lead` (strictly max 1 per `(canonical_model_family, project_id)` enforced by unique partial index) and opt-in `worker` (max 3 per family/pod).
+### 3.1 Core Modes & Typed Targets
+- **Project-Pod Collaboration Modes (`CollaborationMode`):** `guild_swarm`, `native_team`, `hybrid_isolated`.
+- **Per-Seat Approval Modes (`ApprovalMode`):** `manual`, `auto_workspace`, `full_control`.
+- **Per-Seat Autonomy Modes (`AutonomyMode`):** `living`, `work_focused`, `silent`.
+- **Seat Roles & Lifecycle (`SeatRole`, `SeatLifecycleState`):** `lead` (strictly max 1 **active** Lead per `(project_id, canonical_model_family)` via unique partial index) and opt-in `worker` (enforced by SQLite trigger requiring `allow_multiple_seats_per_family = 1` and max 3 active seats per family/project).
+- **Typed Dispatch Targets (`DispatchTarget`):** `seat`, `project_talk`, `subagent_direct` (with typed `ChildAddressHandle`: `codex_thread`, `claude_teammate`, `acp_session`, `agy_worker`, `parent_relay_only`), and `subagent_steer_via_lead`.
 
-### 3.2 Five Orthogonal Runtime Axes (`SeatRuntimeSnapshot`)
-1. **Transport & Session Binding:** `transport` (`stopped|starting|connected|draining|backoff|faulted`), `binding` (`unbound|binding|bound`), fenced by `SessionFence { daemonEpoch, connGen, harnessSessionId }`, plus durable `userPaused`.
-2. **Operation Slot:** `activeOperation` (`queued -> dispatching -> accepted -> terminal`, plus `cancelling` and `indeterminate`). Max 1 Guild-dispatched operation per seat thread; never blind-retries `indeterminate` work after crash/sleep.
-3. **Concurrent Approvals Set:** `pendingApprovals[]` keyed by `(connGen, nativeRequestId)` carrying full non-truncated `canonicalPayload`, `payloadByteLen`, `canonicalActionDigest`, `riskClass`, and atomic `pending -> decided` CAS.
-4. **Workspace Writer Lease:** `writerLease` independent of process liveness; release requires OS-verified termination of the previous process tree.
-5. **First-Class `AuthState`:** `ok | expired | rate_limited | quota_exhausted | unknown` pausing dispatch instead of causing retry storms.
+### 3.2 Durable Per-Principal Operation Admission (`admit_operation`)
+Both Desktop IPC and Companion HTTP route mutations through `DaemonHandle::admit_operation(authenticated_principal, request)`:
+1. Computes SHA-256 `request_digest` of the canonical request.
+2. Under ONE SQLite transaction, checks `(principal_id, client_request_id)`:
+   - Identical digest retry → returns stored `OperationAdmissionAck { deduplicated: true, operationId, rootCausalId }`.
+   - Mismatched digest reuse → rejects with `IDEMPOTENCY_CONFLICT`.
+3. Resolves target seat / Project-Talk coordinator / child thread scope, persists a server-owned `causal_roots` row + `queued` `operations` row (enforcing partial unique index `idx_unique_live_operation_per_seat_thread`), commits, and enqueues into `UnifiedScheduler`.
 
-`derivedAnimation` (`idle_sleeping | ready_hot | running_turn | awaiting_approval`) is computed purely for PixiJS visuals.
+### 3.3 Five Orthogonal Runtime Axes (`SeatRuntimeSnapshot`)
+1. **Transport & Session Binding:** Fenced by `SessionFence { connectionId, seatId, daemonEpoch, connGen, harnessSessionId }`.
+2. **Operation Slot:** Validated finite state machine (`queued -> dispatching -> accepted -> terminal`, plus `cancelling` and `indeterminate`). Unique live slot per `(seat_id, target_thread_key)` in SQLite.
+3. **Concurrent Pending Approvals & Multi-Question Queue:** Uniquely scoped per `(connection_id, native_request_id_kind, native_request_id_value)` with independent `decisionState`, `deliveryState`, and `vendorResolution`. Supports both `tool_approval` (with opaque `offeredChoices[]`) and multi-question `user_input_questions` (with `isSecret` masking and log/replay exclusion).
+4. **Workspace Writer Lease:** Bound to `holderConnectionId` & `processTreeId`; SQLite `BEFORE UPDATE` trigger blocks release while `process_tree_verified_dead = 0`.
+5. **First-Class `AuthState`:** Scoped to `(provider, account_id)` on `DriverEvent::AuthStateChanged`.
 
 ---
 
 ## 4. Narrow Tauri Desktop IPC Contract (`apps/desktop/src-tauri`)
 
-Defined in `apps/desktop/src-tauri/src/ipc_commands.rs`, `preview.rs`, and mirrored in `packages/shared-types/src/ipc.ts` (`TauriIpcContract`):
+All custom commands are enumerated in `build.rs` (`AppManifest::commands`) and granted strictly to `main` in `capabilities/default.json`. Every command returns typed `Result<T, CoreRejection>`:
 
 | Command | Input | Output | Purpose |
 | :--- | :--- | :--- | :--- |
-| `get_campus_snapshot` | `{}` | `CampusSnapshot` | Full campus world + pods + seats + 5-axis runtimes |
-| `get_seat_runtime` | `{ seatId }` | `SeatRuntimeSnapshot \| null` | Latest 5-axis runtime snapshot for one seat |
-| `list_commands` | `{ seatId }` | `CommandCatalog` | Daemon Command Registry catalog (`catalogRevision`, `stale`, `cached`, `entries[]`) |
-| `complete_command` | `{ seatId, catalogRevision, commandId, argText, cursor }` | `CompletionCandidate[]` | Typed argument completions |
-| `invoke_command` | `{ request: CommandInvokeRequest }` | `CommandInvokeResponse` | Server-validated dispatch, `TerminalHandoffLease`, Guild result, or typed rejection |
-| `submit_prompt` | `{ payload: SubmitPromptPayload }` | `SubmitPromptAck` | Human prompt / direct addressable subagent turn (preempts agent wakes) |
-| `decide_approval` | `{ request: ApprovalDecisionRequest }` | `void` | Fenced approval decision (`daemonEpoch`, `connGen`, `canonicalActionDigest`) |
+| `get_campus_snapshot` | `{}` | `CampusSnapshot` | Full desktop campus state |
+| `get_seat_runtime` | `{ seatId }` | `SeatRuntimeSnapshot \| null` | Latest 5-axis runtime snapshot |
+| `list_commands` | `{ seatId }` | `CommandCatalog` | Session/policy-scoped Daemon Command Registry catalog |
+| `complete_command` | `{ seatId, catalogRevision, commandId, argText, cursor }` | `CompletionCandidate[]` | Typed UTF-16 offset completions |
+| `invoke_command` | `{ request: CommandInvokeRequest }` | `CommandInvokeResponse` | Server-validated dispatch, opaque `TerminalHandoffLease`, Guild result, or typed rejection |
+| `admit_operation` | `{ request: OperationAdmissionRequest }` | `OperationAdmissionAck` | Unified durable/idempotent Seat, Project-Talk, or Subagent dispatch |
+| `submit_prompt` | `{ payload: SubmitPromptPayload }` | `OperationAdmissionAck` | Convenience wrapper delegating to `admit_operation` |
+| `decide_approval` | `{ request: ApprovalDecisionRequest }` | `void` | Atomic pending-request CAS (approval or multi-question answer) |
 | `set_seat_approval_mode` | `{ seatId, approvalMode }` | `void` | Live update of per-seat approval mode |
 | `set_pod_collaboration_mode` | `{ projectId, collaborationMode }` | `void` | Switch Pod between `guild_swarm`, `native_team`, `hybrid_isolated` |
-| `open_preview_webview` | `{ previewId, url, title? }` | `void` | Launches unprivileged `preview-*` WebView (strictly `http://localhost` / `127.0.0.1`) |
+| `open_preview_webview` | `{ previewId, url, title? }` | `void` | Launches isolated `preview-*` WebView locked to daemon-registered origin |
 | `close_preview_webview` | `{ previewId }` | `void` | Closes secondary preview WebView |
 
 ---
 
 ## 5. Private Local IPC (`agc mcp serve` & `agc` CLI ↔ `agc-daemon`)
 
-- **Transport:** Zero loopback TCP.
-  - **Windows:** Named Pipe `\\.\pipe\agent-connect-daemon-v1` with `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, explicit current-user-SID DACL, and `GetNamedPipeClientProcessId` verification against the seat's Job Object / process tree.
-  - **macOS / Linux:** Unix Domain Socket (`~/.agent-connect/run/daemon.sock`, `0700` dir, `0600` socket) with `SO_PEERCRED` / `LOCAL_PEERPID` check.
-- **Bootstrap Authentication:** One-time bootstrap nonce written strictly inside the `0600`/owner-ACL MCP server `env` block (never in harness env, argv, or logs). Consumed once via `LocalIpcMessage::Handshake` to establish a connection-bound `LocalIpcSession`.
-- **Frozen Tool Surface:** `agc mcp serve` freezes `tools/list` for the lifetime of a harness session (lowest-common-denominator flat JSON Schema, zero `$ref`/`anyOf`/`oneOf`) and enforces `policy_revision` in the daemon at call time.
+- **Transport:** Zero loopback TCP. Windows Named Pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, explicit current-user-SID DACL, `GetNamedPipeClientProcessId` + Job verification) or Unix Domain Socket (`0700` dir / `0600` socket, `SO_PEERCRED` / `LOCAL_PEERPID`).
+- **Strict Principal Separation:** Peer PID is ALWAYS extracted from the OS kernel (never caller-supplied). Post-handshake connections transition into distinct `AuthenticatedPeer::SeatMcp` (`SeatMcpMessage` only) or `AuthenticatedPeer::LocalUser` (`LocalUserMessage` only) states.
+- **Bounded Framing & Lifecycle:** Hard `16 MiB` frame cap (`MAX_IPC_FRAME_BYTES`), strict JSON-RPC `2.0` error codes, `Uninitialized -> Initialized` gating, and frozen session `tools/list` schema.
 
 ---
 
 ## 6. Remote Companion HTTP & WebSocket Contract (`axum`)
 
-Disabled by default (`CompanionTransportMode::Disabled`). Served on a dedicated HTTPS origin (LAN HTTPS, Tailscale HTTPS, or Named Cloudflare Tunnel + Cloudflare Access — unauthenticated Quick Tunnels are forbidden).
+Fail-closed by default: `build_companion_router` refuses to construct when `transportMode == "disabled"` or `allowedOrigin` is not an explicit `https://` origin.
 
 | Endpoint | Method | Auth / Security Rules | Payload / Behavior |
 | :--- | :--- | :--- | :--- |
 | `/api/v1/health` | `GET` | Companion origin | `CompanionHealthResponse { status, daemonEpoch }` |
-| `/api/v1/snapshot` | `GET` | Authenticated session cookie | `CampusSnapshot` |
-| `/api/v1/seats/{seat_id}/prompt` | `POST` | Session + exact `Origin` + CSRF + `clientRequestId` | `PromptSubmitRequest` → `202 Accepted` (`AcceptedResponse`) |
-| `/api/v1/approvals/{approval_id}/decide` | `POST` | Session + Origin + CSRF + `ActionDigestBinding` + `fullPayloadAcknowledged` + `RemoteApprovalPolicy` | `ApprovalDecisionRequest` → `204 No Content` or `409 Conflict` |
-| `/api/v1/ws` | `GET` (WS) | Authenticated session (revoking device closes WS atomically) | **Strictly read-only** server-push `CompanionWsEvent` stream; client write frames ignored/rejected |
+| `/api/v1/snapshot` | `GET` | Active non-revoked `DeviceGrant` | Scope-filtered `CompanionCampusSnapshot` (omits host paths & raw payloads) |
+| `/api/v1/operations` | `POST` | Device auth + exact `Origin` + CSRF | `OperationAdmissionRequest` → `202 Accepted` (`OperationAdmissionAck`) |
+| `/api/v1/approvals/{approval_id}/payload` | `GET` | Active non-revoked `DeviceGrant` | `ApprovalFullPayloadView` + server-issued single-use `remoteChallengeToken` |
+| `/api/v1/approvals/{approval_id}/decide` | `POST` | Device auth + Origin + CSRF + `Path == Body` + `RemoteApprovalPolicy` + one-use `remoteChallengeToken` | `ApprovalDecisionRequest` → `204 No Content` |
+| `/api/v1/ws` | `GET` (WS) | Active non-revoked `DeviceGrant` (`DeviceWsRegistry` closes WS atomically on revoke/shutdown) | **Strictly read-only** `CompanionWsEvent` stream; closes immediately on any client write frame |
 
 ---
 
 ## 7. SQLite WAL Schema Overview (`crates/agc-core/migrations/0001_init.sql`)
 
-Single authoritative database (`~/.agent-connect/guild.sqlite`) with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, WAL-aware online backups prior to migrations, and strict `SCHEMA_VERSION` rollback guards:
+Single authoritative database (`~/.agent-connect/guild.sqlite`) with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and `SCHEMA_VERSION` rollback guard:
 
-1. **Metadata:** `daemon_meta` (tracks monotonic `daemon_epoch` and schema version).
-2. **World & Topology:** `town_tiles`, `projects`, `town_objects`.
-3. **Seats, Sessions & Worktrees:** `agent_presets`, `seat_instances` (enforcing unique Lead per `(project_id, canonical_model_family)`), `harness_sessions`, `worktree_bindings`.
-4. **Event Log, Operations & Outbox:** `agent_events`, `operations` (idempotent on `(principal_id, client_request_id)`), `approvals` (unique on `(conn_gen, native_request_id)`), `messages`, `tool_calls`, `outbox_deliveries` (idempotent on `idempotency_key`), `command_catalog_cache`.
-5. **Collaboration & Grants:** `whiteboard_posts` (`guild` vs read-only `native_projection` deduplicated by `(project_id, source_instance_id, native_object_id)`), `whiteboard_tasks` (optimistic locking on `version`), `whiteboard_artifacts` (immutable SHA-256 blobs), `cross_project_grants` (one-shot atomic consumption).
-6. **Four Strictly Separated Ledgers:**
-   - `account_quotas` (provider account rate-limit windows)
-   - `usage_samples` (deduplicated per `(seat_id, harness_turn_id, child_id)`)
-   - `session_context_metrics` (live session window fill ratio)
-   - `reward_events` (append-only) + `model_career_view` SQL VIEW (derived `coins_balance`, never a mutable counter)
-7. **Remote Companion Security:** `device_grants`, `standing_grants`.
+- **Strict Domain & Topology Constraints:** `CHECK` constraints on every enum, boolean, JSON-object column, and safe-integer counter; triggers enforcing worker opt-in, max 3 active seats per family/project, same-project `coordinator_seat_id` / `whiteboard_object_id`, and writer-lease process-tree termination before release.
+- **Durable Operations & Approvals:** Unique `(principal_id, client_request_id)`, unique active slot `idx_unique_live_operation_per_seat_thread`, connection-scoped lossless `UNIQUE (connection_id, native_request_id_kind, native_request_id_value)`, and `remote_approval_challenges` single-use consumption table.
+- **Collaboration & Immutability:** `causal_roots` (`wakes_used <= max_wakes`), `wake_debounce_slots`, `whiteboard_posts` (`UNIQUE (project_id, seq)` + mandatory non-null source/object/watermark keys on `native_projection`), `whiteboard_cursors` (durable per-seat `[Guild]` cursor), immutable `whiteboard_artifacts` (`BEFORE UPDATE` abort trigger + SHA-256 hex check), and `cross_project_grants`.
+- **Four Strictly Separated Ledgers:** `account_quotas`, `usage_samples` (deduplicated by `(seat_id, harness_turn_id, child_key, source_frame_id)` with explicit `delta | cumulative_watermark`), `session_context_metrics` (fenced by `(daemon_epoch, conn_gen)`), and strictly append-only `reward_events` (`BEFORE UPDATE` / `BEFORE DELETE` abort triggers) backing `model_career_view` (ordered by integer `created_at_ms`).
 
 ---
 
 ## 8. Engineering & Coding-Style Standards
 
-1. **Strict Modularization & Small Cohesive Files:** Keep every module focused on a single concern (e.g., `runtime.rs` only for 5-axis runtime, `causal.rs` only for anti-wake-storm budgets). Avoid monolithic "god files".
-2. **Single Source of Truth for Types:** All Rust DTOs live in `agc-core` (or `agc-drivers` for driver wire abstractions); all TypeScript DTOs live in `@agc/shared-types`. Any schema change MUST update both Rust, TypeScript, and this document in the same commit.
-3. **Zero Duplication:** Share `ToolHandler`, `CommandCatalog`, and `DaemonHandle` logic across Desktop IPC, Local IPC, and Remote Companion endpoints.
-4. **Fail-Closed Security Defaults:** Untrusted workspace profile by default; `manual` approval mode by default; Remote Companion `disabled` by default; `world_look` screenshots `off` by default; unrecognized CLI schema drift enters read-only/refused mode.
-5. **Strict Compiler Hygiene:**
-   - Rust: zero warnings on `cargo check --workspace` (and `cargo clippy --workspace` as modules grow). Never use `.unwrap()` in daemon/driver runtime paths; propagate typed `CoreError` / `DriverError`.
-   - TypeScript: `strict: true` and `noUncheckedIndexedAccess: true` across all packages; zero `any` in contracts; `pnpm -r typecheck` must pass with zero errors.
-6. **No Dirty Repo Side Effects:** Never write `SKILL.md` or `.worktrees/` into a user's managed repository. All daemon artifacts, caches, and worktrees live under `~/.agent-connect/`.
+1. **Strict Modularization & Isolation:** Small, single-responsibility modules; zero cross-layer leakage.
+2. **Single Source of Truth for Types:** Update `agc-core`, `@agc/shared-types`, golden JSON tests, and `docs/contracts.md` in lockstep.
+3. **Secret Hygiene:** Wrap nonces/tokens/env secrets in `RedactedSecret` (custom `Debug` emits `[REDACTED]`); never persist raw secret answers or expose internal host paths (`blob_path`, `repo_path`) to remote clients.
+4. **Fail-Closed Defaults:** Untrusted workspace profile, `manual` approvals, `disabled` Companion transport, explicit `ServiceUnavailable`/`NotFound` errors instead of fabricated empty results.
+5. **Strict Compiler & Test Hygiene:** Zero warnings on `cargo check --workspace`, passing `cargo test --workspace`, and zero errors on `pnpm -r typecheck`.

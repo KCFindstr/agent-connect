@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-invoke-command"
+description = "Enables the invoke_command command without any pre-configured scope."
+commands.allow = ["invoke_command"]
+
+[[permission]]
+identifier = "deny-invoke-command"
+description = "Denies the invoke_command command without any pre-configured scope."
+commands.deny = ["invoke_command"]

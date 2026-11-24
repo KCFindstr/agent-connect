@@ -1,4 +1,4 @@
-//! Four strictly separated measurement ledgers (§5.3, §8.2):
+//! Four strictly separated measurement ledgers (§5.3, §8.2, P1-11):
 //! 1. Provider Quota Ledger (`account_quotas`)
 //! 2. Usage & Cost Ledger (`usage_samples`)
 //! 3. Context Fill State (`session_context_metrics`)
@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::HarnessKind;
-use crate::ids::SeatId;
+use crate::ids::{ConnGen, DaemonEpoch, SeatId};
 
 /// Honesty / confidence level for provider account quota readings (§5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -18,6 +18,16 @@ pub enum QuotaConfidence {
     Estimated,
     Stale,
     Unavailable,
+}
+
+/// Explicit accounting semantics for deduplicating usage observations (P1-11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageAccountingMode {
+    /// Incremental turn/step delta deduplicated by `(seat_id, harness_turn_id, child_key, source_frame_id)`.
+    Delta,
+    /// Monotonic session/turn cumulative watermark (replaces prior lower watermark for same turn/child).
+    CumulativeWatermark,
 }
 
 /// Ledger 1: Provider Account Quota record (`account_quotas`).
@@ -35,7 +45,7 @@ pub struct AccountQuotaRecord {
     pub confidence: QuotaConfidence,
 }
 
-/// Ledger 2: Deduplicated Usage & Cost sample (`usage_samples`).
+/// Ledger 2: Deduplicated Usage & Cost sample (`usage_samples`, P1-11 & P1-14).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSample {
@@ -45,24 +55,31 @@ pub struct UsageSample {
     pub model_slug: String,
     pub harness_turn_id: String,
     pub child_id: Option<String>,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    /// Canonical non-null child key (`""` for root turn, explicit child ID for subagents).
+    pub child_key: String,
+    /// Unique vendor frame/event ID or monotonic watermark preventing replay double-counts.
+    pub source_frame_id: String,
+    pub accounting_mode: UsageAccountingMode,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
     pub estimated_cost_usd: Option<f64>,
     pub is_cumulative: bool,
     pub observed_at: DateTime<Utc>,
 }
 
-/// Ledger 3: Live Session Context Window Fill State (`session_context_metrics`).
-/// Strictly separate from account-level quota!
+/// Ledger 3: Live Session Context Window Fill State (`session_context_metrics`, P1-11).
+/// Strictly separate from account-level quota and fenced by `(daemon_epoch, conn_gen)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionContextMetrics {
     pub seat_id: SeatId,
     pub harness_session_id: String,
-    pub context_tokens_used: u64,
-    pub context_window_limit: u64,
+    pub daemon_epoch: DaemonEpoch,
+    pub conn_gen: ConnGen,
+    pub context_tokens_used: i64,
+    pub context_window_limit: i64,
     pub fill_ratio: f64,
     pub updated_at: DateTime<Utc>,
 }
@@ -100,7 +117,7 @@ pub struct RewardEvent {
 pub struct ModelCareerView {
     pub canonical_model_family: String,
     pub coins_balance: i64,
-    pub total_rewards_count: u64,
+    pub total_rewards_count: i64,
     pub average_rating: Option<f64>,
     pub last_rewarded_at: Option<DateTime<Utc>>,
 }

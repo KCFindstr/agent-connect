@@ -1,4 +1,17 @@
-import type { IsoTimestamp, ProjectId, RejectionCode, RootCausalId, SeatId } from "./ids";
+import type {
+  DeliveryId,
+  IsoTimestamp,
+  ProjectId,
+  RejectionCode,
+  RootCausalId,
+  SeatId,
+} from "./ids";
+
+export interface CausalBranchContext {
+  rootId: RootCausalId;
+  parentDeliveryId: DeliveryId | null;
+  branchAncestors: SeatId[];
+}
 
 export interface CausalChainBudget {
   rootId: RootCausalId;
@@ -11,6 +24,13 @@ export interface CausalChainBudget {
 export type WakeDecision =
   | { kind: "allow_wake" }
   | { kind: "degrade_to_passive"; code: RejectionCode; reason: string };
+
+export interface WakeReservation {
+  rootId: RootCausalId;
+  targetSeatId: SeatId;
+  wakeSequence: number;
+  coalesceUntil: IsoTimestamp;
+}
 
 export interface DebouncePolicy {
   windowSeconds: number;

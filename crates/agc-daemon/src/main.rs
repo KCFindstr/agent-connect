@@ -12,8 +12,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(
         daemon_epoch = handle.daemon_epoch(),
         ipc = %handle.config().ipc_endpoint.display_path(),
-        "agc-daemon initialized"
+        "agc-daemon running; awaiting shutdown signal"
     );
 
+    tokio::signal::ctrl_c().await?;
+    tracing::info!("shutdown signal received; draining agc-daemon cleanly");
+    handle.graceful_shutdown().await?;
     Ok(())
 }

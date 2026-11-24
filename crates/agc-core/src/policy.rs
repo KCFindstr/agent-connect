@@ -1,8 +1,69 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ApprovalId, ConnGen, DaemonEpoch, DeviceId, ProjectId, SeatId};
-use crate::runtime::ApprovalChoice;
+use crate::commands::PromptInputEnvelope;
+use crate::domain::{ApprovalMode, DispatchTarget};
+use crate::ids::{
+    ApprovalId, ClientRequestId, ConnGen, ConnectionId, DaemonEpoch, DeviceId, OperationId,
+    PrincipalId, ProjectId, RootCausalId, SeatId,
+};
+use crate::runtime::{ApprovalChoice, ApprovalRiskClass, PendingRequestResolution};
+
+/// Authenticated caller principal established server-side (never trusted from request body, P0-1 & P0-4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum Principal {
+    Desktop,
+    RemoteDevice {
+        device_id: DeviceId,
+        scopes: Vec<String>,
+    },
+    SeatMcp {
+        seat_id: SeatId,
+        connection_id: ConnectionId,
+    },
+    LocalUser {
+        peer_pid: u32,
+    },
+}
+
+impl Principal {
+    /// Stable principal identifier used for per-principal `clientRequestId` deduplication.
+    pub fn canonical_id(&self) -> PrincipalId {
+        match self {
+            Self::Desktop => "desktop".to_string(),
+            Self::RemoteDevice { device_id, .. } => format!("device:{device_id}"),
+            Self::SeatMcp { seat_id, .. } => format!("seat:{seat_id}"),
+            Self::LocalUser { peer_pid } => format!("local-user:{peer_pid}"),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::RemoteDevice { .. })
+    }
+}
+
+/// Unified durable operation admission request shared by Desktop IPC and Companion HTTP (P0-1, P2-2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationAdmissionRequest {
+    pub client_request_id: ClientRequestId,
+    pub target: DispatchTarget,
+    pub input: PromptInputEnvelope,
+    /// Optional turn fence for steer operations (`STALE_EXPECTED_TURN` on mismatch).
+    pub expected_turn_id: Option<String>,
+}
+
+/// Unified idempotent acknowledgment returned only AFTER durable SQLite admission (P0-1, P2-2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationAdmissionAck {
+    pub accepted: bool,
+    pub deduplicated: bool,
+    pub operation_id: OperationId,
+    pub client_request_id: ClientRequestId,
+    pub root_causal_id: RootCausalId,
+}
 
 /// User-configurable Remote Companion approval policy (§10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -15,6 +76,24 @@ pub enum RemoteApprovalPolicy {
     AllowAll,
     /// Remote deny/interrupt/chat only; all approvals remain Desktop-Only + Standing Grants.
     ReadAndStopOnly,
+}
+
+impl RemoteApprovalPolicy {
+    /// Checks whether a remote approval choice is permitted for a given risk class.
+    pub fn permits_remote_choice(self, risk_class: ApprovalRiskClass, choice: ApprovalChoice) -> bool {
+        // Deny / reject / cancel are always allowed remotely (§10.2).
+        if matches!(
+            choice,
+            ApprovalChoice::RejectOnce | ApprovalChoice::RejectAlways | ApprovalChoice::Cancel
+        ) {
+            return true;
+        }
+        match self {
+            Self::ReadAndStopOnly => false,
+            Self::LowAndMediumOnly => matches!(risk_class, ApprovalRiskClass::Low | ApprovalRiskClass::Medium),
+            Self::AllowAll => true,
+        }
+    }
 }
 
 /// Transport mode for the Remote Companion server (disabled by default, §10.1).
@@ -34,6 +113,7 @@ pub enum CompanionTransportMode {
 pub struct CompanionAuthConfig {
     pub transport_mode: CompanionTransportMode,
     pub bind_address: Option<String>,
+    pub allowed_origin: Option<String>,
     pub password_configured: bool,
     pub webauthn_enabled: bool,
     pub cloudflare_access_aud: Option<String>,
@@ -54,13 +134,14 @@ pub struct DeviceGrant {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// Desktop time-bounded Standing Grant (§10.2).
+/// Desktop time-bounded Standing Grant bound to an exact canonical workspace path (P1-12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StandingGrant {
     pub grant_id: String,
     pub project_id: ProjectId,
     pub seat_id: Option<SeatId>,
+    pub canonical_workspace_path: String,
     pub command_pattern: String,
     pub worktree_scoped: bool,
     pub created_at: DateTime<Utc>,
@@ -68,33 +149,88 @@ pub struct StandingGrant {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// Cryptographic action-digest binding required for every remote approval decision (§10.2).
+/// Server-owned single-use challenge record stored by daemon on authorized full-action read (P1-12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ActionDigestBinding {
+pub struct RemoteApprovalChallenge {
+    pub challenge_token: String,
     pub approver_device_id: DeviceId,
     pub seat_id: SeatId,
+    pub connection_id: ConnectionId,
     pub daemon_epoch: DaemonEpoch,
     pub conn_gen: ConnGen,
-    pub session_id: Option<String>,
-    pub approval_request_id: ApprovalId,
+    pub approval_id: ApprovalId,
     pub canonical_action_digest: String,
-    pub cwd: Option<String>,
+    pub payload_byte_len: u32,
     pub expires_at: DateTime<Utc>,
 }
 
-/// Approval resolution request submitted by Desktop IPC or Remote Companion POST.
+/// Authorized full-action view returned to Companion before Approve activates (P1-12 & P1-13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalFullPayloadView {
+    pub approval_id: ApprovalId,
+    pub seat_id: SeatId,
+    pub connection_id: ConnectionId,
+    pub daemon_epoch: DaemonEpoch,
+    pub conn_gen: ConnGen,
+    pub title: String,
+    pub canonical_payload: String,
+    pub payload_byte_len: u32,
+    pub canonical_action_digest: String,
+    pub risk_class: ApprovalRiskClass,
+    pub expires_at: DateTime<Utc>,
+    /// Server-issued one-use token consumed atomically by `decide_approval` on remote calls.
+    pub remote_challenge_token: String,
+}
+
+/// Pending-request resolution submitted by Desktop IPC or Remote Companion POST (P0-3, P1-1, P1-12).
+/// Remote device identity and policy are derived strictly from the authenticated session,
+/// never trusted from client-supplied claims.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalDecisionRequest {
     pub approval_id: ApprovalId,
     pub seat_id: SeatId,
+    pub connection_id: ConnectionId,
     pub daemon_epoch: DaemonEpoch,
     pub conn_gen: ConnGen,
     pub choice: ApprovalChoice,
+    pub resolution: Option<PendingRequestResolution>,
     pub canonical_action_digest: String,
-    /// Must be true for long remote commands proving the user expanded full view (§10.2).
-    pub full_payload_acknowledged: bool,
-    pub client_request_id: String,
-    pub remote_binding: Option<ActionDigestBinding>,
+    /// Server-issued one-use token returned by full-payload read (required for remote approve).
+    pub remote_challenge_token: Option<String>,
+    pub client_request_id: ClientRequestId,
+}
+
+/// Typed Companion / Desktop control requests with explicit turn fencing & idempotency (P1-12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerTurnRequest {
+    pub client_request_id: ClientRequestId,
+    pub target: DispatchTarget,
+    pub expected_turn_id: String,
+    pub input_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterruptTurnRequest {
+    pub client_request_id: ClientRequestId,
+    pub target: DispatchTarget,
+    pub expected_turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSeatPausedRequest {
+    pub client_request_id: ClientRequestId,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSeatApprovalModeRequest {
+    pub client_request_id: ClientRequestId,
+    pub approval_mode: ApprovalMode,
 }

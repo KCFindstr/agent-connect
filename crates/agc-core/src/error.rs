@@ -19,8 +19,21 @@ pub enum RejectionCode {
     UntrustedWorkspace,
     WriterLeaseHeld,
     InvalidStateTransition,
+    InvalidInput,
+    IdempotencyConflict,
+    Unauthorized,
+    Forbidden,
+    ServiceUnavailable,
     NotFound,
     Conflict,
+}
+
+/// Safe wire-serialized rejection payload shared across Tauri IPC and Companion HTTP (P2-2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreRejection {
+    pub code: RejectionCode,
+    pub message: String,
 }
 
 /// Core error type for domain, storage, and state-machine invariants.
@@ -43,6 +56,40 @@ pub enum CoreError {
 
     #[error("not found: {0}")]
     NotFound(String),
+}
+
+impl CoreError {
+    pub fn rejected(code: RejectionCode, message: impl Into<String>) -> Self {
+        Self::Rejected {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn to_wire_rejection(&self) -> CoreRejection {
+        match self {
+            Self::Rejected { code, message } => CoreRejection {
+                code: *code,
+                message: message.clone(),
+            },
+            Self::InvalidTransition(message) => CoreRejection {
+                code: RejectionCode::InvalidStateTransition,
+                message: message.clone(),
+            },
+            Self::NotFound(message) => CoreRejection {
+                code: RejectionCode::NotFound,
+                message: message.clone(),
+            },
+            Self::Storage(message) => CoreRejection {
+                code: RejectionCode::ServiceUnavailable,
+                message: message.clone(),
+            },
+            Self::Serialization(err) => CoreRejection {
+                code: RejectionCode::InvalidInput,
+                message: err.to_string(),
+            },
+        }
+    }
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

@@ -1,7 +1,8 @@
-//! OS system tray lifecycle (§10.2):
+//! OS system tray lifecycle (§10.2, P1-17):
 //! - Closing the main window hides to tray keeping active seats & Companion alive.
-//! - Explicit Quit drains sessions cleanly before exiting.
+//! - Explicit Quit drains the daemon cleanly (`graceful_shutdown()`) before exiting.
 
+use agc_daemon::DaemonHandle;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager};
@@ -22,7 +23,12 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                app.exit(0);
+                let app_handle = app.clone();
+                let daemon = app.state::<DaemonHandle>().inner().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = daemon.graceful_shutdown().await;
+                    app_handle.exit(0);
+                });
             }
             _ => {}
         });

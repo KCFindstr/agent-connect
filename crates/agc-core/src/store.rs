@@ -1,15 +1,29 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
+use crate::causal::{CausalBranchContext, WakeDecision, WakeReservation};
 use crate::domain::{ProjectPod, SeatInstance, TownObject, TownTile};
 use crate::error::CoreResult;
-use crate::ids::{ConnGen, DaemonEpoch, ProjectId, SeatId};
+use crate::ids::{
+    ConnGen, ConnectionId, DaemonEpoch, GrantId, OperationId, PolicyRevision, ProjectId, SeatId,
+    TaskId,
+};
 use crate::ledgers::{
     AccountQuotaRecord, ModelCareerView, RewardEvent, SessionContextMetrics, UsageSample,
 };
-use crate::runtime::{ApprovalRecord, OperationRecord, SeatRuntimeSnapshot};
-use crate::whiteboard::{OutboxDelivery, WhiteboardArtifact, WhiteboardPost, WhiteboardTask};
+use crate::policy::{
+    ApprovalDecisionRequest, OperationAdmissionAck, OperationAdmissionRequest, Principal,
+};
+use crate::runtime::{
+    ApprovalDecisionState, ApprovalRecord, ApprovalRiskClass, OperationState, SeatRuntimeSnapshot,
+    ThreadScope,
+};
+use crate::whiteboard::{
+    GuildBoardDeltaPage, OutboxDelivery, WhiteboardArtifact, WhiteboardPost, WhiteboardTask,
+    WhiteboardTaskStatus,
+};
 
 /// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3).
 pub const SCHEMA_VERSION: u32 = 1;
@@ -31,21 +45,38 @@ pub const MIGRATIONS: &[SchemaMigration] = &[SchemaMigration {
     sql: MIGRATION_0001_INIT_SQL,
 }];
 
-/// Append-only normalized agent event envelope (`agent_events`).
+/// Unsequenced event payload supplied to the single SQLite writer task (P0-1).
+/// `seq` is strictly allocated by SQLite `AUTOINCREMENT` on commit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentEventRecord {
-    pub seq: i64,
+pub struct AgentEventInput {
     pub seat_id: SeatId,
+    pub connection_id: ConnectionId,
     pub daemon_epoch: DaemonEpoch,
     pub conn_gen: ConnGen,
     pub turn_id: Option<String>,
     pub normalized_kind: String,
-    pub payload: serde_json::Value,
+    /// Secret-redacted structured payload object.
+    pub payload: Map<String, Value>,
     pub created_at: DateTime<Utc>,
 }
 
-/// Complete serializable Campus state snapshot delivered to Desktop & Companion UIs.
+/// Committed append-only agent event envelope carrying writer-assigned `seq` (P0-1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommittedAgentEvent {
+    pub seq: i64,
+    pub seat_id: SeatId,
+    pub connection_id: ConnectionId,
+    pub daemon_epoch: DaemonEpoch,
+    pub conn_gen: ConnGen,
+    pub turn_id: Option<String>,
+    pub normalized_kind: String,
+    pub payload: Map<String, Value>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Complete serializable Desktop Campus snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CampusSnapshot {
@@ -59,19 +90,99 @@ pub struct CampusSnapshot {
     pub generated_at: DateTime<Utc>,
 }
 
-/// Authoritative Event Log, Operation, Approval, and Outbox storage contract (§5.3).
-#[async_trait]
-pub trait EventStore: Send + Sync {
-    async fn current_daemon_epoch(&self) -> CoreResult<DaemonEpoch>;
-    async fn bump_daemon_epoch(&self) -> CoreResult<DaemonEpoch>;
-    async fn append_event(&self, event: &AgentEventRecord) -> CoreResult<i64>;
-    async fn upsert_operation(&self, op: &OperationRecord) -> CoreResult<()>;
-    async fn upsert_approval(&self, approval: &ApprovalRecord) -> CoreResult<()>;
-    async fn expire_approvals_before_epoch(&self, epoch: DaemonEpoch) -> CoreResult<u64>;
-    async fn enqueue_outbox(&self, delivery: &OutboxDelivery) -> CoreResult<()>;
+/// Scope-filtered Companion summary of a pending approval (omits full `canonical_payload` & host paths, P1-13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionPendingApprovalSummary {
+    pub approval_id: String,
+    pub seat_id: SeatId,
+    pub connection_id: ConnectionId,
+    pub daemon_epoch: DaemonEpoch,
+    pub conn_gen: ConnGen,
+    pub title: String,
+    pub payload_byte_len: u32,
+    pub canonical_action_digest: String,
+    pub risk_class: ApprovalRiskClass,
+    pub decision_state: ApprovalDecisionState,
+    pub expires_at: DateTime<Utc>,
 }
 
-/// Storage contract for the 4 strictly separated measurement ledgers (§5.3).
+/// Scope-filtered Companion Project Pod view (omits host filesystem `repoPath`, P1-13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionProjectSummary {
+    pub id: ProjectId,
+    pub name: String,
+    pub accent_color: String,
+    pub shape_glyph: String,
+    pub collaboration_mode: crate::domain::CollaborationMode,
+    pub coordinator_seat_id: Option<SeatId>,
+    pub policy_revision: PolicyRevision,
+}
+
+/// Scope-filtered Remote Companion snapshot omitting host paths & raw approval payloads (P1-13).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionCampusSnapshot {
+    pub daemon_epoch: DaemonEpoch,
+    pub projects: Vec<CompanionProjectSummary>,
+    pub seats: Vec<SeatInstance>,
+    pub pending_approvals: Vec<CompanionPendingApprovalSummary>,
+    pub generated_at: DateTime<Utc>,
+}
+
+/// Authoritative transactional Event Log, Operation, Approval, and Outbox contract (P0-1..P0-3).
+#[async_trait]
+pub trait EventStore: Send + Sync {
+    /// Opens WAL database, verifies pragmas/schema version, runs pre-migration backup, and persists fresh epoch.
+    async fn open_and_advance_epoch(&self) -> CoreResult<DaemonEpoch>;
+
+    async fn current_daemon_epoch(&self) -> CoreResult<DaemonEpoch>;
+
+    /// Atomically validates target, deduplicates `(principal, client_request_id)` by request digest,
+    /// allocates/reuses `root_causal_id`, and persists the queued operation + event in ONE transaction.
+    async fn admit_operation(
+        &self,
+        principal: &Principal,
+        request: &OperationAdmissionRequest,
+        request_digest: &str,
+    ) -> CoreResult<OperationAdmissionAck>;
+
+    /// Atomically validates `OperationState::validate_transition`, fences `(connection_id, conn_gen)`,
+    /// and enforces unique live slot per `(seat_id, target_thread)`.
+    async fn transition_operation(
+        &self,
+        op_id: &OperationId,
+        expected_state: OperationState,
+        next_state: OperationState,
+        target_thread: &ThreadScope,
+        harness_turn_id: Option<&str>,
+    ) -> CoreResult<()>;
+
+    /// Persists a connection-scoped pending approval/question request.
+    async fn record_pending_approval(&self, approval: &ApprovalRecord) -> CoreResult<()>;
+
+    /// Atomic pending-state CAS verifying full fence, expiry, canonical digest, allowed choice,
+    /// and optional one-use remote challenge consumption.
+    async fn decide_pending_approval(
+        &self,
+        principal: &Principal,
+        decision: &ApprovalDecisionRequest,
+    ) -> CoreResult<ApprovalRecord>;
+
+    async fn expire_approvals_before_epoch(&self, epoch: DaemonEpoch) -> CoreResult<u64>;
+
+    /// Atomically commits redacted events (allocating `seq`) and transactional outbox deliveries
+    /// with causal root budget reservation in a single SQLite writer transaction.
+    async fn commit_events_and_outbox(
+        &self,
+        events: &[AgentEventInput],
+        outbox: &[OutboxDelivery],
+        branch: Option<&CausalBranchContext>,
+    ) -> CoreResult<(Vec<CommittedAgentEvent>, Vec<(WakeDecision, Option<WakeReservation>)>)>;
+}
+
+/// Storage contract for the 4 strictly separated measurement ledgers (§5.3, P1-11).
 #[async_trait]
 pub trait LedgerStore: Send + Sync {
     async fn upsert_account_quota(&self, record: &AccountQuotaRecord) -> CoreResult<()>;
@@ -82,20 +193,52 @@ pub trait LedgerStore: Send + Sync {
     async fn list_model_careers(&self) -> CoreResult<Vec<ModelCareerView>>;
 }
 
-/// Storage contract for Project Pod Whiteboards & Campus Snapshots.
+/// Storage contract for Project Pod Whiteboards, Grants & Campus Snapshots (P1-8).
 #[async_trait]
 pub trait WorldStore: Send + Sync {
     async fn load_campus_snapshot(&self) -> CoreResult<CampusSnapshot>;
-    async fn list_whiteboard_posts(
+    async fn load_companion_snapshot(&self, device_id: &str) -> CoreResult<CompanionCampusSnapshot>;
+
+    /// Strictly `[Guild]`-only bounded delta read advancing the seat's durable cursor (`board_read()`).
+    async fn read_guild_board_deltas(
         &self,
         project_id: &ProjectId,
-        after_seq: i64,
-        guild_only: bool,
+        seat_id: &SeatId,
+        limit: u32,
+    ) -> CoreResult<GuildBoardDeltaPage>;
+
+    /// Strictly read-only UI projection of native vendor feeds (NEVER exposed to MCP `board_read()`).
+    async fn list_native_projection_posts(
+        &self,
+        project_id: &ProjectId,
         limit: u32,
     ) -> CoreResult<Vec<WhiteboardPost>>;
+
     async fn list_whiteboard_tasks(&self, project_id: &ProjectId) -> CoreResult<Vec<WhiteboardTask>>;
+
+    /// Optimistically locked task claim/status transition enforcing agent `REVIEW` cap (P1-8).
+    async fn transition_whiteboard_task(
+        &self,
+        principal: &Principal,
+        task_id: &TaskId,
+        expected_version: i64,
+        next_status: WhiteboardTaskStatus,
+        claim_seat_id: Option<&SeatId>,
+    ) -> CoreResult<WhiteboardTask>;
+
     async fn list_whiteboard_artifacts(
         &self,
         project_id: &ProjectId,
     ) -> CoreResult<Vec<WhiteboardArtifact>>;
+
+    /// Atomic single-use cross-project grant consumption bound to exact actor/action/digest/policy (P1-8).
+    async fn consume_cross_project_grant(
+        &self,
+        grant_id: &GrantId,
+        from_seat_id: &SeatId,
+        to_seat_id: &SeatId,
+        action: &str,
+        payload_digest: &str,
+        policy_revision: PolicyRevision,
+    ) -> CoreResult<()>;
 }

@@ -1,0 +1,24 @@
+{
+  "description": "M0 Contract Lab golden serialization fixtures verifying Rust <-> TypeScript tagged-union wire casing (P0-7, P1-15).",
+  "authStateRateLimited": {
+    "kind": "rate_limited",
+    "bucket": "five_hour",
+    "resetAt": "2026-11-24T15:00:00Z"
+  },
+  "commandInvokeDispatched": {
+    "kind": "dispatched",
+    "operationId": "op-123"
+  },
+  "companionWsHello": {
+    "kind": "hello",
+    "daemonEpoch": 7
+  },
+  "nativeRequestIdInt": {
+    "kind": "int",
+    "value": 42
+  },
+  "nativeRequestIdStr": {
+    "kind": "str",
+    "value": "req-uuid-1"
+  }
+}

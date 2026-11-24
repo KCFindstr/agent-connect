@@ -1,9 +1,24 @@
 {
   "$schema": "https://schema.tauri.app/config/2/capability",
   "identifier": "default",
-  "description": "Narrow privileged capability set strictly scoped to the main desktop window (excluded from isolated preview WebViews).",
+  "description": "Explicit minimal capability set strictly scoped to the main desktop window (zero permissions for isolated preview-* WebViews, P0-6).",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "allow-get-campus-snapshot",
+    "allow-get-seat-runtime",
+    "allow-list-commands",
+    "allow-complete-command",
+    "allow-invoke-command",
+    "allow-admit-operation",
+    "allow-submit-prompt",
+    "allow-decide-approval",
+    "allow-set-seat-approval-mode",
+    "allow-set-pod-collaboration-mode",
+    "allow-open-preview-webview",
+    "allow-close-preview-webview"
   ]
 }

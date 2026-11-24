@@ -19,12 +19,22 @@ export interface WhiteboardPost {
   channel: WhiteboardChannel;
   sourceInstanceId: string | null;
   nativeObjectId: string | null;
+  nativeWatermark?: string | null;
   authorSeatId: SeatId | null;
   authorLabel: string;
   contentMd: string;
   mentionSeatIds: SeatId[];
   rootCausalId: RootCausalId | null;
   createdAt: IsoTimestamp;
+}
+
+export interface GuildBoardDeltaPage {
+  projectId: ProjectId;
+  seatId: SeatId;
+  previousCursorSeq: number;
+  nextCursorSeq: number;
+  truncatedSummary: string | null;
+  posts: WhiteboardPost[];
 }
 
 export type WhiteboardTaskStatus =
@@ -46,6 +56,14 @@ export interface WhiteboardTask {
   updatedAt: IsoTimestamp;
 }
 
+export type ArtifactProvenance =
+  | { kind: "repository"; branch: string; commitSha: string; relPath: string }
+  | { kind: "generated"; producer: string; relPath: string };
+
+/**
+ * Public immutable SHA-256 content-addressed artifact metadata (P1-9).
+ * Omits internal host `blobPath` — clients fetch content via authorized `artifactId`.
+ */
 export interface WhiteboardArtifact {
   artifactId: ArtifactId;
   projectId: ProjectId;
@@ -53,10 +71,10 @@ export interface WhiteboardArtifact {
   sha256: string;
   byteSize: number;
   mimeType: string;
+  provenance?: ArtifactProvenance;
   sourceBranch: string | null;
   sourceCommitSha: string | null;
   sourceRelPath: string;
-  blobPath: string;
   pinnedBySeatId: SeatId | null;
   createdAt: IsoTimestamp;
 }
@@ -74,6 +92,7 @@ export interface OutboxDelivery {
   idempotencyKey: string;
   rootId: RootCausalId;
   parentDeliveryId: DeliveryId | null;
+  branchAncestors?: SeatId[];
   fromSeatId: SeatId;
   toSeatId: SeatId;
   effectKind: MessageMode;

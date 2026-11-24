@@ -31,6 +31,7 @@ pub fn run() {
             ipc_commands::list_commands,
             ipc_commands::complete_command,
             ipc_commands::invoke_command,
+            ipc_commands::admit_operation,
             ipc_commands::submit_prompt,
             ipc_commands::decide_approval,
             ipc_commands::set_seat_approval_mode,

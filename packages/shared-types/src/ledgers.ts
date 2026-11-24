@@ -1,8 +1,8 @@
 import type { HarnessKind } from "./domain";
-import type { IsoTimestamp, SeatId } from "./ids";
+import type { ConnGen, DaemonEpoch, IsoTimestamp, SeatId } from "./ids";
 
 /**
- * Four strictly separated measurement ledgers (§5.3, §8.2).
+ * Four strictly separated measurement ledgers (§5.3, §8.2, P1-11).
  */
 
 export type QuotaConfidence =
@@ -10,6 +10,8 @@ export type QuotaConfidence =
   | "estimated"
   | "stale"
   | "unavailable";
+
+export type UsageAccountingMode = "delta" | "cumulative_watermark";
 
 /** Ledger 1: Provider Account Quota record. */
 export interface AccountQuotaRecord {
@@ -31,6 +33,9 @@ export interface UsageSample {
   modelSlug: string;
   harnessTurnId: string;
   childId: string | null;
+  childKey?: string;
+  sourceFrameId?: string;
+  accountingMode?: UsageAccountingMode;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -40,10 +45,12 @@ export interface UsageSample {
   observedAt: IsoTimestamp;
 }
 
-/** Ledger 3: Live Session Context Window Fill State. */
+/** Ledger 3: Live Session Context Window Fill State (fenced by epoch/connGen). */
 export interface SessionContextMetrics {
   seatId: SeatId;
   harnessSessionId: string;
+  daemonEpoch?: DaemonEpoch;
+  connGen?: ConnGen;
   contextTokensUsed: number;
   contextWindowLimit: number;
   fillRatio: number;

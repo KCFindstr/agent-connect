@@ -1,21 +1,42 @@
+use agc_core::runtime::SessionFence;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::manifest::{DriverManifest, SchemaCompatibility};
-use crate::protocol::{DriverEvent, DriverLaunchConfig, DriverRequest, DriverResult};
+use crate::protocol::{
+    DriverLaunchRequest, DriverRequest, DriverResult, FencedDriverEvent,
+    ProcessTreeTerminationProof, SessionReleaseReceipt, VerifiedLaunchPlan,
+};
 
-/// Unbounded or bounded async receiver of normalized events from a live driver session.
-pub type DriverEventStream = mpsc::Receiver<DriverEvent>;
+/// Guaranteed control-plane channel (approvals, session bindings, turn ack/start/terminal)
+/// separated from best-effort coalesced streaming deltas (P1-2).
+pub struct DriverEventChannels {
+    pub control: mpsc::Receiver<FencedDriverEvent>,
+    pub deltas: mpsc::Receiver<FencedDriverEvent>,
+}
 
-/// Live handle to one running harness session bound to `(daemon_epoch, conn_gen)`.
+/// Live handle to one running harness session bound to an immutable `SessionFence` (P0-2).
 #[async_trait]
 pub trait DriverSession: Send + Sync {
-    async fn send(&self, request: DriverRequest) -> DriverResult<()>;
-    async fn kill_process_tree(&self) -> DriverResult<()>;
+    /// Returns the immutable connection fence owned by this session.
+    fn fence(&self) -> &SessionFence;
+
+    /// Sends a request ONLY if `expected_fence` matches this session's immutable fence.
+    async fn send_fenced(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+    ) -> DriverResult<()>;
+
+    /// Gracefully releases structured ownership at a terminal boundary for `PtyOnly` handoff (P1-6).
+    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt>;
+
+    /// Terminates and OS-verifies death of the entire child process tree (Job Object / cgroup, P0-2).
+    async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof>;
 }
 
 /// Core adapter trait implemented by every harness (`CodexDriver`, `ClaudeCodeDriver`,
-/// `GenericAcpDriver`, `ByokApiDriver`, and M0 fake/chaos drivers).
+/// `GenericAcpDriver`, `ByokApiDriver`, and M0 deterministic fake/chaos drivers).
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
     /// Static versioned manifest describing executable candidates and capabilities.
@@ -24,9 +45,15 @@ pub trait AgentDriver: Send + Sync {
     /// Inspects the installed binary & schema version without starting a turn.
     async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility>;
 
-    /// Spawns and binds a new isolated harness session over raw stdio pipes / REST.
+    /// Validates compatibility, trust hash, resume tuple, and executable identity before launch (P1-4).
+    async fn prepare_launch(
+        &self,
+        request: DriverLaunchRequest,
+    ) -> DriverResult<VerifiedLaunchPlan>;
+
+    /// Spawns and binds a new isolated harness session strictly from a `VerifiedLaunchPlan`.
     async fn spawn_session(
         &self,
-        config: DriverLaunchConfig,
-    ) -> DriverResult<(Box<dyn DriverSession>, DriverEventStream)>;
+        plan: VerifiedLaunchPlan,
+    ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)>;
 }

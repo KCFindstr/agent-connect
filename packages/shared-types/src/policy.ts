@@ -1,13 +1,38 @@
+import type { PromptInputEnvelope } from "./commands";
+import type { ApprovalMode, DispatchTarget } from "./domain";
 import type {
   ApprovalId,
+  ClientRequestId,
   ConnGen,
+  ConnectionId,
   DaemonEpoch,
   DeviceId,
   IsoTimestamp,
+  OperationId,
   ProjectId,
+  RootCausalId,
   SeatId,
 } from "./ids";
-import type { ApprovalChoice } from "./runtime";
+import type {
+  ApprovalChoice,
+  ApprovalRiskClass,
+  PendingRequestResolution,
+} from "./runtime";
+
+export interface OperationAdmissionRequest {
+  clientRequestId: ClientRequestId;
+  target: DispatchTarget;
+  input: PromptInputEnvelope;
+  expectedTurnId: string | null;
+}
+
+export interface OperationAdmissionAck {
+  accepted: boolean;
+  deduplicated: boolean;
+  operationId: OperationId;
+  clientRequestId: ClientRequestId;
+  rootCausalId: RootCausalId;
+}
 
 export type RemoteApprovalPolicy =
   | "low_and_medium_only"
@@ -23,6 +48,7 @@ export type CompanionTransportMode =
 export interface CompanionAuthConfig {
   transportMode: CompanionTransportMode;
   bindAddress: string | null;
+  allowedOrigin?: string | null;
   passwordConfigured: boolean;
   webauthnEnabled: boolean;
   cloudflareAccessAud: string | null;
@@ -44,6 +70,7 @@ export interface StandingGrant {
   grantId: string;
   projectId: ProjectId;
   seatId: SeatId | null;
+  canonicalWorkspacePath?: string;
   commandPattern: string;
   worktreeScoped: boolean;
   createdAt: IsoTimestamp;
@@ -51,26 +78,59 @@ export interface StandingGrant {
   revokedAt: IsoTimestamp | null;
 }
 
-export interface ActionDigestBinding {
-  approverDeviceId: DeviceId;
+/** Authorized full-action view returned to Companion before Approve activates (P1-12). */
+export interface ApprovalFullPayloadView {
+  approvalId: ApprovalId;
   seatId: SeatId;
+  connectionId: ConnectionId;
   daemonEpoch: DaemonEpoch;
   connGen: ConnGen;
-  sessionId: string | null;
-  approvalRequestId: ApprovalId;
+  title: string;
+  canonicalPayload: string;
+  payloadByteLen: number;
   canonicalActionDigest: string;
-  cwd: string | null;
+  riskClass: ApprovalRiskClass;
   expiresAt: IsoTimestamp;
+  remoteChallengeToken: string;
 }
 
+/**
+ * Pending-request resolution request (P0-3, P1-1, P1-12).
+ * Remote device identity and policy are derived strictly from the authenticated session,
+ * using the server-issued one-use `remoteChallengeToken` rather than client-claimed bindings.
+ */
 export interface ApprovalDecisionRequest {
   approvalId: ApprovalId;
   seatId: SeatId;
+  connectionId: ConnectionId;
   daemonEpoch: DaemonEpoch;
   connGen: ConnGen;
   choice: ApprovalChoice;
+  resolution?: PendingRequestResolution | null;
   canonicalActionDigest: string;
-  fullPayloadAcknowledged: boolean;
-  clientRequestId: string;
-  remoteBinding: ActionDigestBinding | null;
+  remoteChallengeToken: string | null;
+  clientRequestId: ClientRequestId;
+}
+
+export interface SteerTurnRequest {
+  clientRequestId: ClientRequestId;
+  target: DispatchTarget;
+  expectedTurnId: string;
+  inputText: string;
+}
+
+export interface InterruptTurnRequest {
+  clientRequestId: ClientRequestId;
+  target: DispatchTarget;
+  expectedTurnId: string | null;
+}
+
+export interface SetSeatPausedRequest {
+  clientRequestId: ClientRequestId;
+  paused: boolean;
+}
+
+export interface SetSeatApprovalModeRequest {
+  clientRequestId: ClientRequestId;
+  approvalMode: ApprovalMode;
 }
