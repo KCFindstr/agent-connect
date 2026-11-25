@@ -9,12 +9,12 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 62,
-    "totalBytes": 1571736,
+    "totalWebpCount": 76,
+    "totalBytes": 2324422,
     "countsByCategory": {
       "characters": 38,
       "tiles": 5,
-      "furniture": 10,
+      "furniture": 24,
       "portraits": 3,
       "icons": 6
     }
@@ -330,10 +330,10 @@
       {
         "id": "rug_pod",
         "file": "tiles/rug_pod.webp",
-        "width": 437,
-        "height": 236,
-        "bytes": 23788,
-        "sha256": "b283f466d9103208"
+        "width": 512,
+        "height": 256,
+        "bytes": 43358,
+        "sha256": "906762ab1ff3e556"
       },
       {
         "id": "tile_stone",
@@ -372,34 +372,98 @@
       {
         "id": "browser_bay",
         "file": "furniture/browser_bay.webp",
-        "width": 488,
-        "height": 502,
-        "bytes": 54668,
-        "sha256": "e6f8c1e23475636b"
+        "width": 486,
+        "height": 509,
+        "bytes": 67550,
+        "sha256": "338d8c191a4cf326"
+      },
+      {
+        "id": "browser_bay_nw",
+        "file": "furniture/browser_bay_nw.webp",
+        "width": 486,
+        "height": 479,
+        "bytes": 59062,
+        "sha256": "6d7c1b89165fc8b1"
+      },
+      {
+        "id": "browser_bay_se",
+        "file": "furniture/browser_bay_se.webp",
+        "width": 486,
+        "height": 509,
+        "bytes": 67550,
+        "sha256": "338d8c191a4cf326"
       },
       {
         "id": "chair_back",
         "file": "furniture/chair_back.webp",
-        "width": 313,
-        "height": 352,
-        "bytes": 24318,
-        "sha256": "da534729a165ac0f"
+        "width": 248,
+        "height": 296,
+        "bytes": 27046,
+        "sha256": "7cc480472ca97b14"
+      },
+      {
+        "id": "chair_back_se",
+        "file": "furniture/chair_back_se.webp",
+        "width": 248,
+        "height": 296,
+        "bytes": 27046,
+        "sha256": "7cc480472ca97b14"
+      },
+      {
+        "id": "chair_front_nw",
+        "file": "furniture/chair_front_nw.webp",
+        "width": 226,
+        "height": 331,
+        "bytes": 29426,
+        "sha256": "bc1c9a0677b579ed"
       },
       {
         "id": "desk_front",
         "file": "furniture/desk_front.webp",
-        "width": 468,
-        "height": 442,
-        "bytes": 46948,
-        "sha256": "3daae85385fe247c"
+        "width": 472,
+        "height": 441,
+        "bytes": 65838,
+        "sha256": "6cc68a532e08a0f3"
+      },
+      {
+        "id": "desk_front_nw",
+        "file": "furniture/desk_front_nw.webp",
+        "width": 472,
+        "height": 486,
+        "bytes": 57988,
+        "sha256": "f079f015092aa74f"
+      },
+      {
+        "id": "desk_front_se",
+        "file": "furniture/desk_front_se.webp",
+        "width": 472,
+        "height": 441,
+        "bytes": 65838,
+        "sha256": "6cc68a532e08a0f3"
       },
       {
         "id": "drawing_corner",
         "file": "furniture/drawing_corner.webp",
-        "width": 284,
-        "height": 512,
-        "bytes": 43066,
-        "sha256": "b8d7a97230007e7d"
+        "width": 263,
+        "height": 504,
+        "bytes": 42660,
+        "sha256": "4b5dccf548ade903"
+      },
+      {
+        "id": "drawing_corner_nw",
+        "file": "furniture/drawing_corner_nw.webp",
+        "width": 274,
+        "height": 504,
+        "bytes": 48418,
+        "sha256": "b198ef6f50349fa5"
+      },
+      {
+        "id": "drawing_corner_se",
+        "file": "furniture/drawing_corner_se.webp",
+        "width": 263,
+        "height": 504,
+        "bytes": 42660,
+        "sha256": "4b5dccf548ade903"
       },
       {
         "id": "prop_cafe",
@@ -428,26 +492,74 @@
       {
         "id": "quest_bell",
         "file": "furniture/quest_bell.webp",
-        "width": 325,
-        "height": 477,
-        "bytes": 33612,
-        "sha256": "2399908f3cd611a9"
+        "width": 334,
+        "height": 476,
+        "bytes": 54150,
+        "sha256": "11de32822262fb2b"
+      },
+      {
+        "id": "quest_bell_nw",
+        "file": "furniture/quest_bell_nw.webp",
+        "width": 338,
+        "height": 476,
+        "bytes": 55474,
+        "sha256": "f3318a838ca9ced8"
+      },
+      {
+        "id": "quest_bell_se",
+        "file": "furniture/quest_bell_se.webp",
+        "width": 334,
+        "height": 476,
+        "bytes": 54150,
+        "sha256": "11de32822262fb2b"
       },
       {
         "id": "research_nook",
         "file": "furniture/research_nook.webp",
-        "width": 276,
+        "width": 229,
         "height": 512,
-        "bytes": 43140,
-        "sha256": "1ca5bd28c76e0301"
+        "bytes": 43026,
+        "sha256": "92299993b58a1673"
+      },
+      {
+        "id": "research_nook_nw",
+        "file": "furniture/research_nook_nw.webp",
+        "width": 238,
+        "height": 512,
+        "bytes": 33090,
+        "sha256": "4b16afad33d3cafb"
+      },
+      {
+        "id": "research_nook_se",
+        "file": "furniture/research_nook_se.webp",
+        "width": 229,
+        "height": 512,
+        "bytes": 43026,
+        "sha256": "92299993b58a1673"
       },
       {
         "id": "whiteboard",
         "file": "furniture/whiteboard.webp",
-        "width": 372,
-        "height": 469,
-        "bytes": 40530,
-        "sha256": "77aa1ff278837260"
+        "width": 325,
+        "height": 468,
+        "bytes": 47380,
+        "sha256": "e356869230861fc8"
+      },
+      {
+        "id": "whiteboard_nw",
+        "file": "furniture/whiteboard_nw.webp",
+        "width": 320,
+        "height": 468,
+        "bytes": 40640,
+        "sha256": "ade37b46e00501ab"
+      },
+      {
+        "id": "whiteboard_se",
+        "file": "furniture/whiteboard_se.webp",
+        "width": 325,
+        "height": 468,
+        "bytes": 47380,
+        "sha256": "e356869230861fc8"
       }
     ],
     "portraits": [
