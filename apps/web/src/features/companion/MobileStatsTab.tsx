@@ -1,0 +1,115 @@
+/**
+ * Pocket stats: one summary card per ledger (never summed across ledgers), quick appearance controls,
+ * the Companion lock, and shortcuts into the full Treasury and Settings.
+ */
+import { LockKeyhole, Settings, Trophy } from "lucide-react";
+import type { ReactElement, ReactNode } from "react";
+import { useMemo } from "react";
+
+import { useReducedMotion } from "../../hooks";
+import { useI18n } from "../../i18n";
+import type { StatsTab } from "../../stores";
+import { guildCoins, useGuildStore, useUiStore } from "../../stores";
+import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
+import { formatUsd, useFormatters } from "../shared/format";
+import { familyName, providerName } from "../stats/ledgerMeta";
+import { dedupeUsage, usageTotals } from "../stats/usageMath";
+
+function LedgerCard({ title, tab, children }: { title: string; tab: StatsTab; children: ReactNode }): ReactElement {
+  const { t } = useI18n();
+  return (
+    <button type="button" onClick={() => useUiStore.getState().setStatsOpen(true, tab)} aria-label={`${title} — ${t("pocket.openLedger")}`} className="flex min-w-0 flex-col gap-1.5 rounded-2xl border-2 border-gold/50 bg-parchment-elevated p-3 text-left active:scale-[0.98]">
+      <span className="text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">{title}</span>
+      {children}
+    </button>
+  );
+}
+
+export function MobileStatsTab(): ReactElement {
+  const { t, locale, setLocale } = useI18n();
+  const { compact } = useFormatters();
+  const reducedMotion = useReducedMotion();
+  const ledgers = useGuildStore((state) => state.ledgers);
+  const lightingMood = useUiStore((state) => state.lightingMood);
+  const ui = useUiStore.getState;
+  const totals = useMemo(() => usageTotals(dedupeUsage(ledgers?.usageSamples ?? [])), [ledgers]);
+  const hottestQuota = useMemo(() => [...(ledgers?.accountQuotas ?? [])].filter((record) => record.utilization !== null).sort((a, b) => (b.utilization ?? 0) - (a.utilization ?? 0))[0] ?? null, [ledgers]);
+  const fullestContext = useMemo(() => [...(ledgers?.sessionContexts ?? [])].sort((a, b) => b.fillRatio - a.fillRatio)[0] ?? null, [ledgers]);
+  const topCareer = useMemo(() => [...(ledgers?.modelCareers ?? [])].sort((a, b) => b.coinsBalance - a.coinsBalance)[0] ?? null, [ledgers]);
+  const seatName = useGuildStore((state) => state.snapshot?.seats.find((seat) => seat.seatId === fullestContext?.seatId)?.displayName ?? null);
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="grid grid-cols-2 gap-2">
+        <LedgerCard title={t("ledgers.accountQuota")} tab="quotas">
+          {hottestQuota ? (
+            <GuildGaugeBar size="sm" value={hottestQuota.utilization} label={`${providerName(hottestQuota.provider)} ${hottestQuota.limitBucket}`} />
+          ) : (
+            <span className="text-[12px] text-ink-muted">{t("gauge.noData")}</span>
+          )}
+        </LedgerCard>
+        <LedgerCard title={t("ledgers.usageCost")} tab="usage">
+          <span className="pcr-display pcr-tabular text-[18px] text-ink">{compact(totals.input + totals.output)}</span>
+          <span className="text-[11.5px] text-ink-muted">{formatUsd(locale, totals.costUsd)}</span>
+        </LedgerCard>
+        <LedgerCard title={t("ledgers.sessionContext")} tab="context">
+          {fullestContext ? (
+            <GuildGaugeBar size="sm" value={fullestContext.contextTokensUsed} max={Math.max(fullestContext.contextWindowLimit, 1)} label={seatName ?? fullestContext.seatId} tone="lavender" />
+          ) : (
+            <span className="text-[12px] text-ink-muted">{t("gauge.noData")}</span>
+          )}
+        </LedgerCard>
+        <LedgerCard title={t("ledgers.rewards")} tab="careers">
+          <span className="inline-flex items-center gap-1 text-[18px] font-extrabold text-ink">
+            <GuildAssetIcon name="coin" size={18} />
+            <span className="pcr-tabular">{compact(guildCoins(ledgers))}</span>
+          </span>
+          <span className="truncate text-[11.5px] text-ink-muted">{topCareer ? t("pocket.topFamily", { family: familyName(topCareer.canonicalModelFamily) }) : "—"}</span>
+        </LedgerCard>
+      </div>
+      <GuildButton variant="gold" leadingIcon={<Trophy />} block onClick={() => ui().setStatsOpen(true)}>
+        {t("hud.openTreasury")}
+      </GuildButton>
+      <GuildPanel variant="vellum" padding="sm" flourishes={false} title={t("settings.section.appearance")} headingLevel={3} bodyClassName="flex flex-col gap-3">
+        <div role="radiogroup" aria-label={t("settings.lightingMood")} className="grid grid-cols-3 gap-1.5">
+          {LIGHTING_MOODS.map((mood) => (
+            <button
+              key={mood}
+              type="button"
+              role="radio"
+              aria-checked={mood === lightingMood}
+              onClick={() => ui().setLightingMood(mood)}
+              className={cx("min-h-11 rounded-xl border-2 px-1 text-[12px] font-extrabold", mood === lightingMood ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft")}
+            >
+              {t(`settings.lightingMood.${mood}`)}
+            </button>
+          ))}
+        </div>
+        <GuildToggle checked={reducedMotion} onChange={(reduce) => ui().setReduceMotionOverride(reduce)} label={t("settings.reduceMotion")} tone="sky" />
+        <div role="radiogroup" aria-label={t("settings.language")} className="grid grid-cols-2 gap-1.5">
+          {(["en", "zh-CN"] as const).map((candidate) => (
+            <button
+              key={candidate}
+              type="button"
+              role="radio"
+              lang={candidate}
+              aria-checked={candidate === locale}
+              onClick={() => setLocale(candidate)}
+              className={cx("min-h-11 rounded-xl border-2 text-[13px] font-extrabold", candidate === locale ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft")}
+            >
+              {t(`settings.language.${candidate}`)}
+            </button>
+          ))}
+        </div>
+      </GuildPanel>
+      <div className="grid grid-cols-2 gap-2">
+        <GuildButton variant="wood" leadingIcon={<LockKeyhole />} onClick={() => ui().setCompanionLockPreview(true)}>
+          {t("pocket.lockNow")}
+        </GuildButton>
+        <GuildButton variant="ghost" leadingIcon={<Settings />} onClick={() => ui().setSettingsOpen(true)}>
+          {t("hud.openSettings")}
+        </GuildButton>
+      </div>
+    </div>
+  );
+}

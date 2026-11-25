@@ -1,0 +1,216 @@
+/**
+ * Remote Companion HTTP primitives.
+ *
+ * Trust boundary (P0-04):
+ *   · The backend origin is never taken from a URL parameter or from storage. Production Companion
+ *     is pinned to this page's own origin, and only when that origin is `https:`.
+ *   · Every request is same-origin, refuses redirects (`redirect: "error"`), and re-asserts the final
+ *     response origin, so a 3xx can never move credentials or approval data elsewhere.
+ *   · The per-session `X-AGC-CSRF` token lives in module memory only — never `sessionStorage` or
+ *     `localStorage`. A reload therefore drops write authority until the device re-authenticates.
+ *   · `401` clears that memory and notifies listeners so the UI returns to the lock screen.
+ *
+ * The `DaemonClient` built on top lives in `companionClient.ts`.
+ */
+import type { CompanionHttpContract, EnrollDeviceRequest, RejectionCode } from "@agc/shared-types";
+
+import { DaemonClientError, isCoreRejection, toDaemonClientError } from "./errors";
+import type { Guard } from "./wireGuards";
+import { isCompanionHealth, isCompanionSnapshot, isEnrollResponse } from "./wireGuards";
+
+/** Header verified by `CompanionAuthService::verify_mutation_origin_and_csrf` (`x-agc-csrf`). */
+export const COMPANION_CSRF_HEADER = "X-AGC-CSRF";
+const PROBE_TIMEOUT_MS = 1200;
+
+export type HttpMethod = "GET" | "POST";
+
+// ── Session-bound memory (never persisted) ──────────────────────────────────
+
+let csrfToken: string | null = null;
+const unauthorizedListeners = new Set<() => void>();
+
+/** True while this page holds the per-session CSRF token needed for mutations. */
+export function hasCompanionWriteKey(): boolean {
+  return csrfToken !== null;
+}
+
+/** Forget the in-memory session material (lock, revocation, `401`). */
+export function clearCompanionSession(): void {
+  csrfToken = null;
+}
+
+/** Notified whenever the daemon rejects this session (`401`) or the write key is missing. */
+export function onCompanionUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
+function signalUnauthorized(): void {
+  clearCompanionSession();
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener();
+    } catch (error) {
+      console.error("[companion] unauthorized listener failed", error);
+    }
+  }
+}
+
+// ── Origin pinning ──────────────────────────────────────────────────────────
+
+/**
+ * The only origin production Companion may talk to: this page's own origin, and only over HTTPS.
+ * Loopback dev HTTP servers (`http://127.0.0.1:*`) are never treated as a production Companion.
+ */
+export function pinnedCompanionOrigin(): string | null {
+  if (typeof window === "undefined") return null;
+  const { protocol, origin } = window.location;
+  if (protocol !== "https:" || !origin || origin === "null") return null;
+  return origin;
+}
+
+function requirePinnedOrigin(): string {
+  const origin = pinnedCompanionOrigin();
+  if (!origin) throw new DaemonClientError("FORBIDDEN", "Remote Companion requires this page to be served over HTTPS");
+  return origin;
+}
+
+/** Throws unless the final response URL is still on the pinned origin (defence in depth). */
+function assertSameOrigin(response: Response, origin: string): void {
+  if (response.redirected || response.type === "opaqueredirect") {
+    throw new DaemonClientError("FORBIDDEN", "Companion responses may not redirect");
+  }
+  if (!response.url) return;
+  let responseOrigin: string;
+  try {
+    responseOrigin = new URL(response.url).origin;
+  } catch {
+    throw new DaemonClientError("FORBIDDEN", "Companion response URL is malformed");
+  }
+  if (responseOrigin !== origin) throw new DaemonClientError("FORBIDDEN", "Companion response came from another origin");
+}
+
+export function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+const STATUS_CODES: Readonly<Record<number, RejectionCode>> = {
+  400: "INVALID_INPUT",
+  401: "UNAUTHORIZED",
+  403: "FORBIDDEN",
+  404: "NOT_FOUND",
+  409: "CONFLICT",
+};
+
+export interface CompanionResponse<T> {
+  status: number;
+  body: T;
+}
+
+export interface CompanionRequestOptions<T> {
+  method: HttpMethod;
+  path: string;
+  body?: unknown;
+  validate: Guard<T>;
+  /** Mutations need the in-memory CSRF token; enrollment is the one POST that creates it. */
+  needsCsrf?: boolean;
+  signal?: AbortSignal;
+}
+
+/** One same-origin, redirect-refusing JSON request with ingress validation. */
+export async function companionRequest<T>(options: CompanionRequestOptions<T>): Promise<CompanionResponse<T>> {
+  const origin = requirePinnedOrigin();
+  const needsCsrf = options.needsCsrf ?? options.method !== "GET";
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  if (needsCsrf) {
+    if (csrfToken === null) {
+      signalUnauthorized();
+      throw new DaemonClientError("UNAUTHORIZED", "This tab has no Companion write key — unlock again");
+    }
+    headers[COMPANION_CSRF_HEADER] = csrfToken;
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${origin}${options.path}`, {
+      method: options.method,
+      headers,
+      mode: "same-origin",
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      signal: options.signal,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    });
+  } catch (error) {
+    throw toDaemonClientError(error);
+  }
+  assertSameOrigin(response, origin);
+  const text = await response.text();
+  const parsed: unknown = text ? safeJson(text) : undefined;
+  if (response.status === 401) {
+    signalUnauthorized();
+    throw new DaemonClientError("UNAUTHORIZED", isCoreRejection(parsed) ? parsed.message : "Companion session expired or revoked");
+  }
+  if (!response.ok) {
+    if (isCoreRejection(parsed)) throw new DaemonClientError(parsed.code, parsed.message);
+    throw new DaemonClientError(STATUS_CODES[response.status] ?? "SERVICE_UNAVAILABLE", `HTTP ${response.status}`);
+  }
+  if (text && parsed === undefined) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Companion returned malformed JSON");
+  if (!options.validate(parsed)) {
+    throw new DaemonClientError("SERVICE_UNAVAILABLE", `Companion returned an unexpected ${options.method} ${options.path} body`);
+  }
+  return { status: response.status, body: parsed };
+}
+
+/** `GET /api/v1/health` on the pinned HTTPS origin with a short timeout; anything else is `false`. */
+export async function probeCompanion(): Promise<boolean> {
+  if (!pinnedCompanionOrigin()) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  try {
+    await companionRequest({ method: "GET", path: "/api/v1/health", validate: isCompanionHealth, needsCsrf: false, signal: controller.signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Server-side session check: `true` only when the daemon accepts this browser's HttpOnly session
+ * cookie *and* this page still holds the CSRF write key issued with it.
+ */
+export async function verifyCompanionSession(): Promise<boolean> {
+  if (!hasCompanionWriteKey()) return false;
+  try {
+    await companionRequest({ method: "GET", path: "/api/v1/snapshot", validate: isCompanionSnapshot, needsCsrf: false });
+    return hasCompanionWriteKey();
+  } catch {
+    return false;
+  }
+}
+
+type EnrollRoute = CompanionHttpContract["POST /api/v1/auth/enroll"];
+
+/** Pair this browser with the daemon; the returned CSRF token is kept in memory only. */
+export async function enrollCompanionDevice(request: EnrollDeviceRequest): Promise<EnrollRoute["response"]> {
+  const body: EnrollRoute["request"] = request;
+  const { body: response } = await companionRequest({
+    method: "POST",
+    path: "/api/v1/auth/enroll",
+    body,
+    validate: isEnrollResponse,
+    needsCsrf: false,
+  });
+  csrfToken = response.csrfToken;
+  return response;
+}

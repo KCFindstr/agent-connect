@@ -1,0 +1,104 @@
+/**
+ * Pocket chat: Seat / Subagent / Project-Talk thread switcher, shared timeline, IME-safe composer.
+ * Children are listed only when the snapshot carries them, and a child gets a composer only for the
+ * actions it explicitly offers (no relay fallback, no inferred handles). A summary-only transport says
+ * so instead of implying the squad has no subagents.
+ */
+import type { DispatchTarget } from "@agc/shared-types";
+import type { ReactElement } from "react";
+import { useMemo } from "react";
+
+import { useI18n } from "../../i18n";
+import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, useChatThread, useGuildStore } from "../../stores";
+import type { GuildSelectOption } from "../../ui";
+import { GuildSelect } from "../../ui";
+import { ComposerBar } from "../inspector/ComposerBar";
+import { ChatTimeline } from "../shared/ChatTimeline";
+import type { PocketChatTarget } from "./pocketStore";
+import { chatTargetKey, usePocketStore } from "./pocketStore";
+
+function parseTarget(value: string): PocketChatTarget | null {
+  const [kind, first, second] = value.split("|");
+  if (kind === "seat" && first) return { kind: "seat", seatId: first };
+  if (kind === "child" && first && second) return { kind: "child", seatId: first, childId: second };
+  if (kind === "pod" && first) return { kind: "pod", projectId: first };
+  return null;
+}
+
+function encodeTarget(target: PocketChatTarget): string {
+  if (target.kind === "seat") return `seat|${target.seatId}`;
+  if (target.kind === "child") return `child|${target.seatId}|${target.childId}`;
+  return `pod|${target.projectId}`;
+}
+
+export function MobileChatTab(): ReactElement {
+  const { t } = useI18n();
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const chosen = usePocketStore((state) => state.chatTarget);
+  const setChatTarget = usePocketStore((state) => state.setChatTarget);
+  const runtimeDetail = useGuildStore((state) => state.capabilities.runtimeDetail);
+  const seats = useMemo(() => liveSeats(snapshot), [snapshot]);
+
+  const options = useMemo<GuildSelectOption<string>[]>(() => {
+    const result: GuildSelectOption<string>[] = [];
+    for (const pod of snapshot?.projects ?? []) {
+      if (pod.orphanedAt !== null) continue;
+      result.push({ value: encodeTarget({ kind: "pod", projectId: pod.id }), label: `◆ ${pod.name} · ${t("roster.projectTalk")}` });
+      for (const seat of seats.filter((candidate) => candidate.projectId === pod.id)) {
+        result.push({ value: encodeTarget({ kind: "seat", seatId: seat.seatId }), label: `${seat.displayName} · ${t(`seat.role.${seat.seatRole}`)}` });
+        const runtime = snapshot?.runtimes.find((candidate) => candidate.seatId === seat.seatId);
+        for (const child of runtime?.subagents ?? []) {
+          result.push({ value: encodeTarget({ kind: "child", seatId: seat.seatId, childId: child.childId }), label: `   ↳ ${child.nickname} · ${child.roleLabel}` });
+        }
+      }
+    }
+    return result;
+  }, [snapshot, seats, t]);
+
+  const fallback = options[0] ? parseTarget(options[0].value) : null;
+  const target = chosen && options.some((option) => option.value === encodeTarget(chosen)) ? chosen : fallback;
+  const entries = useChatThread(target ? chatTargetKey(target) : null);
+
+  const composer = useMemo((): { dispatch: DispatchTarget | null; placeholder: string; commandSeatId: string | null } | null => {
+    if (!target) return null;
+    if (target.kind === "pod") {
+      const pod = findPod(snapshot, target.projectId);
+      return { dispatch: { kind: "project_talk", projectId: target.projectId }, placeholder: t("composer.placeholder.pod", { name: pod?.name ?? "" }), commandSeatId: null };
+    }
+    const seat = findSeat(snapshot, target.seatId);
+    const child = target.kind === "child" ? findSubagent(snapshot, target.seatId, target.childId) : null;
+    const dispatch = dispatchTargetFor(target.seatId, child);
+    const name = child?.nickname ?? seat?.displayName ?? "";
+    const placeholder =
+      dispatch === null
+        ? t("composer.noChildChat", { name })
+        : dispatch.kind === "subagent_direct"
+          ? t("composer.placeholder.direct", { name })
+          : dispatch.kind === "subagent_steer_via_lead"
+            ? t("composer.placeholder.relay", { name, lead: seat?.displayName ?? "" })
+            : t("composer.placeholder.seat", { name });
+    return { dispatch, placeholder, commandSeatId: child ? null : target.seatId };
+  }, [target, snapshot, t]);
+
+  if (!target || !composer) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("chat.empty")}</p>;
+
+  return (
+    <div className="flex min-h-full flex-col gap-3">
+      {runtimeDetail === "summary" ? <p className="text-[11.5px] text-ink-muted">{t("pocket.chatSummaryNote")}</p> : null}
+      <GuildSelect
+        label={t("pocket.thread")}
+        value={encodeTarget(target)}
+        options={options}
+        onChange={(value) => setChatTarget(parseTarget(value))}
+      />
+      <ChatTimeline entries={entries} className="flex-1" />
+      <div className="sticky bottom-0 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
+        {composer.dispatch ? (
+          <ComposerBar key={encodeTarget(target)} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />
+        ) : (
+          <p role="note" className="py-1 text-[12.5px] text-ink-soft">{composer.placeholder}</p>
+        )}
+      </div>
+    </div>
+  );
+}

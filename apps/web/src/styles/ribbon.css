@@ -1,0 +1,91 @@
+/* Curved swallowtail banner ribbon (GuildRibbonHeader). */
+@layer components {
+  .pcr-ribbon {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    min-height: 54px;
+    padding: 0.35rem 2.6rem 0.55rem;
+  }
+  .pcr-ribbon--center {
+    justify-content: center;
+    text-align: center;
+  }
+
+  .pcr-ribbon-band {
+    position: absolute;
+    z-index: -1;
+    inset: 0 18px;
+    width: calc(100% - 36px);
+    height: 100%;
+    overflow: visible;
+    filter: drop-shadow(0 3px 0 rgb(74 53 40 / 0.28));
+  }
+
+  .pcr-ribbon-tail {
+    position: absolute;
+    z-index: -2;
+    top: 14px;
+    width: 32px;
+    height: calc(100% - 6px);
+    filter: drop-shadow(0 2px 0 rgb(74 53 40 / 0.25));
+  }
+  .pcr-ribbon-tail--start {
+    left: 0;
+  }
+  .pcr-ribbon-tail--end {
+    right: 0;
+    transform: scaleX(-1);
+  }
+
+  .pcr-ribbon-emblem {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    margin-left: -1.4rem;
+    border-radius: 999px;
+    color: var(--color-ink);
+    background: radial-gradient(
+      circle at 35% 30%,
+      #fff8dc 0%,
+      var(--color-amber-hi) 38%,
+      var(--color-gold) 78%,
+      var(--color-gold-deep) 100%
+    );
+    border: 2px solid color-mix(in srgb, var(--color-gold-deep) 65%, var(--color-ink));
+    box-shadow:
+      inset 0 2px 0 rgb(255 255 255 / 0.65),
+      inset 0 -2px 0 rgb(166 114 40 / 0.45),
+      0 2px 0 rgb(74 53 40 / 0.35);
+  }
+
+  .pcr-ribbon-title {
+    /* Room for the cel outline so `truncate` doesn't clip it. */
+    padding: 1px 2px 3px;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: 1.1rem;
+    line-height: 1.15;
+    letter-spacing: 0.03em;
+  }
+  .pcr-ribbon-subtitle {
+    font-size: 0.75rem;
+    font-weight: 700;
+    line-height: 1.2;
+    color: color-mix(in srgb, var(--tone-on) 88%, var(--tone-hi));
+    text-shadow: 0 1px 0 var(--tone-outline);
+    opacity: 0.95;
+  }
+
+  .pcr-ribbon-actions {
+    margin-left: auto;
+    margin-right: -1.4rem;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+}

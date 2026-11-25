@@ -1,0 +1,91 @@
+/** Runs scripted turn steps against the sandbox world and streams events to subscribers. */
+import type { DerivedAnimationState, SeatId } from "@agc/shared-types";
+
+import type { SeatActivityHint } from "../../campus/types";
+import type { ClientEventEmitter } from "../emitter";
+import { patchRuntime } from "../snapshotPatch";
+import type { ChatEntry, ChatThreadKey } from "../types";
+import { nowIso } from "./constants";
+import type { TurnStep } from "./scriptedTurns";
+import { cloneOut, type DemoWorld } from "./world";
+
+type Timer = ReturnType<typeof setTimeout>;
+
+export class DemoScheduler {
+  private readonly timersBySeat = new Map<SeatId | "*", Set<Timer>>();
+
+  constructor(
+    private readonly world: DemoWorld,
+    private readonly emitter: ClientEventEmitter,
+  ) {}
+
+  emitSnapshot(): void {
+    this.world.snapshot = { ...this.world.snapshot, generatedAt: nowIso() };
+    this.emitter.emit({ kind: "snapshot", snapshot: cloneOut(this.world.snapshot) });
+  }
+
+  /** Insert or replace (same `id`) a chat entry. */
+  upsertChat(threadKey: ChatThreadKey, entry: ChatEntry): void {
+    const thread = this.world.chat[threadKey] ?? [];
+    const index = thread.findIndex((existing) => existing.id === entry.id);
+    this.world.chat[threadKey] = index >= 0 ? thread.map((existing, i) => (i === index ? entry : existing)) : [...thread, entry];
+    this.emitter.emit({ kind: "chat_upsert", threadKey, entry: cloneOut(entry) });
+  }
+
+  setHint(seatId: SeatId, hint: SeatActivityHint | null): void {
+    this.emitter.emit({ kind: "activity", seatId, hint });
+  }
+
+  setAnimation(seatId: SeatId, animation: DerivedAnimationState): void {
+    this.world.snapshot = patchRuntime(this.world.snapshot, seatId, (runtime) => {
+      const blocked = runtime.pendingApprovals.length > 0;
+      const finished = animation === "ready_hot" || animation === "idle_sleeping";
+      return {
+        ...runtime,
+        derivedAnimation: blocked ? "awaiting_approval" : animation,
+        activeOperation: finished && !blocked ? null : runtime.activeOperation,
+      };
+    });
+    this.emitSnapshot();
+  }
+
+  after(delayMs: number, task: () => void, seatId: SeatId | "*" = "*"): void {
+    const bucket = this.timersBySeat.get(seatId) ?? new Set<Timer>();
+    this.timersBySeat.set(seatId, bucket);
+    const timer = setTimeout(() => {
+      bucket.delete(timer);
+      task();
+    }, delayMs);
+    bucket.add(timer);
+  }
+
+  /** Schedule steps with cumulative delays; all timers are owned by `seatId` for interrupts. */
+  run(steps: readonly TurnStep[], seatId: SeatId, threadKey: ChatThreadKey): void {
+    let elapsed = 0;
+    for (const step of steps) {
+      elapsed += step.delayMs;
+      this.after(elapsed, () => this.applyStep(step, seatId, threadKey), seatId);
+    }
+  }
+
+  private applyStep(step: TurnStep, defaultSeatId: SeatId, defaultThread: ChatThreadKey): void {
+    const seatId = step.seatId ?? defaultSeatId;
+    for (const entry of step.entries ?? []) this.upsertChat(step.threadKey ?? defaultThread, entry);
+    if (step.hint !== undefined) this.setHint(seatId, step.hint);
+    if (step.animation) this.setAnimation(seatId, step.animation);
+    if (step.exchange) this.emitter.emit({ kind: "agent_exchange", ...step.exchange });
+    if (step.chime) this.emitter.emit({ kind: "chime", chime: step.chime });
+  }
+
+  /** Cancel every pending step for one seat (turn interrupt). */
+  cancelSeat(seatId: SeatId): void {
+    const bucket = this.timersBySeat.get(seatId);
+    bucket?.forEach((timer) => clearTimeout(timer));
+    bucket?.clear();
+  }
+
+  dispose(): void {
+    for (const bucket of this.timersBySeat.values()) bucket.forEach((timer) => clearTimeout(timer));
+    this.timersBySeat.clear();
+  }
+}

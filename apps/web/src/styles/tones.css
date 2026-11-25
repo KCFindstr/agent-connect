@@ -1,0 +1,74 @@
+/*
+ * Jewel tone scopes. Every tinted primitive (button, badge, ribbon, gauge,
+ * toast, tab, toggle, reward burst) reads these five variables, so a tone is
+ * defined exactly once:
+ *   --tone-hi / --tone / --tone-deep : glossy gradient stops
+ *   --tone-on                        : label colour drawn on the tone
+ *   --tone-outline                   : cel outline behind --tone-on text
+ */
+@layer components {
+  .pcr-tone-gold {
+    --tone-hi: var(--color-amber-hi);
+    --tone: var(--color-amber);
+    --tone-deep: var(--color-amber-deep);
+    --tone-on: #fffdf5;
+    --tone-outline: #8f5205;
+  }
+  .pcr-tone-sky {
+    --tone-hi: var(--color-sky-hi);
+    --tone: var(--color-sky);
+    --tone-deep: var(--color-sky-deep);
+    --tone-on: #ffffff;
+    --tone-outline: #1d5c96;
+  }
+  .pcr-tone-rose {
+    --tone-hi: var(--color-rose-hi);
+    --tone: var(--color-rose);
+    --tone-deep: var(--color-rose-deep);
+    --tone-on: #ffffff;
+    --tone-outline: #962f56;
+  }
+  .pcr-tone-mint {
+    --tone-hi: var(--color-mint-hi);
+    --tone: var(--color-mint);
+    --tone-deep: var(--color-mint-deep);
+    --tone-on: #ffffff;
+    --tone-outline: #1a6a45;
+  }
+  .pcr-tone-lavender {
+    --tone-hi: var(--color-lavender-hi);
+    --tone: var(--color-lavender);
+    --tone-deep: var(--color-lavender-deep);
+    --tone-on: #ffffff;
+    --tone-outline: #45339c;
+  }
+  .pcr-tone-wood {
+    --tone-hi: var(--color-oak-light);
+    --tone: var(--color-oak);
+    --tone-deep: var(--color-oak-deep);
+    --tone-on: var(--color-parchment-elevated);
+    --tone-outline: var(--color-ink);
+  }
+  .pcr-tone-neutral {
+    --tone-hi: var(--color-parchment-elevated);
+    --tone: var(--color-vellum);
+    --tone-deep: var(--color-gold);
+    --tone-on: var(--color-ink);
+    --tone-outline: transparent;
+  }
+
+  /* Anime cel outline for labels drawn on a jewel tone. */
+  .pcr-text-outline {
+    color: var(--tone-on);
+    text-shadow:
+      1px 0 0 var(--tone-outline),
+      -1px 0 0 var(--tone-outline),
+      0 1px 0 var(--tone-outline),
+      0 -1px 0 var(--tone-outline),
+      1px 1px 0 var(--tone-outline),
+      -1px 1px 0 var(--tone-outline),
+      1px -1px 0 var(--tone-outline),
+      -1px -1px 0 var(--tone-outline),
+      0 2px 0 var(--tone-outline);
+  }
+}

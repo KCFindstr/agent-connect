@@ -1,0 +1,66 @@
+/** Guildhouse Settings: Harnesses & Trust · Swarm & Budgets · Appearance & Audio · Remote Companion. */
+import { Palette, PlugZap, Smartphone, Waves } from "lucide-react";
+import type { ReactElement } from "react";
+import { useId } from "react";
+
+import { useI18n } from "../../i18n";
+import type { SettingsTab } from "../../stores";
+import { useUiStore } from "../../stores";
+import type { GuildTabItem } from "../../ui";
+import { GuildAssetIcon, GuildModal, GuildTabPanel, GuildTabs } from "../../ui";
+import { AppearanceAudioTab } from "./AppearanceAudioTab";
+import { HarnessesTrustTab } from "./HarnessesTrustTab";
+import { RemoteCompanionTab } from "./RemoteCompanionTab";
+import { SwarmBudgetsTab } from "./SwarmBudgetsTab";
+
+export function SettingsModal(): ReactElement {
+  const { t } = useI18n();
+  const idBase = useId();
+  const open = useUiStore((state) => state.settingsOpen);
+  const tab = useUiStore((state) => state.settingsTab);
+  const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
+
+  const tabs: GuildTabItem<SettingsTab>[] = [
+    { id: "harnesses", label: t("settings.tab.harnesses"), icon: <PlugZap size={14} /> },
+    { id: "swarm", label: t("settings.tab.swarm"), icon: <Waves size={14} /> },
+    { id: "appearance", label: t("settings.tab.appearance"), icon: <Palette size={14} /> },
+    { id: "companion", label: t("settings.tab.companion"), icon: <Smartphone size={14} /> },
+  ];
+
+  return (
+    <GuildModal
+      open={open}
+      onClose={() => setSettingsOpen(false)}
+      size="xl"
+      title={t("settings.title")}
+      subtitle={t("settings.subtitle")}
+      emblem={<GuildAssetIcon name="shield" size={30} />}
+      tone="sky"
+      bodyClassName="flex flex-col gap-3"
+    >
+      <GuildTabs
+        idBase={idBase}
+        items={tabs}
+        value={tab}
+        onChange={(next) => setSettingsOpen(true, next)}
+        variant="ribbon"
+        aria-label={t("settings.tabs")}
+        className="pcr-no-scrollbar flex-none overflow-x-auto"
+      />
+      <GuildTabPanel idBase={idBase} tabId="harnesses" active={tab === "harnesses"}>
+        <HarnessesTrustTab />
+      </GuildTabPanel>
+      <GuildTabPanel idBase={idBase} tabId="swarm" active={tab === "swarm"}>
+        <SwarmBudgetsTab />
+      </GuildTabPanel>
+      <GuildTabPanel idBase={idBase} tabId="appearance" active={tab === "appearance"}>
+        <AppearanceAudioTab />
+      </GuildTabPanel>
+      <GuildTabPanel idBase={idBase} tabId="companion" active={tab === "companion"}>
+        <RemoteCompanionTab />
+      </GuildTabPanel>
+    </GuildModal>
+  );
+}
+
+export default SettingsModal;

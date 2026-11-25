@@ -1,0 +1,585 @@
+/**
+ * Campus engine public types.
+ *
+ * Domain/runtime DTOs (`CampusSnapshot`, `TownObject`, `SeatRuntimeSnapshot`, …) come exclusively
+ * from `@agc/shared-types`; this module only declares scene I/O contracts and the typed shape of the
+ * art-pack JSON manifests (`manifest.json`, `rigs.json`, `furniture.json`).
+ */
+import type {
+  CampusSnapshot,
+  GridCoord,
+  ObjectId,
+  PresetId,
+  ProjectId,
+  SeatId,
+  StationKind,
+} from "@agc/shared-types";
+
+export type { LightingMood } from "../ui";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Geometry primitives
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface Vec2 {
+  x: number;
+  y: number;
+}
+
+/** Continuous (fractional) grid point; `GridCoord` is reserved for integer tiles. */
+export interface GridPoint {
+  gx: number;
+  gz: number;
+}
+
+export interface WorldRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Inclusive-exclusive integer tile bounds `[minGx, maxGx) × [minGz, maxGz)`. */
+export interface GridBounds {
+  minGx: number;
+  minGz: number;
+  maxGx: number;
+  maxGz: number;
+}
+
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// rigs.json
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type RigBone = "pelvis" | "torso" | "neck";
+export type RigView = "front" | "back";
+
+export interface RigPartSpec {
+  file: string;
+  /** Alternate texture used when facing left in Front-3/4 (Gemini heterochromia). */
+  leftFile: string | null;
+  width: number;
+  height: number;
+  parent: RigBone;
+  scale: number;
+  pivot: Vec2;
+  offset: Vec2;
+  farTint: boolean;
+  /** Hide the part when the walk blend weight exceeds this value (Claude's book). */
+  hideWhenWalkWeightGt: number | null;
+}
+
+export interface RigViewSpec {
+  zOrder: readonly string[];
+  parts: Readonly<Record<string, RigPartSpec>>;
+}
+
+export interface RigDragSpec {
+  file: string;
+  width: number;
+  height: number;
+  scale: number;
+  pivot: Vec2;
+  offsetY: number;
+}
+
+export interface IrisSpec {
+  color: string;
+  hueDeg: number;
+}
+
+export interface HeterochromiaSpec {
+  enabled: boolean;
+  swapHeadKeyWhenFacingLeft: boolean;
+  rightFacingHeadKey: string | null;
+  leftFacingHeadKey: string | null;
+  viewerLeftIris: IrisSpec | null;
+  viewerRightIris: IrisSpec | null;
+}
+
+export interface RigCharacterSpec {
+  id: string;
+  name: string;
+  family: string;
+  badge: string;
+  accentColor: string;
+  portrait: string;
+  headH: number;
+  legLen: number;
+  hipY: number;
+  torsoPivotY: number;
+  neckOffset: Vec2;
+  heterochromia: HeterochromiaSpec;
+  drag: RigDragSpec;
+  front: RigViewSpec;
+  back: RigViewSpec;
+}
+
+/** `[t, value]` keyframes over one normalized cycle. */
+export type CurveKeyframes = ReadonlyArray<readonly [number, number]>;
+
+export interface SpringSpec {
+  freqHz: number;
+  zeta: number;
+}
+
+export interface SeatedAdjustment {
+  legRotDeg: number;
+  legScaleY: number;
+  legShiftX: number;
+}
+
+export interface RigKinematics {
+  fixedSpringHz: number;
+  walkCurves: {
+    pyCurve: CurveKeyframes;
+    squashCurve: CurveKeyframes;
+    legCurveDeg: CurveKeyframes;
+  };
+  springs: {
+    hair: SpringSpec;
+    tail: SpringSpec;
+    wing: SpringSpec;
+  };
+  farLimbTint: {
+    rgba: string;
+    hex: string;
+    alpha: number;
+  };
+  scales: {
+    lead: number;
+    subagent: number;
+  };
+  seatedAdjustments: {
+    front: SeatedAdjustment;
+    back: SeatedAdjustment;
+  };
+}
+
+export interface RigManifest {
+  schemaVersion: string;
+  packId: string;
+  visualStyle: string;
+  kinematics: RigKinematics;
+  characters: Readonly<Record<string, RigCharacterSpec>>;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// furniture.json
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type LayerName = "floor" | "rug" | "wall" | "back" | "seat" | "character" | "front" | "bubble";
+export type LayerOrderMap = Readonly<Record<LayerName, number>>;
+
+export type RotationKey = "0" | "1" | "2" | "3";
+
+export interface FurnitureProjection {
+  kind: string;
+  tileWidthPx: number;
+  tileHeightPx: number;
+  depthSortKey: readonly string[];
+  layerOrder: LayerOrderMap;
+  proceduralShadow: {
+    enabled: boolean;
+    color: string;
+    alpha: number;
+  };
+}
+
+export interface TileAnchorOffset {
+  dx: number;
+  dz: number;
+}
+
+export interface VerticalStrip {
+  stripIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  tileAnchor: TileAnchorOffset;
+  depthBias: number;
+}
+
+export interface FootprintSpec {
+  w: number;
+  h: number;
+}
+
+export type TileKind = "floor" | "rug" | "wall";
+export type WallSide = "nw" | "ne";
+
+export interface TileSpec {
+  id: string;
+  name: string;
+  kind: TileKind;
+  side: WallSide | null;
+  file: string;
+  size: readonly [number, number];
+  footprint: FootprintSpec;
+  anchor: { px: number; py: number };
+  verticalStrips: readonly VerticalStrip[];
+}
+
+export interface FurnitureLayerSpec {
+  file: string;
+  width: number;
+  height: number;
+  verticalStrips: readonly VerticalStrip[];
+  pivot: { px: number; py: number };
+  offset: { dx: number; dy: number };
+  depthOffset: number;
+}
+
+export interface SeatAnchorSpec {
+  dx: number;
+  dz: number;
+  isBack: boolean;
+  facing: 1 | -1;
+}
+
+export interface SeatLayerSpec {
+  anchorByRotation: Readonly<Record<RotationKey, SeatAnchorSpec>>;
+  sitOffsetPx: { dx: number; dy: number };
+}
+
+export interface FurnitureItemSpec {
+  id: string;
+  name: string;
+  category: "station" | "prop";
+  /** Pack-local station label (`code`, `browser`, …) — not the shared-types `StationKind`. */
+  stationKind: string | null;
+  footprint: FootprintSpec;
+  footprintsByRotation: Readonly<Record<RotationKey, FootprintSpec>>;
+  layers: {
+    back: FurnitureLayerSpec | null;
+    seat: SeatLayerSpec | null;
+    front: FurnitureLayerSpec | null;
+  };
+  shadow: { rx: number; ry: number; offsetY: number };
+}
+
+export interface FurnitureManifest {
+  schemaVersion: string;
+  packId: string;
+  projection: FurnitureProjection;
+  tiles: Readonly<Record<string, TileSpec>>;
+  items: Readonly<Record<string, FurnitureItemSpec>>;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// manifest.json
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface PackAssetEntry {
+  id: string;
+  file: string;
+  width: number;
+  height: number;
+  bytes: number;
+  sha256: string;
+}
+
+export interface PackManifest {
+  schemaVersion: string;
+  packId: string;
+  name: string;
+  license: string;
+  style: string;
+  manifests: { rigs: string; furniture: string };
+  stats: {
+    totalWebpCount: number;
+    totalBytes: number;
+    countsByCategory: Readonly<Record<string, number>>;
+  };
+  assets: Readonly<Record<string, readonly PackAssetEntry[]>>;
+}
+
+export type ManifestName = "manifest" | "rigs" | "furniture";
+
+export interface AssetLoadReport {
+  texturesLoaded: number;
+  /** Pack-relative files that failed and were replaced by procedural art. */
+  textureFallbacks: readonly string[];
+  /** Manifests that failed to load/validate and were replaced by built-in defaults. */
+  manifestFallbacks: readonly ManifestName[];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Scene input
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SubagentRef {
+  parentSeatId: SeatId;
+  childId: string;
+}
+
+export interface CampusSelection {
+  seatId: SeatId | null;
+  objectId: ObjectId | null;
+  subagent: SubagentRef | null;
+}
+
+export const EMPTY_CAMPUS_SELECTION: CampusSelection = Object.freeze({
+  seatId: null,
+  objectId: null,
+  subagent: null,
+});
+
+/** Optional UI-supplied activity text for a seat's speech bubble (CJK safe). */
+export interface SeatActivityHint {
+  text: string;
+  toolLabel?: string | null;
+  /** Multi-line hover mini-preview (Browser/CUA bay, station output…). */
+  previewLines?: readonly string[];
+}
+
+export interface CampusSceneState {
+  snapshot: CampusSnapshot | null;
+  selection: CampusSelection;
+  activityHints: Readonly<Record<SeatId, SeatActivityHint>>;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Build mode
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface BuildPlacementDraft {
+  /** `furniture.json` item id (falls back to the station kind default). */
+  assetId: string;
+  stationKind: StationKind;
+  rot: number;
+  /** Set when relocating an existing object instead of placing a new one. */
+  movingObjectId: ObjectId | null;
+}
+
+export interface BuildModeState {
+  enabled: boolean;
+  draft: BuildPlacementDraft | null;
+}
+
+export type BuildBlockedReason = "occupied" | "out_of_bounds";
+
+export interface BuildPlacementPreview {
+  assetId: string;
+  stationKind: StationKind;
+  gx: number;
+  gz: number;
+  rot: number;
+  cells: readonly GridCoord[];
+  valid: boolean;
+  blockedReason: BuildBlockedReason | null;
+  /** Project Pod whose rug the placement snaps into (null = shared campus). */
+  snappedProjectId: ProjectId | null;
+  movingObjectId: ObjectId | null;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Inter-agent choreography
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type MentionOrigin =
+  | { kind: "seat"; seatId: SeatId }
+  /** Canvas-local CSS pixel position (e.g. the composer caret). */
+  | { kind: "screen"; x: number; y: number };
+
+export interface MentionSpotlightTarget {
+  seatId: SeatId;
+  origin: MentionOrigin | null;
+}
+
+export type AgentExchangeStyle = "peer_link" | "paper_airplane";
+
+export interface PaperAirplaneFlight {
+  id: string;
+  fromSeatId: SeatId;
+  toSeatId: SeatId;
+  style: AgentExchangeStyle;
+  distanceTiles: number;
+  durationS: number;
+  elapsedS: number;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Camera
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface CameraBookmark {
+  id: string;
+  label: string | null;
+  centerX: number;
+  centerY: number;
+  zoom: number;
+}
+
+export interface CameraViewState {
+  centerX: number;
+  centerY: number;
+  zoom: number;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
+export interface MinimapMarker {
+  id: string;
+  kind: "seat" | "object";
+  gx: number;
+  gz: number;
+  color: string;
+  selected: boolean;
+}
+
+export interface MinimapState {
+  gridBounds: GridBounds;
+  /** Visible viewport corners projected onto the floor plane (TL, TR, BR, BL). */
+  viewportCorners: readonly [GridPoint, GridPoint, GridPoint, GridPoint];
+  zoom: number;
+  markers: readonly MinimapMarker[];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Hit testing, drag & drop
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type CampusHitResult =
+  | { kind: "seat"; seatId: SeatId }
+  | { kind: "subagent"; parentSeatId: SeatId; childId: string }
+  | { kind: "object"; objectId: ObjectId }
+  | { kind: "pod_table"; projectId: ProjectId }
+  | { kind: "tile"; gx: number; gz: number };
+
+/** Payload dragged in from the bottom CrossPet dock. */
+export interface ExternalDragPayload {
+  seatId: SeatId | null;
+  presetId: PresetId | null;
+  /** `canonicalModelFamily` / model slug — resolved onto a rig family. */
+  family: string;
+  displayName: string;
+}
+
+export type CharacterDragSource =
+  | { kind: "campus"; seatId: SeatId }
+  | { kind: "dock"; payload: ExternalDragPayload };
+
+export type CampusDropTarget =
+  | { kind: "station"; objectId: ObjectId; compatible: boolean }
+  | { kind: "floor"; gx: number; gz: number }
+  | { kind: "none" };
+
+export interface CharacterDropResult {
+  source: CharacterDragSource;
+  target: CampusDropTarget;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DOM overlay projection
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type OverlayStateTone = "sleeping" | "ready" | "working" | "alert";
+
+interface OverlayItemBase {
+  /** Stable key; also the position-frame key. */
+  key: string;
+  seatId: SeatId;
+}
+
+export interface NameplateOverlayItem extends OverlayItemBase {
+  kind: "nameplate";
+  displayName: string;
+  isLead: boolean;
+  roleMonogram: string;
+  podShapeGlyph: string | null;
+  podAccentColor: string | null;
+  stateTone: OverlayStateTone;
+  selected: boolean;
+}
+
+export interface BubbleOverlayItem extends OverlayItemBase {
+  kind: "bubble";
+  text: string;
+  toolLabel: string | null;
+  stationKind: StationKind | null;
+  objectId: ObjectId | null;
+  previewLines: readonly string[];
+}
+
+export interface ApprovalSealOverlayItem extends OverlayItemBase {
+  kind: "approval_seal";
+  count: number;
+  displayName: string;
+}
+
+export interface EdgeArrowOverlayItem extends OverlayItemBase {
+  kind: "edge_arrow";
+  displayName: string;
+  family: string;
+}
+
+export interface SubagentBadgeOverlayItem extends OverlayItemBase {
+  kind: "subagent_badge";
+  childId: string;
+  nickname: string;
+  roleLabel: string;
+  pendingApprovalCount: number;
+  selected: boolean;
+}
+
+export type ProjectedOverlayItem =
+  | NameplateOverlayItem
+  | BubbleOverlayItem
+  | ApprovalSealOverlayItem
+  | EdgeArrowOverlayItem
+  | SubagentBadgeOverlayItem;
+
+export type OverlayItemKind = ProjectedOverlayItem["kind"];
+
+/** Per-frame CSS-pixel anchor for one overlay item (canvas-local). */
+export interface OverlayAnchor {
+  x: number;
+  y: number;
+  visible: boolean;
+  /** Edge-arrow pointing angle (radians, 0 = right). */
+  angleRad: number;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Callbacks & commands
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type RendererStatus = "booting" | "ready" | "context_lost" | "restoring" | "failed";
+
+export interface CampusActionCallbacks {
+  onSelectSeat?: (seatId: SeatId | null) => void;
+  onSelectObject?: (objectId: ObjectId | null) => void;
+  onSelectSubagent?: (parentSeatId: SeatId, childId: string) => void;
+  onOpenApprovals?: (seatId: SeatId) => void;
+  onInspectStation?: (objectId: ObjectId) => void;
+  onOpenProjectTalk?: (projectId: ProjectId) => void;
+  onCharacterDrop?: (drop: CharacterDropResult) => void;
+  onBuildPreviewChange?: (preview: BuildPlacementPreview | null) => void;
+  onBuildPlace?: (preview: BuildPlacementPreview) => void;
+  /** Build Mode: an existing object was clicked to be picked up / moved. */
+  onBuildPickUp?: (objectId: ObjectId) => void;
+  onBuildRotate?: () => void;
+  onBuildCancel?: () => void;
+  onHoverChange?: (hit: CampusHitResult | null) => void;
+  onCameraChange?: (view: CameraViewState) => void;
+  onAssetsReady?: (report: AssetLoadReport) => void;
+  onRendererStatusChange?: (status: RendererStatus) => void;
+}
+
+export type CampusEngineCommand =
+  | { kind: "focus_seat"; seatId: SeatId; rightInsetPx?: number }
+  | { kind: "focus_world_point"; wx: number; wy: number; rightInsetPx?: number }
+  | { kind: "zoom_by"; steps: number }
+  | { kind: "reset_camera" }
+  | { kind: "save_bookmark"; id: string; label?: string | null }
+  | { kind: "go_to_bookmark"; id: string }
+  | { kind: "launch_paper_airplane"; fromSeatId: SeatId; toSeatId: SeatId }
+  | { kind: "trigger_celebration"; seatId: SeatId }
+  | { kind: "set_mention_target"; target: MentionSpotlightTarget | null };

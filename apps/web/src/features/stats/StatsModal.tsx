@@ -1,0 +1,86 @@
+/**
+ * Guild Treasury & Analytics: the four strictly separated ledgers (§5.3, §8.2) in their own tabs —
+ * quotas, usage & cost, context fill, and careers & rewards are never summed into one number.
+ */
+import { RefreshCw } from "lucide-react";
+import type { ReactElement } from "react";
+import { useEffect, useId, useState } from "react";
+
+import { useI18n } from "../../i18n";
+import type { StatsTab } from "../../stores";
+import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
+import type { GuildTabItem } from "../../ui";
+import { GuildAssetIcon, GuildButton, GuildModal, GuildTabPanel, GuildTabs } from "../../ui";
+import { CareerRewardsLedgerTab } from "./CareerRewardsLedgerTab";
+import { ContextFillLedgerTab } from "./ContextFillLedgerTab";
+import { QuotasLedgerTab } from "./QuotasLedgerTab";
+import { UsageCostLedgerTab } from "./UsageCostLedgerTab";
+
+export function StatsModal(): ReactElement {
+  const { t } = useI18n();
+  const idBase = useId();
+  const open = useUiStore((state) => state.statsOpen);
+  const tab = useUiStore((state) => state.statsTab);
+  const setStatsOpen = useUiStore((state) => state.setStatsOpen);
+  const refreshLedgers = useGuildStore((state) => state.refreshLedgers);
+  const hasLedgers = useGuildStore((state) => state.ledgers !== null);
+  const coins = useGuildCoins();
+  const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    if (open) void refreshLedgers();
+  }, [open, refreshLedgers]);
+
+  const refresh = async (): Promise<void> => {
+    setRefreshing(true);
+    await refreshLedgers();
+    setRefreshing(false);
+  };
+
+  const tabs: GuildTabItem<StatsTab>[] = [
+    { id: "quotas", label: t("ledgers.accountQuota") },
+    { id: "usage", label: t("ledgers.usageCost") },
+    { id: "context", label: t("ledgers.sessionContext") },
+    { id: "careers", label: t("ledgers.rewards") },
+  ];
+
+  return (
+    <GuildModal
+      open={open}
+      onClose={() => setStatsOpen(false)}
+      size="xl"
+      title={t("stats.title")}
+      subtitle={t("stats.subtitle", { coins })}
+      emblem={<GuildAssetIcon name="coin" size={30} />}
+      bodyClassName="flex flex-col gap-3"
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <GuildTabs idBase={idBase} items={tabs} value={tab} onChange={(next) => setStatsOpen(true, next)} variant="ribbon" aria-label={t("stats.ledgers")} className="pcr-no-scrollbar min-w-0 flex-1 overflow-x-auto" />
+        <GuildButton size="sm" variant="ghost" leadingIcon={<RefreshCw />} loading={refreshing} onClick={() => void refresh()}>
+          {t("stats.refresh")}
+        </GuildButton>
+      </div>
+      <p className="text-[12px] text-ink-muted">{t(`stats.ledgerNote.${tab}`)}</p>
+      {hasLedgers ? (
+        <>
+          <GuildTabPanel idBase={idBase} tabId="quotas" active={tab === "quotas"}>
+            <QuotasLedgerTab />
+          </GuildTabPanel>
+          <GuildTabPanel idBase={idBase} tabId="usage" active={tab === "usage"}>
+            <UsageCostLedgerTab />
+          </GuildTabPanel>
+          <GuildTabPanel idBase={idBase} tabId="context" active={tab === "context"}>
+            <ContextFillLedgerTab />
+          </GuildTabPanel>
+          <GuildTabPanel idBase={idBase} tabId="careers" active={tab === "careers"}>
+            <CareerRewardsLedgerTab />
+          </GuildTabPanel>
+        </>
+      ) : (
+        <p className="py-10 text-center text-[13px] text-ink-muted">{t("common.loading")}</p>
+      )}
+    </GuildModal>
+  );
+}
+
+export default StatsModal;

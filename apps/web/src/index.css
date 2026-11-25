@@ -1,1 +1,99 @@
+/*
+ * Agent Connect: Re:Code — Sunlit Guildhouse design system entry.
+ *
+ * Token layer (`@theme`) lives here; component layers live in `./styles/*`.
+ * The default Tailwind palette is intentionally reset so every surface
+ * draws from the PCR-inspired parchment / gold / chestnut-ink / jewel tokens
+ * (and pure #000 never sneaks in).
+ */
 @import "tailwindcss";
+
+@import "./styles/moods.css";
+@import "./styles/base.css";
+@import "./styles/tones.css";
+@import "./styles/surfaces.css";
+@import "./styles/ribbon.css";
+@import "./styles/controls.css";
+@import "./styles/gauge.css";
+@import "./styles/portrait.css";
+@import "./styles/overlays.css";
+@import "./styles/rewards.css";
+@import "./styles/motion.css";
+
+@theme static {
+  /* ── Typography ─────────────────────────────────────────────── */
+  --font-sans: "Nunito", "M PLUS Rounded 1c", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-display: "M PLUS Rounded 1c", "Nunito", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas,
+    monospace;
+
+  /* ── Palette (PCR Sunlit Guildhouse) ────────────────────────── */
+  --color-*: initial;
+  --color-white: #ffffff;
+
+  --color-parchment-elevated: #fff9ee;
+  --color-parchment: #fff4de;
+  --color-vellum: #f5e6c8;
+
+  --color-gold-hi: #e2b76b;
+  --color-gold: #c99342;
+  --color-gold-deep: #a67228;
+
+  --color-ink: #4a3528;
+  --color-ink-soft: #6e523f;
+  --color-ink-muted: #9a7b63;
+
+  --color-oak-light: #a6754b;
+  --color-oak: #8b5e3c;
+  --color-oak-deep: #6b4428;
+
+  --color-sky-hi: #7ec4fa;
+  --color-sky: #4da8f0;
+  --color-sky-deep: #2b7cc4;
+
+  --color-rose-hi: #f89bbe;
+  --color-rose: #f06e9c;
+  --color-rose-deep: #c74775;
+
+  --color-mint-hi: #74dba9;
+  --color-mint: #45c48a;
+  --color-mint-deep: #289664;
+
+  --color-amber-hi: #ffd066;
+  --color-amber: #f5a623;
+  --color-amber-deep: #c97d0c;
+
+  --color-lavender-hi: #ae9dfa;
+  --color-lavender: #8b74f5;
+  --color-lavender-deep: #6650d4;
+
+  /* Model-family signature accents (Gemini / Claude / GPT). */
+  --color-family-gemini: #8b74f5;
+  --color-family-claude: #f08a4b;
+  --color-family-gpt: #5c7cfa;
+
+  /* Lantern-evening dusk backdrop. */
+  --color-dusk: #3a2a32;
+
+  /* ── Shape & depth ──────────────────────────────────────────── */
+  --radius-pcr: 18px;
+  --radius-pcr-sm: 12px;
+
+  --shadow-xs: 0 1px 2px rgb(74 53 40 / 0.12);
+  --shadow-sm: 0 2px 4px -1px rgb(74 53 40 / 0.18);
+  --shadow-md: 0 6px 14px -6px rgb(74 53 40 / 0.3);
+  --shadow-lg: 0 12px 26px -10px rgb(74 53 40 / 0.34);
+  --shadow-xl: 0 20px 40px -14px rgb(74 53 40 / 0.38);
+  --shadow-2xl: 0 28px 60px -18px rgb(74 53 40 / 0.45);
+
+  /* ── Motion ─────────────────────────────────────────────────── */
+  --ease-pcr-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-pcr-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --animate-pcr-float: pcr-float 3.6s ease-in-out infinite;
+  --animate-pcr-pulse-halo: pcr-pulse-halo 1.8s ease-in-out infinite;
+  --animate-pcr-modal-pop: pcr-modal-pop 420ms var(--ease-pcr-out) both;
+  --animate-pcr-drawer-slide: pcr-drawer-slide 380ms var(--ease-pcr-out) both;
+  --animate-pcr-reward-burst: pcr-reward-burst 2.4s var(--ease-pcr-out) both;
+  --animate-pcr-spin: pcr-spin 0.9s linear infinite;
+}

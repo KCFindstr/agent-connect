@@ -1,0 +1,117 @@
+import type { DerivedAnimationState, SeatRole } from "@agc/shared-types";
+import type { ReactElement } from "react";
+
+import { useI18n } from "../../i18n";
+import { familyAccentColor, portraitSrc, resolvePortraitFamily } from "../lib/assets";
+import { cssVars } from "../lib/cssVars";
+import { cx } from "../lib/cx";
+import { monogramOf } from "../lib/monogram";
+import { toneClass } from "../lib/tones";
+import { useImageFallback } from "../lib/useImageFallback";
+import { GuildAssetIcon } from "./GuildAssetIcon";
+
+export type PortraitShape = "circle" | "hex";
+export type PortraitSize = "xs" | "sm" | "md" | "lg" | "xl";
+
+const SIZE_PX: Readonly<Record<PortraitSize, number>> = {
+  xs: 40,
+  sm: 56,
+  md: 80,
+  lg: 112,
+  xl: 152,
+};
+
+export interface CharacterPortraitFrameProps {
+  /** `canonicalModelFamily` or model slug — resolved onto the art-pack portrait. */
+  family: string;
+  /** Seat display name (accessible label + fallback monogram). */
+  name: string;
+  seatRole?: SeatRole;
+  roleMonogram?: string | null;
+  animationState?: DerivedAnimationState | null;
+  shape?: PortraitShape;
+  size?: PortraitSize | number;
+  /** Tiny crown on lead seats (default on). */
+  showCrown?: boolean;
+  className?: string;
+}
+
+/**
+ * PCR portrait medallion: gold filigree ring for leads, silver-sky ring for workers,
+ * live state halo, role monogram badge, and a stylized fallback if the art fails.
+ */
+export function CharacterPortraitFrame({
+  family,
+  name,
+  seatRole = "worker",
+  roleMonogram,
+  animationState,
+  shape = "circle",
+  size = "md",
+  showCrown = true,
+  className,
+}: CharacterPortraitFrameProps): ReactElement {
+  const { t } = useI18n();
+  const portraitFamily = resolvePortraitFamily(family);
+  const src = portraitFamily ? portraitSrc(portraitFamily) : null;
+  const { failed, onError } = useImageFallback(src);
+  const px = typeof size === "number" ? size : SIZE_PX[size];
+  const isLead = seatRole === "lead";
+  const label = animationState
+    ? t("seat.portraitLabel", { name, state: t(`campus.state.${animationState}`) })
+    : name;
+
+  return (
+    <div
+      role="img"
+      aria-label={label}
+      data-state={animationState ?? undefined}
+      className={cx(
+        "pcr-portrait",
+        `pcr-portrait--${shape}`,
+        !isLead && "pcr-portrait--worker",
+        className,
+      )}
+      style={cssVars({
+        "--pf-size": `${px}px`,
+        "--pf-ring": `${Math.max(3, Math.round(px * 0.06))}px`,
+        "--pf-accent": familyAccentColor(portraitFamily),
+      })}
+    >
+      <span className="pcr-portrait-halo" />
+      <span className="pcr-portrait-layer pcr-portrait-edge" />
+      <span className="pcr-portrait-layer pcr-portrait-ring" />
+      <span className="pcr-portrait-layer pcr-portrait-bevel" />
+      <span className="pcr-portrait-layer pcr-portrait-well">
+        {src && !failed ? (
+          <img
+            src={src}
+            alt=""
+            draggable={false}
+            decoding="async"
+            onError={onError}
+            className="pcr-portrait-img"
+          />
+        ) : (
+          <span className="pcr-portrait-fallback">{monogramOf(name)}</span>
+        )}
+      </span>
+      {isLead && showCrown ? (
+        <GuildAssetIcon name="crown" size={Math.round(px * 0.36)} className="pcr-portrait-crown" />
+      ) : null}
+      {roleMonogram ? (
+        <span
+          className={cx("pcr-portrait-monogram pcr-text-outline", toneClass(isLead ? "gold" : "sky"))}
+        >
+          {roleMonogram}
+        </span>
+      ) : null}
+      {animationState === "awaiting_approval" ? (
+        <span className="pcr-portrait-bubble pcr-portrait-bubble--alert">!</span>
+      ) : null}
+      {animationState === "idle_sleeping" ? (
+        <span className="pcr-portrait-bubble pcr-portrait-bubble--sleep">z</span>
+      ) : null}
+    </div>
+  );
+}

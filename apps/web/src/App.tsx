@@ -1,23 +1,82 @@
-import { Sparkles } from "lucide-react";
-import { VERSION as PIXI_VERSION } from "pixi.js";
+/**
+ * Agent Connect: Re:Code — app shell. Hydrates the unified daemon client (Tauri → Companion → local
+ * sandbox) and switches layout by viewport:
+ *   · phone (<640px): the Guild Pocket Companion;
+ *   · tablet / desktop: the sunlit campus + edge HUD + Build dock + drawers (right slide-over on
+ *     desktop, bottom sheets on tablet).
+ * A live Companion stays behind the daemon-verified unlock gate until enrolled / resumed and drops back
+ * to it on `401` or revocation; on the desktop app and the sandbox the manual "preview" lock overlays.
+ * `?design` shows the Phase A design-system preview.
+ */
+import type { ReactElement, RefObject } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
-import { useCampusStore } from "./store/campusStore";
+import { GuildPlayground } from "./app/GuildPlayground";
+import { ModalLayer } from "./app/ModalLayer";
+import type { CampusCanvasHandle } from "./campus";
+import { CompanionUnlockGate, PocketCompanionShell } from "./features/companion";
+import type { CanvasActions } from "./features/palette";
+import { useCommandPaletteHotkey } from "./features/palette";
+import { DESKTOP_MIN_WIDTH, useViewport } from "./hooks";
+import { DesignSystemPreview } from "./preview/DesignSystemPreview";
+import { useGuildStore, useUiStore } from "./stores";
+import { GuildToastStack, RewardBurstOverlay } from "./ui";
 
-export function App() {
-  const snapshot = useCampusStore((state) => state.snapshot);
+const SHOW_DESIGN_PREVIEW = new URLSearchParams(window.location.search).has("design");
+
+function useCanvasActions(): { canvasRef: RefObject<CampusCanvasHandle | null>; canvas: CanvasActions } {
+  const canvasRef = useRef<CampusCanvasHandle>(null);
+  const canvas = useMemo<CanvasActions>(
+    () => ({
+      focusSeat: (seatId) => {
+        const inset = window.innerWidth >= DESKTOP_MIN_WIDTH && useUiStore.getState().inspectorOpen ? useUiStore.getState().inspectorWidthPx : 0;
+        canvasRef.current?.focusSeat(seatId, inset);
+      },
+      resetCamera: () => canvasRef.current?.resetCamera(),
+    }),
+    [],
+  );
+  return { canvasRef, canvas };
+}
+
+function GuildApp(): ReactElement {
+  const { isPhone } = useViewport();
+  const hydrate = useGuildStore((state) => state.hydrate);
+  const transportMode = useGuildStore((state) => state.transportMode);
+  const connectionState = useGuildStore((state) => state.connectionState);
+  const unlocked = useUiStore((state) => state.companionUnlocked);
+  const setCompanionUnlocked = useUiStore((state) => state.setCompanionUnlocked);
+  const lockPreview = useUiStore((state) => state.companionLockPreview);
+  const { canvasRef, canvas } = useCanvasActions();
+  useCommandPaletteHotkey();
+
+  useEffect(() => {
+    void hydrate();
+  }, [hydrate]);
+
+  const sessionRejected = transportMode === "companion" && connectionState === "unauthorized";
+  useEffect(() => {
+    if (sessionRejected) setCompanionUnlocked(false);
+  }, [sessionRejected, setCompanionUnlocked]);
+
+  // A live Companion session stays fully hidden until the daemon accepts it; the preview lock only overlays.
+  if (transportMode === "companion" && (!unlocked || sessionRejected)) return <CompanionUnlockGate />;
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-4 p-8">
-      <div className="flex items-center gap-2 text-amber-700">
-        <Sparkles className="h-6 w-6" />
-        <h1 className="text-2xl font-semibold tracking-tight">
-          Agent Connect: Re:Code
-        </h1>
-      </div>
-      <p className="text-sm text-stone-600">
-        Workspace shell ready · PixiJS v{PIXI_VERSION} · Daemon Epoch{" "}
-        {snapshot?.daemonEpoch ?? 0}
-      </p>
-    </main>
+    <>
+      {isPhone ? <PocketCompanionShell /> : <GuildPlayground canvasRef={canvasRef} />}
+      <ModalLayer canvas={canvas} campus={!isPhone} />
+      {lockPreview && transportMode !== "companion" ? <CompanionUnlockGate /> : null}
+    </>
+  );
+}
+
+export function App(): ReactElement {
+  return (
+    <>
+      {SHOW_DESIGN_PREVIEW ? <DesignSystemPreview /> : <GuildApp />}
+      <GuildToastStack />
+      <RewardBurstOverlay />
+    </>
   );
 }

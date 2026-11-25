@@ -1,0 +1,65 @@
+import type { SeatId, StationKind } from "@agc/shared-types";
+import type { LucideIcon } from "lucide-react";
+import { Bell, BookOpen, ClipboardList, Code, Globe, Palette, Sparkles } from "lucide-react";
+import type { ReactElement } from "react";
+
+import { useI18n } from "../../i18n";
+import { GuildBadge } from "../../ui";
+import type { BubbleOverlayItem } from "../types";
+
+const STATION_ICON: Readonly<Record<StationKind, LucideIcon>> = {
+  coding_desk: Code,
+  browser_bay: Globe,
+  drawing_corner: Palette,
+  research_nook: BookOpen,
+  guild_whiteboard: ClipboardList,
+  quest_bell: Bell,
+  decor: Sparkles,
+};
+
+export interface OverlaySpeechBubbleProps {
+  item: BubbleOverlayItem;
+  onSelectSeat: (seatId: SeatId) => void;
+}
+
+/** Parchment activity bubble above a working character, with tool badge + hover mini-preview. */
+export function OverlaySpeechBubble({ item, onSelectSeat }: OverlaySpeechBubbleProps): ReactElement {
+  const { t } = useI18n();
+  const Icon = item.stationKind ? STATION_ICON[item.stationKind] : null;
+  const text = item.text || t("campus.state.running_turn");
+  return (
+    <div className="group relative -translate-x-1/2 -translate-y-full pb-2.5">
+      <button
+        type="button"
+        onClick={() => onSelectSeat(item.seatId)}
+        className="pointer-events-auto relative flex max-w-[14rem] items-start gap-1.5 rounded-pcr-sm border-2 border-gold bg-parchment-elevated px-2 py-1 text-left text-[12px] leading-snug text-ink shadow-md transition-transform hover:-translate-y-0.5"
+      >
+        {Icon ? <Icon aria-hidden="true" size={14} className="mt-0.5 flex-none text-gold-deep" /> : null}
+        <span className="flex min-w-0 flex-col gap-0.5">
+          {item.toolLabel ? (
+            <GuildBadge tone="sky" size="sm" variant="solid" className="self-start">
+              {item.toolLabel}
+            </GuildBadge>
+          ) : null}
+          <span className="line-clamp-2 break-words">{text}</span>
+        </span>
+      </button>
+      <span
+        aria-hidden="true"
+        className="absolute bottom-[5px] left-1/2 size-2.5 -translate-x-1/2 rotate-45 border-b-2 border-r-2 border-gold bg-parchment-elevated"
+      />
+      {item.previewLines.length > 0 ? (
+        <div className="pointer-events-none absolute bottom-full left-1/2 mb-1 hidden w-60 -translate-x-1/2 rounded-pcr-sm border-2 border-gold bg-vellum p-2 shadow-lg group-focus-within:block group-hover:block">
+          <div className="mb-1 font-display text-[10px] font-extrabold uppercase tracking-wide text-gold-deep">
+            {t("campus.overlay.preview")}
+          </div>
+          {item.previewLines.map((line, index) => (
+            <div key={index} className="truncate font-mono text-[10.5px] leading-snug text-ink-soft">
+              {line}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}

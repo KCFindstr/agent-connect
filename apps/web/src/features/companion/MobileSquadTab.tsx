@@ -1,0 +1,152 @@
+/**
+ * Touch-first squad: Pod cards → seat cards (portrait + live halo, Approve / Chat / Wake / Interrupt) →
+ * subagent chips. Controls follow `capabilities`; on a summary-only transport the runtime state is
+ * shown as unknown instead of being guessed.
+ */
+import type { ProjectPod, SeatInstance } from "@agc/shared-types";
+import { AlarmClock, BellRing, MessagesSquare, OctagonX, ScrollText } from "lucide-react";
+import type { ReactElement } from "react";
+import { useMemo } from "react";
+
+import { useI18n } from "../../i18n";
+import { findRuntime, liveSeats, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
+import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph } from "../../ui";
+import { IsolatedLabel } from "../shared/bidiSafe";
+import { canInterrupt } from "../inspector/SeatModeControls";
+import { goToPocketTab } from "./pocketStore";
+
+function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
+  const { t } = useI18n();
+  const runtime = useGuildStore((state) => findRuntime(state.snapshot, seat.seatId));
+  const setSeatAwake = useGuildStore((state) => state.setSeatAwake);
+  const interruptSeat = useGuildStore((state) => state.interruptSeat);
+  const capabilities = useGuildStore((state) => state.capabilities);
+  const approvals = useSeatApprovals(seat.seatId, null);
+  const known = capabilities.runtimeDetail === "full";
+  const asleep = runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
+  const state = runtime?.derivedAnimation ?? "idle_sleeping";
+  const statusLabel = seat.userPaused
+    ? t("seat.paused")
+    : known || state === "awaiting_approval" || state === "running_turn"
+      ? t(`campus.state.${state}`)
+      : t("pocket.runtimeUnknown");
+
+  return (
+    <li className="flex flex-col gap-2 rounded-2xl border-2 border-gold/50 bg-parchment-elevated p-3">
+      <div className="flex items-center gap-3">
+        <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} roleMonogram={seat.roleMonogram} animationState={runtime?.derivedAnimation ?? null} size="sm" />
+        <div className="min-w-0 flex-1">
+          <p className="pcr-display truncate text-[15px] text-ink">
+            <IsolatedLabel text={seat.displayName} />
+          </p>
+          <p className="truncate text-[12px] text-ink-soft">
+            <span className="font-bold">{statusLabel}</span> · {t(`seat.role.${seat.seatRole}`)}
+          </p>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-1.5 min-[360px]:grid-cols-4">
+        <GuildButton
+          size="md"
+          variant={approvals.length > 0 ? "rose" : "ghost"}
+          leadingIcon={<BellRing />}
+          disabled={approvals.length === 0}
+          aria-label={approvals.length > 0 ? t("pocket.approveCount", { count: approvals.length }) : t("pocket.approve")}
+          onClick={() => goToPocketTab("approvals")}
+          className="relative overflow-visible"
+        >
+          {t("pocket.approve")}
+          {approvals.length > 0 ? <CountBubble count={approvals.length} className="absolute -top-1.5 -right-1" /> : null}
+        </GuildButton>
+        <GuildButton size="md" variant="sky" leadingIcon={<MessagesSquare />} onClick={() => goToPocketTab("chat", { kind: "seat", seatId: seat.seatId })}>
+          {t("pocket.chat")}
+        </GuildButton>
+        <GuildButton
+          size="md"
+          variant="mint"
+          leadingIcon={<AlarmClock />}
+          disabled={!capabilities.seatLifecycle || !asleep}
+          title={capabilities.seatLifecycle ? undefined : t("inspector.controls.unsupported")}
+          onClick={() => void setSeatAwake(seat.seatId, true)}
+        >
+          {t("inspector.wake")}
+        </GuildButton>
+        <GuildButton
+          size="md"
+          variant="rose"
+          leadingIcon={<OctagonX />}
+          disabled={!canInterrupt(runtime, capabilities.interruptTurn, capabilities.runtimeDetail)}
+          title={capabilities.interruptTurn ? undefined : t("inspector.controls.unsupported")}
+          onClick={() => void interruptSeat(seat.seatId)}
+        >
+          {t("pocket.interrupt")}
+        </GuildButton>
+      </div>
+      {(runtime?.subagents.length ?? 0) > 0 ? (
+        <ul aria-label={t("roster.subagentsOf", { name: seat.displayName })} className="flex flex-wrap gap-1.5">
+          {runtime?.subagents.map((child) => (
+            <li key={child.childId}>
+              <button
+                type="button"
+                onClick={() => goToPocketTab("chat", { kind: "child", seatId: seat.seatId, childId: child.childId })}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-full border-2 border-lavender/60 bg-lavender/10 px-3 text-[12.5px] font-extrabold text-ink"
+              >
+                {child.nickname}
+                <span className="font-bold text-ink-muted">· {child.roleLabel}</span>
+                {child.pendingApprovalCount > 0 ? <span className="pcr-count-bubble">{child.pendingApprovalCount}</span> : null}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </li>
+  );
+}
+
+function PodCard({ pod, seats }: { pod: ProjectPod; seats: readonly SeatInstance[] }): ReactElement {
+  const { t } = useI18n();
+  const openWhiteboard = useUiStore((state) => state.openWhiteboard);
+  return (
+    <GuildPanel
+      variant="vellum"
+      padding="sm"
+      flourishes={false}
+      title={<PodShapeGlyph pod={pod} size={20} showName />}
+      headingLevel={2}
+      headerActions={<CollaborationModeChip mode={pod.collaborationMode} size="sm" />}
+      bodyClassName="flex flex-col gap-2"
+    >
+      <div className="grid grid-cols-2 gap-1.5">
+        <GuildButton size="sm" variant="ghost" leadingIcon={<ScrollText />} onClick={() => openWhiteboard(pod.id)}>
+          {t("hud.whiteboard")}
+        </GuildButton>
+        <GuildButton size="sm" variant="ghost" leadingIcon={<MessagesSquare />} onClick={() => goToPocketTab("chat", { kind: "pod", projectId: pod.id })}>
+          {t("roster.projectTalk")}
+        </GuildButton>
+      </div>
+      {seats.length === 0 ? (
+        <p className="text-[12.5px] text-ink-muted">{t("campus.emptyPod")}</p>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {seats.map((seat) => (
+            <SeatCard key={seat.seatId} seat={seat} />
+          ))}
+        </ul>
+      )}
+    </GuildPanel>
+  );
+}
+
+export function MobileSquadTab(): ReactElement {
+  const { t } = useI18n();
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const seats = useMemo(() => liveSeats(snapshot), [snapshot]);
+  const pods = useMemo(() => (snapshot?.projects ?? []).filter((pod) => pod.orphanedAt === null), [snapshot]);
+  if (pods.length === 0) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;
+  return (
+    <div className="flex flex-col gap-3">
+      {pods.map((pod) => (
+        <PodCard key={pod.id} pod={pod} seats={seats.filter((seat) => seat.projectId === pod.id).sort((a, b) => Number(b.seatRole === "lead") - Number(a.seatRole === "lead"))} />
+      ))}
+    </div>
+  );
+}

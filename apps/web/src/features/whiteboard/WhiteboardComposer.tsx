@@ -1,0 +1,156 @@
+/**
+ * Guild-channel post composer: IME-safe Enter / Tab / Esc, and the shared `@mention` picker
+ * (same parsing + suggestion list as the Inspector composer) scoped to this pod's seats.
+ */
+import type { ProjectId } from "@agc/shared-types";
+import { AtSign, SendHorizontal } from "lucide-react";
+import type { KeyboardEvent, ReactElement } from "react";
+import { useId, useMemo, useRef, useState } from "react";
+
+import { useImeGuard, useRegisterFocusScope } from "../../hooks";
+import { useI18n } from "../../i18n";
+import type { MentionDirectoryEntry } from "../../services";
+import { useGuildStore, useMentionDirectory } from "../../stores";
+import { GuildButton, cx } from "../../ui";
+import { detectToken, filterMentions, replaceRange } from "../inspector/composer/composerModel";
+import { MentionSuggestions } from "../inspector/composer/MentionSuggestions";
+
+export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): ReactElement {
+  const { t } = useI18n();
+  const listId = useId();
+  const ime = useImeGuard();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const directory = useMentionDirectory();
+  const postWhiteboardMessage = useGuildStore((state) => state.postWhiteboardMessage);
+  const [value, setValue] = useState("");
+  const [caret, setCaret] = useState(0);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [dismissed, setDismissed] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useRegisterFocusScope("composer", focused);
+
+  const podDirectory = useMemo(() => directory.filter((entry) => entry.seat.projectId === projectId), [directory, projectId]);
+  const token = detectToken(value, caret);
+  const items = token.kind === "mention" && !dismissed ? filterMentions(podDirectory, token.query) : [];
+  const open = items.length > 0;
+  const index = Math.min(activeIndex, Math.max(items.length - 1, 0));
+
+  const placeCaret = (next: number): void => {
+    setCaret(next);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(next, next);
+    });
+  };
+
+  const update = (next: string, nextCaret: number): void => {
+    setValue(next);
+    setCaret(nextCaret);
+    setDismissed(false);
+    setActiveIndex(0);
+  };
+
+  const acceptMention = (entry: MentionDirectoryEntry): void => {
+    if (token.kind !== "mention") return;
+    const replaced = replaceRange(value, token.start, token.end, `@${entry.handle} `);
+    setValue(replaced.value);
+    placeCaret(replaced.caret);
+  };
+
+  const insertAt = (): void => {
+    const before = value.slice(0, caret);
+    const insert = before === "" || /\s$/u.test(before) ? "@" : " @";
+    const replaced = replaceRange(value, caret, caret, insert);
+    update(replaced.value, replaced.caret);
+    placeCaret(replaced.caret);
+  };
+
+  const submit = async (): Promise<void> => {
+    if (!value.trim() || busy) return;
+    setBusy(true);
+    const ok = await postWhiteboardMessage(projectId, value);
+    setBusy(false);
+    if (ok) update("", 0);
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (ime.isComposing(event)) return;
+    if (open) {
+      const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+      if (step !== 0) {
+        event.preventDefault();
+        setActiveIndex((index + step + items.length) % items.length);
+        return;
+      }
+      const picked = items[index];
+      if ((event.key === "Enter" || event.key === "Tab") && picked) {
+        event.preventDefault();
+        acceptMention(picked);
+        return;
+      }
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (open) setDismissed(true);
+      else textareaRef.current?.blur();
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void submit();
+    }
+  };
+
+  return (
+    <div className="relative flex flex-col gap-1.5">
+      {open ? (
+        <MentionSuggestions
+          listId={listId}
+          items={items}
+          activeIndex={index}
+          onHover={(hovered) => setActiveIndex(hovered)}
+          onPick={acceptMention}
+        />
+      ) : null}
+      <div className="flex items-end gap-2">
+        <GuildButton size="sm" variant="ghost" iconOnly aria-label={t("whiteboard.composer.mention")} onClick={insertAt}>
+          <AtSign />
+        </GuildButton>
+        <textarea
+          ref={textareaRef}
+          value={value}
+          rows={2}
+          placeholder={t("whiteboard.postPlaceholder")}
+          aria-label={t("whiteboard.composer.label")}
+          aria-autocomplete="list"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          aria-activedescendant={open ? `${listId}-${index}` : undefined}
+          onChange={(event) => update(event.target.value, event.target.selectionStart)}
+          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
+          onKeyDown={onKeyDown}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          {...ime.compositionHandlers}
+          className={cx(
+            "pcr-scroll max-h-36 min-h-[3rem] min-w-0 flex-1 resize-none rounded-2xl border-2 border-gold bg-parchment-elevated px-3 py-2 text-[13.5px] text-ink shadow-xs outline-none",
+            "placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40",
+          )}
+        />
+        <GuildButton
+          variant="gold"
+          size="sm"
+          iconOnly
+          aria-label={t("whiteboard.composer.post")}
+          loading={busy}
+          disabled={!value.trim()}
+          onClick={() => void submit()}
+        >
+          <SendHorizontal />
+        </GuildButton>
+      </div>
+      <p className="px-1 text-[11px] text-ink-muted">{t("whiteboard.composer.hint")}</p>
+    </div>
+  );
+}

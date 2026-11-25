@@ -1,0 +1,335 @@
+/**
+ * Composer controller: `/` Command Registry autocomplete, `@mention` picker with live campus
+ * spotlight, leading "Direct to @Target" detection, typed argument completion, and IME-safe
+ * Enter / Tab / Escape handling.
+ *
+ * Slash-command intent (P1-07):
+ *   · picking a command records its `(commandId, catalogRevision)`, so Send invokes exactly that entry
+ *     even when several share a native spelling — an un-picked duplicate spelling is never resolved
+ *     to "the first one"; the suggestion list reopens for an explicit choice instead;
+ *   · `wouldInvokeCommand` stays true for the whole draft (arguments included) so the
+ *     "Send as plain text" escape is always reachable;
+ *   · a `rejected` invoke (or any failure) restores the exact draft and selection.
+ */
+import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, SeatId } from "@agc/shared-types";
+import type { ChangeEvent, KeyboardEvent, RefObject, SyntheticEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import type { CompositionHandlers } from "../../../hooks";
+import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
+import type { MentionDirectoryEntry } from "../../../services";
+import { leadingMention } from "../../../services";
+import { originSeatForTarget, useGuildStore, useMentionDirectory } from "../../../stores";
+import type { SelectedCommand } from "./composerModel";
+import {
+  argumentSpan,
+  detectToken,
+  filterCommands,
+  filterMentions,
+  matchCommandInvocation,
+  replaceRange,
+  selectionStillApplies,
+} from "./composerModel";
+
+const COMPLETION_DEBOUNCE_MS = 140;
+
+export type ComposerSuggestions =
+  | { kind: "command"; items: CommandEntry[]; catalog: CommandCatalog | null }
+  | { kind: "mention"; items: MentionDirectoryEntry[] }
+  | { kind: "completion"; items: CompletionCandidate[] }
+  | null;
+
+export interface ComposerOptions {
+  target: DispatchTarget;
+  /** Seat whose native catalog powers `/` (null disables commands). */
+  commandSeatId: SeatId | null;
+  onSubmitted?: () => void;
+  /** Return true when Escape was handled (e.g. collapse the quick prompt). */
+  onEscape?: () => boolean;
+}
+
+export interface ComposerController {
+  textareaRef: RefObject<HTMLTextAreaElement | null>;
+  value: string;
+  busy: boolean;
+  suggestions: ComposerSuggestions;
+  activeIndex: number;
+  setActiveIndex: (index: number) => void;
+  directTarget: MentionDirectoryEntry | null;
+  /** Send would invoke a `/` command (the plain-text escape must stay visible). */
+  wouldInvokeCommand: boolean;
+  acceptCommand: (entry: CommandEntry) => void;
+  acceptMention: (entry: MentionDirectoryEntry) => void;
+  acceptCompletion: (candidate: CompletionCandidate) => void;
+  previewMention: (seatId: SeatId | null) => void;
+  submit: () => void;
+  sendPlain: () => void;
+  inputProps: CompositionHandlers & {
+    value: string;
+    onChange: (event: ChangeEvent<HTMLTextAreaElement>) => void;
+    onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
+    onSelect: (event: SyntheticEvent<HTMLTextAreaElement>) => void;
+    onFocus: () => void;
+    onBlur: () => void;
+  };
+}
+
+export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: ComposerOptions): ComposerController {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const ime = useImeGuard();
+  const [value, setValue] = useState("");
+  const [caret, setCaret] = useState(0);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [dismissed, setDismissed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [hoverSeatId, setHoverSeatId] = useState<SeatId | null>(null);
+  const [selected, setSelected] = useState<SelectedCommand | null>(null);
+  const [ambiguous, setAmbiguous] = useState<CommandEntry[] | null>(null);
+  const [completions, setCompletions] = useState<CompletionCandidate[]>([]);
+  const busyRef = useRef(false);
+  useRegisterFocusScope("composer", focused);
+
+  const catalog = useGuildStore((state) => (commandSeatId ? (state.commandCatalogsBySeat[commandSeatId] ?? null) : null));
+  const canComplete = useGuildStore((state) => state.capabilities.commandCompletion);
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const submitPrompt = useGuildStore((state) => state.submitPrompt);
+  const invokeSlashCommand = useGuildStore((state) => state.invokeSlashCommand);
+  const completeCommand = useGuildStore((state) => state.completeCommand);
+  const setMentionTarget = useGuildStore((state) => state.setMentionTarget);
+  const directory = useMentionDirectory();
+
+  const activeSelection = selectionStillApplies(value, selected) ? selected : null;
+  const invocation = useMemo(
+    () => (commandSeatId && catalog ? matchCommandInvocation(value, catalog.entries, activeSelection) : null),
+    [commandSeatId, catalog, value, activeSelection],
+  );
+  const token = useMemo(() => detectToken(value, caret), [value, caret]);
+
+  // Typed argument completion for a resolved command whose arguments hold the caret.
+  const span = invocation?.kind === "match" ? argumentSpan(value) : null;
+  const completing = canComplete && commandSeatId !== null && invocation?.kind === "match" && span !== null && caret >= span.offset && token.kind === "none";
+  const completionSeatId = completing ? commandSeatId : null;
+  const completionCommandId = completing && invocation?.kind === "match" ? invocation.entry.commandId : null;
+  const completionArgs = completing && span ? span.argText : "";
+  const completionCursor = completing && span ? caret - span.offset : 0;
+  useEffect(() => {
+    if (completionSeatId === null || completionCommandId === null) {
+      setCompletions([]);
+      return undefined;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void completeCommand(completionSeatId, completionCommandId, completionArgs, completionCursor).then((items) => {
+        if (!cancelled) setCompletions(items);
+      });
+    }, COMPLETION_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [completionSeatId, completionCommandId, completionArgs, completionCursor, completeCommand]);
+
+  const suggestions = useMemo<ComposerSuggestions>(() => {
+    if (dismissed) return null;
+    if (ambiguous) return { kind: "command", items: ambiguous, catalog };
+    if (token.kind === "command" && commandSeatId) {
+      return { kind: "command", items: catalog ? filterCommands(catalog.entries, token.query) : [], catalog };
+    }
+    if (token.kind === "mention") {
+      const items = filterMentions(directory, token.query);
+      return items.length > 0 ? { kind: "mention", items } : null;
+    }
+    if (completions.length > 0) return { kind: "completion", items: completions };
+    return null;
+  }, [dismissed, ambiguous, token, commandSeatId, catalog, directory, completions]);
+  const itemCount = suggestions?.items.length ?? 0;
+  const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
+  const directTarget = useMemo(() => leadingMention(value, directory), [value, directory]);
+
+  // Live campus spotlight: hovered / highlighted pick first, then the leading @Target.
+  const highlighted = suggestions?.kind === "mention" ? suggestions.items[safeIndex] : undefined;
+  const spotlightSeatId = hoverSeatId ?? highlighted?.seat.seatId ?? directTarget?.seat.seatId ?? null;
+  const originSeatId = originSeatForTarget(snapshot, target);
+  useEffect(() => {
+    const origin = originSeatId && originSeatId !== spotlightSeatId ? { kind: "seat" as const, seatId: originSeatId } : null;
+    setMentionTarget(spotlightSeatId, origin);
+  }, [spotlightSeatId, originSeatId, setMentionTarget]);
+  useEffect(() => () => setMentionTarget(null), [setMentionTarget]);
+
+  const applyValue = useCallback((next: string, nextCaret: number): void => {
+    setValue(next);
+    setCaret(nextCaret);
+    setActiveIndex(0);
+    setDismissed(false);
+    requestAnimationFrame(() => {
+      const element = textareaRef.current;
+      if (!element) return;
+      element.focus();
+      element.setSelectionRange(nextCaret, nextCaret);
+    });
+  }, []);
+
+  const acceptCommand = useCallback(
+    (entry: CommandEntry): void => {
+      const args = argumentSpan(value)?.argText ?? "";
+      const next = `${entry.nativeSpelling} ${args}`;
+      setSelected({ commandId: entry.commandId, catalogRevision: catalog?.catalogRevision ?? 0, spelling: entry.nativeSpelling });
+      setAmbiguous(null);
+      applyValue(next, next.length);
+    },
+    [value, catalog, applyValue],
+  );
+
+  const acceptMention = useCallback(
+    (entry: MentionDirectoryEntry): void => {
+      if (token.kind !== "mention") return;
+      const next = replaceRange(value, token.start, token.end, `@${entry.handle} `);
+      setHoverSeatId(null);
+      applyValue(next.value, next.caret);
+    },
+    [token, value, applyValue],
+  );
+
+  const acceptCompletion = useCallback(
+    (candidate: CompletionCandidate): void => {
+      const current = argumentSpan(value);
+      if (!current) return;
+      const start = current.offset + Math.max(0, Math.min(candidate.replaceStart, current.argText.length));
+      const end = current.offset + Math.max(0, Math.min(candidate.replaceEnd, current.argText.length));
+      const next = replaceRange(value, start, Math.max(start, end), candidate.value);
+      setCompletions([]);
+      applyValue(next.value, next.caret);
+    },
+    [value, applyValue],
+  );
+
+  const send = useCallback(
+    async (asPlainText: boolean): Promise<void> => {
+      const draft = value;
+      const text = draft.trim();
+      if (!text || busyRef.current) return;
+      const match = asPlainText ? null : invocation;
+      if (match?.kind === "ambiguous") {
+        // Same spelling, several commands: the user must pick — never guess.
+        setAmbiguous(match.entries);
+        setDismissed(false);
+        setActiveIndex(0);
+        return;
+      }
+      busyRef.current = true;
+      setBusy(true);
+      const selection = selected;
+      applyValue("", 0);
+      setSelected(null);
+      let ok: boolean;
+      if (match && commandSeatId) {
+        const response = await invokeSlashCommand(commandSeatId, match.entry, match.args, match.catalogRevision ?? undefined);
+        ok = response !== null && response.kind !== "rejected";
+      } else {
+        ok = await submitPrompt(target, text);
+      }
+      busyRef.current = false;
+      setBusy(false);
+      if (ok) {
+        onSubmitted?.();
+        return;
+      }
+      // Preserve the exact draft (and the explicit pick) unless the user already typed something new.
+      setValue((current) => (current === "" ? draft : current));
+      setSelected((current) => current ?? selection);
+    },
+    [value, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted],
+  );
+
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (ime.isComposing(event)) return;
+    const items = suggestions?.items ?? [];
+    if (suggestions && items.length > 0) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setActiveIndex((safeIndex + step + items.length) % items.length);
+        return;
+      }
+      const isAccept = event.key === "Tab" || (event.key === "Enter" && !event.shiftKey);
+      if (isAccept) {
+        if (suggestions.kind === "mention") {
+          event.preventDefault();
+          const pick = suggestions.items[safeIndex];
+          if (pick) acceptMention(pick);
+          return;
+        }
+        if (suggestions.kind === "completion") {
+          const pick = suggestions.items[safeIndex];
+          const span = argumentSpan(value);
+          // Enter sends once the argument already equals the highlighted completion.
+          if (event.key === "Enter" && (!pick || span?.argText === pick.value)) {
+            event.preventDefault();
+            void send(false);
+            return;
+          }
+          event.preventDefault();
+          if (pick) acceptCompletion(pick);
+          return;
+        }
+        event.preventDefault();
+        const pick = suggestions.items[safeIndex];
+        const exact = !ambiguous && token.kind === "command" && pick && `/${token.query}` === pick.nativeSpelling.toLowerCase();
+        if (event.key === "Enter" && exact && invocation?.kind === "match") void send(false);
+        else if (pick) acceptCommand(pick);
+        return;
+      }
+    }
+    if (event.key === "Escape") {
+      if (suggestions) {
+        event.preventDefault();
+        setDismissed(true);
+        setAmbiguous(null);
+      } else if (onEscape?.()) {
+        event.preventDefault();
+      }
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void send(false);
+    }
+  };
+
+  return {
+    textareaRef,
+    value,
+    busy,
+    suggestions,
+    activeIndex: safeIndex,
+    setActiveIndex,
+    directTarget,
+    wouldInvokeCommand: invocation !== null,
+    acceptCommand,
+    acceptMention,
+    acceptCompletion,
+    previewMention: setHoverSeatId,
+    submit: () => void send(false),
+    sendPlain: () => void send(true),
+    inputProps: {
+      ...ime.compositionHandlers,
+      value,
+      onChange: (event) => {
+        setValue(event.target.value);
+        setCaret(event.target.selectionStart);
+        setActiveIndex(0);
+        setDismissed(false);
+        setAmbiguous(null);
+        if (!selectionStillApplies(event.target.value, selected)) setSelected(null);
+      },
+      onKeyDown,
+      onSelect: (event) => setCaret(event.currentTarget.selectionStart),
+      onFocus: () => setFocused(true),
+      onBlur: () => {
+        setFocused(false);
+        setHoverSeatId(null);
+      },
+    },
+  };
+}

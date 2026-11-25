@@ -1,0 +1,51 @@
+/*
+ * Ambient lighting moods, selected via `<html data-lighting-mood="…">`.
+ * Mood overrides live in the base layer so they win over `@theme` tokens.
+ * Panels stay warm parchment in every mood to keep chestnut ink readable.
+ */
+@layer base {
+  :root,
+  :root[data-lighting-mood="morning"] {
+    color-scheme: light;
+    --pcr-sun-glow: rgb(255 236 178 / 0.65);
+    --pcr-sun-glow-2: rgb(255 214 140 / 0.32);
+    --pcr-backdrop-base: #fff4de;
+    --pcr-backdrop-deep: #f5e6c8;
+    --pcr-vignette-color: rgb(166 114 40 / 0.2);
+    --pcr-panel-shadow: rgb(74 53 40 / 0.3);
+    --pcr-scrim: rgb(74 53 40 / 0.3);
+    --pcr-on-backdrop: var(--color-ink);
+  }
+
+  :root[data-lighting-mood="afternoon"] {
+    --color-parchment-elevated: #fff5e2;
+    --color-parchment: #fdebc9;
+    --color-vellum: #f2d8a6;
+    --pcr-sun-glow: rgb(255 196 92 / 0.55);
+    --pcr-sun-glow-2: rgb(245 166 35 / 0.26);
+    --pcr-backdrop-base: #fbe2b4;
+    --pcr-backdrop-deep: #eac487;
+    --pcr-vignette-color: rgb(201 125 12 / 0.26);
+    --pcr-panel-shadow: rgb(107 68 40 / 0.34);
+  }
+
+  :root[data-lighting-mood="lantern-evening"] {
+    --color-parchment-elevated: #fcf0da;
+    --color-parchment: #f5e3c3;
+    --color-vellum: #e8cfa3;
+    --pcr-sun-glow: rgb(255 170 80 / 0.42);
+    --pcr-sun-glow-2: rgb(240 110 156 / 0.16);
+    --pcr-backdrop-base: #4b3340;
+    --pcr-backdrop-deep: var(--color-dusk);
+    --pcr-vignette-color: rgb(24 14 20 / 0.5);
+    --pcr-panel-shadow: rgb(24 14 20 / 0.55);
+    --pcr-scrim: rgb(34 22 30 / 0.52);
+    --pcr-on-backdrop: #fbe9cc;
+  }
+
+  /* Simplified Chinese: route CJK glyphs to Noto Sans SC before the JP-shaped M PLUS kanji. */
+  :root:lang(zh) {
+    --font-sans: "Nunito", "Noto Sans SC", "M PLUS Rounded 1c", system-ui, sans-serif;
+    --font-display: "Nunito", "Noto Sans SC", "M PLUS Rounded 1c", system-ui, sans-serif;
+  }
+}

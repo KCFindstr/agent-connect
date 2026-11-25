@@ -1,0 +1,101 @@
+/* Celebratory reward burst (RewardBurstOverlay). */
+@layer components {
+  .pcr-burst {
+    position: absolute;
+    top: 42%;
+    left: 50%;
+    display: grid;
+    justify-items: center;
+    translate: -50% -50%;
+  }
+
+  .pcr-burst-rays {
+    position: absolute;
+    top: 56px;
+    left: 50%;
+    width: 380px;
+    height: 380px;
+    margin: -190px 0 0 -190px;
+    border-radius: 50%;
+    background: repeating-conic-gradient(
+      from 0deg,
+      color-mix(in srgb, var(--tone-hi) 60%, transparent) 0deg 8deg,
+      transparent 8deg 22deg
+    );
+    mask-image: radial-gradient(circle, rgb(255 255 255) 16%, transparent 68%);
+    animation: pcr-burst-rays 2.4s ease-out both;
+  }
+  .pcr-burst-glow {
+    position: absolute;
+    top: 56px;
+    left: 50%;
+    width: 230px;
+    height: 230px;
+    margin: -115px 0 0 -115px;
+    border-radius: 50%;
+    background: radial-gradient(
+      circle,
+      rgb(255 240 190 / 0.95) 0%,
+      color-mix(in srgb, var(--tone-hi) 55%, transparent) 42%,
+      transparent 70%
+    );
+    animation: pcr-burst-glow 2.4s ease-out both;
+  }
+
+  .pcr-burst-icon {
+    position: relative;
+    width: 112px;
+    height: 112px;
+    filter: drop-shadow(0 6px 0 rgb(74 53 40 / 0.22)) drop-shadow(0 0 18px rgb(255 214 120 / 0.9));
+    animation: pcr-reward-burst 2.4s var(--ease-pcr-out) both;
+  }
+  .pcr-burst-label {
+    position: relative;
+    margin-top: 6px;
+    font-family: var(--font-display);
+    font-size: 30px;
+    font-weight: 800;
+    white-space: nowrap;
+    letter-spacing: 0.02em;
+    animation: pcr-burst-label 2.4s var(--ease-pcr-out) both;
+  }
+  .pcr-burst-recipient {
+    position: relative;
+    margin-top: 4px;
+    padding: 3px 12px;
+    border-radius: 999px;
+    border: 1.5px solid var(--color-gold);
+    background: var(--color-parchment-elevated);
+    color: var(--color-ink);
+    font-size: 13px;
+    font-weight: 800;
+    box-shadow: 0 2px 0 rgb(166 114 40 / 0.4);
+    animation: pcr-burst-label 2.4s var(--ease-pcr-out) 80ms both;
+  }
+
+  .pcr-sparkle {
+    position: absolute;
+    top: 56px;
+    left: 50%;
+    width: var(--s-size);
+    height: var(--s-size);
+    margin: calc(var(--s-size) / -2) 0 0 calc(var(--s-size) / -2);
+    background: radial-gradient(
+      circle,
+      #fffdf3 0 18%,
+      var(--color-amber-hi) 42%,
+      var(--color-amber) 72%
+    );
+    clip-path: polygon(50% 0%, 61% 39%, 100% 50%, 61% 61%, 50% 100%, 39% 61%, 0% 50%, 39% 39%);
+    animation: pcr-sparkle 1.7s var(--ease-pcr-out) var(--s-delay) both;
+  }
+
+  /* Reduced-motion rendition: a calm, static celebration card. */
+  .pcr-burst--static,
+  .pcr-burst--static * {
+    animation: none !important;
+  }
+  .pcr-burst--static .pcr-burst-rays {
+    opacity: 0.55;
+  }
+}

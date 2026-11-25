@@ -1,0 +1,163 @@
+/** Sandbox Whiteboard quests/posts and Guild Master rewards (Ledger 4). */
+import type { ModelCareerView, RewardEvent, WhiteboardPost, WhiteboardTask } from "@agc/shared-types";
+
+import { agentMessage } from "../chatFactory";
+import { DaemonClientError } from "../errors";
+import { randomId } from "../requestId";
+import { seatThreadKey } from "../threadKeys";
+import type {
+  AwardRewardArgs,
+  CreateWhiteboardTaskArgs,
+  PostWhiteboardMessageArgs,
+  TransitionWhiteboardTaskArgs,
+  WhiteboardSnapshot,
+} from "../types";
+import { nowIso } from "./constants";
+import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./context";
+import { cloneOut } from "./world";
+
+export function demoWhiteboard(ctx: SandboxContext, projectId: string): WhiteboardSnapshot {
+  const board = ctx.world.whiteboards[projectId];
+  if (!board) throw new DaemonClientError("NOT_FOUND", `No whiteboard for ${projectId}`);
+  return board;
+}
+
+function emitBoard(ctx: SandboxContext, board: WhiteboardSnapshot): void {
+  ctx.world.whiteboards[board.projectId] = board;
+  ctx.emitter.emit({ kind: "whiteboard", snapshot: cloneOut(board) });
+}
+
+function nextSeq(board: WhiteboardSnapshot): number {
+  return Math.max(0, ...board.guildPosts.map((post) => post.seq), ...board.nativeProjectionPosts.map((post) => post.seq)) + 1;
+}
+
+export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMessageArgs): WhiteboardPost {
+  const board = demoWhiteboard(ctx, args.projectId);
+  const post: WhiteboardPost = {
+    postId: randomId("post"),
+    seq: nextSeq(board),
+    projectId: args.projectId,
+    channel: "guild",
+    sourceInstanceId: null,
+    nativeObjectId: null,
+    authorSeatId: null,
+    authorLabel: args.authorLabel,
+    contentMd: args.contentMd,
+    mentionSeatIds: args.mentionSeatIds,
+    rootCausalId: randomId("root"),
+    createdAt: nowIso(),
+  };
+  emitBoard(ctx, { ...board, guildPosts: [...board.guildPosts, post] });
+  const pod = ctx.world.snapshot.projects.find((candidate) => candidate.id === args.projectId);
+  for (const seatId of args.mentionSeatIds) {
+    const seat = requireSeat(ctx, seatId);
+    wakeSeatIfSleeping(ctx, seatId);
+    if (pod?.coordinatorSeatId && pod.coordinatorSeatId !== seatId) {
+      ctx.emitter.emit({ kind: "agent_exchange", fromSeatId: pod.coordinatorSeatId, toSeatId: seatId });
+    }
+    ctx.scheduler.after(1500, () => {
+      const current = demoWhiteboard(ctx, args.projectId);
+      const reply: WhiteboardPost = {
+        ...post,
+        postId: randomId("post"),
+        seq: nextSeq(current),
+        authorSeatId: seatId,
+        authorLabel: seat.displayName,
+        contentMd: `On it! 🙋 (re: post #${post.seq})`,
+        mentionSeatIds: [],
+        createdAt: nowIso(),
+      };
+      emitBoard(ctx, { ...current, guildPosts: [...current.guildPosts, reply] });
+      ctx.emitter.emit({ kind: "chime", chime: "mention" });
+    });
+  }
+  return post;
+}
+
+export function createDemoTask(ctx: SandboxContext, args: CreateWhiteboardTaskArgs): WhiteboardTask {
+  const board = demoWhiteboard(ctx, args.projectId);
+  const task: WhiteboardTask = {
+    taskId: randomId("task"),
+    projectId: args.projectId,
+    title: args.title,
+    descriptionMd: args.descriptionMd,
+    status: "todo",
+    version: 1,
+    claimedBySeatId: null,
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+  emitBoard(ctx, { ...board, tasks: [...board.tasks, task] });
+  return task;
+}
+
+export function transitionDemoTask(ctx: SandboxContext, args: TransitionWhiteboardTaskArgs): WhiteboardTask {
+  for (const board of Object.values(ctx.world.whiteboards)) {
+    const task = board.tasks.find((candidate) => candidate.taskId === args.taskId);
+    if (!task) continue;
+    if (task.version !== args.expectedVersion) {
+      throw new DaemonClientError("CONFLICT", `Quest moved to version ${task.version} — refresh and retry`);
+    }
+    const next: WhiteboardTask = {
+      ...task,
+      status: args.status,
+      version: task.version + 1,
+      claimedBySeatId: args.claimSeatId ?? task.claimedBySeatId,
+      updatedAt: nowIso(),
+    };
+    emitBoard(ctx, { ...board, tasks: board.tasks.map((candidate) => (candidate.taskId === task.taskId ? next : candidate)) });
+    return next;
+  }
+  throw new DaemonClientError("NOT_FOUND", `Unknown quest ${args.taskId}`);
+}
+
+function updateCareer(careers: ModelCareerView[], event: RewardEvent): ModelCareerView[] {
+  const existing = careers.find((career) => career.canonicalModelFamily === event.canonicalModelFamily);
+  const base: ModelCareerView = existing ?? {
+    canonicalModelFamily: event.canonicalModelFamily,
+    coinsBalance: 0,
+    totalRewardsCount: 0,
+    averageRating: null,
+    lastRewardedAt: null,
+  };
+  const count = base.totalRewardsCount + 1;
+  const averageRating =
+    event.rating === null
+      ? base.averageRating
+      : Number((((base.averageRating ?? event.rating) * base.totalRewardsCount + event.rating) / count).toFixed(2));
+  const next: ModelCareerView = {
+    ...base,
+    coinsBalance: base.coinsBalance + event.amount,
+    totalRewardsCount: count,
+    averageRating,
+    lastRewardedAt: event.createdAt,
+  };
+  return existing ? careers.map((career) => (career === existing ? next : career)) : [...careers, next];
+}
+
+export function awardDemoReward(ctx: SandboxContext, args: AwardRewardArgs): RewardEvent {
+  if (!Number.isFinite(args.amount) || args.amount <= 0) throw new DaemonClientError("INVALID_INPUT", "Rewards must be positive");
+  const seat = requireSeat(ctx, args.seatId);
+  const event: RewardEvent = {
+    rewardId: randomId("rw"),
+    harness: seat.harness,
+    modelSlug: seat.modelSlug,
+    canonicalModelFamily: seat.canonicalModelFamily,
+    seatId: seat.seatId,
+    amount: Math.round(args.amount),
+    snackType: args.snackType,
+    rating: args.rating,
+    note: args.note,
+    createdAt: nowIso(),
+  };
+  ctx.world.rewardEvents = [event, ...ctx.world.rewardEvents];
+  ctx.world.ledgers.modelCareers = updateCareer(ctx.world.ledgers.modelCareers, event);
+  ctx.emitter.emit({ kind: "ledgers", ledgers: cloneOut(ctx.world.ledgers) });
+  // Anti-gaming: work-focused seats never learn about rewards, so they can't optimize for them.
+  if (seat.autonomyMode === "living") {
+    ctx.scheduler.after(900, () =>
+      ctx.scheduler.upsertChat(seatThreadKey(seat.seatId), agentMessage(seat.seatId, seat.displayName, "Thank you, Guild Master! ♪ ✨")),
+    );
+  }
+  return event;
+}

@@ -1,0 +1,185 @@
+/* Scrim, modal dialog, slide-over drawer / bottom sheet, toast cards. */
+@layer components {
+  .pcr-scrim {
+    position: fixed;
+    inset: 0;
+    background:
+      radial-gradient(120% 90% at 50% 0%, rgb(255 231 168 / 0.32) 0%, transparent 60%),
+      var(--pcr-scrim);
+    backdrop-filter: blur(4px) saturate(1.1);
+    -webkit-backdrop-filter: blur(4px) saturate(1.1);
+    animation: pcr-fade-in 200ms ease-out both;
+  }
+  .pcr-scrim--light {
+    background: color-mix(in srgb, var(--pcr-scrim) 45%, transparent);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .pcr-scrim[data-state="closing"] {
+    animation: pcr-fade-out 180ms ease-in both;
+  }
+
+  /* ── GuildModal ─────────────────────────────────────────────── */
+  .pcr-modal {
+    max-height: calc(100dvh - 2rem);
+    animation: pcr-modal-pop 420ms var(--ease-pcr-out) both;
+  }
+  .pcr-modal[data-state="closing"] {
+    animation: pcr-modal-out 180ms ease-in both;
+  }
+  .pcr-modal-footer {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.6rem;
+    padding: 0.85rem 1.1rem 1rem;
+    border-top: 1.5px solid color-mix(in srgb, var(--color-gold) 60%, transparent);
+    border-radius: 0 0 calc(var(--radius-pcr) - 2px) calc(var(--radius-pcr) - 2px);
+    background: color-mix(in srgb, var(--color-vellum) 65%, transparent);
+  }
+
+  /* ── GuildDrawer ────────────────────────────────────────────── */
+  .pcr-drawer {
+    animation: pcr-drawer-slide 380ms var(--ease-pcr-out) both;
+  }
+  .pcr-drawer[data-state="closing"] {
+    animation: pcr-drawer-slide-out 220ms ease-in both;
+  }
+  .pcr-drawer--right {
+    --pcr-slide-from: translateX(104%);
+    --panel-radius: 22px;
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  .pcr-drawer--bottom {
+    --pcr-slide-from: translateY(104%);
+    --panel-radius: 22px;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+  .pcr-drawer-resize {
+    position: absolute;
+    z-index: 3;
+    top: 50%;
+    left: -7px;
+    display: grid;
+    place-items: center;
+    width: 12px;
+    height: 68px;
+    translate: 0 -50%;
+    border-radius: 999px;
+    border: 1.5px solid var(--color-gold-deep);
+    background: linear-gradient(90deg, var(--color-gold-hi), var(--color-gold));
+    box-shadow: 0 2px 0 rgb(74 53 40 / 0.3);
+    cursor: ew-resize;
+    touch-action: none;
+  }
+  .pcr-drawer-resize::before {
+    content: "";
+    width: 2px;
+    height: 26px;
+    border-radius: 2px;
+    background: repeating-linear-gradient(
+      180deg,
+      var(--color-parchment-elevated) 0 3px,
+      transparent 3px 6px
+    );
+  }
+  .pcr-drawer-resize:focus-visible {
+    outline: 3px solid var(--color-sky);
+    outline-offset: 2px;
+  }
+  .pcr-sheet-grabber {
+    position: absolute;
+    top: 5px;
+    left: 50%;
+    width: 46px;
+    height: 5px;
+    translate: -50% 0;
+    border-radius: 999px;
+    background: var(--color-gold-hi);
+    box-shadow: inset 0 1px 0 rgb(166 114 40 / 0.4);
+  }
+  .pcr-drawer--bottom .pcr-panel-header {
+    padding-top: 1rem;
+  }
+  .pcr-drawer--right .pcr-panel-header {
+    border-top-right-radius: 0;
+  }
+  .pcr-drawer--right .pcr-modal-footer {
+    border-bottom-right-radius: 0;
+  }
+  .pcr-drawer--bottom .pcr-modal-footer {
+    border-radius: 0;
+  }
+
+  /* ── GuildToast ─────────────────────────────────────────────── */
+  .pcr-toast {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 10px 13px 16px;
+    overflow: hidden;
+    border-radius: 16px;
+    border: 2px solid var(--color-gold);
+    background: linear-gradient(
+      180deg,
+      var(--color-parchment-elevated),
+      var(--color-parchment)
+    );
+    box-shadow:
+      0 0 0 1px rgb(166 114 40 / 0.3),
+      inset 0 1px 0 #ffffff,
+      0 12px 24px -12px var(--pcr-panel-shadow);
+    pointer-events: auto;
+    animation: pcr-toast-in 420ms var(--ease-pcr-out) both;
+  }
+  .pcr-toast::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 6px;
+    background: linear-gradient(180deg, var(--tone-hi), var(--tone-deep));
+  }
+  .pcr-toast-jewel {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 2px solid color-mix(in srgb, var(--tone-deep) 65%, var(--color-ink));
+    background: radial-gradient(
+      circle at 35% 30%,
+      var(--tone-hi),
+      var(--tone) 55%,
+      var(--tone-deep)
+    );
+    color: #ffffff;
+    box-shadow:
+      inset 0 2px 0 rgb(255 255 255 / 0.5),
+      0 2px 0 rgb(74 53 40 / 0.3);
+  }
+  .pcr-toast-timer {
+    position: absolute;
+    left: 6px;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    transform-origin: left center;
+    background: linear-gradient(90deg, var(--tone-hi), var(--tone));
+    animation-name: pcr-toast-timer;
+    animation-timing-function: linear;
+    animation-fill-mode: forwards;
+  }
+  .pcr-toast:hover .pcr-toast-timer,
+  .pcr-toast:focus-within .pcr-toast-timer {
+    animation-play-state: paused;
+  }
+}

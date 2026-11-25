@@ -1,0 +1,289 @@
+/*
+ * Keyframes + reduced-motion guard.
+ *
+ * Motion is calmed when either:
+ *   - the OS requests it (unless the app explicitly sets data-reduce-motion="false"), or
+ *   - the app sets <html data-reduce-motion="true">.
+ * `.pcr-motion-essential` opts functional motion (toast timers, spinners) out of the guard.
+ */
+
+@keyframes pcr-float {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes pcr-pulse-halo {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+@keyframes pcr-breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(1.02);
+  }
+}
+
+@keyframes pcr-modal-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(22px) scale(0.86);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.025);
+  }
+  78% {
+    transform: translateY(1px) scale(0.995);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes pcr-modal-out {
+  to {
+    opacity: 0;
+    transform: translateY(10px) scale(0.94);
+  }
+}
+
+@keyframes pcr-drawer-slide {
+  from {
+    opacity: 0.5;
+    transform: var(--pcr-slide-from);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes pcr-drawer-slide-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0.5;
+    transform: var(--pcr-slide-from);
+  }
+}
+
+@keyframes pcr-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pcr-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes pcr-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pcr-hazard-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 2px rgb(245 166 35 / 0.35);
+  }
+  50% {
+    box-shadow:
+      0 0 0 3px rgb(240 110 156 / 0.45),
+      0 0 10px rgb(245 166 35 / 0.5);
+  }
+}
+
+@keyframes pcr-gauge-alert {
+  0%,
+  100% {
+    filter: brightness(1);
+  }
+  50% {
+    filter: brightness(1.18) saturate(1.2);
+  }
+}
+
+@keyframes pcr-toast-in {
+  0% {
+    opacity: 0;
+    transform: translateX(24px) scale(0.94);
+  }
+  60% {
+    opacity: 1;
+    transform: translateX(-3px) scale(1.01);
+  }
+  100% {
+    transform: none;
+  }
+}
+
+@keyframes pcr-toast-timer {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes pcr-reward-burst {
+  0% {
+    opacity: 0;
+    transform: translateY(36px) scale(0.2);
+  }
+  16% {
+    opacity: 1;
+    transform: translateY(-8px) scale(1.2);
+  }
+  28% {
+    transform: translateY(0) scale(0.94);
+  }
+  38% {
+    transform: scale(1.03);
+  }
+  46% {
+    transform: scale(1);
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-10px);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-48px) scale(0.9);
+  }
+}
+
+@keyframes pcr-burst-label {
+  0%,
+  14% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.8);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-2px) scale(1.06);
+  }
+  40% {
+    transform: none;
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-6px);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-30px);
+  }
+}
+
+@keyframes pcr-burst-rays {
+  0% {
+    opacity: 0;
+    transform: rotate(0deg) scale(0.4);
+  }
+  20% {
+    opacity: 1;
+    transform: rotate(25deg) scale(1);
+  }
+  80% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: rotate(80deg) scale(1.1);
+  }
+}
+
+@keyframes pcr-burst-glow {
+  0% {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+  18% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+  75% {
+    opacity: 0.8;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.2);
+  }
+}
+
+@keyframes pcr-sparkle {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.2) rotate(0deg);
+  }
+  18% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--s-dx), var(--s-dy)) scale(1) rotate(160deg);
+  }
+}
+
+@layer components {
+  .pcr-spin {
+    animation: pcr-spin 0.9s linear infinite;
+  }
+  .pcr-float {
+    animation: pcr-float 3.6s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-reduce-motion="false"]) *:not(.pcr-motion-essential),
+  :root:not([data-reduce-motion="false"]) *::before,
+  :root:not([data-reduce-motion="false"]) *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+:root[data-reduce-motion="true"] *:not(.pcr-motion-essential),
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}

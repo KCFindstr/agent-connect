@@ -1,0 +1,97 @@
+/* Document defaults: sunlit backdrop, typography, focus rings, warm scrollbars. */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html {
+    scrollbar-color: var(--color-gold) var(--color-vellum);
+    scrollbar-width: thin;
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    font-weight: 600;
+    color: var(--color-ink);
+    background-color: var(--pcr-backdrop-base);
+    background-image:
+      radial-gradient(120% 80% at 16% -12%, var(--pcr-sun-glow) 0%, transparent 55%),
+      radial-gradient(90% 70% at 100% 0%, var(--pcr-sun-glow-2) 0%, transparent 60%),
+      linear-gradient(180deg, var(--pcr-backdrop-base) 0%, var(--pcr-backdrop-deep) 100%);
+    background-attachment: fixed;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+    font-weight: 800;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--color-amber-hi) 70%, transparent);
+    color: var(--color-ink);
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--color-sky);
+    outline-offset: 2px;
+  }
+
+  ::placeholder {
+    color: var(--color-ink-muted);
+    opacity: 1;
+  }
+}
+
+@layer components {
+  /* Opt-in warm scrollbar for any scroll container. */
+  .pcr-scroll {
+    scrollbar-color: var(--color-gold) transparent;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+  }
+  .pcr-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .pcr-scroll::-webkit-scrollbar-track {
+    background: color-mix(in srgb, var(--color-vellum) 70%, transparent);
+    border-radius: 999px;
+  }
+  .pcr-scroll::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, var(--color-gold-hi), var(--color-gold));
+    border: 2px solid var(--color-vellum);
+    border-radius: 999px;
+  }
+
+  .pcr-no-scrollbar {
+    scrollbar-width: none;
+  }
+  .pcr-no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Text placed directly on the page backdrop (adapts to lantern-evening). */
+  .pcr-on-backdrop {
+    color: var(--pcr-on-backdrop);
+  }
+
+  .pcr-display {
+    font-family: var(--font-display);
+    font-weight: 800;
+    letter-spacing: 0.01em;
+  }
+
+  .pcr-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+}
