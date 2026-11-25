@@ -178,7 +178,7 @@ export function PodShapeGlyph({
         monogram={monogramOf(pod.name)}
         title={showName ? undefined : pod.name}
       />
-      {showName ? <span className="pcr-pod-name pcr-display truncate text-[13px] text-ink">{pod.name}</span> : null}
+      {showName ? <span className="pcr-pod-name pcr-display truncate text-[13px]">{pod.name}</span> : null}
     </span>
   );
 }
