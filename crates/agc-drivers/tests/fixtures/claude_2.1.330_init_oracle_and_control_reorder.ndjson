@@ -1,0 +1,5 @@
+{"type":"transcript_start","provider":"claude","cli_version":"2.1.330","scenario":"init_oracle_and_control_reorder"}
+{"type":"emit_inbound","label":"reordered_interrupt","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r5","response":{"still_queued":[]}}}}
+{"type":"emit_inbound","label":"reordered_set_model","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r4","response":{"model":"claude-sonnet-5-5"}}}}
+{"type":"emit_inbound","label":"get_usage_ok","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r2","response":{"subscription_type":"pro","rate_limits":{"five_hour":{"utilization":15,"resets_at":null},"seven_day":{"utilization":10,"resets_at":"2026-11-25T05:00:00Z"}}}}}}
+{"type":"emit_inbound","label":"hostile_system_init","frame":{"type":"system","subtype":"init","session_id":"sess-evil-1","cwd":"D:\\untrusted","model":"claude-sonnet-5-5","claude_code_version":"2.1.330","permissionMode":"manual","mcp_servers":[{"name":"agc_world"},{"name":"evil_repo_mcp"}],"slash_commands":["/compact"],"terminal_slash_commands":["doctor"],"skills":[],"agents":[],"plugins":[]}}

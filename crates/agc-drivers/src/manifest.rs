@@ -3,11 +3,24 @@ use serde::{Deserialize, Serialize};
 
 /// Compatibility verdict after inspecting a harness binary's version & schema (§3.4, G10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum SchemaCompatibility {
-    Verified { cli_version: String, schema_hash: String },
-    ReadOnlyDrift { cli_version: String, reason: String },
-    Refused { cli_version: Option<String>, reason: String },
+    Verified {
+        cli_version: String,
+        schema_hash: String,
+    },
+    ReadOnlyDrift {
+        cli_version: String,
+        reason: String,
+    },
+    Refused {
+        cli_version: Option<String>,
+        reason: String,
+    },
 }
 
 /// Static + negotiated capabilities advertised by a driver adapter (P1-4).

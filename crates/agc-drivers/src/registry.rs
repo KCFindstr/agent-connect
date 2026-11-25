@@ -7,7 +7,7 @@ use crate::manifest::DriverManifest;
 use crate::protocol::{DriverError, DriverResult};
 use crate::trait_def::AgentDriver;
 
-/// Central registry mapping `HarnessKind` to concrete `AgentDriver` adapters (P1-4).
+/// Central registry mapping `HarnessKind` to concrete `AgentDriver` adapters (P1-4, P2.2).
 #[derive(Default)]
 pub struct DriverRegistry {
     drivers: HashMap<HarnessKind, Arc<dyn AgentDriver>>,
@@ -28,14 +28,34 @@ impl DriverRegistry {
         Ok(())
     }
 
+    /// Atomically registers a batch of drivers: preflights ALL harnesses for duplicates before
+    /// inserting ANY entry so partial registration cannot occur (`P2.2`).
+    pub fn register_batch(&mut self, batch: Vec<Arc<dyn AgentDriver>>) -> DriverResult<()> {
+        let mut seen = std::collections::HashSet::with_capacity(batch.len());
+        for driver in &batch {
+            let harness = driver.manifest().harness;
+            if self.drivers.contains_key(&harness) || !seen.insert(harness) {
+                return Err(DriverError::DuplicateHarness(harness));
+            }
+        }
+        for driver in batch {
+            self.drivers.insert(driver.manifest().harness, driver);
+        }
+        Ok(())
+    }
+
     pub fn get(&self, harness: HarnessKind) -> Option<Arc<dyn AgentDriver>> {
         self.drivers.get(&harness).cloned()
     }
 
+    /// Returns registered manifests sorted deterministically by `driver_id` (`P2.2`).
     pub fn list_manifests(&self) -> Vec<DriverManifest> {
-        self.drivers
+        let mut manifests: Vec<DriverManifest> = self
+            .drivers
             .values()
             .map(|driver| driver.manifest().clone())
-            .collect()
+            .collect();
+        manifests.sort_by(|a, b| a.driver_id.cmp(&b.driver_id));
+        manifests
     }
 }

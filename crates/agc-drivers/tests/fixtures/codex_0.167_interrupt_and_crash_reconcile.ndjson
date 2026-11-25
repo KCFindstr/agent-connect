@@ -1,0 +1,13 @@
+{"type":"expect_outbound","frame":{"id":1,"method":"initialize"}}
+{"type":"emit_inbound","frame":{"id":1,"result":{"userAgent":"codex-cli/0.167.0-alpha.3.2"}}}
+{"type":"expect_outbound","frame":{"method":"initialized"}}
+{"type":"expect_outbound","frame":{"id":2,"method":"thread/start"}}
+{"type":"emit_inbound","frame":{"id":2,"result":{"thread":{"id":"thread-root-crash"}}}}
+{"type":"expect_outbound","frame":{"id":3,"method":"turn/start"}}
+{"type":"emit_inbound","frame":{"id":3,"result":{"turn":{"id":"turn-queued-1","startedAt":null}}}}
+{"type":"emit_inbound","frame":{"method":"turn/started","params":{"threadId":"thread-root-crash","turn":{"id":"turn-queued-1"}}}}
+{"type":"expect_outbound","frame":{"id":4,"method":"turn/interrupt","params":{"threadId":"thread-root-crash","turnId":"turn-queued-1"}}}
+{"type":"emit_inbound","frame":{"id":4,"result":{}}}
+{"type":"emit_inbound","frame":{"method":"turn/completed","params":{"threadId":"thread-root-crash","turn":{"id":"turn-queued-1","status":"interrupted"}}}}
+{"type":"expect_outbound","frame":{"id":5,"method":"thread/read","params":{"threadId":"thread-root-crash","includeTurns":true}}}
+{"type":"emit_inbound","frame":{"id":5,"result":{"thread":{"id":"thread-root-crash","turns":[{"id":"turn-queued-1","status":"interrupted"}]}}}}

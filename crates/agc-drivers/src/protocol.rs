@@ -1,9 +1,12 @@
+//! Core driver protocol contracts, immutable `VerifiedLaunchPlan` (`P0.1`), typed `DriverError`
+//! taxonomy (`P2.3`), secret-redacted `Debug` views (`P0.7`), and lifecycle correlation events (`P1.2`).
+
 use std::collections::BTreeMap;
 
 use agc_core::commands::CommandEntry;
 use agc_core::domain::{
-    ApprovalMode, AutonomyMode, ChildAddressHandle, CollaborationMode, HarnessKind,
-    SubagentAction, SubagentInteractionTier, TrustProfile,
+    ApprovalMode, AutonomyMode, ChildAddressHandle, CollaborationMode, HarnessKind, SubagentAction,
+    SubagentInteractionTier, TrustProfile,
 };
 use agc_core::ids::{
     ConnGen, ConnectionId, DaemonEpoch, NativeRequestId, PolicyRevision, RedactedSecret, SeatId,
@@ -19,7 +22,7 @@ use thiserror::Error;
 
 use crate::manifest::DriverCapabilities;
 
-/// Driver-layer errors (distinct from core policy rejections).
+/// Typed driver-layer errors so daemon callers can branch without parsing provider prose (`P2.3`).
 #[derive(Debug, Error)]
 pub enum DriverError {
     #[error("harness binary unavailable or refused: {0}")]
@@ -28,11 +31,41 @@ pub enum DriverError {
     #[error("schema drift or init verification oracle failed: {0}")]
     VerificationFailed(String),
 
+    #[error("schema drift detected (cli={cli_version}): {reason}")]
+    SchemaDrift { cli_version: String, reason: String },
+
     #[error("session fence mismatch: {0}")]
     FenceMismatch(String),
 
     #[error("duplicate driver registration for harness {0:?}")]
     DuplicateHarness(HarnessKind),
+
+    #[error("stale expected turn `{expected}` (active: `{active:?}`)")]
+    StaleTurn {
+        expected: String,
+        active: Option<String>,
+    },
+
+    #[error("approval or user-input resolution rejected: {0}")]
+    ApprovalRejected(String),
+
+    #[error("invalid approval or user-input selection: {0}")]
+    InvalidApprovalChoice(String),
+
+    #[error("invalid endpoint configuration: {0}")]
+    InvalidEndpoint(String),
+
+    #[error("driver policy violation: {0}")]
+    PolicyViolation(String),
+
+    #[error("driver operation timed out: {0}")]
+    Timeout(String),
+
+    #[error("missing API key in secret store for vendor `{vendor}`")]
+    MissingApiKey { vendor: String },
+
+    #[error("control channel backpressure overflow: {0}")]
+    ControlBackpressure(String),
 
     #[error("transport I/O error: {0}")]
     Transport(String),
@@ -43,8 +76,125 @@ pub enum DriverError {
     #[error("unsupported driver request: {0}")]
     Unsupported(String),
 
-    #[error("session already closed")]
+    #[error("session already closed or draining")]
     Closed,
+}
+
+impl DriverError {
+    /// Maps a typed `DriverError` to a stable `agc_core::error::CoreError` rejection code with
+    /// distinct, safe structured categories (never echoing untrusted URLs, secrets, or raw prose;
+    /// `P2.3`, `P0.7`).
+    pub fn to_core_error(&self) -> agc_core::error::CoreError {
+        use agc_core::error::{CoreError, RejectionCode};
+        match self {
+            Self::FenceMismatch(_) => {
+                CoreError::rejected(RejectionCode::StaleConnGen, "session fence mismatch")
+            }
+            Self::StaleTurn { expected, .. } => CoreError::rejected(
+                RejectionCode::StaleExpectedTurn,
+                format!("stale expected turn `{expected}`"),
+            ),
+            Self::ApprovalRejected(_) => CoreError::rejected(
+                RejectionCode::AlreadyDecided,
+                "approval request already decided, expired, or unknown",
+            ),
+            Self::InvalidApprovalChoice(_) => CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "invalid approval choice or user-input selection",
+            ),
+            Self::InvalidEndpoint(_) => CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "invalid or unauthorized provider endpoint",
+            ),
+            Self::VerificationFailed(_) => CoreError::rejected(
+                RejectionCode::UntrustedWorkspace,
+                "workspace trust or launch verification failed",
+            ),
+            Self::PolicyViolation(_) => CoreError::rejected(
+                RejectionCode::PolicyDenied,
+                "driver security policy denied operation",
+            ),
+            Self::SchemaDrift { cli_version, .. } => {
+                // P0.7: Emit ONLY numeric `{major}.{minor}.{patch}` or static `"unrecognized"` —
+                // NEVER echo arbitrary raw prerelease or provider-controlled banner text on wire!
+                let safe_ver = crate::discovery::SemVer::parse_from_banner(cli_version)
+                    .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
+                    .unwrap_or_else(|| "unrecognized".to_string());
+                CoreError::rejected(
+                    RejectionCode::PolicyDenied,
+                    format!("unsupported CLI schema drift ({safe_ver})"),
+                )
+            }
+            Self::MissingApiKey { vendor } => CoreError::rejected(
+                RejectionCode::Unauthorized,
+                format!("missing API key for vendor `{vendor}`"),
+            ),
+            Self::DuplicateHarness(h) => CoreError::rejected(
+                RejectionCode::Conflict,
+                format!("duplicate driver registration for harness {h:?}"),
+            ),
+            Self::Unsupported(_) => CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "operation unsupported by selected harness driver",
+            ),
+            Self::ControlBackpressure(_) => CoreError::rejected(
+                RejectionCode::BudgetExhausted,
+                "driver control channel backpressure budget exhausted",
+            ),
+            Self::Timeout(_) => CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                "harness driver operation timed out",
+            ),
+            Self::BinaryUnavailable(_) => CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                "verified harness binary unavailable",
+            ),
+            Self::Transport(_) | Self::Closed => CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                "harness driver transport unavailable",
+            ),
+            Self::Protocol(_) => CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "harness protocol validation failure",
+            ),
+        }
+    }
+}
+
+/// Derives a deterministic, non-zero `PolicyRevision` fingerprinted from the launch request's
+/// effective security policy tuple so native plans never hardcode revision `1` (`P1.3`).
+pub fn derive_launch_policy_revision(request: &DriverLaunchRequest) -> PolicyRevision {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!(
+        "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}",
+        request.approval_mode,
+        request.autonomy_mode,
+        request.collaboration_mode,
+        request.trust_profile,
+        request
+            .approved_trust_settings_hash
+            .as_deref()
+            .unwrap_or(""),
+        request.canonical_cwd,
+        request.daemon_epoch,
+        request.conn_gen,
+    ));
+    let digest = h.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let rev = (u64::from_be_bytes(bytes) & (i64::MAX as u64)) as i64;
+    if rev <= 0 {
+        1
+    } else {
+        rev
+    }
+}
+
+impl From<DriverError> for agc_core::error::CoreError {
+    fn from(err: DriverError) -> Self {
+        err.to_core_error()
+    }
 }
 
 pub type DriverResult<T> = Result<T, DriverError>;
@@ -103,21 +253,141 @@ impl std::fmt::Debug for DriverLaunchRequest {
     }
 }
 
-/// Verified launch plan produced ONLY after compatibility & trust validation passes (P1-4).
-/// `AgentDriver::spawn_session` accepts ONLY a `VerifiedLaunchPlan`, preventing callers from
-/// bypassing schema/trust verification.
+/// Crate-private proof binding executable identity, driver ID, cwd, trust hash, and resume tuple (`P0.1`).
 #[derive(Debug, Clone)]
-pub struct VerifiedLaunchPlan {
-    pub executable_path: String,
-    pub verified_cli_version: String,
-    pub verified_schema_hash: String,
-    pub negotiated_capabilities: DriverCapabilities,
-    pub request: DriverLaunchRequest,
+pub(crate) struct LaunchVerificationProof {
+    pub(crate) driver_id: String,
+    pub(crate) canonical_executable_path: Option<String>,
+    pub(crate) executable_sha256: Option<String>,
+    pub(crate) policy_revision: PolicyRevision,
 }
 
-/// Normalized requests sent from the daemon into a live `DriverSession` (P0-2, P1-1..P1-3).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+/// Immutable, unforgeable launch plan produced ONLY by `AgentDriver::prepare_launch` (`P0.1`, `F5`).
+///
+/// All fields are crate-private so callers outside `agc-drivers` can neither construct nor
+/// mutate `request`, `executable_path`, `verified_cli_version`, `verified_schema_hash`, or
+/// `negotiated_capabilities` after verification.
+#[derive(Debug, Clone)]
+pub struct VerifiedLaunchPlan {
+    pub(crate) executable_path: String,
+    pub(crate) verified_cli_version: String,
+    pub(crate) verified_schema_hash: String,
+    pub(crate) negotiated_capabilities: DriverCapabilities,
+    pub(crate) request: DriverLaunchRequest,
+    pub(crate) proof: LaunchVerificationProof,
+}
+
+impl VerifiedLaunchPlan {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_verified(
+        driver_id: impl Into<String>,
+        executable_path: String,
+        canonical_executable_path: Option<String>,
+        executable_sha256: Option<String>,
+        verified_cli_version: String,
+        verified_schema_hash: String,
+        negotiated_capabilities: DriverCapabilities,
+        request: DriverLaunchRequest,
+        policy_revision: PolicyRevision,
+    ) -> Self {
+        Self {
+            executable_path,
+            verified_cli_version,
+            verified_schema_hash,
+            negotiated_capabilities,
+            request,
+            proof: LaunchVerificationProof {
+                driver_id: driver_id.into(),
+                canonical_executable_path,
+                executable_sha256,
+                policy_revision,
+            },
+        }
+    }
+
+    pub fn driver_id(&self) -> &str {
+        &self.proof.driver_id
+    }
+
+    pub fn executable_path(&self) -> &str {
+        &self.executable_path
+    }
+
+    pub fn canonical_executable_path(&self) -> Option<&str> {
+        self.proof.canonical_executable_path.as_deref()
+    }
+
+    pub fn executable_sha256(&self) -> Option<&str> {
+        self.proof.executable_sha256.as_deref()
+    }
+
+    pub fn verified_cli_version(&self) -> &str {
+        &self.verified_cli_version
+    }
+
+    pub fn verified_schema_hash(&self) -> &str {
+        &self.verified_schema_hash
+    }
+
+    pub fn negotiated_capabilities(&self) -> &DriverCapabilities {
+        &self.negotiated_capabilities
+    }
+
+    pub fn request(&self) -> &DriverLaunchRequest {
+        &self.request
+    }
+
+    pub fn policy_revision(&self) -> PolicyRevision {
+        self.proof.policy_revision
+    }
+
+    /// Re-verifies driver ownership, canonical path, and full streaming SHA-256 digest
+    /// right before `spawn_session` executes (`P0.1`, `F5`).
+    pub(crate) fn verify_for_driver(&self, expected_driver_id: &str) -> DriverResult<()> {
+        if self.proof.driver_id != expected_driver_id {
+            return Err(DriverError::VerificationFailed(format!(
+                "VerifiedLaunchPlan belongs to driver `{}`, cannot spawn on `{expected_driver_id}`",
+                self.proof.driver_id
+            )));
+        }
+        if let Some(expected_canonical) = &self.proof.canonical_executable_path {
+            let current_canonical = std::fs::canonicalize(&self.executable_path)
+                .map_err(|err| {
+                    DriverError::BinaryUnavailable(format!(
+                        "verified executable `{}` disappeared before spawn: {err}",
+                        self.executable_path
+                    ))
+                })?
+                .to_string_lossy()
+                .into_owned();
+            if &current_canonical != expected_canonical {
+                return Err(DriverError::VerificationFailed(format!(
+                    "executable canonical path changed between prepare_launch and spawn (`{expected_canonical}` -> `{current_canonical}`)"
+                )));
+            }
+        }
+        if let Some(expected_sha) = &self.proof.executable_sha256 {
+            let actual_sha =
+                crate::discovery::compute_file_sha256(std::path::Path::new(&self.executable_path))?;
+            if &actual_sha != expected_sha {
+                return Err(DriverError::VerificationFailed(format!(
+                    "executable SHA-256 changed between prepare_launch and spawn for `{}`",
+                    self.executable_path
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Normalized requests sent from the daemon into a live `DriverSession` (P0-2, P1-1..P1-3, F3, F14).
+/// Custom `Debug` redacts prompt bodies and `SubmitUserInput.answers` so secrets never leak (`P0.7`).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum DriverRequest {
     StartTurn {
         client_request_id: String,
@@ -134,6 +404,8 @@ pub enum DriverRequest {
         child_handle: Option<ChildAddressHandle>,
     },
     InterruptTurn {
+        #[serde(default)]
+        correlation_id: Option<String>,
         turn_id: Option<String>,
         target_thread: ThreadScope,
         /// When interrupting a Lead, include full active child thread lineage (Protocol §2.1).
@@ -151,7 +423,8 @@ pub enum DriverRequest {
     },
     SubmitUserInput {
         native_request_id: NativeRequestId,
-        /// Map of `questionId -> selected/entered answer values` (supports multi-select & arrays, P1-1).
+        /// Map of `questionId -> selected/entered answer values` (redacted on `Debug` & `Serialize`, `P0.7`).
+        #[serde(serialize_with = "serialize_redacted_user_answers")]
         answers: BTreeMap<String, Vec<String>>,
         contains_secret: bool,
     },
@@ -159,23 +432,140 @@ pub enum DriverRequest {
         approval_mode: ApprovalMode,
     },
     ReconcileHistory {
+        #[serde(default)]
+        correlation_id: Option<String>,
         scope: ReconcileScope,
     },
     Shutdown,
 }
 
-/// Scope for crash/sleep reconciliation queries (P1-2).
+fn serialize_redacted_user_answers<S>(
+    answers: &BTreeMap<String, Vec<String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let redacted: BTreeMap<&String, Vec<&'static str>> =
+        answers.keys().map(|k| (k, vec!["[REDACTED]"])).collect();
+    redacted.serialize(serializer)
+}
+
+impl std::fmt::Debug for DriverRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StartTurn {
+                client_request_id,
+                target_thread,
+                child_handle,
+                ..
+            } => f
+                .debug_struct("StartTurn")
+                .field("client_request_id", client_request_id)
+                .field("target_thread", target_thread)
+                .field("child_handle", child_handle)
+                .finish(),
+            Self::SteerTurn {
+                client_request_id,
+                expected_turn_id,
+                target_thread,
+                child_handle,
+                ..
+            } => f
+                .debug_struct("SteerTurn")
+                .field("client_request_id", client_request_id)
+                .field("expected_turn_id", expected_turn_id)
+                .field("target_thread", target_thread)
+                .field("child_handle", child_handle)
+                .finish(),
+            Self::InterruptTurn {
+                correlation_id,
+                turn_id,
+                target_thread,
+                child_thread_lineage,
+            } => f
+                .debug_struct("InterruptTurn")
+                .field("correlation_id", correlation_id)
+                .field("turn_id", turn_id)
+                .field("target_thread", target_thread)
+                .field("child_lineage_len", &child_thread_lineage.len())
+                .finish(),
+            Self::InvokeMappedRpc {
+                command_id,
+                client_request_id,
+                ..
+            } => f
+                .debug_struct("InvokeMappedRpc")
+                .field("command_id", command_id)
+                .field("client_request_id", client_request_id)
+                .finish(),
+            Self::ResolveApproval {
+                native_request_id,
+                choice_id,
+                choice,
+            } => f
+                .debug_struct("ResolveApproval")
+                .field("native_request_id", native_request_id)
+                .field("choice_id", choice_id)
+                .field("choice", choice)
+                .finish(),
+            Self::SubmitUserInput {
+                native_request_id,
+                answers,
+                contains_secret,
+            } => f
+                .debug_struct("SubmitUserInput")
+                .field("native_request_id", native_request_id)
+                .field("question_ids", &answers.keys().collect::<Vec<_>>())
+                .field("answers", &"[REDACTED]")
+                .field("contains_secret", contains_secret)
+                .finish(),
+            Self::SetApprovalMode { approval_mode } => f
+                .debug_struct("SetApprovalMode")
+                .field("approval_mode", approval_mode)
+                .finish(),
+            Self::ReconcileHistory {
+                correlation_id,
+                scope,
+            } => f
+                .debug_struct("ReconcileHistory")
+                .field("correlation_id", correlation_id)
+                .field("scope", scope)
+                .finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
+/// Scope for crash/sleep reconciliation queries (`P1.2`: supports child thread turns explicitly).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReconcileScope {
     Session,
-    Turn { turn_id: String },
-    Thread { thread_id: String },
+    Turn {
+        turn_id: String,
+    },
+    Thread {
+        thread_id: String,
+    },
+    ChildTurn {
+        child_id: String,
+        native_thread_id: Option<String>,
+        turn_id: String,
+    },
 }
 
 /// Authoritative outcome reported by harness history reconciliation (P1-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReconcileOutcome {
     TurnConfirmedTerminal {
         turn_id: String,
@@ -191,7 +581,11 @@ pub enum ReconcileOutcome {
 
 /// Single typed terminal outcome for a turn (replaces ambiguous booleans, P1-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum TurnOutcome {
     Completed,
     Failed { error_message: String },
@@ -241,7 +635,11 @@ pub struct UserInputRequestPayload {
 
 /// Lifecycle updates for native subagents & teammates (§3.1, §7.2, P1-3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum SubagentEvent {
     Spawned {
         child_id: String,
@@ -267,7 +665,11 @@ pub enum SubagentEvent {
 
 /// Normalized events emitted by any `DriverSession` inside a `FencedDriverEvent` (P0-2, P1-2, P1-11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum DriverEvent {
     SessionBound {
         harness_session_id: String,
@@ -288,6 +690,13 @@ pub enum DriverEvent {
     TurnStarted {
         turn_id: String,
     },
+    /// Correlated settlement for an explicit `InterruptTurn` stop operation (`P1.2`).
+    InterruptSettled {
+        correlation_id: String,
+        target_thread: ThreadScope,
+        turn_id: Option<String>,
+        outcome: TurnOutcome,
+    },
     AssistantDelta {
         turn_id: String,
         child_id: Option<String>,
@@ -298,6 +707,7 @@ pub enum DriverEvent {
         child_id: Option<String>,
         tool_call_id: String,
         tool_name: String,
+        /// Redacted JSON input (secret keys/tokens scrubbed before emission, `P0.7`).
         input: serde_json::Value,
     },
     ToolCompleted {
@@ -342,6 +752,9 @@ pub enum DriverEvent {
         outcome: TurnOutcome,
     },
     ReconciliationResult {
+        scope: ReconcileScope,
+        #[serde(default)]
+        correlation_id: Option<String>,
         outcome: ReconcileOutcome,
     },
     TransportFaulted {
@@ -361,21 +774,25 @@ pub struct FencedDriverEvent {
     pub event: DriverEvent,
 }
 
-/// Receipt proving a structured harness session released ownership cleanly for PTY handoff (P1-6).
+/// Receipt proving a structured harness session released ownership cleanly for PTY handoff (`P1.7`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionReleaseReceipt {
     pub connection_id: ConnectionId,
     pub harness_session_id: Option<String>,
+    #[serde(default)]
+    pub fence: Option<SessionFence>,
     pub same_session_resumable: bool,
     pub released_at: DateTime<Utc>,
 }
 
-/// OS-verified proof that a seat's child process tree has fully terminated (P0-2).
+/// OS-verified proof that a seat's child process tree has fully terminated (`P0.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessTreeTerminationProof {
     pub connection_id: ConnectionId,
+    #[serde(default)]
+    pub fence: Option<SessionFence>,
     pub process_tree_id: Option<String>,
     pub verified_dead: bool,
     pub verified_at: DateTime<Utc>,

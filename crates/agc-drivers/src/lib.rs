@@ -1,16 +1,34 @@
-//! Harness driver abstractions for Agent Connect: Re:Code.
+//! Harness driver abstractions and production protocol implementations for Agent Connect: Re:Code.
 //!
 //! Every CLI / API harness (`CodexDriver`, `ClaudeCodeDriver`, `GenericAcpDriver`,
 //! `ByokApiDriver`, plus M0 deterministic `FakeDriver`) implements `AgentDriver`
 //! and emits `FencedDriverEvent` envelopes bound to `(connection_id, daemon_epoch, conn_gen)`.
 
+pub mod acp;
+pub mod byok;
+pub mod claude;
+pub mod codex;
+pub mod discovery;
 pub mod fake;
 pub mod manifest;
+pub mod ndjson;
+pub mod process;
 pub mod protocol;
 pub mod registry;
 pub mod trait_def;
+pub mod transport;
 
-pub use fake::FakeDriver;
+use std::sync::Arc;
+
+use agc_core::error::CoreError;
+
+pub use acp::{AcpVendor, GenericAcpDriver};
+pub use byok::{
+    ByokApiDriver, ByokSecretProvider, FailClosedByokSecretProvider, StaticByokSecretProvider,
+};
+pub use claude::ClaudeCodeDriver;
+pub use codex::CodexDriver;
+pub use fake::{FakeDriver, FaultProfile};
 pub use manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
 pub use protocol::{
     ApprovalRequestPayload, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
@@ -20,6 +38,19 @@ pub use protocol::{
 };
 pub use registry::DriverRegistry;
 pub use trait_def::{AgentDriver, DriverEventChannels, DriverSession};
+
+/// Atomically registers all 4 built-in production harness drivers (`CodexDriver`,
+/// `ClaudeCodeDriver`, `GenericAcpDriver` for Antigravity ACP, and fail-closed `ByokApiDriver`)
+/// into `registry` (`P2.2`).
+pub fn register_builtin_drivers(registry: &mut DriverRegistry) -> Result<(), CoreError> {
+    let drivers: Vec<Arc<dyn AgentDriver>> = vec![
+        Arc::new(CodexDriver::new()),
+        Arc::new(ClaudeCodeDriver::new()),
+        Arc::new(GenericAcpDriver::new(AcpVendor::Antigravity)),
+        Arc::new(ByokApiDriver::new(Arc::new(FailClosedByokSecretProvider))),
+    ];
+    registry.register_batch(drivers).map_err(CoreError::from)
+}
 
 #[cfg(test)]
 mod tests {
@@ -35,12 +66,11 @@ mod tests {
 
     #[tokio::test]
     async fn fake_driver_enforces_fence_and_rejects_drift() {
-        let drifted = FakeDriver::new(HarnessKind::Codex).with_compatibility(
-            SchemaCompatibility::Refused {
+        let drifted =
+            FakeDriver::new(HarnessKind::Codex).with_compatibility(SchemaCompatibility::Refused {
                 cli_version: Some("9.9.9".into()),
                 reason: "untested schema".into(),
-            },
-        );
+            });
         let req = DriverLaunchRequest {
             connection_id: "conn-1".into(),
             seat_id: "seat-1".into(),
@@ -60,7 +90,10 @@ mod tests {
             port_base: 4100,
             env_allowlist: BTreeMap::new(),
         };
-        assert!(drifted.prepare_launch(req.clone()).await.is_err());
+        assert!(matches!(
+            drifted.prepare_launch(req.clone()).await,
+            Err(DriverError::SchemaDrift { .. })
+        ));
 
         let ok_driver = FakeDriver::new(HarnessKind::Codex);
         let plan = ok_driver.prepare_launch(req).await.unwrap();
@@ -87,13 +120,33 @@ mod tests {
     }
 
     #[test]
-    fn registry_rejects_duplicate_harness() {
+    fn registry_rejects_duplicate_harness_and_registers_builtins_atomically() {
         let mut reg = DriverRegistry::new();
-        reg.register(Arc::new(FakeDriver::new(HarnessKind::Codex)))
-            .unwrap();
+        register_builtin_drivers(&mut reg).unwrap();
+        let manifests = reg.list_manifests();
+        assert_eq!(manifests.len(), 4);
+        // P2.2: deterministic sorted driver_id order!
+        let ids: Vec<&str> = manifests.iter().map(|m| m.driver_id.as_str()).collect();
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort_unstable();
+        assert_eq!(ids, sorted_ids);
+
+        assert!(reg.get(HarnessKind::Codex).is_some());
+        assert!(reg.get(HarnessKind::ClaudeCode).is_some());
+        assert!(reg.get(HarnessKind::Acp).is_some());
+        assert!(reg.get(HarnessKind::Byok).is_some());
+
         assert!(matches!(
             reg.register(Arc::new(FakeDriver::new(HarnessKind::Codex))),
             Err(DriverError::DuplicateHarness(HarnessKind::Codex))
         ));
+
+        // P2.2: Failed batch registration leaves registry untouched.
+        let mut partial = DriverRegistry::new();
+        partial
+            .register(Arc::new(FakeDriver::new(HarnessKind::Acp)))
+            .unwrap();
+        assert!(register_builtin_drivers(&mut partial).is_err());
+        assert_eq!(partial.list_manifests().len(), 1);
     }
 }

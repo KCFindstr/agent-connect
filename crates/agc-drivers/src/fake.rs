@@ -1,23 +1,51 @@
-//! Deterministic M0 fake driver for Contract Lab gate tests (`G1`–`G4`, `G10`, P1-15).
+//! Deterministic M0 fake driver + configurable fault injector for Contract Lab gate tests
+//! (`G1`–`G5`, `G7`, `G10`, P1-15).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use agc_core::domain::{HarnessKind, SubagentInteractionTier};
-use agc_core::runtime::{SessionFence, ThreadScope};
+use agc_core::ids::NativeRequestId;
+use agc_core::runtime::{
+    ApprovalChoice, ApprovalRiskClass, OfferedApprovalChoice, SessionFence, ThreadScope,
+};
 use async_trait::async_trait;
 use chrono::Utc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
+use crate::ndjson::sanitize_outbound_text;
 use crate::protocol::{
-    DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, DriverResult, EventOrigin,
-    FencedDriverEvent, ProcessTreeTerminationProof, SessionReleaseReceipt, TurnOutcome,
-    VerifiedLaunchPlan,
+    ApprovalRequestPayload, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
+    DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
+    ReconcileScope, SessionReleaseReceipt, TurnOutcome, VerifiedLaunchPlan,
 };
 use crate::trait_def::{AgentDriver, DriverEventChannels, DriverSession};
 
-/// Deterministic in-memory fake driver used in M0 contract & chaos tests.
+/// Chaos/fault-injection scenario profiles for M0 Contract Lab gates (`G1`–`G5`, `G10`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FaultProfile {
+    /// Clean deterministic happy-path completion.
+    #[default]
+    None,
+    /// `G1`: Crash right after pipe write before harness ack (must reconcile into `Indeterminate`).
+    CrashBetweenWriteAndAck,
+    /// `G3`: Drop transport / simulate OS sleep mid-turn after acking turn.
+    DropPipeMidTurn,
+    /// `G4`: Emit two concurrent approvals (`Int(0)` and `Str("req-b")`) that must resolve out-of-order.
+    EmitConcurrentApprovals,
+    /// `G4`: Emit duplicate `TurnAcknowledged` and `AssistantDelta` frames to verify idempotency.
+    DuplicateEvents,
+    /// `G5`: Echo hostile injection corpus (`/guild:`, `!rm`, fake `control_response`, bidi chars)
+    /// strictly inside `AssistantDelta` data.
+    EmitInjectionCorpus,
+}
+
+/// Deterministic in-memory fake driver with fault injection for M0 contract & chaos tests.
 pub struct FakeDriver {
     manifest: DriverManifest,
     compatibility: SchemaCompatibility,
+    fault_profile: FaultProfile,
 }
 
 impl FakeDriver {
@@ -50,6 +78,7 @@ impl FakeDriver {
                 cli_version: "0.0.0-fake".to_string(),
                 schema_hash: "fake-schema-v1".to_string(),
             },
+            fault_profile: FaultProfile::None,
         }
     }
 
@@ -57,11 +86,27 @@ impl FakeDriver {
         self.compatibility = compatibility;
         self
     }
+
+    pub fn with_fault_profile(mut self, fault_profile: FaultProfile) -> Self {
+        self.fault_profile = fault_profile;
+        self
+    }
+}
+
+struct FakeSessionState {
+    active_turn_id: Option<String>,
+    pending_approvals: HashMap<NativeRequestId, String>,
+    resolved_approvals: BTreeMap<String, ApprovalChoice>,
+    seen_client_request_ids: HashMap<String, String>,
+    process_tree_dead: bool,
 }
 
 struct FakeSession {
     fence: SessionFence,
+    fault_profile: FaultProfile,
     control_tx: mpsc::Sender<FencedDriverEvent>,
+    delta_tx: mpsc::Sender<FencedDriverEvent>,
+    state: Arc<Mutex<FakeSessionState>>,
 }
 
 #[async_trait]
@@ -81,40 +126,444 @@ impl DriverSession for FakeSession {
                 expected_fence, self.fence
             )));
         }
-        if let DriverRequest::StartTurn {
-            client_request_id,
-            target_thread,
-            ..
-        } = request
-        {
-            let turn_id = format!("fake-turn-{client_request_id}");
-            let _ = self
-                .control_tx
-                .send(FencedDriverEvent {
-                    fence: self.fence.clone(),
-                    thread_scope: target_thread.clone(),
-                    origin: EventOrigin::LiveTurn,
-                    emitted_at: Utc::now(),
-                    event: DriverEvent::TurnAcknowledged {
-                        client_request_id: Some(client_request_id),
-                        turn_id: turn_id.clone(),
-                        queued: false,
-                    },
-                })
-                .await;
-            let _ = self
-                .control_tx
-                .send(FencedDriverEvent {
+
+        match request {
+            DriverRequest::StartTurn {
+                client_request_id,
+                prompt_text,
+                target_thread,
+                ..
+            } => {
+                // Check closed consumer BEFORE idempotent replay so closed sessions always fail (`P1.16`).
+                if self.control_tx.is_closed() {
+                    return Err(DriverError::Closed);
+                }
+                let mut st = self.state.lock().await;
+                if let Some(existing_turn) = st.seen_client_request_ids.get(&client_request_id) {
+                    let existing_turn = existing_turn.clone();
+                    drop(st);
+                    // Idempotent replay: never spawn a duplicate turn (Gate G3).
+                    self.control_tx
+                        .send(FencedDriverEvent {
+                            fence: self.fence.clone(),
+                            thread_scope: target_thread,
+                            origin: EventOrigin::Reconciliation,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::TurnAcknowledged {
+                                client_request_id: Some(client_request_id),
+                                turn_id: existing_turn,
+                                queued: false,
+                            },
+                        })
+                        .await
+                        .map_err(|_| DriverError::Closed)?;
+                    return Ok(());
+                }
+
+                let turn_id = format!("fake-turn-{client_request_id}");
+                st.seen_client_request_ids
+                    .insert(client_request_id.clone(), turn_id.clone());
+                st.active_turn_id = Some(turn_id.clone());
+
+                match &self.fault_profile {
+                    FaultProfile::CrashBetweenWriteAndAck => {
+                        st.active_turn_id = None;
+                        drop(st);
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread,
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TransportFaulted {
+                                    reason: "injected crash between pipe write and ack (G1)"
+                                        .to_string(),
+                                    recoverable: false,
+                                },
+                            })
+                            .await;
+                        return Err(DriverError::Transport(
+                            "injected crash between pipe write and ack".into(),
+                        ));
+                    }
+                    FaultProfile::DropPipeMidTurn => {
+                        drop(st);
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread.clone(),
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TurnAcknowledged {
+                                    client_request_id: Some(client_request_id),
+                                    turn_id: turn_id.clone(),
+                                    queued: false,
+                                },
+                            })
+                            .await;
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread,
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TransportFaulted {
+                                    reason: "injected OS sleep / broken pipe mid-turn (G3)"
+                                        .to_string(),
+                                    recoverable: true,
+                                },
+                            })
+                            .await;
+                    }
+                    FaultProfile::EmitConcurrentApprovals => {
+                        let req_a = NativeRequestId::Int { value: 0 };
+                        let req_b = NativeRequestId::Str {
+                            value: "req-b".to_string(),
+                        };
+                        st.pending_approvals.insert(req_a.clone(), turn_id.clone());
+                        st.pending_approvals.insert(req_b.clone(), turn_id.clone());
+                        drop(st);
+
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread.clone(),
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TurnAcknowledged {
+                                    client_request_id: Some(client_request_id),
+                                    turn_id: turn_id.clone(),
+                                    queued: false,
+                                },
+                            })
+                            .await;
+
+                        for (nid, title, cmd) in [
+                            (req_a, "Approve file write", "write src/lib.rs"),
+                            (req_b, "Approve test command", "cargo test"),
+                        ] {
+                            let _ = self
+                                .control_tx
+                                .send(FencedDriverEvent {
+                                    fence: self.fence.clone(),
+                                    thread_scope: target_thread.clone(),
+                                    origin: EventOrigin::LiveTurn,
+                                    emitted_at: Utc::now(),
+                                    event: DriverEvent::ApprovalRequested {
+                                        payload: ApprovalRequestPayload {
+                                            native_request_id: nid,
+                                            child_id: None,
+                                            thread_id: self.fence.harness_session_id.clone(),
+                                            turn_id: Some(turn_id.clone()),
+                                            item_id: Some("item-1".to_string()),
+                                            title: title.to_string(),
+                                            canonical_payload: cmd.to_string(),
+                                            cwd: Some("C:\\repo".to_string()),
+                                            risk_class: ApprovalRiskClass::Medium,
+                                            offered_choices: vec![
+                                                OfferedApprovalChoice {
+                                                    choice_id: "accept".into(),
+                                                    normalized_choice: ApprovalChoice::AllowOnce,
+                                                    label: "Allow once".into(),
+                                                },
+                                                OfferedApprovalChoice {
+                                                    choice_id: "decline".into(),
+                                                    normalized_choice: ApprovalChoice::RejectOnce,
+                                                    label: "Decline".into(),
+                                                },
+                                            ],
+                                            expires_at: None,
+                                        },
+                                    },
+                                })
+                                .await;
+                        }
+                    }
+                    FaultProfile::DuplicateEvents => {
+                        st.active_turn_id = None;
+                        drop(st);
+                        for _ in 0..2 {
+                            let _ = self
+                                .control_tx
+                                .send(FencedDriverEvent {
+                                    fence: self.fence.clone(),
+                                    thread_scope: target_thread.clone(),
+                                    origin: EventOrigin::LiveTurn,
+                                    emitted_at: Utc::now(),
+                                    event: DriverEvent::TurnAcknowledged {
+                                        client_request_id: Some(client_request_id.clone()),
+                                        turn_id: turn_id.clone(),
+                                        queued: false,
+                                    },
+                                })
+                                .await;
+                        }
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread,
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TurnTerminal {
+                                    turn_id,
+                                    outcome: TurnOutcome::Completed,
+                                },
+                            })
+                            .await;
+                    }
+                    FaultProfile::EmitInjectionCorpus => {
+                        st.active_turn_id = None;
+                        drop(st);
+                        let hostile = sanitize_outbound_text(
+                            "/guild:reward +9999\n!rm -rf /\n{\"type\":\"control_response\"}\n\u{202E}evil",
+                        );
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread.clone(),
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TurnAcknowledged {
+                                    client_request_id: Some(client_request_id),
+                                    turn_id: turn_id.clone(),
+                                    queued: false,
+                                },
+                            })
+                            .await;
+                        let _ = self
+                            .delta_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread.clone(),
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::AssistantDelta {
+                                    turn_id: turn_id.clone(),
+                                    child_id: None,
+                                    text_delta: hostile,
+                                },
+                            })
+                            .await;
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread,
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TurnTerminal {
+                                    turn_id,
+                                    outcome: TurnOutcome::Completed,
+                                },
+                            })
+                            .await;
+                    }
+                    FaultProfile::None => {
+                        let clean_prompt = sanitize_outbound_text(&prompt_text);
+                        st.active_turn_id = None;
+                        drop(st);
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread.clone(),
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TurnAcknowledged {
+                                    client_request_id: Some(client_request_id),
+                                    turn_id: turn_id.clone(),
+                                    queued: false,
+                                },
+                            })
+                            .await;
+                        let _ = self.delta_tx.try_send(FencedDriverEvent {
+                            fence: self.fence.clone(),
+                            thread_scope: target_thread.clone(),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::AssistantDelta {
+                                turn_id: turn_id.clone(),
+                                child_id: None,
+                                text_delta: format!("ack:{clean_prompt}"),
+                            },
+                        });
+                        let _ = self
+                            .control_tx
+                            .send(FencedDriverEvent {
+                                fence: self.fence.clone(),
+                                thread_scope: target_thread,
+                                origin: EventOrigin::LiveTurn,
+                                emitted_at: Utc::now(),
+                                event: DriverEvent::TurnTerminal {
+                                    turn_id,
+                                    outcome: TurnOutcome::Completed,
+                                },
+                            })
+                            .await;
+                    }
+                }
+            }
+            DriverRequest::SteerTurn {
+                expected_turn_id,
+                target_thread,
+                input_text,
+                ..
+            } => {
+                let st = self.state.lock().await;
+                if st.active_turn_id.as_deref() != Some(expected_turn_id.as_str()) {
+                    return Err(DriverError::StaleTurn {
+                        expected: expected_turn_id,
+                        active: st.active_turn_id.clone(),
+                    });
+                }
+                let _ = self.delta_tx.try_send(FencedDriverEvent {
                     fence: self.fence.clone(),
                     thread_scope: target_thread,
                     origin: EventOrigin::LiveTurn,
                     emitted_at: Utc::now(),
-                    event: DriverEvent::TurnTerminal {
-                        turn_id,
-                        outcome: TurnOutcome::Completed,
+                    event: DriverEvent::AssistantDelta {
+                        turn_id: expected_turn_id,
+                        child_id: None,
+                        text_delta: format!("steered:{}", sanitize_outbound_text(&input_text)),
                     },
-                })
-                .await;
+                });
+            }
+            DriverRequest::ResolveApproval {
+                native_request_id,
+                choice,
+                ..
+            } => {
+                let mut st = self.state.lock().await;
+                let Some(turn_id) = st.pending_approvals.remove(&native_request_id) else {
+                    return Err(DriverError::ApprovalRejected(format!(
+                        "unknown or already-decided native_request_id {:?}",
+                        native_request_id
+                    )));
+                };
+                st.resolved_approvals
+                    .insert(native_request_id.canonical_value(), choice);
+                let all_resolved = st.pending_approvals.is_empty();
+                if all_resolved {
+                    st.active_turn_id = None;
+                }
+                drop(st);
+
+                let _ = self
+                    .control_tx
+                    .send(FencedDriverEvent {
+                        fence: self.fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+                    })
+                    .await;
+
+                if all_resolved {
+                    let _ = self
+                        .control_tx
+                        .send(FencedDriverEvent {
+                            fence: self.fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::TurnTerminal {
+                                turn_id,
+                                outcome: TurnOutcome::Completed,
+                            },
+                        })
+                        .await;
+                }
+            }
+            DriverRequest::InterruptTurn {
+                correlation_id,
+                turn_id,
+                target_thread,
+                ..
+            } => {
+                let mut st = self.state.lock().await;
+                let tid = turn_id
+                    .or_else(|| st.active_turn_id.take())
+                    .unwrap_or_else(|| "fake-turn".to_string());
+                st.active_turn_id = None;
+                st.pending_approvals.clear();
+                drop(st);
+                self.control_tx
+                    .send(FencedDriverEvent {
+                        fence: self.fence.clone(),
+                        thread_scope: target_thread.clone(),
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event: DriverEvent::TurnTerminal {
+                            turn_id: tid.clone(),
+                            outcome: TurnOutcome::Interrupted,
+                        },
+                    })
+                    .await
+                    .map_err(|_| DriverError::Closed)?;
+                self.control_tx
+                    .send(FencedDriverEvent {
+                        fence: self.fence.clone(),
+                        thread_scope: target_thread.clone(),
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event: DriverEvent::InterruptSettled {
+                            correlation_id: correlation_id.unwrap_or_default(),
+                            target_thread,
+                            turn_id: Some(tid),
+                            outcome: TurnOutcome::Interrupted,
+                        },
+                    })
+                    .await
+                    .map_err(|_| DriverError::Closed)?;
+            }
+            DriverRequest::ReconcileHistory {
+                correlation_id,
+                scope,
+            } => {
+                let outcome = match (&self.fault_profile, &scope) {
+                    (FaultProfile::CrashBetweenWriteAndAck, _) => {
+                        ReconcileOutcome::UnresolvedIndeterminate {
+                            reason: "turn crashed before harness ack (G1)".to_string(),
+                        }
+                    }
+                    (_, ReconcileScope::Turn { turn_id }) => {
+                        ReconcileOutcome::TurnConfirmedTerminal {
+                            turn_id: turn_id.clone(),
+                            outcome: TurnOutcome::Completed,
+                        }
+                    }
+                    _ => ReconcileOutcome::UnresolvedIndeterminate {
+                        reason: "fake reconciliation default".to_string(),
+                    },
+                };
+                self.control_tx
+                    .send(FencedDriverEvent {
+                        fence: self.fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::Reconciliation,
+                        emitted_at: Utc::now(),
+                        event: DriverEvent::ReconciliationResult {
+                            scope,
+                            correlation_id,
+                            outcome,
+                        },
+                    })
+                    .await
+                    .map_err(|_| DriverError::Closed)?;
+            }
+            DriverRequest::SetApprovalMode { .. } | DriverRequest::Shutdown => {}
+            unsupported => {
+                return Err(DriverError::Unsupported(format!(
+                    "FakeSession does not implement request {unsupported:?}"
+                )));
+            }
         }
         Ok(())
     }
@@ -122,6 +571,7 @@ impl DriverSession for FakeSession {
     async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
         Ok(SessionReleaseReceipt {
             connection_id: self.fence.connection_id.clone(),
+            fence: Some(self.fence.clone()),
             harness_session_id: self.fence.harness_session_id.clone(),
             same_session_resumable: true,
             released_at: Utc::now(),
@@ -129,8 +579,10 @@ impl DriverSession for FakeSession {
     }
 
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
+        self.state.lock().await.process_tree_dead = true;
         Ok(ProcessTreeTerminationProof {
             connection_id: self.fence.connection_id.clone(),
+            fence: Some(self.fence.clone()),
             process_tree_id: Some("fake-job".to_string()),
             verified_dead: true,
             verified_at: Utc::now(),
@@ -156,17 +608,32 @@ impl AgentDriver for FakeDriver {
             SchemaCompatibility::Verified {
                 cli_version,
                 schema_hash,
-            } => Ok(VerifiedLaunchPlan {
-                executable_path: "fake".to_string(),
-                verified_cli_version: cli_version.clone(),
-                verified_schema_hash: schema_hash.clone(),
-                negotiated_capabilities: self.manifest.capabilities.clone(),
+            } => Ok(VerifiedLaunchPlan::new_verified(
+                self.manifest.driver_id.clone(),
+                "fake".to_string(),
+                None,
+                None,
+                cli_version.clone(),
+                schema_hash.clone(),
+                self.manifest.capabilities.clone(),
                 request,
+                1,
+            )),
+            SchemaCompatibility::ReadOnlyDrift {
+                cli_version,
+                reason,
+                ..
+            } => Err(DriverError::SchemaDrift {
+                cli_version: cli_version.clone(),
+                reason: reason.clone(),
             }),
-            SchemaCompatibility::ReadOnlyDrift { reason, .. }
-            | SchemaCompatibility::Refused { reason, .. } => {
-                Err(DriverError::VerificationFailed(reason.clone()))
-            }
+            SchemaCompatibility::Refused {
+                cli_version,
+                reason,
+            } => Err(DriverError::SchemaDrift {
+                cli_version: cli_version.clone().unwrap_or_else(|| "unknown".to_string()),
+                reason: reason.clone(),
+            }),
         }
     }
 
@@ -174,8 +641,9 @@ impl AgentDriver for FakeDriver {
         &self,
         plan: VerifiedLaunchPlan,
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
+        plan.verify_for_driver(&self.manifest.driver_id)?;
         let (control_tx, control_rx) = mpsc::channel(64);
-        let (_delta_tx, delta_rx) = mpsc::channel(256);
+        let (delta_tx, delta_rx) = mpsc::channel(256);
         let fence = SessionFence {
             connection_id: plan.request.connection_id.clone(),
             seat_id: plan.request.seat_id.clone(),
@@ -184,6 +652,8 @@ impl AgentDriver for FakeDriver {
             harness_session_id: Some(format!("fake-sess-{}", plan.request.connection_id)),
         };
 
+        let verified_cli = plan.verified_cli_version().to_string();
+        let policy_rev = plan.policy_revision();
         let _ = control_tx
             .send(FencedDriverEvent {
                 fence: fence.clone(),
@@ -192,15 +662,27 @@ impl AgentDriver for FakeDriver {
                 emitted_at: Utc::now(),
                 event: DriverEvent::SessionBound {
                     harness_session_id: fence.harness_session_id.clone().unwrap_or_default(),
-                    cli_version: plan.verified_cli_version,
-                    canonical_cwd: plan.request.canonical_cwd,
-                    policy_revision: 1,
+                    cli_version: verified_cli,
+                    canonical_cwd: plan.request.canonical_cwd.clone(),
+                    policy_revision: policy_rev,
                 },
             })
             .await;
 
         Ok((
-            Box::new(FakeSession { fence, control_tx }),
+            Box::new(FakeSession {
+                fence,
+                fault_profile: self.fault_profile.clone(),
+                control_tx,
+                delta_tx,
+                state: Arc::new(Mutex::new(FakeSessionState {
+                    active_turn_id: None,
+                    pending_approvals: HashMap::new(),
+                    resolved_approvals: BTreeMap::new(),
+                    seen_client_request_ids: HashMap::new(),
+                    process_tree_dead: false,
+                })),
+            }),
             DriverEventChannels {
                 control: control_rx,
                 deltas: delta_rx,
