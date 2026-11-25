@@ -1,0 +1,2101 @@
+//! World topology, Project Pods, safe Project Storage orphaning & Build Mode edits (§7.1).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use chrono::Utc;
+use serde_json::{Map, Value};
+use sqlx::Row;
+
+use crate::domain::{
+    CollaborationMode, ProjectPod, ProjectRugBounds, ProjectWorkspaceSummary, SeatInstance,
+    StationKind, TownObject, TownTile, UpdateProjectRequest,
+};
+use crate::error::{CoreError, CoreResult, RejectionCode};
+use crate::ids::{ProjectId, MAX_SAFE_JS_INT};
+use crate::policy::Principal;
+use crate::runtime::{ApprovalDecisionState, ApprovalRiskClass, SeatRuntimeSnapshot};
+use crate::settings::{BuildEditRequest, BuildUndoEntry};
+use crate::store::{
+    CampusSnapshot, CompanionCampusSnapshot, CompanionPendingApprovalSummary,
+    CompanionProjectSummary, SCHEMA_VERSION,
+};
+
+use super::causal::start_of_utc_day_ms;
+use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
+
+const MAX_SPEND_USD_PER_DAY: f64 = 1_000_000.0;
+const MAX_GIT_META_READ_BYTES: u64 = 4096;
+
+fn validate_axial_rot(rot: u8) -> CoreResult<()> {
+    if rot > 3 {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("rotation `{rot}` out of range: must be 0..=3 (0=SE, 1=SW, 2=NW, 3=NE)"),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_stored_rot(rot_i64: i64) -> CoreResult<u8> {
+    if !(0..=3).contains(&rot_i64) {
+        return Err(CoreError::Storage(format!(
+            "corrupt stored town_objects.rot `{rot_i64}` (expected 0..=3)"
+        )));
+    }
+    u8::try_from(rot_i64)
+        .map_err(|_| CoreError::Storage(format!("corrupt stored town_objects.rot `{rot_i64}`")))
+}
+
+fn decode_row_rot(row: &sqlx::sqlite::SqliteRow, object_id: &str) -> CoreResult<u8> {
+    let rot_i64: i64 = row.try_get("rot").map_err(|err| {
+        CoreError::Storage(format!(
+            "corrupt non-integer town_objects.rot for `{object_id}`: {err}"
+        ))
+    })?;
+    decode_stored_rot(rot_i64)
+}
+
+fn validate_project_name(name: &str) -> CoreResult<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 120 || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project name must be 1..=120 single-line non-control characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_accent_color(color: &str) -> CoreResult<String> {
+    let trimmed = color.trim();
+    let hex_part = trimmed.strip_prefix('#').ok_or_else(|| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project accentColor must be a hex color (#RGB, #RRGGBB, or #RRGGBBAA)",
+        )
+    })?;
+    if !matches!(hex_part.len(), 3 | 6 | 8) || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project accentColor must be a hex color (#RGB, #RRGGBB, or #RRGGBBAA)",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_shape_glyph(glyph: &str) -> CoreResult<String> {
+    let trimmed = glyph.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 8 || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project shapeGlyph must be 1..=8 non-control characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_budget_limits(
+    max_turns: Option<u32>,
+    max_tokens: Option<i64>,
+    max_spend: Option<f64>,
+) -> CoreResult<()> {
+    if let Some(turns) = max_turns {
+        if turns == 0 {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "maxTurnsPerHour must be >= 1 or null",
+            ));
+        }
+    }
+    if let Some(tokens) = max_tokens {
+        if !(1..=MAX_SAFE_JS_INT).contains(&tokens) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "maxTokensPerHour must be within 1..=MAX_SAFE_JS_INT or null",
+            ));
+        }
+    }
+    if let Some(spend) = max_spend {
+        if !spend.is_finite() || !(0.0..=MAX_SPEND_USD_PER_DAY).contains(&spend) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "maxSpendUsdPerDay must be a finite number in 0.0..=1000000.0 or null",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project repoPath must be a valid single-line directory path",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project repoPath must be an absolute directory path",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project repoPath does not exist or is inaccessible",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project repoPath must reference an existing non-symlink directory",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
+    let mode_str: String = row.get("collaboration_mode");
+    let allow_multi: i64 = row.get("allow_multiple_seats_per_family");
+    let orphaned_raw: Option<String> = row.get("orphaned_at");
+    let created_raw: String = row.get("created_at");
+    let max_turns_i64: Option<i64> = row.get("max_turns_per_hour");
+    let max_turns_per_hour = match max_turns_i64 {
+        Some(v) => Some(u32::try_from(v).map_err(|_| {
+            CoreError::Storage(format!(
+                "corrupt projects.max_turns_per_hour `{v}` exceeds u32 range"
+            ))
+        })?),
+        None => None,
+    };
+    Ok(ProjectPod {
+        id: row.get("id"),
+        name: row.get("name"),
+        repo_path: row.get("repo_path"),
+        repo_trust_hash: row.get("repo_trust_hash"),
+        accent_color: row.get("accent_color"),
+        shape_glyph: row.get("shape_glyph"),
+        collaboration_mode: parse_enum(&mode_str)?,
+        allow_multiple_seats_per_family: allow_multi != 0,
+        coordinator_seat_id: row.get("coordinator_seat_id"),
+        whiteboard_object_id: row.get("whiteboard_object_id"),
+        policy_revision: row.get("policy_revision"),
+        orphaned_at: orphaned_raw.as_deref().map(parse_rfc3339).transpose()?,
+        created_at: parse_rfc3339(&created_raw)?,
+        max_turns_per_hour,
+        max_tokens_per_hour: row.get("max_tokens_per_hour"),
+        max_spend_usd_per_day: row.get("max_spend_usd_per_day"),
+    })
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let max_usize = usize::try_from(max_bytes).ok()?;
+    let bytes = crate::artifact_fs::read_no_follow_bounded(path, max_usize).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Validates a Git branch name (after stripping `refs/heads/`) against Git `check-ref-format` rules (#4).
+fn is_valid_git_branch_name(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch.len() > 256
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.starts_with('.')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("//")
+    {
+        return false;
+    }
+    if branch.chars().any(|c| {
+        c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    for seg in branch.split('/') {
+        if seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves a relative or absolute Git metadata pointer (`gitdir:`, `commondir`, `core.worktree`)
+/// component-by-component WITHOUT collapsing `junction/..` or `regular_file/..` prior to
+/// symlink/reparse/directory verification (R4 P1 #4, R5 P2). Preserves UNC prefixes (`\\?\UNC\`).
+fn resolve_path_step_by_step_no_follow(base: &Path, raw: &str) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    let raw_path = Path::new(raw);
+    let normalized_target = crate::artifact_fs::normalize_windows_verbatim_prefix(raw_path).ok()?;
+    let target = normalized_target.as_path();
+    let mut cur = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        // Preserve UNC namespaces (`\\?\UNC\server\share` -> `\\server\share`) rather than
+        // stripping `\\?\` blindly into a relative `UNC\` path (R5 P2, R7 P2).
+        let normalized_base = crate::artifact_fs::normalize_windows_verbatim_prefix(base).ok()?;
+        crate::artifact_fs::reject_symlink_or_reparse_ancestors_existing(&normalized_base).ok()?;
+        let base_meta = std::fs::symlink_metadata(&normalized_base).ok()?;
+        if crate::artifact_fs::is_symlink_or_reparse(&base_meta) || !base_meta.is_dir() {
+            return None;
+        }
+        normalized_base
+    };
+
+    let comps: Vec<Component<'_>> = target.components().collect();
+    let last_idx = comps.len().saturating_sub(1);
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx == last_idx;
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if crate::artifact_fs::is_symlink_or_reparse(&meta) {
+                    return None;
+                }
+                // Every traversed non-leaf component MUST be a real directory (blocks `file/..`, R5 P2).
+                if !is_last && !meta.is_dir() {
+                    return None;
+                }
+            }
+            Component::ParentDir => {
+                // Verify current path is a non-reparse directory BEFORE popping it!
+                let before_meta = std::fs::symlink_metadata(&cur).ok()?;
+                if crate::artifact_fs::is_symlink_or_reparse(&before_meta) || !before_meta.is_dir()
+                {
+                    return None;
+                }
+                if !cur.pop() {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if crate::artifact_fs::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    return None;
+                }
+            }
+        }
+    }
+    crate::artifact_fs::reject_symlink_or_reparse_ancestors_existing(&cur).ok()?;
+    Some(cur)
+}
+
+fn is_real_git_metadata_root(dir: &Path) -> bool {
+    let head_ok = std::fs::symlink_metadata(dir.join("HEAD"))
+        .map(|m| !crate::artifact_fs::is_symlink_or_reparse(&m) && m.is_file())
+        .unwrap_or(false);
+    let objects_ok = std::fs::symlink_metadata(dir.join("objects"))
+        .map(|m| !crate::artifact_fs::is_symlink_or_reparse(&m) && m.is_dir())
+        .unwrap_or(false);
+    head_ok && objects_ok
+}
+
+/// Parses a Git INI config value supporting quoting, escapes (`\"`, `\\`, `\n`, `\t`, `\b`),
+/// and unquoted trailing `#`/`;` comments (R5 P2).
+fn parse_git_ini_value(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.trim_start().chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{0008}'),
+                Some(other) => out.push(other),
+                None => return None,
+            }
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        out.push(ch);
+    }
+    if in_quotes {
+        return None;
+    }
+    // Trim trailing unquoted whitespace (already respected quoted spaces by stopping at quote end;
+    // trim_end on unquoted tail).
+    let trimmed = if raw.trim_end().ends_with('"') {
+        out
+    } else {
+        out.trim_end().to_string()
+    };
+    Some(trimmed)
+}
+
+/// Joins Git INI line continuations (lines ending with an unescaped trailing `\` OUTSIDE an
+/// unquoted `#`/`;` comment) into logical lines (R5 P2, R7 P2).
+fn join_git_ini_logical_lines(config_text: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for raw_line in config_text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let mut escaped = false;
+        let mut in_comment = false;
+        let mut continues = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_comment {
+                break;
+            }
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                if chars.peek().is_none() {
+                    continues = true;
+                    break;
+                }
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if !in_quotes && (ch == '#' || ch == ';') {
+                in_comment = true;
+            }
+        }
+        if continues {
+            current.push_str(&line[..line.len() - 1]);
+        } else {
+            current.push_str(line);
+            logical.push(std::mem::take(&mut current));
+            in_quotes = false;
+        }
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+    logical
+}
+
+/// Parses the LAST `worktree = <path>` assignment inside `[core]` in a Git `config` file,
+/// supporting same-line `[core] worktree = ...` assignments, recording EVERY assignment
+/// (including empty `worktree = ""` which clears any earlier path), and validating the final
+/// value (R5 P2, R7 P2).
+fn parse_git_config_core_worktree(config_text: &str) -> Option<String> {
+    let mut in_core = false;
+    let mut last_assignment: Option<Option<String>> = None;
+    for line in join_git_ini_logical_lines(config_text) {
+        let mut rest = line.trim();
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let mut close_idx = None;
+            let mut in_q = false;
+            let mut esc = false;
+            for (idx, ch) in after_open.char_indices() {
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                match ch {
+                    '\\' if in_q => esc = true,
+                    '"' => in_q = !in_q,
+                    ']' if !in_q => {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(ci) = close_idx else {
+                continue;
+            };
+            let section = after_open[..ci].trim();
+            in_core = section.eq_ignore_ascii_case("core");
+            rest = after_open[ci + 1..].trim();
+            if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+                continue;
+            }
+        }
+        if in_core {
+            if let Some((k, v)) = rest.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("worktree") {
+                    last_assignment = Some(parse_git_ini_value(v));
+                }
+            }
+        }
+    }
+    match last_assignment {
+        Some(Some(val)) if !val.is_empty() && !val.chars().any(char::is_control) => Some(val),
+        _ => None,
+    }
+}
+
+/// Validates an external Git worktree or absorbed submodule `gitdir` (#4, R3/R4 P1 #4 & P2):
+/// - Worktree (`<common>/worktrees/<name>`): requires valid `commondir` -> real Git root
+///   (`HEAD` + `objects`), parent match, AND no-follow `gitdir` back-pointer resolving strictly
+///   to `canonical_repo/.git`.
+/// - Absorbed submodule (`<super_git>/modules/<name...>`): requires an ancestor `modules` dir
+///   directly under a real Git root (`HEAD` + `objects`), real Git metadata in `canonical_gitdir`
+///   (`HEAD` + `objects`), AND `[core] worktree` in `config` resolving (no-follow) to `canonical_repo`.
+fn verify_external_git_metadata_dir(canonical_repo: &Path, canonical_gitdir: &Path) -> bool {
+    let Some(parent_dir) = canonical_gitdir.parent() else {
+        return false;
+    };
+    let parent_name = parent_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+
+    // Case 1: Linked Git worktree (`<common>/worktrees/<name>`).
+    if parent_name == "worktrees" {
+        let commondir_path = canonical_gitdir.join("commondir");
+        let Some(commondir_raw) =
+            read_regular_file_bounded(&commondir_path, MAX_GIT_META_READ_BYTES)
+        else {
+            return false;
+        };
+        let trimmed = commondir_raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+            || trimmed.chars().any(char::is_control)
+        {
+            return false;
+        }
+        let Some(resolved_common) = resolve_path_step_by_step_no_follow(canonical_gitdir, trimmed)
+        else {
+            return false;
+        };
+        let Ok(common_meta) = std::fs::symlink_metadata(&resolved_common) else {
+            return false;
+        };
+        if crate::artifact_fs::is_symlink_or_reparse(&common_meta) || !common_meta.is_dir() {
+            return false;
+        }
+        let Ok(canonical_common) = std::fs::canonicalize(&resolved_common) else {
+            return false;
+        };
+        if parent_dir != canonical_common.join("worktrees") {
+            return false;
+        }
+        if !is_real_git_metadata_root(&canonical_common) {
+            return false;
+        }
+
+        // Strict no-follow back-pointer verification to `canonical_repo/.git` file.
+        let back_ptr_path = canonical_gitdir.join("gitdir");
+        let Some(back_raw) = read_regular_file_bounded(&back_ptr_path, MAX_GIT_META_READ_BYTES)
+        else {
+            return false;
+        };
+        let back_trimmed = back_raw.trim();
+        if back_trimmed.is_empty()
+            || back_trimmed.contains('\n')
+            || back_trimmed.contains('\r')
+            || back_trimmed.chars().any(char::is_control)
+        {
+            return false;
+        }
+        let Some(resolved_back) =
+            resolve_path_step_by_step_no_follow(canonical_gitdir, back_trimmed)
+        else {
+            return false;
+        };
+        let Ok(back_meta) = std::fs::symlink_metadata(&resolved_back) else {
+            return false;
+        };
+        if crate::artifact_fs::is_symlink_or_reparse(&back_meta) || !back_meta.is_file() {
+            return false;
+        }
+        let Ok(canonical_back) = std::fs::canonicalize(&resolved_back) else {
+            return false;
+        };
+        let Ok(expected_dot_git) = std::fs::canonicalize(canonical_repo.join(".git")) else {
+            return false;
+        };
+        return canonical_back == expected_dot_git;
+    }
+
+    // Case 2: Standard absorbed Git submodule (`<super_git>/modules/<name...>`).
+    let mut ancestor_opt = canonical_gitdir.parent();
+    let mut super_git_root: Option<&Path> = None;
+    while let Some(anc) = ancestor_opt {
+        if anc.file_name().and_then(|n| n.to_str()) == Some("modules") {
+            if let Some(candidate_root) = anc.parent() {
+                if is_real_git_metadata_root(candidate_root) {
+                    super_git_root = Some(candidate_root);
+                    break;
+                }
+            }
+        }
+        ancestor_opt = anc.parent();
+    }
+    if super_git_root.is_none() || !is_real_git_metadata_root(canonical_gitdir) {
+        return false;
+    }
+    let config_path = canonical_gitdir.join("config");
+    let Some(config_text) = read_regular_file_bounded(&config_path, MAX_GIT_META_READ_BYTES) else {
+        return false;
+    };
+    let Some(wt_raw) = parse_git_config_core_worktree(&config_text) else {
+        return false;
+    };
+    let Some(resolved_wt) = resolve_path_step_by_step_no_follow(canonical_gitdir, &wt_raw) else {
+        return false;
+    };
+    let Ok(wt_meta) = std::fs::symlink_metadata(&resolved_wt) else {
+        return false;
+    };
+    if crate::artifact_fs::is_symlink_or_reparse(&wt_meta) || !wt_meta.is_dir() {
+        return false;
+    }
+    let Ok(canonical_wt) = std::fs::canonicalize(&resolved_wt) else {
+        return false;
+    };
+    canonical_wt == canonical_repo
+}
+
+/// Safe, bounded, no-symlink Git branch reader for `<repo_path>/.git/HEAD` (run on blocking pool).
+/// Rejects symlinks/reparse points, oversized/non-regular files, unverified external `gitdir:`
+/// escapes, and refnames violating Git `check-ref-format` (#4, #8).
+pub fn detect_git_branch_safe(repo_path: &str) -> Option<String> {
+    let repo_dir = Path::new(repo_path);
+    crate::artifact_fs::reject_symlink_or_reparse_ancestors_existing(repo_dir).ok()?;
+    let repo_meta = std::fs::symlink_metadata(repo_dir).ok()?;
+    if crate::artifact_fs::is_symlink_or_reparse(&repo_meta) || !repo_meta.is_dir() {
+        return None;
+    }
+    let canonical_repo = std::fs::canonicalize(repo_dir).ok()?;
+    let dot_git = repo_dir.join(".git");
+    let dot_git_meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if crate::artifact_fs::is_symlink_or_reparse(&dot_git_meta) {
+        return None;
+    }
+
+    let head_path = if dot_git_meta.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git_meta.is_file() {
+        let content = read_regular_file_bounded(&dot_git, MAX_GIT_META_READ_BYTES)?;
+        let gitdir_raw = content.trim().strip_prefix("gitdir:")?.trim();
+        if gitdir_raw.is_empty()
+            || gitdir_raw.contains('\n')
+            || gitdir_raw.contains('\r')
+            || gitdir_raw.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let resolved = resolve_path_step_by_step_no_follow(repo_dir, gitdir_raw)?;
+        let target_meta = std::fs::symlink_metadata(&resolved).ok()?;
+        if crate::artifact_fs::is_symlink_or_reparse(&target_meta) || !target_meta.is_dir() {
+            return None;
+        }
+        let canonical_gitdir = std::fs::canonicalize(&resolved).ok()?;
+        let inside_repo = canonical_gitdir.starts_with(&canonical_repo);
+        if !inside_repo && !verify_external_git_metadata_dir(&canonical_repo, &canonical_gitdir) {
+            return None;
+        }
+        canonical_gitdir.join("HEAD")
+    } else {
+        return None;
+    };
+
+    let head = read_regular_file_bounded(&head_path, MAX_GIT_META_READ_BYTES)?;
+    let trimmed = head.trim();
+    if trimmed.contains('\n') || trimmed.contains('\r') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(ref_path) = trimmed.strip_prefix("ref:") {
+        let r = ref_path.trim();
+        let branch = r.strip_prefix("refs/heads/")?;
+        if !is_valid_git_branch_name(branch) {
+            return None;
+        }
+        Some(branch.to_string())
+    } else if matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed[..7].to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
+    let read_dim = |key: &str, alt: &str| -> u32 {
+        obj.metadata
+            .get(key)
+            .or_else(|| obj.metadata.get(alt))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v >= 1 && v <= 32)
+            .unwrap_or(4)
+    };
+    let raw_w = read_dim("w", "width");
+    let raw_h = read_dim("h", "height");
+    // Quarter-turn rotations (`1=SW`, `3=NE`) swap width & height along the isometric axes (#14).
+    let (w, h) = if obj.rot % 2 == 1 {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
+    ProjectRugBounds {
+        gx: obj.gx,
+        gz: obj.gz,
+        w,
+        h,
+    }
+}
+
+async fn ensure_project_exists_tx(
+    tx: &mut sqlx::SqliteConnection,
+    project_id: &str,
+) -> CoreResult<()> {
+    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    if exists == 0 {
+        return Err(CoreError::NotFound(format!("project `{project_id}`")));
+    }
+    Ok(())
+}
+
+async fn count_project_anchors_tx(
+    tx: &mut sqlx::SqliteConnection,
+    project_id: &str,
+) -> CoreResult<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM town_objects WHERE project_id = ? AND kind IN ('coding_desk', 'rug_pod')",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))
+}
+
+struct WorkspaceSummaryCounters {
+    worktree_counts: HashMap<String, u32>,
+    approval_counts: HashMap<String, u32>,
+    open_quest_counts: HashMap<String, u32>,
+    spend_by_proj: HashMap<String, f64>,
+    turns_by_proj: HashMap<String, u32>,
+}
+
+async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
+    let rows = sqlx::query(
+        "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
+         FROM projects ORDER BY created_at_ms ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+    rows.iter().map(row_to_project).collect()
+}
+
+async fn list_tiles_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<TownTile>> {
+    let rows = sqlx::query("SELECT gx, gz, tile_kind, variant FROM town_tiles ORDER BY gx, gz")
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| TownTile {
+            gx: r.get("gx"),
+            gz: r.get("gz"),
+            tile_kind: r.get("tile_kind"),
+            variant: r.get("variant"),
+        })
+        .collect())
+}
+
+async fn list_objects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<TownObject>> {
+    let rows = sqlx::query(
+        "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json FROM town_objects ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: String = row.get("id");
+        let kind_str: String = row.get("kind");
+        let rot = decode_row_rot(&row, &id)?;
+        let meta_raw: String = row.get("metadata_json");
+        let metadata: Map<String, Value> = serde_json::from_str(&meta_raw)?;
+        out.push(TownObject {
+            id,
+            kind: parse_enum(&kind_str)?,
+            asset_id: row.get("asset_id"),
+            gx: row.get("gx"),
+            gz: row.get("gz"),
+            rot,
+            project_id: row.get("project_id"),
+            metadata,
+        });
+    }
+    Ok(out)
+}
+
+async fn collect_workspace_counters_tx(
+    conn: &mut sqlx::SqliteConnection,
+) -> CoreResult<WorkspaceSummaryCounters> {
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let one_hour_ago_ms = now_ms - 3_600_000;
+    let day_start_ms = start_of_utc_day_ms(now);
+
+    let mut worktree_counts: HashMap<String, u32> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT s.project_id AS project_id, COUNT(*) AS cnt
+         FROM worktree_bindings w
+         JOIN seat_instances s ON s.seat_id = w.seat_id
+         WHERE w.state = 'active'
+           AND (w.lease_holder_connection_id IS NOT NULL OR w.worktree_path != w.repo_common_dir)
+         GROUP BY s.project_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?
+    {
+        let pid: String = row.get("project_id");
+        let cnt: i64 = row.get("cnt");
+        worktree_counts.insert(pid, u32::try_from(cnt.max(0)).unwrap_or(u32::MAX));
+    }
+
+    let mut approval_counts: HashMap<String, u32> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT s.project_id AS project_id, COUNT(*) AS cnt
+         FROM approvals a
+         JOIN seat_instances s ON s.seat_id = a.seat_id
+         WHERE a.decision_state = 'pending'
+           AND a.vendor_resolution = 'open'
+           AND a.expires_at_ms > ?
+         GROUP BY s.project_id",
+    )
+    .bind(now_ms)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?
+    {
+        let pid: String = row.get("project_id");
+        let cnt: i64 = row.get("cnt");
+        approval_counts.insert(pid, u32::try_from(cnt.max(0)).unwrap_or(u32::MAX));
+    }
+
+    let mut open_quest_counts: HashMap<String, u32> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT project_id, COUNT(*) AS cnt
+         FROM whiteboard_tasks
+         WHERE status != 'done'
+         GROUP BY project_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?
+    {
+        let pid: String = row.get("project_id");
+        let cnt: i64 = row.get("cnt");
+        open_quest_counts.insert(pid, u32::try_from(cnt.max(0)).unwrap_or(u32::MAX));
+    }
+
+    // Timestamped delta + legacy cumulative-watermark spend aggregation matching `causal::sum_project_spend_since_tx`.
+    let mut delta_spend_by_proj: HashMap<String, f64> = HashMap::new();
+    let mut watermark_spend: HashMap<(String, String, String, String), f64> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT s.project_id AS project_id, u.seat_id, u.child_key, u.source_frame_id,
+                u.accounting_mode, COALESCE(u.estimated_cost_usd, 0.0) AS cost_usd
+         FROM usage_samples u
+         JOIN seat_instances s ON s.seat_id = u.seat_id
+         WHERE u.observed_at_ms >= ?
+           AND u.harness_turn_id != '__watermark__'",
+    )
+    .bind(day_start_ms)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?
+    {
+        let pid: String = row.get("project_id");
+        let mode: String = row.get("accounting_mode");
+        let cost: f64 = row.get("cost_usd");
+        let safe_cost = if cost.is_finite() && cost > 0.0 {
+            cost
+        } else {
+            0.0
+        };
+        if mode == "cumulative_watermark" {
+            let key = (
+                pid,
+                row.get::<String, _>("seat_id"),
+                row.get::<String, _>("child_key"),
+                row.get::<String, _>("source_frame_id"),
+            );
+            watermark_spend
+                .entry(key)
+                .and_modify(|cur| {
+                    if safe_cost > *cur {
+                        *cur = safe_cost;
+                    }
+                })
+                .or_insert(safe_cost);
+        } else {
+            *delta_spend_by_proj.entry(pid).or_insert(0.0) += safe_cost;
+        }
+    }
+    let mut spend_by_proj = delta_spend_by_proj;
+    for ((pid, _, _, _), cost) in watermark_spend {
+        *spend_by_proj.entry(pid).or_insert(0.0) += cost;
+    }
+
+    let mut turns_by_proj: HashMap<String, u32> = HashMap::new();
+    for row in sqlx::query(
+        "SELECT s.project_id AS project_id, COUNT(*) AS cnt
+         FROM operations o
+         JOIN seat_instances s ON s.seat_id = o.seat_id
+         WHERE o.created_at_ms >= ?
+           AND (o.state != 'failed' OR o.connection_id IS NOT NULL)
+         GROUP BY s.project_id",
+    )
+    .bind(one_hour_ago_ms)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?
+    {
+        let pid: String = row.get("project_id");
+        let cnt: i64 = row.get("cnt");
+        turns_by_proj.insert(pid, u32::try_from(cnt.max(0)).unwrap_or(u32::MAX));
+    }
+
+    Ok(WorkspaceSummaryCounters {
+        worktree_counts,
+        approval_counts,
+        open_quest_counts,
+        spend_by_proj,
+        turns_by_proj,
+    })
+}
+
+async fn assemble_project_workspace_summaries(
+    projects: &[ProjectPod],
+    objects: &[TownObject],
+    seats: &[SeatInstance],
+    counters: WorkspaceSummaryCounters,
+) -> CoreResult<Vec<ProjectWorkspaceSummary>> {
+    let repo_targets: Vec<(ProjectId, String)> = projects
+        .iter()
+        .filter_map(|p| p.repo_path.as_ref().map(|r| (p.id.clone(), r.clone())))
+        .collect();
+    let branches: HashMap<ProjectId, Option<String>> = if repo_targets.is_empty() {
+        HashMap::new()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            repo_targets
+                .into_iter()
+                .map(|(pid, repo)| {
+                    let branch = detect_git_branch_safe(&repo);
+                    (pid, branch)
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    };
+
+    let mut out = Vec::with_capacity(projects.len());
+    for project in projects {
+        let active_seat_count = u32::try_from(
+            seats
+                .iter()
+                .filter(|s| {
+                    s.project_id == project.id
+                        && s.lifecycle_state == crate::domain::SeatLifecycleState::Active
+                })
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+
+        let rug_obj = objects.iter().find(|o| {
+            o.kind == StationKind::RugPod && o.project_id.as_deref() == Some(&project.id)
+        });
+        let rug_object_id = rug_obj.map(|o| o.id.clone());
+        let rug_bounds = rug_obj.map(extract_rug_bounds);
+        let git_branch = branches.get(&project.id).cloned().flatten();
+
+        out.push(ProjectWorkspaceSummary {
+            project_id: project.id.clone(),
+            repo_path: project.repo_path.clone(),
+            git_branch,
+            active_worktree_count: *counters.worktree_counts.get(&project.id).unwrap_or(&0),
+            active_seat_count,
+            pending_approval_count: *counters.approval_counts.get(&project.id).unwrap_or(&0),
+            open_quest_count: *counters.open_quest_counts.get(&project.id).unwrap_or(&0),
+            rug_object_id,
+            rug_bounds,
+            spend_today_usd: *counters.spend_by_proj.get(&project.id).unwrap_or(&0.0),
+            turns_this_hour: *counters.turns_by_proj.get(&project.id).unwrap_or(&0),
+        });
+    }
+    Ok(out)
+}
+
+/// Private internal SQLite undo envelope stored in `build_undo_log.inverse_request_json` (#5).
+/// Captures exact prior `orphaned_at` timestamps for every project affected by a forward edit so
+/// undo restores exact pre-edit state without exposing `orphaned_at` mutation on public IPC.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredBuildUndoPayload {
+    WithSnapshot {
+        inverse: BuildEditRequest,
+        prior_orphaned_at: Vec<(ProjectId, Option<String>)>,
+    },
+    Legacy(BuildEditRequest),
+}
+
+async fn capture_prior_orphaned_at_tx(
+    tx: &mut sqlx::SqliteConnection,
+    project_ids: &[Option<&str>],
+) -> CoreResult<Vec<(ProjectId, Option<String>)>> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for pid_opt in project_ids {
+        let Some(pid) = pid_opt else {
+            continue;
+        };
+        if seen.iter().any(|s| s == pid) {
+            continue;
+        }
+        seen.push((*pid).to_string());
+        let prev_orph: Option<String> =
+            sqlx::query_scalar("SELECT orphaned_at FROM projects WHERE id = ?")
+                .bind(*pid)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .flatten();
+        out.push(((*pid).to_string(), prev_orph));
+    }
+    Ok(out)
+}
+
+/// Unified anchor recomputation across `coding_desk` and `rug_pod` for every affected project:
+/// - If anchor count > 0: clear `orphaned_at = NULL`.
+/// - If anchor count == 0: set `orphaned_at = now` only if currently NULL (preserving existing timestamp).
+async fn reconcile_project_anchors_tx(
+    tx: &mut sqlx::SqliteConnection,
+    project_ids: &[Option<&str>],
+    now: chrono::DateTime<Utc>,
+) -> CoreResult<()> {
+    let mut seen: Vec<String> = Vec::new();
+    for pid_opt in project_ids {
+        let Some(pid) = pid_opt else {
+            continue;
+        };
+        if seen.iter().any(|s| s == pid) {
+            continue;
+        }
+        seen.push((*pid).to_string());
+        if count_project_anchors_tx(tx, pid).await? == 0 {
+            sqlx::query("UPDATE projects SET orphaned_at = COALESCE(orphaned_at, ?) WHERE id = ?")
+                .bind(now.to_rfc3339())
+                .bind(*pid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        } else {
+            sqlx::query("UPDATE projects SET orphaned_at = NULL WHERE id = ?")
+                .bind(*pid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+impl SqliteStore {
+    pub async fn create_project(&self, project: &ProjectPod) -> CoreResult<()> {
+        let _ = validate_project_name(&project.name)?;
+        let _ = validate_accent_color(&project.accent_color)?;
+        let _ = validate_shape_glyph(&project.shape_glyph)?;
+        validate_budget_limits(
+            project.max_turns_per_hour,
+            project.max_tokens_per_hour,
+            project.max_spend_usd_per_day,
+        )?;
+        let created_at = project.created_at.to_rfc3339();
+        let created_at_ms = project.created_at.timestamp_millis();
+        sqlx::query(
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&project.id)
+        .bind(&project.name)
+        .bind(&project.repo_path)
+        .bind(&project.repo_trust_hash)
+        .bind(&project.accent_color)
+        .bind(&project.shape_glyph)
+        .bind(enum_str(&project.collaboration_mode)?)
+        .bind(i64::from(project.allow_multiple_seats_per_family))
+        .bind(project.policy_revision)
+        .bind(project.max_turns_per_hour.map(i64::from))
+        .bind(project.max_tokens_per_hour)
+        .bind(project.max_spend_usd_per_day)
+        .bind(&created_at)
+        .bind(created_at_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn list_projects(&self) -> CoreResult<Vec<ProjectPod>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        list_projects_tx(&mut conn).await
+    }
+
+    pub async fn get_project(&self, project_id: &ProjectId) -> CoreResult<ProjectPod> {
+        let row = sqlx::query(
+            "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
+             FROM projects WHERE id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("project `{project_id}`")))?;
+
+        row_to_project(&row)
+    }
+
+    /// Atomically updates Project Pod metadata, collaboration mode, multi-seat toggle, and budget
+    /// limits inside ONE write transaction, enforcing live Companion project-admin authority,
+    /// blocking remote `repoPath` edits, gating local `repoPath` rebinds on idle sessions/leases,
+    /// invalidating stale worktrees & trust hash, and preserving `policy_revision` on no-ops
+    /// (P0-07, P1-13, Sol #5/#6/#13). Returns `(updated_project, repo_path_changed)`.
+    pub async fn update_project(
+        &self,
+        principal: &Principal,
+        req: &UpdateProjectRequest,
+    ) -> CoreResult<(ProjectPod, bool)> {
+        if principal.is_remote() && req.repo_path.is_some() {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "Remote Companion cannot modify host filesystem repoPath",
+            ));
+        }
+
+        let validated_name = req.name.as_deref().map(validate_project_name).transpose()?;
+        let validated_accent = req
+            .accent_color
+            .as_deref()
+            .map(validate_accent_color)
+            .transpose()?;
+        let validated_glyph = req
+            .shape_glyph
+            .as_deref()
+            .map(validate_shape_glyph)
+            .transpose()?;
+        validate_budget_limits(
+            req.max_turns_per_hour.flatten(),
+            req.max_tokens_per_hour.flatten(),
+            req.max_spend_usd_per_day.flatten(),
+        )?;
+
+        let validated_repo_update: Option<Option<String>> = match &req.repo_path {
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(validate_local_repo_path(trimmed)?))
+                }
+            }
+            Some(None) => Some(None),
+            None => None,
+        };
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        super::devices::verify_remote_project_admin_tx(&mut tx, principal, &req.project_id).await?;
+
+        let existing_row = sqlx::query(
+            "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
+             FROM projects WHERE id = ?",
+        )
+        .bind(&req.project_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("project `{}`", req.project_id)))?;
+        let existing = row_to_project(&existing_row)?;
+
+        let next_name = validated_name.unwrap_or_else(|| existing.name.clone());
+        let next_repo_path = match validated_repo_update {
+            Some(v) => v,
+            None => existing.repo_path.clone(),
+        };
+        let next_accent = validated_accent.unwrap_or_else(|| existing.accent_color.clone());
+        let next_glyph = validated_glyph.unwrap_or_else(|| existing.shape_glyph.clone());
+        let next_mode = req
+            .collaboration_mode
+            .unwrap_or(existing.collaboration_mode);
+        let next_allow_multi = req
+            .allow_multiple_seats_per_family
+            .unwrap_or(existing.allow_multiple_seats_per_family);
+        let next_max_turns = match req.max_turns_per_hour {
+            Some(v) => v,
+            None => existing.max_turns_per_hour,
+        };
+        let next_max_tokens = match req.max_tokens_per_hour {
+            Some(v) => v,
+            None => existing.max_tokens_per_hour,
+        };
+        let next_max_spend = match req.max_spend_usd_per_day {
+            Some(v) => v,
+            None => existing.max_spend_usd_per_day,
+        };
+
+        let repo_path_changed = next_repo_path != existing.repo_path;
+        let any_field_changed = next_name != existing.name
+            || repo_path_changed
+            || next_accent != existing.accent_color
+            || next_glyph != existing.shape_glyph
+            || next_mode != existing.collaboration_mode
+            || next_allow_multi != existing.allow_multiple_seats_per_family
+            || next_max_turns != existing.max_turns_per_hour
+            || next_max_tokens != existing.max_tokens_per_hour
+            || next_max_spend != existing.max_spend_usd_per_day;
+
+        // Return typed Conflict BEFORE hitting SQLite trigger when disabling multi-seat with active workers (#13).
+        if existing.allow_multiple_seats_per_family && !next_allow_multi {
+            let active_workers: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM seat_instances
+                 WHERE project_id = ? AND seat_role = 'worker' AND lifecycle_state = 'active'",
+            )
+            .bind(&req.project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if active_workers > 0 {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "cannot disable allowMultipleSeatsPerFamily while active worker seats exist",
+                ));
+            }
+        }
+
+        // Safe repoPath rebind: reject while any seat has an open session, live operation, or held
+        // worktree lease; otherwise clear trust hash & drop stale idle worktree bindings (#6).
+        let next_repo_trust_hash = if repo_path_changed {
+            let active_sessions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM harness_sessions hs
+                 JOIN seat_instances s ON s.seat_id = hs.seat_id
+                 WHERE s.project_id = ? AND hs.closed_at IS NULL",
+            )
+            .bind(&req.project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let live_ops: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM operations o
+                 JOIN seat_instances s ON s.seat_id = o.seat_id
+                 WHERE s.project_id = ?
+                   AND o.state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate')",
+            )
+            .bind(&req.project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let held_leases: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM worktree_bindings w
+                 JOIN seat_instances s ON s.seat_id = w.seat_id
+                 WHERE s.project_id = ?
+                   AND (w.lease_holder_connection_id IS NOT NULL OR w.process_tree_verified_dead = 0)",
+            )
+            .bind(&req.project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if active_sessions > 0 || live_ops > 0 || held_leases > 0 {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "cannot change or clear project repoPath while seats have active sessions, live operations, or held worktree leases",
+                ));
+            }
+            sqlx::query(
+                "DELETE FROM worktree_bindings
+                 WHERE seat_id IN (SELECT seat_id FROM seat_instances WHERE project_id = ?)
+                   AND lease_holder_connection_id IS NULL
+                   AND process_tree_verified_dead = 1",
+            )
+            .bind(&req.project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            None
+        } else {
+            existing.repo_trust_hash.clone()
+        };
+
+        if !any_field_changed {
+            tx.commit()
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            return Ok((existing, false));
+        }
+
+        sqlx::query(
+            "UPDATE projects
+             SET name = ?,
+                 repo_path = ?,
+                 repo_trust_hash = ?,
+                 accent_color = ?,
+                 shape_glyph = ?,
+                 collaboration_mode = ?,
+                 allow_multiple_seats_per_family = ?,
+                 max_turns_per_hour = ?,
+                 max_tokens_per_hour = ?,
+                 max_spend_usd_per_day = ?,
+                 policy_revision = policy_revision + 1
+             WHERE id = ?",
+        )
+        .bind(&next_name)
+        .bind(&next_repo_path)
+        .bind(&next_repo_trust_hash)
+        .bind(&next_accent)
+        .bind(&next_glyph)
+        .bind(enum_str(&next_mode)?)
+        .bind(i64::from(next_allow_multi))
+        .bind(next_max_turns.map(i64::from))
+        .bind(next_max_tokens)
+        .bind(next_max_spend)
+        .bind(&req.project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let updated_row = sqlx::query(
+            "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
+             FROM projects WHERE id = ?",
+        )
+        .bind(&req.project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let updated = row_to_project(&updated_row)?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok((updated, repo_path_changed))
+    }
+
+    /// Computes first-class Project Carpet workspace projections for every Project Pod from one
+    /// consistent SQLite read transaction (projects, objects, seats, and all counters read together),
+    /// with bounded blocking Git branch probes after commit (#8, #14).
+    pub async fn list_project_workspace_summaries(
+        &self,
+    ) -> CoreResult<Vec<ProjectWorkspaceSummary>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let projects = list_projects_tx(&mut *tx).await?;
+        let objects = list_objects_tx(&mut *tx).await?;
+        let seats = super::seats::list_seats_tx(&mut *tx).await?;
+        let counters = collect_workspace_counters_tx(&mut *tx).await?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        assemble_project_workspace_summaries(&projects, &objects, &seats, counters).await
+    }
+
+    pub async fn set_pod_collaboration_mode(
+        &self,
+        project_id: &ProjectId,
+        mode: CollaborationMode,
+    ) -> CoreResult<()> {
+        let mode_str = enum_str(&mode)?;
+        let res = sqlx::query(
+            "UPDATE projects SET collaboration_mode = ?, policy_revision = policy_revision + 1 WHERE id = ?",
+        )
+        .bind(&mode_str)
+        .bind(project_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("project `{project_id}`")));
+        }
+        Ok(())
+    }
+
+    pub async fn set_allow_multiple_seats_per_family(
+        &self,
+        project_id: &ProjectId,
+        allow: bool,
+    ) -> CoreResult<()> {
+        let res = sqlx::query(
+            "UPDATE projects SET allow_multiple_seats_per_family = ?, policy_revision = policy_revision + 1 WHERE id = ?",
+        )
+        .bind(i64::from(allow))
+        .bind(project_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("project `{project_id}`")));
+        }
+        Ok(())
+    }
+
+    pub async fn list_tiles(&self) -> CoreResult<Vec<TownTile>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        list_tiles_tx(&mut conn).await
+    }
+
+    pub async fn list_objects(&self) -> CoreResult<Vec<TownObject>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        list_objects_tx(&mut conn).await
+    }
+
+    /// Applies a Build-Mode edit and durably persists its undo entry in ONE atomic SQLite
+    /// transaction (§7.1, P1-18). Removing a Coding Desk or Project Carpet NEVER deletes its
+    /// Project; if zero anchors remain, the project is safely orphaned onto Project Storage.
+    pub async fn apply_build_edit(&self, edit: BuildEditRequest) -> CoreResult<BuildUndoEntry> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let now = Utc::now();
+        let (description, inverse, prior_orphaned_at) =
+            Self::apply_build_edit_tx(&mut *tx, edit, now).await?;
+        let stored_payload = StoredBuildUndoPayload::WithSnapshot {
+            inverse: inverse.clone(),
+            prior_orphaned_at,
+        };
+        let inverse_json = serde_json::to_string(&stored_payload)?;
+        let res = sqlx::query(
+            "INSERT INTO build_undo_log (description, inverse_request_json, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&description)
+        .bind(&inverse_json)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed persisting build_undo_log entry: {e}")))?;
+        let row_id = res.last_insert_rowid();
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(BuildUndoEntry {
+            undo_id: format!("undo-{row_id}"),
+            description,
+            inverse,
+            created_at: now,
+        })
+    }
+
+    /// Atomically applies the latest durable `build_undo_log` inverse edit, restores exact prior
+    /// `orphaned_at` timestamps for every affected project, and consumes its log row inside ONE
+    /// SQLite transaction so undo survives restarts and never drifts (P1-18, #5).
+    pub async fn undo_last_build_edit(&self) -> CoreResult<Option<BuildUndoEntry>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let row = sqlx::query(
+            "SELECT id, description, inverse_request_json, created_at
+             FROM build_undo_log ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: i64 = row
+            .try_get("id")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let description: String = row
+            .try_get("description")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let inv_raw: String = row
+            .try_get("inverse_request_json")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let created_raw: String = row
+            .try_get("created_at")
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let (inverse, prior_orphaned_at) =
+            match serde_json::from_str::<StoredBuildUndoPayload>(&inv_raw)? {
+                StoredBuildUndoPayload::WithSnapshot {
+                    inverse,
+                    prior_orphaned_at,
+                } => (inverse, Some(prior_orphaned_at)),
+                StoredBuildUndoPayload::Legacy(inverse) => (inverse, None),
+            };
+        let created_at = chrono::DateTime::parse_from_rfc3339(&created_raw)
+            .map(|dt| dt.to_utc())
+            .unwrap_or_else(|_| Utc::now());
+
+        let _ = Self::apply_build_edit_tx(&mut *tx, inverse.clone(), Utc::now()).await?;
+        if let Some(snapshots) = prior_orphaned_at {
+            for (pid, saved_orph) in snapshots {
+                sqlx::query("UPDATE projects SET orphaned_at = ? WHERE id = ?")
+                    .bind(&saved_orph)
+                    .bind(&pid)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+            }
+        }
+        sqlx::query("DELETE FROM build_undo_log WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                CoreError::Storage(format!("failed consuming build_undo_log entry: {e}"))
+            })?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(Some(BuildUndoEntry {
+            undo_id: format!("undo-{id}"),
+            description,
+            inverse,
+            created_at,
+        }))
+    }
+
+    async fn apply_build_edit_tx(
+        tx: &mut sqlx::SqliteConnection,
+        edit: BuildEditRequest,
+        now: chrono::DateTime<Utc>,
+    ) -> CoreResult<(String, BuildEditRequest, Vec<(ProjectId, Option<String>)>)> {
+        let mut prior_orphaned_at: Vec<(ProjectId, Option<String>)> = Vec::new();
+        let (description, inverse) = match edit {
+            BuildEditRequest::PlaceObject { object } => {
+                validate_axial_rot(object.rot)?;
+                if let Some(ref pid) = object.project_id {
+                    ensure_project_exists_tx(tx, pid).await?;
+                }
+                let is_anchor =
+                    matches!(object.kind, StationKind::CodingDesk | StationKind::RugPod);
+                if is_anchor {
+                    prior_orphaned_at =
+                        capture_prior_orphaned_at_tx(tx, &[object.project_id.as_deref()]).await?;
+                }
+                let meta_json = serde_json::to_string(&object.metadata)?;
+                let kind_str = enum_str(&object.kind)?;
+                sqlx::query(
+                    "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&object.id)
+                .bind(&kind_str)
+                .bind(&object.asset_id)
+                .bind(object.gx)
+                .bind(object.gz)
+                .bind(i64::from(object.rot))
+                .bind(&object.project_id)
+                .bind(&meta_json)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                if object.kind == StationKind::GuildWhiteboard {
+                    if let Some(pid) = &object.project_id {
+                        sqlx::query(
+                            "UPDATE projects SET whiteboard_object_id = ?, policy_revision = policy_revision + 1 WHERE id = ?",
+                        )
+                        .bind(&object.id)
+                        .bind(pid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    }
+                }
+                if is_anchor {
+                    reconcile_project_anchors_tx(tx, &[object.project_id.as_deref()], now).await?;
+                }
+
+                (
+                    format!("Place {} ({})", object.asset_id, object.id),
+                    BuildEditRequest::RemoveObject {
+                        object_id: object.id,
+                    },
+                )
+            }
+            BuildEditRequest::MoveObject {
+                object_id,
+                gx,
+                gz,
+                rot,
+                project_id,
+                clear_project_id,
+            } => {
+                validate_axial_rot(rot)?;
+                if project_id.is_some() && clear_project_id {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "MoveObject cannot specify both projectId and clearProjectId",
+                    ));
+                }
+                if let Some(ref pid) = project_id {
+                    ensure_project_exists_tx(tx, pid).await?;
+                }
+                let prev = sqlx::query(
+                    "SELECT kind, gx, gz, rot, project_id FROM town_objects WHERE id = ?",
+                )
+                .bind(&object_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .ok_or_else(|| CoreError::NotFound(format!("town_object `{object_id}`")))?;
+                let kind_str: String = prev.get("kind");
+                let prev_gx: i32 = prev.get("gx");
+                let prev_gz: i32 = prev.get("gz");
+                let prev_rot_u8 = decode_row_rot(&prev, &object_id)?;
+                let prev_project_id: Option<String> = prev.get("project_id");
+
+                let project_changed = clear_project_id || project_id.is_some();
+                let next_project_id = if clear_project_id {
+                    None
+                } else if project_id.is_some() {
+                    project_id.clone()
+                } else {
+                    prev_project_id.clone()
+                };
+
+                let is_anchor = kind_str == "rug_pod" || kind_str == "coding_desk";
+                if is_anchor && project_changed {
+                    prior_orphaned_at = capture_prior_orphaned_at_tx(
+                        tx,
+                        &[prev_project_id.as_deref(), next_project_id.as_deref()],
+                    )
+                    .await?;
+                }
+
+                sqlx::query(
+                    "UPDATE town_objects SET gx = ?, gz = ?, rot = ?, project_id = ? WHERE id = ?",
+                )
+                .bind(gx)
+                .bind(gz)
+                .bind(i64::from(rot))
+                .bind(&next_project_id)
+                .bind(&object_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                if is_anchor && project_changed {
+                    reconcile_project_anchors_tx(
+                        tx,
+                        &[prev_project_id.as_deref(), next_project_id.as_deref()],
+                        now,
+                    )
+                    .await?;
+                }
+
+                let (inv_project_id, inv_clear_project_id) = if project_changed {
+                    match prev_project_id {
+                        Some(pid) => (Some(pid), false),
+                        None => (None, true),
+                    }
+                } else {
+                    (None, false)
+                };
+
+                (
+                    format!("Move {object_id} to ({gx}, {gz})"),
+                    BuildEditRequest::MoveObject {
+                        object_id,
+                        gx: prev_gx,
+                        gz: prev_gz,
+                        rot: prev_rot_u8,
+                        project_id: inv_project_id,
+                        clear_project_id: inv_clear_project_id,
+                    },
+                )
+            }
+            BuildEditRequest::RemoveObject { object_id } => {
+                let row = sqlx::query(
+                    "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json FROM town_objects WHERE id = ?",
+                )
+                .bind(&object_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .ok_or_else(|| CoreError::NotFound(format!("town_object `{object_id}`")))?;
+
+                let kind_str: String = row.get("kind");
+                let kind: StationKind = parse_enum(&kind_str)?;
+                let project_id: Option<String> = row.get("project_id");
+                let rot = decode_row_rot(&row, &object_id)?;
+                let meta_raw: String = row.get("metadata_json");
+                let removed = TownObject {
+                    id: row.get("id"),
+                    kind,
+                    asset_id: row.get("asset_id"),
+                    gx: row.get("gx"),
+                    gz: row.get("gz"),
+                    rot,
+                    project_id: project_id.clone(),
+                    metadata: serde_json::from_str(&meta_raw)?,
+                };
+
+                let is_anchor = matches!(kind, StationKind::CodingDesk | StationKind::RugPod);
+                if is_anchor {
+                    prior_orphaned_at =
+                        capture_prior_orphaned_at_tx(tx, &[project_id.as_deref()]).await?;
+                }
+
+                if kind == StationKind::GuildWhiteboard {
+                    if let Some(pid) = &project_id {
+                        sqlx::query(
+                            "UPDATE projects SET whiteboard_object_id = NULL, policy_revision = policy_revision + 1 WHERE id = ? AND whiteboard_object_id = ?",
+                        )
+                        .bind(pid)
+                        .bind(&object_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    }
+                }
+
+                sqlx::query("DELETE FROM town_objects WHERE id = ?")
+                    .bind(&object_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                if is_anchor {
+                    reconcile_project_anchors_tx(tx, &[project_id.as_deref()], now).await?;
+                }
+
+                (
+                    format!("Remove {} ({})", removed.asset_id, removed.id),
+                    BuildEditRequest::PlaceObject { object: removed },
+                )
+            }
+            BuildEditRequest::SetTile { tile } => {
+                let prev = sqlx::query(
+                    "SELECT tile_kind, variant FROM town_tiles WHERE gx = ? AND gz = ?",
+                )
+                .bind(tile.gx)
+                .bind(tile.gz)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                let inverse = match prev {
+                    Some(r) => BuildEditRequest::SetTile {
+                        tile: TownTile {
+                            gx: tile.gx,
+                            gz: tile.gz,
+                            tile_kind: r.get("tile_kind"),
+                            variant: r.get("variant"),
+                        },
+                    },
+                    None => BuildEditRequest::RemoveTile {
+                        gx: tile.gx,
+                        gz: tile.gz,
+                    },
+                };
+
+                sqlx::query(
+                    "INSERT INTO town_tiles (gx, gz, tile_kind, variant) VALUES (?, ?, ?, ?)
+                     ON CONFLICT(gx, gz) DO UPDATE SET tile_kind = excluded.tile_kind, variant = excluded.variant",
+                )
+                .bind(tile.gx)
+                .bind(tile.gz)
+                .bind(&tile.tile_kind)
+                .bind(&tile.variant)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                (
+                    format!(
+                        "Paint tile ({}, {}) -> {}",
+                        tile.gx, tile.gz, tile.tile_kind
+                    ),
+                    inverse,
+                )
+            }
+            BuildEditRequest::RemoveTile { gx, gz } => {
+                let prev = sqlx::query(
+                    "SELECT tile_kind, variant FROM town_tiles WHERE gx = ? AND gz = ?",
+                )
+                .bind(gx)
+                .bind(gz)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .ok_or_else(|| CoreError::NotFound(format!("tile ({gx}, {gz})")))?;
+                let prev_tile = TownTile {
+                    gx,
+                    gz,
+                    tile_kind: prev.get("tile_kind"),
+                    variant: prev.get("variant"),
+                };
+                sqlx::query("DELETE FROM town_tiles WHERE gx = ? AND gz = ?")
+                    .bind(gx)
+                    .bind(gz)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                (
+                    format!("Remove tile ({gx}, {gz})"),
+                    BuildEditRequest::SetTile { tile: prev_tile },
+                )
+            }
+            BuildEditRequest::RestoreOrphanedProject {
+                project_id,
+                desk_object_id,
+            } => {
+                ensure_project_exists_tx(tx, &project_id).await?;
+                let desk = sqlx::query("SELECT kind, project_id FROM town_objects WHERE id = ?")
+                    .bind(&desk_object_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?
+                    .ok_or_else(|| CoreError::NotFound(format!("desk `{desk_object_id}`")))?;
+                let kind_str: String = desk.get("kind");
+                if kind_str != "coding_desk" && kind_str != "rug_pod" {
+                    return Err(CoreError::rejected(
+                        crate::error::RejectionCode::InvalidInput,
+                        format!(
+                            "object `{desk_object_id}` is `{kind_str}`, not `coding_desk` or `rug_pod`"
+                        ),
+                    ));
+                }
+                let prev_proj: Option<String> = desk.get("project_id");
+                prior_orphaned_at = capture_prior_orphaned_at_tx(
+                    tx,
+                    &[prev_proj.as_deref(), Some(project_id.as_str())],
+                )
+                .await?;
+                let was_orphaned = prior_orphaned_at
+                    .iter()
+                    .find(|(pid, _)| pid == &project_id)
+                    .and_then(|(_, ts)| ts.as_ref())
+                    .is_some();
+
+                sqlx::query("UPDATE town_objects SET project_id = ? WHERE id = ?")
+                    .bind(&project_id)
+                    .bind(&desk_object_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                reconcile_project_anchors_tx(
+                    tx,
+                    &[prev_proj.as_deref(), Some(project_id.as_str())],
+                    now,
+                )
+                .await?;
+
+                let inverse = BuildEditRequest::UnassignDeskProject {
+                    desk_object_id,
+                    previous_project_id: prev_proj,
+                    reorphan_project_id: was_orphaned.then(|| project_id.clone()),
+                };
+                (format!("Restore project {project_id}"), inverse)
+            }
+            BuildEditRequest::UnassignDeskProject {
+                desk_object_id,
+                previous_project_id,
+                reorphan_project_id: _,
+            } => {
+                if let Some(ref pid) = previous_project_id {
+                    ensure_project_exists_tx(tx, pid).await?;
+                }
+                let desk = sqlx::query("SELECT kind, project_id FROM town_objects WHERE id = ?")
+                    .bind(&desk_object_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?
+                    .ok_or_else(|| CoreError::NotFound(format!("desk `{desk_object_id}`")))?;
+                let kind_str: String = desk.get("kind");
+                if kind_str != "coding_desk" && kind_str != "rug_pod" {
+                    return Err(CoreError::rejected(
+                        crate::error::RejectionCode::InvalidInput,
+                        format!(
+                            "object `{desk_object_id}` is `{kind_str}`, not `coding_desk` or `rug_pod`"
+                        ),
+                    ));
+                }
+                let current_proj: Option<String> = desk.get("project_id");
+                // Derive affected projects strictly from actual old/new bindings (R3 P1 #5).
+                prior_orphaned_at = capture_prior_orphaned_at_tx(
+                    tx,
+                    &[current_proj.as_deref(), previous_project_id.as_deref()],
+                )
+                .await?;
+                sqlx::query("UPDATE town_objects SET project_id = ? WHERE id = ?")
+                    .bind(&previous_project_id)
+                    .bind(&desk_object_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                reconcile_project_anchors_tx(
+                    tx,
+                    &[current_proj.as_deref(), previous_project_id.as_deref()],
+                    now,
+                )
+                .await?;
+                let inverse = match current_proj {
+                    Some(pid) => BuildEditRequest::RestoreOrphanedProject {
+                        project_id: pid,
+                        desk_object_id,
+                    },
+                    None => BuildEditRequest::UnassignDeskProject {
+                        desk_object_id,
+                        previous_project_id: None,
+                        reorphan_project_id: None,
+                    },
+                };
+                ("Undo restore orphaned project".to_string(), inverse)
+            }
+        };
+
+        Ok((description, inverse, prior_orphaned_at))
+    }
+
+    pub async fn load_campus_snapshot(
+        &self,
+        runtimes: Vec<SeatRuntimeSnapshot>,
+    ) -> CoreResult<CampusSnapshot> {
+        // Materialize ALL campus rows + workspace summary counters inside ONE consistent read
+        // transaction so concurrent repo rebinds or carpet moves can never mix snapshots (#8).
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let tiles = list_tiles_tx(&mut *tx).await?;
+        let objects = list_objects_tx(&mut *tx).await?;
+        let projects = list_projects_tx(&mut *tx).await?;
+        let seats = super::seats::list_seats_tx(&mut *tx).await?;
+        let counters = collect_workspace_counters_tx(&mut *tx).await?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let project_workspaces =
+            assemble_project_workspace_summaries(&projects, &objects, &seats, counters).await?;
+        Ok(CampusSnapshot {
+            daemon_epoch: self.daemon_epoch,
+            schema_version: SCHEMA_VERSION,
+            tiles,
+            objects,
+            projects,
+            seats,
+            runtimes,
+            project_workspaces,
+            generated_at: Utc::now(),
+        })
+    }
+
+    /// Scope-filtered Companion snapshot omitting host filesystem paths & raw payloads (P0-07, P1-13).
+    pub async fn load_companion_snapshot(&self) -> CoreResult<CompanionCampusSnapshot> {
+        self.load_companion_snapshot_scoped(None, None).await
+    }
+
+    /// Resource-scoped Companion snapshot filtering seats FIRST, then projects (so seat-only
+    /// grants NEVER see unrelated projects), and pending approvals (P0-07).
+    pub async fn load_companion_snapshot_scoped(
+        &self,
+        allowed_projects: Option<&[String]>,
+        allowed_seats: Option<&[String]>,
+    ) -> CoreResult<CompanionCampusSnapshot> {
+        let seats: Vec<SeatInstance> = self
+            .list_seats()
+            .await?
+            .into_iter()
+            .filter(|s| {
+                let proj_ok = allowed_projects
+                    .map(|list| list.iter().any(|id| id == &s.project_id))
+                    .unwrap_or(true);
+                let seat_ok = allowed_seats
+                    .map(|list| list.iter().any(|id| id == &s.seat_id))
+                    .unwrap_or(true);
+                proj_ok && seat_ok
+            })
+            .collect();
+        let allowed_seat_ids: std::collections::HashSet<&str> =
+            seats.iter().map(|s| s.seat_id.as_str()).collect();
+        let seat_owned_projects: std::collections::HashSet<&str> =
+            seats.iter().map(|s| s.project_id.as_str()).collect();
+
+        let projects: Vec<CompanionProjectSummary> = self
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|p| {
+                let explicit_proj_ok = allowed_projects
+                    .map(|list| list.iter().any(|id| id == &p.id))
+                    .unwrap_or(true);
+                let seat_proj_ok = if allowed_seats.is_some() {
+                    seat_owned_projects.contains(p.id.as_str())
+                } else {
+                    true
+                };
+                explicit_proj_ok && seat_proj_ok
+            })
+            .map(|p| CompanionProjectSummary {
+                id: p.id,
+                name: p.name,
+                accent_color: p.accent_color,
+                shape_glyph: p.shape_glyph,
+                collaboration_mode: p.collaboration_mode,
+                coordinator_seat_id: p.coordinator_seat_id,
+                policy_revision: p.policy_revision,
+            })
+            .collect();
+
+        let rows = sqlx::query(
+            "SELECT approval_id, seat_id, connection_id, daemon_epoch, conn_gen, title, allowed_choices_json, request_payload_json, payload_byte_len, canonical_action_digest, risk_class, decision_state, expires_at
+             FROM approvals
+             WHERE decision_state = 'pending' AND vendor_resolution = 'open'
+             ORDER BY created_at_ms ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut pending_approvals = Vec::with_capacity(rows.len());
+        for r in rows {
+            let seat_id: String = r
+                .try_get("seat_id")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if !allowed_seat_ids.contains(seat_id.as_str()) {
+                continue;
+            }
+            let risk_raw: String = r
+                .try_get("risk_class")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let dec_raw: String = r
+                .try_get("decision_state")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let exp_raw: String = r
+                .try_get("expires_at")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let len_i64: i64 = r
+                .try_get("payload_byte_len")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let allowed_raw: String = r
+                .try_get("allowed_choices_json")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let allowed_choices: Vec<crate::runtime::ApprovalChoice> =
+                serde_json::from_str(&allowed_raw).unwrap_or_default();
+            let req_payload_raw: String = r
+                .try_get("request_payload_json")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            // Preserve tagged request variant (offered choiceIds & UserInputQuestions) while
+            // stripping raw canonicalPayload & host cwd from ToolApproval summaries (FE-P0-06, P1-13).
+            let summary_payload =
+                serde_json::from_str::<crate::runtime::PendingRequestPayload>(&req_payload_raw)
+                    .ok()
+                    .map(|p| match p {
+                        crate::runtime::PendingRequestPayload::ToolApproval {
+                            payload_byte_len,
+                            canonical_action_digest,
+                            risk_class,
+                            offered_choices,
+                            ..
+                        } => crate::runtime::PendingRequestPayload::ToolApproval {
+                            canonical_payload: String::new(),
+                            payload_byte_len,
+                            canonical_action_digest,
+                            cwd: None,
+                            risk_class,
+                            offered_choices,
+                        },
+                        q @ crate::runtime::PendingRequestPayload::UserInputQuestions { .. } => q,
+                    });
+            pending_approvals.push(CompanionPendingApprovalSummary {
+                approval_id: r
+                    .try_get("approval_id")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?,
+                seat_id,
+                connection_id: r
+                    .try_get("connection_id")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?,
+                daemon_epoch: r
+                    .try_get("daemon_epoch")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?,
+                conn_gen: r
+                    .try_get("conn_gen")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?,
+                title: r
+                    .try_get("title")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?,
+                payload_byte_len: u32::try_from(len_i64).unwrap_or(u32::MAX),
+                canonical_action_digest: r
+                    .try_get("canonical_action_digest")
+                    .map_err(|e| CoreError::Storage(e.to_string()))?,
+                risk_class: parse_enum::<ApprovalRiskClass>(&risk_raw)?,
+                decision_state: parse_enum::<ApprovalDecisionState>(&dec_raw)?,
+                expires_at: parse_rfc3339(&exp_raw)?,
+                allowed_choices,
+                payload: summary_payload,
+            });
+        }
+
+        let companion_seats: Vec<crate::store::CompanionSeatSummary> = seats
+            .into_iter()
+            .map(|seat| crate::store::CompanionSeatSummary {
+                seat,
+                active_turn_id: None,
+            })
+            .collect();
+
+        Ok(CompanionCampusSnapshot {
+            daemon_epoch: self.daemon_epoch,
+            projects,
+            seats: companion_seats,
+            pending_approvals,
+            generated_at: Utc::now(),
+        })
+    }
+}

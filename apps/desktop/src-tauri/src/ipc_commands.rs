@@ -1,19 +1,22 @@
-use agc_core::commands::{
+use acr_core::commands::{
     CommandCatalog, CommandInvokeRequest, CommandInvokeResponse, CompletionCandidate,
     PromptInputEnvelope,
 };
-use agc_core::domain::{ApprovalMode, ChildAddressHandle, CollaborationMode, DispatchTarget};
-use agc_core::error::CoreRejection;
-use agc_core::ids::{CatalogRevision, ProjectId, SeatId, TaskId};
-use agc_core::ledgers::{RewardEvent, SnackType};
-use agc_core::policy::{
+use acr_core::domain::{
+    ApprovalMode, ChildAddressHandle, CollaborationMode, DispatchTarget, ProjectPod,
+    UpdateProjectRequest,
+};
+use acr_core::error::CoreRejection;
+use acr_core::ids::{CatalogRevision, ProjectId, SeatId, TaskId};
+use acr_core::ledgers::{RewardEvent, SnackType};
+use acr_core::policy::{
     ApprovalDecisionRequest, OperationAdmissionAck, OperationAdmissionRequest, Principal,
 };
-use agc_core::runtime::{SeatRuntimeSnapshot, ThreadScope};
-use agc_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
-use agc_core::store::CampusSnapshot;
-use agc_core::whiteboard::{WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus};
-use agc_daemon::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
+use acr_core::runtime::{SeatRuntimeSnapshot, ThreadScope};
+use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
+use acr_core::store::CampusSnapshot;
+use acr_core::whiteboard::{WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus};
+use acr_daemon::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -158,7 +161,7 @@ pub async fn decide_approval(
         .map_err(|e| e.to_wire_rejection())?;
     if !outcome.delivered {
         return Err(CoreRejection {
-            code: agc_core::error::RejectionCode::ServiceUnavailable,
+            code: acr_core::error::RejectionCode::ServiceUnavailable,
             message: format!(
                 "approval `{}` persisted (not_sent) but no live matching driver session is attached",
                 outcome.approval_id
@@ -188,6 +191,17 @@ pub async fn set_pod_collaboration_mode(
 ) -> Result<(), CoreRejection> {
     daemon
         .set_pod_collaboration_mode(&project_id, collaboration_mode)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn update_project(
+    daemon: State<'_, DaemonHandle>,
+    request: UpdateProjectRequest,
+) -> Result<ProjectPod, CoreRejection> {
+    daemon
+        .update_project(&Principal::Desktop, request)
         .await
         .map_err(|e| e.to_wire_rejection())
 }
@@ -326,7 +340,7 @@ pub async fn set_companion_passphrase(
         tokio::task::spawn_blocking(move || handle.set_companion_passphrase(&passphrase))
             .await
             .map_err(|e| {
-                agc_core::error::CoreError::Storage(format!("passphrase worker failed: {e}"))
+                acr_core::error::CoreError::Storage(format!("passphrase worker failed: {e}"))
                     .to_wire_rejection()
             })?
             .map_err(|e| e.to_wire_rejection())?;

@@ -13,6 +13,7 @@ fn main() {
             "decide_approval",
             "set_seat_approval_mode",
             "set_pod_collaboration_mode",
+            "update_project",
             "get_whiteboard_snapshot",
             "post_whiteboard_message",
             "create_whiteboard_task",

@@ -10,9 +10,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agc_core::error::{CoreError, CoreRejection, RejectionCode};
-use agc_core::ids::validate_single_component_id;
-use agc_daemon::DaemonHandle;
+use acr_core::error::{CoreError, CoreRejection, RejectionCode};
+use acr_core::ids::validate_single_component_id;
+use acr_daemon::DaemonHandle;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 const PREVIEW_LABEL_PREFIX: &str = "preview-";
@@ -84,7 +84,7 @@ pub async fn open_preview_webview(
     // Fresh per-launch private profile directory (defends against WebView2 profile reuse, P1-01).
     let launch_seq = PREVIEW_LAUNCH_SEQ.fetch_add(1, Ordering::SeqCst);
     let isolated_data_dir = std::env::temp_dir()
-        .join("agc-preview-isolated")
+        .join("acr-preview-isolated")
         .join(format!("{preview_id}-{}-{launch_seq}", std::process::id()));
     std::fs::create_dir_all(&isolated_data_dir).map_err(|err| {
         CoreError::rejected(

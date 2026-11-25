@@ -18,6 +18,7 @@
     "allow-decide-approval",
     "allow-set-seat-approval-mode",
     "allow-set-pod-collaboration-mode",
+    "allow-update-project",
     "allow-get-whiteboard-snapshot",
     "allow-post-whiteboard-message",
     "allow-create-whiteboard-task",

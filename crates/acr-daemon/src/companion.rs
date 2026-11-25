@@ -1,0 +1,2026 @@
+//! Dedicated Remote Companion v1.0 HTTP + Read-Only WebSocket server (`axum`, §10, P0-4, G11)
+//! plus strictly loopback-only opt-in `--dev-http` router for local Vite frontend testing.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use acr_core::commands::{CommandCatalog, CommandInvokeRequest, CommandInvokeResponse};
+use acr_core::domain::{CollaborationMode, ProjectPod, UpdateProjectRequest};
+use acr_core::error::{CoreError, CoreRejection, CoreResult, RejectionCode};
+use acr_core::ids::{DeviceId, ProjectId, SeatId};
+use acr_core::ledgers::{RewardEvent, SnackType};
+use acr_core::policy::{
+    ApprovalDecisionRequest, ApprovalFullPayloadView, CompanionTransportMode, DeviceGrant,
+    OperationAdmissionAck, OperationAdmissionRequest, Principal, SetSeatApprovalModeRequest,
+};
+use acr_core::runtime::ThreadScope;
+use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
+use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot, CompanionProjectSummary};
+use acr_core::whiteboard::{WhiteboardPost, WhiteboardTask};
+use async_trait::async_trait;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::sync::{broadcast, Mutex};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::auth::DefaultCompanionAuthService;
+use crate::events::DaemonEvent;
+use crate::state::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
+
+/// Maximum incoming WebSocket frame size accepted before closing (DoS guard, §10.2).
+pub const MAX_COMPANION_WS_FRAME_BYTES: usize = 16 * 1024;
+
+/// Response body for `/api/v1/health`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthResponse {
+    pub status: &'static str,
+    pub daemon_epoch: i64,
+}
+
+/// Request body for `POST /api/v1/auth/enroll` (redacted Debug, P1-14).
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollDeviceRequest {
+    pub passphrase: String,
+    pub challenge_id: String,
+    pub six_digit_code: String,
+    pub device_label: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for EnrollDeviceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollDeviceRequest")
+            .field("passphrase", &"[REDACTED]")
+            .field("challenge_id", &self.challenge_id)
+            .field("six_digit_code", &"[REDACTED]")
+            .field("device_label", &self.device_label)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+/// Response body for successful Companion device enrollment (redacted Debug, P1-14).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollDeviceResponse {
+    pub device_id: DeviceId,
+    pub csrf_token: String,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl std::fmt::Debug for EnrollDeviceResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollDeviceResponse")
+            .field("device_id", &self.device_id)
+            .field("csrf_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Request body for posting to a Pod Whiteboard.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhiteboardPostRequest {
+    pub author_label: String,
+    pub content_md: String,
+    #[serde(default)]
+    pub mention_seat_ids: Vec<SeatId>,
+}
+
+/// Request body for creating a Whiteboard Quest task.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTaskRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description_md: String,
+}
+
+/// Request body for `POST /api/v1/projects/{project_id}` (`update_project`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionUpdateProjectBody {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub repo_path: Option<Option<String>>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub shape_glyph: Option<String>,
+    #[serde(default)]
+    pub collaboration_mode: Option<CollaborationMode>,
+    #[serde(default)]
+    pub allow_multiple_seats_per_family: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub max_turns_per_hour: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub max_tokens_per_hour: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub max_spend_usd_per_day: Option<Option<f64>>,
+}
+
+fn deserialize_double_option_companion<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+impl CompanionUpdateProjectBody {
+    fn into_request(self, project_id: ProjectId) -> UpdateProjectRequest {
+        UpdateProjectRequest {
+            project_id,
+            name: self.name,
+            repo_path: self.repo_path,
+            accent_color: self.accent_color,
+            shape_glyph: self.shape_glyph,
+            collaboration_mode: self.collaboration_mode,
+            allow_multiple_seats_per_family: self.allow_multiple_seats_per_family,
+            max_turns_per_hour: self.max_turns_per_hour,
+            max_tokens_per_hour: self.max_tokens_per_hour,
+            max_spend_usd_per_day: self.max_spend_usd_per_day,
+        }
+    }
+}
+
+/// Request body for awarding Guild Coins / Mana Snacks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwardRewardRequest {
+    pub seat_id: SeatId,
+    pub amount: i64,
+    pub snack_type: SnackType,
+    pub rating: Option<u8>,
+    pub note: Option<String>,
+}
+
+/// Read-only server-push WebSocket frame pushed to Companion clients (P0-7: camelCase fields!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum CompanionWsEvent {
+    Hello { daemon_epoch: i64 },
+    DaemonEvent { event: DaemonEvent },
+    SnapshotRefresh,
+    Heartbeat,
+}
+
+/// Authentication & session verification authority required to mount Companion routes (P0-4, P0-06).
+#[async_trait]
+pub trait CompanionAuthService: Send + Sync {
+    async fn verify_ingress_access(&self, headers: &HeaderMap) -> CoreResult<()>;
+    async fn authenticate_device(&self, headers: &HeaderMap) -> CoreResult<Principal>;
+    async fn verify_mutation_origin_and_csrf(
+        &self,
+        headers: &HeaderMap,
+        expected_origin: &str,
+    ) -> CoreResult<()>;
+}
+
+/// Enforces action + resource-level (`project:<id>`, `seat:<id>`) device scopes (P0-07).
+fn require_scope(principal: &Principal, required: &str) -> CoreResult<()> {
+    match principal {
+        Principal::Desktop => Ok(()),
+        Principal::RemoteDevice { scopes, .. } => {
+            if scopes.iter().any(|s| s == required || s == "companion:*") {
+                Ok(())
+            } else {
+                Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!("Companion device grant missing required scope `{required}`"),
+                ))
+            }
+        }
+        Principal::SeatMcp { .. } | Principal::LocalUser { .. } => Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "local IPC principal cannot access Companion HTTP routes",
+        )),
+    }
+}
+
+/// Verifies a Companion device grant permits access to `project_id` considering BOTH
+/// `project:<id>` and `seat:<id>` restrictions live against SQLite (P0-07).
+async fn require_project_scope_live(
+    daemon: &DaemonHandle,
+    principal: &Principal,
+    project_id: &str,
+) -> CoreResult<()> {
+    let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(principal);
+    if let Some(allowed) = proj_allow {
+        if !allowed.iter().any(|p| p == project_id) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!("Companion device grant does not include project `{project_id}`"),
+            ));
+        }
+    }
+    if let Some(allowed_seats) = seat_allow {
+        let project_seats = daemon.store().list_seats().await?;
+        let owns_allowed_seat = project_seats
+            .iter()
+            .any(|s| s.project_id == project_id && allowed_seats.iter().any(|id| id == &s.seat_id));
+        if !owns_allowed_seat {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!("seat-scoped Companion device grant does not cover project `{project_id}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a Companion device grant permits access to `(seat_id, project_id)` (P0-07).
+fn require_seat_scope(principal: &Principal, seat_id: &str, project_id: &str) -> CoreResult<()> {
+    let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(principal);
+    if let Some(allowed) = proj_allow {
+        if !allowed.iter().any(|p| p == project_id) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!("Companion device grant does not include project `{project_id}`"),
+            ));
+        }
+    }
+    if let Some(allowed) = seat_allow {
+        if !allowed.iter().any(|s| s == seat_id) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!("Companion device grant does not include seat `{seat_id}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a Companion device grant holds project-wide management authority for `project_id`
+/// using the exact same predicate enforced inside SQLite (`verify_project_admin_scopes`, #5).
+fn require_project_admin_scope(principal: &Principal, project_id: &str) -> CoreResult<()> {
+    let Principal::RemoteDevice { scopes, .. } = principal else {
+        return Ok(());
+    };
+    acr_core::sqlite::devices::verify_project_admin_scopes(scopes, project_id)
+}
+
+/// Rejects project- or seat-restricted grants on global campus admin routes (P0-07).
+fn require_unrestricted_campus_scope(principal: &Principal) -> CoreResult<()> {
+    let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(principal);
+    if proj_allow.is_some() || seat_allow.is_some() {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "resource-scoped Companion device grant cannot access global campus administration routes",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns whether a `DaemonEvent` is permitted for a scoped Companion WebSocket client using
+/// live SQLite seat-to-project resolution (no stale upgrade-time cache, P0-07).
+async fn event_permitted_for_scope_live(
+    store: &acr_core::sqlite::SqliteStore,
+    event: &DaemonEvent,
+    proj_allow: Option<&[String]>,
+    seat_allow: Option<&[String]>,
+) -> bool {
+    if proj_allow.is_none() && seat_allow.is_none() {
+        return true;
+    }
+    match event {
+        DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
+        | DaemonEvent::SeatSpeechBubble { seat_id, .. }
+        | DaemonEvent::SeatEmote { seat_id, .. }
+        | DaemonEvent::SeatMoveRequested { seat_id, .. }
+        | DaemonEvent::ApprovalRequested { seat_id, .. }
+        | DaemonEvent::ApprovalResolved { seat_id, .. } => {
+            if let Some(allowed) = seat_allow {
+                if !allowed.iter().any(|s| s == seat_id) {
+                    return false;
+                }
+            }
+            if let Some(allowed_projs) = proj_allow {
+                match store.get_seat(seat_id).await {
+                    Ok(seat) => allowed_projs.iter().any(|p| p == &seat.project_id),
+                    Err(_) => false,
+                }
+            } else {
+                true
+            }
+        }
+        DaemonEvent::WhiteboardUpdated { project_id } => {
+            if let Some(allowed) = proj_allow {
+                if !allowed.iter().any(|p| p == project_id) {
+                    return false;
+                }
+            }
+            if let Some(allowed_seats) = seat_allow {
+                match store.list_seats().await {
+                    Ok(seats) => seats.iter().any(|s| {
+                        s.project_id == *project_id
+                            && allowed_seats.iter().any(|id| id == &s.seat_id)
+                    }),
+                    Err(_) => false,
+                }
+            } else {
+                true
+            }
+        }
+        DaemonEvent::CampusUpdated { .. }
+        | DaemonEvent::LedgerUpdated { .. }
+        | DaemonEvent::DaemonDraining => true,
+    }
+}
+
+/// Tracks active Companion WebSocket connections indexed by `DeviceId` so revoking a
+/// device closes every live socket atomically (§10.1, P0-4, G11).
+#[derive(Default)]
+pub struct DeviceWsRegistry {
+    channels: Mutex<HashMap<DeviceId, broadcast::Sender<()>>>,
+}
+
+impl DeviceWsRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn subscribe_device_revocation(&self, device_id: &str) -> broadcast::Receiver<()> {
+        let mut guard = self.channels.lock().await;
+        let tx = guard
+            .entry(device_id.to_string())
+            .or_insert_with(|| broadcast::channel(4).0);
+        tx.subscribe()
+    }
+
+    /// Atomically signals all open WebSockets for `device_id` to terminate immediately.
+    pub async fn revoke_device_sockets(&self, device_id: &str) {
+        let mut guard = self.channels.lock().await;
+        if let Some(tx) = guard.remove(device_id) {
+            let _ = tx.send(());
+        }
+    }
+}
+
+const MAX_COMPANION_WS_CONNECTIONS: usize = 32;
+const MAX_WS_PINGS_PER_WINDOW: u32 = 30;
+
+#[derive(Clone)]
+struct CompanionState {
+    daemon: DaemonHandle,
+    auth: Arc<dyn CompanionAuthService>,
+    allowed_origin: String,
+    ws_registry: Arc<DeviceWsRegistry>,
+    ws_conn_permits: Arc<tokio::sync::Semaphore>,
+}
+
+async fn companion_ingress_guard_middleware(
+    State(state): State<CompanionState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // Enforce Cloudflare Access JWT across ALL routes INCLUDING static web/assets mounts (P0-06 -> P1).
+    if let Err(err) = state.auth.verify_ingress_access(req.headers()).await {
+        return map_error_response(err).into_response();
+    }
+    next.run(req).await
+}
+
+/// Builds the dedicated, authenticated Companion v1.0 `axum::Router` (P0-4, G11).
+/// Fails closed if Companion transport is `Disabled` or lacks an explicit `https://` `allowed_origin`.
+pub fn build_companion_router(
+    daemon: DaemonHandle,
+    auth: Arc<dyn CompanionAuthService>,
+    ws_registry: Arc<DeviceWsRegistry>,
+) -> CoreResult<Router> {
+    let companion = &daemon.config().companion;
+    if companion.transport_mode == CompanionTransportMode::Disabled {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "Remote Companion transport is disabled; refusing to build router",
+        ));
+    }
+    let allowed_origin = companion
+        .allowed_origin
+        .as_deref()
+        .filter(|o| {
+            o.starts_with("https://")
+                && !o.contains('@')
+                && !o.contains('?')
+                && !o.contains('#')
+                && !o["https://".len()..].contains('/')
+                && o.len() > "https://".len()
+        })
+        .ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Remote Companion requires an exact https://host[:port] allowed_origin",
+            )
+        })?
+        .to_string();
+
+    let static_web = daemon.config().static_web_dir.clone();
+    let static_assets = daemon.config().static_assets_dir.clone();
+
+    let state = CompanionState {
+        daemon,
+        auth,
+        allowed_origin,
+        ws_registry,
+        ws_conn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_COMPANION_WS_CONNECTIONS)),
+    };
+
+    let mut router = Router::new()
+        .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/auth/enroll", post(enroll_device_handler))
+        .route("/api/v1/snapshot", get(snapshot_handler))
+        .route("/api/v1/operations", post(admit_operation_handler))
+        .route(
+            "/api/v1/seats/{seat_id}/commands",
+            get(list_commands_handler),
+        )
+        .route(
+            "/api/v1/seats/{seat_id}/commands/invoke",
+            post(invoke_command_handler),
+        )
+        .route(
+            "/api/v1/seats/{seat_id}/approval-mode",
+            post(set_seat_approval_mode_handler),
+        )
+        .route(
+            "/api/v1/seats/{seat_id}/interrupt",
+            post(interrupt_seat_turn_handler),
+        )
+        .route(
+            "/api/v1/approvals/{approval_id}/payload",
+            get(approval_full_payload_handler),
+        )
+        .route(
+            "/api/v1/approvals/{approval_id}/decide",
+            post(decide_approval_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}",
+            post(update_project_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/whiteboard",
+            get(get_whiteboard_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/whiteboard/posts",
+            post(post_whiteboard_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/whiteboard/tasks",
+            post(create_task_handler),
+        )
+        .route("/api/v1/rewards", post(award_reward_handler))
+        .route("/api/v1/ledgers", get(get_ledgers_handler))
+        .route("/api/v1/settings", get(get_settings_handler))
+        .route("/api/v1/devices", get(list_devices_handler))
+        .route("/api/v1/ws", get(ws_readonly_handler));
+
+    if let Some(assets_dir) = static_assets {
+        router = router.nest_service("/assets/pack-default", ServeDir::new(assets_dir));
+    }
+    if let Some(web_dir) = static_web {
+        // SPA fallback serves `index.html` for client routes such as `/pair` (FE-P0-05).
+        let index_html = web_dir.join("index.html");
+        let spa = ServeDir::new(web_dir).fallback(ServeFile::new(index_html));
+        router = router.fallback_service(spa);
+    }
+
+    let router = router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            companion_ingress_guard_middleware,
+        ))
+        .with_state(state);
+
+    Ok(router)
+}
+
+#[derive(Clone)]
+struct DevHttpState {
+    daemon: DaemonHandle,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    dev_token: acr_core::ids::RedactedSecret,
+    ws_tickets: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+}
+
+impl DevHttpState {
+    fn verify_host_and_origin(&self, headers: &HeaderMap, require_origin: bool) -> CoreResult<()> {
+        let host = headers
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                CoreError::rejected(RejectionCode::Forbidden, "missing Host header on dev HTTP")
+            })?;
+        if !self
+            .allowed_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(host))
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!("Host `{host}` rejected by loopback DNS-rebinding guard"),
+            ));
+        }
+        if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+            if !self.allowed_origins.iter().any(|o| o == origin) {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!("Origin `{origin}` is not an allowed local dev origin"),
+                ));
+            }
+        } else if require_origin {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "missing Origin header on dev HTTP request",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_token_value(&self, supplied: &str) -> CoreResult<()> {
+        let expected = self.dev_token.expose_secret().as_bytes();
+        let supplied_bytes = supplied.as_bytes();
+        if expected.len() != supplied_bytes.len() || expected.ct_eq(supplied_bytes).unwrap_u8() != 1
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid X-ACR-Dev-Token credential",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_authenticated_read(
+        &self,
+        headers: &HeaderMap,
+        query_token: Option<&str>,
+    ) -> CoreResult<()> {
+        self.verify_host_and_origin(headers, false)?;
+        let token = headers
+            .get("x-acr-dev-token")
+            .and_then(|v| v.to_str().ok())
+            .or(query_token)
+            .ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::Unauthorized,
+                    "missing X-ACR-Dev-Token header on dev HTTP read",
+                )
+            })?;
+        self.verify_token_value(token)
+    }
+
+    fn verify_mutation(&self, headers: &HeaderMap) -> CoreResult<()> {
+        self.verify_host_and_origin(headers, true)?;
+        let token = headers
+            .get("x-acr-dev-token")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::Unauthorized,
+                    "missing X-ACR-Dev-Token header on dev HTTP mutation",
+                )
+            })?;
+        self.verify_token_value(token)
+    }
+}
+
+async fn dev_host_guard_middleware(
+    State(state): State<DevHttpState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(err) = state.verify_host_and_origin(req.headers(), false) {
+        return map_error_response(err).into_response();
+    }
+    next.run(req).await
+}
+
+#[derive(Deserialize, Default)]
+struct DevWsQuery {
+    ws_ticket: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevWsTicketResponse {
+    ws_ticket: String,
+    expires_in_secs: u64,
+}
+
+/// Builds a strictly loopback-only opt-in dev HTTP router (`--dev-http 127.0.0.1:41731`)
+/// for local Vite frontend development. Refuses any non-loopback `SocketAddr`, restricts CORS
+/// to explicit local dev origins, enforces exact loopback `Host` (DNS-rebinding defense), and
+/// requires `X-ACR-Dev-Token` on all mutating routes and sensitive reads (P0-05).
+pub fn build_dev_http_router_with_token(
+    daemon: DaemonHandle,
+    bind_addr: SocketAddr,
+) -> CoreResult<(Router, acr_core::ids::RedactedSecret)> {
+    if !bind_addr.ip().is_loopback() {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            format!("dev HTTP router strictly refuses non-loopback bind `{bind_addr}`"),
+        ));
+    }
+
+    let static_web = daemon.config().static_web_dir.clone();
+    let static_assets = daemon.config().static_assets_dir.clone();
+    let port = bind_addr.port();
+    let allowed_hosts = vec![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    let allowed_origins = vec![
+        "http://localhost:1420".to_string(),
+        "http://127.0.0.1:1420".to_string(),
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+    ];
+    let dev_token =
+        acr_core::ids::RedactedSecret::new(format!("acr-dev-{}", uuid::Uuid::new_v4().simple()));
+
+    let cors_origins: Vec<HeaderValue> = allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(cors_origins))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([CONTENT_TYPE, HeaderName::from_static("x-acr-dev-token")]);
+
+    let state = DevHttpState {
+        daemon,
+        allowed_hosts,
+        allowed_origins,
+        dev_token: dev_token.clone(),
+        ws_tickets: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    let mut router = Router::new()
+        .route("/api/v1/health", get(dev_health_handler))
+        .route("/api/v1/dev/ws-ticket", post(dev_issue_ws_ticket_handler))
+        .route("/api/v1/snapshot", get(dev_snapshot_handler))
+        .route("/api/v1/operations", post(dev_admit_operation_handler))
+        .route(
+            "/api/v1/approvals/{approval_id}/decide",
+            post(dev_decide_approval_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}",
+            post(dev_update_project_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/whiteboard",
+            get(dev_get_whiteboard_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/whiteboard/posts",
+            post(dev_post_whiteboard_handler),
+        )
+        .route("/api/v1/build/edit", post(dev_apply_build_edit_handler))
+        .route("/api/v1/rewards", post(dev_award_reward_handler))
+        .route("/api/v1/ledgers", get(dev_get_ledgers_handler))
+        .route("/api/v1/settings", get(dev_get_settings_handler))
+        .route("/api/v1/ws", get(dev_ws_handler));
+
+    if let Some(assets_dir) = static_assets {
+        router = router.nest_service("/assets/pack-default", ServeDir::new(assets_dir));
+    }
+    if let Some(web_dir) = static_web {
+        router = router.fallback_service(ServeDir::new(web_dir));
+    }
+
+    // Apply Host DNS-rebinding middleware + explicit CORS across the ENTIRE router (including static mounts, P0-05 -> P1).
+    let router = router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            dev_host_guard_middleware,
+        ))
+        .layer(cors)
+        .with_state(state);
+
+    Ok((router, dev_token))
+}
+
+/// Convenience wrapper returning just the hardened dev HTTP `Router`.
+pub fn build_dev_http_router(daemon: DaemonHandle, bind_addr: SocketAddr) -> CoreResult<Router> {
+    build_dev_http_router_with_token(daemon, bind_addr).map(|(r, _)| r)
+}
+
+/// Binds and spawns the strictly loopback-only opt-in dev HTTP server until daemon shutdown.
+/// Starts the Remote Companion HTTP/WS server when enabled in `DaemonConfig::companion` (FE-P0-05).
+/// Returns `Ok(None)` when `transport_mode == CompanionTransportMode::Disabled`.
+pub async fn serve_companion(
+    daemon: DaemonHandle,
+) -> CoreResult<Option<tokio::task::JoinHandle<()>>> {
+    if daemon.config().companion.transport_mode == CompanionTransportMode::Disabled {
+        return Ok(None);
+    }
+    let bind_raw = daemon
+        .config()
+        .companion
+        .bind_address
+        .as_deref()
+        .unwrap_or("127.0.0.1:41732");
+    let addr: SocketAddr = bind_raw.parse().map_err(|err| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("invalid Companion bind address `{bind_raw}`: {err}"),
+        )
+    })?;
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed binding Companion HTTP on {addr}: {e}")))?;
+    let mut shutdown_rx = daemon.subscribe_shutdown();
+    tracing::info!(
+        %addr,
+        mode = ?daemon.config().companion.transport_mode,
+        "acr-daemon Companion server listening"
+    );
+    Ok(Some(tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.recv().await;
+            })
+            .await;
+    })))
+}
+
+/// Binds the TCP listener FIRST and publishes the dev token atomically to `run/dev-http.token`
+/// ONLY after bind succeeds (P0-05 -> P1, P1-14).
+pub async fn serve_dev_http(
+    daemon: DaemonHandle,
+    addr: SocketAddr,
+) -> CoreResult<tokio::task::JoinHandle<()>> {
+    let (router, dev_token) = build_dev_http_router_with_token(daemon.clone(), addr)?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed binding dev HTTP on {addr}: {e}")))?;
+    if !daemon.config().in_memory_db {
+        let token_path = daemon.config().data_dir.join("run").join("dev-http.token");
+        crate::state::write_atomic_owner_file(&token_path, dev_token.expose_secret())?;
+    }
+    let mut shutdown_rx = daemon.subscribe_shutdown();
+    tracing::info!(
+        "acr-daemon dev HTTP listening on http://{addr} (dev token written to owner-restricted run/dev-http.token)"
+    );
+    Ok(tokio::spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.recv().await;
+            })
+            .await;
+    }))
+}
+
+fn map_error_response(err: CoreError) -> (StatusCode, Json<CoreRejection>) {
+    let wire = err.to_wire_rejection();
+    let status = match wire.code {
+        RejectionCode::Unauthorized => StatusCode::UNAUTHORIZED,
+        RejectionCode::Forbidden
+        | RejectionCode::PolicyDenied
+        | RejectionCode::UnavailableOnRemote
+        | RejectionCode::CrossProjectDenied
+        | RejectionCode::UntrustedWorkspace => StatusCode::FORBIDDEN,
+        RejectionCode::NotFound => StatusCode::NOT_FOUND,
+        RejectionCode::InvalidInput => StatusCode::BAD_REQUEST,
+        RejectionCode::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::CONFLICT,
+    };
+    (status, Json(wire))
+}
+
+async fn health_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<HealthResponse>, (StatusCode, Json<CoreRejection>)> {
+    // Enforce Cloudflare Access JWT on health endpoint too in Named Tunnel mode (P0-06 -> P1).
+    state
+        .auth
+        .verify_ingress_access(&headers)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(HealthResponse {
+        status: "ok",
+        daemon_epoch: state.daemon.daemon_epoch(),
+    }))
+}
+
+async fn enroll_device_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<EnrollDeviceRequest>,
+) -> Result<(StatusCode, HeaderMap, Json<EnrollDeviceResponse>), (StatusCode, Json<CoreRejection>)>
+{
+    // Enforce Cloudflare Access JWT verification on enrollment too in Named Tunnel mode (P0-06).
+    state
+        .auth
+        .verify_ingress_access(&headers)
+        .await
+        .map_err(map_error_response)?;
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if origin != state.allowed_origin {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "Origin mismatch on device enrollment",
+        )));
+    }
+    // Use server-controlled enrollment backoff key so attackers cannot randomize challenge_id
+    // to evade rate limiting (P1-12).
+    let client_key = "enroll:global";
+    let issued = state
+        .daemon
+        .companion_auth()
+        .enroll_and_issue_session(
+            &client_key,
+            &body.passphrase,
+            &body.challenge_id,
+            &body.six_digit_code,
+            &body.device_label,
+            body.scopes,
+        )
+        .await
+        .map_err(map_error_response)?;
+
+    let mut resp_headers = HeaderMap::new();
+    let cookie_val = DefaultCompanionAuthService::format_set_cookie_header(&issued);
+    if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
+        resp_headers.insert(SET_COOKIE, hv);
+    }
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    Ok((
+        StatusCode::CREATED,
+        resp_headers,
+        Json(EnrollDeviceResponse {
+            device_id: issued.device_id,
+            csrf_token: issued.csrf_token,
+            expires_at: issued.expires_at,
+        }),
+    ))
+}
+
+async fn snapshot_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<CompanionCampusSnapshot>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    state
+        .daemon
+        .companion_snapshot_for_principal(&principal)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn admit_operation_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<OperationAdmissionRequest>,
+) -> Result<(StatusCode, Json<OperationAdmissionAck>), (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+
+    // Enforce project/seat resource scope against resolved dispatch target (P0-07).
+    match &body.target {
+        acr_core::domain::DispatchTarget::Seat { seat_id }
+        | acr_core::domain::DispatchTarget::SubagentDirect {
+            parent_seat_id: seat_id,
+            ..
+        }
+        | acr_core::domain::DispatchTarget::SubagentSteerViaLead {
+            parent_seat_id: seat_id,
+            ..
+        } => {
+            let seat = state
+                .daemon
+                .store()
+                .get_seat(seat_id)
+                .await
+                .map_err(map_error_response)?;
+            require_seat_scope(&principal, &seat.seat_id, &seat.project_id)
+                .map_err(map_error_response)?;
+        }
+        acr_core::domain::DispatchTarget::ProjectTalk { project_id } => {
+            require_project_scope_live(&state.daemon, &principal, project_id)
+                .await
+                .map_err(map_error_response)?;
+            // Also verify resolved project coordinator seat against seat-scoped grants (P0-07).
+            let proj = state
+                .daemon
+                .store()
+                .get_project(project_id)
+                .await
+                .map_err(map_error_response)?;
+            let coord_id = proj.coordinator_seat_id.ok_or_else(|| {
+                map_error_response(CoreError::rejected(
+                    RejectionCode::NotFound,
+                    "project has no active coordinator seat",
+                ))
+            })?;
+            require_seat_scope(&principal, &coord_id, project_id).map_err(map_error_response)?;
+        }
+    }
+
+    let ack = state
+        .daemon
+        .admit_operation(&principal, body)
+        .await
+        .map_err(map_error_response)?;
+    Ok((StatusCode::ACCEPTED, Json(ack)))
+}
+
+async fn list_commands_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+) -> Result<Json<CommandCatalog>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let seat = state
+        .daemon
+        .store()
+        .get_seat(&seat_id)
+        .await
+        .map_err(map_error_response)?;
+    require_seat_scope(&principal, &seat.seat_id, &seat.project_id).map_err(map_error_response)?;
+    let mut catalog = state
+        .daemon
+        .list_commands(&seat_id)
+        .await
+        .map_err(map_error_response)?;
+    // Strip host filesystem canonicalCwd from remote catalog views (P0-07).
+    catalog.scope = None;
+    Ok(Json(catalog))
+}
+
+async fn invoke_command_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+    Json(body): Json<CommandInvokeRequest>,
+) -> Result<Json<CommandInvokeResponse>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    if body.target_seat_id != seat_id {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "path seat_id does not match body targetSeatId",
+        )));
+    }
+    let seat = state
+        .daemon
+        .store()
+        .get_seat(&seat_id)
+        .await
+        .map_err(map_error_response)?;
+    require_seat_scope(&principal, &seat.seat_id, &seat.project_id).map_err(map_error_response)?;
+    state
+        .daemon
+        .verify_remote_principal_active(&principal)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .invoke_command(&principal, body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionInterruptRequest {
+    #[serde(default)]
+    thread_scope: Option<ThreadScope>,
+    #[serde(default)]
+    expected_turn_id: Option<String>,
+    #[serde(default)]
+    client_request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompanionInterruptResponse {
+    interrupted: bool,
+}
+
+async fn interrupt_seat_turn_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+    body: Option<Json<CompanionInterruptRequest>>,
+) -> Result<Json<CompanionInterruptResponse>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    // Interrupting an active turn is permitted under `read_and_stop_only` for authenticated
+    // Companion devices with `companion:read` or `companion:write` scoped to the seat (FE-P0-07).
+    if require_scope(&principal, "companion:write").is_err() {
+        require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    }
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let (scope, expected_turn_id, client_request_id) = match body {
+        Some(Json(b)) => (
+            b.thread_scope.unwrap_or(ThreadScope::Lead),
+            b.expected_turn_id,
+            b.client_request_id,
+        ),
+        None => (ThreadScope::Lead, None, None),
+    };
+    let interrupted = state
+        .daemon
+        .interrupt_turn(
+            &principal,
+            &seat_id,
+            scope,
+            expected_turn_id,
+            client_request_id,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(CompanionInterruptResponse { interrupted }))
+}
+
+async fn set_seat_approval_mode_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+    Json(body): Json<SetSeatApprovalModeRequest>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    // Grant, resource scope, AND `RemoteApprovalPolicy` no-escalation matrix are enforced
+    // atomically INSIDE the SQLite write transaction (P0-07, FE-P0-08, P1-11).
+    state
+        .daemon
+        .set_seat_approval_mode_authorized(&principal, &seat_id, body.approval_mode)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(map_error_response)
+}
+
+async fn approval_full_payload_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+) -> Result<(HeaderMap, Json<ApprovalFullPayloadView>), (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    // Verify resource scope BEFORE minting any remote_approval_challenges row (P0-07).
+    let target_seat_id = state
+        .daemon
+        .store()
+        .get_approval_seat_id(&approval_id)
+        .await
+        .map_err(map_error_response)?;
+    let seat = state
+        .daemon
+        .store()
+        .get_seat(&target_seat_id)
+        .await
+        .map_err(map_error_response)?;
+    require_seat_scope(&principal, &seat.seat_id, &seat.project_id).map_err(map_error_response)?;
+    let session_id = state.daemon.companion_auth().extract_session_id(&headers);
+    let view = state
+        .daemon
+        .read_approval_full_payload_for_session(&principal, &approval_id, session_id.as_deref())
+        .await
+        .map_err(map_error_response)?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((resp_headers, Json(view)))
+}
+
+async fn decide_approval_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+    Json(body): Json<ApprovalDecisionRequest>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+
+    if body.approval_id != approval_id {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "path approval_id does not match request body approvalId",
+        )));
+    }
+    let stored_seat_id = state
+        .daemon
+        .store()
+        .get_approval_seat_id(&approval_id)
+        .await
+        .map_err(map_error_response)?;
+    let seat = state
+        .daemon
+        .store()
+        .get_seat(&stored_seat_id)
+        .await
+        .map_err(map_error_response)?;
+    require_seat_scope(&principal, &seat.seat_id, &seat.project_id).map_err(map_error_response)?;
+
+    let session_id = state.daemon.companion_auth().extract_session_id(&headers);
+    let outcome = state
+        .daemon
+        .decide_approval_with_session(&principal, body, session_id.as_deref())
+        .await
+        .map_err(map_error_response)?;
+    if outcome.delivered {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        // Distinct HTTP 202 Accepted when decision is durably persisted (`not_sent`) without
+        // a live matching driver session attached (P0-04).
+        Ok(StatusCode::ACCEPTED)
+    }
+}
+
+async fn update_project_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<CompanionUpdateProjectBody>,
+) -> Result<Json<CompanionProjectSummary>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    require_project_admin_scope(&principal, &project_id).map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let updated = state
+        .daemon
+        .update_project(&principal, body.into_request(project_id))
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(CompanionProjectSummary {
+        id: updated.id,
+        name: updated.name,
+        accent_color: updated.accent_color,
+        shape_glyph: updated.shape_glyph,
+        collaboration_mode: updated.collaboration_mode,
+        coordinator_seat_id: updated.coordinator_seat_id,
+        policy_revision: updated.policy_revision,
+    }))
+}
+
+async fn get_whiteboard_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+) -> Result<Json<WhiteboardSnapshot>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    require_project_scope_live(&state.daemon, &principal, &project_id)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .get_whiteboard_snapshot(&project_id)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn post_whiteboard_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<WhiteboardPostRequest>,
+) -> Result<(StatusCode, Json<WhiteboardPost>), (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    require_project_scope_live(&state.daemon, &principal, &project_id)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .verify_remote_principal_active(&principal)
+        .await
+        .map_err(map_error_response)?;
+    let post = state
+        .daemon
+        .post_human_whiteboard_message_authorized(
+            &principal,
+            &project_id,
+            &body.author_label,
+            &body.content_md,
+            &body.mention_seat_ids,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok((StatusCode::CREATED, Json(post)))
+}
+
+async fn create_task_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<CreateTaskRequest>,
+) -> Result<(StatusCode, Json<WhiteboardTask>), (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    require_project_scope_live(&state.daemon, &principal, &project_id)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let task = state
+        .daemon
+        .store()
+        .create_whiteboard_task_authorized(
+            &principal,
+            &project_id,
+            &body.title,
+            &body.description_md,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn award_reward_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<AwardRewardRequest>,
+) -> Result<(StatusCode, Json<RewardEvent>), (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let reward = state
+        .daemon
+        .award_reward_authorized(
+            &principal,
+            &body.seat_id,
+            body.amount,
+            body.snack_type,
+            body.rating,
+            body.note,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok((StatusCode::CREATED, Json(reward)))
+}
+
+async fn get_ledgers_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<FourLedgersSnapshot>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(&principal);
+    let mut ledgers = state
+        .daemon
+        .get_four_ledgers()
+        .await
+        .map_err(map_error_response)?;
+    if proj_allow.is_some() || seat_allow.is_some() {
+        let allowed_seats: std::collections::HashSet<String> = state
+            .daemon
+            .store()
+            .list_seats()
+            .await
+            .map_err(map_error_response)?
+            .into_iter()
+            .filter(|s| {
+                let p_ok = proj_allow
+                    .as_ref()
+                    .map(|list| list.iter().any(|p| p == &s.project_id))
+                    .unwrap_or(true);
+                let s_ok = seat_allow
+                    .as_ref()
+                    .map(|list| list.iter().any(|id| id == &s.seat_id))
+                    .unwrap_or(true);
+                p_ok && s_ok
+            })
+            .map(|s| s.seat_id)
+            .collect();
+        ledgers
+            .usage_samples
+            .retain(|u| allowed_seats.contains(&u.seat_id));
+        ledgers
+            .session_contexts
+            .retain(|c| allowed_seats.contains(&c.seat_id));
+        // Hide global account quotas & campus-wide model careers from resource-restricted grants (P0-07).
+        ledgers.account_quotas.clear();
+        ledgers.model_careers.clear();
+    }
+    Ok(Json(ledgers))
+}
+
+async fn get_settings_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<GuildSettings>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    require_unrestricted_campus_scope(&principal).map_err(map_error_response)?;
+    state
+        .daemon
+        .get_settings()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn list_devices_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DeviceGrant>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    require_unrestricted_campus_scope(&principal).map_err(map_error_response)?;
+    state
+        .daemon
+        .store()
+        .list_devices()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn ws_readonly_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, (StatusCode, Json<CoreRejection>)> {
+    // Verify exact Origin on WebSocket upgrade too (B4).
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if origin != state.allowed_origin {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "WebSocket Origin mismatch",
+        )));
+    }
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let device_id = match principal {
+        Principal::RemoteDevice { ref device_id, .. } => device_id.clone(),
+        _ => {
+            return Err(map_error_response(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "WebSocket stream requires an enrolled Companion device",
+            )));
+        }
+    };
+
+    // Enforce bounded concurrent Companion WebSocket connections (P1-13).
+    let ws_permit = Arc::clone(&state.ws_conn_permits)
+        .try_acquire_owned()
+        .map_err(|_| {
+            map_error_response(CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                "maximum concurrent Companion WebSocket connections reached",
+            ))
+        })?;
+
+    // Single verified earliest deadline across cookie + Access JWT (fails closed on any JWT error, P1-13).
+    let session_expires_at = state
+        .daemon
+        .companion_auth()
+        .verify_ws_session_deadline(&headers)
+        .map_err(map_error_response)?;
+
+    // Subscribe to revocation BEFORE re-checking live device_grants to prevent race (B4).
+    let revoke_rx = state
+        .ws_registry
+        .subscribe_device_revocation(&device_id)
+        .await;
+    if state
+        .daemon
+        .store()
+        .get_active_device(&device_id)
+        .await
+        .map_err(map_error_response)?
+        .is_none()
+    {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Unauthorized,
+            "Companion device grant revoked during upgrade",
+        )));
+    }
+    let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(&principal);
+    let store = state.daemon.store().clone();
+    let shutdown_rx = state.daemon.subscribe_shutdown();
+    let events_rx = state.daemon.subscribe_events();
+    let daemon_epoch = state.daemon.daemon_epoch();
+
+    Ok(ws
+        .max_frame_size(MAX_COMPANION_WS_FRAME_BYTES)
+        .max_message_size(MAX_COMPANION_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_readonly_ws(
+                socket,
+                daemon_epoch,
+                store,
+                events_rx,
+                Some(revoke_rx),
+                shutdown_rx,
+                proj_allow,
+                seat_allow,
+                Some(session_expires_at),
+                Some(ws_permit),
+            )
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_readonly_ws(
+    mut socket: WebSocket,
+    daemon_epoch: i64,
+    store: acr_core::sqlite::SqliteStore,
+    mut events_rx: broadcast::Receiver<DaemonEvent>,
+    mut revoke_rx: Option<broadcast::Receiver<()>>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+    proj_allow: Option<Vec<String>>,
+    seat_allow: Option<Vec<String>>,
+    session_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    _ws_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
+    let expiry_sleep = async move {
+        match session_expires_at {
+            Some(exp) => {
+                let remaining = (exp - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or_else(|_| std::time::Duration::from_secs(0));
+                tokio::time::sleep(remaining).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(expiry_sleep);
+
+    let hello = CompanionWsEvent::Hello { daemon_epoch };
+    if let Ok(payload) = serde_json::to_string(&hello) {
+        let hello_ok = tokio::select! {
+            biased;
+            _ = &mut expiry_sleep => false,
+            _ = async {
+                match revoke_rx.as_mut() {
+                    Some(rx) => { let _ = rx.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => false,
+            _ = shutdown_rx.recv() => false,
+            sent = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socket.send(Message::Text(payload.into())),
+            ) => matches!(sent, Ok(Ok(()))),
+        };
+        if !hello_ok {
+            return;
+        }
+    }
+
+    let mut ping_window_start = std::time::Instant::now();
+    let mut pings_in_window: u32 = 0;
+
+    // Strictly read-only WebSocket: terminate immediately on device revocation, earliest session/
+    // Access JWT expiry, daemon shutdown, write timeout, Ping flood, or ANY client Text/Binary
+    // write frame. Revocation & expiry also interrupt in-progress writes via `select!` (P1-13).
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut expiry_sleep => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    socket.send(Message::Close(None)),
+                ).await;
+                break;
+            }
+            _ = async {
+                match revoke_rx.as_mut() {
+                    Some(rx) => { let _ = rx.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    socket.send(Message::Close(None)),
+                ).await;
+                break;
+            }
+            _ = shutdown_rx.recv() => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    socket.send(Message::Close(None)),
+                ).await;
+                break;
+            }
+            ev = events_rx.recv() => {
+                let payload_opt = match ev {
+                    Ok(event) => {
+                        if !event_permitted_for_scope_live(
+                            &store,
+                            &event,
+                            proj_allow.as_deref(),
+                            seat_allow.as_deref(),
+                        )
+                        .await
+                        {
+                            continue;
+                        }
+                        serde_json::to_string(&CompanionWsEvent::DaemonEvent { event }).ok()
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        serde_json::to_string(&CompanionWsEvent::SnapshotRefresh).ok()
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if let Some(payload) = payload_opt {
+                    // Interrupt stalled writes immediately if revocation, expiry, or shutdown fires (P1-13).
+                    let write_fut = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        socket.send(Message::Text(payload.into())),
+                    );
+                    let ok = tokio::select! {
+                        biased;
+                        _ = &mut expiry_sleep => false,
+                        _ = async {
+                            match revoke_rx.as_mut() {
+                                Some(rx) => { let _ = rx.recv().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => false,
+                        _ = shutdown_rx.recv() => false,
+                        res = write_fut => matches!(res, Ok(Ok(()))),
+                    };
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            frame = socket.recv() => {
+                match frame {
+                    Some(Ok(Message::Ping(p))) => {
+                        let now = std::time::Instant::now();
+                        if now.duration_since(ping_window_start) >= std::time::Duration::from_secs(10) {
+                            ping_window_start = now;
+                            pings_in_window = 0;
+                        }
+                        pings_in_window = pings_in_window.saturating_add(1);
+                        if pings_in_window > MAX_WS_PINGS_PER_WINDOW {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(1),
+                                socket.send(Message::Close(None)),
+                            ).await;
+                            break;
+                        }
+                        let pong_ok = tokio::select! {
+                            biased;
+                            _ = &mut expiry_sleep => false,
+                            _ = async {
+                                match revoke_rx.as_mut() {
+                                    Some(rx) => { let _ = rx.recv().await; }
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => false,
+                            _ = shutdown_rx.recv() => false,
+                            res = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                socket.send(Message::Pong(p)),
+                            ) => matches!(res, Ok(Ok(()))),
+                        };
+                        if !pong_ok {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) | Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            socket.send(Message::Close(None)),
+                        ).await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Loopback-only opt-in dev HTTP handlers (hardened with Host, Origin & X-ACR-Dev-Token on reads + writes, P0-05) ---
+
+async fn dev_health_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<HealthResponse>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_host_and_origin(&headers, false)
+        .map_err(map_error_response)?;
+    Ok(Json(HealthResponse {
+        status: "ok",
+        daemon_epoch: state.daemon.daemon_epoch(),
+    }))
+}
+
+async fn dev_snapshot_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<CampusSnapshot>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .campus_snapshot()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_admit_operation_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<OperationAdmissionRequest>,
+) -> Result<(StatusCode, Json<OperationAdmissionAck>), (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .admit_operation(&Principal::Desktop, body)
+        .await
+        .map(|ack| (StatusCode::ACCEPTED, Json(ack)))
+        .map_err(map_error_response)
+}
+
+async fn dev_issue_ws_ticket_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<(HeaderMap, Json<DevWsTicketResponse>), (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    let ticket = format!("wst-{}", uuid::Uuid::new_v4().simple());
+    let ttl_secs = 30u64;
+    let now = std::time::Instant::now();
+    {
+        let mut guard = state.ws_tickets.lock().await;
+        guard.retain(|_, exp| *exp > now);
+        if guard.len() >= 128 {
+            return Err(map_error_response(CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                "too many pending dev WS tickets",
+            )));
+        }
+        guard.insert(
+            ticket.clone(),
+            now + std::time::Duration::from_secs(ttl_secs),
+        );
+    }
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((
+        resp_headers,
+        Json(DevWsTicketResponse {
+            ws_ticket: ticket,
+            expires_in_secs: ttl_secs,
+        }),
+    ))
+}
+
+async fn dev_decide_approval_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+    Json(body): Json<ApprovalDecisionRequest>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    if body.approval_id != approval_id {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "path approval_id mismatch",
+        )));
+    }
+    let outcome = state
+        .daemon
+        .decide_approval(&Principal::Desktop, body)
+        .await
+        .map_err(map_error_response)?;
+    if outcome.delivered {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Ok(StatusCode::ACCEPTED)
+    }
+}
+
+async fn dev_update_project_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<CompanionUpdateProjectBody>,
+) -> Result<Json<ProjectPod>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .update_project(&Principal::Desktop, body.into_request(project_id))
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_get_whiteboard_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+) -> Result<Json<WhiteboardSnapshot>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .get_whiteboard_snapshot(&project_id)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_post_whiteboard_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<WhiteboardPostRequest>,
+) -> Result<(StatusCode, Json<WhiteboardPost>), (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .post_human_whiteboard_message(
+            &project_id,
+            &body.author_label,
+            &body.content_md,
+            &body.mention_seat_ids,
+        )
+        .await
+        .map(|p| (StatusCode::CREATED, Json(p)))
+        .map_err(map_error_response)
+}
+
+async fn dev_apply_build_edit_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<BuildEditRequest>,
+) -> Result<Json<BuildUndoEntry>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .apply_build_edit(body)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_award_reward_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Json(body): Json<AwardRewardRequest>,
+) -> Result<(StatusCode, Json<RewardEvent>), (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .award_reward(
+            &body.seat_id,
+            body.amount,
+            body.snack_type,
+            body.rating,
+            body.note,
+        )
+        .await
+        .map(|r| (StatusCode::CREATED, Json(r)))
+        .map_err(map_error_response)
+}
+
+async fn dev_get_ledgers_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<FourLedgersSnapshot>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .get_four_ledgers()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_get_settings_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<GuildSettings>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .get_settings()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn dev_ws_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    Query(query): Query<DevWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<impl IntoResponse, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_host_and_origin(&headers, true)
+        .map_err(map_error_response)?;
+    // Accept EITHER `X-ACR-Dev-Token` header OR a short-lived single-use `?ws_ticket=` issued
+    // via `POST /api/v1/dev/ws-ticket` (never accept the reusable desktop dev token in URLs, P0-05).
+    if headers.get("x-acr-dev-token").is_some() {
+        state
+            .verify_authenticated_read(&headers, None)
+            .map_err(map_error_response)?;
+    } else if let Some(ticket) = query.ws_ticket.as_deref() {
+        let now = std::time::Instant::now();
+        let valid = {
+            let mut guard = state.ws_tickets.lock().await;
+            guard.remove(ticket).is_some_and(|exp| exp > now)
+        };
+        if !valid {
+            return Err(map_error_response(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid or expired dev WebSocket upgrade ticket",
+            )));
+        }
+    } else {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Unauthorized,
+            "dev WebSocket requires X-ACR-Dev-Token header or single-use ws_ticket",
+        )));
+    }
+    let store = state.daemon.store().clone();
+    let shutdown_rx = state.daemon.subscribe_shutdown();
+    let events_rx = state.daemon.subscribe_events();
+    let epoch = state.daemon.daemon_epoch();
+    Ok(ws
+        .max_frame_size(MAX_COMPANION_WS_FRAME_BYTES)
+        .max_message_size(MAX_COMPANION_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_readonly_ws(
+                socket,
+                epoch,
+                store,
+                events_rx,
+                None,
+                shutdown_rx,
+                None,
+                None,
+                None,
+                None,
+            )
+        }))
+}

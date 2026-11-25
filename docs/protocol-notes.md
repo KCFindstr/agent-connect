@@ -1,14 +1,14 @@
-# Agent Connect: Re:Code — Wire Protocol & Driver Engineering Reference
+# Agent Connect: Re:Code - Wire Protocol & Driver Engineering Reference
 
-> **Purpose:** Implementation-ready protocol specification for `crates/agc-drivers`, `crates/agc-core`, and the M0 Contract Lab.
+> **Purpose:** Implementation-ready protocol specification for `crates/acr-drivers`, `crates/acr-core`, and the M0 Contract Lab.
 > **Sources Verified:**
 > 1. `production_design_spec.md` (v3.1 §3–§6, §11)
 > 2. Local Codex schema dump (`codex-protocol/`, `106 ClientRequest`, `86 ServerNotification`, `10 ServerRequest`, `1 ClientNotification`)
-> 3. `github.com/pingdotgg/t3code` (`main` branch — `CodexAdapterV2.ts`, `ClaudeAdapterV2.ts`, `AntigravityAdapterV2.ts`, `AcpSessionRuntime.ts`, `AntigravityAcpSupport.ts`, `AntigravityProtocol.ts`, `AntigravityChildWork.ts`, `ProviderRuntimeRecoveryService.ts`, `ProviderAdapter.ts`, `codexLaunchArgs.ts`, `ClaudeExecutable.ts`, `windowsVerbatimSpawn.ts`, `providerProcesses.ts`, and `orchestration-v2/testkit/fixtures/*`)
+> 3. `github.com/pingdotgg/t3code` (`main` branch - `CodexAdapterV2.ts`, `ClaudeAdapterV2.ts`, `AntigravityAdapterV2.ts`, `AcpSessionRuntime.ts`, `AntigravityAcpSupport.ts`, `AntigravityProtocol.ts`, `AntigravityChildWork.ts`, `ProviderRuntimeRecoveryService.ts`, `ProviderAdapter.ts`, `codexLaunchArgs.ts`, `ClaudeExecutable.ts`, `windowsVerbatimSpawn.ts`, `providerProcesses.ts`, and `orchestration-v2/testkit/fixtures/*`)
 > 4. Live read-only binary probes executed on this Windows host against:
->    - `C:\Users\chang\.local\bin\claude.exe` — **`2.1.330 (Claude Code)`**
->    - `C:\Users\chang\.local\bin\codex.cmd` → `C:\Users\chang\AppData\Local\OpenAI\Codex\bin\f71a721e0e6193a9\codex.exe` — **`codex-cli 0.167.0-alpha.3.2`**
->    - `C:\Users\chang\AppData\Local\Microsoft\WinGet\Packages\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\agy.EXE` — **`1.5.15`**
+>    - `C:\Users\chang\.local\bin\claude.exe` - **`2.1.330 (Claude Code)`**
+>    - `C:\Users\chang\.local\bin\codex.cmd` → `C:\Users\chang\AppData\Local\OpenAI\Codex\bin\f71a721e0e6193a9\codex.exe` - **`codex-cli 0.167.0-alpha.3.2`**
+>    - `C:\Users\chang\AppData\Local\Microsoft\WinGet\Packages\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\agy.EXE` - **`1.5.15`**
 
 ---
 
@@ -19,8 +19,8 @@ Before writing driver code, note these **live-verified behaviors** that refine o
 | # | Harness | Live Finding | Required Driver Action |
 |---|---|---|---|
 | **1** | **Claude `2.1.330`** | `--help` lists `--permission-mode` choices as `acceptEdits \| auto \| bypassPermissions \| manual \| dontAsk \| plan` (`"default"` is still accepted as a hidden alias and reported back as `"current_permission_mode": "default"`, while `--permission-prompts` defaults to `"host"`). | Pass `--permission-mode manual` (or accept both `"manual"` and `"default"` in `system:init` / `initialize` verification). Always pass `--permission-prompts host` explicitly so future CLI defaults cannot silently auto-deny. |
-| **2** | **Claude `2.1.330`** | **Zero-token raw stdio `control_request` works directly in Rust (no Node SDK needed!).** Sending `{"type":"control_request","request_id":"r1","request":{"subtype":"initialize"}}` immediately returns `commands[]` (102), `agents[]`, `models[]` (with `supportsEffort`, `supportedEffortLevels`), `account`, `pid`, `claude_code_version`, `current_permission_mode`, `capabilities[]`. Sending `{"subtype":"get_usage"}` immediately returns live `rate_limits.five_hour` & `rate_limits.seven_day` windows at **zero LLM token cost**! | Run `initialize` and `get_usage` over raw stdio immediately on session spawn before dispatching Turn 1. Correlate `control_response` strictly by `response.request_id` — **live test proved responses arrive out of order** (`interrupt` returned before `set_model`). |
-| **3** | **Claude `2.1.330`** | New `--forward-subagent-text` flag forwards subagent text & thinking blocks as `assistant`/`user` messages with `parent_tool_use_id` set (works with `-p --output-format=stream-json`). `--append-system-prompt-file` and `--permission-prompt-tool stdio` also work, **BUT** per `t3code` (`ClaudeAdapterV2.ts:2572`), if you pass `appendSystemPrompt` in the `initialize` `control_request`, Claude overwrites CLI `--append-system-prompt[-file]` text! | Pass `--forward-subagent-text` + `--include-partial-messages` for rich subagent observability. Never split appended prompts across both CLI flags and `initialize.appendSystemPrompt` — pick one single source (recommended: `--append-system-prompt-file` only, omitting `appendSystemPrompt` from `initialize`). |
+| **2** | **Claude `2.1.330`** | **Zero-token raw stdio `control_request` works directly in Rust (no Node SDK needed!).** Sending `{"type":"control_request","request_id":"r1","request":{"subtype":"initialize"}}` immediately returns `commands[]` (102), `agents[]`, `models[]` (with `supportsEffort`, `supportedEffortLevels`), `account`, `pid`, `claude_code_version`, `current_permission_mode`, `capabilities[]`. Sending `{"subtype":"get_usage"}` immediately returns live `rate_limits.five_hour` & `rate_limits.seven_day` windows at **zero LLM token cost**! | Run `initialize` and `get_usage` over raw stdio immediately on session spawn before dispatching Turn 1. Correlate `control_response` strictly by `response.request_id` - **live test proved responses arrive out of order** (`interrupt` returned before `set_model`). |
+| **3** | **Claude `2.1.330`** | New `--forward-subagent-text` flag forwards subagent text & thinking blocks as `assistant`/`user` messages with `parent_tool_use_id` set (works with `-p --output-format=stream-json`). `--append-system-prompt-file` and `--permission-prompt-tool stdio` also work, **BUT** per `t3code` (`ClaudeAdapterV2.ts:2572`), if you pass `appendSystemPrompt` in the `initialize` `control_request`, Claude overwrites CLI `--append-system-prompt[-file]` text! | Pass `--forward-subagent-text` + `--include-partial-messages` for rich subagent observability. Never split appended prompts across both CLI flags and `initialize.appendSystemPrompt` - pick one single source (recommended: `--append-system-prompt-file` only, omitting `appendSystemPrompt` from `initialize`). |
 | **4** | **Codex `0.167.0-alpha.3.2`** | `codex app-server` omits `"jsonrpc": "2.0"` on all messages, attaches `"emittedAtMs"` on notifications, and **pushes unsolicited notifications** (`remoteControl/status/changed`, `account/updated`, `configWarning`) **between** a client request and its response. Server-initiated requests (`item/*/requestApproval`) use an **independent integer `id` sequence starting at `0`**. | Never assume FIFO `readline()` after sending a request! Run a single demux reader loop that routes: (a) messages with `id` + (`result` \| `error`) → pending client request map; (b) messages with `id` + `method` → `ServerRequest` handler; (c) messages with `method` only → `ServerNotification` bus. |
 | **5** | **Codex `0.167.0-alpha.3.2`** | `codex.cmd` is a batch launcher scanning `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe` sorted by `/o-d` (newest dir first). Spawning `codex.cmd` through `cmd.exe` breaks quoting, Job Object containment, and Ctrl-C/kill cleanup. | Resolve `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe` directly in Rust (newest directory mtime / semver) and spawn `codex.exe app-server -c thread_unload_delay_secs=0` directly with `CREATE_NO_WINDOW`. |
 | **6** | **AGY ACP `1.5.15`** | `initialize` returns **both** camelCase (`loadSession`, `sessionCapabilities`) and snake_case (`load_session`, `session_capabilities`), plus `_meta.antigravity: { tier: true, systemPrompt: { append: true } }`. `session/new` accepts `_meta.antigravity.systemPrompt.append` and immediately pushes `available_commands_update` and `usage_update` (`used`, `size: 1048576`). | Keep `clientCapabilities.fs.writeTextFile = false` and `terminal = false` (`t3code` proved advertising `writeTextFile: true` causes `agy` to replace diff edits with whole-file `client_edit_file`!). Keep `agy` session mode on `default` (or `auto` when advertised) and enforce `Manual`/`Auto`/`Full Control` live in our `session/request_permission` handler (`agy` rejects `yolo` and `auto_edit` mode IDs!). |
@@ -38,20 +38,20 @@ Every item below was extracted directly from production workarounds in `pingdotg
 2. **Per-thread writer lock across `CODEX_HOME` (`CodexAdapterV2.ts:460-461`):**
    - Codex holds an exclusive per-thread writer lock for as long as a thread stays loaded in *any* `app-server` sharing the same `CODEX_HOME`. Trying to resume a thread still loaded elsewhere returns a conflict error.
    - Similarly (`L7881-7882`): Codex refuses `thread/resume` on an archived thread until `thread/unarchive`, AND refuses `thread/resume` on a thread still unloading after `thread/unsubscribe` until `thread/closed` arrives! Track `pending_unload: HashSet<ThreadId>` and wait for `thread/closed` before re-resuming.
-   - Archive unloads **inline without emitting `thread/closed`** (`L8645`) — clear `pending_unload` on `thread/archive` completion.
+   - Archive unloads **inline without emitting `thread/closed`** (`L8645`) - clear `pending_unload` on `thread/archive` completion.
 3. **Queued turns ACK with `startedAt: null` (`CodexAdapterV2.ts:9057`, `tool_call_restricted_granular` fixture):**
    - `turn/start` response returns `{ turn: { id, status: "inProgress", startedAt: null } }` when queued, and only later emits `turn/started` with a non-null `startedAt` epoch timestamp.
    - **Rule:** If user clicks Stop between `turn/start` response and `turn/started`, wait for `turn/started` before sending `turn/interrupt`, and ignore late `turn/started` after an interrupted start (`L8463`).
-   - **Rule:** Native notifications can arrive *before* the `turn/start` RPC response registers the turn in local state (`L2859`) — register provisional turn tracking / buffer early notifications briefly rather than dropping them!
+   - **Rule:** Native notifications can arrive *before* the `turn/start` RPC response registers the turn in local state (`L2859`) - register provisional turn tracking / buffer early notifications briefly rather than dropping them!
 4. **Never block notification routing on outbound RPCs (`CodexAdapterV2.ts:6880`):**
    - If your stdout demux loop awaits a client RPC (e.g., `thread/read`) inline while handling a notification, you will **deadlock** because the response can only be read by that same stdout loop! Always spawn/dispatch notification side-effects onto a separate Tokio task.
 5. **Resume discards effort; every `turn/start` must carry per-turn policy (`CodexAdapterV2.ts:283, 1009, 1015-1017`):**
    - `thread/resume` discards pinned reasoning effort; always send `effort` on `turn/start`.
    - Omitting `approvalsReviewer` on resume preserves the previous Auto reviewer; send `approvalsReviewer: "user"` explicitly when enforcing Guild `Manual` / granular approvals.
-   - `turn/steer` carries **no** settings or `additionalContext` (`L8248, L8579`) — any unsent context notes must be folded into the `input` items of `turn/steer`.
+   - `turn/steer` carries **no** settings or `additionalContext` (`L8248, L8579`) - any unsent context notes must be folded into the `input` items of `turn/steer`.
 6. **Granular approval policy (`CodexAdapterV2.ts:6213`, `AskForApproval` schema):**
    - `approvalPolicy` can be `"untrusted" | "on-request" | "never"` OR `{ "granular": { "mcp_elicitations": bool, "request_permissions": bool, "rules": bool, "sandbox_approval": bool, "skill_approval": bool } }`.
-   - Under `on-request` or granular policies, Codex may send **both** `item/fileChange/requestApproval` (where modern requests omit file paths because paths were already emitted on `item/started` for that `itemId` — `L1467`!) and `item/permissions/requestApproval` (where Codex may list a path in both legacy `read`/`write` arrays and modern `entries` — `L270, L747`). Always correlate approval requests with the cached `ThreadItem` by `itemId`!
+   - Under `on-request` or granular policies, Codex may send **both** `item/fileChange/requestApproval` (where modern requests omit file paths because paths were already emitted on `item/started` for that `itemId` - `L1467`!) and `item/permissions/requestApproval` (where Codex may list a path in both legacy `read`/`write` arrays and modern `entries` - `L270, L747`). Always correlate approval requests with the cached `ThreadItem` by `itemId`!
 7. **Interrupting a parent turn must interrupt the whole collab lineage (`CodexAdapterV2.ts:6907, 8733-9012`):**
    - Stopping a root turn does **not** automatically kill running child `collabAgentToolCall` turns or late descendants. Track active child `threadId -> turnId` lineage, issue `turn/interrupt` across the lineage, terminate tracked terminals, and serialize native `turn/completed` against the Stop grace timer (`L2493`) so only one path emits terminal state.
    - Note (`L7311`): Codex does not automatically wake a completed parent turn when a late background child completes; idle release (`thread/unsubscribe`) kills exec sessions, background terminals, and subagents living inside the `app-server` process (`L5664, L8287-8289`).
@@ -61,7 +61,7 @@ Every item below was extracted directly from production workarounds in `pingdotg
    - Failed compaction can end a turn **without** `item/completed` for the `contextCompaction` item (`L7192`).
    - Exhausted stream retries / 429s may surface as error type `"other"` or `responseTooManyFailedAttempts` before any `account/rateLimits/updated` snapshot arrives (`L5286, L6747, L7481`).
 10. **Dot-splitting on `-c` overrides & MCP startup timing (`CodexAdapterV2.ts:1692, 1731, 2332`):**
-    - Codex splits `-c` config override keys on every dot (`.`) — quote keys containing dots (e.g. MCP server names) in TOML!
+    - Codex splits `-c` config override keys on every dot (`.`) - quote keys containing dots (e.g. MCP server names) in TOML!
     - Codex starts stdio MCP servers per thread outside the shell sandbox policy (`L1731`), and emits `mcpServer/startupStatus/updated` during `thread/start` *before* any turn context exists (`L2332`).
 11. **`thread/revert` & `thread/fork` require a loaded thread (`CodexAdapterV2.ts:9398-9399`):**
     - Always ensure the thread is loaded (`thread/resume` with its saved `cwd`/`model`) before invoking `thread/revert`.
@@ -75,22 +75,22 @@ Every item below was extracted directly from production workarounds in `pingdotg
 3. **Auto-compaction threshold quirk (`ClaudeAdapterV2.ts:281-283`):**
    - Claude compacts `33,000` tokens short of the configured autocompact window (e.g., `150,000` window → `117,000` threshold). Track context fill honestly against the model's real context window, not the compaction trigger.
 4. **Prompt echoing & mid-turn steering correlation (`ClaudeAdapterV2.ts:5045-5055, 12634-12643, 12858, 12925, 14595-14693`):**
-   - Always stamp every outbound `{"type":"user", ...}` message with a **fresh UUID** (`uuid` field) — Claude skips previously recorded prompt UUIDs in persistent sessions (`L13969`).
+   - Always stamp every outbound `{"type":"user", ...}` message with a **fresh UUID** (`uuid` field) - Claude skips previously recorded prompt UUIDs in persistent sessions (`L13969`).
    - Pass `--replay-user-messages` or inspect `system:status.user_message_uuids` / `command_lifecycle` (`state: "queued" | "started"`) to prove whether Claude accepted a steer into the current turn or queued it as a follow-up turn!
-   - **Critical race (`L14680-14693`):** Register the steer UUID *before* writing to stdin (Claude can finish the steer turn before write returns). If a steer arrives right as a turn is ending, Claude may emit a `result` for the old turn followed by a new turn echoing the steer UUID — check echoed UUIDs so a foreign `result` never prematurely settles the user's steer!
+   - **Critical race (`L14680-14693`):** Register the steer UUID *before* writing to stdin (Claude can finish the steer turn before write returns). If a steer arrives right as a turn is ending, Claude may emit a `result` for the old turn followed by a new turn echoing the steer UUID - check echoed UUIDs so a foreign `result` never prematurely settles the user's steer!
    - **Deadlock trap (`L12925, L13177`):** Claude blocks prompt echoes while waiting for a `can_use_tool` or MCP elicitation response; flush any held UI frames immediately when an approval/elicitation arrives!
 5. **Subagent lifecycle (`task_started`, `task_progress`, `task_notification`, `parent_tool_use_id`) (`ClaudeAdapterV2.ts:388, 6409-6428, 14510`):**
-   - Frames carrying `parent_tool_use_id` can arrive **before** the `system:task_started` frame that registers that `tool_use_id` (`L6411`) — buffer orphan child frames by `parent_tool_use_id` until `task_started` arrives!
+   - Frames carrying `parent_tool_use_id` can arrive **before** the `system:task_started` frame that registers that `tool_use_id` (`L6411`) - buffer orphan child frames by `parent_tool_use_id` until `task_started` arrives!
    - A background subagent (`is_backgrounded: true`) can outlive the parent turn's `result`! When it finishes later, Claude automatically emits `system:task_notification` (`status: "completed" | "stopped" | "failed"`, `output_file`, `summary`, `usage`) and triggers an autonomous wake turn (`system:init` → `system:status` → `result`) **without** a new user prompt! Look at `claude_background_subagent_lifecycle` fixture: `system:init` is emitted **at the start of EVERY turn/wake**, not just once per process!
 6. **Rate-limit throttling & hidden blocked payload (`ClaudeAdapterV2.ts:5084-5099`):**
    - Claude throttles duplicate `rate_limit_event` frames, **but** repeats rate-limit info on blocked assistant responses under `api_error_params.rate_limit_info` (`status: "rejected"`, `rateLimitType`, `resetsAt`, `overageStatus`, `isUsingOverage`). Parse **both** `rate_limit_event`, `get_usage`, and `assistant.api_error_params.rate_limit_info`!
 7. **Live CLI self-update detection (`ClaudeExecutable.ts:77-105`):**
    - `claude update` can repoint the binary symlink/file while a long-lived session is running. Record `fs::canonicalize(exe_path)` + `claude_code_version` at spawn time and compare on reconnect/resume.
 8. **Root `bypassPermissions` refusal & missing `--resume` store (`ClaudeAdapterV2.ts:406-409, 1764-1779, 14792`):**
-   - Claude refuses `--permission-mode bypassPermissions` when running as root/Administrator, reporting the reason **only on `stderr`** (and process `exit` may fire before the last `stderr` bytes drain — always await the `stderr` drainer task before classifying exit failures!).
+   - Claude refuses `--permission-mode bypassPermissions` when running as root/Administrator, reporting the reason **only on `stderr`** (and process `exit` may fire before the last `stderr` bytes drain - always await the `stderr` drainer task before classifying exit failures!).
    - Metadata-only session JSONL files cannot be resumed (`--resume` fails with a result error + stderr); detect and offer a clean summary fork.
 9. **MCP tool name normalization ambiguity (`ClaudeAdapterV2.ts:1091, 15032`):**
-   - Claude normalizes dots to underscores (`refresh.weather` → `refresh_weather`) and splits `mcp__<server>__<tool>` on the first `__`, so `agc_world` tool names MUST use single underscores only (e.g., `world_get_self`, never double `__` or dots!) and server name `agc_world` must have no `__`.
+   - Claude normalizes dots to underscores (`refresh.weather` → `refresh_weather`) and splits `mcp__<server>__<tool>` on the first `__`, so `acr_world` tool names MUST use single underscores only (e.g., `world_get_self`, never double `__` or dots!) and server name `acr_world` must have no `__`.
 10. **Denied `ExitPlanMode` (`ClaudeAdapterV2.ts:13623`) & MCP Elicitation `cancel` vs `decline` (`L13168-13171`):**
     - Denying `ExitPlanMode` leaves Claude in `plan` mode; do not assume mode reverted.
     - For unanswered/aborted MCP elicitations, reply `"cancel"` (dismissed), reserving `"decline"` strictly for an explicit user refusal.
@@ -100,17 +100,17 @@ Every item below was extracted directly from production workarounds in `pingdotg
 ### 2.3 AGY ACP (`1.5.15`) & Generic ACP Edge Cases (`AcpSessionRuntime.ts`, `AntigravityAdapterV2.ts`, `AntigravityAcpSupport.ts`, `AntigravityProtocol.ts`, `AntigravityChildWork.ts`)
 
 1. **Never advertise `clientCapabilities.fs.writeTextFile: true` for `agy` (`AntigravityAcpSupport.ts:133-138`):**
-   - Advertising `writeTextFile: true` causes `agy acp` to abandon its clean native diff editor and emit whole-file `client_edit_file` RPCs. Keep `fs: { readTextFile: false, writeTextFile: false }, terminal: false` (unless explicitly serving attachments via `readTextFile`, in which case you MUST also implement `makeAntigravityReadRepair` because `agy` fails to emit `tool_call_update(completed)` after a client-served `fs/read_text_file` — `AntigravityAdapterV2.ts:167-194`!).
+   - Advertising `writeTextFile: true` causes `agy acp` to abandon its clean native diff editor and emit whole-file `client_edit_file` RPCs. Keep `fs: { readTextFile: false, writeTextFile: false }, terminal: false` (unless explicitly serving attachments via `readTextFile`, in which case you MUST also implement `makeAntigravityReadRepair` because `agy` fails to emit `tool_call_update(completed)` after a client-served `fs/read_text_file` - `AntigravityAdapterV2.ts:167-194`!).
 2. **Session modes vs live policy (`AntigravityAcpSupport.ts:156-226`):**
-   - `agy acp` rejects `yolo` and `auto_edit` via `session/set_mode`, and rejects `auto` when the session does not advertise `auto` in `availableModes`. Keep `agy`'s native mode on `default` (or `auto` if advertised and user selected `Auto`), and answer `session/request_permission` directly from the seat's live Guild Approval Mode (`Manual` → prompt user; `Auto (Workspace)` → auto-allow `agc_world` MCP & workspace edits, ask on shell/external; `Full Control` → auto-allow with `allow_once`, or launch with `--dangerously-skip-permissions` only when explicitly chosen).
+   - `agy acp` rejects `yolo` and `auto_edit` via `session/set_mode`, and rejects `auto` when the session does not advertise `auto` in `availableModes`. Keep `agy`'s native mode on `default` (or `auto` if advertised and user selected `Auto`), and answer `session/request_permission` directly from the seat's live Guild Approval Mode (`Manual` → prompt user; `Auto (Workspace)` → auto-allow `acr_world` MCP & workspace edits, ask on shell/external; `Full Control` → auto-allow with `allow_once`, or launch with `--dangerously-skip-permissions` only when explicitly chosen).
    - Recognize `agy`'s two MCP approval request title formats (`L186-208`):
      - Direct: `^Run mcp_<server>_<tool>\??$` (reject if `rawInput.CommandLine` is present!)
      - Proxied (`call_mcp_tool`): `^MCP Tool <tool>\??$` with `rawInput.ServerName == "<server>"` and `rawInput.ToolName == "<tool>"`.
 3. **Mid-turn steering (`AntigravityAcpSupport.ts:76-84`, `AntigravityAdapterV2.ts:260`):**
-   - On `agy acp >= 1.5.0`, sending a second `session/prompt` while a turn is running **steers** the live turn natively! Do **not** cancel-and-restart on steer — `session/cancel` kills `agy`'s running subagents and background commands (`L257-260`).
+   - On `agy acp >= 1.5.0`, sending a second `session/prompt` while a turn is running **steers** the live turn natively! Do **not** cancel-and-restart on steer - `session/cancel` kills `agy`'s running subagents and background commands (`L257-260`).
 4. **Post-settle continuations & detached wakes (`AntigravityAdapterV2.ts:244-259`):**
    - Background commands (`run_command`) and `schedule` timers outlive `session/prompt`! When one completes later, `agy` wakes with **no `session/prompt` RPC open**, streams `session/update` frames, may send `session/request_permission`, and **terminates the reply with a `usage_update` (no `session/prompt` response ever arrives)**!
-   - `agy` occasionally loses the terminal notification for a background command — enforce a 30-minute safety hold timeout (`postSettleCommandHold`) and a 15-minute `promptInactivityTimeout` (paused during active tools/approvals).
+   - `agy` occasionally loses the terminal notification for a background command - enforce a 30-minute safety hold timeout (`postSettleCommandHold`) and a 15-minute `promptInactivityTimeout` (paused during active tools/approvals).
 5. **Cancel race prevention (`AcpSessionRuntime.ts:2629-2644, 2955-2956`):**
    - ACP agents drop a `session/cancel` that arrives *before* the `session/prompt` it targets. Hold a per-session dispatch permit so `session/cancel` waits until `session/prompt` has been flushed to stdin, and prevent any next `session/prompt` from racing ahead of the cancel!
    - Also per spec §3.4: upon sending `session/cancel`, reply `{"outcome": {"outcome": "cancelled"}}` to any open `session/request_permission` requests and await the original `session/prompt` response (`stopReason: "cancelled"`).
@@ -130,7 +130,7 @@ Every item below was extracted directly from production workarounds in `pingdotg
 1. **Crash-loop circuit breaker (`ProviderRuntimeRecoveryService.ts:471, 998`):**
    - Track crash attempt counts per `operation_id` so a prompt that deterministically crashes the daemon/harness never retries forever, while normal app upgrades do not consume crash allowance.
 2. **No provider process survives daemon crash (`ProviderRuntimeRecoveryService.ts:777, 890`):**
-   - On startup recovery, any open native subagents and pending approval callbacks from prior `daemon_epoch` / `conn_gen` can never report completion — mark them `Indeterminate` / `Expired` immediately, and let Codex `thread/read` reconcile parent turn outcomes.
+   - On startup recovery, any open native subagents and pending approval callbacks from prior `daemon_epoch` / `conn_gen` can never report completion - mark them `Indeterminate` / `Expired` immediately, and let Codex `thread/read` reconcile parent turn outcomes.
 3. **UTF-16-safe / char-boundary title truncation (`subagentProjection.ts:43-50`):**
    - Always truncate titles/previews on Unicode scalar boundaries (`chars().take(N)`), never raw bytes.
 
@@ -146,9 +146,9 @@ All wire structs below use `#[serde(rename_all = "camelCase")]` unless marked `s
 - **Binary:** Direct `codex.exe` (resolved from `%LOCALAPPDATA%\OpenAI\Codex\bin\<latest>\codex.exe` on Windows; explicit path / trusted `PATH` on macOS/Linux). **Never spawn `codex.cmd`.**
 - **Args:**
   ```text
-  codex.exe app-server --stdio -c thread_unload_delay_secs=0 -c shell_environment_policy.exclude=["AGC_*"]
+  codex.exe app-server --stdio -c thread_unload_delay_secs=0 -c shell_environment_policy.exclude=["ACR_*"]
   ```
-  *(Optional `-c mcp_servers.agc_world.command="..."` / `args=[...]` / `env={...}` or TOML-escaped per-thread `config` overrides in `thread/start`.)*
+  *(Optional `-c mcp_servers.acr_world.command="..."` / `args=[...]` / `env={...}` or TOML-escaped per-thread `config` overrides in both `thread/start` and `thread/resume`.)*
 - **Transport:** Raw stdio **NDJSON** (one JSON object per `\n`, **NO `"jsonrpc"` field**).
 
 #### Handshake & Core Lifecycle
@@ -157,7 +157,7 @@ All wire structs below use `#[serde(rename_all = "camelCase")]` unless marked `s
    {"id":1,"method":"initialize","params":{"clientInfo":{"name":"agent-connect","title":"Agent Connect","version":"0.1.0"},"capabilities":{"experimentalApi":true}}}
    ```
 2. Server → Client: `{"id":1,"result":{"userAgent":"agent-connect/0.167.0-alpha.3.2 (Windows ...)","codexHome":"C:\\Users\\...\\.codex","platformFamily":"windows","platformOs":"windows"}}`
-3. Client → Server: `{"method":"initialized"}` *(Notification — no `id`, no `params`)*
+3. Client → Server: `{"method":"initialized"}` *(Notification - no `id`, no `params`)*
 4. Optional startup probes (demux loop must already be running to absorb unsolicited `remoteControl/status/changed`, `account/updated`, `configWarning`!):
    - `{"id":2,"method":"account/rateLimits/read","params":{}}`
    - `{"id":3,"method":"model/list","params":{}}`
@@ -170,7 +170,7 @@ All wire structs below use `#[serde(rename_all = "camelCase")]` unless marked `s
 | **`Auto (Workspace)`** | `"on-request"` | `workspaceWrite` (`writableRoots: [seat_worktree]`, `networkAccess: false`) | `"user"` (or omit / `"guardian_subagent"` if opted in) |
 | **`Full Control`** | `"never"` | `dangerFullAccess` (`sandbox: "danger-full-access"`) | `"user"` |
 
-#### Key Rust `serde` Structs (`crates/agc-drivers/src/codex/wire.rs`)
+#### Key Rust `serde` Structs (`crates/acr-drivers/src/codex/wire.rs`)
 ```rust
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -289,6 +289,8 @@ pub struct ThreadResumeParams {
     pub approvals_reviewer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<HashMap<String, Value>>,
 }
@@ -583,23 +585,23 @@ pub struct CodexRateLimitWindow {
 
 ---
 
-### 3.2 Claude Code (`2.1.330` Raw Stdio `stream-json` — Pure Rust)
+### 3.2 Claude Code (`2.1.330` Raw Stdio `stream-json` - Pure Rust)
 
 #### Spawn Contract (Verified on `claude.exe 2.1.330`)
 - **Binary:** Direct `claude.exe` (`C:\Users\chang\.local\bin\claude.exe`; never `.cmd`/`.bat`/`.ps1` shims).
-- **Profile A (Untrusted Workspace — Default):**
+- **Profile A (Untrusted Workspace - Default):**
   ```text
   claude.exe -p
     --input-format stream-json --output-format stream-json --verbose
     --include-partial-messages --forward-subagent-text --replay-user-messages
     --setting-sources user
-    --strict-mcp-config --mcp-config <0600-temp-agc_world-only.json>
+    --strict-mcp-config --mcp-config <0600-temp-acr_world-only.json>
     --plugin-dir <daemon-pinned-world-plugin-dir>
     --append-system-prompt-file <daemon-world-prompt.txt>
     --permission-mode manual --permission-prompts host
   ```
   *(Note: For extreme untrusted read-only analysis, `--restricted` can also be added, which strips Bash/PowerShell/WebFetch, ignores user/project/local settings, confines file tools to `cwd`/`--add-dir`, and refuses `bypassPermissions`.)*
-- **Profile B (User-Trusted Workspace — SHA-256 hash-pinned):**
+- **Profile B (User-Trusted Workspace - SHA-256 hash-pinned):**
   Same flags, except `--setting-sources user,project,local`, `cwd = <canonical_seat_worktree>`, `--mcp-config <daemon-composed-approved-mcps.json> --strict-mcp-config`, and optional `--resume <session_id>` (ONLY when `cwd` and `repo_trust_hash` match!).
 - **Approval Mode Mapping:**
   - `Manual` → `--permission-mode manual --permission-prompts host` (live switch: `set_permission_mode("manual")`)
@@ -679,7 +681,7 @@ pub struct CodexRateLimitWindow {
     }
     ```
 
-#### Key Rust `serde` Structs (`crates/agc-drivers/src/claude/wire.rs`)
+#### Key Rust `serde` Structs (`crates/acr-drivers/src/claude/wire.rs`)
 ```rust
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -938,10 +940,10 @@ pub struct ClaudeResultEvent {
        "cwd": "C:\\Users\\chang\\.agent-connect\\worktrees\\<hash>\\<seat>",
        "mcpServers": [
          {
-           "name": "agc_world",
-           "command": "C:\\Program Files\\AgentConnect\\agc.exe",
+           "name": "acr_world",
+           "command": "C:\\Program Files\\AgentConnect\\acr.exe",
            "args": ["mcp", "serve"],
-           "env": [{ "name": "AGC_BOOTSTRAP_NONCE", "value": "<one-time-nonce>" }]
+           "env": [{ "name": "ACR_BOOTSTRAP_NONCE", "value": "<one-time-nonce>" }]
          }
        ],
        "_meta": {
@@ -965,21 +967,21 @@ pub struct ClaudeResultEvent {
      }
    }
    ```
-5. `session/cancel` (Notification — no `id`!):
+5. `session/cancel` (Notification - no `id`!):
    ```json
    {"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"<sessionId>"}}
    ```
 6. `session/request_permission` (Server → Client Request) & Reply:
    ```json
    // Inbound:
-   {"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"...","toolCall":{"toolCallId":"tc_1","title":"Run mcp_agc_world_board_post?","kind":"other","rawInput":{}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Allow always","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+   {"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"...","toolCall":{"toolCallId":"tc_1","title":"Run mcp_acr_world_board_post?","kind":"other","rawInput":{}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Allow always","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
    // Outbound Allow:
    {"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}
    // Outbound Cancel (when turn is cancelled):
    {"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"cancelled"}}}
    ```
 
-#### Key Rust `serde` Structs (`crates/agc-drivers/src/acp/wire.rs`)
+#### Key Rust `serde` Structs (`crates/acr-drivers/src/acp/wire.rs`)
 ```rust
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1139,26 +1141,26 @@ pub enum AcpPermissionOutcome {
 | # | Trap | What Breaks If Ignored | Mandatory Rust Implementation |
 |---|---|---|---|
 | **1** | **Spawning `.cmd` / `.bat` / `.ps1` shims (`codex.cmd`, npm/WinGet `claude.cmd`)** | Spawning via `cmd.exe /c` mangles JSON/prompt quoting, breaks `CTRL_C`/process-tree kills (orphaning the real `.exe` child), and fails when `CreateProcessW` is invoked without a shell (`t3code` `ClaudeExecutable.ts:10-75`). | Resolve native `.exe` directly before spawn: (a) for Codex, check `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe` (newest dir first) before falling back to trusted `PATH`; (b) for Claude, resolve `.cmd` shim sibling `node_modules\@anthropic-ai\claude-code\bin\claude.exe` or `..\Packages\Anthropic.ClaudeCode_*\claude.exe`; (c) for AGY, resolve `agy.exe` via WinGet/PATH directly. Refuse `.cmd`/`.bat`/`.ps1` unless explicitly wrapped in a verified fallback. |
-| **2** | **Flashing console windows (`CREATE_NO_WINDOW`)** | Every seat spawn or `git` subprocess flashes a black `conhost.exe` window on the user's desktop. | On Windows, set `.creation_flags(0x0800_0000)` (`CREATE_NO_WINDOW`) on every `tokio::process::Command` (and **never** set `DETACHED_PROCESS` — per `t3code` `AcpSessionRuntime.ts:1550`, `detached` gives the child its own console and breaks stdio pipes!). |
-| **3** | **Orphaned child trees & Writer Lease violation** | Killing only the direct child PID leaves `node`, `cargo`, `vite`, or Codex background terminals alive holding file locks on the seat's Git worktree. | Create a Win32 **Job Object** per seat (`CreateJobObjectW` + `SetInformationJobObject(JobObjectExtendedLimitInformation)` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE \| JOB_OBJECT_LIMIT_BREAKAWAY_OK` — `BREAKAWAY_OK` prevents nested Codex sandbox jobs from failing on Windows 10/11!). Spawn suspended (`CREATE_SUSPENDED \| CREATE_NO_WINDOW`), `AssignProcessToJobObject`, then `ResumeThread` so no grandchild can race out before assignment. Verify `TerminateJobObject` + zero active processes before releasing `WorkspaceWriterLease`. |
+| **2** | **Flashing console windows (`CREATE_NO_WINDOW`)** | Every seat spawn or `git` subprocess flashes a black `conhost.exe` window on the user's desktop. | On Windows, set `.creation_flags(0x0800_0000)` (`CREATE_NO_WINDOW`) on every `tokio::process::Command` (and **never** set `DETACHED_PROCESS` - per `t3code` `AcpSessionRuntime.ts:1550`, `detached` gives the child its own console and breaks stdio pipes!). |
+| **3** | **Orphaned child trees & Writer Lease violation** | Killing only the direct child PID leaves `node`, `cargo`, `vite`, or Codex background terminals alive holding file locks on the seat's Git worktree. | Create a Win32 **Job Object** per seat (`CreateJobObjectW` + `SetInformationJobObject(JobObjectExtendedLimitInformation)` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE \| JOB_OBJECT_LIMIT_BREAKAWAY_OK` - `BREAKAWAY_OK` prevents nested Codex sandbox jobs from failing on Windows 10/11!). Spawn suspended (`CREATE_SUSPENDED \| CREATE_NO_WINDOW`), `AssignProcessToJobObject`, then `ResumeThread` so no grandchild can race out before assignment. Verify `TerminateJobObject` + zero active processes before releasing `WorkspaceWriterLease`. |
 | **4** | **Full `stderr` pipe deadlock** | Chatty CLIs (or `agy`'s 16 KiB OAuth URL, or Claude debug/error output) fill the 4 KiB Windows anonymous pipe buffer and deadlock `stdout` writes. | Always spawn a dedicated Tokio `stderr` drain task per child process into a bounded ring buffer (keep ≥ 64 KiB tail, strip secrets before logging) and **await the stderr task** after child exit before classifying exit errors (`ClaudeAdapterV2.ts:1779`). |
 | **5** | **Large NDJSON lines & CRLF line endings** | Multi-MB file diffs, tool outputs, or `system:init` payloads exceed fixed small line buffers; Windows CLIs may emit `\r\n`. | Use `tokio::io::BufReader` with `read_until(b'\n', &mut buf)` and a hard safety ceiling (e.g., `64 MiB` per line, truncating/faulting safely rather than OOMing). Trim trailing `b'\r'` and `b'\n'` before `serde_json::from_slice`, and ignore empty/whitespace-only lines. Always set `PYTHONUTF8=1` / UTF-8 codepage assumptions (never decode with Windows-1252). |
-| **6** | **Windows Named Pipe Squatting & Impersonation (`agc mcp serve`)** | A non-privileged process or remote SMB client could pre-create or connect to `\\.\pipe\agent-connect-*`. | Create the daemon pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE \| FILE_FLAG_OVERLAPPED`, `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit **current-user-SID DACL** (`SECURITY_ATTRIBUTES`). Clients (`agc mcp serve`) open with `SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION`. Daemon validates `GetNamedPipeClientProcessId` against the seat's Job Object / tracked process tree and consumes the one-time bootstrap nonce atomically. |
+| **6** | **Windows Named Pipe Squatting & Impersonation (`acr mcp serve`)** | A non-privileged process or remote SMB client could pre-create or connect to `\\.\pipe\agent-connect-*`. | Create the daemon pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE \| FILE_FLAG_OVERLAPPED`, `PIPE_REJECT_REMOTE_CLIENTS`, and an explicit **current-user-SID DACL** (`SECURITY_ATTRIBUTES`). Clients (`acr mcp serve`) open with `SECURITY_SQOS_PRESENT \| SECURITY_IDENTIFICATION`. Daemon validates `GetNamedPipeClientProcessId` against the seat's Job Object / tracked process tree and consumes the one-time bootstrap nonce atomically. |
 | **7** | **MAX_PATH & Worktree Port Collisions** | Deep worktree paths fail Git/Cargo/Node on Windows; parallel seats running dev servers collide on `:3000`. | Place managed worktrees under short root `%USERPROFILE%\.agent-connect\wt\<8-char-hash>\<seat>` with `git config core.longpaths true`. Assign a deterministic per-seat `PORT_BASE` (e.g. `4100 + seat_index * 100`) in the seat environment. |
 | **8** | **OS Sleep / Hibernate Socket & Pipe Staleness** | After Windows Modern Standby / Sleep, child processes may be wedged or have expired OAuth sessions while pipes still look open. | Listen for `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`) in Tauri/daemon; on wake, immediately expire pending approvals, probe transport liveness, and run `Indeterminate` reconciliation (`Codex thread/read`) before draining outbox queues. |
 
 ---
 
-## 5. M0 Contract Lab — Recorded Fixture Shapes & Replay Harness Design
+## 5. M0 Contract Lab - Recorded Fixture Shapes & Replay Harness Design
 
 Follow `t3code`'s battle-tested NDJSON replay format (`apps/server/src/orchestration-v2/testkit/fixtures/*`), where each fixture file is an ordered NDJSON transcript of:
 - `{"type":"transcript_start","provider":"codex|claude|acp","cli_version":"...","scenario":"..."}`
-- `{"type":"expect_outbound","label":"...","frame":{...}}` — asserts exact JSON shape the Rust driver wrote to stdin
-- `{"type":"emit_inbound","label":"...","frame":{...}}` — feeds exact recorded stdout JSON line into the Rust driver
-- `{"type":"inject_fault","fault":"crash_mid_turn|drop_pipe|os_sleep|duplicate_frame|reorder_control_response|stale_approval_click"}` — drives chaos gates `G1`–`G4`
+- `{"type":"expect_outbound","label":"...","frame":{...}}` - asserts exact JSON shape the Rust driver wrote to stdin
+- `{"type":"emit_inbound","label":"...","frame":{...}}` - feeds exact recorded stdout JSON line into the Rust driver
+- `{"type":"inject_fault","fault":"crash_mid_turn|drop_pipe|os_sleep|duplicate_frame|reorder_control_response|stale_approval_click"}` - drives chaos gates `G1`–`G4`
 - `{"type":"runtime_exit","exit_code":0,"stderr_tail":"..."}`
 
-### Required M0 Fixture Suite (`crates/agc-drivers/tests/fixtures/`)
+### Required M0 Fixture Suite (`crates/acr-drivers/tests/fixtures/`)
 
 | Fixture File | Gates Covered | Exact Recorded Wire Sequence to Include |
 |---|---|---|
@@ -1167,5 +1169,5 @@ Follow `t3code`'s battle-tested NDJSON replay format (`apps/server/src/orchestra
 | `codex_0.167_interrupt_and_crash_reconcile.ndjson` | `G1`, `G3` | `turn/start` → `item/started(commandExecution)` → `inject_fault(crash_mid_turn)` → restart with incremented `daemon_epoch` + `conn_gen` → stale approval rejected (`G2`) → `thread/read(includeTurns:true)` reconciles into `Indeterminate` (never blind-retrying!) until explicit user decision. |
 | `claude_2.1.330_init_oracle_and_control_reorder.ndjson` | `G7`, `G10` | Outbound `control_request(initialize)` + `get_usage` + `set_model` + `interrupt` → inbound `control_response` returned **out of order** → Turn 1 `system:init` containing undeclared `mcp_servers` entry → verify Oracle aborts process immediately before Turn 1 executes. |
 | `claude_2.1.330_background_subagent_and_rate_limit.ndjson` | `G3`, `G4` | Outbound `user(uuid:"u1")` → `command_lifecycle(queued → started)` → `system:init` → `stream_event` with `parent_tool_use_id` arriving **before** `system:task_started` (verifying orphan buffering!) → `system:task_started(is_backgrounded:true)` → `result(success)` → post-turn `system:task_progress` → `system:task_notification(completed)` → autonomous wake (`system:init` → `result`) → `system:api_retry(429)` + `rate_limit_event` + blocked `assistant.api_error_params.rate_limit_info` transitioning Axis 5 `AuthState` to `RateLimited`. |
-| `agy_1.5.15_acp_permission_steer_and_detached_wake.ndjson` | `G2`, `G3`, `G4` | `initialize` (camelCase + snake_case + `_meta.antigravity.systemPrompt.append`) → `session/new` → `available_commands_update` + `usage_update` → `session/prompt` → `session/request_permission(Run mcp_agc_world_board_post?)` → mid-turn steer via second `session/prompt` → `session/cancel` waiting on dispatch permit → detached background wake ending on `usage_update` with no `session/prompt` response. |
+| `agy_1.5.15_acp_permission_steer_and_detached_wake.ndjson` | `G2`, `G3`, `G4` | `initialize` (camelCase + snake_case + `_meta.antigravity.systemPrompt.append`) → `session/new` → `available_commands_update` + `usage_update` → `session/prompt` → `session/request_permission(Run mcp_acr_world_board_post?)` → mid-turn steer via second `session/prompt` → `session/cancel` waiting on dispatch permit → detached background wake ending on `usage_update` with no `session/prompt` response. |
 | `schema_drift_unknown_version.ndjson` | `G10` | Unrecognized `claude_code_version: "9.9.9"` or mutated Codex `initialize` shape → verify driver fails closed into read-only/refused mode without crashing or guessing. |

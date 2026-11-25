@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/agc-core",
-    "crates/agc-drivers",
-    "crates/agc-daemon",
-    "crates/agc-cli",
+    "crates/acr-core",
+    "crates/acr-drivers",
+    "crates/acr-daemon",
+    "crates/acr-cli",
     "apps/desktop/src-tauri",
 ]
 
@@ -14,9 +14,9 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-agc-core = { path = "crates/agc-core" }
-agc-drivers = { path = "crates/agc-drivers" }
-agc-daemon = { path = "crates/agc-daemon" }
+acr-core = { path = "crates/acr-core" }
+acr-drivers = { path = "crates/acr-drivers" }
+acr-daemon = { path = "crates/acr-daemon" }
 
 argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1"

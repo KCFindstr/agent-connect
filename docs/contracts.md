@@ -1,4 +1,4 @@
-# Agent Connect: Re:Code — Module Boundaries, Wire Contracts & Coding Standards
+# Agent Connect: Re:Code: Module Boundaries, Wire Contracts & Coding Standards
 
 This document defines the canonical architecture boundaries, Rust ↔ TypeScript DTO contracts, local/remote control-plane protocols, SQLite WAL schema overview, and engineering standards for the `agent-connect` monorepo.
 
@@ -9,18 +9,18 @@ This document defines the canonical architecture boundaries, Rust ↔ TypeScript
 Dependencies are strictly acyclic. Every crate and package owns one well-defined responsibility:
 
 ```text
-crates/agc-core        (zero I/O, zero HTTP/Tauri/harness dependencies)
+crates/acr-core        (zero I/O, zero HTTP/Tauri/harness dependencies)
    ▲            ▲
    │            │
-crates/agc-drivers    (AgentDriver trait, VerifiedLaunchPlan, FencedDriverEvent, M0 FakeDriver)
+crates/acr-drivers    (AgentDriver trait, VerifiedLaunchPlan, FencedDriverEvent, M0 FakeDriver)
    ▲
    │
-crates/agc-daemon     (Single SQLite WAL writer, durable admission, unified scheduler,
+crates/acr-daemon     (Single SQLite WAL writer, durable admission, unified scheduler,
                        private IPC, Worktrees, authenticated axum Companion server)
    ▲            ▲
    │            │
-crates/agc-cli  apps/desktop/src-tauri
-(`agc` binary)  (Tauri v2 shell: app-command ACL manifest, narrow IPC, tray shutdown,
+crates/acr-cli  apps/desktop/src-tauri
+(`acr` binary)  (Tauri v2 shell: app-command ACL manifest, narrow IPC, tray shutdown,
                  strict CSP, isolated origin-locked incognito preview WebView)
 
 packages/shared-types  (1:1 TypeScript mirror of Rust IPC/HTTP/WS contracts)
@@ -32,9 +32,9 @@ assets/ & tools/asset-pipeline/   (Art pipeline & modular CC BY-NC-SA 4.0 asset 
 ```
 
 ### Hard Isolation Rules
-1. **`crates/agc-core` MUST NEVER depend on** `axum`, `sqlx`, `tauri`, `clap`, or any harness transport. It holds pure data contracts, state-machine invariants, SQL migration DDL (`migrations/0001_init.sql`), and async storage traits.
-2. **`crates/agc-drivers` MUST NEVER depend on** `agc-daemon`, SQLite, or Tauri. Drivers require a `VerifiedLaunchPlan` before spawning and emit `FencedDriverEvent` envelopes across separated guaranteed `control` and coalesced `deltas` channels.
-3. **`crates/agc-daemon` is the SINGLE authoritative runtime writer**:
+1. **`crates/acr-core` MUST NEVER depend on** `axum`, `sqlx`, `tauri`, `clap`, or any harness transport. It holds pure data contracts, state-machine invariants, SQL migration DDL (`migrations/0001_init.sql`), and async storage traits.
+2. **`crates/acr-drivers` MUST NEVER depend on** `acr-daemon`, SQLite, or Tauri. Drivers require a `VerifiedLaunchPlan` before spawning and emit `FencedDriverEvent` envelopes across separated guaranteed `control` and coalesced `deltas` channels.
+3. **`crates/acr-daemon` is the SINGLE authoritative runtime writer**:
    - Owns the single serialized SQLite WAL (`synchronous = FULL`, `foreign_keys = ON`) writer connection and monotonic persisted `daemon_epoch`.
    - Owns durable per-principal idempotent operation admission (`admit_operation`), atomic pending-approval CAS, unified single-mutex priority scheduler, out-of-repo Git worktrees (`~/.agent-connect/worktrees/<repo-hash>/<seat-id>`), private local IPC (Named Pipe / UDS), and the fail-closed opt-in `axum` Remote Companion server.
 4. **`apps/desktop/src-tauri` is a thin privileged shell**:
@@ -42,7 +42,7 @@ assets/ & tools/asset-pipeline/   (Art pipeline & modular CC BY-NC-SA 4.0 asset 
    - Secondary `preview-*` WebViews receive **zero Tauri capabilities**, require a daemon-registered exact origin (excluding `:1420` dev origin and Companion origins), reject URL credentials, lock every navigation via `on_navigation`, deny popups via `on_new_window`, and isolate storage via `incognito(true)`.
    - Tray Quit routes through `DaemonHandle::graceful_shutdown()` before exiting; ordinary window close hides to tray.
 5. **`packages/shared-types` is the single frontend contract source of truth**:
-   - `apps/web` imports every domain, runtime, command, whiteboard, ledger, and IPC type exclusively from `@agc/shared-types`.
+   - `apps/web` imports every domain, runtime, command, whiteboard, ledger, and IPC type exclusively from `@acr/shared-types`.
 
 ---
 
@@ -60,7 +60,7 @@ assets/ & tools/asset-pipeline/   (Art pipeline & modular CC BY-NC-SA 4.0 asset 
 | SQLite time ordering | `*_ms INTEGER NOT NULL` (UTC epoch milliseconds) | Not exposed separately; backs `ORDER BY` / `MAX` / expiry | Eliminates variable fractional-second text sort bugs |
 | Errors across IPC/HTTP | `CoreRejection { code, message }` | `CoreRejection` | `{"code":"STALE_CONN_GEN","message":"..."}` |
 
-### Golden Tagged-Union Fixtures (`agc-core` & `agc-daemon` unit-tested)
+### Golden Tagged-Union Fixtures (`acr-core` & `acr-daemon` unit-tested)
 - `AuthState::RateLimited`: `{"kind":"rate_limited","bucket":"five_hour","resetAt":"2026-11-24T15:00:00Z"}`
 - `CommandInvokeResponse::Dispatched`: `{"kind":"dispatched","operationId":"op-123"}`
 - `CompanionWsEvent::Hello`: `{"kind":"hello","daemonEpoch":7}`
@@ -109,12 +109,13 @@ All custom commands are enumerated in `build.rs` (`AppManifest::commands`) and g
 | `decide_approval` | `{ request: ApprovalDecisionRequest }` | `void` | Atomic pending-request CAS (approval or multi-question answer) |
 | `set_seat_approval_mode` | `{ seatId, approvalMode }` | `void` | Live update of per-seat approval mode |
 | `set_pod_collaboration_mode` | `{ projectId, collaborationMode }` | `void` | Switch Pod between `guild_swarm`, `native_team`, `hybrid_isolated` |
+| `update_project` | `{ request: UpdateProjectRequest }` | `ProjectPod` | Update Project Pod metadata, repoPath, collaboration mode, multi-seat opt-in, and budget caps |
 | `open_preview_webview` | `{ previewId, url, title? }` | `void` | Launches isolated `preview-*` WebView locked to daemon-registered origin |
 | `close_preview_webview` | `{ previewId }` | `void` | Closes secondary preview WebView |
 
 ---
 
-## 5. Private Local IPC (`agc mcp serve` & `agc` CLI ↔ `agc-daemon`)
+## 5. Private Local IPC (`acr mcp serve` & `acr` CLI ↔ `acr-daemon`)
 
 - **Transport:** Zero loopback TCP. Windows Named Pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, explicit current-user-SID DACL, `GetNamedPipeClientProcessId` + Job verification) or Unix Domain Socket (`0700` dir / `0600` socket, `SO_PEERCRED` / `LOCAL_PEERPID`).
 - **Strict Principal Separation:** Peer PID is ALWAYS extracted from the OS kernel (never caller-supplied). Post-handshake connections transition into distinct `AuthenticatedPeer::SeatMcp` (`SeatMcpMessage` only) or `AuthenticatedPeer::LocalUser` (`LocalUserMessage` only) states.
@@ -133,15 +134,17 @@ Fail-closed by default: `build_companion_router` refuses to construct when `tran
 | `/api/v1/operations` | `POST` | Device auth + exact `Origin` + CSRF | `OperationAdmissionRequest` → `202 Accepted` (`OperationAdmissionAck`) |
 | `/api/v1/approvals/{approval_id}/payload` | `GET` | Active non-revoked `DeviceGrant` | `ApprovalFullPayloadView` + server-issued single-use `remoteChallengeToken` |
 | `/api/v1/approvals/{approval_id}/decide` | `POST` | Device auth + Origin + CSRF + `Path == Body` + `RemoteApprovalPolicy` + one-use `remoteChallengeToken` | `ApprovalDecisionRequest` → `204 No Content` |
+| `/api/v1/projects/{project_id}` | `POST` | Device auth + `companion:write` + project scope + Origin + CSRF (forbids remote `repoPath` edits) | `UpdateProjectRequest` body → `CompanionProjectSummary` |
 | `/api/v1/ws` | `GET` (WS) | Active non-revoked `DeviceGrant` (`DeviceWsRegistry` closes WS atomically on revoke/shutdown) | **Strictly read-only** `CompanionWsEvent` stream; closes immediately on any client write frame |
 
 ---
 
-## 7. SQLite WAL Schema Overview (`crates/agc-core/migrations/0001_init.sql`)
+## 7. SQLite WAL Schema Overview (`crates/acr-core/migrations/0001_init.sql`)
 
 Single authoritative database (`~/.agent-connect/guild.sqlite`) with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and `SCHEMA_VERSION` rollback guard:
 
-- **Strict Domain & Topology Constraints:** `CHECK` constraints on every enum, boolean, JSON-object column, and safe-integer counter; triggers enforcing worker opt-in, max 3 active seats per family/project, same-project `coordinator_seat_id` / `whiteboard_object_id`, and writer-lease process-tree termination before release.
+- **Strict Domain & Topology Constraints:** `CHECK` constraints on every enum (including `rug_pod` Project Carpets and 4-direction axial `rot IN 0..=3` for `0=SE, 1=SW, 2=NW, 3=NE`), boolean, JSON-object column, and safe-integer counter; triggers enforcing worker opt-in, max 3 active seats per family/project, same-project `coordinator_seat_id` / `whiteboard_object_id`, and writer-lease process-tree termination before release.
+- **Project Carpet Workspace Summaries & Localized Prompts:** `CampusSnapshot.projectWorkspaces` projects per-project carpet bounds, Git branch, active worktrees/seats, pending approvals, open quests, daily spend, and hourly turns. `acr_core::prompt_templates` renders localized World Skill, Project-Talk, crash recovery, subagent steer relay, and quick-prompt templates keyed by persisted `GuildSettings.locale`.
 - **Durable Operations & Approvals:** Unique `(principal_id, client_request_id)`, unique active slot `idx_unique_live_operation_per_seat_thread`, connection-scoped lossless `UNIQUE (connection_id, native_request_id_kind, native_request_id_value)`, and `remote_approval_challenges` single-use consumption table.
 - **Collaboration & Immutability:** `causal_roots` (`wakes_used <= max_wakes`), `wake_debounce_slots`, `whiteboard_posts` (`UNIQUE (project_id, seq)` + mandatory non-null source/object/watermark keys on `native_projection`), `whiteboard_cursors` (durable per-seat `[Guild]` cursor), immutable `whiteboard_artifacts` (`BEFORE UPDATE` abort trigger + SHA-256 hex check), and `cross_project_grants`.
 - **Four Strictly Separated Ledgers:** `account_quotas`, `usage_samples` (deduplicated by `(seat_id, harness_turn_id, child_key, source_frame_id)` with explicit `delta | cumulative_watermark`), `session_context_metrics` (fenced by `(daemon_epoch, conn_gen)`), and strictly append-only `reward_events` (`BEFORE UPDATE` / `BEFORE DELETE` abort triggers) backing `model_career_view` (ordered by integer `created_at_ms`).
@@ -151,7 +154,7 @@ Single authoritative database (`~/.agent-connect/guild.sqlite`) with `PRAGMA jou
 ## 8. Engineering & Coding-Style Standards
 
 1. **Strict Modularization & Isolation:** Small, single-responsibility modules; zero cross-layer leakage.
-2. **Single Source of Truth for Types:** Update `agc-core`, `@agc/shared-types`, golden JSON tests, and `docs/contracts.md` in lockstep.
+2. **Single Source of Truth for Types:** Update `acr-core`, `@acr/shared-types`, golden JSON tests, and `docs/contracts.md` in lockstep.
 3. **Secret Hygiene:** Wrap nonces/tokens/env secrets in `RedactedSecret` (custom `Debug` emits `[REDACTED]`); never persist raw secret answers or expose internal host paths (`blob_path`, `repo_path`) to remote clients.
 4. **Fail-Closed Defaults:** Untrusted workspace profile, `manual` approvals, `disabled` Companion transport, explicit `ServiceUnavailable`/`NotFound` errors instead of fabricated empty results.
 5. **Strict Compiler & Test Hygiene:** Zero warnings on `cargo check --workspace`, passing `cargo test --workspace`, and zero errors on `pnpm -r typecheck`.

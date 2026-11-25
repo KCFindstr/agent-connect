@@ -3,17 +3,11 @@
 version = 4
 
 [[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
-name = "agc-cli"
+name = "acr-cli"
 version = "0.1.0"
 dependencies = [
- "agc-core",
- "agc-daemon",
+ "acr-core",
+ "acr-daemon",
  "clap",
  "serde",
  "serde_json",
@@ -24,7 +18,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "agc-core"
+name = "acr-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -36,16 +30,17 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "thiserror 2.0.21",
+ "tokio",
  "uuid",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
-name = "agc-daemon"
+name = "acr-daemon"
 version = "0.1.0"
 dependencies = [
- "agc-core",
- "agc-drivers",
+ "acr-core",
+ "acr-drivers",
  "argon2",
  "async-trait",
  "axum",
@@ -72,11 +67,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "agc-desktop"
+name = "acr-desktop"
 version = "0.1.0"
 dependencies = [
- "agc-core",
- "agc-daemon",
+ "acr-core",
+ "acr-daemon",
  "serde",
  "serde_json",
  "tauri",
@@ -87,13 +82,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "agc-drivers"
+name = "acr-drivers"
 version = "0.1.0"
 dependencies = [
- "agc-core",
+ "acr-core",
  "async-trait",
  "chrono",
  "futures-util",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
@@ -104,6 +100,12 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aho-corasick"

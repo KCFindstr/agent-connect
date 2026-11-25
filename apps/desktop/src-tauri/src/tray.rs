@@ -2,7 +2,7 @@
 //! - Closing the main window hides to tray keeping active seats & Companion alive.
 //! - Explicit Quit drains the daemon cleanly (`graceful_shutdown()`) before exiting.
 
-use agc_daemon::DaemonHandle;
+use acr_daemon::DaemonHandle;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager};
@@ -12,7 +12,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit_item = MenuItem::with_id(app, "quit", "Quit Agent Connect", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
-    let mut builder = TrayIconBuilder::with_id("agc-tray")
+    let mut builder = TrayIconBuilder::with_id("acr-tray")
         .menu(&menu)
         .tooltip("Agent Connect: Re:Code")
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -30,7 +30,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         Ok(()) => 0,
                         Err(err) => {
                             eprintln!(
-                                "agc-desktop graceful_shutdown failed during tray quit: {err}"
+                                "acr-desktop graceful_shutdown failed during tray quit: {err}"
                             );
                             1
                         }

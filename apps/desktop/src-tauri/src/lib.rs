@@ -2,7 +2,7 @@ mod ipc_commands;
 mod preview;
 mod tray;
 
-use agc_daemon::{DaemonConfig, DaemonHandle};
+use acr_daemon::{DaemonConfig, DaemonHandle};
 use tauri::{Emitter, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -17,9 +17,9 @@ pub fn run() {
             daemon.track_background_task(comp_task).await;
         }
         daemon.start_dispatch_worker().await;
-        Ok::<DaemonHandle, agc_core::error::CoreError>(daemon)
+        Ok::<DaemonHandle, acr_core::error::CoreError>(daemon)
     })
-    .expect("failed to bootstrap agc-daemon and local IPC server");
+    .expect("failed to bootstrap acr-daemon and local IPC server");
 
     let daemon_for_events = daemon.clone();
     tauri::Builder::default()
@@ -27,12 +27,12 @@ pub fn run() {
         .setup(move |app| {
             tray::setup_tray(app.handle())?;
 
-            // Stream live daemon events to the privileged `main` window as `agc://event`.
+            // Stream live daemon events to the privileged `main` window as `acr://event`.
             let app_handle = app.handle().clone();
             let mut events_rx = daemon_for_events.subscribe_events();
             tauri::async_runtime::spawn(async move {
                 while let Ok(event) = events_rx.recv().await {
-                    let _ = app_handle.emit_to("main", "agc://event", &event);
+                    let _ = app_handle.emit_to("main", "acr://event", &event);
                 }
             });
             Ok(())
@@ -57,6 +57,7 @@ pub fn run() {
             ipc_commands::decide_approval,
             ipc_commands::set_seat_approval_mode,
             ipc_commands::set_pod_collaboration_mode,
+            ipc_commands::update_project,
             ipc_commands::get_whiteboard_snapshot,
             ipc_commands::post_whiteboard_message,
             ipc_commands::create_whiteboard_task,
