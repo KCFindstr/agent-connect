@@ -63,40 +63,46 @@ export function InspectorDrawer(): ReactElement | null {
       subtitle={seat ? (child ? t("inspector.childOf", { name: seat.displayName }) : (pod?.name ?? "")) : undefined}
       icon={seat ? <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} size={34} showCrown={false} /> : undefined}
       footer={seat && activeTab === "chat" ? <QuestComposer seat={seat} child={child} /> : undefined}
-      bodyClassName="flex flex-col gap-3"
+      scrollBody={false}
+      bodyClassName="flex flex-col gap-2.5 p-3.5"
     >
       {seat ? (
         <>
-          <InspectorHeader seat={seat} runtime={runtime} child={child} />
+          <div className="pcr-scroll flex-none max-h-[50%] overflow-y-auto pe-0.5">
+            <InspectorHeader seat={seat} runtime={runtime} child={child} />
+          </div>
           <GuildTabs
             idBase={idBase}
             items={tabs}
             value={activeTab}
             onChange={setInspectorTab}
             variant="ribbon"
+            wrap
             aria-label={t("inspector.tabs")}
-            className="pcr-no-scrollbar flex-none overflow-x-auto"
+            className="flex-none"
           />
-          <GuildTabPanel idBase={idBase} tabId="chat" active={activeTab === "chat"}>
-            <QuestChatTab seat={seat} child={child} />
-          </GuildTabPanel>
-          <GuildTabPanel idBase={idBase} tabId="approvals" active={activeTab === "approvals"}>
-            <ApprovalsTab seat={seat} runtime={runtime} childId={child ? child.childId : null} />
-          </GuildTabPanel>
-          <GuildTabPanel idBase={idBase} tabId="subagents" active={activeTab === "subagents"}>
-            <SubagentsTab seat={seat} runtime={runtime} selectedChildId={childId} />
-          </GuildTabPanel>
-          <GuildTabPanel idBase={idBase} tabId="artifacts" active={activeTab === "artifacts"}>
-            <ArtifactsTab seat={seat} />
-          </GuildTabPanel>
-          <GuildTabPanel idBase={idBase} tabId="terminal" active={activeTab === "terminal"}>
-            <Suspense fallback={<p className="text-[13px] text-ink-muted">{t("common.loading")}</p>}>
-              <TerminalTab seat={seat} />
-            </Suspense>
-          </GuildTabPanel>
-          <GuildTabPanel idBase={idBase} tabId="reward" active={activeTab === "reward"}>
-            <RewardTab seat={seat} />
-          </GuildTabPanel>
+          <div className="pcr-scroll min-h-0 flex-1 overflow-y-auto pe-0.5">
+            <GuildTabPanel idBase={idBase} tabId="chat" active={activeTab === "chat"}>
+              <QuestChatTab seat={seat} child={child} />
+            </GuildTabPanel>
+            <GuildTabPanel idBase={idBase} tabId="approvals" active={activeTab === "approvals"}>
+              <ApprovalsTab seat={seat} runtime={runtime} childId={child ? child.childId : null} />
+            </GuildTabPanel>
+            <GuildTabPanel idBase={idBase} tabId="subagents" active={activeTab === "subagents"}>
+              <SubagentsTab seat={seat} runtime={runtime} selectedChildId={childId} />
+            </GuildTabPanel>
+            <GuildTabPanel idBase={idBase} tabId="artifacts" active={activeTab === "artifacts"}>
+              <ArtifactsTab seat={seat} />
+            </GuildTabPanel>
+            <GuildTabPanel idBase={idBase} tabId="terminal" active={activeTab === "terminal"}>
+              <Suspense fallback={<p className="text-[13px] text-ink-muted">{t("common.loading")}</p>}>
+                <TerminalTab seat={seat} />
+              </Suspense>
+            </GuildTabPanel>
+            <GuildTabPanel idBase={idBase} tabId="reward" active={activeTab === "reward"}>
+              <RewardTab seat={seat} />
+            </GuildTabPanel>
+          </div>
         </>
       ) : (
         <p className="text-[13px] text-ink-muted">{t("inspector.noSelection")}</p>

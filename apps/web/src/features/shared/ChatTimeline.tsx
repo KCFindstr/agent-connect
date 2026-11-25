@@ -14,24 +14,36 @@ export interface ChatTimelineProps {
   className?: string;
 }
 
+function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
+  let current = node?.parentElement ?? null;
+  while (current) {
+    const overflowY = window.getComputedStyle(current).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll") return current;
+    current = current.parentElement;
+  }
+  return null;
+}
+
 export function ChatTimeline({ entries, emptyLabel, className }: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
-  const endRef = useRef<HTMLDivElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
   const last = entries.at(-1);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: "end", behavior: reducedMotion ? "auto" : "smooth" });
+    if (!last) return;
+    const scroller = findScrollContainer(logRef.current);
+    if (!scroller) return;
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion ? "auto" : "smooth" });
   }, [last?.id, last, reducedMotion]);
 
   return (
-    <div role="log" aria-live="polite" aria-label={t("chat.timeline")} className={cx("flex flex-col gap-3", className)}>
+    <div ref={logRef} role="log" aria-live="polite" aria-label={t("chat.timeline")} className={cx("flex flex-col gap-3", className)}>
       {entries.length === 0 ? (
         <p className="py-8 text-center text-[13px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
       ) : (
         entries.map((entry) => <ChatEntryCard key={entry.id} entry={entry} />)
       )}
-      <div ref={endRef} aria-hidden="true" />
     </div>
   );
 }

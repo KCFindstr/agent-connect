@@ -299,6 +299,18 @@
       inset 0 2px 0 rgb(255 255 255 / 0.5),
       inset 0 0 0 1.5px color-mix(in srgb, var(--tone-deep) 60%, var(--color-ink));
   }
+  .pcr-tabs--wrap {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    padding-inline: 2px;
+    gap: 4px;
+  }
+  .pcr-tabs--wrap .pcr-tab {
+    height: 30px;
+    padding-inline: 10px;
+    font-size: 12px;
+    border-radius: 10px 10px 0 0;
+  }
 
   /* ── GuildToggle ────────────────────────────────────────────── */
   .pcr-toggle {

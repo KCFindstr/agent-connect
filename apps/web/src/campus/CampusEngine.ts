@@ -641,7 +641,7 @@ export class CampusEngine {
     const b = this.index.bounds;
     const left = gridToWorld(b.minGx, b.maxGz, 0, this.proj).x;
     const right = gridToWorld(b.maxGx, b.minGz, 0, this.proj).x;
-    const top = gridToWorld(b.minGx, b.minGz, 0, this.proj).y - 160;
+    const top = gridToWorld(b.minGx, b.minGz, 0, this.proj).y - 210;
     const bottom = gridToWorld(b.maxGx, b.maxGz, 0, this.proj).y + 40;
     return { x: left, y: top, width: right - left, height: bottom - top };
   }
@@ -740,7 +740,8 @@ export class CampusEngine {
           place(item.key, anchor?.headTop ?? null, 0, -12);
           break;
         case "approval_seal":
-          place(item.key, anchor?.headTop ?? null, 30, -4);
+          // Dock beside the character's head/shoulder, strictly below the speech bubble (`headTop - 12`).
+          place(item.key, anchor?.headTop ?? null, 38, 34);
           break;
         case "edge_arrow": {
           const target = anchor ? worldToScreen(anchor.headTop.x, anchor.headTop.y, cam) : null;

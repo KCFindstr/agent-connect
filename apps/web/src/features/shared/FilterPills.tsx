@@ -36,7 +36,7 @@ export function FilterPills<T extends string>({ items, value, onChange, "aria-la
   };
 
   return (
-    <div role="radiogroup" aria-label={ariaLabel} onKeyDown={onKeyDown} className={cx("pcr-no-scrollbar flex flex-none gap-1.5 overflow-x-auto", className)}>
+    <div role="radiogroup" aria-label={ariaLabel} onKeyDown={onKeyDown} className={cx("flex flex-wrap gap-1.5", className)}>
       {items.map((item) => {
         const selected = item.id === value;
         return (

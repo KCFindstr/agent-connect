@@ -39,6 +39,8 @@ export interface GuildDrawerProps {
   maxWidth?: number;
   onWidthChange?: (width: number) => void;
   closeOnEscape?: boolean;
+  /** Scroll the drawer body automatically (set `false` when the content manages its own scroll pane). */
+  scrollBody?: boolean;
   initialFocusRef?: RefObject<HTMLElement | null>;
   className?: string;
   bodyClassName?: string;
@@ -63,6 +65,7 @@ export function GuildDrawer({
   maxWidth = 760,
   onWidthChange,
   closeOnEscape = true,
+  scrollBody = true,
   initialFocusRef,
   className,
   bodyClassName,
@@ -161,7 +164,8 @@ export function GuildDrawer({
         </header>
         <div
           className={cx(
-            "pcr-panel-body pcr-scroll min-h-0 flex-1 overflow-y-auto p-4",
+            "pcr-panel-body min-h-0 flex-1 p-4",
+            scrollBody ? "pcr-scroll overflow-y-auto" : "overflow-hidden",
             bodyClassName,
           )}
         >

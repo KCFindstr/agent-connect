@@ -55,7 +55,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
-      <div className="flex items-center gap-2">
+      <div className="flex items-start gap-2">
         <FilterPills items={filters} value={filter} onChange={setFilter} aria-label={t("whiteboard.quests.filter")} className="min-w-0 flex-1" />
         {composing || nativeTeam ? null : (
           <GuildButton size="xs" variant="sky" leadingIcon={<Plus />} onClick={() => setComposing(true)} className="flex-none">

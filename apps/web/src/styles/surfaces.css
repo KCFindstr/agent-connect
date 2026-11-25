@@ -98,6 +98,10 @@
       0 2px 0 rgb(226 183 107 / 0.55);
   }
 
+  .pcr-panel-header .pcr-pod-name {
+    color: var(--color-parchment-elevated);
+  }
+
   .pcr-panel-body {
     position: relative;
     z-index: 1;

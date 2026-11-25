@@ -44,7 +44,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
           </p>
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-1.5 min-[360px]:grid-cols-4">
+      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
         <GuildButton
           size="md"
           variant={approvals.length > 0 ? "rose" : "ghost"}

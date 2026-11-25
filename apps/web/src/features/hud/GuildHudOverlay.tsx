@@ -36,7 +36,10 @@ export function GuildHudOverlay({ canvasRef }: GuildHudOverlayProps): ReactEleme
       <div className="absolute flex max-w-[48%] justify-end" style={{ top: EDGE_PX, right: EDGE_PX }}>
         <TopRightOrbCluster />
       </div>
-      <div className="absolute inset-x-0 flex justify-center" style={{ top: EDGE_PX + 56 }}>
+      <div
+        className="absolute inset-x-0 flex justify-center"
+        style={{ top: isDesktop && rightInset === 0 ? EDGE_PX + 2 : EDGE_PX + 54 }}
+      >
         <ApprovalAlertSeal canvasRef={canvasRef} />
       </div>
       {building ? null : (

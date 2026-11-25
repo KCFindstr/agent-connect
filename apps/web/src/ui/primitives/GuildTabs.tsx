@@ -31,6 +31,8 @@ export interface GuildTabsProps<T extends string> {
   tone?: JewelTone;
   /** Stretch tabs to fill the row. */
   block?: boolean;
+  /** Wrap tabs onto multiple rows instead of horizontally clipping on narrow containers. */
+  wrap?: boolean;
   /** Share with `GuildTabPanel` to wire `aria-controls` / `aria-labelledby`. */
   idBase?: string;
   className?: string;
@@ -45,6 +47,7 @@ export function GuildTabs<T extends string>({
   variant = "pill",
   tone = "gold",
   block = false,
+  wrap = false,
   idBase,
   className,
   "aria-label": ariaLabel,
@@ -84,6 +87,7 @@ export function GuildTabs<T extends string>({
         "pcr-tabs",
         variant === "ribbon" && "pcr-tabs--ribbon",
         block && "pcr-tabs--block",
+        wrap && "pcr-tabs--wrap",
         toneClass(tone),
         className,
       )}
