@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-companion-passphrase"
+description = "Enables the set_companion_passphrase command without any pre-configured scope."
+commands.allow = ["set_companion_passphrase"]
+
+[[permission]]
+identifier = "deny-set-companion-passphrase"
+description = "Denies the set_companion_passphrase command without any pre-configured scope."
+commands.deny = ["set_companion_passphrase"]

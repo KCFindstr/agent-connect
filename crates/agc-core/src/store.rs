@@ -17,19 +17,34 @@ use crate::policy::{
     ApprovalDecisionRequest, OperationAdmissionAck, OperationAdmissionRequest, Principal,
 };
 use crate::runtime::{
-    ApprovalDecisionState, ApprovalRecord, ApprovalRiskClass, OperationState, SeatRuntimeSnapshot,
-    ThreadScope,
+    ApprovalChoice, ApprovalDecisionState, ApprovalRecord, ApprovalRiskClass, OperationState,
+    PendingRequestPayload, SeatRuntimeSnapshot, ThreadScope,
 };
 use crate::whiteboard::{
     GuildBoardDeltaPage, OutboxDelivery, WhiteboardArtifact, WhiteboardPost, WhiteboardTask,
     WhiteboardTaskStatus,
 };
 
-/// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3).
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3, P0-02).
+pub const SCHEMA_VERSION: u32 = 4;
 
-/// Embedded initial SQLite WAL migration DDL.
+/// Embedded initial SQLite WAL migration DDL (v1).
 pub const MIGRATION_0001_INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
+
+/// Embedded v2 hardening migration replacing legacy v1 slot index, lease triggers,
+/// topology triggers, and adding approval decision idempotency/resolution columns (P0-02, P0-04).
+pub const MIGRATION_0002_HARDEN_SQL: &str =
+    include_str!("../migrations/0002_harden_slots_and_triggers.sql");
+
+/// Embedded v3 repair migration fixing `trg_seat_instances_protect_pinned_artifacts`, adding
+/// reverse topology & integer storage guards, approval delivery claim columns, monotonic
+/// whiteboard sequences, and durable undo log (P0-02, P0-04, P1-07, P1-09, P1-15, P1-18).
+pub const MIGRATION_0003_REPAIR_SQL: &str =
+    include_str!("../migrations/0003_repair_triggers_and_topology.sql");
+
+/// Embedded v4 migration adding coordinator deletion guard and operations integer storage guards (P1-09, P1-15).
+pub const MIGRATION_0004_COORD_DELETE_AND_COUNTERS_SQL: &str =
+    include_str!("../migrations/0004_coordinator_delete_and_counter_guards.sql");
 
 /// Migration descriptor for WAL-aware pre-migration backup + sequential upgrades.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +54,28 @@ pub struct SchemaMigration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[SchemaMigration] = &[SchemaMigration {
-    version: 1,
-    name: "0001_init",
-    sql: MIGRATION_0001_INIT_SQL,
-}];
+pub const MIGRATIONS: &[SchemaMigration] = &[
+    SchemaMigration {
+        version: 1,
+        name: "0001_init",
+        sql: MIGRATION_0001_INIT_SQL,
+    },
+    SchemaMigration {
+        version: 2,
+        name: "0002_harden_slots_and_triggers",
+        sql: MIGRATION_0002_HARDEN_SQL,
+    },
+    SchemaMigration {
+        version: 3,
+        name: "0003_repair_triggers_and_topology",
+        sql: MIGRATION_0003_REPAIR_SQL,
+    },
+    SchemaMigration {
+        version: 4,
+        name: "0004_coordinator_delete_and_counter_guards",
+        sql: MIGRATION_0004_COORD_DELETE_AND_COUNTERS_SQL,
+    },
+];
 
 /// Unsequenced event payload supplied to the single SQLite writer task (P0-1).
 /// `seq` is strictly allocated by SQLite `AUTOINCREMENT` on commit.
@@ -105,6 +137,13 @@ pub struct CompanionPendingApprovalSummary {
     pub risk_class: ApprovalRiskClass,
     pub decision_state: ApprovalDecisionState,
     pub expires_at: DateTime<Utc>,
+    /// Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06).
+    #[serde(default)]
+    pub allowed_choices: Vec<ApprovalChoice>,
+    /// Tagged request variant preserving offered vendor `choiceId`s and `UserInputQuestions` (FE-P0-06).
+    /// For `ToolApproval`, summary clears raw `canonicalPayload` & `cwd` until authorized full read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<PendingRequestPayload>,
 }
 
 /// Scope-filtered Companion Project Pod view (omits host filesystem `repoPath`, P1-13).
@@ -120,13 +159,23 @@ pub struct CompanionProjectSummary {
     pub policy_revision: PolicyRevision,
 }
 
+/// Scope-filtered Companion seat summary hydrating live `activeTurnId` for turn-fenced Stop (FE-P0-07).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionSeatSummary {
+    #[serde(flatten)]
+    pub seat: SeatInstance,
+    #[serde(default)]
+    pub active_turn_id: Option<String>,
+}
+
 /// Scope-filtered Remote Companion snapshot omitting host paths & raw approval payloads (P1-13).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionCampusSnapshot {
     pub daemon_epoch: DaemonEpoch,
     pub projects: Vec<CompanionProjectSummary>,
-    pub seats: Vec<SeatInstance>,
+    pub seats: Vec<CompanionSeatSummary>,
     pub pending_approvals: Vec<CompanionPendingApprovalSummary>,
     pub generated_at: DateTime<Utc>,
 }
@@ -179,7 +228,10 @@ pub trait EventStore: Send + Sync {
         events: &[AgentEventInput],
         outbox: &[OutboxDelivery],
         branch: Option<&CausalBranchContext>,
-    ) -> CoreResult<(Vec<CommittedAgentEvent>, Vec<(WakeDecision, Option<WakeReservation>)>)>;
+    ) -> CoreResult<(
+        Vec<CommittedAgentEvent>,
+        Vec<(WakeDecision, Option<WakeReservation>)>,
+    )>;
 }
 
 /// Storage contract for the 4 strictly separated measurement ledgers (§5.3, P1-11).
@@ -197,7 +249,8 @@ pub trait LedgerStore: Send + Sync {
 #[async_trait]
 pub trait WorldStore: Send + Sync {
     async fn load_campus_snapshot(&self) -> CoreResult<CampusSnapshot>;
-    async fn load_companion_snapshot(&self, device_id: &str) -> CoreResult<CompanionCampusSnapshot>;
+    async fn load_companion_snapshot(&self, device_id: &str)
+        -> CoreResult<CompanionCampusSnapshot>;
 
     /// Strictly `[Guild]`-only bounded delta read advancing the seat's durable cursor (`board_read()`).
     async fn read_guild_board_deltas(
@@ -214,7 +267,10 @@ pub trait WorldStore: Send + Sync {
         limit: u32,
     ) -> CoreResult<Vec<WhiteboardPost>>;
 
-    async fn list_whiteboard_tasks(&self, project_id: &ProjectId) -> CoreResult<Vec<WhiteboardTask>>;
+    async fn list_whiteboard_tasks(
+        &self,
+        project_id: &ProjectId,
+    ) -> CoreResult<Vec<WhiteboardTask>>;
 
     /// Optimistically locked task claim/status transition enforcing agent `REVIEW` cap (P1-8).
     async fn transition_whiteboard_task(

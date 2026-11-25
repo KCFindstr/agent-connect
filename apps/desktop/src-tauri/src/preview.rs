@@ -1,11 +1,14 @@
-//! Isolated, unprivileged secondary preview WebView (§2, §6.5, P0-6).
+//! Isolated, unprivileged secondary preview WebView (§2, §6.5, P0-6, F1).
 //!
 //! Hardened isolation guarantees:
 //! 1. App-command ACL manifest (`build.rs` + `capabilities/default.json`) excludes all `preview-*` labels.
-//! 2. Requires a daemon-registered exact preview origin by `previewId` (blocks arbitrary ports,
-//!    privileged desktop dev origin `:1420`, Companion origins, and URL credentials).
+//! 2. Requires a daemon-registered exact preview origin by `previewId` (strictly `http://localhost:<port>`
+//!    or `http://127.0.0.1:<port>`, blocking `:1420`, Companion bind, and URL credentials).
 //! 3. Enforces exact origin lock on EVERY top-level navigation (`on_navigation`), denies popups
-//!    (`on_new_window`), and isolates storage via ephemeral incognito context.
+//!    (`on_new_window`), AND isolates storage via BOTH `incognito(true)` and a dedicated ephemeral
+//!    `data_directory` (defending against WebView2 private-mode fallback, F1).
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agc_core::error::{CoreError, CoreRejection, RejectionCode};
 use agc_core::ids::validate_single_component_id;
@@ -13,8 +16,9 @@ use agc_daemon::DaemonHandle;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 const PREVIEW_LABEL_PREFIX: &str = "preview-";
+static PREVIEW_LAUNCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Opens (or focuses) an isolated secondary preview WebView bound to a daemon-registered origin.
+/// Opens (or recreates) an isolated secondary preview WebView bound to a daemon-registered origin.
 #[tauri::command]
 pub async fn open_preview_webview(
     app: AppHandle,
@@ -44,10 +48,10 @@ pub async fn open_preview_webview(
         .to_wire_rejection()
     })?;
 
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(CoreError::rejected(
             RejectionCode::Forbidden,
-            "preview URLs must not embed credentials",
+            "preview URLs must use plain http:// without embedded credentials",
         )
         .to_wire_rejection());
     }
@@ -64,11 +68,31 @@ pub async fn open_preview_webview(
         .to_wire_rejection());
     }
 
+    // Always close and recreate an existing preview window so an updated registered origin
+    // never reuses a stale navigation-guard closure (P1-01).
     let label = format!("{PREVIEW_LABEL_PREFIX}{preview_id}");
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.set_focus();
-        return Ok(());
+        existing.close().map_err(|err| {
+            CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                format!("failed to replace existing preview window: {err}"),
+            )
+            .to_wire_rejection()
+        })?;
     }
+
+    // Fresh per-launch private profile directory (defends against WebView2 profile reuse, P1-01).
+    let launch_seq = PREVIEW_LAUNCH_SEQ.fetch_add(1, Ordering::SeqCst);
+    let isolated_data_dir = std::env::temp_dir()
+        .join("agc-preview-isolated")
+        .join(format!("{preview_id}-{}-{launch_seq}", std::process::id()));
+    std::fs::create_dir_all(&isolated_data_dir).map_err(|err| {
+        CoreError::rejected(
+            RejectionCode::ServiceUnavailable,
+            format!("failed to create isolated preview storage directory: {err}"),
+        )
+        .to_wire_rejection()
+    })?;
 
     let expected_origin = registered.origin.clone();
     let window_title = title.unwrap_or(registered.title);
@@ -77,6 +101,7 @@ pub async fn open_preview_webview(
         .inner_size(1024.0, 720.0)
         .resizable(true)
         .incognito(true)
+        .data_directory(isolated_data_dir)
         .on_navigation(move |nav_url| {
             nav_url.username().is_empty()
                 && nav_url.password().is_none()

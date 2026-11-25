@@ -1,0 +1,889 @@
+//! Project-Scoped Whiteboard, Native Projection Isolation, Optimistic Quest Cards,
+//! Immutable Artifacts & One-Shot Cross-Project Grants (§3.5, §6.3, §6.5, P1-8, P1-9).
+
+use chrono::{Duration, Utc};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::error::{CoreError, CoreResult, RejectionCode};
+use crate::ids::{ArtifactId, GrantId, PolicyRevision, ProjectId, RootCausalId, SeatId, TaskId};
+use crate::policy::Principal;
+use crate::whiteboard::{
+    ArtifactProvenance, CrossProjectGrant, GuildBoardDeltaPage, WhiteboardArtifact,
+    WhiteboardChannel, WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus,
+};
+
+use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
+
+impl SqliteStore {
+    /// Posts a message strictly on the `[Guild]` channel allocating monotonic per-project `seq`.
+    pub async fn post_guild_message(
+        &self,
+        project_id: &ProjectId,
+        author_seat_id: Option<&SeatId>,
+        author_label: &str,
+        content_md: &str,
+        mention_seat_ids: &[SeatId],
+        root_causal_id: Option<&RootCausalId>,
+    ) -> CoreResult<WhiteboardPost> {
+        self.post_guild_message_authorized(
+            &Principal::Desktop,
+            project_id,
+            author_seat_id,
+            author_label,
+            content_md,
+            mention_seat_ids,
+            root_causal_id,
+        )
+        .await
+    }
+
+    /// Posts a `[Guild]` message verifying remote grant/scope INSIDE the write transaction (P0-07).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_guild_message_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        author_seat_id: Option<&SeatId>,
+        author_label: &str,
+        content_md: &str,
+        mention_seat_ids: &[SeatId],
+        root_causal_id: Option<&RootCausalId>,
+    ) -> CoreResult<WhiteboardPost> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        super::devices::verify_remote_grant_and_scope_tx(
+            &mut tx,
+            principal,
+            "companion:write",
+            Some(project_id),
+            None,
+        )
+        .await?;
+
+        let next_seq = allocate_next_whiteboard_seq_tx(&mut tx, project_id).await?;
+
+        let post_id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let mentions_json = serde_json::to_string(mention_seat_ids)?;
+
+        sqlx::query(
+            "INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at, created_at_ms)
+             VALUES (?, ?, ?, 'guild', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&post_id)
+        .bind(next_seq)
+        .bind(project_id)
+        .bind(author_seat_id)
+        .bind(author_label)
+        .bind(content_md)
+        .bind(&mentions_json)
+        .bind(root_causal_id)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(WhiteboardPost {
+            post_id,
+            seq: next_seq,
+            project_id: project_id.clone(),
+            channel: WhiteboardChannel::Guild,
+            source_instance_id: None,
+            native_object_id: None,
+            native_watermark: None,
+            author_seat_id: author_seat_id.cloned(),
+            author_label: author_label.to_string(),
+            content_md: content_md.to_string(),
+            mention_seat_ids: mention_seat_ids.to_vec(),
+            root_causal_id: root_causal_id.cloned(),
+            created_at: now,
+        })
+    }
+
+    /// Upserts a strictly read-only UI native projection (`channel = 'native_projection'`).
+    /// Hard invariant (§3.5): NEVER returned by `read_guild_board_deltas` and NEVER triggers wakes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_native_projection(
+        &self,
+        project_id: &ProjectId,
+        source_instance_id: &str,
+        native_object_id: &str,
+        native_watermark: &str,
+        author_label: &str,
+        content_md: &str,
+    ) -> CoreResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let existing = sqlx::query(
+            "SELECT post_id, native_watermark FROM whiteboard_posts
+             WHERE project_id = ? AND channel = 'native_projection'
+               AND source_instance_id = ? AND native_object_id = ?",
+        )
+        .bind(project_id)
+        .bind(source_instance_id)
+        .bind(native_object_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let now = Utc::now();
+        if let Some(row) = existing {
+            let post_id: String = row.get("post_id");
+            let existing_wm: Option<String> = row.get("native_watermark");
+            // Never overwrite newer native projection watermark with stale replay (numeric-aware, P1-07).
+            let is_stale = existing_wm.as_deref().is_some_and(|old| {
+                match (native_watermark.parse::<i64>(), old.parse::<i64>()) {
+                    (Ok(new_n), Ok(old_n)) => new_n < old_n,
+                    _ => native_watermark < old,
+                }
+            });
+            if is_stale {
+                tx.commit()
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                return Ok(());
+            }
+            sqlx::query(
+                "UPDATE whiteboard_posts SET native_watermark = ?, author_label = ?, content_md = ? WHERE post_id = ?",
+            )
+            .bind(native_watermark)
+            .bind(author_label)
+            .bind(content_md)
+            .bind(&post_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        } else {
+            let next_seq = allocate_next_whiteboard_seq_tx(&mut tx, project_id).await?;
+
+            sqlx::query(
+                "INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, source_instance_id, native_object_id, native_watermark, author_label, content_md, mention_seat_ids_json, created_at, created_at_ms)
+                 VALUES (?, ?, ?, 'native_projection', ?, ?, ?, ?, ?, '[]', ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(next_seq)
+            .bind(project_id)
+            .bind(source_instance_id)
+            .bind(native_object_id)
+            .bind(native_watermark)
+            .bind(author_label)
+            .bind(content_md)
+            .bind(now.to_rfc3339())
+            .bind(now.timestamp_millis())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Strictly `[Guild]`-only bounded delta read advancing the seat's durable cursor (§3.5, P1-8).
+    pub async fn read_guild_board_deltas(
+        &self,
+        project_id: &ProjectId,
+        seat_id: &SeatId,
+        explicit_cursor: Option<i64>,
+        limit: u32,
+    ) -> CoreResult<GuildBoardDeltaPage> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        // Verify seat belongs to this project before reading or advancing cursor (P1-07).
+        let seat_in_project: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM seat_instances WHERE seat_id = ? AND project_id = ?",
+        )
+        .bind(seat_id)
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if seat_in_project != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!("seat `{seat_id}` does not belong to project `{project_id}`"),
+            ));
+        }
+
+        // Clamp caller-supplied cursor to project MAX(seq) so future posts can NEVER be skipped (P1-07).
+        let max_project_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) FROM whiteboard_posts WHERE project_id = ? AND channel = 'guild'",
+        )
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let stored_cursor: i64 = sqlx::query_scalar(
+            "SELECT last_read_seq FROM whiteboard_cursors WHERE project_id = ? AND seat_id = ?",
+        )
+        .bind(project_id)
+        .bind(seat_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .unwrap_or(0);
+
+        let previous_cursor_seq = match explicit_cursor {
+            Some(c) => c.clamp(0, max_project_seq),
+            None => stored_cursor.min(max_project_seq),
+        };
+
+        let clamped_limit = i64::from(limit.clamp(1, 50));
+        let rows = sqlx::query(
+            "SELECT post_id, seq, project_id, channel, source_instance_id, native_object_id, native_watermark, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at
+             FROM whiteboard_posts
+             WHERE project_id = ? AND channel = 'guild' AND seq > ?
+             ORDER BY seq ASC
+             LIMIT ?",
+        )
+        .bind(project_id)
+        .bind(previous_cursor_seq)
+        .bind(clamped_limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        // Bound the ENTIRE serialized `GuildBoardDeltaPage` JSON envelope strictly to <= 32 KiB (§6.3, P1-07).
+        const MAX_DELTA_BYTES: usize = 32 * 1024;
+        let repaired_stored = stored_cursor.clamp(0, max_project_seq);
+        let mut posts = Vec::new();
+        let mut truncated_summary: Option<String> = None;
+
+        let build_probe_page = |candidate_posts: &[WhiteboardPost],
+                                summary: &Option<String>,
+                                next_seq: i64|
+         -> GuildBoardDeltaPage {
+            GuildBoardDeltaPage {
+                project_id: project_id.clone(),
+                seat_id: seat_id.clone(),
+                previous_cursor_seq,
+                next_cursor_seq: next_seq,
+                posts: candidate_posts.to_vec(),
+                truncated_summary: summary.clone(),
+            }
+        };
+
+        for row in rows {
+            let mut post = row_to_whiteboard_post(row)?;
+            let trunc_notice =
+                Some("Oversized Guild board post truncated to 32 KiB budget.".to_string());
+            let more_notice = Some(
+                "Additional Guild board posts truncated to 32 KiB byte budget; call board_read() again."
+                    .to_string(),
+            );
+            if posts.is_empty() {
+                let probe = build_probe_page(
+                    std::slice::from_ref(&post),
+                    &None,
+                    repaired_stored.max(post.seq).min(max_project_seq),
+                );
+                let sz = serde_json::to_vec(&probe)
+                    .map(|v| v.len())
+                    .unwrap_or(MAX_DELTA_BYTES + 1);
+                if sz > MAX_DELTA_BYTES {
+                    // Binary-search UTF-8 char prefix so the FULL serialized JSON page is <= 32 KiB.
+                    let suffix = "\n…[truncated to 32 KiB board delta budget]";
+                    let chars: Vec<char> = post.content_md.chars().collect();
+                    let mut lo = 0usize;
+                    let mut hi = chars.len();
+                    let mut best = String::from(suffix);
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let mut candidate: String = chars[..mid].iter().collect();
+                        candidate.push_str(suffix);
+                        post.content_md = candidate.clone();
+                        let p = build_probe_page(
+                            std::slice::from_ref(&post),
+                            &trunc_notice,
+                            repaired_stored.max(post.seq).min(max_project_seq),
+                        );
+                        let enc_len = serde_json::to_vec(&p)
+                            .map(|v| v.len())
+                            .unwrap_or(MAX_DELTA_BYTES + 1);
+                        if enc_len <= MAX_DELTA_BYTES {
+                            best = candidate;
+                            lo = mid + 1;
+                        } else if mid == 0 {
+                            break;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    post.content_md = best;
+                    truncated_summary = trunc_notice;
+                    posts.push(post);
+                    // Page is already full at 32 KiB after truncating the oversized first post.
+                    break;
+                }
+                posts.push(post);
+            } else {
+                posts.push(post);
+                let last_seq = posts.last().map(|p| p.seq).unwrap_or(repaired_stored);
+                let probe = build_probe_page(
+                    &posts,
+                    &more_notice,
+                    repaired_stored.max(last_seq).min(max_project_seq),
+                );
+                let enc_len = serde_json::to_vec(&probe)
+                    .map(|v| v.len())
+                    .unwrap_or(MAX_DELTA_BYTES + 1);
+                if enc_len > MAX_DELTA_BYTES {
+                    posts.pop();
+                    truncated_summary = more_notice;
+                    break;
+                }
+            }
+        }
+
+        // Preserve monotonic durable cursor progress after repairing poisoned >max cursors;
+        // explicit replay (`explicit_cursor`) NEVER moves the durable cursor backwards (P1-07).
+        let delivered_last_seq = posts.last().map(|p| p.seq).unwrap_or(repaired_stored);
+        let next_cursor_seq = repaired_stored.max(delivered_last_seq).min(max_project_seq);
+        let now_ms = Utc::now().timestamp_millis();
+
+        sqlx::query(
+            "INSERT INTO whiteboard_cursors (project_id, seat_id, last_read_seq, updated_at_ms)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(project_id, seat_id) DO UPDATE SET
+               last_read_seq = excluded.last_read_seq,
+               updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(project_id)
+        .bind(seat_id)
+        .bind(next_cursor_seq)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(GuildBoardDeltaPage {
+            project_id: project_id.clone(),
+            seat_id: seat_id.clone(),
+            previous_cursor_seq,
+            next_cursor_seq,
+            truncated_summary,
+            posts,
+        })
+    }
+
+    /// UI-only read of `[Guild]` or `native_projection` posts for the full-screen Whiteboard modal.
+    pub async fn list_whiteboard_posts_for_ui(
+        &self,
+        project_id: &ProjectId,
+        channel: Option<WhiteboardChannel>,
+        limit: u32,
+    ) -> CoreResult<Vec<WhiteboardPost>> {
+        let lim = i64::from(limit.clamp(1, 200));
+        let rows = if let Some(ch) = channel {
+            sqlx::query(
+                "SELECT post_id, seq, project_id, channel, source_instance_id, native_object_id, native_watermark, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at
+                 FROM whiteboard_posts WHERE project_id = ? AND channel = ? ORDER BY seq DESC LIMIT ?",
+            )
+            .bind(project_id)
+            .bind(enum_str(&ch)?)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT post_id, seq, project_id, channel, source_instance_id, native_object_id, native_watermark, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at
+                 FROM whiteboard_posts WHERE project_id = ? ORDER BY seq DESC LIMIT ?",
+            )
+            .bind(project_id)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut posts: Vec<WhiteboardPost> = rows
+            .into_iter()
+            .map(row_to_whiteboard_post)
+            .collect::<CoreResult<Vec<_>>>()?;
+        posts.reverse();
+        Ok(posts)
+    }
+
+    pub async fn create_whiteboard_task(
+        &self,
+        project_id: &ProjectId,
+        title: &str,
+        description_md: &str,
+    ) -> CoreResult<WhiteboardTask> {
+        self.create_whiteboard_task_authorized(
+            &Principal::Desktop,
+            project_id,
+            title,
+            description_md,
+        )
+        .await
+    }
+
+    /// Creates a Whiteboard Quest task verifying remote grant/scope INSIDE the write transaction (P0-07).
+    pub async fn create_whiteboard_task_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        title: &str,
+        description_md: &str,
+    ) -> CoreResult<WhiteboardTask> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        super::devices::verify_remote_grant_and_scope_tx(
+            &mut tx,
+            principal,
+            "companion:write",
+            Some(project_id),
+            None,
+        )
+        .await?;
+
+        let now = Utc::now();
+        let task = WhiteboardTask {
+            task_id: Uuid::new_v4().to_string(),
+            project_id: project_id.clone(),
+            title: title.to_string(),
+            description_md: description_md.to_string(),
+            status: WhiteboardTaskStatus::Todo,
+            version: 1,
+            claimed_by_seat_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        sqlx::query(
+            "INSERT INTO whiteboard_tasks (task_id, project_id, title, description_md, status, version, created_at, created_at_ms, updated_at, updated_at_ms)
+             VALUES (?, ?, ?, ?, 'todo', 1, ?, ?, ?, ?)",
+        )
+        .bind(&task.task_id)
+        .bind(&task.project_id)
+        .bind(&task.title)
+        .bind(&task.description_md)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(task)
+    }
+
+    pub async fn list_whiteboard_tasks(
+        &self,
+        project_id: &ProjectId,
+    ) -> CoreResult<Vec<WhiteboardTask>> {
+        let rows = sqlx::query(
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, created_at, updated_at
+             FROM whiteboard_tasks WHERE project_id = ? ORDER BY created_at_ms ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        rows.into_iter().map(row_to_task).collect()
+    }
+
+    /// Optimistically locked task claim/transition scoped strictly to `project_id` & claim owner (P0-10, §6.3):
+    /// - When `scoped_project_id` is `Some`, cross-project task mutations are rejected!
+    /// - Agents (`SeatMcp`) attempting to mark a task `Done` are downgraded to `Review`, and
+    ///   cannot hijack a task already claimed by a different seat.
+    pub async fn transition_whiteboard_task(
+        &self,
+        principal: &Principal,
+        scoped_project_id: Option<&ProjectId>,
+        task_id: &TaskId,
+        expected_version: i64,
+        requested_status: WhiteboardTaskStatus,
+        claim_seat_id: Option<&SeatId>,
+    ) -> CoreResult<WhiteboardTask> {
+        let is_seat_mcp = matches!(principal, Principal::SeatMcp { .. });
+        let effective_status = if is_seat_mcp && requested_status == WhiteboardTaskStatus::Done {
+            WhiteboardTaskStatus::Review
+        } else {
+            requested_status
+        };
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let existing = sqlx::query(
+            "SELECT project_id, claimed_by_seat_id, version FROM whiteboard_tasks WHERE task_id = ?",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("whiteboard task `{task_id}`")))?;
+
+        let task_project_id: String = existing.get("project_id");
+        if let Some(pid) = scoped_project_id {
+            if &task_project_id != pid {
+                return Err(CoreError::rejected(
+                    RejectionCode::CrossProjectDenied,
+                    format!("task `{task_id}` does not belong to project `{pid}`"),
+                ));
+            }
+        }
+        if is_seat_mcp {
+            let current_owner: Option<String> = existing.get("claimed_by_seat_id");
+            if let (Some(owner), Some(caller)) = (current_owner.as_deref(), claim_seat_id) {
+                if owner != caller.as_str() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!("task `{task_id}` is already claimed by seat `{owner}`"),
+                    ));
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let res = sqlx::query(
+            "UPDATE whiteboard_tasks
+             SET status = ?,
+                 version = version + 1,
+                 claimed_by_seat_id = COALESCE(?, claimed_by_seat_id),
+                 updated_at = ?,
+                 updated_at_ms = ?
+             WHERE task_id = ? AND project_id = ? AND version = ?",
+        )
+        .bind(enum_str(&effective_status)?)
+        .bind(claim_seat_id)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .bind(task_id)
+        .bind(&task_project_id)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if res.rows_affected() != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                format!(
+                    "whiteboard task `{task_id}` version mismatch (expected {expected_version})"
+                ),
+            ));
+        }
+
+        let row = sqlx::query(
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, created_at, updated_at
+             FROM whiteboard_tasks WHERE task_id = ?",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        row_to_task(row)
+    }
+
+    /// Persists an immutable SHA-256 content-addressed artifact record (omitting internal `blob_path` from DTO, P1-9).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pin_whiteboard_artifact(
+        &self,
+        project_id: &ProjectId,
+        title: &str,
+        sha256: &str,
+        byte_size: i64,
+        mime_type: &str,
+        provenance: ArtifactProvenance,
+        internal_blob_path: &str,
+        pinned_by_seat_id: Option<&SeatId>,
+    ) -> CoreResult<WhiteboardArtifact> {
+        let now = Utc::now();
+        let artifact_id = Uuid::new_v4().to_string();
+        let (prov_kind, branch, commit_sha, rel_path) = match &provenance {
+            ArtifactProvenance::Repository {
+                branch,
+                commit_sha,
+                rel_path,
+            } => (
+                "repository",
+                Some(branch.clone()),
+                Some(commit_sha.clone()),
+                rel_path.clone(),
+            ),
+            ArtifactProvenance::Generated { rel_path, .. } => {
+                ("generated", None, None, rel_path.clone())
+            }
+        };
+
+        sqlx::query(
+            "INSERT INTO whiteboard_artifacts (artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, source_branch, source_commit_sha, source_rel_path, blob_path, pinned_by_seat_id, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&artifact_id)
+        .bind(project_id)
+        .bind(title)
+        .bind(sha256)
+        .bind(byte_size)
+        .bind(mime_type)
+        .bind(prov_kind)
+        .bind(&branch)
+        .bind(&commit_sha)
+        .bind(&rel_path)
+        .bind(internal_blob_path)
+        .bind(pinned_by_seat_id)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        Ok(WhiteboardArtifact {
+            artifact_id,
+            project_id: project_id.clone(),
+            title: title.to_string(),
+            sha256: sha256.to_string(),
+            byte_size,
+            mime_type: mime_type.to_string(),
+            provenance,
+            source_branch: branch,
+            source_commit_sha: commit_sha,
+            source_rel_path: rel_path,
+            pinned_by_seat_id: pinned_by_seat_id.cloned(),
+            created_at: now,
+        })
+    }
+
+    pub async fn list_whiteboard_artifacts(
+        &self,
+        project_id: &ProjectId,
+    ) -> CoreResult<Vec<WhiteboardArtifact>> {
+        let rows = sqlx::query(
+            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
+             FROM whiteboard_artifacts WHERE project_id = ? ORDER BY created_at_ms DESC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let prov_kind: String = r.get("provenance_kind");
+            let branch: Option<String> = r.get("source_branch");
+            let commit: Option<String> = r.get("source_commit_sha");
+            let rel_path: String = r.get("source_rel_path");
+            let provenance = if prov_kind == "repository" {
+                ArtifactProvenance::Repository {
+                    branch: branch.clone().unwrap_or_default(),
+                    commit_sha: commit.clone().unwrap_or_default(),
+                    rel_path: rel_path.clone(),
+                }
+            } else {
+                ArtifactProvenance::Generated {
+                    producer: "guild".to_string(),
+                    rel_path: rel_path.clone(),
+                }
+            };
+            let created_raw: String = r.get("created_at");
+            out.push(WhiteboardArtifact {
+                artifact_id: r.get("artifact_id"),
+                project_id: r.get("project_id"),
+                title: r.get("title"),
+                sha256: r.get("sha256"),
+                byte_size: r.get("byte_size"),
+                mime_type: r.get("mime_type"),
+                provenance,
+                source_branch: branch,
+                source_commit_sha: commit,
+                source_rel_path: rel_path,
+                pinned_by_seat_id: r.get("pinned_by_seat_id"),
+                created_at: parse_rfc3339(&created_raw)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Mints a one-shot cross-project grant bound to exact target/action/payload/artifacts (§6.5).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mint_cross_project_grant(
+        &self,
+        from_seat_id: &SeatId,
+        to_seat_id: &SeatId,
+        action: &str,
+        payload_digest: &str,
+        artifact_ids: &[ArtifactId],
+        policy_revision: PolicyRevision,
+        ttl_seconds: i64,
+    ) -> CoreResult<CrossProjectGrant> {
+        let now = Utc::now();
+        let expires = now + Duration::seconds(ttl_seconds.clamp(30, 3600));
+        let grant = CrossProjectGrant {
+            grant_id: Uuid::new_v4().to_string(),
+            from_seat_id: from_seat_id.clone(),
+            to_seat_id: to_seat_id.clone(),
+            action: action.to_string(),
+            payload_digest: payload_digest.to_string(),
+            artifact_ids: artifact_ids.to_vec(),
+            policy_revision,
+            consumed_at: None,
+            expires_at: expires,
+        };
+        let art_json = serde_json::to_string(artifact_ids)?;
+        sqlx::query(
+            "INSERT INTO cross_project_grants (grant_id, from_seat_id, to_seat_id, action, payload_digest, artifact_ids_json, policy_revision, expires_at, expires_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&grant.grant_id)
+        .bind(&grant.from_seat_id)
+        .bind(&grant.to_seat_id)
+        .bind(&grant.action)
+        .bind(&grant.payload_digest)
+        .bind(&art_json)
+        .bind(policy_revision)
+        .bind(expires.to_rfc3339())
+        .bind(expires.timestamp_millis())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(grant)
+    }
+
+    /// Atomically consumes a one-shot cross-project grant (zero return-relay or reuse, §6.5, P1-8).
+    pub async fn consume_cross_project_grant(
+        &self,
+        grant_id: &GrantId,
+        from_seat_id: &SeatId,
+        to_seat_id: &SeatId,
+        action: &str,
+        payload_digest: &str,
+        policy_revision: PolicyRevision,
+    ) -> CoreResult<()> {
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let res = sqlx::query(
+            "UPDATE cross_project_grants
+             SET consumed_at = ?, consumed_at_ms = ?
+             WHERE grant_id = ?
+               AND from_seat_id = ?
+               AND to_seat_id = ?
+               AND action = ?
+               AND payload_digest = ?
+               AND policy_revision = ?
+               AND consumed_at IS NULL
+               AND expires_at_ms >= ?",
+        )
+        .bind(now.to_rfc3339())
+        .bind(now_ms)
+        .bind(grant_id)
+        .bind(from_seat_id)
+        .bind(to_seat_id)
+        .bind(action)
+        .bind(payload_digest)
+        .bind(policy_revision)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if res.rows_affected() != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::CrossProjectDenied,
+                "cross-project grant is missing, expired, already consumed, or mismatched",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn row_to_whiteboard_post(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardPost> {
+    let ch_raw: String = r.get("channel");
+    let mentions_raw: String = r.get("mention_seat_ids_json");
+    let created_raw: String = r.get("created_at");
+    Ok(WhiteboardPost {
+        post_id: r.get("post_id"),
+        seq: r.get("seq"),
+        project_id: r.get("project_id"),
+        channel: parse_enum(&ch_raw)?,
+        source_instance_id: r.get("source_instance_id"),
+        native_object_id: r.get("native_object_id"),
+        native_watermark: r.get("native_watermark"),
+        author_seat_id: r.get("author_seat_id"),
+        author_label: r.get("author_label"),
+        content_md: r.get("content_md"),
+        mention_seat_ids: serde_json::from_str(&mentions_raw)?,
+        root_causal_id: r.get("root_causal_id"),
+        created_at: parse_rfc3339(&created_raw)?,
+    })
+}
+
+fn row_to_task(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardTask> {
+    let st_raw: String = r.get("status");
+    let created_raw: String = r.get("created_at");
+    let updated_raw: String = r.get("updated_at");
+    Ok(WhiteboardTask {
+        task_id: r.get("task_id"),
+        project_id: r.get("project_id"),
+        title: r.get("title"),
+        description_md: r.get("description_md"),
+        status: parse_enum(&st_raw)?,
+        version: r.get("version"),
+        claimed_by_seat_id: r.get("claimed_by_seat_id"),
+        created_at: parse_rfc3339(&created_raw)?,
+        updated_at: parse_rfc3339(&updated_raw)?,
+    })
+}
+
+/// Allocates a strictly monotonic per-project whiteboard sequence number using
+/// `whiteboard_project_sequences` so deleted posts NEVER cause sequence reuse (P1-07).
+async fn allocate_next_whiteboard_seq_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &ProjectId,
+) -> CoreResult<i64> {
+    let next_seq: i64 = sqlx::query_scalar(
+        "INSERT INTO whiteboard_project_sequences (project_id, last_seq)
+         VALUES (?, COALESCE((SELECT MAX(seq) FROM whiteboard_posts WHERE project_id = ?), 0) + 1)
+         ON CONFLICT(project_id) DO UPDATE SET
+           last_seq = MAX(
+               whiteboard_project_sequences.last_seq,
+               COALESCE((SELECT MAX(seq) FROM whiteboard_posts WHERE project_id = excluded.project_id), 0)
+           ) + 1
+         RETURNING last_seq",
+    )
+    .bind(project_id)
+    .bind(project_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(next_seq)
+}

@@ -51,7 +51,11 @@ pub enum CommandSchedulingPolicy {
 
 /// Typed argument contract for a command entry (P1-5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum CommandArgSchema {
     None,
     Freeform { hint: String },
@@ -60,7 +64,11 @@ pub enum CommandArgSchema {
 
 /// Typed arguments submitted to `commands/invoke` (P1-5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum CommandArgs {
     Raw { text: String },
     Structured { values: Map<String, Value> },
@@ -146,7 +154,11 @@ pub struct AttributedContextBlock {
 
 /// Explicit distinction between literal human text vs executable command invocations (P1-5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PromptInputEnvelope {
     LiteralPrompt {
         text: String,
@@ -183,19 +195,14 @@ pub struct TerminalHandoffLease {
 
 /// Outcome of `commands/invoke` (P0-7: `rename_all_fields = "camelCase"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum CommandInvokeResponse {
-    Dispatched {
-        operation_id: OperationId,
-    },
-    TerminalHandoff {
-        lease: TerminalHandoffLease,
-    },
-    GuildResult {
-        message: String,
-    },
-    Rejected {
-        code: RejectionCode,
-        reason: String,
-    },
+    Dispatched { operation_id: OperationId },
+    TerminalHandoff { lease: TerminalHandoffLease },
+    GuildResult { message: String },
+    Rejected { code: RejectionCode, reason: String },
 }

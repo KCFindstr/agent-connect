@@ -1,0 +1,91 @@
+//! Secret redaction and untrusted-text sanitization helpers (P1-13, G5).
+
+use serde_json::{Map, Value};
+
+/// Returns true if `c` is a Unicode bidirectional override/isolate control character
+/// commonly abused in trojan-source / prompt-injection payloads (G5).
+pub fn is_bidi_override(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+/// Strips Unicode bidirectional override characters from untrusted display/repo strings (G5).
+pub fn strip_bidi_overrides(input: &str) -> String {
+    input.chars().filter(|&c| !is_bidi_override(c)).collect()
+}
+
+/// Wraps untrusted repository, whiteboard, or inter-agent text as attributed data so a leading
+/// `/guild:`, `!rm`, or fake `control_response` JSON can never be interpreted as a command (G5).
+pub fn wrap_attributed_data(source_kind: &str, source_label: &str, raw: &str) -> String {
+    let cleaned = strip_bidi_overrides(raw);
+    let safe_kind = strip_bidi_overrides(source_kind).replace(['<', '>', '"'], "");
+    let safe_label = strip_bidi_overrides(source_label).replace(['<', '>', '"'], "");
+    format!(
+        "<attributed_data source=\"{safe_kind}\" label=\"{safe_label}\" executable=\"false\">\n{cleaned}\n</attributed_data>"
+    )
+}
+
+/// Redacts common API key / Bearer token / `AGC_*` credential patterns before persistence or logging (P1-13).
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for token in input.split_inclusive(char::is_whitespace) {
+        let trimmed = token.trim_end();
+        let trailing = &token[trimmed.len()..];
+        if looks_like_secret_token(trimmed) {
+            out.push_str("[REDACTED]");
+            out.push_str(trailing);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+/// Recursively redacts sensitive keys & token-like string values in a JSON object map.
+pub fn redact_json_map(map: &Map<String, Value>) -> Map<String, Value> {
+    let mut redacted = Map::with_capacity(map.len());
+    for (k, v) in map {
+        let lower = k.to_ascii_lowercase();
+        if lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("api_key")
+            || lower.contains("apikey")
+            || lower.contains("authorization")
+            || lower.contains("nonce")
+        {
+            redacted.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+        } else {
+            redacted.insert(k.clone(), redact_json_value(v));
+        }
+    }
+    redacted
+}
+
+fn redact_json_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_sensitive_text(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_value).collect()),
+        Value::Object(obj) => Value::Object(redact_json_map(obj)),
+        other => other.clone(),
+    }
+}
+
+fn looks_like_secret_token(token: &str) -> bool {
+    let clean = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'));
+    if clean.starts_with("sk-") && clean.len() >= 16 {
+        return true;
+    }
+    if clean.starts_with("AIza") && clean.len() >= 20 {
+        return true;
+    }
+    if clean.starts_with("ghp_") || clean.starts_with("gho_") {
+        return true;
+    }
+    if clean.starts_with("AGC_AGENT_TOKEN=") || clean.starts_with("AGC_MCP_BOOTSTRAP_NONCE=") {
+        return true;
+    }
+    false
+}

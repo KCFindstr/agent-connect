@@ -84,7 +84,11 @@ impl CausalChainBudget {
 
 /// Outcome of evaluating a cross-seat wake request (P0-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum WakeDecision {
     AllowWake,
     DegradeToPassive { code: RejectionCode, reason: String },

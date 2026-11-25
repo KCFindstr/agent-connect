@@ -7,11 +7,17 @@ use crate::ids::{
     ApprovalId, ClientRequestId, ConnGen, ConnectionId, DaemonEpoch, DeviceId, OperationId,
     PrincipalId, ProjectId, RootCausalId, SeatId,
 };
-use crate::runtime::{ApprovalChoice, ApprovalRiskClass, PendingRequestResolution};
+use crate::runtime::{
+    ApprovalChoice, ApprovalRiskClass, PendingRequestPayload, PendingRequestResolution,
+};
 
 /// Authenticated caller principal established server-side (never trusted from request body, P0-1 & P0-4).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum Principal {
     Desktop,
     RemoteDevice {
@@ -80,7 +86,11 @@ pub enum RemoteApprovalPolicy {
 
 impl RemoteApprovalPolicy {
     /// Checks whether a remote approval choice is permitted for a given risk class.
-    pub fn permits_remote_choice(self, risk_class: ApprovalRiskClass, choice: ApprovalChoice) -> bool {
+    pub fn permits_remote_choice(
+        self,
+        risk_class: ApprovalRiskClass,
+        choice: ApprovalChoice,
+    ) -> bool {
         // Deny / reject / cancel are always allowed remotely (§10.2).
         if matches!(
             choice,
@@ -90,7 +100,10 @@ impl RemoteApprovalPolicy {
         }
         match self {
             Self::ReadAndStopOnly => false,
-            Self::LowAndMediumOnly => matches!(risk_class, ApprovalRiskClass::Low | ApprovalRiskClass::Medium),
+            Self::LowAndMediumOnly => matches!(
+                risk_class,
+                ApprovalRiskClass::Low | ApprovalRiskClass::Medium
+            ),
             Self::AllowAll => true,
         }
     }
@@ -149,8 +162,8 @@ pub struct StandingGrant {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// Server-owned single-use challenge record stored by daemon on authorized full-action read (P1-12).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Server-owned single-use challenge record stored by daemon on authorized full-action read (P1-12, P1-14).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteApprovalChallenge {
     pub challenge_token: String,
@@ -165,8 +178,20 @@ pub struct RemoteApprovalChallenge {
     pub expires_at: DateTime<Utc>,
 }
 
-/// Authorized full-action view returned to Companion before Approve activates (P1-12 & P1-13).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl std::fmt::Debug for RemoteApprovalChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteApprovalChallenge")
+            .field("challenge_token", &"[REDACTED]")
+            .field("approver_device_id", &self.approver_device_id)
+            .field("seat_id", &self.seat_id)
+            .field("approval_id", &self.approval_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Authorized full-action view returned to Companion before Approve activates (P1-12, P1-13, P1-14).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalFullPayloadView {
     pub approval_id: ApprovalId,
@@ -182,12 +207,30 @@ pub struct ApprovalFullPayloadView {
     pub expires_at: DateTime<Utc>,
     /// Server-issued one-use token consumed atomically by `decide_approval` on remote calls.
     pub remote_challenge_token: String,
+    /// Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06).
+    #[serde(default)]
+    pub allowed_choices: Vec<ApprovalChoice>,
+    /// Tagged request variant preserving offered vendor `choiceId`s and `UserInputQuestions` (FE-P0-06).
+    pub payload: PendingRequestPayload,
 }
 
-/// Pending-request resolution submitted by Desktop IPC or Remote Companion POST (P0-3, P1-1, P1-12).
+impl std::fmt::Debug for ApprovalFullPayloadView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalFullPayloadView")
+            .field("approval_id", &self.approval_id)
+            .field("seat_id", &self.seat_id)
+            .field("title", &self.title)
+            .field("canonical_payload", &"[REDACTED]")
+            .field("payload_byte_len", &self.payload_byte_len)
+            .field("remote_challenge_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Pending-request resolution submitted by Desktop IPC or Remote Companion POST (P0-3, P1-1, P1-12, P1-14).
 /// Remote device identity and policy are derived strictly from the authenticated session,
 /// never trusted from client-supplied claims.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalDecisionRequest {
     pub approval_id: ApprovalId,
@@ -201,6 +244,25 @@ pub struct ApprovalDecisionRequest {
     /// Server-issued one-use token returned by full-payload read (required for remote approve).
     pub remote_challenge_token: Option<String>,
     pub client_request_id: ClientRequestId,
+}
+
+impl std::fmt::Debug for ApprovalDecisionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalDecisionRequest")
+            .field("approval_id", &self.approval_id)
+            .field("seat_id", &self.seat_id)
+            .field("connection_id", &self.connection_id)
+            .field("daemon_epoch", &self.daemon_epoch)
+            .field("conn_gen", &self.conn_gen)
+            .field("choice", &self.choice)
+            .field("resolution", &self.resolution)
+            .field(
+                "remote_challenge_token",
+                &self.remote_challenge_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_request_id", &self.client_request_id)
+            .finish()
+    }
 }
 
 /// Typed Companion / Desktop control requests with explicit turn fencing & idempotency (P1-12).

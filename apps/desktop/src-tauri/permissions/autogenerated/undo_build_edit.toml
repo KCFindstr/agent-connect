@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-undo-build-edit"
+description = "Enables the undo_build_edit command without any pre-configured scope."
+commands.allow = ["undo_build_edit"]
+
+[[permission]]
+identifier = "deny-undo-build-edit"
+description = "Denies the undo_build_edit command without any pre-configured scope."
+commands.deny = ["undo_build_edit"]

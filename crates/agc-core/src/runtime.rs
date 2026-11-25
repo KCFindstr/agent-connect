@@ -46,7 +46,11 @@ pub struct SessionFence {
 
 /// Explicit thread scope for operation slots and driver events (P0-2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ThreadScope {
     Lead,
     Child {
@@ -202,7 +206,11 @@ pub struct InteractiveQuestion {
 
 /// Discriminated pending-request payload unifying approvals and multi-question prompts (P1-1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PendingRequestPayload {
     ToolApproval {
         canonical_payload: String,
@@ -255,9 +263,13 @@ pub enum VendorResolutionState {
     Cancelled,
 }
 
-/// Typed resolution payload for either a tool approval or multi-question prompt (P1-1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+/// Typed resolution payload for either a tool approval or multi-question prompt (P1-1, P1-14).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PendingRequestResolution {
     Approval {
         choice_id: Option<String>,
@@ -270,8 +282,29 @@ pub enum PendingRequestResolution {
     },
 }
 
+impl std::fmt::Debug for PendingRequestResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Approval { choice_id, choice } => f
+                .debug_struct("PendingRequestResolution::Approval")
+                .field("choice_id", choice_id)
+                .field("choice", choice)
+                .finish(),
+            Self::UserInput {
+                answers,
+                contains_secret,
+            } => f
+                .debug_struct("PendingRequestResolution::UserInput")
+                .field("question_ids", &answers.keys().collect::<Vec<_>>())
+                .field("answers", &"[REDACTED]")
+                .field("contains_secret", contains_secret)
+                .finish(),
+        }
+    }
+}
+
 /// Axis 3: Single concurrent approval or interactive question entry (`approvals`, P0-3 & P1-1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRecord {
     pub approval_id: ApprovalId,
@@ -306,6 +339,27 @@ pub struct ApprovalRecord {
     pub expires_at: DateTime<Utc>,
 }
 
+impl std::fmt::Debug for ApprovalRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalRecord")
+            .field("approval_id", &self.approval_id)
+            .field("connection_id", &self.connection_id)
+            .field("seat_id", &self.seat_id)
+            .field("daemon_epoch", &self.daemon_epoch)
+            .field("conn_gen", &self.conn_gen)
+            .field("title", &self.title)
+            .field("canonical_payload", &"[REDACTED]")
+            .field("payload_byte_len", &self.payload_byte_len)
+            .field("canonical_action_digest", &self.canonical_action_digest)
+            .field("risk_class", &self.risk_class)
+            .field("decision_state", &self.decision_state)
+            .field("delivery_state", &self.delivery_state)
+            .field("vendor_resolution", &self.vendor_resolution)
+            .field("chosen", &self.chosen)
+            .finish()
+    }
+}
+
 /// Axis 4: Workspace writer lease decoupled from process liveness (P0-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,7 +392,11 @@ impl WorkspaceWriterLease {
 
 /// Axis 5: First-class provider/account auth & quota health state (§5.1, P0-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum AuthState {
     Ok,
     Expired {

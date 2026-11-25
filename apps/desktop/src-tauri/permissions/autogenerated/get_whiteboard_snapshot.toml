@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-whiteboard-snapshot"
+description = "Enables the get_whiteboard_snapshot command without any pre-configured scope."
+commands.allow = ["get_whiteboard_snapshot"]
+
+[[permission]]
+identifier = "deny-get-whiteboard-snapshot"
+description = "Denies the get_whiteboard_snapshot command without any pre-configured scope."
+commands.deny = ["get_whiteboard_snapshot"]

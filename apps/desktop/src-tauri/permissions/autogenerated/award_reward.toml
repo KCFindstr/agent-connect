@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-award-reward"
+description = "Enables the award_reward command without any pre-configured scope."
+commands.allow = ["award_reward"]
+
+[[permission]]
+identifier = "deny-award-reward"
+description = "Denies the award_reward command without any pre-configured scope."
+commands.deny = ["award_reward"]

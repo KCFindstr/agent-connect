@@ -36,12 +36,21 @@ enum TopCommand {
         #[command(subcommand)]
         action: cli_commands::StatsAction,
     },
+    /// Run the Agent Connect core daemon in the foreground.
+    Daemon {
+        #[command(subcommand)]
+        action: cli_commands::DaemonAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum McpAction {
     /// Run the uniform stdio MCP server shim over private local IPC.
-    Serve,
+    Serve {
+        /// Optional expected seat ID verified against the daemon's authenticated MCP session (P0-08).
+        #[arg(long)]
+        seat_id: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -49,11 +58,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         TopCommand::Mcp {
-            action: McpAction::Serve,
-        } => mcp_shim::run_stdio_mcp_shim().await?,
+            action: McpAction::Serve { seat_id },
+        } => mcp_shim::run_stdio_mcp_shim(seat_id).await?,
         TopCommand::World { action } => cli_commands::handle_world(action).await?,
         TopCommand::Board { action } => cli_commands::handle_board(action).await?,
         TopCommand::Stats { action } => cli_commands::handle_stats(action).await?,
+        TopCommand::Daemon { action } => cli_commands::handle_daemon(action).await?,
     }
     Ok(())
 }

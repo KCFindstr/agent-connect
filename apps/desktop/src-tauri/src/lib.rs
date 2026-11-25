@@ -3,17 +3,38 @@ mod preview;
 mod tray;
 
 use agc_daemon::{DaemonConfig, DaemonHandle};
-use tauri::WindowEvent;
+use tauri::{Emitter, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let daemon = tauri::async_runtime::block_on(DaemonHandle::bootstrap(DaemonConfig::default()))
-        .expect("failed to bootstrap agc-daemon");
+    // Bootstrap SQLite, OS-hardened Local IPC listener, and supervised durable dispatch worker
+    // strictly INSIDE Tauri's Tokio runtime so PollEvented registration never panics (P0-11, P1-17).
+    let daemon = tauri::async_runtime::block_on(async {
+        let daemon = DaemonHandle::bootstrap(DaemonConfig::default()).await?;
+        let ipc_task = daemon.start_local_ipc_server()?;
+        daemon.track_background_task(ipc_task).await;
+        if let Some(comp_task) = daemon.start_companion_server().await? {
+            daemon.track_background_task(comp_task).await;
+        }
+        daemon.start_dispatch_worker().await;
+        Ok::<DaemonHandle, agc_core::error::CoreError>(daemon)
+    })
+    .expect("failed to bootstrap agc-daemon and local IPC server");
 
+    let daemon_for_events = daemon.clone();
     tauri::Builder::default()
         .manage(daemon)
-        .setup(|app| {
+        .setup(move |app| {
             tray::setup_tray(app.handle())?;
+
+            // Stream live daemon events to the privileged `main` window as `agc://event`.
+            let app_handle = app.handle().clone();
+            let mut events_rx = daemon_for_events.subscribe_events();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(event) = events_rx.recv().await {
+                    let _ = app_handle.emit_to("main", "agc://event", &event);
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -36,6 +57,19 @@ pub fn run() {
             ipc_commands::decide_approval,
             ipc_commands::set_seat_approval_mode,
             ipc_commands::set_pod_collaboration_mode,
+            ipc_commands::get_whiteboard_snapshot,
+            ipc_commands::post_whiteboard_message,
+            ipc_commands::create_whiteboard_task,
+            ipc_commands::transition_whiteboard_task,
+            ipc_commands::award_reward,
+            ipc_commands::get_four_ledgers,
+            ipc_commands::apply_build_edit,
+            ipc_commands::undo_build_edit,
+            ipc_commands::get_settings,
+            ipc_commands::update_settings,
+            ipc_commands::set_companion_passphrase,
+            ipc_commands::create_pairing_challenge,
+            ipc_commands::interrupt_turn,
             preview::open_preview_webview,
             preview::close_preview_webview,
         ])

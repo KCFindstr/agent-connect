@@ -3,20 +3,35 @@ name = "agc-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure-Rust core daemon: unified scheduler, SQLite WAL owner, private local IPC, Worktree manager, and axum Companion server."
+description = "Pure-Rust core daemon: unified scheduler, SQLite WAL owner, private local IPC, MCP ToolHandler, Worktree manager, and Companion v1.0 server."
 
 [dependencies]
-agc-core.workspace = true
+agc-core = { workspace = true, features = ["sqlite"] }
 agc-drivers.workspace = true
+argon2.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+hmac.workspace = true
+keyring.workspace = true
+rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

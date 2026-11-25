@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use agc_core::causal::DebouncePolicy;
@@ -7,7 +8,11 @@ use serde::{Deserialize, Serialize};
 
 /// Private local IPC transport endpoint (zero loopback TCP for core MCP, §6.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum IpcEndpoint {
     /// Windows Named Pipe created with explicit current-user-SID DACL &
     /// `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS`.
@@ -47,18 +52,29 @@ impl IpcEndpoint {
 pub struct DaemonConfig {
     /// Absolute base application directory (`~/.agent-connect/`).
     pub data_dir: PathBuf,
-    /// Absolute path to single authoritative SQLite WAL database (or `:memory:` in tests).
+    /// Absolute path to single authoritative SQLite WAL database.
     pub database_path: PathBuf,
-    /// In-memory SQLite mode strictly for automated M0 tests.
+    /// In-memory SQLite mode strictly for automated M0/unit tests.
     pub in_memory_db: bool,
+    /// Seed welcoming starter Guildhouse campus when database is empty.
+    pub seed_starter_campus: bool,
     /// Absolute out-of-repo managed worktrees root (`~/.agent-connect/worktrees/`).
     pub worktrees_dir: PathBuf,
+    /// Absolute content-addressed artifact blobs root (`~/.agent-connect/blobs/`).
+    pub blobs_dir: PathBuf,
     /// Private local IPC endpoint for `agc mcp serve` and `agc` CLI.
     pub ipc_endpoint: IpcEndpoint,
     /// Wake coalescing policy for cross-seat `@mentions`.
     pub debounce: DebouncePolicy,
     /// Dedicated Remote Companion server configuration (disabled by default).
     pub companion: CompanionAuthConfig,
+    /// Strictly opt-in loopback-only dev HTTP bind (`127.0.0.1:41731` for Vite dev testing).
+    /// Non-loopback binds are REFUSED in code.
+    pub dev_http_addr: Option<SocketAddr>,
+    /// Optional built frontend static directory (`apps/web/dist`) served by Companion/dev server.
+    pub static_web_dir: Option<PathBuf>,
+    /// Optional asset pack static directory (`assets/pack-default`) served at `/assets/pack-default`.
+    pub static_assets_dir: Option<PathBuf>,
 }
 
 /// Explicit public projection of daemon config sent to Desktop UI (P2-2).
@@ -74,7 +90,7 @@ pub struct DaemonConfigSummary {
 }
 
 impl DaemonConfig {
-    /// Validates that managed directories are absolute paths (never relative `.agent-connect`, P1-9).
+    /// Validates that managed directories are absolute paths & dev HTTP is strictly loopback.
     pub fn validate(&self) -> CoreResult<()> {
         if !self.data_dir.is_absolute() {
             return Err(CoreError::rejected(
@@ -88,11 +104,25 @@ impl DaemonConfig {
                 "daemon worktrees_dir must be an absolute path",
             ));
         }
+        if !self.blobs_dir.is_absolute() {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "daemon blobs_dir must be an absolute path",
+            ));
+        }
         if !self.in_memory_db && !self.database_path.is_absolute() {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
                 "daemon database_path must be an absolute path",
             ));
+        }
+        if let Some(addr) = self.dev_http_addr {
+            if !addr.ip().is_loopback() {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!("--dev-http strictly requires a loopback address (got {addr})"),
+                ));
+            }
         }
         Ok(())
     }
@@ -115,10 +145,15 @@ impl DaemonConfig {
             data_dir: base.clone(),
             database_path: base.join("guild.sqlite"),
             in_memory_db: true,
+            seed_starter_campus: false,
             worktrees_dir: base.join("worktrees"),
+            blobs_dir: base.join("blobs"),
             ipc_endpoint: IpcEndpoint::default_for_platform(&base),
             debounce: DebouncePolicy::default(),
             companion: CompanionAuthConfig::default(),
+            dev_http_addr: None,
+            static_web_dir: None,
+            static_assets_dir: None,
         }
     }
 }
@@ -128,15 +163,21 @@ impl Default for DaemonConfig {
         let data_dir = default_absolute_data_dir();
         let database_path = data_dir.join("guild.sqlite");
         let worktrees_dir = data_dir.join("worktrees");
+        let blobs_dir = data_dir.join("blobs");
         let ipc_endpoint = IpcEndpoint::default_for_platform(&data_dir);
         Self {
             data_dir,
             database_path,
             in_memory_db: false,
+            seed_starter_campus: true,
             worktrees_dir,
+            blobs_dir,
             ipc_endpoint,
             debounce: DebouncePolicy::default(),
             companion: CompanionAuthConfig::default(),
+            dev_http_addr: None,
+            static_web_dir: None,
+            static_assets_dir: None,
         }
     }
 }

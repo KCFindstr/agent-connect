@@ -43,7 +43,11 @@ pub type CatalogRevision = i64;
 
 /// Losslessly tagged vendor native request ID (preserves Codex int vs string JSON-RPC IDs, P0-3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum NativeRequestId {
     Int { value: i64 },
     Str { value: String },

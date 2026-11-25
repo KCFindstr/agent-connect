@@ -26,8 +26,16 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 let app_handle = app.clone();
                 let daemon = app.state::<DaemonHandle>().inner().clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = daemon.graceful_shutdown().await;
-                    app_handle.exit(0);
+                    let exit_code = match daemon.graceful_shutdown().await {
+                        Ok(()) => 0,
+                        Err(err) => {
+                            eprintln!(
+                                "agc-desktop graceful_shutdown failed during tray quit: {err}"
+                            );
+                            1
+                        }
+                    };
+                    app_handle.exit(exit_code);
                 });
             }
             _ => {}

@@ -112,7 +112,11 @@ pub enum SubagentAction {
 
 /// Typed native child handle preserving harness-specific addressing (P1-3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ChildAddressHandle {
     CodexThread { thread_id: String },
     ClaudeTeammate { teammate_id: String },
@@ -123,7 +127,11 @@ pub enum ChildAddressHandle {
 
 /// Typed dispatch target for human prompts, Project-Talk, and subagent controls (P1-3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum DispatchTarget {
     Seat {
         seat_id: SeatId,

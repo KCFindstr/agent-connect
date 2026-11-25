@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-pairing-challenge"
+description = "Enables the create_pairing_challenge command without any pre-configured scope."
+commands.allow = ["create_pairing_challenge"]
+
+[[permission]]
+identifier = "deny-create-pairing-challenge"
+description = "Denies the create_pairing_challenge command without any pre-configured scope."
+commands.deny = ["create_pairing_challenge"]

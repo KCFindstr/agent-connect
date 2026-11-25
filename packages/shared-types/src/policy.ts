@@ -16,6 +16,7 @@ import type {
 import type {
   ApprovalChoice,
   ApprovalRiskClass,
+  PendingRequestPayload,
   PendingRequestResolution,
 } from "./runtime";
 
@@ -78,7 +79,7 @@ export interface StandingGrant {
   revokedAt: IsoTimestamp | null;
 }
 
-/** Authorized full-action view returned to Companion before Approve activates (P1-12). */
+/** Authorized full-action view returned to Companion before Approve activates (P1-12, FE-P0-06). */
 export interface ApprovalFullPayloadView {
   approvalId: ApprovalId;
   seatId: SeatId;
@@ -92,6 +93,10 @@ export interface ApprovalFullPayloadView {
   riskClass: ApprovalRiskClass;
   expiresAt: IsoTimestamp;
   remoteChallengeToken: string;
+  /** Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06). */
+  allowedChoices?: ApprovalChoice[];
+  /** Tagged request variant (ToolApproval with vendor choiceIds or UserInputQuestions with isSecret, FE-P0-06). */
+  payload?: PendingRequestPayload;
 }
 
 /**

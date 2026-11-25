@@ -102,8 +102,12 @@ impl UnifiedScheduler {
     }
 
     /// Atomically pops the next highest-priority item: HumanDirect > HumanProjectTalk > AgentWake.
+    /// Returns `None` once shutdown draining has started (P1-17).
     pub async fn pop_next(&self) -> Option<ScheduledItem> {
         let mut inner = self.inner.lock().await;
+        if inner.draining {
+            return None;
+        }
         if let Some(item) = inner.human_direct.pop_front() {
             return Some(item);
         }

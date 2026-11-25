@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-apply-build-edit"
+description = "Enables the apply_build_edit command without any pre-configured scope."
+commands.allow = ["apply_build_edit"]
+
+[[permission]]
+identifier = "deny-apply-build-edit"
+description = "Denies the apply_build_edit command without any pre-configured scope."
+commands.deny = ["apply_build_edit"]

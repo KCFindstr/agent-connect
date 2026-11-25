@@ -4,6 +4,7 @@
 -- Canonical ordering: integer UTC epoch milliseconds (`*_ms`) back all ORDER BY / MAX / expiry queries.
 
 PRAGMA foreign_keys = ON;
+PRAGMA recursive_triggers = ON;
 
 CREATE TABLE IF NOT EXISTS daemon_meta (
     key TEXT PRIMARY KEY NOT NULL,
@@ -95,7 +96,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_lead_per_family_project
     ON seat_instances (project_id, canonical_model_family)
     WHERE seat_role = 'lead' AND lifecycle_state = 'active';
 
--- Enforce worker opt-in and max 3 active seats per family per project (P1-10)
+-- Enforce worker opt-in and max 3 active seats per family per project on INSERT and UPDATE (P1-10, F11)
 CREATE TRIGGER IF NOT EXISTS trg_seat_worker_opt_in_and_cap
 BEFORE INSERT ON seat_instances
 WHEN NEW.lifecycle_state = 'active'
@@ -112,6 +113,28 @@ BEGIN
             WHERE project_id = NEW.project_id
               AND canonical_model_family = NEW.canonical_model_family
               AND lifecycle_state = 'active'
+        ) >= 3
+        THEN RAISE(ABORT, 'maximum 3 active seats per model family per project exceeded')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_seat_worker_opt_in_and_cap_update
+BEFORE UPDATE OF project_id, canonical_model_family, seat_role, lifecycle_state ON seat_instances
+WHEN NEW.lifecycle_state = 'active'
+BEGIN
+    SELECT CASE
+        WHEN NEW.seat_role = 'worker' AND (
+            SELECT allow_multiple_seats_per_family FROM projects WHERE id = NEW.project_id
+        ) = 0
+        THEN RAISE(ABORT, 'worker seats require project allow_multiple_seats_per_family = 1')
+    END;
+    SELECT CASE
+        WHEN (
+            SELECT COUNT(*) FROM seat_instances
+            WHERE project_id = NEW.project_id
+              AND canonical_model_family = NEW.canonical_model_family
+              AND lifecycle_state = 'active'
+              AND seat_id != NEW.seat_id
         ) >= 3
         THEN RAISE(ABORT, 'maximum 3 active seats per model family per project exceeded')
     END;
@@ -174,14 +197,26 @@ CREATE TABLE IF NOT EXISTS worktree_bindings (
     released_at TEXT
 );
 
--- Enforce §5.1 / P0-2 invariant: writer lease cannot clear holder while process tree is not verified dead
+-- Enforce §5.1 / B2 invariant: writer lease cannot clear, reassign, or delete holder
+-- until OLD.process_tree_verified_dead = 1 (two-step verified termination before release).
 CREATE TRIGGER IF NOT EXISTS trg_worktree_lease_release_guard
 BEFORE UPDATE OF lease_holder_connection_id, released_at ON worktree_bindings
 WHEN OLD.lease_holder_connection_id IS NOT NULL
-  AND NEW.lease_holder_connection_id IS NULL
-  AND NEW.process_tree_verified_dead = 0
+  AND (
+      NEW.lease_holder_connection_id IS NULL
+      OR NEW.lease_holder_connection_id != OLD.lease_holder_connection_id
+  )
+  AND OLD.process_tree_verified_dead = 0
 BEGIN
-    SELECT RAISE(ABORT, 'cannot release worktree writer lease before OS-verified process tree termination');
+    SELECT RAISE(ABORT, 'cannot release or reassign worktree writer lease before OS-verified process tree termination');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_worktree_lease_delete_guard
+BEFORE DELETE ON worktree_bindings
+WHEN OLD.lease_holder_connection_id IS NOT NULL
+  AND OLD.process_tree_verified_dead = 0
+BEGIN
+    SELECT RAISE(ABORT, 'cannot delete active worktree writer lease before OS-verified process tree termination');
 END;
 
 -- 3. Causal Roots, Event Log, Operations, Approvals, Messages, Outbox & Command Cache
@@ -245,10 +280,11 @@ CREATE TABLE IF NOT EXISTS operations (
     UNIQUE (principal_id, client_request_id)
 );
 
--- Enforce P0-2 invariant: at most 1 live Guild operation slot per (seat_id, target_thread_key)
+-- Enforce B2 invariant: multiple prompts may be 'queued', while at most 1 active execution
+-- or indeterminate hold may own a (seat_id, target_thread_key) operation slot at once.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_live_operation_per_seat_thread
     ON operations (seat_id, target_thread_key)
-    WHERE state IN ('queued', 'dispatching', 'accepted', 'cancelling', 'indeterminate');
+    WHERE state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate');
 
 -- Index for startup crash/sleep reconciliation (P1-10)
 CREATE INDEX IF NOT EXISTS idx_operations_reconcile ON operations (daemon_epoch, state);
@@ -423,7 +459,7 @@ CREATE TABLE IF NOT EXISTS whiteboard_artifacts (
     source_commit_sha TEXT,
     source_rel_path TEXT NOT NULL,
     blob_path TEXT NOT NULL,
-    pinned_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
+    pinned_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE RESTRICT,
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     CHECK (
@@ -433,11 +469,17 @@ CREATE TABLE IF NOT EXISTS whiteboard_artifacts (
     )
 );
 
--- Enforce immutability of pinned artifact content & provenance (P1-9)
+-- Enforce immutability of pinned artifact content & provenance (P1-9, F10)
 CREATE TRIGGER IF NOT EXISTS trg_whiteboard_artifacts_immutable
 BEFORE UPDATE ON whiteboard_artifacts
 BEGIN
     SELECT RAISE(ABORT, 'whiteboard_artifacts rows are content-addressed and immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_whiteboard_artifacts_no_delete
+BEFORE DELETE ON whiteboard_artifacts
+BEGIN
+    SELECT RAISE(ABORT, 'whiteboard_artifacts rows are immutable and cannot be replaced or deleted');
 END;
 
 CREATE TABLE IF NOT EXISTS cross_project_grants (

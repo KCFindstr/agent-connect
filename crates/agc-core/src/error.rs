@@ -80,13 +80,13 @@ impl CoreError {
                 code: RejectionCode::NotFound,
                 message: message.clone(),
             },
-            Self::Storage(message) => CoreRejection {
+            Self::Storage(_) => CoreRejection {
                 code: RejectionCode::ServiceUnavailable,
-                message: message.clone(),
+                message: "internal storage error".to_string(),
             },
-            Self::Serialization(err) => CoreRejection {
+            Self::Serialization(_) => CoreRejection {
                 code: RejectionCode::InvalidInput,
-                message: err.to_string(),
+                message: "invalid request payload".to_string(),
             },
         }
     }

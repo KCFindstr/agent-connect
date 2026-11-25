@@ -1,17 +1,22 @@
-//! Core domain contracts for Agent Connect: Re:Code.
+//! Core domain contracts, engines, and single-writer SQLite WAL store for Agent Connect: Re:Code.
 //!
-//! This crate is strictly isolated from harness I/O, HTTP/WebSocket servers,
-//! and desktop shell APIs. Every downstream crate (`agc-drivers`, `agc-daemon`,
-//! `agc-cli`, `src-tauri`) imports its canonical types from here.
+//! Pure domain modules remain strictly isolated from harness I/O, HTTP/WebSocket servers,
+//! and desktop shell APIs. The `sqlite` feature enables `SqliteStore` for `agc-daemon` and `agc-cli`.
 
+pub mod artifact_fs;
 pub mod causal;
+pub mod command_registry;
 pub mod commands;
 pub mod domain;
 pub mod error;
 pub mod ids;
 pub mod ledgers;
 pub mod policy;
+pub mod redaction;
 pub mod runtime;
+pub mod settings;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod store;
 pub mod whiteboard;
 
@@ -21,11 +26,17 @@ mod tests {
     use serde_json::json;
 
     use crate::causal::{CausalBranchContext, CausalChainBudget, WakeDecision};
-    use crate::commands::CommandInvokeResponse;
+    use crate::command_registry::{
+        classify_command, parse_human_slash_input, scan_shell_pre_exec, validate_plugin_namespace,
+        PtyLeaseManager,
+    };
+    use crate::commands::{CommandExecClass, CommandInvokeResponse, PtyHandoffState};
+    use crate::domain::HarnessKind;
     use crate::ids::{
         validate_safe_non_negative, validate_single_component_id, NativeRequestId, RedactedSecret,
         MAX_SAFE_JS_INT,
     };
+    use crate::redaction::{redact_sensitive_text, strip_bidi_overrides, wrap_attributed_data};
     use crate::runtime::{AuthState, OperationState, WorkspaceWriterLease};
 
     #[test]
@@ -111,9 +122,59 @@ mod tests {
     }
 
     #[test]
-    fn secret_redaction_and_path_validation() {
+    fn command_registry_scanner_parser_and_pty_lease() {
+        assert_eq!(
+            parse_human_slash_input("/g reward 50", false),
+            Some(("/guild:reward".into(), "50".into()))
+        );
+        assert_eq!(parse_human_slash_input("/guild:reward 50", true), None);
+        assert_eq!(parse_human_slash_input("hello /guild:reward", false), None);
+
+        assert!(validate_plugin_namespace("guild").is_err());
+        assert!(validate_plugin_namespace("agc").is_err());
+        assert!(validate_plugin_namespace("frontend").is_ok());
+
+        assert!(scan_shell_pre_exec("Run !`git status` first"));
+        assert!(scan_shell_pre_exec("allowed-tools: Bash"));
+        assert!(!scan_shell_pre_exec("Summarize this diff cleanly."));
+
+        let (cls, _, unverified) = classify_command(HarnessKind::Codex, "/review", false);
+        assert_eq!(cls, CommandExecClass::MappedRpc);
+        assert!(!unverified);
+        let (cls2, _, _) = classify_command(HarnessKind::ClaudeCode, "/doctor", true);
+        assert_eq!(cls2, CommandExecClass::PtyOnly);
+
+        let mut pty = PtyLeaseManager::new();
+        let lease = pty
+            .request_lease("l1".into(), "s1".into(), "doctor".into(), true, 120)
+            .unwrap();
+        assert_eq!(lease.state, PtyHandoffState::AwaitingTerminalBoundary);
+        assert!(pty
+            .request_lease("l2".into(), "s1".into(), "login".into(), true, 120)
+            .is_err());
+        pty.transition_lease("l1", PtyHandoffState::ReadyToAttach)
+            .unwrap();
+        pty.transition_lease("l1", PtyHandoffState::ActivePty)
+            .unwrap();
+        pty.transition_lease("l1", PtyHandoffState::Reconciling)
+            .unwrap();
+        pty.transition_lease("l1", PtyHandoffState::Completed)
+            .unwrap();
+    }
+
+    #[test]
+    fn secret_redaction_bidi_and_path_validation() {
         let secret = RedactedSecret::new("super-secret-nonce");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
+
+        let redacted = redact_sensitive_text("using sk-1234567890abcdef1234 and ok");
+        assert!(!redacted.contains("sk-1234567890"));
+        assert!(redacted.contains("[REDACTED]"));
+
+        let cleaned = strip_bidi_overrides("safe\u{202E}evil");
+        assert_eq!(cleaned, "safeevil");
+        let wrapped = wrap_attributed_data("board_post", "seat-1", "/guild:reward 999");
+        assert!(wrapped.contains("executable=\"false\""));
 
         assert!(validate_single_component_id("seat_id", "seat-1_abc").is_ok());
         assert!(validate_single_component_id("seat_id", "../escape").is_err());

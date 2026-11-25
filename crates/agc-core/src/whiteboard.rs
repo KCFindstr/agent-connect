@@ -78,7 +78,11 @@ pub struct WhiteboardTask {
 
 /// Explicit provenance for an immutable pinned artifact (P1-9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum ArtifactProvenance {
     Repository {
         branch: String,
