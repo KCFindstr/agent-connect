@@ -4058,6 +4058,7 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
                 max_turns_per_hour: Some(Some(40)),
                 max_tokens_per_hour: Some(Some(250_000)),
                 max_spend_usd_per_day: Some(Some(15.5)),
+                expected_daemon_epoch: None,
             },
         )
         .await
@@ -12492,5 +12493,915 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
         daemon.graceful_shutdown().await.unwrap();
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Companion contract sync (P1 #4 + P2 #9):
+/// - `GET /api/v1/snapshot` returns authoritative `allowMultipleSeatsPerFamily`,
+///   `maxTurnsPerHour`, `maxTokensPerHour`, `maxSpendUsdPerDay`, and scope-filtered `rugBounds`
+///   for authorized projects, omits out-of-scope projects/carpets, and omits `repoPath`.
+/// - `POST /api/v1/projects/:projectId` echoes updated & explicitly cleared (`null`) caps,
+///   `allowMultipleSeatsPerFamily`, and `rugBounds` in 100% agreement with `GET /api/v1/snapshot`,
+///   while still omitting `repoPath`.
+#[tokio::test]
+async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
+    use acr_core::domain::{ProjectPod, ProjectRugBounds, UpdateProjectRequest};
+    use acr_core::store::CompanionProjectSummary;
+
+    let dir = unique_temp_dir("companion-contract-sync");
+    let starter_repo = dir.join("starter-secret-repo");
+    let secret_repo = dir.join("out-of-scope-secret-repo");
+    std::fs::create_dir_all(&starter_repo).unwrap();
+    std::fs::create_dir_all(&secret_repo).unwrap();
+
+    let origin = "https://companion.guild.ts.net";
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.data_dir = dir.clone();
+    cfg.seed_starter_campus = true;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+    cfg.companion.allowed_origin = Some(origin.into());
+    cfg.companion.require_step_up_for_high_risk = true;
+
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let mut settings = daemon.get_settings().await.unwrap();
+    settings.remote_approval_policy = RemoteApprovalPolicy::ReadAndStopOnly;
+    daemon.update_settings(&settings).await.unwrap();
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+
+    // Configure starter project with local host repoPath, multi-seat, and all 3 budget caps.
+    daemon
+        .update_project(
+            &Principal::Desktop,
+            UpdateProjectRequest {
+                project_id: "proj-starter-guild".into(),
+                repo_path: Some(Some(starter_repo.to_string_lossy().to_string())),
+                allow_multiple_seats_per_family: Some(true),
+                max_turns_per_hour: Some(Some(25)),
+                max_tokens_per_hour: Some(Some(150_000)),
+                max_spend_usd_per_day: Some(Some(12.75)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Create an out-of-scope project with its own repoPath, caps, and quarter-turn rotated carpet (rot=1).
+    daemon
+        .store()
+        .create_project(&ProjectPod {
+            id: "proj-secret-scope".into(),
+            name: "Secret Out-Of-Scope Pod".into(),
+            repo_path: Some(secret_repo.to_string_lossy().to_string()),
+            repo_trust_hash: Some("secret-trust-hash".into()),
+            accent_color: "#DC2626".into(),
+            shape_glyph: "■".into(),
+            collaboration_mode: CollaborationMode::NativeTeam,
+            allow_multiple_seats_per_family: true,
+            coordinator_seat_id: None,
+            whiteboard_object_id: None,
+            policy_revision: 1,
+            orphaned_at: None,
+            created_at: Utc::now(),
+            max_turns_per_hour: Some(99),
+            max_tokens_per_hour: Some(999_000),
+            max_spend_usd_per_day: Some(88.5),
+        })
+        .await
+        .unwrap();
+    let mut secret_rug_meta = Map::new();
+    secret_rug_meta.insert("w".into(), json!(5));
+    secret_rug_meta.insert("h".into(), json!(3));
+    daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject {
+            object: TownObject {
+                id: "obj-rug-secret-scope".into(),
+                kind: StationKind::RugPod,
+                asset_id: "rug_pod".into(),
+                gx: 10,
+                gz: 12,
+                rot: 1, // Quarter-turn SW swaps w=5, h=3 -> w=3, h=5
+                project_id: Some("proj-secret-scope".into()),
+                metadata: secret_rug_meta,
+            },
+        })
+        .await
+        .unwrap();
+
+    // Create a third project with a coding_desk (non-rug object) and NO rug_pod + uncapped nulls.
+    daemon
+        .store()
+        .create_project(&ProjectPod {
+            id: "proj-no-carpet".into(),
+            name: "No Carpet Pod".into(),
+            repo_path: None,
+            repo_trust_hash: None,
+            accent_color: "#0EA5E9".into(),
+            shape_glyph: "▲".into(),
+            collaboration_mode: CollaborationMode::GuildSwarm,
+            allow_multiple_seats_per_family: false,
+            coordinator_seat_id: None,
+            whiteboard_object_id: None,
+            policy_revision: 1,
+            orphaned_at: None,
+            created_at: Utc::now(),
+            max_turns_per_hour: None,
+            max_tokens_per_hour: None,
+            max_spend_usd_per_day: None,
+        })
+        .await
+        .unwrap();
+    daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject {
+            object: TownObject {
+                id: "obj-desk-no-carpet".into(),
+                kind: StationKind::CodingDesk,
+                asset_id: "coding_desk".into(),
+                gx: 14,
+                gz: 14,
+                rot: 0,
+                project_id: Some("proj-no-carpet".into()),
+                metadata: Map::new(),
+            },
+        })
+        .await
+        .unwrap();
+
+    // Enroll three project-scoped Companion devices.
+    daemon
+        .store()
+        .enroll_device(
+            &"dev-starter-sync".into(),
+            "StarterTablet",
+            &[
+                "companion:read".into(),
+                "companion:write".into(),
+                "project:proj-starter-guild".into(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    daemon
+        .store()
+        .enroll_device(
+            &"dev-secret-sync".into(),
+            "SecretTablet",
+            &["companion:read".into(), "project:proj-secret-scope".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    daemon
+        .store()
+        .enroll_device(
+            &"dev-nocarpet-sync".into(),
+            "NoCarpetTablet",
+            &["companion:read".into(), "project:proj-no-carpet".into()],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let sess_starter = daemon
+        .companion_auth()
+        .issue_session_for_device("dev-starter-sync")
+        .unwrap();
+    let sess_secret = daemon
+        .companion_auth()
+        .issue_session_for_device("dev-secret-sync")
+        .unwrap();
+    let sess_nocarpet = daemon
+        .companion_auth()
+        .issue_session_for_device("dev-nocarpet-sync")
+        .unwrap();
+
+    // 1. GET /api/v1/snapshot for starter-scoped device:
+    let snap_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/snapshot")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+    let snap_bytes = axum::body::to_bytes(snap_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let snap_text = String::from_utf8(snap_bytes.to_vec()).unwrap();
+    assert!(
+        !snap_text.contains("starter-secret-repo")
+            && !snap_text.contains("out-of-scope-secret-repo")
+            && !snap_text.contains("proj-secret-scope")
+            && !snap_text.contains("proj-no-carpet")
+            && !snap_text.contains("secret-trust-hash"),
+        "Companion snapshot MUST NOT leak host repo paths or out-of-scope projects/carpets"
+    );
+    let snap_json: Value = serde_json::from_str(&snap_text).unwrap();
+    let projects = snap_json["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    let p0 = projects[0].as_object().unwrap();
+    assert_eq!(p0.get("id"), Some(&json!("proj-starter-guild")));
+    assert_eq!(p0.get("allowMultipleSeatsPerFamily"), Some(&json!(true)));
+    assert_eq!(p0.get("maxTurnsPerHour"), Some(&json!(25)));
+    assert_eq!(p0.get("maxTokensPerHour"), Some(&json!(150_000)));
+    assert_eq!(p0.get("maxSpendUsdPerDay"), Some(&json!(12.75)));
+    assert_eq!(
+        p0.get("rugBounds"),
+        Some(&json!({"gx": 2, "gz": 2, "w": 4, "h": 4}))
+    );
+    assert!(!p0.contains_key("repoPath"));
+    assert!(!p0.contains_key("repoTrustHash"));
+
+    // 2. GET /api/v1/snapshot for secret-scoped device verifies rotated rug_pod swap (w=3, h=5)
+    //    and isolates starter project/carpet out.
+    let secret_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/snapshot")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_secret.session_cookie_value),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_resp.status(), StatusCode::OK);
+    let secret_bytes = axum::body::to_bytes(secret_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let secret_json: Value = serde_json::from_slice(&secret_bytes).unwrap();
+    let secret_projects = secret_json["projects"].as_array().unwrap();
+    assert_eq!(secret_projects.len(), 1);
+    let sp0 = secret_projects[0].as_object().unwrap();
+    assert_eq!(sp0.get("id"), Some(&json!("proj-secret-scope")));
+    assert_eq!(
+        sp0.get("rugBounds"),
+        Some(&json!({"gx": 10, "gz": 12, "w": 3, "h": 5}))
+    );
+    assert!(!sp0.contains_key("repoPath"));
+
+    // 3. GET /api/v1/snapshot for no-carpet project verifies explicit JSON `null` for uncapped
+    //    budgets & missing carpet (non-rug `coding_desk` MUST NOT fabricate `rugBounds`).
+    let nocarpet_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/snapshot")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_nocarpet.session_cookie_value),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nocarpet_resp.status(), StatusCode::OK);
+    let nocarpet_bytes = axum::body::to_bytes(nocarpet_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let nocarpet_json: Value = serde_json::from_slice(&nocarpet_bytes).unwrap();
+    let nc_projects = nocarpet_json["projects"].as_array().unwrap();
+    assert_eq!(nc_projects.len(), 1);
+    let nc0 = nc_projects[0].as_object().unwrap();
+    assert_eq!(nc0.get("allowMultipleSeatsPerFamily"), Some(&json!(false)));
+    assert_eq!(nc0.get("maxTurnsPerHour"), Some(&Value::Null));
+    assert_eq!(nc0.get("maxTokensPerHour"), Some(&Value::Null));
+    assert_eq!(nc0.get("maxSpendUsdPerDay"), Some(&Value::Null));
+    assert_eq!(nc0.get("rugBounds"), Some(&Value::Null));
+    assert!(!nc0.contains_key("repoPath"));
+
+    // 4. POST /api/v1/projects/proj-starter-guild updates caps & multi-seat and echoes all fields + rugBounds.
+    let post_update = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/projects/proj-starter-guild")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(
+                    r#"{"allowMultipleSeatsPerFamily":false,"maxTurnsPerHour":42,"maxTokensPerHour":300000,"maxSpendUsdPerDay":22.5}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_update.status(), StatusCode::OK);
+    let post_update_bytes = axum::body::to_bytes(post_update.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let post_update_json: Value = serde_json::from_slice(&post_update_bytes).unwrap();
+    let pu_obj = post_update_json.as_object().unwrap();
+    assert_eq!(
+        pu_obj.get("allowMultipleSeatsPerFamily"),
+        Some(&json!(false))
+    );
+    assert_eq!(pu_obj.get("maxTurnsPerHour"), Some(&json!(42)));
+    assert_eq!(pu_obj.get("maxTokensPerHour"), Some(&json!(300_000)));
+    assert_eq!(pu_obj.get("maxSpendUsdPerDay"), Some(&json!(22.5)));
+    assert_eq!(
+        pu_obj.get("rugBounds"),
+        Some(&json!({"gx": 2, "gz": 2, "w": 4, "h": 4}))
+    );
+    assert!(!pu_obj.contains_key("repoPath"));
+    assert!(!pu_obj.contains_key("repoTrustHash"));
+
+    // 5. POST /api/v1/projects/proj-starter-guild explicitly clears caps (`null`) and re-enables multi-seat.
+    let post_clear = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/projects/proj-starter-guild")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(
+                    r#"{"allowMultipleSeatsPerFamily":true,"maxTurnsPerHour":null,"maxTokensPerHour":null,"maxSpendUsdPerDay":null}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_clear.status(), StatusCode::OK);
+    let post_clear_bytes = axum::body::to_bytes(post_clear.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let post_clear_json: Value = serde_json::from_slice(&post_clear_bytes).unwrap();
+    let pc_obj = post_clear_json.as_object().unwrap();
+    assert_eq!(
+        pc_obj.get("allowMultipleSeatsPerFamily"),
+        Some(&json!(true))
+    );
+    assert_eq!(pc_obj.get("maxTurnsPerHour"), Some(&Value::Null));
+    assert_eq!(pc_obj.get("maxTokensPerHour"), Some(&Value::Null));
+    assert_eq!(pc_obj.get("maxSpendUsdPerDay"), Some(&Value::Null));
+    assert_eq!(
+        pc_obj.get("rugBounds"),
+        Some(&json!({"gx": 2, "gz": 2, "w": 4, "h": 4}))
+    );
+    assert!(!pc_obj.contains_key("repoPath"));
+    assert!(!pc_obj.contains_key("repoTrustHash"));
+
+    // Verify POST response and subsequent GET /api/v1/snapshot deserialize identically.
+    let cleared_summary: CompanionProjectSummary = serde_json::from_value(post_clear_json).unwrap();
+    assert_eq!(
+        cleared_summary.rug_bounds,
+        Some(ProjectRugBounds {
+            gx: 2,
+            gz: 2,
+            w: 4,
+            h: 4,
+        })
+    );
+    let snap_after = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/snapshot")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_after.status(), StatusCode::OK);
+    let snap_after_bytes = axum::body::to_bytes(snap_after.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let snap_after_json: Value = serde_json::from_slice(&snap_after_bytes).unwrap();
+    assert_eq!(
+        snap_after_json.get("remoteApprovalPolicy"),
+        Some(&json!("read_and_stop_only")),
+        "scoped Companion snapshot MUST expose authoritative remoteApprovalPolicy"
+    );
+    assert_eq!(
+        snap_after_json.get("requireStepUpForHighRisk"),
+        Some(&json!(true)),
+        "scoped Companion snapshot MUST expose authoritative requireStepUpForHighRisk"
+    );
+    let snap_after_dto: acr_core::store::CompanionCampusSnapshot =
+        serde_json::from_value(snap_after_json).unwrap();
+    assert_eq!(snap_after_dto.projects, vec![cleared_summary.clone()]);
+    assert_eq!(
+        snap_after_dto.remote_approval_policy,
+        RemoteApprovalPolicy::ReadAndStopOnly
+    );
+    assert!(snap_after_dto.require_step_up_for_high_risk);
+
+    // 6. R2 P1 #3: Scoped device is forbidden from /api/v1/settings yet immediately observes
+    //    updated host remoteApprovalPolicy on /api/v1/snapshot.
+    let scoped_settings_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/settings")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_settings_resp.status(), StatusCode::FORBIDDEN);
+    let mut updated_settings = daemon.get_settings().await.unwrap();
+    updated_settings.remote_approval_policy = RemoteApprovalPolicy::AllowAll;
+    daemon.update_settings(&updated_settings).await.unwrap();
+    let snap_policy_updated = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/snapshot")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_policy_updated.status(), StatusCode::OK);
+    let snap_policy_bytes = axum::body::to_bytes(snap_policy_updated.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let snap_policy_dto: acr_core::store::CompanionCampusSnapshot =
+        serde_json::from_slice(&snap_policy_bytes).unwrap();
+    assert_eq!(
+        snap_policy_dto.remote_approval_policy,
+        RemoteApprovalPolicy::AllowAll
+    );
+
+    // 7. R2 P2: No-op POST /api/v1/projects/:id still atomically returns rugBounds without bumping revision.
+    let post_noop = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/projects/proj-starter-guild")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(r#"{}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_noop.status(), StatusCode::OK);
+    let post_noop_bytes = axum::body::to_bytes(post_noop.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let post_noop_dto: CompanionProjectSummary = serde_json::from_slice(&post_noop_bytes).unwrap();
+    assert_eq!(post_noop_dto, cleared_summary);
+
+    // 8. R2 P2: Pre-trim raw validation rejects trailing/leading U+2028, U+2029, and control chars.
+    for bad_name in [
+        "Guild\u{2028}",
+        "Guild\u{2029}",
+        "Guild\n",
+        "\tGuild",
+        "Gu\u{2028}ild",
+    ] {
+        let err = daemon
+            .update_project(
+                &Principal::Desktop,
+                UpdateProjectRequest {
+                    project_id: "proj-starter-guild".into(),
+                    name: Some(bad_name.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("raw control / Unicode line separator MUST be rejected before trimming");
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::InvalidInput);
+    }
+
+    // 9. R2 P2: Authoritative desktop ProjectPod emits explicit JSON `null` for uncapped budgets.
+    let desktop_pod = daemon
+        .store()
+        .get_project(&"proj-starter-guild".into())
+        .await
+        .unwrap();
+    let desktop_pod_json = serde_json::to_value(&desktop_pod).unwrap();
+    let dp_obj = desktop_pod_json.as_object().unwrap();
+    assert_eq!(dp_obj.get("maxTurnsPerHour"), Some(&Value::Null));
+    assert_eq!(dp_obj.get("maxTokensPerHour"), Some(&Value::Null));
+    assert_eq!(dp_obj.get("maxSpendUsdPerDay"), Some(&Value::Null));
+
+    // 10. R3 P1 #3: Under `AllowAll` + `requireStepUpForHighRisk: true`, remote high-risk Allow
+    //     MUST fail closed with 403 Forbidden BEFORE consuming the challenge token, while remote
+    //     medium-risk Allow, remote high-risk Deny, and Desktop high-risk Allow all succeed!
+    daemon
+        .store()
+        .record_harness_session(
+            &"conn-stepup-1".into(),
+            &"seat-claude-lead".into(),
+            HarnessKind::ClaudeCode,
+            "2.1.330",
+            "h-stepup",
+            Some("sess-stepup"),
+            &starter_repo.to_string_lossy(),
+            TrustProfile::UserTrusted,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    let high_app = make_pending_approval(
+        "app-stepup-high",
+        "conn-stepup-1",
+        "seat-claude-lead",
+        daemon.daemon_epoch(),
+        1,
+        NativeRequestId::Str {
+            value: "req-stepup-high".into(),
+        },
+        ApprovalRiskClass::High,
+        "rm -rf ./dist && deploy --prod",
+    );
+    let high_deny_app = make_pending_approval(
+        "app-stepup-high-deny",
+        "conn-stepup-1",
+        "seat-claude-lead",
+        daemon.daemon_epoch(),
+        1,
+        NativeRequestId::Str {
+            value: "req-stepup-high-deny".into(),
+        },
+        ApprovalRiskClass::High,
+        "git push --force origin main",
+    );
+    let med_app = make_pending_approval(
+        "app-stepup-med",
+        "conn-stepup-1",
+        "seat-claude-lead",
+        daemon.daemon_epoch(),
+        1,
+        NativeRequestId::Str {
+            value: "req-stepup-med".into(),
+        },
+        ApprovalRiskClass::Medium,
+        "cargo test --workspace",
+    );
+    daemon
+        .store()
+        .record_pending_approval(&high_app)
+        .await
+        .unwrap();
+    daemon
+        .store()
+        .record_pending_approval(&high_deny_app)
+        .await
+        .unwrap();
+    daemon
+        .store()
+        .record_pending_approval(&med_app)
+        .await
+        .unwrap();
+
+    // Mint server-issued challenge tokens via authorized full payload views.
+    let fetch_challenge = |approval_id: String| {
+        let router = router.clone();
+        let cookie = format!("acr_session={}", sess_starter.session_cookie_value);
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/api/v1/approvals/{approval_id}/payload"))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let view: Value = serde_json::from_slice(&bytes).unwrap();
+            view["remoteChallengeToken"].as_str().unwrap().to_string()
+        }
+    };
+    let high_token = fetch_challenge("app-stepup-high".into()).await;
+    let med_token = fetch_challenge("app-stepup-med".into()).await;
+
+    // 10a. Remote high-risk Allow under AllowAll + requireStepUpForHighRisk=true MUST fail closed (403 Forbidden).
+    let high_allow_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/approvals/app-stepup-high/decide")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(
+                    serde_json::to_string(&ApprovalDecisionRequest {
+                        approval_id: high_app.approval_id.clone(),
+                        seat_id: high_app.seat_id.clone(),
+                        connection_id: high_app.connection_id.clone(),
+                        daemon_epoch: daemon.daemon_epoch(),
+                        conn_gen: 1,
+                        choice: ApprovalChoice::AllowOnce,
+                        resolution: None,
+                        canonical_action_digest: high_app.canonical_action_digest.clone(),
+                        remote_challenge_token: Some(high_token.clone()),
+                        client_request_id: "req-stepup-high-allow-1".into(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        high_allow_resp.status(),
+        StatusCode::FORBIDDEN,
+        "remote high-risk Allow MUST fail closed under requireStepUpForHighRisk=true"
+    );
+    let high_allow_body = axum::body::to_bytes(high_allow_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let high_allow_err: Value = serde_json::from_slice(&high_allow_body).unwrap();
+    assert_eq!(high_allow_err.get("code"), Some(&json!("FORBIDDEN")));
+
+    // Challenge token MUST NOT have been consumed by the rejected step-up attempt!
+    let consumed_at: Option<i64> = sqlx::query_scalar(
+        "SELECT consumed_at_ms FROM remote_approval_challenges WHERE challenge_token = ?",
+    )
+    .bind(&high_token)
+    .fetch_one(daemon.store().pool())
+    .await
+    .unwrap();
+    assert!(
+        consumed_at.is_none(),
+        "rejected high-risk step-up attempt MUST NOT consume the single-use challenge token"
+    );
+
+    // 10b. Remote medium-risk Allow STILL succeeds under AllowAll + requireStepUpForHighRisk=true.
+    let med_allow_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/approvals/app-stepup-med/decide")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(
+                    serde_json::to_string(&ApprovalDecisionRequest {
+                        approval_id: med_app.approval_id.clone(),
+                        seat_id: med_app.seat_id.clone(),
+                        connection_id: med_app.connection_id.clone(),
+                        daemon_epoch: daemon.daemon_epoch(),
+                        conn_gen: 1,
+                        choice: ApprovalChoice::AllowOnce,
+                        resolution: None,
+                        canonical_action_digest: med_app.canonical_action_digest.clone(),
+                        remote_challenge_token: Some(med_token),
+                        client_request_id: "req-stepup-med-allow-1".into(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(med_allow_resp.status(), StatusCode::ACCEPTED);
+
+    // 10c. Remote high-risk RejectOnce STILL succeeds under requireStepUpForHighRisk=true.
+    let high_deny_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/approvals/app-stepup-high-deny/decide")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(
+                    serde_json::to_string(&ApprovalDecisionRequest {
+                        approval_id: high_deny_app.approval_id.clone(),
+                        seat_id: high_deny_app.seat_id.clone(),
+                        connection_id: high_deny_app.connection_id.clone(),
+                        daemon_epoch: daemon.daemon_epoch(),
+                        conn_gen: 1,
+                        choice: ApprovalChoice::RejectOnce,
+                        resolution: None,
+                        canonical_action_digest: high_deny_app.canonical_action_digest.clone(),
+                        remote_challenge_token: None,
+                        client_request_id: "req-stepup-high-deny-1".into(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(high_deny_resp.status(), StatusCode::ACCEPTED);
+
+    // 10c-ii. R4 P2 #1: Under `LowAndMediumOnly` + `requireStepUpForHighRisk: true`, high-risk
+    //         step-up precedence STILL returns 403 FORBIDDEN (NOT POLICY_DENIED) without burning token!
+    let mut low_med_settings = daemon.get_settings().await.unwrap();
+    low_med_settings.remote_approval_policy = RemoteApprovalPolicy::LowAndMediumOnly;
+    daemon.update_settings(&low_med_settings).await.unwrap();
+    let high_overlap_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/approvals/app-stepup-high/decide")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(
+                    serde_json::to_string(&ApprovalDecisionRequest {
+                        approval_id: high_app.approval_id.clone(),
+                        seat_id: high_app.seat_id.clone(),
+                        connection_id: high_app.connection_id.clone(),
+                        daemon_epoch: daemon.daemon_epoch(),
+                        conn_gen: 1,
+                        choice: ApprovalChoice::AllowOnce,
+                        resolution: None,
+                        canonical_action_digest: high_app.canonical_action_digest.clone(),
+                        remote_challenge_token: Some(high_token.clone()),
+                        client_request_id: "req-stepup-high-overlap-1".into(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(high_overlap_resp.status(), StatusCode::FORBIDDEN);
+    let high_overlap_body = axum::body::to_bytes(high_overlap_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let high_overlap_err: Value = serde_json::from_slice(&high_overlap_body).unwrap();
+    assert_eq!(
+        high_overlap_err.get("code"),
+        Some(&json!("FORBIDDEN")),
+        "requireStepUpForHighRisk MUST take precedence over low_and_medium_only"
+    );
+    let consumed_after_overlap: Option<i64> = sqlx::query_scalar(
+        "SELECT consumed_at_ms FROM remote_approval_challenges WHERE challenge_token = ?",
+    )
+    .bind(&high_token)
+    .fetch_one(daemon.store().pool())
+    .await
+    .unwrap();
+    assert!(consumed_after_overlap.is_none());
+
+    // 10d. Desktop high-risk Allow STILL succeeds on the unconsumed pending approval!
+    daemon
+        .decide_approval(
+            &Principal::Desktop,
+            ApprovalDecisionRequest {
+                approval_id: high_app.approval_id.clone(),
+                seat_id: high_app.seat_id.clone(),
+                connection_id: high_app.connection_id.clone(),
+                daemon_epoch: daemon.daemon_epoch(),
+                conn_gen: 1,
+                choice: ApprovalChoice::AllowOnce,
+                resolution: None,
+                canonical_action_digest: high_app.canonical_action_digest.clone(),
+                remote_challenge_token: None,
+                client_request_id: "req-stepup-desktop-allow-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 11. R4 P1 #2: `expectedDaemonEpoch` rejects stale cross-epoch writes with 409 CONFLICT
+    //     without mutating SQLite, while matching epoch succeeds cleanly!
+    let before_stale = daemon
+        .store()
+        .get_project(&"proj-starter-guild".into())
+        .await
+        .unwrap();
+    let stale_epoch = daemon.daemon_epoch() + 99;
+    let stale_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/projects/proj-starter-guild")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(format!(
+                    r#"{{"name":"Stale Epoch Write","expectedDaemonEpoch":{stale_epoch}}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+    let stale_body = axum::body::to_bytes(stale_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let stale_err: Value = serde_json::from_slice(&stale_body).unwrap();
+    assert_eq!(stale_err.get("code"), Some(&json!("CONFLICT")));
+    let after_stale = daemon
+        .store()
+        .get_project(&"proj-starter-guild".into())
+        .await
+        .unwrap();
+    assert_eq!(after_stale.name, before_stale.name);
+    assert_eq!(after_stale.policy_revision, before_stale.policy_revision);
+
+    let active_epoch = daemon.daemon_epoch();
+    let matching_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/projects/proj-starter-guild")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", sess_starter.session_cookie_value),
+                )
+                .header("x-acr-csrf", &sess_starter.csrf_token)
+                .body(Body::from(format!(
+                    r#"{{"name":"Epoch Fenced Guild","expectedDaemonEpoch":{active_epoch}}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching_resp.status(), StatusCode::OK);
+    let matching_body = axum::body::to_bytes(matching_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let matching_dto: CompanionProjectSummary = serde_json::from_slice(&matching_body).unwrap();
+    assert_eq!(matching_dto.name, "Epoch Fenced Guild");
+    assert_eq!(
+        matching_dto.policy_revision,
+        before_stale.policy_revision + 1
+    );
+
+    daemon.graceful_shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

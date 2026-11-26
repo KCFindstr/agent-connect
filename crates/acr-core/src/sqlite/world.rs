@@ -56,10 +56,19 @@ fn decode_row_rot(row: &sqlx::sqlite::SqliteRow, object_id: &str) -> CoreResult<
     decode_stored_rot(rot_i64)
 }
 
+fn is_forbidden_line_or_control_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 fn validate_project_name(name: &str) -> CoreResult<String> {
+    if name.chars().any(is_forbidden_line_or_control_char) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project name must be 1..=120 single-line non-control characters",
+        ));
+    }
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 120 || trimmed.chars().any(char::is_control)
-    {
+    if trimmed.is_empty() || trimmed.chars().count() > 120 {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
             "project name must be 1..=120 single-line non-control characters",
@@ -69,6 +78,12 @@ fn validate_project_name(name: &str) -> CoreResult<String> {
 }
 
 fn validate_accent_color(color: &str) -> CoreResult<String> {
+    if color.chars().any(is_forbidden_line_or_control_char) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project accentColor must be a hex color (#RGB, #RRGGBB, or #RRGGBBAA)",
+        ));
+    }
     let trimmed = color.trim();
     let hex_part = trimmed.strip_prefix('#').ok_or_else(|| {
         CoreError::rejected(
@@ -86,8 +101,14 @@ fn validate_accent_color(color: &str) -> CoreResult<String> {
 }
 
 fn validate_shape_glyph(glyph: &str) -> CoreResult<String> {
+    if glyph.chars().any(is_forbidden_line_or_control_char) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project shapeGlyph must be 1..=8 non-control characters",
+        ));
+    }
     let trimmed = glyph.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 8 || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() || trimmed.chars().count() > 8 {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
             "project shapeGlyph must be 1..=8 non-control characters",
@@ -129,8 +150,14 @@ fn validate_budget_limits(
 }
 
 fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
+    if raw.contains('\0') || raw.chars().any(is_forbidden_line_or_control_char) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project repoPath must be a valid single-line directory path",
+        ));
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
             "project repoPath must be a valid single-line directory path",
@@ -722,6 +749,24 @@ async fn list_tiles_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<Town
         .collect())
 }
 
+fn row_to_town_object(row: &sqlx::sqlite::SqliteRow) -> CoreResult<TownObject> {
+    let id: String = row.get("id");
+    let kind_str: String = row.get("kind");
+    let rot = decode_row_rot(row, &id)?;
+    let meta_raw: String = row.get("metadata_json");
+    let metadata: Map<String, Value> = serde_json::from_str(&meta_raw)?;
+    Ok(TownObject {
+        id,
+        kind: parse_enum(&kind_str)?,
+        asset_id: row.get("asset_id"),
+        gx: row.get("gx"),
+        gz: row.get("gz"),
+        rot,
+        project_id: row.get("project_id"),
+        metadata,
+    })
+}
+
 async fn list_objects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<TownObject>> {
     let rows = sqlx::query(
         "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json FROM town_objects ORDER BY id",
@@ -730,25 +775,49 @@ async fn list_objects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<To
     .await
     .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id: String = row.get("id");
-        let kind_str: String = row.get("kind");
-        let rot = decode_row_rot(&row, &id)?;
-        let meta_raw: String = row.get("metadata_json");
-        let metadata: Map<String, Value> = serde_json::from_str(&meta_raw)?;
-        out.push(TownObject {
-            id,
-            kind: parse_enum(&kind_str)?,
-            asset_id: row.get("asset_id"),
-            gx: row.get("gx"),
-            gz: row.get("gz"),
-            rot,
-            project_id: row.get("project_id"),
-            metadata,
-        });
+    rows.iter().map(row_to_town_object).collect()
+}
+
+/// Loads scope-filtered `ProjectRugBounds` strictly from `town_objects` where `kind = 'rug_pod'`
+/// and `project_id IN (project_ids)`, preserving the exact `ORDER BY id ASC` + `extract_rug_bounds`
+/// rule used by `assemble_project_workspace_summaries` (P2 #9). Never queries out-of-scope projects
+/// or non-rug objects.
+async fn load_project_rug_bounds_tx(
+    conn: &mut sqlx::SqliteConnection,
+    project_ids: &[&str],
+) -> CoreResult<HashMap<ProjectId, ProjectRugBounds>> {
+    let mut bounds = HashMap::new();
+    if project_ids.is_empty() {
+        return Ok(bounds);
     }
-    Ok(out)
+    for chunk in project_ids.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json
+             FROM town_objects
+             WHERE kind = 'rug_pod' AND project_id IN (",
+        );
+        {
+            let mut separated = qb.separated(", ");
+            for pid in chunk {
+                separated.push_bind(*pid);
+            }
+        }
+        qb.push(") ORDER BY id ASC");
+        let rows = qb
+            .build()
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        for row in rows {
+            let obj = row_to_town_object(&row)?;
+            if let Some(pid) = obj.project_id.clone() {
+                bounds
+                    .entry(pid)
+                    .or_insert_with(|| extract_rug_bounds(&obj));
+            }
+        }
+    }
+    Ok(bounds)
 }
 
 async fn collect_workspace_counters_tx(
@@ -1088,13 +1157,14 @@ impl SqliteStore {
     /// Atomically updates Project Pod metadata, collaboration mode, multi-seat toggle, and budget
     /// limits inside ONE write transaction, enforcing live Companion project-admin authority,
     /// blocking remote `repoPath` edits, gating local `repoPath` rebinds on idle sessions/leases,
-    /// invalidating stale worktrees & trust hash, and preserving `policy_revision` on no-ops
-    /// (P0-07, P1-13, Sol #5/#6/#13). Returns `(updated_project, repo_path_changed)`.
+    /// invalidating stale worktrees & trust hash, preserving `policy_revision` on no-ops, and
+    /// reading the project's `rug_bounds` in the same transaction before commit
+    /// (P0-07, P1-13, Sol #5/#6/#13, R2 P2). Returns `(updated_project, repo_path_changed, rug_bounds)`.
     pub async fn update_project(
         &self,
         principal: &Principal,
         req: &UpdateProjectRequest,
-    ) -> CoreResult<(ProjectPod, bool)> {
+    ) -> CoreResult<(ProjectPod, bool, Option<ProjectRugBounds>)> {
         if principal.is_remote() && req.repo_path.is_some() {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
@@ -1121,6 +1191,12 @@ impl SqliteStore {
 
         let validated_repo_update: Option<Option<String>> = match &req.repo_path {
             Some(Some(raw)) => {
+                if raw.contains('\0') || raw.chars().any(is_forbidden_line_or_control_char) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "project repoPath must be a valid single-line directory path",
+                    ));
+                }
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     Some(None)
@@ -1139,6 +1215,18 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         super::devices::verify_remote_project_admin_tx(&mut tx, principal, &req.project_id).await?;
+
+        if let Some(expected_epoch) = req.expected_daemon_epoch {
+            if expected_epoch != self.daemon_epoch {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    format!(
+                        "stale project update: expected daemonEpoch {expected_epoch}, active epoch is {}",
+                        self.daemon_epoch
+                    ),
+                ));
+            }
+        }
 
         let existing_row = sqlx::query(
             "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
@@ -1260,10 +1348,13 @@ impl SqliteStore {
         };
 
         if !any_field_changed {
+            let rug_bounds = load_project_rug_bounds_tx(&mut *tx, &[req.project_id.as_str()])
+                .await?
+                .remove(&req.project_id);
             tx.commit()
                 .await
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
-            return Ok((existing, false));
+            return Ok((existing, false, rug_bounds));
         }
 
         sqlx::query(
@@ -1305,11 +1396,14 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         let updated = row_to_project(&updated_row)?;
+        let rug_bounds = load_project_rug_bounds_tx(&mut *tx, &[req.project_id.as_str()])
+            .await?
+            .remove(&req.project_id);
 
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok((updated, repo_path_changed))
+        Ok((updated, repo_path_changed, rug_bounds))
     }
 
     /// Computes first-class Project Carpet workspace projections for every Project Pod from one
@@ -1942,14 +2036,34 @@ impl SqliteStore {
     }
 
     /// Resource-scoped Companion snapshot filtering seats FIRST, then projects (so seat-only
-    /// grants NEVER see unrelated projects), and pending approvals (P0-07).
+    /// grants NEVER see unrelated projects), scope-filtered `rug_pod` bounds, pending approvals,
+    /// and the authoritative `remote_approval_policy` inside one consistent read tx (P0-07, P1 #4, P2 #9, R2 P1 #3).
     pub async fn load_companion_snapshot_scoped(
         &self,
         allowed_projects: Option<&[String]>,
         allowed_seats: Option<&[String]>,
     ) -> CoreResult<CompanionCampusSnapshot> {
-        let seats: Vec<SeatInstance> = self
-            .list_seats()
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let settings_raw: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'guild_settings'")
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let remote_approval_policy = match settings_raw {
+            Some(raw) => {
+                serde_json::from_str::<crate::settings::GuildSettings>(&raw)
+                    .map_err(CoreError::Serialization)?
+                    .remote_approval_policy
+            }
+            None => crate::settings::GuildSettings::default().remote_approval_policy,
+        };
+
+        let seats: Vec<SeatInstance> = super::seats::list_seats_tx(&mut *tx)
             .await?
             .into_iter()
             .filter(|s| {
@@ -1967,8 +2081,7 @@ impl SqliteStore {
         let seat_owned_projects: std::collections::HashSet<&str> =
             seats.iter().map(|s| s.project_id.as_str()).collect();
 
-        let projects: Vec<CompanionProjectSummary> = self
-            .list_projects()
+        let filtered_projects: Vec<ProjectPod> = list_projects_tx(&mut *tx)
             .await?
             .into_iter()
             .filter(|p| {
@@ -1982,14 +2095,16 @@ impl SqliteStore {
                 };
                 explicit_proj_ok && seat_proj_ok
             })
-            .map(|p| CompanionProjectSummary {
-                id: p.id,
-                name: p.name,
-                accent_color: p.accent_color,
-                shape_glyph: p.shape_glyph,
-                collaboration_mode: p.collaboration_mode,
-                coordinator_seat_id: p.coordinator_seat_id,
-                policy_revision: p.policy_revision,
+            .collect();
+        let allowed_project_ids: Vec<&str> =
+            filtered_projects.iter().map(|p| p.id.as_str()).collect();
+        let mut rug_bounds_by_project =
+            load_project_rug_bounds_tx(&mut *tx, &allowed_project_ids).await?;
+        let projects: Vec<CompanionProjectSummary> = filtered_projects
+            .into_iter()
+            .map(|p| {
+                let rug_bounds = rug_bounds_by_project.remove(&p.id);
+                CompanionProjectSummary::from_project_pod(p, rug_bounds)
             })
             .collect();
 
@@ -1999,9 +2114,13 @@ impl SqliteStore {
              WHERE decision_state = 'pending' AND vendor_resolution = 'open'
              ORDER BY created_at_ms ASC",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let mut pending_approvals = Vec::with_capacity(rows.len());
         for r in rows {
@@ -2095,6 +2214,8 @@ impl SqliteStore {
             projects,
             seats: companion_seats,
             pending_approvals,
+            remote_approval_policy,
+            require_step_up_for_high_risk: false,
             generated_at: Utc::now(),
         })
     }

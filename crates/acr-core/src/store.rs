@@ -158,7 +158,7 @@ pub struct CompanionPendingApprovalSummary {
 }
 
 /// Scope-filtered Companion Project Pod view (omits host filesystem `repoPath`, P1-13).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionProjectSummary {
     pub id: ProjectId,
@@ -166,8 +166,41 @@ pub struct CompanionProjectSummary {
     pub accent_color: String,
     pub shape_glyph: String,
     pub collaboration_mode: crate::domain::CollaborationMode,
+    pub allow_multiple_seats_per_family: bool,
     pub coordinator_seat_id: Option<SeatId>,
     pub policy_revision: PolicyRevision,
+    #[serde(default)]
+    pub max_turns_per_hour: Option<u32>,
+    #[serde(default)]
+    pub max_tokens_per_hour: Option<i64>,
+    #[serde(default)]
+    pub max_spend_usd_per_day: Option<f64>,
+    #[serde(default)]
+    pub rug_bounds: Option<crate::domain::ProjectRugBounds>,
+}
+
+impl CompanionProjectSummary {
+    /// Projects a `ProjectPod` into the remote-safe Companion DTO, strictly omitting
+    /// host filesystem `repo_path` and `repo_trust_hash` (P1-13).
+    pub fn from_project_pod(
+        project: ProjectPod,
+        rug_bounds: Option<crate::domain::ProjectRugBounds>,
+    ) -> Self {
+        Self {
+            id: project.id,
+            name: project.name,
+            accent_color: project.accent_color,
+            shape_glyph: project.shape_glyph,
+            collaboration_mode: project.collaboration_mode,
+            allow_multiple_seats_per_family: project.allow_multiple_seats_per_family,
+            coordinator_seat_id: project.coordinator_seat_id,
+            policy_revision: project.policy_revision,
+            max_turns_per_hour: project.max_turns_per_hour,
+            max_tokens_per_hour: project.max_tokens_per_hour,
+            max_spend_usd_per_day: project.max_spend_usd_per_day,
+            rug_bounds,
+        }
+    }
 }
 
 /// Scope-filtered Companion seat summary hydrating live `activeTurnId` for turn-fenced Stop (FE-P0-07).
@@ -188,6 +221,12 @@ pub struct CompanionCampusSnapshot {
     pub projects: Vec<CompanionProjectSummary>,
     pub seats: Vec<CompanionSeatSummary>,
     pub pending_approvals: Vec<CompanionPendingApprovalSummary>,
+    /// Authoritative host remote approval policy readable by all scoped Companion grants (R2 P1 #3).
+    #[serde(default)]
+    pub remote_approval_policy: crate::policy::RemoteApprovalPolicy,
+    /// Whether host Companion configuration requires step-up auth for high-risk approvals (R2 P1 #3).
+    #[serde(default)]
+    pub require_step_up_for_high_risk: bool,
     pub generated_at: DateTime<Utc>,
 }
 

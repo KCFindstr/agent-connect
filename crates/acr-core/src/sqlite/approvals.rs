@@ -366,6 +366,27 @@ impl SqliteStore {
         remote_policy: RemoteApprovalPolicy,
         browser_session_id: Option<&str>,
     ) -> CoreResult<ApprovalRecord> {
+        self.decide_pending_approval_with_session_and_step_up(
+            principal,
+            request,
+            remote_policy,
+            false,
+            browser_session_id,
+        )
+        .await
+    }
+
+    /// Atomic `Pending -> Decided` CAS enforcing `remote_policy`, `require_step_up_for_high_risk`
+    /// fail-closed high-risk guard, browser-session challenge verification, and complete
+    /// secret-safe SHA-256 resolution-digest idempotency binding (P0-04, P0-07, P1-14, R3 P1 #3).
+    pub async fn decide_pending_approval_with_session_and_step_up(
+        &self,
+        principal: &Principal,
+        request: &ApprovalDecisionRequest,
+        remote_policy: RemoteApprovalPolicy,
+        require_step_up_for_high_risk: bool,
+        browser_session_id: Option<&str>,
+    ) -> CoreResult<ApprovalRecord> {
         if request.daemon_epoch != self.daemon_epoch {
             return Err(CoreError::rejected(
                 RejectionCode::StaleConnGen,
@@ -731,12 +752,6 @@ impl SqliteStore {
         }
 
         if let Principal::RemoteDevice { device_id, .. } = principal {
-            if !remote_policy.permits_remote_choice(risk_class, request.choice) {
-                return Err(CoreError::rejected(
-                    RejectionCode::PolicyDenied,
-                    "current RemoteApprovalPolicy requires desktop approval for this risk level",
-                ));
-            }
             // Remote Approve requires a valid single-use server-issued challenge token bound to
             // payload_byte_len AND the authenticated browser session when present (P0-04).
             let is_deny_or_cancel = matches!(
@@ -744,6 +759,27 @@ impl SqliteStore {
                 ApprovalChoice::RejectOnce | ApprovalChoice::RejectAlways | ApprovalChoice::Cancel
             );
             if !is_deny_or_cancel {
+                if remote_policy == RemoteApprovalPolicy::ReadAndStopOnly {
+                    return Err(CoreError::rejected(
+                        RejectionCode::PolicyDenied,
+                        "current RemoteApprovalPolicy requires desktop approval for this risk level",
+                    ));
+                }
+                // Give high-risk `requireStepUpForHighRisk` precedence over `low_and_medium_only`
+                // so overlapping restrictions consistently return `FORBIDDEN` before consuming
+                // the single-use challenge token (R3 P1 #3, R4 P2 #1).
+                if require_step_up_for_high_risk && risk_class == ApprovalRiskClass::High {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        "high-risk remote approvals require verified step-up authentication; approve on desktop",
+                    ));
+                }
+                if !remote_policy.permits_remote_choice(risk_class, request.choice) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::PolicyDenied,
+                        "current RemoteApprovalPolicy requires desktop approval for this risk level",
+                    ));
+                }
                 let token = request.remote_challenge_token.as_deref().ok_or_else(|| {
                     CoreError::rejected(
                         RejectionCode::PolicyDenied,

@@ -432,6 +432,7 @@ impl DaemonHandle {
 
     pub async fn companion_snapshot(&self) -> CoreResult<CompanionCampusSnapshot> {
         let mut snap = self.store.load_companion_snapshot().await?;
+        snap.require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
         let active_turns = self.runtime.live_active_turn_ids().await;
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
@@ -449,6 +450,7 @@ impl DaemonHandle {
             .store
             .load_companion_snapshot_scoped(proj_scope.as_deref(), seat_scope.as_deref())
             .await?;
+        snap.require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
         let active_turns = self.runtime.live_active_turn_ids().await;
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
@@ -650,12 +652,20 @@ impl DaemonHandle {
         request: ApprovalDecisionRequest,
         browser_session_id: Option<&str>,
     ) -> CoreResult<ApprovalDecisionOutcome> {
-        // Load live RemoteApprovalPolicy from persisted GuildSettings (P1-11).
+        // Load live RemoteApprovalPolicy from persisted GuildSettings (P1-11) and enforce
+        // host `require_step_up_for_high_risk` fail-closed inside the decision tx (R3 P1 #3).
         let settings = self.store.load_guild_settings().await?;
         let policy = settings.remote_approval_policy;
+        let require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
         let resolved = self
             .store
-            .decide_pending_approval_with_session(principal, &request, policy, browser_session_id)
+            .decide_pending_approval_with_session_and_step_up(
+                principal,
+                &request,
+                policy,
+                require_step_up_for_high_risk,
+                browser_session_id,
+            )
             .await?;
         // Attempt single-flight fenced handoff to live DriverSession; ONLY marks
         // `dispatched_to_driver` and emits `ApprovalResolved` after `send_fenced` succeeds (P0-04).
@@ -809,16 +819,18 @@ impl DaemonHandle {
         Ok(())
     }
 
-    /// Updates Project Pod metadata, collaboration settings, and optional budget limits.
+    /// Updates Project Pod metadata, collaboration settings, and optional budget limits,
+    /// atomically returning the project's `rug_bounds` read inside the same SQLite write transaction.
     /// When `repo_path` changes, also invalidates in-memory cached resume bindings for all seats
-    /// in the project so no subsequent turn resumes against the old repository (#6).
-    pub async fn update_project(
+    /// in the project so no subsequent turn resumes against the old repository (#6, R2 P2).
+    pub async fn update_project_with_rug_bounds(
         &self,
         principal: &Principal,
         request: UpdateProjectRequest,
-    ) -> CoreResult<ProjectPod> {
+    ) -> CoreResult<(ProjectPod, Option<acr_core::domain::ProjectRugBounds>)> {
         let project_id = request.project_id.clone();
-        let (updated, repo_path_changed) = self.store.update_project(principal, &request).await?;
+        let (updated, repo_path_changed, rug_bounds) =
+            self.store.update_project(principal, &request).await?;
         if repo_path_changed {
             self.runtime
                 .invalidate_project_resume_bindings(&project_id)
@@ -828,7 +840,18 @@ impl DaemonHandle {
             daemon_epoch: self.daemon_epoch(),
             reason: "project_updated".to_string(),
         });
-        Ok(updated)
+        Ok((updated, rug_bounds))
+    }
+
+    /// Updates Project Pod metadata, collaboration settings, and optional budget limits.
+    pub async fn update_project(
+        &self,
+        principal: &Principal,
+        request: UpdateProjectRequest,
+    ) -> CoreResult<ProjectPod> {
+        self.update_project_with_rug_bounds(principal, request)
+            .await
+            .map(|(updated, _)| updated)
     }
 
     pub async fn get_whiteboard_snapshot(

@@ -202,11 +202,11 @@ pub struct ProjectPod {
     pub policy_revision: PolicyRevision,
     pub orphaned_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub max_turns_per_hour: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub max_tokens_per_hour: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub max_spend_usd_per_day: Option<f64>,
 }
 
@@ -281,6 +281,9 @@ pub struct UpdateProjectRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub max_spend_usd_per_day: Option<Option<f64>>,
+    /// Optional daemon boot epoch fence; if supplied and != active epoch, rejects with Conflict (R4 P1 #2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_daemon_epoch: Option<crate::ids::DaemonEpoch>,
 }
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>

@@ -132,6 +132,8 @@ pub struct CompanionUpdateProjectBody {
     pub max_tokens_per_hour: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
     pub max_spend_usd_per_day: Option<Option<f64>>,
+    #[serde(default)]
+    pub expected_daemon_epoch: Option<acr_core::ids::DaemonEpoch>,
 }
 
 fn deserialize_double_option_companion<'de, T, D>(
@@ -157,6 +159,7 @@ impl CompanionUpdateProjectBody {
             max_turns_per_hour: self.max_turns_per_hour,
             max_tokens_per_hour: self.max_tokens_per_hour,
             max_spend_usd_per_day: self.max_spend_usd_per_day,
+            expected_daemon_epoch: self.expected_daemon_epoch,
         }
     }
 }
@@ -1240,20 +1243,14 @@ async fn update_project_handler(
         .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
         .await
         .map_err(map_error_response)?;
-    let updated = state
+    let (updated, rug_bounds) = state
         .daemon
-        .update_project(&principal, body.into_request(project_id))
+        .update_project_with_rug_bounds(&principal, body.into_request(project_id))
         .await
         .map_err(map_error_response)?;
-    Ok(Json(CompanionProjectSummary {
-        id: updated.id,
-        name: updated.name,
-        accent_color: updated.accent_color,
-        shape_glyph: updated.shape_glyph,
-        collaboration_mode: updated.collaboration_mode,
-        coordinator_seat_id: updated.coordinator_seat_id,
-        policy_revision: updated.policy_revision,
-    }))
+    Ok(Json(CompanionProjectSummary::from_project_pod(
+        updated, rug_bounds,
+    )))
 }
 
 async fn get_whiteboard_handler(
