@@ -3,9 +3,9 @@ import { create } from "zustand";
 
 import { translate } from "./translate";
 import type { I18nApi, Locale, TranslateFn } from "./types";
-import { isLocale } from "./types";
+import { DEFAULT_LOCALE, isLocale, localeDescriptor, matchLocale } from "./types";
 
-const LOCALE_STORAGE_KEY = "agc.locale";
+const LOCALE_STORAGE_KEY = "acr.locale";
 
 function readStoredLocale(): Locale | null {
   try {
@@ -24,30 +24,40 @@ function persistLocale(locale: Locale): void {
   }
 }
 
-function detectInitialLocale(): Locale {
-  const stored = readStoredLocale();
-  if (stored) return stored;
-  return navigator.language.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+function detectBrowserLocale(): Locale {
+  for (const tag of navigator.languages) {
+    const match = matchLocale(tag);
+    if (match) return match;
+  }
+  return DEFAULT_LOCALE;
 }
 
 function syncDocumentLanguage(locale: Locale): void {
   document.documentElement.lang = locale;
+  document.documentElement.dir = localeDescriptor(locale).dir;
 }
 
 interface LocaleStoreState {
   locale: Locale;
+  /**
+   * True when the locale was stored on this device or picked by the user; false while it is only a
+   * browser-language guess, which the daemon's saved `settings.locale` may still replace on hydration.
+   */
+  userChosen: boolean;
   setLocale: (locale: Locale) => void;
 }
 
 export const useLocaleStore = create<LocaleStoreState>()((set) => {
-  const initial = detectInitialLocale();
+  const stored = readStoredLocale();
+  const initial = stored ?? detectBrowserLocale();
   syncDocumentLanguage(initial);
   return {
     locale: initial,
+    userChosen: stored !== null,
     setLocale: (locale) => {
       persistLocale(locale);
       syncDocumentLanguage(locale);
-      set({ locale });
+      set({ locale, userChosen: true });
     },
   };
 });
@@ -56,7 +66,7 @@ export const useLocaleStore = create<LocaleStoreState>()((set) => {
 export const translateCurrent: TranslateFn = (key, params) =>
   translate(useLocaleStore.getState().locale, key, params);
 
-/** React hook: `{ locale, setLocale, t }` — re-renders only when the locale changes. */
+/** React hook: `{ locale, setLocale, t }` (re-renders only when the locale changes). */
 export function useI18n(): I18nApi {
   const locale = useLocaleStore((state) => state.locale);
   const setLocale = useLocaleStore((state) => state.setLocale);

@@ -3,7 +3,7 @@
  * against each seat's runtime (`fence.harnessSessionId`, epoch, connection generation): readings from a
  * previous session are hidden (and counted) rather than shown as the current fill.
  */
-import type { SessionContextMetrics } from "@agc/shared-types";
+import type { SessionContextMetrics } from "@acr/shared-types";
 import { TriangleAlert } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";

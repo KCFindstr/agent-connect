@@ -1,4 +1,4 @@
-import type { StationKind } from "@agc/shared-types";
+import type { StationKind } from "@acr/shared-types";
 
 import type { LayerOrderMap } from "./types";
 
@@ -70,6 +70,7 @@ export const STATION_ITEM_BY_KIND: Readonly<Record<StationKind, string>> = Objec
   guild_whiteboard: "whiteboard",
   quest_bell: "quest_bell",
   decor: "prop_plant",
+  rug_pod: "rug_pod",
 });
 
 /** Item used for the per-pod Guild Table (Project-Talk). */

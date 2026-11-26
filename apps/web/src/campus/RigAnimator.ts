@@ -8,7 +8,7 @@
  * bone matrix (`Container.setFromMatrix`). This keeps the hierarchy exact (zero neck gap) while
  * honouring the interleaved draw order (e.g. backHair under the legs, head over the torso).
  */
-import type { DerivedAnimationState } from "@agc/shared-types";
+import type { DerivedAnimationState } from "@acr/shared-types";
 import { Container, Graphics, Matrix, Sprite, Text, type Texture } from "pixi.js";
 
 import { Affine2D } from "./Affine";

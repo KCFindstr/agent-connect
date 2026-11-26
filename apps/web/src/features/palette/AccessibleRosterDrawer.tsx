@@ -2,7 +2,7 @@
  * Keyboard- and screen-reader-first roster: every Project Pod (shape glyph + collaboration mode),
  * its seats with live state text, and nested subagents. ↑/↓ jump between rows' primary actions.
  */
-import type { ProjectPod, SeatId } from "@agc/shared-types";
+import type { ProjectPod, SeatId } from "@acr/shared-types";
 import { ListTree } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useMemo } from "react";

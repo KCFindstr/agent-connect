@@ -10,7 +10,7 @@ import type {
   SeatInstance,
   SeatRuntimeSnapshot,
   SubagentSummary,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 import { useMemo } from "react";
 
 import type { ChatEntry, ChatThreadKey, MentionDirectoryEntry } from "../services";

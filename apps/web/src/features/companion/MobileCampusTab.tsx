@@ -26,6 +26,7 @@ export function MobileCampusTab(): ReactElement {
       onSelectSubagent: (seatId, childId) => goToPocketTab("chat", { kind: "child", seatId, childId }),
       onOpenApprovals: () => goToPocketTab("approvals"),
       onOpenProjectTalk: (projectId) => goToPocketTab("chat", { kind: "pod", projectId }),
+      onOpenProjectShowcase: (projectId) => useUiStore.getState().openProjectShowcase(projectId),
       onInspectStation: (objectId) => {
         const object = useGuildStore.getState().snapshot?.objects.find((candidate) => candidate.id === objectId);
         if (object?.kind === "guild_whiteboard" && object.projectId) useUiStore.getState().openWhiteboard(object.projectId);

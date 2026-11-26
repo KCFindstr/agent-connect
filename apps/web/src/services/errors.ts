@@ -1,7 +1,7 @@
-import type { CoreRejection, RejectionCode } from "@agc/shared-types";
+import type { CoreRejection, RejectionCode } from "@acr/shared-types";
 
 /**
- * Exhaustive by construction: adding a `RejectionCode` to `@agc/shared-types` without listing it here
+ * Exhaustive by construction: adding a `RejectionCode` to `@acr/shared-types` without listing it here
  * (or listing a code that no longer exists) is a compile error.
  */
 const REJECTION_CODE_TABLE: Readonly<Record<RejectionCode, true>> = {

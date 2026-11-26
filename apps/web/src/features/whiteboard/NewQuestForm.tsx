@@ -3,7 +3,7 @@
  * Composition state is tracked at the `<form>` level and checked in `onSubmit`, so the browser's
  * native Enter-submit cannot fire while a CJK candidate is being committed (P1-06).
  */
-import type { ProjectId } from "@agc/shared-types";
+import type { ProjectId } from "@acr/shared-types";
 import { Plus } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useState } from "react";

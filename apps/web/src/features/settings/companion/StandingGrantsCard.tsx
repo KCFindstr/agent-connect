@@ -1,5 +1,5 @@
 /** Standing grants (pre-approved command patterns): scope, worktree binding, expiry, and revoke. */
-import type { StandingGrant } from "@agc/shared-types";
+import type { StandingGrant } from "@acr/shared-types";
 import { GitBranch, Stamp, Unplug } from "lucide-react";
 import type { ReactElement } from "react";
 import { useState } from "react";

@@ -3,7 +3,7 @@
  * keyboard (never Ctrl+K — that chord belongs to the command palette alone), collapses after send,
  * Escape, or when focus leaves an empty composer — so the canvas stays wide open.
  */
-import type { DispatchTarget } from "@agc/shared-types";
+import type { DispatchTarget } from "@acr/shared-types";
 import { MessageCircle } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useState } from "react";
@@ -14,6 +14,7 @@ import { useGuildStore, useLiveSeats, useUiStore } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { GuildButton, GuildPanel, GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
+import { useQuickPromptTemplates } from "./quickPromptTemplates";
 
 type TargetKey = `seat:${string}` | `pod:${string}`;
 
@@ -29,6 +30,7 @@ export function QuickPromptPill(): ReactElement {
   const seats = useLiveSeats();
   const pods = useGuildStore((state) => state.snapshot?.projects);
   const [targetKey, setTargetKey] = useState<TargetKey | null>(null);
+  const starters = useQuickPromptTemplates();
 
   const options = useMemo<GuildSelectOption<TargetKey>[]>(
     () => [
@@ -96,6 +98,7 @@ export function QuickPromptPill(): ReactElement {
         target={target}
         commandSeatId={target.kind === "seat" ? target.seatId : null}
         placeholder={t("composer.placeholder.quick")}
+        starters={starters}
         compact
         autoFocus
         onSubmitted={() => setExpanded(false)}

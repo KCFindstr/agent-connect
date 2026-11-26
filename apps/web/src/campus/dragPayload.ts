@@ -2,7 +2,7 @@
 import { isRecord } from "./jsonDecode";
 import type { ExternalDragPayload } from "./types";
 
-export const CROSSPET_DRAG_MIME = "application/x-agc-crosspet";
+export const CROSSPET_DRAG_MIME = "application/x-acr-crosspet";
 
 export function serializeExternalDragPayload(payload: ExternalDragPayload): string {
   return JSON.stringify(payload);

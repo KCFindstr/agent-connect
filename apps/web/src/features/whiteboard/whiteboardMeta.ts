@@ -1,5 +1,5 @@
 /** Quest status visuals (tone + shape + label key) and the legal status transitions per card. */
-import type { WhiteboardTaskStatus } from "@agc/shared-types";
+import type { WhiteboardTaskStatus } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
 import type { ShapeKind, ToneName } from "../../ui";

@@ -1,4 +1,4 @@
-import type { ApprovalMode, CollaborationMode, ProjectPod } from "@agc/shared-types";
+import type { ApprovalMode, CollaborationMode, ProjectPod } from "@acr/shared-types";
 import type { HTMLAttributes, ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
@@ -47,14 +47,14 @@ export function GuildBadge({
         `pcr-badge--${variant}`,
         size !== "md" && `pcr-badge--${size}`,
         toneClass(tone),
-        variant === "solid" && "pcr-text-outline",
+        variant === "solid" && tone !== "gold" && "pcr-text-outline",
         className,
       )}
       {...rest}
     >
       {shape ? <ShapeGlyph shape={shape} size={GLYPH_SIZE[size]} /> : null}
       {icon ? (
-        <span className="inline-flex" aria-hidden="true">
+        <span className="inline-flex items-center justify-center" aria-hidden="true">
           {icon}
         </span>
       ) : null}
@@ -178,7 +178,7 @@ export function PodShapeGlyph({
         monogram={monogramOf(pod.name)}
         title={showName ? undefined : pod.name}
       />
-      {showName ? <span className="pcr-pod-name pcr-display truncate text-[13px]">{pod.name}</span> : null}
+      {showName ? <span className="pcr-pod-name pcr-display truncate py-[1px] text-[13px] leading-[1.25]">{pod.name}</span> : null}
     </span>
   );
 }

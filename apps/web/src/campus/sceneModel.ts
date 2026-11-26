@@ -14,14 +14,17 @@ import type {
   SeatRuntimeSnapshot,
   TownObject,
   TownTile,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
+import { compareUtf8Bytes } from "../services/projectWorkspaces";
 import { resolvePortraitFamily } from "../ui";
 import { DEFAULT_ROOM_TILES, SEATABLE_STATION_KINDS } from "./constants";
 import {
   buildOccupancy,
-  itemCells,
+  crewSlotPoints,
+  placementCells,
   resolveItemSpec,
+  rugBounds,
   seatPlacementFor,
   type Occupancy,
   type SeatPlacement,
@@ -56,11 +59,49 @@ export function createDefaultRoomTiles(): TownTile[] {
   return tiles;
 }
 
-export function computeTileBounds(tiles: readonly TownTile[]): GridBounds {
-  return boundsOfCells(tiles) ?? { minGx: 0, minGz: 0, maxGx: DEFAULT_ROOM_TILES.width, maxGz: DEFAULT_ROOM_TILES.depth };
+/** Bounds covering all floor tiles AND every object's full rotated footprint/rug so nothing is clipped (P2 #3). */
+export function computeTileBounds(
+  tiles: readonly TownTile[],
+  objects: readonly TownObject[] = [],
+  furniture?: FurnitureManifest,
+): GridBounds {
+  const base = boundsOfCells(tiles);
+  let minGx = base?.minGx ?? Infinity;
+  let minGz = base?.minGz ?? Infinity;
+  let maxGx = base?.maxGx ?? -Infinity;
+  let maxGz = base?.maxGz ?? -Infinity;
+  for (const obj of objects) {
+    if (obj.kind === "rug_pod") {
+      const rawW = obj.metadata.w ?? obj.metadata.width;
+      const rawH = obj.metadata.h ?? obj.metadata.height;
+      const w = typeof rawW === "number" && Number.isInteger(rawW) && rawW >= 1 && rawW <= 32 ? rawW : 4;
+      const h = typeof rawH === "number" && Number.isInteger(rawH) && rawH >= 1 && rawH <= 32 ? rawH : 4;
+      const q = obj.rot % 2 === 1;
+      minGx = Math.min(minGx, obj.gx);
+      minGz = Math.min(minGz, obj.gz);
+      maxGx = Math.max(maxGx, obj.gx + (q ? h : w));
+      maxGz = Math.max(maxGz, obj.gz + (q ? w : h));
+    } else if (furniture) {
+      for (const cell of placementCells(furniture, obj)) {
+        minGx = Math.min(minGx, cell.gx);
+        minGz = Math.min(minGz, cell.gz);
+        maxGx = Math.max(maxGx, cell.gx + 1);
+        maxGz = Math.max(maxGz, cell.gz + 1);
+      }
+    } else {
+      minGx = Math.min(minGx, obj.gx);
+      minGz = Math.min(minGz, obj.gz);
+      maxGx = Math.max(maxGx, obj.gx + 1);
+      maxGz = Math.max(maxGz, obj.gz + 1);
+    }
+  }
+  if (!Number.isFinite(minGx)) {
+    return { minGx: 0, minGz: 0, maxGx: DEFAULT_ROOM_TILES.width, maxGz: DEFAULT_ROOM_TILES.depth };
+  }
+  return { minGx, minGz, maxGx, maxGz };
 }
 
-export function indexScene(snapshot: CampusSnapshot | null): SceneIndex {
+export function indexScene(snapshot: CampusSnapshot | null, furniture?: FurnitureManifest): SceneIndex {
   const tiles = snapshot && snapshot.tiles.length > 0 ? snapshot.tiles : createDefaultRoomTiles();
   const objects = snapshot?.objects ?? [];
   const seats = (snapshot?.seats ?? []).filter((seat) => seat.lifecycleState !== "retired");
@@ -72,7 +113,7 @@ export function indexScene(snapshot: CampusSnapshot | null): SceneIndex {
     snapshot,
     tiles,
     walkable: new Set(tiles.map((t) => cellKey(t.gx, t.gz))),
-    bounds: computeTileBounds(tiles),
+    bounds: computeTileBounds(tiles, objects, furniture),
     objects,
     objectsById: new Map(objects.map((o) => [o.id, o])),
     seats,
@@ -143,46 +184,100 @@ function nearestNeighbourChain(objects: readonly TownObject[]): ObjectId[] {
   return chain.map((o) => o.id);
 }
 
-function findTableTile(rug: GridBounds, occupancy: Occupancy, walkable: ReadonlySet<string>, reserved: Set<string>): GridCoord | null {
+/**
+ * Floor a Guild Table should leave open around one seated station: the 2×2 block between the sitter
+ * and the camera (rooted at the seat for a back-3/4 sitter, at the station for a front-3/4 sitter)
+ * plus every mini-chibi crew slot.
+ */
+function seatKeepClearCells(station: TownObject, placement: SeatPlacement): GridCoord[] {
+  const stage = placement.isBack
+    ? { gx: Math.floor(placement.point.gx), gz: Math.floor(placement.point.gz) }
+    : { gx: station.gx, gz: station.gz };
+  const block = [stage, { gx: stage.gx + 1, gz: stage.gz }, { gx: stage.gx, gz: stage.gz + 1 }, { gx: stage.gx + 1, gz: stage.gz + 1 }];
+  const crew = crewSlotPoints(placement.crewOrigin).map((p) => ({ gx: Math.floor(p.gx), gz: Math.floor(p.gz) }));
+  return [...block, ...crew];
+}
+
+/** Nearest free tile to the rug centre, preferring tiles that keep sitters and their crews in view. */
+function findTableTile(
+  rug: GridBounds,
+  occupancy: Occupancy,
+  walkable: ReadonlySet<string>,
+  taken: ReadonlySet<string>,
+  keepClear: ReadonlySet<string>,
+): GridCoord | null {
   const cx = (rug.minGx + rug.maxGx) / 2;
   const cz = (rug.minGz + rug.maxGz) / 2;
-  let best: GridCoord | null = null;
-  let bestDist = Infinity;
+  let best: { tile: GridCoord; blocksView: boolean; dist: number } | null = null;
   for (let gx = Math.floor(rug.minGx) - 1; gx <= Math.ceil(rug.maxGx); gx += 1) {
     for (let gz = Math.floor(rug.minGz) - 1; gz <= Math.ceil(rug.maxGz); gz += 1) {
       const key = cellKey(gx, gz);
-      if (!walkable.has(key) || occupancy.has(key) || reserved.has(key)) continue;
-      const d = Math.hypot(gx + 0.5 - cx, gz + 0.5 - cz);
-      if (d < bestDist) {
-        bestDist = d;
-        best = { gx, gz };
-      }
+      if (!walkable.has(key) || occupancy.has(key) || taken.has(key)) continue;
+      const blocksView = keepClear.has(key);
+      const dist = Math.hypot(gx + 0.5 - cx, gz + 0.5 - cz);
+      const better = !best || (blocksView === best.blocksView ? dist < best.dist : best.blocksView);
+      if (better) best = { tile: { gx, gz }, blocksView, dist };
     }
   }
-  return best;
+  return best?.tile ?? null;
+}
+
+/**
+ * A pod's carpet: when the pod has explicit Project Carpet (`rug_pod`) object(s), select the single
+ * primary rug (preferring the authoritative `ProjectWorkspaceSummary.rugObjectId`, else first by
+ * SQLite binary ID order `a < b`) without clipping against a capped floor tile budget.
+ */
+function podRug(
+  podObjects: readonly TownObject[],
+  room: GridBounds,
+  furniture: FurnitureManifest,
+  authoritativeRugId: ObjectId | null,
+): GridBounds | null {
+  const carpets = podObjects.filter((o) => o.kind === "rug_pod");
+  const primaryCarpet =
+    (authoritativeRugId ? carpets.find((o) => o.id === authoritativeRugId) : undefined) ??
+    carpets.sort((a, b) => compareUtf8Bytes(a.id, b.id))[0];
+  if (primaryCarpet) {
+    // Explicit rugs keep their exact stored bounds (never clipped by a capped floor-sprite budget, P2 #1).
+    return rugBounds(primaryCarpet, furniture);
+  }
+  const stations = boundsOfCells(podObjects.flatMap((o) => placementCells(furniture, o)));
+  const rug = stations && {
+    minGx: stations.minGx - POD_RUG_MARGIN,
+    minGz: stations.minGz - POD_RUG_MARGIN,
+    maxGx: stations.maxGx + POD_RUG_MARGIN,
+    maxGz: stations.maxGz + POD_RUG_MARGIN,
+  };
+  return (
+    rug && {
+      minGx: Math.max(room.minGx, rug.minGx),
+      minGz: Math.max(room.minGz, rug.minGz),
+      maxGx: Math.min(room.maxGx, rug.maxGx),
+      maxGz: Math.min(room.maxGz, rug.maxGz),
+    }
+  );
 }
 
 export function computePodLayouts(index: SceneIndex, furniture: FurnitureManifest): PodLayout[] {
   const occupancy = buildOccupancy(index.objects, furniture);
-  const reserved = new Set<string>();
+  const keepClear = new Set<string>();
+  for (const obj of index.objects) {
+    const item = resolveItemSpec(furniture, obj.kind, obj.assetId);
+    const placement = item ? seatPlacementFor(item, obj) : null;
+    if (placement) for (const cell of seatKeepClearCells(obj, placement)) keepClear.add(cellKey(cell.gx, cell.gz));
+  }
+  const taken = new Set<string>();
   const layouts: PodLayout[] = [];
-  const pods = [...index.podsById.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  const rugIdByProject = new Map(
+    (index.snapshot?.projectWorkspaces ?? []).map((ws) => [ws.projectId, ws.rugObjectId ?? null] as const),
+  );
+  const pods = [...index.podsById.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || compareUtf8Bytes(a.id, b.id));
   for (const pod of pods) {
     const podObjects = index.objects.filter((o) => o.projectId === pod.id);
-    const cells = podObjects.flatMap((o) => {
-      const item = resolveItemSpec(furniture, o.kind, o.assetId);
-      return item ? itemCells(item, o.gx, o.gz, o.rot) : [{ gx: o.gx, gz: o.gz }];
-    });
-    const cellBounds = boundsOfCells(cells);
-    if (!cellBounds) continue;
-    const rug: GridBounds = {
-      minGx: Math.max(index.bounds.minGx, cellBounds.minGx - POD_RUG_MARGIN),
-      minGz: Math.max(index.bounds.minGz, cellBounds.minGz - POD_RUG_MARGIN),
-      maxGx: Math.min(index.bounds.maxGx, cellBounds.maxGx + POD_RUG_MARGIN),
-      maxGz: Math.min(index.bounds.maxGz, cellBounds.maxGz + POD_RUG_MARGIN),
-    };
-    const tableTile = findTableTile(rug, occupancy, index.walkable, reserved);
-    if (tableTile) reserved.add(cellKey(tableTile.gx, tableTile.gz));
+    const rug = podRug(podObjects, index.bounds, furniture, rugIdByProject.get(pod.id) ?? null);
+    if (!rug) continue;
+    const tableTile = findTableTile(rug, occupancy, index.walkable, taken, keepClear);
+    if (tableTile) taken.add(cellKey(tableTile.gx, tableTile.gz));
     layouts.push({
       projectId: pod.id,
       accentColor: parseHexColor(pod.accentColor) ?? 0xc99342,
@@ -243,7 +338,7 @@ export function isStationCompatible(
   const obj = index.objectsById.get(objectId);
   if (!obj || !SEATABLE_STATION_KINDS.has(obj.kind)) return false;
   const item = resolveItemSpec(furniture, obj.kind, obj.assetId);
-  if (!item?.layers.seat) return false;
+  if (!item || !seatPlacementFor(item, obj)) return false;
   const occupant = index.seatByObjectId.get(objectId);
   if (occupant && occupant !== seat?.seatId) return false;
   if (seat && obj.projectId && obj.projectId !== seat.projectId) return false;

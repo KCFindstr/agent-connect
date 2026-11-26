@@ -3,12 +3,12 @@
  * Owns locomotion (4-directional Front/Back-3/4 walking), station seating, drag pick-up, tether
  * dots, selection rings, off-screen freezing and hit-testing. Rig posing lives in `RigAnimator`.
  */
-import type { DerivedAnimationState, ObjectId, SeatId, SubagentSummary } from "@agc/shared-types";
+import type { DerivedAnimationState, ObjectId, SeatId, SubagentSummary } from "@acr/shared-types";
 import { Container, Graphics } from "pixi.js";
 
 import type { AssetPackLoader } from "./AssetPackLoader";
 import { LEAD_WALK_SPEED_TILES, MAX_VISIBLE_SUBAGENTS, SUBAGENT_WALK_SPEED_TILES } from "./constants";
-import type { SeatPlacement } from "./furnitureGeometry";
+import { crewSlotPoint, type SeatPlacement } from "./furnitureGeometry";
 import { depthKey, gridDeltaToScreen, gridToWorld, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { RigAnimator } from "./RigAnimator";
@@ -72,14 +72,6 @@ export interface SubagentAnchor extends CharacterAnchor {
 }
 
 const DOCK_GHOST_KEY = "dock-ghost";
-const SUBAGENT_CLUSTER: ReadonlyArray<readonly [number, number]> = [
-  [-0.72, 0.42],
-  [0.46, -0.72],
-  [-0.6, -0.55],
-  [0.78, 0.22],
-  [0.22, 0.8],
-  [-0.95, -0.05],
-];
 const ORBIT_RADIUS = 0.85;
 const ORBIT_SPEED = 0.35;
 const STATION_PENDING_TIMEOUT_S = 8;
@@ -124,9 +116,11 @@ export class CharacterLayer {
       alive.add(lead.key);
 
       const children = index.runtimesBySeat.get(seat.seatId)?.subagents ?? [];
+      // Mini-chibis gather on the camera side of the station (in front of NW / NE desks too).
+      const crewOrigin = home.placement?.crewOrigin ?? home.point;
       children.slice(0, MAX_VISIBLE_SUBAGENTS).forEach((child, slot) => {
         const key = `${seat.seatId}/${child.childId}`;
-        const mini = this.ensureEntity(key, "subagent", seat.seatId, child.childId, family, home.point);
+        const mini = this.ensureEntity(key, "subagent", seat.seatId, child.childId, family, crewSlotPoint(crewOrigin, slot));
         mini.slot = slot;
         mini.mood = subagentMood(child);
         alive.add(key);
@@ -364,8 +358,7 @@ export class CharacterLayer {
     if (!parent) return;
     const parentSeated = parent.placement !== null && !parent.dragging;
     if (parentSeated || reduceMotion) {
-      const offset = SUBAGENT_CLUSTER[entity.slot % SUBAGENT_CLUSTER.length] ?? [0.6, 0.6];
-      entity.target = { gx: parent.target.gx + offset[0], gz: parent.target.gz + offset[1] };
+      entity.target = crewSlotPoint(parent.placement?.crewOrigin ?? parent.target, entity.slot);
     } else {
       const angle = this.orbitClock * ORBIT_SPEED + (entity.slot * Math.PI * 2) / MAX_VISIBLE_SUBAGENTS;
       entity.target = {
@@ -426,7 +419,7 @@ export class CharacterLayer {
     if (atStation && entity.placement) {
       rig.setView(entity.placement.isBack);
       rig.setFacing(entity.placement.facing);
-    } else if (arrived && !ctx.reduceMotion && entity.kind === "lead") {
+    } else if (arrived && !ctx.reduceMotion) {
       rig.setView(false);
     }
     entity.sitBlend = expSmooth(entity.sitBlend, atStation ? 1 : 0, 10, dt);
@@ -435,7 +428,7 @@ export class CharacterLayer {
     const sit = entity.placement?.sitOffsetPx ?? { x: 0, y: 0 };
     entity.feet = { x: base.x + sit.x * entity.sitBlend, y: base.y + sit.y * entity.sitBlend };
     rig.root.position.set(Math.round(entity.feet.x), Math.round(entity.feet.y));
-    rig.root.zIndex = depthKey(entity.pos.gx, entity.pos.gz, layerOrder.character, entity.kind === "subagent" ? 0.02 : 0);
+    rig.root.zIndex = depthKey(entity.pos.gx, entity.pos.gz, layerOrder.character, entity.kind === "subagent" ? 0.25 : 0);
 
     const v = ctx.viewWorld;
     const margin = 160;

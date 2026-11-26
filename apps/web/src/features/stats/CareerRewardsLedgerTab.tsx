@@ -2,7 +2,7 @@
  * Ledger 4 — Model-family careers (4b, derived) as a trophy podium + leaderboard, and the immutable
  * append-only `RewardEvent` history (4a), newest first.
  */
-import type { ModelCareerView, RewardEvent, SeatInstance } from "@agc/shared-types";
+import type { ModelCareerView, RewardEvent, SeatInstance } from "@acr/shared-types";
 import { Star } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
@@ -18,7 +18,7 @@ const PODIUM_LAYOUT = ["sm:order-2 sm:mt-0", "sm:order-1 sm:mt-6", "sm:order-3 s
 
 function Stars({ rating }: { rating: number | null }): ReactElement {
   const { t } = useI18n();
-  if (rating === null) return <span className="text-[12px] text-ink-muted">—</span>;
+  if (rating === null) return <span className="text-[12px] text-ink-muted">{t("stats.careers.unrated")}</span>;
   const rounded = Math.round(rating);
   return (
     <span role="img" aria-label={t("stats.careers.rating", { value: rating.toFixed(1) })} className="inline-flex items-center gap-0.5">

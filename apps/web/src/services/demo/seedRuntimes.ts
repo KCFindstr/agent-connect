@@ -1,12 +1,14 @@
-/** Live 5-axis runtimes: Hagemi working, Claude & GPT awaiting approval, Archivist napping. */
+/** Live 5-axis runtimes: Gemini working, Claude & GPT awaiting approval, Archivist napping. */
 import type {
   ApprovalRecord,
   OperationRecord,
   SeatId,
   SeatRuntimeSnapshot,
   SubagentSummary,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
+import type { Locale } from "../../i18n";
+import { translate } from "../../i18n";
 import {
   CHILD_EXPLORE_SCOUT,
   CHILD_TEST_RUNNER,
@@ -15,8 +17,8 @@ import {
   MINUTE_MS,
   SEAT_ARCHIVIST,
   SEAT_CLAUDE,
+  SEAT_GEMINI,
   SEAT_GPT,
-  SEAT_HAGEMI,
   isoAgo,
   isoIn,
   nowIso,
@@ -70,51 +72,55 @@ function runtime(
   };
 }
 
-const TEST_RUNNER: SubagentSummary = {
-  childId: CHILD_TEST_RUNNER,
-  parentSeatId: SEAT_GPT,
-  parentChildId: null,
-  nickname: "Test Runner",
-  roleLabel: "Verifier",
-  nativeThreadId: "thr-test-runner",
-  addressHandle: { kind: "codex_thread", threadId: "thr-test-runner" },
-  interactionTier: "direct_native_thread",
-  supportedActions: ["direct_chat", "direct_steer", "approve_or_answer", "cancel"],
-  depth: 1,
-  statusLabel: "Waiting for approval",
-  activeTool: "shell",
-  pendingApprovalCount: 1,
-};
+export function seedTestRunner(locale: Locale = "en"): SubagentSummary {
+  return {
+    childId: CHILD_TEST_RUNNER,
+    parentSeatId: SEAT_GPT,
+    parentChildId: null,
+    nickname: translate(locale, "demo.subagent.testRunner.name"),
+    roleLabel: translate(locale, "demo.subagent.testRunner.role"),
+    nativeThreadId: "thr-test-runner",
+    addressHandle: { kind: "codex_thread", threadId: "thr-test-runner" },
+    interactionTier: "direct_native_thread",
+    supportedActions: ["direct_chat", "direct_steer", "approve_or_answer", "cancel"],
+    depth: 1,
+    statusLabel: translate(locale, "demo.subagent.testRunner.status"),
+    activeTool: "shell",
+    pendingApprovalCount: 1,
+  };
+}
 
-const EXPLORE_SCOUT: SubagentSummary = {
-  childId: CHILD_EXPLORE_SCOUT,
-  parentSeatId: SEAT_CLAUDE,
-  parentChildId: null,
-  nickname: "Explore Scout",
-  roleLabel: "Explorer",
-  nativeThreadId: null,
-  addressHandle: { kind: "parent_relay_only", toolUseId: "toolu_01ExploreScout" },
-  interactionTier: "steer_via_lead",
-  supportedActions: ["steer_via_lead", "cancel"],
-  depth: 1,
-  statusLabel: "Mapping the Companion routes",
-  activeTool: "Grep",
-  pendingApprovalCount: 0,
-};
+export function seedExploreScout(locale: Locale = "en"): SubagentSummary {
+  return {
+    childId: CHILD_EXPLORE_SCOUT,
+    parentSeatId: SEAT_CLAUDE,
+    parentChildId: null,
+    nickname: translate(locale, "demo.subagent.exploreScout.name"),
+    roleLabel: translate(locale, "demo.subagent.exploreScout.role"),
+    nativeThreadId: null,
+    addressHandle: { kind: "parent_relay_only", toolUseId: "toolu_01ExploreScout" },
+    interactionTier: "steer_via_lead",
+    supportedActions: ["steer_via_lead", "cancel"],
+    depth: 1,
+    statusLabel: translate(locale, "demo.subagent.exploreScout.status"),
+    activeTool: "Grep",
+    pendingApprovalCount: 0,
+  };
+}
 
-export function seedRuntimes(): SeatRuntimeSnapshot[] {
-  const toolApproval: ApprovalRecord = seedToolApproval();
-  const questionApproval: ApprovalRecord = seedQuestionApproval();
+export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
+  const toolApproval: ApprovalRecord = seedToolApproval(locale);
+  const questionApproval: ApprovalRecord = seedQuestionApproval(locale);
   return [
-    runtime(SEAT_HAGEMI, {
+    runtime(SEAT_GEMINI, {
       derivedAnimation: "running_turn",
-      activeOperation: operation(SEAT_HAGEMI, "op-hagemi-18", "Polish the edge HUD pills", "turn-hagemi-18"),
+      activeOperation: operation(SEAT_GEMINI, "op-gemini-18", translate(locale, "demo.op.gemini"), "turn-gemini-18"),
       writerLease: {
-        worktreePath: `${DEMO_REPO_PATH}/.worktrees/hagemi`,
-        holderSeatId: SEAT_HAGEMI,
-        holderConnectionId: `conn-${SEAT_HAGEMI}`,
+        worktreePath: `${DEMO_REPO_PATH}/.worktrees/gemini`,
+        holderSeatId: SEAT_GEMINI,
+        holderConnectionId: `conn-${SEAT_GEMINI}`,
         leaseEpoch: DEMO_EPOCH,
-        processTreeId: "ptree-hagemi-2",
+        processTreeId: "ptree-gemini-2",
         processTreeVerifiedDead: false,
         acquiredAt: isoAgo(14 * MINUTE_MS),
         releasedAt: null,
@@ -122,16 +128,16 @@ export function seedRuntimes(): SeatRuntimeSnapshot[] {
     }),
     runtime(SEAT_CLAUDE, {
       derivedAnimation: "awaiting_approval",
-      activeOperation: operation(SEAT_CLAUDE, "op-claude-31", "Design the Companion approval flow", "turn-claude-31"),
+      activeOperation: operation(SEAT_CLAUDE, "op-claude-31", translate(locale, "demo.op.claude"), "turn-claude-31"),
       pendingApprovals: [questionApproval],
-      subagents: [EXPLORE_SCOUT],
+      subagents: [seedExploreScout(locale)],
       authState: { kind: "rate_limited", bucket: "anthropic:5h", resetAt: isoIn(46 * MINUTE_MS) },
     }),
     runtime(SEAT_GPT, {
       derivedAnimation: "awaiting_approval",
-      activeOperation: operation(SEAT_GPT, "op-gpt-12", "Run the full verification pipeline", "turn-gpt-12"),
+      activeOperation: operation(SEAT_GPT, "op-gpt-12", translate(locale, "demo.op.gpt"), "turn-gpt-12"),
       pendingApprovals: [toolApproval],
-      subagents: [TEST_RUNNER],
+      subagents: [seedTestRunner(locale)],
     }),
     runtime(SEAT_ARCHIVIST, {
       derivedAnimation: "idle_sleeping",

@@ -22,7 +22,7 @@ export function ApprovalAlertSeal({ canvasRef }: ApprovalAlertSealProps): ReactE
 
   const label = t("hud.approvalSeal", { count: pending.length });
   const open = (): void => {
-    openInspector(first.seatId, { childId: first.childId, tab: "approvals", approvalId: first.approvalId });
+    openInspector(first.seatId, { childId: first.childId, tab: "chat", approvalId: first.approvalId });
     // The Inspector is about to cover the right edge on desktop — centre the seat in what remains.
     canvasRef.current?.focusSeat(first.seatId, isDesktop ? inspectorWidth : 0);
   };
@@ -35,10 +35,10 @@ export function ApprovalAlertSeal({ canvasRef }: ApprovalAlertSealProps): ReactE
         size="md"
         aria-label={label}
         onClick={open}
-        leadingIcon={<span className="pcr-display text-[17px] leading-none">!</span>}
+        leadingIcon={<span className="pcr-display inline-flex items-center justify-center text-[17px] leading-none">!</span>}
         className="relative shadow-lg"
       >
-        <span className="hidden sm:inline">{label}</span>
+        <span className="hidden leading-none sm:inline">{label}</span>
         <CountBubble count={pending.length} className="sm:hidden" />
       </GuildButton>
     </div>

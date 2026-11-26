@@ -6,17 +6,27 @@ export {
   COMPANION_CSRF_HEADER,
   clearCompanionSession,
   enrollCompanionDevice,
+  getCompanionCredGen,
   hasCompanionWriteKey,
+  onCompanionCredentialChange,
   onCompanionUnauthorized,
   pinnedCompanionOrigin,
   probeCompanion,
   verifyCompanionSession,
 } from "./companionBridge";
+export { nextResourceGen } from "./resourceGen";
 export { createCompanionClient } from "./companionClient";
 export { dispatchDaemonEvent } from "./daemonEvents";
 export { adaptCompanionSnapshot } from "./companionSnapshot";
-export { isRemoteApprovalModeTransitionAllowed, remoteApprovalModeBlock } from "./approvalModePolicy";
-export type { RemoteModeBlock } from "./approvalModePolicy";
+export {
+  REMOTE_APPROVE_BLOCK_MESSAGE,
+  getDemoRequireStepUp,
+  isRemoteApprovalModeTransitionAllowed,
+  remoteApprovalModeBlock,
+  remoteApproveBlock,
+  setDemoRequireStepUp,
+} from "./approvalModePolicy";
+export type { RemoteApproveBlock, RemoteModeBlock } from "./approvalModePolicy";
 export { isPendingRequestPayload } from "./wireGuards";
 export { createDemoSandboxClient } from "./demoSandbox";
 export { NO_TRANSPORT_CAPABILITIES } from "./capabilities";
@@ -47,5 +57,21 @@ export {
   toolCallEntry,
 } from "./chatFactory";
 export { findApproval, patchPod, patchRuntime, patchSeat, removeApproval, restoreApproval } from "./snapshotPatch";
+export { dedupeUsage, podUsageWindow, usageTotals } from "./usageLedger";
+export type { PodUsageWindow, UsageTotals } from "./usageLedger";
+export { deriveProjectWorkspace, isProjectAnchorKind, latestArtifactBranch } from "./projectWorkspaces";
+export {
+  CAP_FIELDS,
+  CAP_RULES,
+  PROJECT_NAME_MAX_CHARS,
+  assertValidProjectName,
+  assertValidProjectPatch,
+  hasProjectChanges,
+  isValidCapValue,
+  isValidProjectName,
+  parseCapText,
+  projectPatchProblem,
+} from "./projectPatch";
+export type { CapField, CapRule, ProjectPatchProblem } from "./projectPatch";
 
 export type * from "./types";

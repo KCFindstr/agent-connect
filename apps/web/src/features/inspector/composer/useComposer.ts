@@ -11,7 +11,7 @@
  *     "Send as plain text" escape is always reachable;
  *   · a `rejected` invoke (or any failure) restores the exact draft and selection.
  */
-import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, SeatId } from "@agc/shared-types";
+import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, SeatId } from "@acr/shared-types";
 import type { ChangeEvent, KeyboardEvent, RefObject, SyntheticEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -62,6 +62,8 @@ export interface ComposerController {
   acceptMention: (entry: MentionDirectoryEntry) => void;
   acceptCompletion: (candidate: CompletionCandidate) => void;
   previewMention: (seatId: SeatId | null) => void;
+  /** Replace the whole draft (starter templates) and park the caret at its end; ignored mid-IME composition. */
+  prefill: (text: string) => void;
   submit: () => void;
   sendPlain: () => void;
   inputProps: CompositionHandlers & {
@@ -204,6 +206,16 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
     [value, applyValue],
   );
 
+  const prefill = useCallback(
+    (text: string): void => {
+      if (ime.composingRef.current) return;
+      setSelected(null);
+      setAmbiguous(null);
+      applyValue(text, text.length);
+    },
+    [ime.composingRef, applyValue],
+  );
+
   const send = useCallback(
     async (asPlainText: boolean): Promise<void> => {
       const draft = value;
@@ -310,6 +322,7 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
     acceptMention,
     acceptCompletion,
     previewMention: setHoverSeatId,
+    prefill,
     submit: () => void send(false),
     sendPlain: () => void send(true),
     inputProps: {

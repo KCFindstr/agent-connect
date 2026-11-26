@@ -52,7 +52,7 @@ export function FilterPills<T extends string>({ items, value, onChange, "aria-la
             tabIndex={selected ? 0 : -1}
             onClick={() => onChange(item.id)}
             className={cx(
-              "inline-flex flex-none items-center gap-1.5 rounded-full border-2 px-2.5 py-1 text-[12px] font-extrabold transition-colors",
+              "inline-flex flex-none items-center justify-center gap-1.5 rounded-full border-2 px-2.5 py-1 text-[12px] font-extrabold leading-[1.2] transition-colors",
               toneClass(item.tone ?? "gold"),
               selected ? "border-[var(--tone)] bg-[var(--tone)]/15 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft hover:bg-vellum",
             )}

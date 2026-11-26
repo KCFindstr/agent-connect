@@ -4,7 +4,7 @@
  * Passkeys / step-up are shown as switches only in the Demo Sandbox (simulated, badged); elsewhere
  * they stay off with a note until the daemon enforces them — a browser-only toggle would be a lie.
  */
-import type { RemoteApprovalPolicy } from "@agc/shared-types";
+import type { RemoteApprovalPolicy } from "@acr/shared-types";
 import { Fingerprint, ShieldHalf } from "lucide-react";
 import type { ReactElement } from "react";
 

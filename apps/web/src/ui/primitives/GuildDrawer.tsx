@@ -41,6 +41,8 @@ export interface GuildDrawerProps {
   closeOnEscape?: boolean;
   /** Scroll the drawer body automatically (set `false` when the content manages its own scroll pane). */
   scrollBody?: boolean;
+  /** Drop the default body padding when the content lays out its own gutters (e.g. edge-to-edge tabs). */
+  flushBody?: boolean;
   initialFocusRef?: RefObject<HTMLElement | null>;
   className?: string;
   bodyClassName?: string;
@@ -66,6 +68,7 @@ export function GuildDrawer({
   onWidthChange,
   closeOnEscape = true,
   scrollBody = true,
+  flushBody = false,
   initialFocusRef,
   className,
   bodyClassName,
@@ -164,7 +167,8 @@ export function GuildDrawer({
         </header>
         <div
           className={cx(
-            "pcr-panel-body min-h-0 flex-1 p-4",
+            "pcr-panel-body min-h-0 flex-1",
+            !flushBody && "p-4",
             scrollBody ? "pcr-scroll overflow-y-auto" : "overflow-hidden",
             bodyClassName,
           )}

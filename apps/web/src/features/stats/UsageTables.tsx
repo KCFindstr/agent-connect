@@ -1,5 +1,5 @@
 /** Ledger 2 tables: per-seat efficiency breakdown and the de-duplicated `UsageSample` rows. */
-import type { SeatInstance, UsageSample } from "@agc/shared-types";
+import type { SeatInstance, UsageSample } from "@acr/shared-types";
 import type { ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
@@ -56,11 +56,11 @@ export function SeatEfficiencyTable({ rows, seatsById }: { rows: readonly SeatEf
                     value={row.cacheHitRatio}
                     label={t("stats.usage.cacheHit")}
                     showReadout={false}
-                    aria-label={`${t("stats.usage.cacheHit")}: ${row.cacheHitRatio === null ? "—" : `${Math.round(row.cacheHitRatio * 100)}%`}`}
+                    aria-label={`${t("stats.usage.cacheHit")}: ${row.cacheHitRatio === null ? "-" : `${Math.round(row.cacheHitRatio * 100)}%`}`}
                     className="min-w-24"
                   />
                 </Td>
-                <Td end>{row.totals.unpriced > 0 && row.totals.costUsd === 0 ? "—" : formatUsd(locale, row.totals.costUsd)}</Td>
+                <Td end>{row.totals.unpriced > 0 && row.totals.costUsd === 0 ? "-" : formatUsd(locale, row.totals.costUsd)}</Td>
                 <Td end>{formatUsd(locale, row.costPerKOutput)}</Td>
               </tr>
             );

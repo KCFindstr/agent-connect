@@ -1,5 +1,5 @@
 /** `/` Command Registry popover: native spelling, source, exec class, availability pills, arg hint. */
-import type { CommandCatalog, CommandEntry, CommandExecClass } from "@agc/shared-types";
+import type { CommandCatalog, CommandEntry, CommandExecClass } from "@acr/shared-types";
 import { Type } from "lucide-react";
 import type { ReactElement } from "react";
 

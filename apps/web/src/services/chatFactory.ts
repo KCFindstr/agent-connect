@@ -1,5 +1,5 @@
 /** Constructors for chat timeline entries (shared by the store's optimistic writes and the sandbox). */
-import type { MessageMode, SeatId } from "@agc/shared-types";
+import type { MessageMode, SeatId } from "@acr/shared-types";
 
 import { randomId } from "./requestId";
 import type {

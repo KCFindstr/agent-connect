@@ -1,5 +1,5 @@
 /** Companion transport selector. Unauthenticated Cloudflare Quick Tunnels are refused by the daemon. */
-import type { CompanionTransportMode } from "@agc/shared-types";
+import type { CompanionTransportMode } from "@acr/shared-types";
 import { Globe, ShieldBan } from "lucide-react";
 import type { ReactElement } from "react";
 
@@ -59,7 +59,7 @@ export function TransportModeCard(): ReactElement {
           mono
           size="sm"
           label={t("settings.companion.origin")}
-          description={t("settings.companion.origin.description", { origin: origin ?? "—" })}
+          description={t("settings.companion.origin.description", { origin: origin ?? "-" })}
           placeholder={origin ?? ""}
           value={config.allowedOrigin ?? ""}
           onValueChange={(value) => setAllowedOrigin(value)}

@@ -1,10 +1,12 @@
+import { enDemo } from "./en.demo";
 import { enGameplay } from "./en.gameplay";
 import { enModals } from "./en.modals";
 import { enSettings } from "./en.settings";
 import { enReview } from "./en.review";
+import { enShowcase } from "./en.showcase";
 
 /**
- * English dictionary — the canonical source locale.
+ * English dictionary: the canonical source locale.
  * Its keys define `TranslationKey`; every other locale must match them exactly.
  * Interpolation tokens use `{name}` syntax.
  */
@@ -56,9 +58,9 @@ export const en = {
   "campus.focusSeat": "Focus on {name}",
   "campus.noPods": "No Project Pods yet. Found your first guild project to begin!",
   "campus.createPod": "Found a Project Pod",
-  "campus.emptyPod": "This pod has no companions yet — invite one from the roster.",
+  "campus.emptyPod": "This pod has no companions yet. Invite one from the roster.",
   "campus.podSeats": "{count} seats",
-  "campus.orphanedPod": "Repository missing — this pod is resting",
+  "campus.orphanedPod": "Repository missing · this pod is resting",
   "campus.state.idle_sleeping": "Napping",
   "campus.state.ready_hot": "Ready",
   "campus.state.running_turn": "Working",
@@ -70,16 +72,20 @@ export const en = {
   "campus.station.guild_whiteboard": "Guild Whiteboard",
   "campus.station.quest_bell": "Quest Bell",
   "campus.station.decor": "Decoration",
+  "campus.station.rug_pod": "Project Carpet",
   "campus.canvasLabel":
     "Guildhouse campus map. Drag to pan, scroll or pinch to zoom, WASD or arrow keys to move the camera.",
   "campus.renderer.contextLost": "Repainting the guildhouse…",
-  "campus.renderer.failed": "The campus canvas couldn't start — WebGL is unavailable on this device.",
-  "campus.overlay.openApprovals": "{name}: {count} awaiting approval — open Approvals",
+  "campus.renderer.failed": "The campus canvas couldn't start: WebGL is unavailable on this device.",
+  "campus.overlay.openApprovals": "{name}: {count} awaiting approval · open Approvals",
   "campus.overlay.panTo": "Pan to {name}",
   "campus.overlay.mentioned": "Mentioned",
   "campus.overlay.inspect": "Inspect {name}",
   "campus.overlay.subagent": "{nickname} · {role}",
   "campus.overlay.preview": "Live preview",
+  "campus.projectTag.open": "Open {name} in the Project Showcase",
+  "campus.projectTag.seats": "Active seats: {count}",
+  "campus.projectTag.pending": "Awaiting approval: {count}",
 
   // ── Seats ────────────────────────────────────────────────────
   "seat.role.lead": "Lead",
@@ -88,7 +94,7 @@ export const en = {
   "seat.trust.user_trusted": "Trusted workspace",
   "seat.paused": "Paused",
   "seat.keepWarm": "Keep warm",
-  "seat.portraitLabel": "{name} — {state}",
+  "seat.portraitLabel": "{name} · {state}",
   "seat.transport.stopped": "Stopped",
   "seat.transport.starting": "Waking up…",
   "seat.transport.connected": "Connected",
@@ -101,7 +107,6 @@ export const en = {
   "inspector.noSelection": "Select a companion on the campus to inspect them.",
   "inspector.tab.overview": "Overview",
   "inspector.tab.session": "Session",
-  "inspector.tab.approvals": "Approvals",
   "inspector.tab.party": "Party",
   "inspector.tab.commands": "Commands",
   "inspector.tab.stats": "Stats",
@@ -122,7 +127,7 @@ export const en = {
 
   // ── Approvals ────────────────────────────────────────────────
   "approvals.title": "Approval Requests",
-  "approvals.empty": "All clear — no requests waiting.",
+  "approvals.empty": "All clear: no requests waiting.",
   "approvals.queueCount": "{count} waiting",
   "approvals.risk.low": "Low risk",
   "approvals.risk.medium": "Medium risk",
@@ -138,9 +143,9 @@ export const en = {
   "approvals.resolvedByVendor": "Resolved in the native CLI",
   "approvals.cwd": "Working directory",
   "approvals.digest": "Action digest",
-  "approvals.payloadTruncated": "Payload truncated ({size}) — review the full request before approving.",
+  "approvals.payloadTruncated": "Payload truncated ({size}). Review the full request before approving.",
   "approvals.acknowledgeFull": "I reviewed the full payload",
-  "approvals.stepUpRequired": "High-risk action — confirm with your passkey",
+  "approvals.stepUpRequired": "High-risk action: confirm with your passkey",
 
   // ── Collaboration modes ──────────────────────────────────────
   "collaborationMode.label": "Collaboration mode",
@@ -168,10 +173,10 @@ export const en = {
     "Full Control lets this companion run any command without asking you.",
 
   // ── Autonomy modes ───────────────────────────────────────────
-  "autonomyMode.label": "World autonomy",
+  "autonomyMode.label": "Guildhouse autonomy",
   "autonomyMode.living": "Living",
   "autonomyMode.living.description":
-    "Wanders the campus, chats with guildmates, and takes snack breaks between quests.",
+    "Wanders the guildhouse, chats with guildmates, and takes snack breaks between quests.",
   "autonomyMode.work_focused": "Work-Focused",
   "autonomyMode.work_focused.description": "Stays at the desk and only responds to work.",
   "autonomyMode.silent": "Silent",
@@ -191,7 +196,7 @@ export const en = {
   "whiteboard.claimedBy": "Claimed by {name}",
   "whiteboard.pinArtifact": "Pin artifact",
   "whiteboard.empty": "The whiteboard is spotless. Pin the first note!",
-  "whiteboard.missing": "This pod has no whiteboard yet — place one in Build Mode.",
+  "whiteboard.missing": "This pod has no whiteboard yet. Place one in Build Mode.",
   "whiteboard.task.todo": "To do",
   "whiteboard.task.in_progress": "In progress",
   "whiteboard.task.review": "In review",
@@ -209,7 +214,7 @@ export const en = {
   "build.remove": "Remove",
   "build.undo": "Undo",
   "build.hint": "Click to place · R to rotate · Esc to cancel",
-  "build.invalidPlacement": "That spot is taken — try another tile",
+  "build.invalidPlacement": "That spot is taken. Try another tile.",
   "build.assignPod": "Assign to pod",
   "build.sharedCampus": "Shared campus",
 
@@ -218,15 +223,15 @@ export const en = {
   "projectTalk.placeholder": "Talk to {name}… (/ for commands, @ to mention)",
   "projectTalk.send": "Send",
   "projectTalk.sending": "Sending…",
-  "projectTalk.queued": "Queued — sends as soon as the turn slot frees up",
+  "projectTalk.queued": "Queued: sends as soon as the turn slot frees up",
   "projectTalk.newlineHint": "Shift+Enter for a new line",
   "projectTalk.interrupt": "Interrupt",
   "projectTalk.mode.label": "Message mode",
   "projectTalk.mode.notify": "Notify",
   "projectTalk.mode.ask": "Ask",
   "projectTalk.mode.handoff": "Hand off",
-  "projectTalk.budgetExhausted": "Wake budget used up — delivered as a passive note.",
-  "projectTalk.crossProject": "Cross-project message — needs a grant first",
+  "projectTalk.budgetExhausted": "Wake budget used up. Delivered as a passive note.",
+  "projectTalk.crossProject": "Cross-project message: needs a grant first",
 
   // ── Ledgers & stats ──────────────────────────────────────────
   "ledgers.title": "Guild Ledgers",
@@ -246,7 +251,7 @@ export const en = {
   "ledgers.cacheWrite": "Cache write",
   "ledgers.estimatedCost": "Estimated cost",
   "ledgers.contextFill": "{used} / {limit} tokens",
-  "ledgers.contextNearlyFull": "Context nearly full — consider compacting soon.",
+  "ledgers.contextNearlyFull": "Context nearly full. Consider compacting soon.",
   "ledgers.coinsBalance": "Coin balance",
   "ledgers.totalRewards": "Treats received",
   "ledgers.averageRating": "Average rating",
@@ -255,7 +260,7 @@ export const en = {
   "ledgers.turnsThisHour": "Turns this hour",
   "ledgers.tokensThisHour": "Tokens this hour",
   "ledgers.spendToday": "Spend today",
-  "ledgers.pausedByBudget": "Paused — pod budget reached",
+  "ledgers.pausedByBudget": "Paused: pod budget reached",
 
   // ── Settings ─────────────────────────────────────────────────
   "settings.title": "Guildhouse Settings",
@@ -264,8 +269,6 @@ export const en = {
   "settings.section.accessibility": "Accessibility",
   "settings.section.companion": "Remote Companion",
   "settings.language": "Language",
-  "settings.language.en": "English",
-  "settings.language.zh-CN": "简体中文",
   "settings.lightingMood": "Lighting mood",
   "settings.lightingMood.morning": "Sunlit Morning",
   "settings.lightingMood.afternoon": "Honey Afternoon",
@@ -340,8 +343,10 @@ export const en = {
   "toast.danger": "Trouble!",
   "gauge.noData": "No data",
 
+  ...enDemo,
   ...enGameplay,
   ...enModals,
   ...enSettings,
   ...enReview,
+  ...enShowcase,
 } as const satisfies Readonly<Record<string, string>>;

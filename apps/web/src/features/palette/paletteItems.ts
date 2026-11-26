@@ -1,13 +1,14 @@
 /** Command palette catalog: quick actions, seats, subagents, and Project Pods (each a runnable item). */
-import type { CampusSnapshot, ProjectPod, SeatId, SeatInstance, SubagentSummary } from "@agc/shared-types";
+import type { CampusSnapshot, ProjectPod, SeatId, SeatInstance, SubagentSummary } from "@acr/shared-types";
 import type { LucideIcon } from "lucide-react";
-import { Archive, Camera, Hammer, Languages, ListTree, LockKeyhole, Plus, ScrollText, Settings, SunMoon, Trophy } from "lucide-react";
+import { Archive, Camera, FolderKanban, Hammer, Languages, ListTree, LockKeyhole, Plus, ScrollText, Settings, SunMoon, Trophy } from "lucide-react";
 import { useMemo } from "react";
 
 import type { Locale, TranslateFn } from "../../i18n";
-import { useI18n } from "../../i18n";
-import { liveSeats, useGuildStore, useUiStore } from "../../stores";
+import { SUPPORTED_LOCALES, localeDescriptor, useI18n } from "../../i18n";
+import { liveSeats, selectLocale, useGuildStore, useUiStore } from "../../stores";
 import { LIGHTING_MOODS } from "../../ui";
+import { beginProjectCarpetPlacement } from "../build-mode";
 import { fuzzyScore } from "./fuzzy";
 
 export type PaletteGroup = "actions" | "seats" | "subagents" | "pods";
@@ -43,12 +44,11 @@ const MIN_SCORE_PER_CHAR = 6;
 interface CatalogContext {
   t: TranslateFn;
   locale: Locale;
-  setLocale: (locale: Locale) => void;
   snapshot: CampusSnapshot | null;
   canvas: CanvasActions;
 }
 
-function quickActions({ t, locale, setLocale, snapshot, canvas }: CatalogContext): PaletteItem[] {
+function quickActions({ t, locale, snapshot, canvas }: CatalogContext): PaletteItem[] {
   const ui = useUiStore.getState;
   const action = (id: string, title: string, subtitle: string, icon: LucideIcon, run: () => void, keywords = ""): PaletteItem => ({
     id: `action:${id}`,
@@ -63,19 +63,17 @@ function quickActions({ t, locale, setLocale, snapshot, canvas }: CatalogContext
   const seatPod = snapshot?.seats.find((seat) => seat.seatId === state.selectedSeatId)?.projectId;
   const boardPod = seatPod ?? snapshot?.projects.find((pod) => pod.orphanedAt === null)?.id ?? null;
   const nextMood = LIGHTING_MOODS[(LIGHTING_MOODS.indexOf(state.lightingMood) + 1) % LIGHTING_MOODS.length] ?? "morning";
-  const nextLocale: Locale = locale === "en" ? "zh-CN" : "en";
+  const nextLocale = SUPPORTED_LOCALES[(SUPPORTED_LOCALES.indexOf(locale) + 1) % SUPPORTED_LOCALES.length] ?? locale;
   const items = [
+    action("showcase", t("hud.projects"), t("cmdk.action.showcase"), FolderKanban, () => ui().openProjectShowcase(), "projects showcase manage budgets caps repository carpet seats"),
     action("build", state.buildModeEnabled ? t("build.exit") : t("build.enter"), t("cmdk.action.build"), Hammer, () => ui().setBuildMode(!state.buildModeEnabled), "build furniture layout"),
     action("treasury", t("hud.treasury"), t("cmdk.action.treasury"), Trophy, () => ui().setStatsOpen(true), "stats ledgers quota usage coins"),
     action("settings", t("hud.openSettings"), t("cmdk.action.settings"), Settings, () => ui().setSettingsOpen(true), "preferences options"),
     action("roster", t("hud.roster"), t("cmdk.action.roster"), ListTree, () => ui().setRosterOpen(!state.rosterOpen), "seats list accessible"),
     action("mood", t("cmdk.action.mood", { mood: t(`settings.lightingMood.${nextMood}`) }), t("settings.lightingMood"), SunMoon, () => ui().setLightingMood(nextMood), "lighting theme morning afternoon evening"),
-    action("language", t("cmdk.action.language", { language: t(`settings.language.${nextLocale}`) }), t("settings.language"), Languages, () => setLocale(nextLocale), "language locale english chinese 中文"),
+    action("language", t("cmdk.action.language", { language: localeDescriptor(nextLocale).nativeName }), t("settings.language"), Languages, () => selectLocale(nextLocale), "language locale english chinese 中文"),
     action("camera", t("campus.resetCamera"), t("cmdk.action.camera"), Camera, canvas.resetCamera, "camera view home"),
-    action("found", t("campus.createPod"), t("cmdk.action.found"), Plus, () => {
-      ui().setBuildMode(true);
-      ui().setBuildDraft({ assetId: "coding_desk", stationKind: "coding_desk", rot: 0, movingObjectId: null });
-    }, "new project pod desk"),
+    action("found", t("campus.createPod"), t("cmdk.action.found"), Plus, beginProjectCarpetPlacement, "new project pod carpet rug desk"),
     action("storage", t("build.storage.title"), t("cmdk.action.storage"), Archive, () => ui().setProjectStorageOpen(true), "orphaned restore shelf"),
     action("lock", t("settings.companion.lockPreview"), t("cmdk.action.lock"), LockKeyhole, () => ui().setCompanionLockPreview(true), "companion phone unlock"),
   ];
@@ -87,7 +85,7 @@ function catalog(context: CatalogContext): PaletteItem[] {
   const { t, snapshot, canvas } = context;
   const ui = useUiStore.getState;
   const pods = snapshot?.projects ?? [];
-  const podName = (projectId: string): string => pods.find((pod) => pod.id === projectId)?.name ?? "—";
+  const podName = (projectId: string): string => pods.find((pod) => pod.id === projectId)?.name ?? t("common.unknown");
   const seats = liveSeats(snapshot);
   const seatItems: PaletteItem[] = seats.map((seat) => ({
     id: `seat:${seat.seatId}`,
@@ -131,13 +129,13 @@ function catalog(context: CatalogContext): PaletteItem[] {
 
 /** Ranked, grouped matches for `query` (empty query → the default catalog order). */
 export function usePaletteResults(query: string, canvas: CanvasActions): PaletteItem[] {
-  const { t, locale, setLocale } = useI18n();
+  const { t, locale } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
   const open = useUiStore((state) => state.paletteOpen);
   const items = useMemo(() => {
     if (!open) return [];
-    return catalog({ t, locale, setLocale, snapshot, canvas });
-  }, [open, t, locale, setLocale, snapshot, canvas]);
+    return catalog({ t, locale, snapshot, canvas });
+  }, [open, t, locale, snapshot, canvas]);
   return useMemo(() => {
     const needle = query.trim();
     if (!needle) return PALETTE_GROUPS.flatMap((group) => items.filter((item) => item.group === group).slice(0, GROUP_LIMIT));

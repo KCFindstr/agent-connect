@@ -1,6 +1,7 @@
 /** Sandbox Whiteboard quests/posts and Guild Master rewards (Ledger 4). */
-import type { ModelCareerView, RewardEvent, WhiteboardPost, WhiteboardTask } from "@agc/shared-types";
+import type { ModelCareerView, RewardEvent, WhiteboardPost, WhiteboardTask } from "@acr/shared-types";
 
+import { translateCurrent } from "../../i18n";
 import { agentMessage } from "../chatFactory";
 import { DaemonClientError } from "../errors";
 import { randomId } from "../requestId";
@@ -63,7 +64,7 @@ export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMess
         seq: nextSeq(current),
         authorSeatId: seatId,
         authorLabel: seat.displayName,
-        contentMd: `On it! 🙋 (re: post #${post.seq})`,
+        contentMd: translateCurrent("demo.reply.whiteboardAck", { seq: post.seq }),
         mentionSeatIds: [],
         createdAt: nowIso(),
       };
@@ -96,7 +97,7 @@ export function transitionDemoTask(ctx: SandboxContext, args: TransitionWhiteboa
     const task = board.tasks.find((candidate) => candidate.taskId === args.taskId);
     if (!task) continue;
     if (task.version !== args.expectedVersion) {
-      throw new DaemonClientError("CONFLICT", `Quest moved to version ${task.version} — refresh and retry`);
+      throw new DaemonClientError("CONFLICT", `Quest moved to version ${task.version}: refresh and retry`);
     }
     const next: WhiteboardTask = {
       ...task,
@@ -156,7 +157,7 @@ export function awardDemoReward(ctx: SandboxContext, args: AwardRewardArgs): Rew
   // Anti-gaming: work-focused seats never learn about rewards, so they can't optimize for them.
   if (seat.autonomyMode === "living") {
     ctx.scheduler.after(900, () =>
-      ctx.scheduler.upsertChat(seatThreadKey(seat.seatId), agentMessage(seat.seatId, seat.displayName, "Thank you, Guild Master! ♪ ✨")),
+      ctx.scheduler.upsertChat(seatThreadKey(seat.seatId), agentMessage(seat.seatId, seat.displayName, translateCurrent("demo.reply.rewardThanks"))),
     );
   }
   return event;

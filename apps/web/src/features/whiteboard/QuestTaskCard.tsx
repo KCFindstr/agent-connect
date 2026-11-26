@@ -1,5 +1,5 @@
 /** One Quest card: status, optimistic-lock `v{version}`, claimed-by portrait, and legal transitions. */
-import type { SeatId, SeatInstance, WhiteboardTask } from "@agc/shared-types";
+import type { SeatId, SeatInstance, WhiteboardTask } from "@acr/shared-types";
 import { Ban, CheckCheck, Eye, Hand, RotateCcw } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
@@ -57,7 +57,7 @@ export function QuestTaskCard({ task, podSeats, defaultSeatId }: QuestTaskCardPr
           v{task.version}
         </GuildBadge>
       </header>
-      {task.descriptionMd ? <MarkdownLite text={task.descriptionMd} className="text-[12.5px] text-ink-soft" /> : null}
+      {task.descriptionMd ? <MarkdownLite text={task.descriptionMd} className="text-[12.5px] leading-relaxed text-ink-soft" /> : null}
       <div className="flex items-center gap-2 text-[12px]">
         {claimer ? (
           <>
@@ -75,13 +75,13 @@ export function QuestTaskCard({ task, podSeats, defaultSeatId }: QuestTaskCardPr
         <span className="ms-auto flex-none text-[11px] text-ink-muted">{relative(task.updatedAt)}</span>
       </div>
       {canTransition ? null : <p className="text-[11.5px] text-ink-muted">{t("whiteboard.quests.transitionsUnavailable")}</p>}
-      <div className="flex flex-wrap items-end gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         {(canTransition ? transitionsFor(task.status) : []).map((transition) => {
           const meta = ACTION_META[transition.action];
           const Icon = meta.icon;
           const claim = transition.action === "claim";
           return (
-            <span key={transition.action} className="inline-flex items-end gap-1.5">
+            <span key={transition.action} className="inline-flex items-center gap-1.5">
               {claim && podSeats.length > 1 ? (
                 <GuildSelect
                   size="sm"

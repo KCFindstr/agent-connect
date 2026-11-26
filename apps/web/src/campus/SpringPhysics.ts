@@ -3,7 +3,7 @@
  * 120 Hz fixed-timestep second-order springs, periodic keyframe curves (PoC `curve()`),
  * PriConne gait leg/arm evaluators, and the drag pendulum.
  */
-import type { DerivedAnimationState } from "@agc/shared-types";
+import type { DerivedAnimationState } from "@acr/shared-types";
 
 import { MAX_FRAME_DT_S } from "./constants";
 import type { CurveKeyframes } from "./types";

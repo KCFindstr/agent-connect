@@ -62,7 +62,7 @@ export type ArtifactProvenance =
 
 /**
  * Public immutable SHA-256 content-addressed artifact metadata (P1-9).
- * Omits internal host `blobPath` — clients fetch content via authorized `artifactId`.
+ * Omits internal host `blobPath`: clients fetch content via authorized `artifactId`.
  */
 export interface WhiteboardArtifact {
   artifactId: ArtifactId;

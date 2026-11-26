@@ -1,4 +1,4 @@
-import type { DerivedAnimationState, SeatRole } from "@agc/shared-types";
+import type { DerivedAnimationState, SeatRole } from "@acr/shared-types";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";

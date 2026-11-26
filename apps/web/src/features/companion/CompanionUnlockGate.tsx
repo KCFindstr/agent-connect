@@ -20,6 +20,7 @@ import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
 import { useCompanionConfigStore, useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildTextField } from "../../ui";
+import { LanguageMenu } from "../hud/LanguageMenu";
 import { useNow } from "../shared/useNow";
 import { canResumeSession, challengeFromLocation, enrollThisDevice, resumeServerSession } from "./unlockFlow";
 
@@ -27,7 +28,7 @@ const MAX_ATTEMPTS = 5;
 const COOLDOWN_MS = 30_000;
 
 export function CompanionUnlockGate(): ReactElement {
-  const { t, locale, setLocale } = useI18n();
+  const { t } = useI18n();
   const titleId = useId();
   const now = useNow(1000);
   const ime = useImeGuard();
@@ -117,9 +118,7 @@ export function CompanionUnlockGate(): ReactElement {
             <h1 id={titleId} className="pcr-display text-[20px] text-ink">{t("unlock.title")}</h1>
             <p className="text-[12.5px] leading-snug text-ink-soft">{live ? t("unlock.subtitle") : t("unlock.previewSubtitle")}</p>
           </div>
-          <GuildButton size="xs" variant="ghost" lang={locale === "en" ? "zh-CN" : "en"} onClick={() => setLocale(locale === "en" ? "zh-CN" : "en")}>
-            {locale === "en" ? "中文" : "EN"}
-          </GuildButton>
+          <LanguageMenu variant="compact" />
         </div>
         {live ? null : (
           <div role="note" className="flex flex-col gap-1 rounded-xl border-2 border-lavender/60 bg-lavender/10 px-3 py-2">

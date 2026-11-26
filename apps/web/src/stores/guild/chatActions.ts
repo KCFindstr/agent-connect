@@ -1,11 +1,13 @@
 /** Prompts, native `/` commands, `@mention` spotlight, and the campus effect queues. */
-import type { CommandInvokeResponse } from "@agc/shared-types";
+import type { CommandInvokeResponse } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
 import type { ChatTone } from "../../services";
 import {
+  DaemonClientError,
   buildMentionDirectory,
   commandResultEntry,
+  getCompanionCredGen,
   humanMessage,
   newClientRequestId,
   parseMentions,
@@ -17,7 +19,7 @@ import {
 import { pushToast } from "../../ui";
 import { findRuntime, findSeat, originSeatForTarget } from "../selectors";
 import type { GuildGet, GuildSet } from "./support";
-import { getClient, reportError, upsertThreadEntry } from "./support";
+import { captureScopeOrigin, getClient, isScopeOriginActive, reportError, upsertThreadEntry } from "./support";
 import type { GuildChatActions, PaperAirplaneRequest } from "./types";
 
 const RESULT_TONE: Readonly<Record<CommandInvokeResponse["kind"], ChatTone>> = {
@@ -49,33 +51,52 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       const trimmed = text.trim();
       if (!trimmed) return false;
       const { snapshot } = get();
+      const origin = captureScopeOrigin(get);
+      const originCredGen = getCompanionCredGen();
+      if (origin.epoch === null || snapshot === null) {
+        reportError(new DaemonClientError("CONFLICT", "Cannot send prompt until an active daemon epoch is confirmed"));
+        return false;
+      }
       const threadKey = threadKeyForTarget(target);
-      const origin = originSeatForTarget(snapshot, target);
-      const wasBusy = findRuntime(snapshot, origin)?.activeOperation != null;
+      const originSeat = originSeatForTarget(snapshot, target);
+      const wasBusy = findRuntime(snapshot, originSeat)?.activeOperation != null;
       const optimistic = humanMessage(trimmed, "sending");
       upsert(threadKey, optimistic);
-      const directory = buildMentionDirectory(snapshot?.seats ?? [], snapshot?.projects ?? []);
+      const directory = buildMentionDirectory(snapshot.seats, snapshot.projects);
       const planes: PaperAirplaneRequest[] = parseMentions(trimmed, directory)
-        .filter((seat) => origin !== null && seat.seatId !== origin)
-        .map((seat) => ({ id: randomId("plane"), fromSeatId: origin ?? seat.seatId, toSeatId: seat.seatId }));
+        .filter((seat) => originSeat !== null && seat.seatId !== originSeat)
+        .map((seat) => ({ id: randomId("plane"), fromSeatId: originSeat ?? seat.seatId, toSeatId: seat.seatId }));
       if (planes.length > 0) {
         set((state) => ({ pendingPaperAirplanes: [...state.pendingPaperAirplanes, ...planes] }));
         playChime("mention");
       } else {
         playChime("send");
       }
+      const canReconcileSurvivingEntry = (): boolean => {
+        if (getClient() !== origin.client || get().connectionState === "unauthorized") return false;
+        if (origin.client.mode === "companion" && getCompanionCredGen() !== originCredGen) return false;
+        return (get().chatByThread[threadKey] ?? []).some((entry) => entry.id === optimistic.id);
+      };
       try {
-        const ack = await getClient().admitOperation({
+        const ack = await origin.client.admitOperation({
           clientRequestId: newClientRequestId(),
           target,
           input: { kind: "literal_prompt", text: trimmed, attributedContext: [] },
           expectedTurnId: null,
         });
+        // Reconcile within the exact scope OR for a surviving entry across a same-credential reset (R10 P2 #4).
+        if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return false;
         upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : wasBusy ? "queued" : "delivered" });
         return ack.accepted;
       } catch (error) {
-        upsert(threadKey, { ...optimistic, delivery: "failed" });
-        reportError(error);
+        if (isScopeOriginActive(get, origin)) {
+          upsert(threadKey, { ...optimistic, delivery: "failed" });
+          reportError(error);
+          return false;
+        }
+        if (canReconcileSurvivingEntry()) {
+          upsert(threadKey, { ...optimistic, delivery: "unknown" });
+        }
         return false;
       }
     },
@@ -84,12 +105,14 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       const catalog = get().commandCatalogsBySeat[seatId];
       const seat = findSeat(get().snapshot, seatId);
       if (!catalog || !seat) return null;
+      // Capture full scope origin BEFORE dispatching so a stale response never refreshes or mutates a replacement scope (P1 #2).
+      const origin = captureScopeOrigin(get);
       const threadKey = seatThreadKey(seatId);
       const label = `${command.nativeSpelling}${args.trim() ? ` ${args.trim()}` : ""}`;
       upsert(threadKey, humanMessage(label, "delivered"));
       playChime("send");
       try {
-        const response = await getClient().invokeCommand({
+        const response = await origin.client.invokeCommand({
           targetSeatId: seatId,
           // The revision the user explicitly picked from; the daemon answers STALE_CATALOG if it moved.
           catalogRevision: catalogRevision ?? catalog.catalogRevision,
@@ -98,6 +121,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
           structuredArgs: null,
           clientRequestId: newClientRequestId(),
         });
+        if (!isScopeOriginActive(get, origin)) return null;
         upsert(threadKey, commandResultEntry(label, describeResponse(seat.displayName, response), RESULT_TONE[response.kind]));
         if (response.kind === "terminal_handoff") {
           set((state) => ({ terminalLeases: { ...state.terminalLeases, [seatId]: response.lease } }));
@@ -108,7 +132,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         }
         return response;
       } catch (error) {
-        reportError(error);
+        if (isScopeOriginActive(get, origin)) reportError(error);
         return null;
       }
     },
@@ -126,11 +150,13 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
     },
 
     refreshCommandCatalog: async (seatId) => {
+      const origin = captureScopeOrigin(get);
       try {
-        const catalog = await getClient().listCommands(seatId);
+        const catalog = await origin.client.listCommands(seatId);
+        if (!isScopeOriginActive(get, origin)) return;
         set((state) => ({ commandCatalogsBySeat: { ...state.commandCatalogsBySeat, [seatId]: catalog } }));
       } catch (error) {
-        reportError(error);
+        if (isScopeOriginActive(get, origin)) reportError(error);
       }
     },
 

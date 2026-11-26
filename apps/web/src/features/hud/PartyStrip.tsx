@@ -2,7 +2,7 @@
  * CrossPet summon / party strip: mini portraits of Leads and their subagents. Click focuses the
  * camera and opens the Inspector; dragging past a small threshold hands off to the campus engine.
  */
-import type { SeatInstance, SeatRuntimeSnapshot } from "@agc/shared-types";
+import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import type { PointerEvent, ReactElement, RefObject } from "react";
 import { useRef } from "react";
 
@@ -115,11 +115,12 @@ export function PartyStrip({ canvasRef }: { canvasRef: RefObject<CampusCanvasHan
       variant="glass"
       padding="none"
       flourishes={false}
+      innerBorder={false}
       className="pointer-events-auto max-w-[calc(100vw_-_1.5rem)] rounded-full shadow-lg"
       style={cssVars({ "--panel-radius": "999px" })}
-      bodyClassName="px-3 py-1.5"
+      bodyClassName="p-0"
     >
-      <ul aria-label={t("hud.party")} className="pcr-no-scrollbar flex items-end gap-2.5 overflow-x-auto">
+      <ul aria-label={t("hud.party")} className="pcr-no-scrollbar flex items-end gap-2.5 overflow-x-auto px-4 pt-3 pb-2">
         {seats.map((seat) => (
           <PartyMember key={seat.seatId} seat={seat} runtime={findRuntime(snapshot, seat.seatId)} canvasRef={canvasRef} />
         ))}

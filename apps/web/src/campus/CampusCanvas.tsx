@@ -3,7 +3,7 @@
  * calls, exposes `CampusCanvasHandle`, hosts the DOM overlay and handles HTML5 dock drops.
  * No Pixi object ever enters React state.
  */
-import type { SeatId } from "@agc/shared-types";
+import type { SeatId } from "@acr/shared-types";
 import {
   useEffect,
   useImperativeHandle,
@@ -97,6 +97,7 @@ export function CampusCanvas({
       onOpenApprovals: (seatId) => callbacksRef.current?.onOpenApprovals?.(seatId),
       onInspectStation: (objectId) => callbacksRef.current?.onInspectStation?.(objectId),
       onOpenProjectTalk: (projectId) => callbacksRef.current?.onOpenProjectTalk?.(projectId),
+      onOpenProjectShowcase: (projectId) => callbacksRef.current?.onOpenProjectShowcase?.(projectId),
       onCharacterDrop: (drop) => callbacksRef.current?.onCharacterDrop?.(drop),
       onBuildPreviewChange: (preview) => callbacksRef.current?.onBuildPreviewChange?.(preview),
       onBuildPlace: (preview) => callbacksRef.current?.onBuildPlace?.(preview),
@@ -168,6 +169,15 @@ export function CampusCanvas({
       onFocusSeat: (seatId) => {
         engine?.focusSeat(seatId);
       },
+      onOpenProjectShowcase: (projectId, clientX, clientY) => {
+        if (engine) {
+          engine.activateProjectTag(projectId, clientX, clientY);
+          return;
+        }
+        callbacksRef.current?.onOpenProjectShowcase?.(projectId);
+      },
+      onHoverProjectTag: (projectId) => engine?.setProjectTagHover(projectId),
+      onMeasureProjectTag: (width, height) => engine?.setProjectTagSize(width, height),
     }),
     [callbacksRef, engine],
   );

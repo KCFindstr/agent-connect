@@ -1,6 +1,6 @@
 import type { enGameplay } from "./en.gameplay";
 
-/** 简体中文玩法文案（第三阶段：HUD、检视面板、输入框、项目会谈）— 键必须与英文一致。 */
+/** 简体中文玩法文案（第三阶段：HUD、检视面板、输入框、项目会谈）：键必须与英文一致。 */
 export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } = {
   // ── 错误与时间 ───────────────────────────────────────────────
   "errors.title": "公会小屋拒绝了请求 · {code}",
@@ -19,22 +19,29 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "hud.mode.tauri": "守护进程",
   "hud.mode.companion": "远程伙伴",
   "hud.mode.demo": "演示",
-  "hud.mode.demoHint": "本地沙盒 — 所有数据都不会离开此浏览器。",
+  "hud.mode.demoHint": "本地沙盒：所有数据都不会离开此浏览器。",
   "hud.openTreasury": "打开金库与统计",
   "hud.whiteboard": "公会白板",
   "hud.treasury": "金库与统计",
   "hud.companion.off": "远程伙伴已关闭",
   "hud.companion.on": "远程伙伴 · 已配对 {count} 台设备",
-  "hud.language": "切换语言",
+  "hud.projects": "项目展厅",
+  "hud.language.choose": "选择语言",
   "hud.roster": "伙伴名册",
   "hud.minimap": "小地图",
-  "hud.minimap.label": "校园小地图 — 点击即可移动镜头",
-  "hud.approvalSeal": "{count} 项等待你盖章 — 立即查看",
+  "hud.minimap.label": "公会小屋小地图 · 点击即可移动镜头",
+  "hud.approvalSeal": "{count} 项等待你盖章",
   "hud.party": "队伍",
-  "hud.party.drag": "检视 {name} · 拖到校园上可派往工作站",
+  "hud.party.drag": "检视 {name} · 拖到公会小屋上可派往工作站",
   "hud.quickPrompt.open": "快速对话（/）",
   "hud.quickPrompt.target": "发送给",
   "hud.quickPrompt.podTarget": "{name} · 项目会谈",
+  "hud.quickPrompt.template.reviewDiff.label": "审查改动",
+  "hud.quickPrompt.template.reviewDiff.prompt": "在提交前审查当前未提交的改动，检查正确性、安全性、边界情况与缺失的测试。",
+  "hud.quickPrompt.template.traceFailingTest.label": "追踪失败测试",
+  "hud.quickPrompt.template.traceFailingTest.prompt": "运行失败的测试，逐一追踪每个失败的根本原因，并给出带准确文件路径的最小安全修复方案。",
+  "hud.quickPrompt.template.summarizeStatus.label": "总结项目状态",
+  "hud.quickPrompt.template.summarizeStatus.prompt": "用 5 条简短要点总结此项目的当前进展、未完成任务与阻塞项。",
 
   // ── 运行框架 ─────────────────────────────────────────────────
   "harness.codex": "Codex",
@@ -44,7 +51,8 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
 
   // ── 检视面板 ─────────────────────────────────────────────────
   "inspector.tabs": "检视面板分区",
-  "inspector.tab.chat": "任务对话",
+  "inspector.tab.chat": "对话",
+  "inspector.tab.profile": "概览",
   "inspector.tab.subagents": "子代理",
   "inspector.tab.artifacts": "产物",
   "inspector.tab.terminal": "终端",
@@ -56,8 +64,9 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "inspector.wake": "唤醒",
   "inspector.workingOn": "正在处理：{summary}",
   "inspector.fullControl.title": "授予完全控制？",
-  "inspector.fullControl.body": "{name} 将不经询问执行所有命令 — 包括删除与网络请求。仅在可信的沙盒工作区中使用。",
+  "inspector.fullControl.body": "{name} 将不经询问执行所有命令（包括删除与网络请求）。仅在可信的沙盒工作区中使用。",
   "inspector.fullControl.confirm": "确定，授予完全控制",
+  "approvals.inline.title": "{count} 项等待你的决定",
 
   // ── 五轴诊断 ─────────────────────────────────────────────────
   "diagnostics.title": "五轴运行时诊断",
@@ -84,7 +93,7 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   // ── 对话时间线 ───────────────────────────────────────────────
   "chat.guildMaster": "公会会长",
   "chat.system": "公会",
-  "chat.empty": "还没有消息 — 打个招呼吧！✨",
+  "chat.empty": "还没有消息，打个招呼吧！✨",
   "chat.timeline": "任务对话时间线",
   "chat.tool.running": "运行中",
   "chat.tool.succeeded": "完成",
@@ -100,6 +109,7 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "chat.delivery.queued": "已排队",
   "chat.delivery.delivered": "已送达",
   "chat.delivery.failed": "未送达",
+  "chat.delivery.unknown": "送达状态未知",
 
   // ── 输入框 ───────────────────────────────────────────────────
   "composer.label": "消息输入框",
@@ -116,6 +126,7 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "composer.mode.pod": "幕僚长",
   "composer.directTo": "直接发给 @{name}",
   "composer.sendPlain": "作为纯文本发送",
+  "composer.starters": "快捷开场",
   "composer.commands.title": "原生命令",
   "composer.commands.empty": "没有匹配的命令",
   "composer.commands.loading": "正在加载命令注册表…",
@@ -123,7 +134,7 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "composer.mentions.coldWake": "打盹中 · 唤醒约 {tokens} tokens",
   "composer.mentions.awake": "清醒",
   "composer.result.dispatched": "已派发给 {name}。",
-  "composer.result.terminal": "终端租约已就绪 — 请在“终端”页继续。",
+  "composer.result.terminal": "终端租约已就绪，请在“终端”页继续。",
   "composer.result.rejected": "{code}：{reason}",
   "command.exec.passthrough": "原生",
   "command.exec.mapped_rpc": "映射",
@@ -138,14 +149,14 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "approvals.collapse": "收起",
   "approvals.bytes": "{size} 字节",
   "approvals.lines": "{count} 行",
-  "approvals.gate": "批准前请先展开完整命令。",
+  "approvals.gate": "批准前请先查看完整命令并确认。",
   "approvals.loadPayload": "加载完整内容",
   "approvals.fromChild": "来自 {name}",
   "approvals.questions.submit": "提交回答",
   "approvals.questions.single": "单选",
   "approvals.questions.multi": "多选",
   "approvals.questions.freeform": "你的回答",
-  "approvals.questions.secret": "机密 — 已遮蔽且不会写入日志",
+  "approvals.questions.secret": "机密：已遮蔽且不会写入日志",
   "approvals.questions.reveal": "显示",
   "approvals.questions.hide": "隐藏",
   "approvals.questions.incomplete": "请回答所有问题后再继续。",
@@ -174,7 +185,7 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "terminal.expires": "{time}过期",
   "terminal.sameSession": "同一会话",
   "terminal.newSession": "新会话",
-  "terminal.sealed": "argv 与 cwd 始终封存在守护进程内 — 此租约按设计不透明。",
+  "terminal.sealed": "argv 与 cwd 始终封存在守护进程内：此租约按设计不透明。",
   "terminal.ptyCommands": "仅终端命令",
   "terminal.launch": "启动",
   "terminal.noPty": "该运行框架没有仅终端命令。",
@@ -216,7 +227,7 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "projectTalk.mergeQueue": "合并队列",
   "projectTalk.mergeQueue.empty": "暂无待合并的内容。",
   "projectTalk.conflict": "冲突任务",
-  "projectTalk.conflict.none": "没有冲突 — 整合者很开心 ✨",
+  "projectTalk.conflict.none": "没有冲突，整合者很开心 ✨",
   "projectTalk.openWhiteboard": "打开白板",
   "projectTalk.orphaned": "该项目正在项目仓库中休息。",
 

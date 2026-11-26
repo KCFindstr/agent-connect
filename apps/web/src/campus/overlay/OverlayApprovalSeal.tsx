@@ -1,4 +1,4 @@
-import type { SeatId } from "@agc/shared-types";
+import type { SeatId } from "@acr/shared-types";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";

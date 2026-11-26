@@ -7,7 +7,7 @@ import type {
   SeatId,
   SeatInstance,
   SeatRuntimeSnapshot,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 export function patchSeat(snapshot: CampusSnapshot, seatId: SeatId, patch: Partial<SeatInstance>): CampusSnapshot {
   return {

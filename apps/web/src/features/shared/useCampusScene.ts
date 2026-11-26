@@ -1,5 +1,5 @@
 /** Campus scene input (snapshot + selection + activity hints) shared by the desktop and Pocket canvases. */
-import type { SeatId } from "@agc/shared-types";
+import type { SeatId } from "@acr/shared-types";
 import { useMemo } from "react";
 
 import type { CampusSceneState } from "../../campus";

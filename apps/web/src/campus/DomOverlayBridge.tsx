@@ -6,7 +6,7 @@
  * `transform: translate3d(x, y, 0)` (and `--arrow-angle`) straight onto element refs, skipping
  * elements whose anchor did not move.
  */
-import type { SeatId } from "@agc/shared-types";
+import type { ProjectId, SeatId } from "@acr/shared-types";
 import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ReactElement } from "react";
 
 import { cx } from "../ui";
@@ -14,6 +14,7 @@ import type { OverlayChannel, OverlayFrame } from "./OverlayChannel";
 import { OverlayApprovalSeal } from "./overlay/OverlayApprovalSeal";
 import { OverlayEdgeArrow } from "./overlay/OverlayEdgeArrow";
 import { OverlayNameplate } from "./overlay/OverlayNameplate";
+import { OverlayProjectTag } from "./overlay/OverlayProjectTag";
 import { OverlaySpeechBubble } from "./overlay/OverlaySpeechBubble";
 import { OverlaySubagentBadge } from "./overlay/OverlaySubagentBadge";
 import type { OverlayItemKind, ProjectedOverlayItem } from "./types";
@@ -23,6 +24,11 @@ export interface DomOverlayActions {
   onOpenApprovals: (seatId: SeatId) => void;
   onSelectSubagent: (parentSeatId: SeatId, childId: string) => void;
   onFocusSeat: (seatId: SeatId) => void;
+  onOpenProjectShowcase: (projectId: ProjectId, clientX: number, clientY: number) => void;
+  /** Pointer entered (project) or left (`null`) the floating Project Carpet tag. */
+  onHoverProjectTag: (projectId: ProjectId | null) => void;
+  /** Measured CSS size of the rendered floating Project Carpet tag for 2D occlusion checks. */
+  onMeasureProjectTag?: (width: number, height: number) => void;
 }
 
 export interface DomOverlayBridgeProps extends DomOverlayActions {
@@ -30,8 +36,9 @@ export interface DomOverlayBridgeProps extends DomOverlayActions {
   className?: string;
 }
 
-/** Stacking: nameplates < badges < bubbles < seals < edge arrows. */
+/** Stacking: carpet tag < nameplates < badges < bubbles < seals < edge arrows. */
 const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
+  project_tag: "z-[5]",
   nameplate: "z-10",
   subagent_badge: "z-20",
   bubble: "z-30",
@@ -51,6 +58,10 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
       return <OverlayEdgeArrow item={item} onFocusSeat={actions.onFocusSeat} />;
     case "subagent_badge":
       return <OverlaySubagentBadge item={item} onSelectSubagent={actions.onSelectSubagent} />;
+    case "project_tag":
+      return (
+        <OverlayProjectTag item={item} onOpenProjectShowcase={actions.onOpenProjectShowcase} onHoverChange={actions.onHoverProjectTag} />
+      );
   }
 }
 
@@ -98,10 +109,17 @@ export function DomOverlayBridge({ channel, className, ...actions }: DomOverlayB
     return () => channel.setFrameSink(null);
   }, [channel]);
 
-  // Position freshly mounted elements immediately instead of waiting for the next tick.
+  // Position freshly mounted elements immediately and measure the floating project tag box.
   useLayoutEffect(() => {
     channel.replayFrame();
-  }, [channel, items]);
+    if (!actions.onMeasureProjectTag) return;
+    for (const item of items) {
+      if (item.kind !== "project_tag") continue;
+      const host = elements.current.get(item.key);
+      const rect = host?.firstElementChild?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) actions.onMeasureProjectTag(rect.width, rect.height);
+    }
+  }, [channel, items, actions.onMeasureProjectTag]);
 
   return (
     <div className={cx("pointer-events-none absolute inset-0 overflow-hidden", className)}>

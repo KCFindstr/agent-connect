@@ -1,12 +1,14 @@
 /** Pure derivations over store data (no React) — reused by hooks, actions, and the sandbox UI. */
 import type {
   AccountQuotaRecord,
+  ApprovalChoice,
   ApprovalFullPayloadView,
   ApprovalRecord,
   CampusSnapshot,
   ChildAddressHandle,
   DispatchTarget,
   HarnessKind,
+  PendingRequestPayload,
   ProjectId,
   ProjectPod,
   SeatId,
@@ -14,7 +16,7 @@ import type {
   SeatRuntimeSnapshot,
   SessionContextMetrics,
   SubagentSummary,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 import type { FourLedgersSnapshot } from "../services";
 
@@ -76,6 +78,19 @@ export function viewMatchesApproval(view: ApprovalFullPayloadView, approval: App
     view.daemonEpoch === approval.daemonEpoch &&
     view.connGen === approval.connGen
   );
+}
+
+/**
+ * A matching authorized full view is authoritative over the (possibly scope-filtered) summary record:
+ * its `allowedChoices` win whenever the view carries them, else the record's apply.
+ */
+export function authoritativeAllowedChoices(approval: ApprovalRecord, view: ApprovalFullPayloadView | undefined): readonly ApprovalChoice[] {
+  return view?.allowedChoices ?? approval.allowedChoices;
+}
+
+/** The tagged request variant, preferring the matching authorized full view over the summary record. */
+export function authoritativeRequestPayload(approval: ApprovalRecord, view: ApprovalFullPayloadView | undefined): PendingRequestPayload | undefined {
+  return view?.payload ?? approval.requestPayload;
 }
 
 export function countPendingApprovals(snapshot: CampusSnapshot | null): number {

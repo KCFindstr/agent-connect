@@ -2,14 +2,14 @@
  * UI shell store: which drawers / modals are open, the Inspector selection, Build Mode draft, and
  * ambient presentation (lighting mood + motion override, mirrored onto `<html>` via `ui/lib/theme`).
  */
-import type { ApprovalId, ObjectId, ProjectId, SeatId } from "@agc/shared-types";
+import type { ApprovalId, ObjectId, ProjectId, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
 import type { LightingMood, MotionPreference } from "../ui";
 import { LIGHTING_MOODS, applyLightingMood, applyMotionPreference } from "../ui";
 
-export type InspectorTab = "chat" | "approvals" | "subagents" | "artifacts" | "terminal" | "reward";
+export type InspectorTab = "chat" | "profile" | "subagents" | "artifacts" | "terminal" | "reward";
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
 export type StatsTab = "quotas" | "usage" | "context" | "careers";
 export type SettingsTab = "harnesses" | "swarm" | "appearance" | "companion";
@@ -22,7 +22,7 @@ export interface SeatMoveRequest {
 }
 
 export const INSPECTOR_DEFAULT_WIDTH_PX = 460;
-const STORAGE_KEY = "agc.ui";
+const STORAGE_KEY = "acr.ui";
 
 interface PersistedUi {
   lightingMood: LightingMood;
@@ -36,8 +36,10 @@ export interface UiState extends PersistedUi {
   selectedSeatId: SeatId | null;
   selectedChildId: string | null;
   inspectorTab: InspectorTab;
-  /** Approval the Inspector should scroll to / highlight (from the HUD seal). */
+  /** Pending approval the Inspector chat should scroll to / highlight inline (HUD seal, roster, campus). */
   focusedApprovalId: ApprovalId | null;
+  /** Monotonic counter bumped on each explicit approval-focus request so repeated clicks re-scroll (P2 #4). */
+  focusedApprovalNonce: number;
   projectTalkPodId: ProjectId | null;
   whiteboardPodId: ProjectId | null;
   /** Highest whiteboard post `seq` the user has seen, per pod (unread badges). */
@@ -49,9 +51,14 @@ export interface UiState extends PersistedUi {
   statsTab: StatsTab;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
-  /** Pending new coding desk awaiting the Project Setup form (null = closed). */
+  /** Pending new coding desk / carpet awaiting the Project Setup form (null = closed). */
   projectSetupPreview: BuildPlacementPreview | null;
+  /** Stable draft ID retained across repositioning when a founding anchor placement fails (P2 #4). */
+  projectFoundingDraftId: string | null;
   projectStorageOpen: boolean;
+  projectShowcaseOpen: boolean;
+  /** Pod the Project Showcase opens focused on (null = the full showcase overview). */
+  projectShowcasePodId: ProjectId | null;
   seatMoveRequest: SeatMoveRequest | null;
   paletteOpen: boolean;
   rosterOpen: boolean;
@@ -65,6 +72,7 @@ export interface UiState extends PersistedUi {
 export interface UiActions {
   openInspector: (seatId: SeatId, options?: { childId?: string | null; tab?: InspectorTab; approvalId?: ApprovalId | null }) => void;
   closeInspector: () => void;
+  clearFocusedApproval: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
   selectChild: (childId: string | null) => void;
   setInspectorWidth: (px: number) => void;
@@ -80,7 +88,10 @@ export interface UiActions {
   setSettingsOpen: (open: boolean, tab?: SettingsTab) => void;
   openProjectSetup: (preview: BuildPlacementPreview) => void;
   closeProjectSetup: () => void;
+  clearProjectFoundingDraft: () => void;
   setProjectStorageOpen: (open: boolean) => void;
+  openProjectShowcase: (projectId?: ProjectId | null) => void;
+  closeProjectShowcase: () => void;
   requestSeatMove: (request: SeatMoveRequest | null) => void;
   setPaletteOpen: (open: boolean) => void;
   setRosterOpen: (open: boolean) => void;
@@ -137,6 +148,7 @@ export const useUiStore = create<UiStore>()((set) => ({
   selectedChildId: null,
   inspectorTab: "chat",
   focusedApprovalId: null,
+  focusedApprovalNonce: 0,
   projectTalkPodId: null,
   whiteboardPodId: null,
   whiteboardSeenSeq: {},
@@ -148,7 +160,10 @@ export const useUiStore = create<UiStore>()((set) => ({
   settingsOpen: false,
   settingsTab: "harnesses",
   projectSetupPreview: null,
+  projectFoundingDraftId: null,
   projectStorageOpen: false,
+  projectShowcaseOpen: false,
+  projectShowcasePodId: null,
   seatMoveRequest: null,
   paletteOpen: false,
   rosterOpen: false,
@@ -165,13 +180,15 @@ export const useUiStore = create<UiStore>()((set) => ({
       selectedChildId: options.childId === undefined ? (state.selectedSeatId === seatId ? state.selectedChildId : null) : options.childId,
       inspectorTab: options.tab ?? state.inspectorTab,
       focusedApprovalId: options.approvalId ?? null,
+      focusedApprovalNonce: options.approvalId ? state.focusedApprovalNonce + 1 : state.focusedApprovalNonce,
     })),
   closeInspector: () => set({ inspectorOpen: false, focusedApprovalId: null }),
-  setInspectorTab: (tab) => set({ inspectorTab: tab }),
-  selectChild: (childId) => set({ selectedChildId: childId, inspectorTab: "chat" }),
+  clearFocusedApproval: () => set({ focusedApprovalId: null }),
+  setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
+  selectChild: (childId) => set({ selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null }),
   setInspectorWidth: (px) => set({ inspectorWidthPx: Math.round(px) }),
   // One right-hand drawer at a time: Project Talk and the Inspector replace each other.
-  openProjectTalk: (projectId) => set({ projectTalkPodId: projectId, inspectorOpen: false }),
+  openProjectTalk: (projectId) => set({ projectTalkPodId: projectId, inspectorOpen: false, focusedApprovalId: null }),
   closeProjectTalk: () => set({ projectTalkPodId: null }),
   openWhiteboard: (projectId) => set({ whiteboardPodId: projectId }),
   closeWhiteboard: () => set({ whiteboardPodId: null }),
@@ -184,9 +201,16 @@ export const useUiStore = create<UiStore>()((set) => ({
   setCreativeModeUnlocked: (unlocked) => set({ creativeModeUnlocked: unlocked }),
   setStatsOpen: (open, tab) => set((state) => ({ statsOpen: open, statsTab: tab ?? state.statsTab })),
   setSettingsOpen: (open, tab) => set((state) => ({ settingsOpen: open, settingsTab: tab ?? state.settingsTab })),
-  openProjectSetup: (preview) => set({ projectSetupPreview: preview }),
+  openProjectSetup: (preview) =>
+    set((state) => ({
+      projectSetupPreview: preview,
+      projectFoundingDraftId: state.projectFoundingDraftId ?? `found-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    })),
   closeProjectSetup: () => set({ projectSetupPreview: null }),
+  clearProjectFoundingDraft: () => set({ projectFoundingDraftId: null }),
   setProjectStorageOpen: (open) => set({ projectStorageOpen: open }),
+  openProjectShowcase: (projectId = null) => set({ projectShowcaseOpen: true, projectShowcasePodId: projectId }),
+  closeProjectShowcase: () => set({ projectShowcaseOpen: false, projectShowcasePodId: null }),
   requestSeatMove: (request) => set({ seatMoveRequest: request }),
   setPaletteOpen: (open) => set({ paletteOpen: open }),
   setRosterOpen: (open) => set({ rosterOpen: open }),

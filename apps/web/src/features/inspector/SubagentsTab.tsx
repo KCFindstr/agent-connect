@@ -1,5 +1,5 @@
 /** Lead's party: 3-tier interaction badge, status, active tool, pending count, open-thread action. */
-import type { SeatInstance, SeatRuntimeSnapshot } from "@agc/shared-types";
+import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import { MessagesSquare, Wrench } from "lucide-react";
 import type { ReactElement } from "react";
 

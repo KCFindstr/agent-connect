@@ -1,7 +1,8 @@
-/** Small shared Pixi `Graphics` path helpers (dashed polylines, iso diamonds, Pod glyphs). */
-import type { Graphics } from "pixi.js";
+/** Small shared Pixi helpers (dashed polylines, iso diamonds, draped carpets, Pod glyphs). */
+import type { Graphics, Sprite } from "pixi.js";
 
 import type { ShapeKind } from "../ui";
+import { affineFromTriangles, toPixiMatrix } from "./Affine";
 import { gridToWorld, type IsoProjection } from "./IsoMath";
 import type { GridBounds, Vec2 } from "./types";
 
@@ -67,6 +68,24 @@ export function floorRectPolygon(bounds: GridBounds, proj: IsoProjection): numbe
     gridToWorld(bounds.minGx, bounds.maxGz, 0, proj),
   ];
   return corners.flatMap((p) => [p.x, p.y]);
+}
+
+/** Drape the diamond `rug_pod` art (top, right and left texture corners) over a floor rectangle. */
+export function drapeRugSprite(sprite: Sprite, bounds: GridBounds, proj: IsoProjection): void {
+  const { width, height } = sprite.texture;
+  const matrix = affineFromTriangles(
+    [
+      { x: width / 2, y: 0 },
+      { x: width, y: height / 2 },
+      { x: 0, y: height / 2 },
+    ],
+    [
+      gridToWorld(bounds.minGx, bounds.minGz, 0, proj),
+      gridToWorld(bounds.maxGx, bounds.minGz, 0, proj),
+      gridToWorld(bounds.minGx, bounds.maxGz, 0, proj),
+    ],
+  );
+  sprite.setFromMatrix(toPixiMatrix(matrix));
 }
 
 export function tileDiamond(gx: number, gz: number, proj: IsoProjection, inset = 0): number[] {

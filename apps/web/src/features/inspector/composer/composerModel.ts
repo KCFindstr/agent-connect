@@ -1,5 +1,5 @@
 /** Pure composer parsing: `/` command & `@` mention tokens, filtering, and text replacement. */
-import type { CommandEntry } from "@agc/shared-types";
+import type { CommandEntry } from "@acr/shared-types";
 
 import type { MentionDirectoryEntry } from "../../../services";
 

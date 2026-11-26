@@ -22,8 +22,35 @@ export type {
   UiStore,
 } from "./uiStore";
 
-export { PAIRING_TTL_MS, companionOrigin, useCompanionConfigStore, useRemoteApprovalPolicy } from "./companionConfigStore";
+export { selectLocale } from "./localeActions";
+
+export {
+  PAIRING_TTL_MS,
+  companionOrigin,
+  selectConfirmedRemotePolicy,
+  selectConfirmedRequireStepUp,
+  useCompanionConfigStore,
+  useRemoteApprovalPolicy,
+} from "./companionConfigStore";
 export type { CompanionConfigStore, PairingChallenge } from "./companionConfigStore";
+
+export { projectSavingKey } from "./guild/support";
+export {
+  EMPTY_QUESTION_DRAFT,
+  clearAllQuestionDrafts,
+  clearQuestionDraft,
+  getQuestionDraft,
+  questionDraftKey,
+  setQuestionDraft,
+  subscribeQuestionDrafts,
+  useQuestionDraft,
+} from "./questionDraftStore";
+export type {
+  QuestionDraft,
+  QuestionDraftBinding,
+  QuestionFreeform,
+  QuestionSelections,
+} from "./questionDraftStore";
 
 export * from "./selectors";
 export * from "./hooks";

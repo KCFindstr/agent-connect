@@ -35,12 +35,13 @@ export function TopLeftGuildCrest(): ReactElement {
       variant="glass"
       padding="none"
       flourishes={false}
+      innerBorder={false}
       className="pointer-events-auto rounded-full shadow-lg"
       style={cssVars({ "--panel-radius": "999px" })}
       bodyClassName="flex items-center gap-2 py-1 ps-1.5 pe-2"
     >
       <GuildAssetIcon name="shield" size={30} alt="" />
-      <span className="pcr-display hidden max-w-[11rem] truncate text-[14px] text-ink sm:inline">{t("hud.guildName")}</span>
+      <span className="pcr-display hidden max-w-[11rem] truncate text-[14px] leading-[1.25] text-ink sm:inline">{t("hud.guildName")}</span>
       <GuildTooltip content={modeHint} side="bottom">
         <GuildBadge tabIndex={0} size="sm" tone={tone} shape="circle" aria-label={modeHint} className={connectionState === "reconnecting" ? "animate-pulse" : undefined}>
           {t(`hud.mode.${transportMode}`)}

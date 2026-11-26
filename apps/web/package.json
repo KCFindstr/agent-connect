@@ -1,5 +1,5 @@
 {
-  "name": "@agc/web",
+  "name": "@acr/web",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@agc/shared-types": "workspace:*",
+    "@acr/shared-types": "workspace:*",
     "lucide-react": "^0.511.0",
     "pixi.js": "^8.9.2",
     "react": "^19.1.0",

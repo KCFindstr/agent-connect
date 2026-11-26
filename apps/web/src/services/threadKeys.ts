@@ -1,4 +1,4 @@
-import type { DispatchTarget, ProjectId, SeatId } from "@agc/shared-types";
+import type { DispatchTarget, ProjectId, SeatId } from "@acr/shared-types";
 
 import type { ChatThreadKey } from "./types";
 

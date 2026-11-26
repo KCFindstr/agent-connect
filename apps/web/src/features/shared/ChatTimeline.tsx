@@ -1,6 +1,6 @@
-/** Scrolling chat timeline that keeps the newest entry in view. */
-import type { ReactElement } from "react";
-import { useEffect, useRef } from "react";
+/** Scrolling chat timeline that keeps the newest entry in view (unless something else owns the scroll). */
+import type { ReactElement, RefCallback, RefObject } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
@@ -11,10 +11,14 @@ import { ChatEntryCard } from "./ChatEntryCard";
 export interface ChatTimelineProps {
   entries: readonly ChatEntry[];
   emptyLabel?: string;
+  /** Suspend auto-scroll to the newest entry (e.g. while a focused inline approval is pending). */
+  holdScroll?: boolean;
+  /** Shared pre-insertion near-bottom flag owned by the thread wrapper (P2 #4). */
+  nearBottomRef?: RefObject<boolean>;
   className?: string;
 }
 
-function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
+export function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
   let current = node?.parentElement ?? null;
   while (current) {
     const overflowY = window.getComputedStyle(current).overflowY;
@@ -24,23 +28,70 @@ function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
-export function ChatTimeline({ entries, emptyLabel, className }: ChatTimelineProps): ReactElement {
-  const { t } = useI18n();
-  const reducedMotion = useReducedMotion();
-  const logRef = useRef<HTMLDivElement>(null);
-  const last = entries.at(-1);
+const NEAR_BOTTOM_PX = 88;
+
+/**
+ * Callback-ref hook tracking whether the nearest scroll container above the mounted thread node was
+ * near the bottom BEFORE new messages or tall inline approval cards expand `scrollHeight`. Using a
+ * callback ref ensures the scroll listener attaches even when the thread mounts asynchronously after
+ * an initial empty render (e.g. Pocket Chat before target hydration, P2 #6).
+ */
+export function useScrollerNearBottom(): { nearBottomRef: RefObject<boolean>; attachRef: RefCallback<HTMLElement> } {
+  const nearBottomRef = useRef(true);
+  const [anchorNode, setAnchorNode] = useState<HTMLElement | null>(null);
+  const attachRef = useCallback<RefCallback<HTMLElement>>((node) => {
+    setAnchorNode(node);
+  }, []);
 
   useEffect(() => {
-    if (!last) return;
+    const scroller = findScrollContainer(anchorNode);
+    if (!scroller) return undefined;
+    const update = (): void => {
+      nearBottomRef.current = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= NEAR_BOTTOM_PX;
+    };
+    update();
+    scroller.addEventListener("scroll", update, { passive: true });
+    return () => scroller.removeEventListener("scroll", update);
+  }, [anchorNode]);
+
+  return { nearBottomRef, attachRef };
+}
+
+export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBottomRef: sharedNearBottom, className }: ChatTimelineProps): ReactElement {
+  const { t } = useI18n();
+  const reducedMotion = useReducedMotion();
+  const logRef = useRef<HTMLDivElement | null>(null);
+  const { nearBottomRef: localNearBottom, attachRef } = useScrollerNearBottom();
+  const nearBottomRef = sharedNearBottom ?? localNearBottom;
+  const setLogNode = useCallback<RefCallback<HTMLDivElement>>(
+    (node) => {
+      logRef.current = node;
+      attachRef(node);
+    },
+    [attachRef],
+  );
+  const lastScrolledIdRef = useRef<string | null>(null);
+  const last = entries.at(-1);
+  const lastId = last?.id ?? null;
+
+  useEffect(() => {
+    if (!lastId || holdScroll) return;
+    const isInitial = lastScrolledIdRef.current === null;
+    if (!isInitial && lastScrolledIdRef.current === lastId) return;
     const scroller = findScrollContainer(logRef.current);
     if (!scroller) return;
-    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion ? "auto" : "smooth" });
-  }, [last?.id, last, reducedMotion]);
+    if (!isInitial && !nearBottomRef.current) {
+      lastScrolledIdRef.current = lastId;
+      return;
+    }
+    lastScrolledIdRef.current = lastId;
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: isInitial || reducedMotion ? "auto" : "smooth" });
+  }, [lastId, holdScroll, reducedMotion, nearBottomRef]);
 
   return (
-    <div ref={logRef} role="log" aria-live="polite" aria-label={t("chat.timeline")} className={cx("flex flex-col gap-3", className)}>
+    <div ref={setLogNode} role="log" aria-live="polite" aria-label={t("chat.timeline")} className={cx("flex flex-col gap-2", className)}>
       {entries.length === 0 ? (
-        <p className="py-8 text-center text-[13px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
+        <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
       ) : (
         entries.map((entry) => <ChatEntryCard key={entry.id} entry={entry} />)
       )}

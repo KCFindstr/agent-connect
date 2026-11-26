@@ -17,26 +17,126 @@ import type {
   CompanionProjectSummary,
   CompanionSeatSummary,
   OperationRecord,
+  ProjectId,
   ProjectPod,
   SeatRuntimeSnapshot,
-} from "@agc/shared-types";
+  TownObject,
+  TownTile,
+} from "@acr/shared-types";
 
-function toPod(project: CompanionProjectSummary, createdAt: string): ProjectPod {
-  return {
-    id: project.id,
-    name: project.name,
+import type { CompanionPodFieldState } from "./types";
+
+/** Track which additive fields a Companion payload actually reported vs omitted (legacy daemon compatibility). */
+export function extractCompanionPodFields(
+  projects: readonly CompanionProjectSummary[],
+): Readonly<Record<ProjectId, CompanionPodFieldState>> {
+  const fields: Record<ProjectId, CompanionPodFieldState> = {};
+  for (const project of projects) {
+    fields[project.id] = {
+      allowMultipleSeatsKnown: typeof project.allowMultipleSeatsPerFamily === "boolean",
+      rugBoundsState:
+        project.rugBounds === undefined ? "unknown" : project.rugBounds === null ? "none" : "present",
+    };
+  }
+  return fields;
+}
+
+/** Lay an updated summary over the cached pod: host-only fields (`repoPath`, trust hash, `createdAt`) stay as cached. */
+export function mergeCompanionProject(cached: ProjectPod, summary: CompanionProjectSummary): ProjectPod {
+  const next: ProjectPod = {
+    ...cached,
+    id: summary.id,
+    name: summary.name,
+    accentColor: summary.accentColor,
+    shapeGlyph: summary.shapeGlyph,
+    collaborationMode: summary.collaborationMode,
+    allowMultipleSeatsPerFamily:
+      typeof summary.allowMultipleSeatsPerFamily === "boolean"
+        ? summary.allowMultipleSeatsPerFamily
+        : cached.allowMultipleSeatsPerFamily,
+    coordinatorSeatId: summary.coordinatorSeatId,
+    policyRevision: summary.policyRevision,
+    maxTurnsPerHour: summary.maxTurnsPerHour,
+    maxTokensPerHour: summary.maxTokensPerHour,
+    maxSpendUsdPerDay: summary.maxSpendUsdPerDay,
+  };
+  return next;
+}
+
+/** A scoped summary as a renderable pod: the host repository path is never sent to a remote device (P1-13). */
+export function toCompanionPod(summary: CompanionProjectSummary, createdAt: string): ProjectPod {
+  const base: ProjectPod = {
+    id: summary.id,
+    name: summary.name,
     repoPath: null,
     repoTrustHash: null,
-    accentColor: project.accentColor,
-    shapeGlyph: project.shapeGlyph,
-    collaborationMode: project.collaborationMode,
-    allowMultipleSeatsPerFamily: false,
-    coordinatorSeatId: project.coordinatorSeatId,
+    accentColor: summary.accentColor,
+    shapeGlyph: summary.shapeGlyph,
+    collaborationMode: summary.collaborationMode,
+    allowMultipleSeatsPerFamily: typeof summary.allowMultipleSeatsPerFamily === "boolean" ? summary.allowMultipleSeatsPerFamily : false,
+    coordinatorSeatId: summary.coordinatorSeatId,
     whiteboardObjectId: null,
-    policyRevision: project.policyRevision,
+    policyRevision: summary.policyRevision,
     orphanedAt: null,
     createdAt,
+    maxTurnsPerHour: summary.maxTurnsPerHour,
+    maxTokensPerHour: summary.maxTokensPerHour,
+    maxSpendUsdPerDay: summary.maxSpendUsdPerDay,
   };
+  return mergeCompanionProject(base, summary);
+}
+
+/** Synthesize scope-filtered `rug_pod` objects from `summary.rugBounds` so live Pocket renders interactive carpets. */
+function companionCarpetObjects(projects: readonly CompanionProjectSummary[]): TownObject[] {
+  const rugs: TownObject[] = [];
+  for (const project of projects) {
+    const b = project.rugBounds;
+    if (!b) continue;
+    rugs.push({
+      id: `companion-rug:${project.id}`,
+      kind: "rug_pod",
+      assetId: "rug_pod",
+      gx: b.gx,
+      gz: b.gz,
+      rot: 0,
+      projectId: project.id,
+      metadata: { w: b.w, h: b.h },
+    });
+  }
+  return rugs;
+}
+
+/** Hard ceiling on synthesized Companion floor tiles so distant rug coordinates never OOM the tab (P1 #1). */
+const MAX_COMPANION_FLOOR_TILES = 4096;
+const COMPANION_RUG_PADDING = 1;
+
+/**
+ * Emit bounded, deduplicated floor tile patches strictly around each scoped carpet instead of
+ * filling the rectangle from `(0, 0)` (a 2×2 rug at `(500, 500)` emits 16 tiles, not 253,009).
+ */
+function companionFloorTiles(rugs: readonly TownObject[]): TownTile[] {
+  if (rugs.length === 0) return [];
+  const seen = new Set<string>();
+  const tiles: TownTile[] = [];
+  for (const rug of rugs) {
+    const w = typeof rug.metadata.w === "number" && Number.isInteger(rug.metadata.w) ? Math.min(32, Math.max(1, rug.metadata.w)) : 4;
+    const h = typeof rug.metadata.h === "number" && Number.isInteger(rug.metadata.h) ? Math.min(32, Math.max(1, rug.metadata.h)) : 4;
+    const minGx = rug.gx - COMPANION_RUG_PADDING;
+    const minGz = rug.gz - COMPANION_RUG_PADDING;
+    const maxGx = rug.gx + w + COMPANION_RUG_PADDING;
+    const maxGz = rug.gz + h + COMPANION_RUG_PADDING;
+    for (let gx = minGx; gx < maxGx; gx += 1) {
+      for (let gz = minGz; gz < maxGz; gz += 1) {
+        if (tiles.length >= MAX_COMPANION_FLOOR_TILES) return tiles;
+        const key = `${gx},${gz}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const border = gx === minGx || gx === maxGx - 1 || gz === minGz || gz === maxGz - 1;
+        tiles.push({ gx, gz, tileKind: border ? "tile_stone" : "tile_wood", variant: null });
+      }
+    }
+  }
+  return tiles;
 }
 
 function toApprovalRecord(summary: CompanionPendingApprovalSummary, createdAt: string): ApprovalRecord {
@@ -128,12 +228,13 @@ export function adaptCompanionSnapshot(raw: CompanionCampusSnapshot): CampusSnap
   const approvals = raw.pendingApprovals
     .filter((summary) => summary.decisionState === "pending")
     .map((summary) => toApprovalRecord(summary, raw.generatedAt));
+  const objects = companionCarpetObjects(raw.projects);
   return {
     daemonEpoch: raw.daemonEpoch,
     schemaVersion: 0,
-    tiles: [],
-    objects: [],
-    projects: raw.projects.map((project) => toPod(project, raw.generatedAt)),
+    tiles: companionFloorTiles(objects),
+    objects,
+    projects: raw.projects.map((project) => toCompanionPod(project, raw.generatedAt)),
     seats: raw.seats,
     runtimes: raw.seats.map((seat) => toRuntime(seat, approvals, raw)),
     generatedAt: raw.generatedAt,

@@ -1,10 +1,12 @@
 import type { TranslationDictionary } from "./types";
+import { zhCNDemo } from "./zh-CN.demo";
 import { zhCNGameplay } from "./zh-CN.gameplay";
 import { zhCNModals } from "./zh-CN.modals";
 import { zhCNSettings } from "./zh-CN.settings";
 import { zhCNReview } from "./zh-CN.review";
+import { zhCNShowcase } from "./zh-CN.showcase";
 
-/** 简体中文词典 — 必须与英文词典的键完全一致（由 TypeScript 强制校验）。 */
+/** 简体中文词典：必须与英文词典的键完全一致（由 TypeScript 强制校验）。 */
 export const zhCN: TranslationDictionary = {
   // ── App ──────────────────────────────────────────────────────
   "app.title": "Agent Connect: Re:Code",
@@ -45,17 +47,17 @@ export const zhCN: TranslationDictionary = {
   "hud.quests": "任务",
 
   // ── Campus ───────────────────────────────────────────────────
-  "campus.title": "公会小镇",
-  "campus.loading": "正在展开小镇地图…",
+  "campus.title": "公会小屋",
+  "campus.loading": "正在展开公会小屋地图…",
   "campus.zoomIn": "放大",
   "campus.zoomOut": "缩小",
   "campus.resetCamera": "重置视角",
   "campus.focusSeat": "聚焦 {name}",
   "campus.noPods": "还没有项目小队。创建第一个公会项目吧！",
   "campus.createPod": "创建项目小队",
-  "campus.emptyPod": "这个小队还没有伙伴——去名册里邀请一位吧。",
+  "campus.emptyPod": "这个小队还没有伙伴，去名册里邀请一位吧。",
   "campus.podSeats": "{count} 个席位",
-  "campus.orphanedPod": "仓库已丢失——小队正在休息",
+  "campus.orphanedPod": "仓库已丢失 · 小队正在休息",
   "campus.state.idle_sleeping": "打盹中",
   "campus.state.ready_hot": "待命",
   "campus.state.running_turn": "工作中",
@@ -67,15 +69,19 @@ export const zhCN: TranslationDictionary = {
   "campus.station.guild_whiteboard": "公会白板",
   "campus.station.quest_bell": "任务铃",
   "campus.station.decor": "装饰",
+  "campus.station.rug_pod": "项目地毯",
   "campus.canvasLabel": "公会小屋地图。拖动以平移，滚轮或双指缩放，WASD 或方向键移动镜头。",
   "campus.renderer.contextLost": "正在重新绘制公会小屋…",
-  "campus.renderer.failed": "无法启动公会画布 —— 当前设备不支持 WebGL。",
-  "campus.overlay.openApprovals": "{name}：{count} 项待审批 —— 打开审批",
+  "campus.renderer.failed": "无法启动公会画布：当前设备不支持 WebGL。",
+  "campus.overlay.openApprovals": "{name}：{count} 项待审批 · 打开审批",
   "campus.overlay.panTo": "移动镜头到 {name}",
   "campus.overlay.mentioned": "被提及",
   "campus.overlay.inspect": "查看 {name}",
   "campus.overlay.subagent": "{nickname} · {role}",
   "campus.overlay.preview": "实时预览",
+  "campus.projectTag.open": "在项目展厅中打开 {name}",
+  "campus.projectTag.seats": "活跃席位：{count}",
+  "campus.projectTag.pending": "待审批：{count}",
 
   // ── Seats ────────────────────────────────────────────────────
   "seat.role.lead": "队长",
@@ -84,7 +90,7 @@ export const zhCN: TranslationDictionary = {
   "seat.trust.user_trusted": "已信任的工作区",
   "seat.paused": "已暂停",
   "seat.keepWarm": "保持预热",
-  "seat.portraitLabel": "{name}——{state}",
+  "seat.portraitLabel": "{name} · {state}",
   "seat.transport.stopped": "已停止",
   "seat.transport.starting": "正在醒来…",
   "seat.transport.connected": "已连接",
@@ -94,10 +100,9 @@ export const zhCN: TranslationDictionary = {
 
   // ── Inspector ────────────────────────────────────────────────
   "inspector.title": "伙伴详情",
-  "inspector.noSelection": "在小镇上选择一位伙伴来查看详情。",
+  "inspector.noSelection": "在公会小屋中选择一位伙伴来查看详情。",
   "inspector.tab.overview": "概览",
   "inspector.tab.session": "会话",
-  "inspector.tab.approvals": "审批",
   "inspector.tab.party": "小队成员",
   "inspector.tab.commands": "命令",
   "inspector.tab.stats": "数据",
@@ -118,7 +123,7 @@ export const zhCN: TranslationDictionary = {
 
   // ── Approvals ────────────────────────────────────────────────
   "approvals.title": "审批请求",
-  "approvals.empty": "一切顺利——没有待处理的请求。",
+  "approvals.empty": "一切顺利，没有待处理的请求。",
   "approvals.queueCount": "{count} 项待处理",
   "approvals.risk.low": "低风险",
   "approvals.risk.medium": "中风险",
@@ -134,9 +139,9 @@ export const zhCN: TranslationDictionary = {
   "approvals.resolvedByVendor": "已在原生 CLI 中处理",
   "approvals.cwd": "工作目录",
   "approvals.digest": "操作摘要",
-  "approvals.payloadTruncated": "内容已截断（{size}）——批准前请查看完整请求。",
+  "approvals.payloadTruncated": "内容已截断（{size}），批准前请查看完整请求。",
   "approvals.acknowledgeFull": "我已查看完整内容",
-  "approvals.stepUpRequired": "高风险操作——请用通行密钥确认",
+  "approvals.stepUpRequired": "高风险操作：请用通行密钥确认",
 
   // ── Collaboration modes ──────────────────────────────────────
   "collaborationMode.label": "协作模式",
@@ -159,9 +164,9 @@ export const zhCN: TranslationDictionary = {
   "approvalMode.full_control.warning": "完全控制模式下，这位伙伴可以不经询问执行任何命令。",
 
   // ── Autonomy modes ───────────────────────────────────────────
-  "autonomyMode.label": "小镇自主度",
+  "autonomyMode.label": "小屋自主度",
   "autonomyMode.living": "生活模式",
-  "autonomyMode.living.description": "任务间隙会在小镇散步、和伙伴聊天、享用点心。",
+  "autonomyMode.living.description": "任务间隙会在公会小屋散步、和伙伴聊天、享用点心。",
   "autonomyMode.work_focused": "专注工作",
   "autonomyMode.work_focused.description": "一直待在书桌前，只回应工作相关的事。",
   "autonomyMode.silent": "静默",
@@ -181,7 +186,7 @@ export const zhCN: TranslationDictionary = {
   "whiteboard.claimedBy": "由 {name} 认领",
   "whiteboard.pinArtifact": "固定产物",
   "whiteboard.empty": "白板干干净净。来贴第一张便签吧！",
-  "whiteboard.missing": "这个小队还没有白板——在建造模式中放置一块吧。",
+  "whiteboard.missing": "这个小队还没有白板，在建造模式中放置一块吧。",
   "whiteboard.task.todo": "待办",
   "whiteboard.task.in_progress": "进行中",
   "whiteboard.task.review": "审核中",
@@ -199,7 +204,7 @@ export const zhCN: TranslationDictionary = {
   "build.remove": "移除",
   "build.undo": "撤销",
   "build.hint": "点击放置 · R 旋转 · Esc 取消",
-  "build.invalidPlacement": "这里已经被占用了——换一格试试",
+  "build.invalidPlacement": "这里已经被占用了，换一格试试。",
   "build.assignPod": "分配给小队",
   "build.sharedCampus": "公共区域",
 
@@ -208,15 +213,15 @@ export const zhCN: TranslationDictionary = {
   "projectTalk.placeholder": "和 {name} 说点什么…（/ 打开命令，@ 提及伙伴）",
   "projectTalk.send": "发送",
   "projectTalk.sending": "发送中…",
-  "projectTalk.queued": "已排队——轮次空出后立即发送",
+  "projectTalk.queued": "已排队：轮次空出后立即发送",
   "projectTalk.newlineHint": "Shift+Enter 换行",
   "projectTalk.interrupt": "中断",
   "projectTalk.mode.label": "消息类型",
   "projectTalk.mode.notify": "通知",
   "projectTalk.mode.ask": "询问",
   "projectTalk.mode.handoff": "交接",
-  "projectTalk.budgetExhausted": "唤醒额度已用完——已作为留言送达。",
-  "projectTalk.crossProject": "跨项目消息——需要先获得授权",
+  "projectTalk.budgetExhausted": "唤醒额度已用完，已作为留言送达。",
+  "projectTalk.crossProject": "跨项目消息：需要先获得授权",
 
   // ── Ledgers & stats ──────────────────────────────────────────
   "ledgers.title": "公会账簿",
@@ -236,7 +241,7 @@ export const zhCN: TranslationDictionary = {
   "ledgers.cacheWrite": "缓存写入",
   "ledgers.estimatedCost": "预估费用",
   "ledgers.contextFill": "{used} / {limit} Token",
-  "ledgers.contextNearlyFull": "上下文快满了——建议尽快压缩。",
+  "ledgers.contextNearlyFull": "上下文快满了，建议尽快压缩。",
   "ledgers.coinsBalance": "金币余额",
   "ledgers.totalRewards": "收到的点心",
   "ledgers.averageRating": "平均评分",
@@ -245,7 +250,7 @@ export const zhCN: TranslationDictionary = {
   "ledgers.turnsThisHour": "本小时轮次",
   "ledgers.tokensThisHour": "本小时 Token",
   "ledgers.spendToday": "今日花费",
-  "ledgers.pausedByBudget": "已暂停——达到小队预算上限",
+  "ledgers.pausedByBudget": "已暂停：达到小队预算上限",
 
   // ── Settings ─────────────────────────────────────────────────
   "settings.title": "公会小屋设置",
@@ -254,8 +259,6 @@ export const zhCN: TranslationDictionary = {
   "settings.section.accessibility": "无障碍",
   "settings.section.companion": "远程伴侣",
   "settings.language": "语言",
-  "settings.language.en": "English",
-  "settings.language.zh-CN": "简体中文",
   "settings.lightingMood": "光照氛围",
   "settings.lightingMood.morning": "晨光明媚",
   "settings.lightingMood.afternoon": "蜂蜜午后",
@@ -264,7 +267,7 @@ export const zhCN: TranslationDictionary = {
   "settings.reduceMotion.description": "减弱弹跳、漂浮与闪光等动画效果。",
   "settings.sound": "音效",
   "settings.worldLook": "允许 world_look 截图",
-  "settings.worldLook.description": "允许伙伴们看一眼小镇画面。默认关闭。",
+  "settings.worldLook.description": "允许伙伴们看一眼公会小屋画面。默认关闭。",
 
   // ── Remote Companion ─────────────────────────────────────────
   "companion.title": "远程伴侣",
@@ -329,8 +332,10 @@ export const zhCN: TranslationDictionary = {
   "toast.danger": "出问题了！",
   "gauge.noData": "暂无数据",
 
+  ...zhCNDemo,
   ...zhCNGameplay,
   ...zhCNModals,
   ...zhCNSettings,
   ...zhCNReview,
+  ...zhCNShowcase,
 };

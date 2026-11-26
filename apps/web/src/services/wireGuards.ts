@@ -1,5 +1,5 @@
 /**
- * Ingress validation for every Companion HTTP body, Companion WS frame, and Tauri `agc://event`
+ * Ingress validation for every Companion HTTP body, Companion WS frame, and Tauri `acr://event`
  * payload. Successful responses are never trusted by cast: each route names a guard, and anything
  * that fails it becomes a typed `SERVICE_UNAVAILABLE` instead of flowing into the stores.
  *
@@ -10,10 +10,12 @@ import type {
   ApprovalDecisionState,
   ApprovalFullPayloadView,
   ApprovalRiskClass,
+  CollaborationMode,
   CommandCatalog,
   CommandInvokeResponse,
   CompanionCampusSnapshot,
   CompanionHealthResponse,
+  CompanionProjectSummary,
   CompanionWsEvent,
   CreatePairingChallengeResponse,
   DaemonEvent,
@@ -24,12 +26,13 @@ import type {
   InterruptTurnResponse,
   OperationAdmissionAck,
   PendingRequestPayload,
+  ProjectRugBounds,
   RemoteApprovalPolicy,
   RewardEvent,
   WhiteboardPost,
   WhiteboardSnapshot,
   WhiteboardTask,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 export type Guard<T> = (value: unknown) => value is T;
 
@@ -65,6 +68,7 @@ const isApprovalChoice = oneOf<ApprovalChoice>({
   cancel: true,
 });
 const isDecisionState = oneOf<ApprovalDecisionState>({ pending: true, decided: true, expired: true });
+const isCollaborationMode = oneOf<CollaborationMode>({ guild_swarm: true, native_team: true, hybrid_isolated: true });
 const isRemotePolicy = oneOf<RemoteApprovalPolicy>({
   low_and_medium_only: true,
   allow_all: true,
@@ -103,19 +107,51 @@ const isSeatLike = (value: unknown): boolean =>
   isString(value.displayName) &&
   (value.activeTurnId === undefined || isNullableString(value.activeTurnId));
 
-const isProjectSummary = (value: unknown): boolean =>
-  isRecord(value) && isNonEmptyString(value.id) && isString(value.name) && isString(value.collaborationMode);
+const isSafeInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
+
+const isProjectRugBounds: Guard<ProjectRugBounds> = (value): value is ProjectRugBounds =>
+  isRecord(value) &&
+  isSafeInt(value.gx) &&
+  isSafeInt(value.gz) &&
+  isSafeCount(value.w) &&
+  value.w >= 1 &&
+  value.w <= 32 &&
+  isSafeCount(value.h) &&
+  value.h >= 1 &&
+  value.h <= 32;
+
+/**
+ * Scope-filtered Companion pod view (snapshot entries and the `POST /projects/:projectId` response).
+ * Older Companion daemons may omit the 5 additive cap/rug/multi-seat fields; preserve missing fields
+ * as `undefined` ("Unknown") rather than rejecting the whole snapshot (P2 #1).
+ */
+export const isCompanionProjectSummary: Guard<CompanionProjectSummary> = (value): value is CompanionProjectSummary =>
+  isRecord(value) &&
+  isNonEmptyString(value.id) &&
+  isString(value.name) &&
+  isString(value.accentColor) &&
+  isString(value.shapeGlyph) &&
+  isCollaborationMode(value.collaborationMode) &&
+  (value.allowMultipleSeatsPerFamily === undefined || isBoolean(value.allowMultipleSeatsPerFamily)) &&
+  (value.coordinatorSeatId === null || isNonEmptyString(value.coordinatorSeatId)) &&
+  isSafeCount(value.policyRevision) &&
+  (value.maxTurnsPerHour === undefined || value.maxTurnsPerHour === null || isSafeCount(value.maxTurnsPerHour)) &&
+  (value.maxTokensPerHour === undefined || value.maxTokensPerHour === null || isSafeCount(value.maxTokensPerHour)) &&
+  (value.maxSpendUsdPerDay === undefined || value.maxSpendUsdPerDay === null || isFiniteNumber(value.maxSpendUsdPerDay)) &&
+  (value.rugBounds === undefined || value.rugBounds === null || isProjectRugBounds(value.rugBounds));
 
 export const isCompanionSnapshot: Guard<CompanionCampusSnapshot> = (value): value is CompanionCampusSnapshot =>
   isRecord(value) &&
   isSafeCount(value.daemonEpoch) &&
   isString(value.generatedAt) &&
   Array.isArray(value.projects) &&
-  value.projects.every(isProjectSummary) &&
+  value.projects.every(isCompanionProjectSummary) &&
   Array.isArray(value.seats) &&
   value.seats.every(isSeatLike) &&
   Array.isArray(value.pendingApprovals) &&
-  value.pendingApprovals.every(isPendingSummary);
+  value.pendingApprovals.every(isPendingSummary) &&
+  (value.remoteApprovalPolicy === undefined || isRemotePolicy(value.remoteApprovalPolicy)) &&
+  (value.requireStepUpForHighRisk === undefined || isBoolean(value.requireStepUpForHighRisk));
 
 export const isAdmissionAck: Guard<OperationAdmissionAck> = (value): value is OperationAdmissionAck =>
   isRecord(value) &&
@@ -295,7 +331,7 @@ export const isDeviceGrantList: Guard<DeviceGrant[]> = arrayOf(
 
 // ── Push events ─────────────────────────────────────────────────────────────
 
-/** Exhaustive `DaemonEvent` discriminator check (Tauri `agc://event` and Companion `daemon_event`). */
+/** Exhaustive `DaemonEvent` discriminator check (Tauri `acr://event` and Companion `daemon_event`). */
 export const isDaemonEvent: Guard<DaemonEvent> = (value): value is DaemonEvent => {
   if (!isRecord(value) || !isString(value.kind)) return false;
   const event = value as Fields & { kind: DaemonEvent["kind"] };

@@ -7,15 +7,16 @@
  * tightening is always allowed; `read_and_stop_only` forbids every escalation, and
  * `low_and_medium_only` forbids escalating to Full Control. An unknown policy fails closed.
  */
-import type { ApprovalMode, AutonomyMode, SeatInstance, SeatRuntimeSnapshot } from "@agc/shared-types";
+import type { ApprovalMode, AutonomyMode, SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import { Moon, OctagonX, Pause, Play, Sun } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { remoteApprovalModeBlock } from "../../services";
-import { useGuildStore } from "../../stores";
+import { selectConfirmedRemotePolicy, useGuildStore } from "../../stores";
 import { APPROVAL_MODE_VISUALS, GuildButton, GuildSelect, ShapeGlyph, cx, toneClass } from "../../ui";
+import { useSeatControls } from "./useSeatControls";
 
 const APPROVAL_MODES: readonly ApprovalMode[] = ["manual", "auto_workspace", "full_control"];
 const AUTONOMY_MODES: readonly AutonomyMode[] = ["living", "work_focused", "silent"];
@@ -29,8 +30,8 @@ export function ApprovalModeSwitcher({ seat }: { seat: SeatInstance }): ReactEle
   const { t } = useI18n();
   const setSeatApprovalMode = useGuildStore((state) => state.setSeatApprovalMode);
   const remote = useGuildStore((state) => state.transportMode === "companion");
-  // Only the daemon-reported policy counts remotely; unknown fails closed as Read & Stop.
-  const policy = useGuildStore((state) => state.settings?.remoteApprovalPolicy ?? null);
+  // Only the daemon-confirmed policy counts remotely (including scoped snapshot policy); unknown fails closed.
+  const policy = useGuildStore(selectConfirmedRemotePolicy);
   const [confirming, setConfirming] = useState(false);
   const titleId = useId();
   const blockFor = (mode: ApprovalMode) => (remote ? remoteApprovalModeBlock(policy, seat.approvalMode, mode) : null);
@@ -106,22 +107,11 @@ export function ApprovalModeSwitcher({ seat }: { seat: SeatInstance }): ReactEle
   );
 }
 
-/** Interrupt is offered whenever the transport supports it and a turn may be running. */
-export function canInterrupt(runtime: SeatRuntimeSnapshot | null, interruptTurn: boolean, runtimeDetail: "full" | "summary"): boolean {
-  if (!interruptTurn) return false;
-  // A summary runtime cannot see the active operation: let the daemon decide (`interrupted: false`).
-  return runtimeDetail === "summary" || runtime?.activeOperation != null;
-}
-
 export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): ReactElement {
   const { t } = useI18n();
   const setSeatAutonomyMode = useGuildStore((state) => state.setSeatAutonomyMode);
-  const toggleSeatPause = useGuildStore((state) => state.toggleSeatPause);
-  const setSeatAwake = useGuildStore((state) => state.setSeatAwake);
-  const interruptSeat = useGuildStore((state) => state.interruptSeat);
-  const capabilities = useGuildStore((state) => state.capabilities);
-  const lifecycle = capabilities.seatLifecycle;
-  const awake = runtime?.transport === "connected" || runtime?.transport === "starting";
+  const controls = useSeatControls(seat, runtime);
+  const { lifecycle, awake } = controls;
   const autonomyOptions = AUTONOMY_MODES.map((mode) => ({ value: mode, label: t(`autonomyMode.${mode}`) }));
   const unsupported = t("inspector.controls.unsupported");
 
@@ -144,7 +134,7 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
           leadingIcon={awake ? <Moon /> : <Sun />}
           disabled={!lifecycle}
           title={lifecycle ? undefined : unsupported}
-          onClick={() => void setSeatAwake(seat.seatId, !awake)}
+          onClick={() => controls.setAwake(!awake)}
         >
           {awake ? t("inspector.sleep") : t("inspector.wake")}
         </GuildButton>
@@ -154,7 +144,7 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
           leadingIcon={seat.userPaused ? <Play /> : <Pause />}
           disabled={!lifecycle}
           title={lifecycle ? undefined : unsupported}
-          onClick={() => void toggleSeatPause(seat.seatId)}
+          onClick={controls.togglePause}
         >
           {seat.userPaused ? t("inspector.resume") : t("inspector.pause")}
         </GuildButton>
@@ -162,9 +152,9 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
           size="xs"
           variant="rose"
           leadingIcon={<OctagonX />}
-          disabled={!canInterrupt(runtime, capabilities.interruptTurn, capabilities.runtimeDetail)}
-          title={capabilities.interruptTurn ? undefined : unsupported}
-          onClick={() => void interruptSeat(seat.seatId)}
+          disabled={!controls.interruptible}
+          title={controls.interruptSupported ? undefined : unsupported}
+          onClick={controls.interrupt}
         >
           {t("inspector.interrupt")}
         </GuildButton>

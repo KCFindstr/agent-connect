@@ -11,17 +11,35 @@ import type {
   ApprovalMode,
   CampusSnapshot,
   CompanionHttpContract,
+  CompanionUpdateProjectRequest,
   CompanionWsEvent,
+  ProjectId,
+  ProjectPod,
   RemoteApprovalPolicy,
-} from "@agc/shared-types";
+  UpdateProjectRequest,
+} from "@acr/shared-types";
 
 import { remoteApprovalModeBlock } from "./approvalModePolicy";
-import { companionRequest, onCompanionUnauthorized, pinnedCompanionOrigin, safeJson } from "./companionBridge";
-import { adaptCompanionSnapshot } from "./companionSnapshot";
+import {
+  companionRequest,
+  isTriggeringUnauthorizedError,
+  onCompanionCredentialChange,
+  onCompanionUnauthorized,
+  pinnedCompanionOrigin,
+  safeJson,
+} from "./companionBridge";
+import {
+  adaptCompanionSnapshot,
+  extractCompanionPodFields,
+  mergeCompanionProject,
+  toCompanionPod,
+} from "./companionSnapshot";
 import { createKeyedCoalescer, dispatchDaemonEvent } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
+import { assertValidProjectPatch } from "./projectPatch";
 import { newClientRequestId } from "./requestId";
+import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
 import type { ApprovalDeliveryOutcome, ConnectionState, DaemonClient, TransportCapabilities } from "./types";
 import type { Guard } from "./wireGuards";
@@ -30,6 +48,7 @@ import {
   isApprovalFullPayloadView,
   isCommandCatalog,
   isCommandInvokeResponse,
+  isCompanionProjectSummary,
   isCompanionSnapshot,
   isCompanionWsFrame,
   isDeviceGrantList,
@@ -85,9 +104,34 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   liveEvents: true,
   commandCompletion: false,
   buildEdit: false,
-  podSettings: false,
+  // Scoped, CSRF-protected `POST /api/v1/projects/:projectId` (identity, collaboration, budget caps).
+  podSettings: true,
+  projectEdit: true,
+  // The host repository folder is desktop authority only (P1-13).
+  projectRepoPathEdit: false,
   runtimeDetail: "summary",
 });
+
+/**
+ * Explicit allowlist for the remote body: it can never carry `projectId` (bound by the path) or the
+ * host `repoPath` (P1-13), even if `UpdateProjectRequest` grows new host-side fields later.
+ */
+function companionUpdateBody(
+  request: UpdateProjectRequest,
+  expectedDaemonEpoch: number | null = request.expectedDaemonEpoch ?? null,
+): CompanionUpdateProjectRequest {
+  return {
+    ...(request.name !== undefined ? { name: request.name } : {}),
+    ...(request.accentColor !== undefined ? { accentColor: request.accentColor } : {}),
+    ...(request.shapeGlyph !== undefined ? { shapeGlyph: request.shapeGlyph } : {}),
+    ...(request.collaborationMode !== undefined ? { collaborationMode: request.collaborationMode } : {}),
+    ...(request.allowMultipleSeatsPerFamily !== undefined ? { allowMultipleSeatsPerFamily: request.allowMultipleSeatsPerFamily } : {}),
+    ...(request.maxTurnsPerHour !== undefined ? { maxTurnsPerHour: request.maxTurnsPerHour } : {}),
+    ...(request.maxTokensPerHour !== undefined ? { maxTokensPerHour: request.maxTokensPerHour } : {}),
+    ...(request.maxSpendUsdPerDay !== undefined ? { maxSpendUsdPerDay: request.maxSpendUsdPerDay } : {}),
+    ...(expectedDaemonEpoch !== null ? { expectedDaemonEpoch } : {}),
+  };
+}
 
 function wsUrl(origin: string): string {
   return `${origin.replace(/^https:/i, "wss:")}/api/v1/ws`;
@@ -98,13 +142,50 @@ export function createCompanionClient(): DaemonClient {
   if (!origin) throw new DaemonClientError("FORBIDDEN", "Remote Companion requires an HTTPS same-origin page");
   const emitter = new ClientEventEmitter();
   let socket: WebSocket | null = null;
+  /** Monotonic socket generation: callbacks from retired sockets are strictly ignored (P1 #1). */
+  let socketGen = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
   let disposed = false;
   let unauthorized = false;
+  let shouldMaintainSocket = false;
   let lastState: ConnectionState | null = null;
   let lastSnapshot: CampusSnapshot | null = null;
+  /** Daemon epoch confirmed by `lastSnapshot` in the current scope (cleared on reset until a snapshot confirms it). */
+  let lastSnapshotEpoch: number | null = null;
+  /** Highest daemon epoch accepted in the current authenticated session (never lowered by a late `hello`, P1 #1). */
+  let acceptedEpochFloor: number | null = null;
+  /** Monotonic scope generation bumped on 401/unauthorized, reconnect, dispose, and epoch rollover (P1 #1). */
+  let scopeGen = 0;
   let policy: RemoteApprovalPolicy | null = null;
+  /** Per-(scopeGen, projectId) FIFO serialization chains so old-scope POSTs never block fresh-scope edits (P1 #1). */
+  const projectQueues = new Map<string, Promise<void>>();
+  /** Highest confirmed `policyRevision` seen per project within `lastSnapshotEpoch`. */
+  const highestProjectRevision = new Map<ProjectId, number>();
+
+  const resetEpochCache = (): void => {
+    highestProjectRevision.clear();
+    lastSnapshot = null;
+    lastSnapshotEpoch = null;
+    policy = null;
+  };
+
+  /** Invalidate refresher + caches and clear scoped store state immediately (P1 #1). */
+  const invalidateScope = (
+    nextEpoch: number | null = null,
+    clearEpochFloor = false,
+    credentialChanged = false,
+  ): void => {
+    scopeGen += 1;
+    if (clearEpochFloor) {
+      acceptedEpochFloor = nextEpoch;
+    } else if (nextEpoch !== null) {
+      acceptedEpochFloor = Math.max(acceptedEpochFloor ?? 0, nextEpoch);
+    }
+    refresher.invalidate(acceptedEpochFloor);
+    resetEpochCache();
+    emitter.emit(credentialChanged ? { kind: "scope_reset", credentialChanged: true } : { kind: "scope_reset" });
+  };
 
   const setState = (state: ConnectionState): void => {
     if (state === lastState) return;
@@ -125,28 +206,119 @@ export function createCompanionClient(): DaemonClient {
   const send = async <R extends Route>(route: R, args: CallArgs<R>, validate: Guard<RouteResponse<R>>): Promise<RouteResponse<R>> =>
     (await call(route, args, validate)).body;
 
-  const fetchSnapshot = async (): Promise<CampusSnapshot> => {
-    const snapshot = adaptCompanionSnapshot(await send("GET /api/v1/snapshot", {}, isCompanionSnapshot));
-    lastSnapshot = snapshot;
-    return snapshot;
+  /** Pure fetch stamped with `originScope`: zero side effects before `refresher` accepts the response. */
+  const fetchRawSnapshot = async () => {
+    const originScope = scopeGen;
+    try {
+      const raw = await send("GET /api/v1/snapshot", {}, isCompanionSnapshot);
+      return { daemonEpoch: raw.daemonEpoch, originScope, publishedScope: -1, raw };
+    } catch (error) {
+      if (originScope !== scopeGen || disposed) {
+        if (isTriggeringUnauthorizedError(error)) throw error;
+        throw new DaemonClientError("CONFLICT", "Snapshot request failed after session/scope was superseded");
+      }
+      throw error;
+    }
+  };
+
+  const acceptAndPublishSnapshot = (accepted: {
+    daemonEpoch: number;
+    originScope: number;
+    publishedScope: number;
+    raw: Awaited<ReturnType<typeof fetchRawSnapshot>>["raw"];
+  }): CampusSnapshot | null => {
+    if (disposed || unauthorized || accepted.originScope !== scopeGen) return null;
+    const { raw } = accepted;
+    if (acceptedEpochFloor !== null && raw.daemonEpoch < acceptedEpochFloor) return null;
+
+    const epochRollover =
+      (acceptedEpochFloor !== null && raw.daemonEpoch > acceptedEpochFloor) ||
+      (lastSnapshotEpoch !== null && raw.daemonEpoch > lastSnapshotEpoch);
+
+    let reconnectAfterPublish = false;
+    if (epochRollover) {
+      // Advance client & store scope and retire the older-epoch socket BEFORE publishing the higher-epoch snapshot (P1 #1).
+      const hadSocket = socket !== null || reconnectTimer !== null;
+      scopeGen += 1;
+      acceptedEpochFloor = raw.daemonEpoch;
+      resetEpochCache();
+      clearTimer();
+      retireSocket();
+      emitter.emit({ kind: "scope_reset" });
+      if (disposed || unauthorized) return null;
+      reconnectAfterPublish = shouldMaintainSocket || hadSocket;
+    } else if (acceptedEpochFloor === null) {
+      acceptedEpochFloor = raw.daemonEpoch;
+    }
+
+    lastSnapshotEpoch = raw.daemonEpoch;
+    const adapted = adaptCompanionSnapshot(raw);
+    const prev = lastSnapshot;
+    const incomingIds = new Set(adapted.projects.map((pod) => pod.id));
+    for (const id of [...highestProjectRevision.keys()]) {
+      if (!incomingIds.has(id)) highestProjectRevision.delete(id);
+    }
+    const mergedProjects = adapted.projects.map((incoming) => {
+      const seen = highestProjectRevision.get(incoming.id) ?? -1;
+      const existing = prev?.projects.find((pod) => pod.id === incoming.id);
+      if (existing && incoming.policyRevision < seen) return existing;
+      if (incoming.policyRevision > seen) highestProjectRevision.set(incoming.id, incoming.policyRevision);
+      return incoming;
+    });
+    const fenced: CampusSnapshot = { ...adapted, projects: mergedProjects };
+    lastSnapshot = fenced;
+    policy = raw.remoteApprovalPolicy ?? null;
+    accepted.publishedScope = scopeGen;
+    emitter.emit({
+      kind: "snapshot",
+      snapshot: fenced,
+      remotePolicy: {
+        remoteApprovalPolicy: policy,
+        requireStepUpForHighRisk: raw.requireStepUpForHighRisk ?? null,
+      },
+      companionPodFields: extractCompanionPodFields(raw.projects),
+    });
+    if (reconnectAfterPublish && !disposed && !unauthorized) {
+      attempt = 0;
+      setState("reconnecting");
+      connect();
+    }
+    return fenced;
   };
 
   const refresher = createSnapshotRefresher({
-    fetch: fetchSnapshot,
-    publish: (snapshot) => emitter.emit({ kind: "snapshot", snapshot }),
-    onError: (error) => {
-      if (toDaemonClientError(error).code !== "UNAUTHORIZED") setState("reconnecting");
+    fetch: fetchRawSnapshot,
+    publish: (accepted) => {
+      acceptAndPublishSnapshot(accepted);
     },
+    onError: (error) => {
+      const code = toDaemonClientError(error).code;
+      if (code !== "UNAUTHORIZED" && code !== "CONFLICT") setState("reconnecting");
+    },
+    shouldPreserveInvalidatedError: isTriggeringUnauthorizedError,
   });
 
   const refreshWhiteboard = createKeyedCoalescer((projectId) => {
+    const originScope = scopeGen;
+    // Stamp dispatch generation and let the shared store apply fence order successful responses (R10 P2 #1).
+    const dispatchGen = nextResourceGen();
     send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot)
-      .then((snapshot) => emitter.emit({ kind: "whiteboard", snapshot }))
+      .then((snapshot) => {
+        if (!disposed && !unauthorized && scopeGen === originScope) {
+          emitter.emit({ kind: "whiteboard", snapshot, dispatchGen });
+        }
+      })
       .catch(() => undefined);
   });
   const refreshLedgers = createKeyedCoalescer(() => {
+    const originScope = scopeGen;
+    const dispatchGen = nextResourceGen();
     send("GET /api/v1/ledgers", {}, isFourLedgers)
-      .then((ledgers) => emitter.emit({ kind: "ledgers", ledgers }))
+      .then((ledgers) => {
+        if (!disposed && !unauthorized && scopeGen === originScope) {
+          emitter.emit({ kind: "ledgers", ledgers, dispatchGen });
+        }
+      })
       .catch(() => undefined);
   });
   const sinks = {
@@ -160,23 +332,60 @@ export function createCompanionClient(): DaemonClient {
     reconnectTimer = null;
   };
 
-  const goUnauthorized = (): void => {
-    unauthorized = true;
-    clearTimer();
+  const retireSocket = (): void => {
+    socketGen += 1;
     const current = socket;
     socket = null;
-    current?.close();
+    if (current) {
+      current.onmessage = null;
+      current.onclose = null;
+      current.onerror = null;
+      current.onopen = null;
+      current.close();
+    }
+  };
+
+  const goUnauthorized = (): void => {
+    if (disposed) return;
+    unauthorized = true;
+    clearTimer();
+    retireSocket();
+    invalidateScope(null, true);
     setState("unauthorized");
   };
   const stopUnauthorizedWatch = onCompanionUnauthorized(goUnauthorized);
+  const stopCredentialWatch = onCompanionCredentialChange(() => {
+    if (disposed) return;
+    clearTimer();
+    retireSocket();
+    invalidateScope(null, true, true);
+  });
 
   const handleFrame = (frame: CompanionWsEvent, stable: () => void): void => {
     switch (frame.kind) {
-      case "hello":
+      case "hello": {
+        // Reject any `hello` below the highest accepted epoch floor so a late socket cannot rewind state (P1 #1).
+        const floor = acceptedEpochFloor;
+        if (floor !== null && frame.daemonEpoch < floor) {
+          retireSocket();
+          if (!disposed && !unauthorized) scheduleReconnect();
+          return;
+        }
+        const epochStatus = refresher.noteEpoch(frame.daemonEpoch);
+        if (epochStatus === "older") {
+          retireSocket();
+          if (!disposed && !unauthorized) scheduleReconnect();
+          return;
+        }
         stable();
-        refresher.noteEpoch(frame.daemonEpoch);
+        if (epochStatus === "newer" || (floor !== null && frame.daemonEpoch > floor)) {
+          invalidateScope(frame.daemonEpoch);
+        } else if (floor === null) {
+          acceptedEpochFloor = frame.daemonEpoch;
+        }
         refresher.refresh();
         return;
+      }
       case "snapshot_refresh":
         refresher.refresh();
         return;
@@ -197,8 +406,101 @@ export function createCompanionClient(): DaemonClient {
     reconnectTimer = setTimeout(connect, delay);
   };
 
+  const enqueueProjectUpdate = <T>(originScope: number, projectId: ProjectId, task: () => Promise<T>): Promise<T> => {
+    const queueKey = `${originScope}:${projectId}`;
+    const prior = projectQueues.get(queueKey) ?? Promise.resolve();
+    const run = prior.then(task, task);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    projectQueues.set(queueKey, settled);
+    void settled.finally(() => {
+      if (projectQueues.get(queueKey) === settled) projectQueues.delete(queueKey);
+    });
+    return run;
+  };
+
+  const updateProject = (request: UpdateProjectRequest): Promise<ProjectPod> => {
+    if (request.repoPath !== undefined) {
+      return Promise.reject(
+        new DaemonClientError("UNAVAILABLE_ON_REMOTE", "The Remote Companion cannot change a project's host repository folder"),
+      );
+    }
+    try {
+      assertValidProjectPatch(request);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    // Require a locally confirmed current-scope daemon epoch at ENQUEUE time and validate any supplied epoch (P1 #4).
+    const confirmedEpoch = lastSnapshotEpoch;
+    if (disposed || unauthorized || confirmedEpoch === null) {
+      return Promise.reject(
+        new DaemonClientError("CONFLICT", "Cannot update project until an active Companion daemon epoch is confirmed"),
+      );
+    }
+    if (request.expectedDaemonEpoch !== undefined && request.expectedDaemonEpoch !== confirmedEpoch) {
+      return Promise.reject(
+        new DaemonClientError(
+          "CONFLICT",
+          `Stale daemon epoch ${request.expectedDaemonEpoch} (confirmed ${confirmedEpoch})`,
+        ),
+      );
+    }
+    const originScope = scopeGen;
+    const originEpoch = confirmedEpoch;
+    const isOriginValid = (): boolean =>
+      !disposed &&
+      !unauthorized &&
+      scopeGen === originScope &&
+      lastSnapshotEpoch === originEpoch;
+
+    return enqueueProjectUpdate(originScope, request.projectId, async () => {
+      if (!isOriginValid()) {
+        throw new DaemonClientError("CONFLICT", "Daemon epoch or session changed before project update could be sent");
+      }
+      const body = companionUpdateBody(request, originEpoch);
+      let summary: RouteResponse<"POST /api/v1/projects/:projectId">;
+      try {
+        summary = await send(
+          "POST /api/v1/projects/:projectId",
+          { params: { projectId: request.projectId }, body },
+          isCompanionProjectSummary,
+        );
+      } catch (error) {
+        if (!isOriginValid()) {
+          throw new DaemonClientError("CONFLICT", "Daemon epoch or session changed while project update was in flight");
+        }
+        throw error;
+      }
+      if (!isOriginValid()) {
+        throw new DaemonClientError("CONFLICT", "Daemon epoch or session changed while project update was in flight");
+      }
+      if (summary.id !== request.projectId) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "The Companion answered for a different project");
+      }
+      const cached = lastSnapshot?.projects.find((pod) => pod.id === summary.id);
+      const prevRev = highestProjectRevision.get(summary.id) ?? -1;
+      const merged = cached
+        ? mergeCompanionProject(cached, summary)
+        : toCompanionPod(summary, lastSnapshot?.generatedAt ?? new Date().toISOString());
+      if (summary.policyRevision >= prevRev) {
+        highestProjectRevision.set(summary.id, summary.policyRevision);
+        if (lastSnapshot) {
+          lastSnapshot = {
+            ...lastSnapshot,
+            projects: lastSnapshot.projects.map((pod) => (pod.id === merged.id ? merged : pod)),
+          };
+        }
+      }
+      refresher.refresh();
+      return summary.policyRevision < prevRev && cached ? cached : merged;
+    });
+  };
+
   function connect(): void {
     if (disposed || unauthorized || socket) return;
+    const mySocketGen = ++socketGen;
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl(origin ?? ""));
@@ -209,7 +511,7 @@ export function createCompanionClient(): DaemonClient {
     socket = ws;
     let greeted = false;
     ws.onmessage = (message: MessageEvent<unknown>) => {
-      if (socket !== ws) return;
+      if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
       const frame = typeof message.data === "string" ? safeJson(message.data) : undefined;
       if (!isCompanionWsFrame(frame)) {
         console.warn("[companion] dropped a malformed WebSocket frame");
@@ -217,21 +519,29 @@ export function createCompanionClient(): DaemonClient {
       }
       if (!greeted && frame.kind !== "hello") return;
       handleFrame(frame, () => {
+        if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
         greeted = true;
         attempt = 0;
         setState("connected");
       });
     };
     ws.onclose = () => {
-      if (socket === ws) socket = null;
+      if (socket !== ws || mySocketGen !== socketGen) return;
+      socket = null;
       if (disposed || unauthorized) return;
+      // Clear cached scoped policy until the reconnected session confirms a fresh snapshot (P1 #1).
+      invalidateScope(null);
       if (!greeted) {
         // A handshake that never said hello may be an expired session: let an authenticated GET decide.
         refresher
           .fetchNow()
-          .then(() => scheduleReconnect())
+          .then(() => {
+            if (!disposed && !unauthorized && mySocketGen === socketGen) scheduleReconnect();
+          })
           .catch((error: unknown) => {
-            if (toDaemonClientError(error).code !== "UNAUTHORIZED") scheduleReconnect();
+            if (!disposed && !unauthorized && mySocketGen === socketGen && toDaemonClientError(error).code !== "UNAUTHORIZED") {
+              scheduleReconnect();
+            }
           });
         return;
       }
@@ -239,11 +549,28 @@ export function createCompanionClient(): DaemonClient {
     };
   }
 
+  const fetchGuardedSnapshot = async (): Promise<CampusSnapshot> => {
+    const accepted = await refresher.fetchNow();
+    if (
+      disposed ||
+      unauthorized ||
+      accepted.publishedScope !== scopeGen ||
+      !lastSnapshot ||
+      lastSnapshotEpoch !== accepted.daemonEpoch
+    ) {
+      throw new DaemonClientError("CONFLICT", "Companion snapshot was superseded by a newer session or epoch");
+    }
+    return lastSnapshot;
+  };
+
   return {
     mode: "companion",
     capabilities: CAPABILITIES,
-    getCampusSnapshot: () => refresher.fetchNow(),
-    getSeatRuntime: async (seatId) => (await fetchSnapshot()).runtimes.find((runtime) => runtime.seatId === seatId) ?? null,
+    getCampusSnapshot: fetchGuardedSnapshot,
+    getSeatRuntime: async (seatId) => {
+      const snapshot = await fetchGuardedSnapshot();
+      return snapshot.runtimes.find((runtime) => runtime.seatId === seatId) ?? null;
+    },
     listCommands: (seatId) => send("GET /api/v1/seats/:seatId/commands", { params: { seatId } }, isCommandCatalog),
     completeCommand: () => unsupported(TRANSPORT, "Command argument completion"),
     invokeCommand: (request) =>
@@ -287,8 +614,10 @@ export function createCompanionClient(): DaemonClient {
         },
         isInterruptResponse,
       ),
-    setPodCollaborationMode: () => unsupported(TRANSPORT, "Collaboration mode"),
-    setPodAllowMultipleSeats: () => unsupported(TRANSPORT, "Multiple seats per family"),
+    setPodCollaborationMode: (projectId, collaborationMode) => updateProject({ projectId, collaborationMode }).then(() => undefined),
+    setPodAllowMultipleSeats: (projectId, allow) =>
+      updateProject({ projectId, allowMultipleSeatsPerFamily: allow }).then(() => undefined),
+    updateProject,
     getWhiteboardSnapshot: (projectId) => send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot),
     postWhiteboardMessage: ({ projectId, ...body }) =>
       send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPost),
@@ -302,11 +631,7 @@ export function createCompanionClient(): DaemonClient {
     undoBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
     createProjectPod: () => unsupported(TRANSPORT, "Project Pod creation"),
     relocateSeat: () => unsupported(TRANSPORT, "Seat relocation"),
-    getSettings: async () => {
-      const settings = await send("GET /api/v1/settings", {}, isGuildSettings);
-      policy = settings.remoteApprovalPolicy;
-      return settings;
-    },
+    getSettings: () => send("GET /api/v1/settings", {}, isGuildSettings),
     updateSettings: () => unsupported(TRANSPORT, "Settings changes"),
     listDevices: () => send("GET /api/v1/devices", {}, isDeviceGrantList),
     revokeDevice: () => unsupported(TRANSPORT, "Device revocation"),
@@ -318,6 +643,7 @@ export function createCompanionClient(): DaemonClient {
     openPreviewWebview: () => unsupported(TRANSPORT, "Preview webviews"),
     closePreviewWebview: () => unsupported(TRANSPORT, "Preview webviews"),
     subscribe: (listener) => {
+      shouldMaintainSocket = true;
       const unsubscribe = emitter.subscribe(listener);
       connect();
       return unsubscribe;
@@ -325,18 +651,24 @@ export function createCompanionClient(): DaemonClient {
     resume: () => {
       if (disposed) return;
       unauthorized = false;
+      shouldMaintainSocket = true;
       attempt = 0;
       clearTimer();
+      // Retire any socket from the previous grant/cookie before opening a fresh connection (P1 #1).
+      retireSocket();
+      invalidateScope(null, true);
       setState("reconnecting");
       connect();
     },
     dispose: () => {
       disposed = true;
+      shouldMaintainSocket = false;
       clearTimer();
       stopUnauthorizedWatch();
+      stopCredentialWatch();
+      retireSocket();
+      invalidateScope(null, true);
       refresher.dispose();
-      socket?.close();
-      socket = null;
       emitter.clear();
     },
   };

@@ -1,5 +1,5 @@
 /** Typed `/command` argument completions (desktop `complete_command`, sandbox simulation). */
-import type { CompletionCandidate } from "@agc/shared-types";
+import type { CompletionCandidate } from "@acr/shared-types";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";

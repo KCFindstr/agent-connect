@@ -6,17 +6,21 @@ import type {
   RejectionCode,
   SeatId,
   SeatInstance,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
 import type { TransportCapabilities } from "../../services";
 import {
   DaemonClientError,
+  REMOTE_APPROVE_BLOCK_MESSAGE,
+  getCompanionCredGen,
+  getDemoRequireStepUp,
   newClientRequestId,
   patchRuntime,
   patchSeat,
   playChime,
   remoteApprovalModeBlock,
+  remoteApproveBlock,
   removeApproval,
   restoreApproval,
   seatThreadKey,
@@ -24,9 +28,19 @@ import {
   toDaemonClientError,
 } from "../../services";
 import { fireRewardBurst, pushToast } from "../../ui";
-import { findPod, findRuntime, findSeat, viewMatchesApproval } from "../selectors";
-import type { GuildGet, GuildSet } from "./support";
-import { getClient, reportError, upsertThreadEntry } from "./support";
+import { selectConfirmedRemotePolicy, selectConfirmedRequireStepUp } from "../companionConfigStore";
+import { clearQuestionDraft, questionDraftKey } from "../questionDraftStore";
+import {
+  authoritativeAllowedChoices,
+  authoritativeRequestPayload,
+  collectPendingApprovals,
+  findPod,
+  findRuntime,
+  findSeat,
+  viewMatchesApproval,
+} from "../selectors";
+import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
+import { captureScopeOrigin, getClient, isScopeOriginActive, mergeRewardEvents, reportError, upsertThreadEntry } from "./support";
 import type { ApprovalDecisionInput, GuildSeatActions } from "./types";
 
 /** Failures after which the daemon state is known; anything else is ambiguous (maybe persisted). */
@@ -62,14 +76,19 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
   };
 
   /**
-   * Field-scoped optimistic seat patch: on failure only the fields this mutation owns are restored,
-   * and only where they still hold the optimistic value — a newer snapshot or mutation is never undone.
+   * Field-scoped optimistic seat patch bound to `(client, sessionGen, confirmedEpoch)` so a failed
+   * prior-session request can never roll back or toast over a replacement session's snapshot (R12 P2 #3).
    */
   const optimisticSeat = async <K extends keyof SeatInstance>(
     seatId: SeatId,
     fields: Pick<SeatInstance, K>,
-    call: () => Promise<unknown>,
+    call: (originClient: ScopeOrigin["client"]) => Promise<unknown>,
   ): Promise<boolean> => {
+    const origin = captureScopeOrigin(get);
+    if (origin.epoch === null) {
+      reportError(new DaemonClientError("CONFLICT", "Cannot update seat until an active daemon epoch is confirmed"));
+      return false;
+    }
     const seat = findSeat(get().snapshot, seatId);
     if (!seat) return false;
     const keys = Object.keys(fields) as K[];
@@ -78,17 +97,19 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
     const before = get().snapshot;
     if (before) set({ snapshot: patchSeat(before, seatId, fields) });
     try {
-      await call();
-      return true;
+      await call(origin.client);
+      return isScopeOriginActive(get, origin);
     } catch (error) {
-      const current = get().snapshot;
-      const now = findSeat(current, seatId);
-      if (current && now) {
-        const restore: Partial<SeatInstance> = {};
-        for (const key of keys) if (Object.is(now[key], fields[key])) restore[key] = previous[key];
-        if (Object.keys(restore).length > 0) set({ snapshot: patchSeat(current, seatId, restore) });
+      if (isScopeOriginActive(get, origin)) {
+        const current = get().snapshot;
+        const now = findSeat(current, seatId);
+        if (current && now) {
+          const restore: Partial<SeatInstance> = {};
+          for (const key of keys) if (Object.is(now[key], fields[key])) restore[key] = previous[key];
+          if (Object.keys(restore).length > 0) set({ snapshot: patchSeat(current, seatId, restore) });
+        }
+        reportError(error);
       }
-      reportError(error);
       return false;
     }
   };
@@ -101,10 +122,13 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       return { approvalPayloads };
     });
 
-  /** Re-read authoritative state; `false` when the daemon could not be reached. */
-  const refreshAuthoritative = async (): Promise<boolean> => {
+  /** Re-read authoritative state; Companion publishes exclusively through the guarded atomic event path (P1 #2). */
+  const refreshAuthoritative = async (origin: ScopeOrigin = captureScopeOrigin(get)): Promise<boolean> => {
     try {
-      get().setSnapshot(await getClient().getCampusSnapshot());
+      const fresh = await origin.client.getCampusSnapshot();
+      if (!isScopeOriginActive(get, origin)) return false;
+      if (origin.epoch !== null && fresh.daemonEpoch !== origin.epoch) return false;
+      if (origin.client.mode !== "companion") get().setSnapshot(fresh);
       return true;
     } catch {
       return false;
@@ -113,31 +137,79 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
 
   return {
     fetchApprovalPayload: async (approvalId) => {
+      const origin = captureScopeOrigin(get);
       try {
-        const view = await getClient().getApprovalPayload(approvalId);
+        const view = await origin.client.getApprovalPayload(approvalId);
+        // Fence against `scope_reset`, client switch, or epoch change while the GET was in flight (P1 #2).
+        if (!isScopeOriginActive(get, origin)) return null;
+        if (origin.epoch !== null && view.daemonEpoch !== origin.epoch) return null;
         set((state) => ({ approvalPayloads: { ...state.approvalPayloads, [approvalId]: view } }));
         return view;
       } catch (error) {
-        reportError(error);
+        if (isScopeOriginActive(get, origin)) reportError(error);
         return null;
       }
     },
 
     decideApproval: async (approval, decision) => {
-      if (submitting.has(approval.approvalId)) return null;
-      submitting.add(approval.approvalId);
+      // Capture actual store `(client, sessionGen, confirmedEpoch)` and verify exact pending binding BEFORE locking, mutating, or dispatching (P1 #2).
+      const state = get();
+      const origin = captureScopeOrigin(get);
+      const originCredGen = getCompanionCredGen();
+      if (origin.epoch === null || state.snapshot === null) {
+        reportError(new DaemonClientError("CONFLICT", "Cannot decide approval until an active daemon epoch is confirmed"));
+        return null;
+      }
+      const bindingKey = questionDraftKey(approval);
+      const livePending = collectPendingApprovals(state.snapshot).find(
+        (item) => item.approvalId === approval.approvalId,
+      );
+      if (
+        !livePending ||
+        livePending.daemonEpoch !== origin.epoch ||
+        questionDraftKey(livePending) !== bindingKey
+      ) {
+        reportError(new DaemonClientError("CONFLICT", "Approval request is no longer active in the current session or epoch"));
+        return null;
+      }
+      const submitLockKey = `${origin.sessionGen}|${origin.epoch}|${bindingKey}`;
+      if (submitting.has(submitLockKey)) return null;
+      submitting.add(submitLockKey);
       try {
-        const { snapshot, approvalPayloads, transportMode } = get();
+        const { snapshot, approvalPayloads, transportMode } = state;
         const cached = approvalPayloads[approval.approvalId];
         const view = cached && viewMatchesApproval(cached, approval) ? cached : undefined;
-        // Remote Allow needs the freshly fetched, action-bound view and its one-use server challenge.
-        if (transportMode === "companion" && isAllowChoice(decision.choice) && !view?.remoteChallengeToken) {
-          reportError(new DaemonClientError("INVALID_INPUT", translateCurrent("approvals.needsFullView")));
+        // Only choices the (authoritative) request allows ever leave the device.
+        if (!authoritativeAllowedChoices(approval, view).includes(decision.choice)) {
+          reportError(new DaemonClientError("INVALID_INPUT", translateCurrent("approvals.choiceNotAllowed")));
           return null;
         }
+        // Companion uses ONLY daemon-confirmed snapshot policy & step-up; Demo reads live `getDemoRequireStepUp()` (P2).
+        const remote = transportMode === "companion" || decision.remotePolicy !== null;
+        if (remote && isAllowChoice(decision.choice)) {
+          const confirmedPolicy = selectConfirmedRemotePolicy(state);
+          const effectivePolicy = transportMode === "companion" ? confirmedPolicy : (decision.remotePolicy ?? confirmedPolicy);
+          const effectiveStepUp =
+            transportMode === "companion"
+              ? selectConfirmedRequireStepUp(state)
+              : transportMode === "demo"
+                ? getDemoRequireStepUp()
+                : (decision.requireStepUpForHighRisk ?? true);
+          const block = remoteApproveBlock(effectivePolicy, view?.riskClass ?? approval.riskClass, effectiveStepUp);
+          if (block) {
+            const code = block === "step_up_required" ? "FORBIDDEN" : "POLICY_DENIED";
+            reportError(new DaemonClientError(code, translateCurrent(REMOTE_APPROVE_BLOCK_MESSAGE[block])));
+            return null;
+          }
+          // Remote Allow needs the freshly fetched, action-bound view and its one-use server challenge.
+          if (!view?.remoteChallengeToken) {
+            reportError(new DaemonClientError("INVALID_INPUT", translateCurrent("approvals.needsFullView")));
+            return null;
+          }
+        }
         const runtime = findRuntime(snapshot, approval.seatId);
-        const isQuestion = approval.requestPayload?.kind === "user_input_questions" || view?.payload?.kind === "user_input_questions";
-        const retryKey = `${approval.approvalId}|${decision.choice}|${decision.choiceId ?? ""}`;
+        const isQuestion = authoritativeRequestPayload(approval, view)?.kind === "user_input_questions";
+        const retryKey = `${submitLockKey}|${decision.choice}|${decision.choiceId ?? ""}`;
         const clientRequestId = retryIds.get(retryKey) ?? newClientRequestId();
         retryIds.set(retryKey, clientRequestId);
         const request: ApprovalDecisionRequest = {
@@ -151,61 +223,74 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
             decision.resolution ??
             (isQuestion ? null : { kind: "approval", choiceId: decision.choiceId ?? null, choice: decision.choice }),
           canonicalActionDigest: approval.canonicalActionDigest,
-          remoteChallengeToken: view?.remoteChallengeToken ?? null,
+          // The challenge marks a remote decision: the desktop never presents one.
+          remoteChallengeToken: remote ? (view?.remoteChallengeToken ?? null) : null,
           clientRequestId,
         };
+        if (!isScopeOriginActive(get, origin)) return null;
         const current = get().snapshot;
         if (current) set({ snapshot: removeApproval(current, approval.approvalId) });
         // The challenge token is single-use whatever happens next.
         dropView(approval.approvalId);
         try {
-          const outcome = await getClient().decideApproval(request);
+          const outcome = await origin.client.decideApproval(request);
           retryIds.delete(retryKey);
+          // Clear the submitted binding's draft on confirmed daemon acceptance BEFORE the transport-scope guard
+          // (guarded by credential generation so a replacement session's drafts can never be touched, R10 P2 #2).
+          if (origin.client.mode !== "companion" || getCompanionCredGen() === originCredGen) {
+            clearQuestionDraft(approval);
+          }
+          if (!isScopeOriginActive(get, origin)) return null;
           if (outcome === "delivered") {
             playChime(isAllowChoice(decision.choice) ? "approve" : "deny");
           } else {
             pushToast({ tone: "info", title: translateCurrent("approvals.pendingDelivery"), message: approval.title });
-            await refreshAuthoritative();
+            await refreshAuthoritative(origin);
+            if (!isScopeOriginActive(get, origin)) return null;
           }
           return outcome;
         } catch (error) {
           const typed = toDaemonClientError(error);
           if (DEFINITIVE_REJECTIONS.has(typed.code)) retryIds.delete(retryKey);
-          // The decision may already be persisted: trust the daemon, not a blind local re-insert.
-          if (!(await refreshAuthoritative())) {
-            const latest = get().snapshot;
-            if (latest) set({ snapshot: restoreApproval(latest, approval) });
+          // Fence rollback & refresh against `scope_reset` / epoch change so stale approvals never reappear (P1 #2).
+          if (!isScopeOriginActive(get, origin)) return null;
+          if (!(await refreshAuthoritative(origin))) {
+            if (isScopeOriginActive(get, origin)) {
+              const latest = get().snapshot;
+              if (latest) set({ snapshot: restoreApproval(latest, approval) });
+            }
           }
-          reportError(typed);
+          if (isScopeOriginActive(get, origin)) reportError(typed);
           return null;
         }
       } finally {
-        submitting.delete(approval.approvalId);
+        submitting.delete(submitLockKey);
       }
     },
 
     setSeatApprovalMode: async (seatId, mode) => {
-      const { transportMode, settings } = get();
-      const seat = findSeat(get().snapshot, seatId);
+      const state = get();
+      const seat = findSeat(state.snapshot, seatId);
       if (!seat) return;
-      if (transportMode === "companion" && remoteApprovalModeBlock(settings?.remoteApprovalPolicy ?? null, seat.approvalMode, mode)) {
+      const effectivePolicy = selectConfirmedRemotePolicy(state);
+      if (state.transportMode === "companion" && remoteApprovalModeBlock(effectivePolicy, seat.approvalMode, mode)) {
         reportError(new DaemonClientError("POLICY_DENIED", translateCurrent("approvalMode.remoteBlocked")));
         return;
       }
-      await optimisticSeat(seatId, { approvalMode: mode }, () => getClient().setSeatApprovalMode(seatId, mode));
+      await optimisticSeat(seatId, { approvalMode: mode }, (client) => client.setSeatApprovalMode(seatId, mode));
     },
 
     setSeatAutonomyMode: async (seatId, mode) => {
       if (!capable("seatLifecycle", translateCurrent("autonomyMode.label"))) return;
-      await optimisticSeat(seatId, { autonomyMode: mode }, () => getClient().setSeatAutonomyMode(seatId, mode));
+      await optimisticSeat(seatId, { autonomyMode: mode }, (client) => client.setSeatAutonomyMode(seatId, mode));
     },
 
     toggleSeatPause: async (seatId) => {
       const seat = findSeat(get().snapshot, seatId);
       if (!seat || !capable("seatLifecycle", translateCurrent("inspector.pause"))) return;
       const paused = !seat.userPaused;
-      const ok = await optimisticSeat(seatId, { userPaused: paused }, () =>
-        getClient().setSeatPaused(seatId, { clientRequestId: newClientRequestId(), paused }),
+      const ok = await optimisticSeat(seatId, { userPaused: paused }, (client) =>
+        client.setSeatPaused(seatId, { clientRequestId: newClientRequestId(), paused }),
       );
       const current = get().snapshot;
       const runtime = findRuntime(current, seatId);
@@ -253,18 +338,36 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
 
     awardReward: async (seatId, input) => {
       const seat = findSeat(get().snapshot, seatId);
+      const origin = captureScopeOrigin(get);
+      const originCredGen = getCompanionCredGen();
       try {
-        const event = await getClient().awardReward({ seatId, ...input });
-        set((state) => ({
-          ledgers: state.ledgers ? { ...state.ledgers, rewardEvents: [event, ...state.ledgers.rewardEvents] } : state.ledgers,
-          pendingCelebrations: [...state.pendingCelebrations, seatId],
-        }));
+        const event = await origin.client.awardReward({ seatId, ...input });
+        const currentEpoch = get().confirmedEpoch;
+        const sameCredentialSameEpoch =
+          getClient() === origin.client &&
+          get().connectionState !== "unauthorized" &&
+          (origin.client.mode !== "companion" || getCompanionCredGen() === originCredGen) &&
+          (currentEpoch === null || currentEpoch === origin.epoch);
+        if (!sameCredentialSameEpoch) return null;
+        const exactScope = isScopeOriginActive(get, origin);
+        set((state) => {
+          const localRewardEvents = mergeRewardEvents(state.localRewardEvents, [event]);
+          return {
+            localRewardEvents,
+            ledgers: state.ledgers
+              ? { ...state.ledgers, rewardEvents: mergeRewardEvents(state.ledgers.rewardEvents, localRewardEvents) }
+              : state.ledgers,
+            ...(exactScope ? { pendingCelebrations: [...state.pendingCelebrations, seatId] } : {}),
+          };
+        });
+        // Keep seat burst / chime / refresh gated to the exact originating scope (R12 P2 #1).
+        if (!exactScope) return event;
         fireRewardBurst({ snackType: event.snackType, amount: event.amount, recipientName: seat?.displayName ?? null });
         playChime("reward");
-        if (getClient().mode !== "demo") void get().refreshLedgers();
+        if (origin.client.mode !== "demo") void get().refreshLedgers();
         return event;
       } catch (error) {
-        reportError(error);
+        if (isScopeOriginActive(get, origin)) reportError(error);
         return null;
       }
     },
@@ -289,8 +392,8 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
                 reportError(error);
                 return false;
               })
-          : await optimisticSeat(request.seatId, fields, async () => {
-              relocated.seat = await getClient().relocateSeat(request);
+          : await optimisticSeat(request.seatId, fields, async (client) => {
+              relocated.seat = await client.relocateSeat(request);
             });
       const seat = relocated.seat;
       if (!ok || seat === null) return false;

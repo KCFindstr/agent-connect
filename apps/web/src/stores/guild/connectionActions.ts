@@ -5,16 +5,56 @@
  * the store additionally drops any snapshot from an older `daemonEpoch` and, on an epoch change,
  * forgets epoch-bound approval views (their challenge tokens and digests belong to the old daemon).
  */
-import type { CampusSnapshot } from "@agc/shared-types";
+import type { CampusSnapshot, CommandCatalog, GuildSettings, ProjectId, SeatId } from "@acr/shared-types";
 
-import type { DaemonClient, DaemonClientEvent } from "../../services";
-import { connectDaemonClient, playChime, randomId, toDaemonClientError } from "../../services";
+import { isLocale, useLocaleStore } from "../../i18n";
+import type {
+  CompanionPodFieldState,
+  DaemonClient,
+  DaemonClientEvent,
+  SnapshotRemotePolicy,
+  TransportMode,
+  WhiteboardSnapshot,
+} from "../../services";
+import {
+  connectDaemonClient,
+  nextResourceGen,
+  playChime,
+  randomId,
+  toDaemonClientError,
+} from "../../services";
+import { flushPendingLocale } from "../localeActions";
+import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals } from "../selectors";
 import type { GuildGet, GuildSet } from "./support";
-import { getClient, installClient, mergeThreads, reportError, settle, upsertThreadEntry } from "./support";
+import {
+  captureScopeOrigin,
+  getClient,
+  installClient,
+  isScopeOriginActive,
+  markSendingAsUnknown,
+  mergeRewardEvents,
+  mergeThreads,
+  reportError,
+  resetResourceApplyFences,
+  settle,
+  tryClaimLedgerApply,
+  tryClaimWhiteboardApply,
+  upsertThreadEntry,
+} from "./support";
 import type { GuildConnectionActions } from "./types";
 
 let inflightHydration: Promise<void> | null = null;
+
+/**
+ * First run on this device (nothing stored, nothing picked yet): adopt the live daemon's saved
+ * language over the browser guess. The demo sandbox mirrors the UI locale, so it never applies.
+ */
+function adoptDaemonLocale(mode: TransportMode, settings: GuildSettings | null): void {
+  const localeStore = useLocaleStore.getState();
+  if (mode === "demo" || localeStore.userChosen || !isLocale(settings?.locale)) return;
+  localeStore.setLocale(settings.locale);
+}
 
 async function settleEach<K extends string, V>(keys: readonly K[], load: (key: K) => Promise<V>): Promise<Record<K, V>> {
   const results = await Promise.all(keys.map(async (key) => [key, await settle<V | null>(load(key), null)] as const));
@@ -24,46 +64,322 @@ async function settleEach<K extends string, V>(keys: readonly K[], load: (key: K
 }
 
 export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConnectionActions {
-  const applySnapshot = (snapshot: CampusSnapshot): void => {
+  /** Highest confirmed `policyRevision` per project for the active `(clientSession, transport, daemonEpoch)` (P1 #1). */
+  const highestProjectRevision = new Map<ProjectId, number>();
+  let activeSessionGen = 0;
+  let trackedSessionGen = -1;
+  let trackedTransport: TransportMode | null = null;
+  let trackedEpoch: number | null = null;
+  /** Tracks whether secondary hydration is still needed for the current `(sessionGen, daemonEpoch)` (P1 #3). */
+  let needsSecondaryHydration = false;
+  let startedSecondaryKey = "";
+  /** In-flight secondary hydration promises keyed by `${sessionGen}:${daemonEpoch}` so `loadAll` / `rehydrate` always await completion (P2 #2). */
+  const secondaryPromises = new Map<string, Promise<void>>();
+  /** Waiters notified whenever a replacement snapshot/secondary load/unauthorized/client-switch resolves (P1 #1). */
+  const hydrationWaiters = new Set<() => void>();
+  /** Monotonic hydration run owner so credential replacement or explicit restarts retire prior loops cleanly (R11 P2 #1). */
+  let nextHydrationRunId = 0;
+  let activeHydrationRunId: number | null = null;
+  let activeHydrationClient: DaemonClient | null = null;
+
+  const retireHydrationRuns = (): void => {
+    nextHydrationRunId += 1;
+    activeHydrationRunId = null;
+    activeHydrationClient = null;
+  };
+
+  const scopeKeyOf = (sessionGen: number, epoch: number): string => `${sessionGen}:${epoch}`;
+
+  /** Notify all waiters WITHOUT deleting them: every waiter owns its own removal (R10 P1 #1). */
+  const wakeHydrationWaiters = (): void => {
+    for (const wake of [...hydrationWaiters]) wake();
+  };
+
+  const waitForHydrationSignal = (): Promise<void> =>
+    new Promise((resolve) => {
+      const onWake = (): void => {
+        hydrationWaiters.delete(onWake);
+        resolve();
+      };
+      hydrationWaiters.add(onWake);
+    });
+
+  const scopedCacheReset = () => ({
+    snapshot: null,
+    confirmedEpoch: null,
+    orphanedProjects: [],
+    remoteApprovalPolicy: null,
+    requireStepUpForHighRisk: null,
+    companionPodFields: {},
+    approvalPayloads: {},
+    whiteboardsByProject: {},
+    ledgers: null,
+    settings: null,
+    confirmedSettings: null,
+    commandCatalogsBySeat: {},
+    companionDevices: [],
+    standingGrants: [],
+    savingProjectCounts: {},
+  });
+
+  /** Credential-boundary clear: wipes cached prompts, terminal leases, speech bubbles, and local reward tail (R11 P2 #2). */
+  const credentialBoundaryReset = () => ({
+    ...scopedCacheReset(),
+    chatByThread: {},
+    terminalLeases: {},
+    activityHints: {},
+    localRewardEvents: [],
+  });
+
+  const resetScopeFences = (): void => {
+    highestProjectRevision.clear();
+    trackedEpoch = null;
+    resetResourceApplyFences();
+  };
+
+  const applySnapshot = (
+    incoming: CampusSnapshot,
+    meta?: { remotePolicy?: SnapshotRemotePolicy; companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>> },
+  ): void => {
     const current = get().snapshot;
-    if (current && snapshot.daemonEpoch < current.daemonEpoch) return;
-    const epochChanged = current !== null && snapshot.daemonEpoch !== current.daemonEpoch;
+    const transport = get().transportMode;
+    const scopeChanged =
+      trackedSessionGen !== activeSessionGen ||
+      (trackedTransport !== null && trackedTransport !== transport);
+    // Compare `daemonEpoch` ONLY within the same active client session & transport (P1 #1).
+    if (!scopeChanged && current && incoming.daemonEpoch < current.daemonEpoch) return;
+    const epochChanged = !scopeChanged && current !== null && incoming.daemonEpoch !== current.daemonEpoch;
+    if (epochChanged) {
+      // Advance `sessionGen` on EVERY accepted epoch rollover (including Tauri) so retired work & queues never carry over (P1 #1).
+      activeSessionGen += 1;
+    }
+    if (scopeChanged || epochChanged || trackedEpoch === null) {
+      highestProjectRevision.clear();
+      resetResourceApplyFences();
+      trackedSessionGen = activeSessionGen;
+      trackedTransport = transport;
+      trackedEpoch = incoming.daemonEpoch;
+    }
+
+    // Record any higher revisions already confirmed on `current` within the SAME scope & epoch, then
+    // fence incoming project rows while still honoring authoritative project removals.
+    const existingById = new Map(
+      !scopeChanged && !epochChanged ? (current?.projects ?? []).map((pod) => [pod.id, pod] as const) : [],
+    );
+    for (const [id, pod] of existingById) {
+      const seen = highestProjectRevision.get(id) ?? -1;
+      if (pod.policyRevision > seen) highestProjectRevision.set(id, pod.policyRevision);
+    }
+
+    const incomingIds = new Set(incoming.projects.map((pod) => pod.id));
+    for (const id of [...highestProjectRevision.keys()]) {
+      if (!incomingIds.has(id)) highestProjectRevision.delete(id);
+    }
+
+    const fencedProjects = incoming.projects.map((pod) => {
+      const existing = existingById.get(pod.id);
+      const floorRev = Math.max(highestProjectRevision.get(pod.id) ?? -1, existing?.policyRevision ?? -1);
+      if (existing && pod.policyRevision < floorRev) return existing;
+      highestProjectRevision.set(pod.id, Math.max(floorRev, pod.policyRevision));
+      return pod;
+    });
+    const snapshot: CampusSnapshot = { ...incoming, projects: fencedProjects };
+
     const previousPending = countPendingApprovals(current);
     const pendingIds = new Set(collectPendingApprovals(snapshot).map((approval) => approval.approvalId));
     set((state) => {
-      const approvalPayloads = epochChanged ? {} : { ...state.approvalPayloads };
+      const approvalPayloads = scopeChanged || epochChanged ? {} : { ...state.approvalPayloads };
       for (const approvalId of Object.keys(approvalPayloads)) if (!pendingIds.has(approvalId)) delete approvalPayloads[approvalId];
-      return { snapshot, approvalPayloads, orphanedProjects: snapshot.projects.filter((pod) => pod.orphanedAt !== null) };
+      // Publish remote policy & Companion field availability atomically with the accepted snapshot (P1 #2).
+      const policyPatch =
+        meta?.remotePolicy !== undefined
+          ? {
+              remoteApprovalPolicy: meta.remotePolicy.remoteApprovalPolicy,
+              requireStepUpForHighRisk: meta.remotePolicy.requireStepUpForHighRisk,
+            }
+          : scopeChanged || epochChanged
+            ? { remoteApprovalPolicy: null, requireStepUpForHighRisk: null }
+            : {};
+      const companionPodFields =
+        meta?.companionPodFields !== undefined
+          ? meta.companionPodFields
+          : scopeChanged || epochChanged
+            ? {}
+            : state.companionPodFields;
+      return {
+        ...(epochChanged ? { sessionGen: activeSessionGen } : {}),
+        snapshot,
+        confirmedEpoch: snapshot.daemonEpoch,
+        approvalPayloads,
+        companionPodFields,
+        ...(scopeChanged || epochChanged
+          ? {
+              whiteboardsByProject: {},
+              ledgers: null,
+              settings: null,
+              confirmedSettings: null,
+              commandCatalogsBySeat: {},
+              companionDevices: [],
+              standingGrants: [],
+              savingProjectCounts: {},
+            }
+          : {}),
+        orphanedProjects: snapshot.projects.filter((pod) => pod.orphanedAt !== null),
+        ...policyPatch,
+      };
     });
+    if (epochChanged) {
+      if (get().hydration === "ready" || get().hydration === "loading") {
+        needsSecondaryHydration = true;
+      }
+      wakeHydrationWaiters();
+    }
     if (get().hydration === "ready" && countPendingApprovals(snapshot) > previousPending) playChime("approval");
   };
 
   const refetchSnapshot = async (): Promise<void> => {
-    applySnapshot(await getClient().getCampusSnapshot());
+    const originClient = getClient();
+    const originSessionGen = activeSessionGen;
+    const originEpoch = get().confirmedEpoch;
+    const snapshot = await originClient.getCampusSnapshot();
+    if (
+      getClient() === originClient &&
+      activeSessionGen === originSessionGen &&
+      (originEpoch === null || snapshot.daemonEpoch >= originEpoch) &&
+      originClient.mode !== "companion"
+    ) {
+      applySnapshot(snapshot);
+    }
+  };
+
+  const bumpSessionGen = (): number => {
+    activeSessionGen += 1;
+    resetScopeFences();
+    return activeSessionGen;
+  };
+
+  const ensureSecondaryLoad = (
+    client: DaemonClient,
+    originSessionGen: number,
+    snapshot: CampusSnapshot,
+  ): Promise<void> => {
+    const key = scopeKeyOf(originSessionGen, snapshot.daemonEpoch);
+    const existing = secondaryPromises.get(key);
+    if (existing) return existing;
+    startedSecondaryKey = key;
+    const promise = loadSecondary(client, originSessionGen, snapshot).finally(() => {
+      if (secondaryPromises.get(key) === promise) {
+        secondaryPromises.delete(key);
+      }
+      wakeHydrationWaiters();
+    });
+    secondaryPromises.set(key, promise);
+    return promise;
   };
 
   const applyClientEvent = (event: DaemonClientEvent): void => {
     switch (event.kind) {
-      case "snapshot":
-        applySnapshot(event.snapshot);
+      case "snapshot": {
+        applySnapshot(event.snapshot, {
+          remotePolicy: event.remotePolicy,
+          companionPodFields: event.companionPodFields,
+        });
+        // If a prior `loadAll` was superseded by `scope_reset` or an epoch rollover occurred, launch one secondary load (P1 #3).
+        const key = scopeKeyOf(activeSessionGen, event.snapshot.daemonEpoch);
+        if ((needsSecondaryHydration || get().hydration === "loading") && startedSecondaryKey !== key) {
+          void ensureSecondaryLoad(getClient(), activeSessionGen, event.snapshot);
+        }
+        wakeHydrationWaiters();
         return;
+      }
+      case "scope_reset": {
+        const client = getClient();
+        const wasActive = get().hydration === "ready" || get().hydration === "loading" || needsSecondaryHydration;
+        const nextGen = bumpSessionGen();
+        if (event.credentialChanged) {
+          retireHydrationRuns();
+          needsSecondaryHydration = false;
+          set({
+            sessionGen: nextGen,
+            ...credentialBoundaryReset(),
+          });
+          wakeHydrationWaiters();
+          return;
+        }
+        if (wasActive) {
+          needsSecondaryHydration = true;
+        }
+        const hasActiveRun = activeHydrationRunId !== null && activeHydrationClient === client;
+        set((state) => ({
+          sessionGen: nextGen,
+          ...(wasActive && !hasActiveRun ? { hydration: "loading" as const } : {}),
+          // Reconcile surviving `"sending"` prompts on same-credential reset so none stay stuck (R10 P2 #4).
+          chatByThread: markSendingAsUnknown(state.chatByThread),
+          ...scopedCacheReset(),
+        }));
+        wakeHydrationWaiters();
+        // If a ready/recovering client lost its confirmed scope with no active run, drive bounded recovery (R10 P1 #2, R11 P1).
+        if (wasActive && !hasActiveRun) {
+          queueMicrotask(() => {
+            if (
+              getClient() !== client ||
+              get().connectionState === "unauthorized" ||
+              (activeHydrationRunId !== null && activeHydrationClient === client) ||
+              (get().confirmedEpoch !== null && !needsSecondaryHydration)
+            ) {
+              return;
+            }
+            // Keep `needsSecondaryHydration = true` on unattended recovery failure so a later reconnect snapshot recovers to `"ready"` (R11 P1).
+            void runOwnedHydration(client, (error) => {
+              set({ hydration: "error" });
+              wakeHydrationWaiters();
+              reportError(error);
+            });
+          });
+        }
+        return;
+      }
       case "snapshot_stale":
         void settle(get().hydration === "ready" ? refetchSnapshot() : Promise.resolve(), undefined);
         return;
       case "connection":
+        if (event.state === "unauthorized") {
+          retireHydrationRuns();
+          const nextGen = bumpSessionGen();
+          needsSecondaryHydration = false;
+          set({
+            sessionGen: nextGen,
+            hydration: "idle",
+            connectionState: event.state,
+            ...credentialBoundaryReset(),
+          });
+          wakeHydrationWaiters();
+          return;
+        }
         set({ connectionState: event.state });
         return;
       case "chat_upsert":
         set((state) => ({ chatByThread: upsertThreadEntry(state.chatByThread, event.threadKey, event.entry) }));
         return;
-      case "whiteboard":
+      case "whiteboard": {
+        const dispatchGen = event.dispatchGen ?? nextResourceGen();
+        if (!tryClaimWhiteboardApply(event.snapshot.projectId, dispatchGen)) return;
         set((state) => ({
           whiteboardsByProject: { ...state.whiteboardsByProject, [event.snapshot.projectId]: event.snapshot },
         }));
         return;
-      case "ledgers":
-        set((state) => ({ ledgers: { ...event.ledgers, rewardEvents: state.ledgers?.rewardEvents ?? [] } }));
+      }
+      case "ledgers": {
+        const dispatchGen = event.dispatchGen ?? nextResourceGen();
+        if (!tryClaimLedgerApply(dispatchGen)) return;
+        set((state) => ({
+          ledgers: {
+            ...event.ledgers,
+            rewardEvents: mergeRewardEvents(state.ledgers?.rewardEvents ?? [], state.localRewardEvents),
+          },
+        }));
         return;
+      }
       case "activity":
         set((state) => {
           const activityHints = { ...state.activityHints };
@@ -86,19 +402,19 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
     }
   };
 
-  /** Load every surface over `client`; an expired Companion session parks the store at `unauthorized`. */
-  const loadAll = async (client: DaemonClient): Promise<void> => {
-    let snapshot: CampusSnapshot;
-    try {
-      snapshot = await client.getCampusSnapshot();
-    } catch (error) {
-      if (toDaemonClientError(error).code === "UNAUTHORIZED") {
-        set({ hydration: "idle", connectionState: "unauthorized" });
-        return;
-      }
-      throw error;
-    }
-    applySnapshot(snapshot);
+  const loadSecondary = async (
+    client: DaemonClient,
+    originSessionGen: number,
+    snapshot: CampusSnapshot,
+  ): Promise<void> => {
+    const originEpoch = snapshot.daemonEpoch;
+    const key = scopeKeyOf(originSessionGen, originEpoch);
+    const isCurrent = (): boolean =>
+      getClient() === client &&
+      activeSessionGen === originSessionGen &&
+      get().confirmedEpoch === originEpoch;
+    startedSecondaryKey = key;
+    const ledgerDispatchGen = nextResourceGen();
     const [chat, settings, ledgers, rewardEvents, companionDevices, standingGrants] = await Promise.all([
       settle(client.getChatThreads(), {}),
       settle(client.getSettings(), null),
@@ -107,41 +423,290 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       settle(client.listDevices(), []),
       settle(client.listStandingGrants(), []),
     ]);
-    const [commandCatalogsBySeat, whiteboardsByProject] = await Promise.all([
-      settleEach(snapshot.seats.map((seat) => seat.seatId), (seatId) => client.listCommands(seatId)),
-      settleEach(snapshot.projects.map((pod) => pod.id), (projectId) => client.getWhiteboardSnapshot(projectId)),
-    ]);
-    set((state) => ({
-      chatByThread: mergeThreads(chat, state.chatByThread),
-      settings,
-      ledgers: ledgers ? { ...ledgers, rewardEvents } : null,
-      companionDevices,
-      standingGrants,
-      commandCatalogsBySeat,
-      whiteboardsByProject: { ...whiteboardsByProject, ...state.whiteboardsByProject },
-      hydration: "ready",
-      // A Companion socket only reports `connected` after its authenticated `hello`.
-      connectionState:
-        state.connectionState === "unauthorized" ? (client.mode === "companion" ? "reconnecting" : "connected") : state.connectionState,
-    }));
+    if (!isCurrent()) return;
+    // Reconcile Stage 2 against the latest same-epoch roster so removed IDs are discarded and added IDs are fetched (R12 P2 #2).
+    const fetchedCatalogs: Record<SeatId, CommandCatalog> = {};
+    const fetchedBoards: Record<ProjectId, WhiteboardSnapshot> = {};
+    const boardDispatchGen = new Map<ProjectId, number>();
+    const fetchedSeatIds = new Set<SeatId>();
+    const fetchedProjectIds = new Set<ProjectId>();
+    for (let pass = 0; pass < 4; pass += 1) {
+      const liveSnapshot = get().snapshot ?? snapshot;
+      const missingSeats = liveSnapshot.seats
+        .map((seat) => seat.seatId)
+        .filter((seatId) => !fetchedSeatIds.has(seatId));
+      const missingProjects = liveSnapshot.projects
+        .map((pod) => pod.id)
+        .filter((projectId) => !fetchedProjectIds.has(projectId));
+      if (missingSeats.length === 0 && missingProjects.length === 0) break;
+      for (const seatId of missingSeats) fetchedSeatIds.add(seatId);
+      for (const projectId of missingProjects) fetchedProjectIds.add(projectId);
+      const [passCatalogs, passBoards] = await Promise.all([
+        settleEach(missingSeats, (seatId) => client.listCommands(seatId)),
+        settleEach(missingProjects, (projectId) => {
+          boardDispatchGen.set(projectId, nextResourceGen());
+          return client.getWhiteboardSnapshot(projectId);
+        }),
+      ]);
+      if (!isCurrent()) return;
+      Object.assign(fetchedCatalogs, passCatalogs);
+      Object.assign(fetchedBoards, passBoards);
+    }
+    if (!isCurrent()) return;
+    needsSecondaryHydration = false;
+    set((state) => {
+      // Merge against the CURRENT seat & project roster and enforce shared apply-generation ordering (R9 P2 #1, R12 P2 #2).
+      const currentSeatIds = new Set((state.snapshot?.seats ?? []).map((seat) => seat.seatId));
+      const currentProjectIds = new Set((state.snapshot?.projects ?? []).map((pod) => pod.id));
+      const mergedCatalogs: Record<SeatId, CommandCatalog> = {};
+      for (const [seatId, catalog] of Object.entries(fetchedCatalogs)) {
+        if (currentSeatIds.has(seatId)) mergedCatalogs[seatId] = catalog;
+      }
+      const mergedWhiteboards: Record<ProjectId, WhiteboardSnapshot> = {};
+      for (const [projectId, existingBoard] of Object.entries(state.whiteboardsByProject)) {
+        if (currentProjectIds.has(projectId)) mergedWhiteboards[projectId] = existingBoard;
+      }
+      for (const [projectId, fetchedBoard] of Object.entries(fetchedBoards)) {
+        if (!currentProjectIds.has(projectId)) continue;
+        const dispatchGen = boardDispatchGen.get(projectId) ?? nextResourceGen();
+        if (tryClaimWhiteboardApply(projectId, dispatchGen)) {
+          mergedWhiteboards[projectId] = fetchedBoard;
+        }
+      }
+      const mergedRewards = mergeRewardEvents(rewardEvents, state.localRewardEvents);
+      const nextLedgers =
+        ledgers && tryClaimLedgerApply(ledgerDispatchGen)
+          ? { ...ledgers, rewardEvents: mergedRewards }
+          : state.ledgers
+            ? { ...state.ledgers, rewardEvents: mergeRewardEvents(state.ledgers.rewardEvents, mergedRewards) }
+            : null;
+      return {
+        chatByThread: mergeThreads(chat, state.chatByThread),
+        settings,
+        confirmedSettings: settings,
+        // On Companion, authoritative remote policy comes ONLY from accepted snapshots — never overwritten by `/settings` (P1 #2).
+        remoteApprovalPolicy:
+          client.mode === "companion" ? state.remoteApprovalPolicy : (settings?.remoteApprovalPolicy ?? null),
+        ledgers: nextLedgers,
+        companionDevices,
+        standingGrants,
+        commandCatalogsBySeat: mergedCatalogs,
+        whiteboardsByProject: mergedWhiteboards,
+        hydration: "ready",
+        // A Companion socket only reports `connected` after its authenticated `hello`.
+        connectionState:
+          state.connectionState === "unauthorized" ? (client.mode === "companion" ? "reconnecting" : "connected") : state.connectionState,
+      };
+    });
+    if (!flushPendingLocale()) adoptDaemonLocale(client.mode, settings);
+  };
+
+  /** Race any pending secondary promise against scope/snapshot/auth signals so a retired promise can never park the caller (P1 #3). */
+  const raceWithHydrationSignal = (promise: Promise<void>): Promise<void> =>
+    new Promise((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        hydrationWaiters.delete(done);
+        resolve();
+      };
+      hydrationWaiters.add(done);
+      void promise.then(done, done);
+    });
+
+  /**
+   * Race `getCampusSnapshot()` against scope/run supersession (`scope_reset`, `unauthorized`, client swap, retired run)
+   * so a hung prior-scope HTTP GET never stalls `rehydrate()` from exiting or following a replacement scope.
+   */
+  const fetchSnapshotOrScopeChange = (
+    client: DaemonClient,
+    originSessionGen: number,
+    runId: number,
+  ): Promise<{ kind: "snapshot"; snapshot: CampusSnapshot } | { kind: "superseded" }> => {
+    const isCurrent = (): boolean =>
+      activeHydrationRunId === runId &&
+      getClient() === client &&
+      get().connectionState !== "unauthorized" &&
+      activeSessionGen === originSessionGen;
+    const rawPromise = client.getCampusSnapshot();
+    void rawPromise.catch(() => undefined);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (action: () => void): void => {
+        if (settled) return;
+        settled = true;
+        hydrationWaiters.delete(onSignal);
+        action();
+      };
+      const onSignal = (): void => {
+        if (!isCurrent()) finish(() => resolve({ kind: "superseded" }));
+      };
+      hydrationWaiters.add(onSignal);
+      if (!isCurrent()) {
+        finish(() => resolve({ kind: "superseded" }));
+        return;
+      }
+      rawPromise.then(
+        (snapshot) => finish(() => resolve({ kind: "snapshot", snapshot })),
+        (error: unknown) => finish(() => reject(error)),
+      );
+    });
+  };
+
+  const MAX_SNAPSHOT_CONFLICT_RETRIES = 3;
+
+  /**
+   * Load every surface over `client` under exclusive `runId` ownership, following replacement generations
+   * with a bounded per-generation below-floor `CONFLICT` retry budget (R9 P1 #1, R11 P2 #1).
+   */
+  const loadAll = async (client: DaemonClient, runId: number): Promise<void> => {
+    const isRunActive = (): boolean =>
+      activeHydrationRunId === runId &&
+      getClient() === client &&
+      get().connectionState !== "unauthorized";
+    needsSecondaryHydration = true;
+    let retryGen = -1;
+    let conflictRetries = 0;
+
+    while (isRunActive()) {
+      const currentGen = activeSessionGen;
+      if (retryGen !== currentGen) {
+        retryGen = currentGen;
+        conflictRetries = 0;
+      }
+
+      const epoch = get().confirmedEpoch;
+      if (epoch === null) {
+        if (!needsSecondaryHydration && get().hydration !== "loading") return;
+        let outcome: { kind: "snapshot"; snapshot: CampusSnapshot } | { kind: "superseded" };
+        try {
+          outcome = await fetchSnapshotOrScopeChange(client, currentGen, runId);
+        } catch (error) {
+          if (!isRunActive()) return;
+          if (activeSessionGen !== currentGen) continue;
+          const code = toDaemonClientError(error).code;
+          if (code === "UNAUTHORIZED") {
+            retireHydrationRuns();
+            needsSecondaryHydration = false;
+            set({ hydration: "idle", connectionState: "unauthorized", ...credentialBoundaryReset() });
+            wakeHydrationWaiters();
+            return;
+          }
+          // Bounded per-generation recovery for below-floor / superseded snapshot conflicts (R9 P1 #1).
+          if (code === "CONFLICT" && conflictRetries < MAX_SNAPSHOT_CONFLICT_RETRIES) {
+            conflictRetries += 1;
+            continue;
+          }
+          throw error;
+        }
+        if (!isRunActive()) return;
+        if (outcome.kind === "snapshot" && activeSessionGen === currentGen) {
+          // Companion publishes snapshots + remotePolicy + companionPodFields atomically inside `getCampusSnapshot` via `applyClientEvent`.
+          if (client.mode !== "companion") applySnapshot(outcome.snapshot);
+          const key = scopeKeyOf(currentGen, outcome.snapshot.daemonEpoch);
+          if (!secondaryPromises.has(key) && startedSecondaryKey !== key) {
+            void ensureSecondaryLoad(client, currentGen, outcome.snapshot);
+          }
+        }
+        continue;
+      }
+
+      const snapshot = get().snapshot;
+      const key = scopeKeyOf(currentGen, epoch);
+      if (
+        snapshot &&
+        (needsSecondaryHydration || get().hydration === "loading") &&
+        !secondaryPromises.has(key) &&
+        startedSecondaryKey !== key
+      ) {
+        void ensureSecondaryLoad(client, currentGen, snapshot);
+      }
+      const inflight = secondaryPromises.get(key);
+      if (inflight) {
+        await raceWithHydrationSignal(inflight);
+        continue;
+      }
+      if (!needsSecondaryHydration && get().hydration !== "loading") return;
+      await waitForHydrationSignal();
+    }
+  };
+
+  /** Claim a distinct monotonic run ID, retiring any previous run on the same client before executing `loadAll` (R11 P2 #1). */
+  const runOwnedHydration = async (
+    client: DaemonClient,
+    onTerminalError: (error: unknown) => void,
+  ): Promise<void> => {
+    const runId = ++nextHydrationRunId;
+    activeHydrationRunId = runId;
+    activeHydrationClient = client;
+    wakeHydrationWaiters();
+    try {
+      await loadAll(client, runId);
+    } catch (error) {
+      if (activeHydrationRunId === runId && getClient() === client && get().connectionState !== "unauthorized") {
+        onTerminalError(error);
+      }
+    } finally {
+      if (activeHydrationRunId === runId) {
+        activeHydrationRunId = null;
+        activeHydrationClient = null;
+      }
+    }
   };
 
   const runHydration = async (options?: Parameters<GuildConnectionActions["hydrate"]>[0]): Promise<void> => {
     set({ hydration: "loading" });
     try {
       const client = await connectDaemonClient(options);
-      installClient(client, (event) => get().applyClientEvent(event));
+      retireHydrationRuns();
+      const originSessionGen = bumpSessionGen();
+      clearAllQuestionDrafts();
+      installClient(client, (event) => {
+        if (getClient() === client) get().applyClientEvent(event);
+      });
       set({
+        sessionGen: originSessionGen,
         transportMode: client.mode,
         capabilities: client.capabilities,
         connectionState: client.mode === "companion" ? "reconnecting" : "connected",
+        ...credentialBoundaryReset(),
       });
-      await loadAll(client);
+      await runOwnedHydration(client, (error) => {
+        // Keep `needsSecondaryHydration = true` on recoverable snapshot errors after client install so a later WS `hello` recovers (R12 P1).
+        set({ hydration: "error", connectionState: "offline" });
+        wakeHydrationWaiters();
+        reportError(error);
+      });
     } catch (error) {
+      retireHydrationRuns();
+      needsSecondaryHydration = false;
       set({ hydration: "error", connectionState: "offline" });
+      wakeHydrationWaiters();
       reportError(error);
     }
   };
+
+  useLocaleStore.subscribe((state, previous) => {
+    if (state.locale === previous.locale) return;
+    if (get().transportMode !== "demo" || get().hydration !== "ready") return;
+    const origin = captureScopeOrigin(get);
+    const seats = get().snapshot?.seats ?? [];
+    void Promise.all([
+      settleEach(seats.map((seat) => seat.seatId), (seatId) => origin.client.listCommands(seatId)),
+      settle(origin.client.listRewardEvents(), []),
+      settle(origin.client.listDevices(), []),
+    ]).then(([commandCatalogsBySeat, rewardEvents, companionDevices]) => {
+      if (!isScopeOriginActive(get, origin)) return;
+      set((current) => ({
+        commandCatalogsBySeat,
+        companionDevices,
+        ledgers: current.ledgers
+          ? { ...current.ledgers, rewardEvents: mergeRewardEvents(rewardEvents, current.localRewardEvents) }
+          : null,
+      }));
+    });
+  });
 
   return {
     hydrate: (options) => {
@@ -153,14 +718,22 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
     },
     rehydrate: async () => {
       const client = getClient();
-      set(client.mode === "companion" ? { hydration: "loading", connectionState: "reconnecting" } : { hydration: "loading" });
-      try {
-        await loadAll(client);
-        client.resume();
-      } catch (error) {
+      retireHydrationRuns();
+      // Invalidate EVERY transport's refresher BEFORE starting rehydration so it never joins a pre-reset GET (P1 #1).
+      client.resume();
+      const originSessionGen = bumpSessionGen();
+      set({
+        sessionGen: originSessionGen,
+        hydration: "loading",
+        connectionState: client.mode === "companion" ? "reconnecting" : "connected",
+        ...scopedCacheReset(),
+      });
+      await runOwnedHydration(client, (error) => {
+        // Keep `needsSecondaryHydration = true` on recoverable snapshot errors so a later WS `hello` recovers to `"ready"` (R12 P1).
         set({ hydration: "error" });
+        wakeHydrationWaiters();
         reportError(error);
-      }
+      });
     },
     setSnapshot: applySnapshot,
     applyClientEvent,

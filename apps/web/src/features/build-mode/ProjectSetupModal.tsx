@@ -1,36 +1,34 @@
 /**
- * Project Setup: founding a Project Pod when a new coding desk lands on an unassigned tile. Name,
- * repo folder, PCR jewel accent, accessible shape glyph (colour is never the only signal), and the
- * pod's default collaboration mode.
+ * Project Setup: founding a Project Pod when a new Project Carpet (or an unassigned coding desk) lands
+ * on the floor. Name, repo folder, PCR jewel accent, accessible shape glyph (colour is never the only
+ * signal), and the pod's default collaboration mode.
  */
-import type { CollaborationMode } from "@agc/shared-types";
+import type { CollaborationMode } from "@acr/shared-types";
 import { Archive, FolderGit2, Sparkles } from "lucide-react";
 import type { ReactElement } from "react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import type { BuildPlacementPreview } from "../../campus";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ProjectPodDraft } from "../../services";
+import { isValidProjectName } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
-import type { ShapeKind } from "../../ui";
-import { COLLABORATION_MODE_VISUALS, GuildButton, GuildModal, GuildTextField, PodShapeGlyph, ShapeGlyph, cx, toneClass } from "../../ui";
+import { GuildButton, GuildModal, GuildTextField, PodShapeGlyph } from "../../ui";
+import { CollaborationModeOptions } from "../shared/CollaborationModeOptions";
+import { AccentSwatchPicker, ShapeGlyphPicker } from "../shared/PodIdentityPickers";
+import { POD_ACCENTS, POD_NAME_MAX_LENGTH, POD_SHAPES, sameAccent } from "../shared/podIdentityPalette";
 
-const ACCENTS = [
-  { id: "lavender", hex: "#8B74F5" },
-  { id: "mint", hex: "#45C48A" },
-  { id: "sky", hex: "#4DA8F0" },
-  { id: "rose", hex: "#F06E9C" },
-  { id: "amber", hex: "#F5A623" },
-  { id: "coral", hex: "#F08A4B" },
-  { id: "gold", hex: "#C99342" },
-] as const;
+interface RestoreShelfOptionProps {
+  preview: BuildPlacementPreview;
+  locked: boolean;
+  tryAcquireLock: () => boolean;
+  releaseLock: () => void;
+  onClose: () => void;
+}
 
-const SHAPES: readonly ShapeKind[] = ["diamond", "star", "hexagon", "shield", "circle", "triangle"];
-const MODES: readonly CollaborationMode[] = ["guild_swarm", "native_team", "hybrid_isolated"];
-
-/** Shelved projects can move straight onto the new desk instead of founding a fresh pod. */
-function RestoreShelfOption({ preview, onClose }: { preview: BuildPlacementPreview; onClose: () => void }): ReactElement | null {
+/** Shelved projects can move straight onto the new anchor instead of founding a fresh pod. */
+function RestoreShelfOption({ preview, locked, tryAcquireLock, releaseLock, onClose }: RestoreShelfOptionProps): ReactElement | null {
   const { t } = useI18n();
   const orphaned = useGuildStore((state) => state.orphanedProjects);
   const placeOrMoveObject = useGuildStore((state) => state.placeOrMoveObject);
@@ -38,12 +36,17 @@ function RestoreShelfOption({ preview, onClose }: { preview: BuildPlacementPrevi
   if (orphaned.length === 0) return null;
 
   const restore = async (projectId: string): Promise<void> => {
+    if (!tryAcquireLock()) return;
     setBusyId(projectId);
-    const ok = await placeOrMoveObject({ ...preview, snappedProjectId: projectId, movingObjectId: null });
-    setBusyId(null);
-    if (ok) {
-      useUiStore.getState().setBuildDraft(null);
-      onClose();
+    try {
+      const ok = await placeOrMoveObject({ ...preview, snappedProjectId: projectId, movingObjectId: null });
+      if (ok) {
+        useUiStore.getState().setBuildDraft(null);
+        onClose();
+      }
+    } finally {
+      setBusyId(null);
+      releaseLock();
     }
   };
 
@@ -57,7 +60,7 @@ function RestoreShelfOption({ preview, onClose }: { preview: BuildPlacementPrevi
         {orphaned.map((pod) => (
           <li key={pod.id} className="flex items-center gap-2">
             <PodShapeGlyph pod={pod} size={18} showName className="min-w-0 flex-1" />
-            <GuildButton size="xs" variant="wood" loading={busyId === pod.id} disabled={busyId !== null && busyId !== pod.id} onClick={() => void restore(pod.id)}>
+            <GuildButton size="xs" variant="wood" loading={busyId === pod.id} disabled={locked && busyId !== pod.id} onClick={() => void restore(pod.id)}>
               {t("build.storage.restore")}
             </GuildButton>
           </li>
@@ -67,39 +70,70 @@ function RestoreShelfOption({ preview, onClose }: { preview: BuildPlacementPrevi
   );
 }
 
-function ProjectSetupForm({ preview, onClose }: { preview: BuildPlacementPreview; onClose: () => void }): ReactElement {
+interface ProjectSetupFormProps {
+  draftId: string;
+  preview: BuildPlacementPreview;
+  locked: boolean;
+  tryAcquireLock: () => boolean;
+  releaseLock: () => void;
+  onClose: () => void;
+}
+
+function ProjectSetupForm({ draftId, preview, locked, tryAcquireLock, releaseLock, onClose }: ProjectSetupFormProps): ReactElement {
   const { t } = useI18n();
   const projects = useGuildStore((state) => state.snapshot?.projects);
   const pods = projects ?? [];
   const defaultMode = useGuildStore((state) => state.settings?.defaultCollaborationMode ?? "guild_swarm");
   const foundProjectPod = useGuildStore((state) => state.foundProjectPod);
+  const abandonPendingFounding = useGuildStore((state) => state.abandonPendingFounding);
+  const pendingFoundedPod = useGuildStore((state) => state.pendingFoundedPod);
+  const clearProjectFoundingDraft = useUiStore((state) => state.clearProjectFoundingDraft);
   const canFound = useGuildStore((state) => state.capabilities.podCreation && state.capabilities.buildEdit);
-  const [name, setName] = useState("");
-  const [repoPath, setRepoPath] = useState("");
-  const [accent, setAccent] = useState<string>(() => ACCENTS.find((swatch) => !pods.some((pod) => pod.accentColor.toLowerCase() === swatch.hex.toLowerCase()))?.hex ?? ACCENTS[0].hex);
-  const [shape, setShape] = useState<ShapeKind>(() => SHAPES.find((kind) => !pods.some((pod) => pod.shapeGlyph === kind)) ?? "circle");
-  const [mode, setMode] = useState<CollaborationMode>(defaultMode);
-  const [busy, setBusy] = useState(false);
+  const retryPod = pendingFoundedPod?.draftId === draftId ? pendingFoundedPod.pod : null;
+  const [name, setName] = useState(() => retryPod?.name ?? "");
+  const [repoPath, setRepoPath] = useState(() => retryPod?.repoPath ?? "");
+  const [accent, setAccent] = useState<string>(() => retryPod?.accentColor ?? (POD_ACCENTS.find((swatch) => !pods.some((pod) => sameAccent(pod.accentColor, swatch.hex)))?.hex ?? POD_ACCENTS[0].hex));
+  const [shape, setShape] = useState<string>(() => retryPod?.shapeGlyph ?? (POD_SHAPES.find((kind) => !pods.some((pod) => pod.shapeGlyph === kind)) ?? "circle"));
+  const [mode, setMode] = useState<CollaborationMode>(() => retryPod?.collaborationMode ?? defaultMode);
+  const [submitting, setSubmitting] = useState(false);
   const [touched, setTouched] = useState(false);
   const ime = useImeGuard();
-  const nameError = touched && !name.trim() ? t("projectSetup.nameRequired") : null;
-  const draft: ProjectPodDraft = { name: name.trim() || t("projectSetup.namePlaceholder"), repoPath: repoPath.trim() || null, accentColor: accent, shapeGlyph: shape, collaborationMode: mode };
+  const trimmedName = name.trim();
+  const nameError =
+    touched && !trimmedName
+      ? t("projectSetup.nameRequired")
+      : name.length > 0 && !isValidProjectName(name)
+        ? t("showcase.identity.nameInvalid")
+        : null;
+  const draft: ProjectPodDraft = { name: trimmedName || t("projectSetup.namePlaceholder"), repoPath: repoPath.trim() || null, accentColor: accent, shapeGlyph: shape, collaborationMode: mode };
 
   const submit = async (): Promise<void> => {
     setTouched(true);
-    if (!name.trim() || busy) return;
-    setBusy(true);
-    const pod = await foundProjectPod({ ...draft, name: name.trim() }, preview);
-    setBusy(false);
-    if (pod) {
-      useUiStore.getState().setBuildDraft(null);
-      onClose();
+    if (!trimmedName || !isValidProjectName(name) || !tryAcquireLock()) return;
+    setSubmitting(true);
+    try {
+      const result = await foundProjectPod({ ...draft, name }, preview, draftId);
+      if (result?.placed) {
+        clearProjectFoundingDraft();
+        useUiStore.getState().setBuildDraft(null);
+        onClose();
+      }
+    } finally {
+      setSubmitting(false);
+      releaseLock();
     }
+  };
+
+  const abandonAndClose = (): void => {
+    if (locked) return;
+    abandonPendingFounding();
+    clearProjectFoundingDraft();
+    onClose();
   };
 
   return (
     <form className="flex flex-col gap-4" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void submit())}>
-      <RestoreShelfOption preview={preview} onClose={onClose} />
+      <RestoreShelfOption preview={preview} locked={locked} tryAcquireLock={tryAcquireLock} releaseLock={releaseLock} onClose={onClose} />
       <div className="flex items-center gap-3 rounded-2xl border-2 border-gold/50 bg-vellum/60 px-3 py-2">
         <PodShapeGlyph pod={draft} size={40} />
         <div className="min-w-0">
@@ -107,7 +141,7 @@ function ProjectSetupForm({ preview, onClose }: { preview: BuildPlacementPreview
           <p className="truncate font-mono text-[11.5px] text-ink-muted">{draft.repoPath ?? t("projectSetup.noRepo")}</p>
         </div>
       </div>
-      <GuildTextField data-autofocus autoFocus label={t("projectSetup.name")} placeholder={t("projectSetup.namePlaceholder")} value={name} maxLength={60} onValueChange={setName} onBlur={() => setTouched(true)} error={nameError} />
+      <GuildTextField data-autofocus autoFocus label={t("projectSetup.name")} placeholder={t("projectSetup.namePlaceholder")} value={name} maxLength={POD_NAME_MAX_LENGTH} onValueChange={setName} onBlur={() => setTouched(true)} error={nameError} />
       <GuildTextField
         mono
         label={t("projectSetup.repo")}
@@ -117,73 +151,11 @@ function ProjectSetupForm({ preview, onClose }: { preview: BuildPlacementPreview
         value={repoPath}
         onValueChange={setRepoPath}
       />
-      <fieldset className="flex flex-col gap-1.5">
-        <legend className="pcr-display mb-1 text-[13px] text-ink-soft">{t("projectSetup.accent")}</legend>
-        <div role="radiogroup" aria-label={t("projectSetup.accent")} className="flex flex-wrap gap-2">
-          {ACCENTS.map((swatch) => (
-            <button
-              key={swatch.id}
-              type="button"
-              role="radio"
-              aria-checked={accent === swatch.hex}
-              aria-label={t(`projectSetup.color.${swatch.id}`)}
-              title={t(`projectSetup.color.${swatch.id}`)}
-              onClick={() => setAccent(swatch.hex)}
-              style={{ backgroundColor: swatch.hex }}
-              className={cx("size-8 rounded-full border-[3px] shadow-sm transition-transform", accent === swatch.hex ? "scale-110 border-ink" : "border-parchment-elevated hover:scale-105")}
-            />
-          ))}
-        </div>
-      </fieldset>
-      <fieldset className="flex flex-col gap-1.5">
-        <legend className="pcr-display mb-1 text-[13px] text-ink-soft">{t("projectSetup.shape")}</legend>
-        <div role="radiogroup" aria-label={t("projectSetup.shape")} className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-          {SHAPES.map((kind) => (
-            <button
-              key={kind}
-              type="button"
-              role="radio"
-              aria-checked={shape === kind}
-              onClick={() => setShape(kind)}
-              className={cx(
-                "flex flex-col items-center gap-1 rounded-2xl border-2 px-1 py-2 text-[11.5px] font-bold",
-                shape === kind ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft hover:bg-vellum",
-              )}
-            >
-              <ShapeGlyph shape={kind} size={26} fill={accent} />
-              {t(`projectSetup.shape.${kind}`)}
-            </button>
-          ))}
-        </div>
-      </fieldset>
+      <AccentSwatchPicker value={accent} onChange={setAccent} />
+      <ShapeGlyphPicker value={shape} accent={accent} onChange={setShape} />
       <fieldset className="flex flex-col gap-1.5">
         <legend className="pcr-display mb-1 text-[13px] text-ink-soft">{t("collaborationMode.label")}</legend>
-        <div role="radiogroup" aria-label={t("collaborationMode.label")} className="flex flex-col gap-1.5">
-          {MODES.map((candidate) => {
-            const visual = COLLABORATION_MODE_VISUALS[candidate];
-            const selected = candidate === mode;
-            return (
-              <button
-                key={candidate}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => setMode(candidate)}
-                className={cx(
-                  "flex items-start gap-2.5 rounded-2xl border-2 px-3 py-2 text-left",
-                  toneClass(visual.tone),
-                  selected ? "border-[var(--tone)] bg-[var(--tone)]/12" : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
-                )}
-              >
-                <ShapeGlyph shape={visual.shape} size={16} className="mt-0.5" />
-                <span className="min-w-0">
-                  <span className="pcr-display block text-[13px] text-ink">{t(visual.labelKey)}</span>
-                  <span className="block text-[11.5px] leading-snug text-ink-muted">{t(visual.descriptionKey)}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <CollaborationModeOptions value={mode} onChange={setMode} />
       </fieldset>
       {canFound ? null : (
         <p role="note" className="rounded-xl border-2 border-dashed border-rose/60 bg-rose/8 px-2.5 py-1.5 text-[12px] font-bold text-rose-deep">
@@ -191,11 +163,16 @@ function ProjectSetupForm({ preview, onClose }: { preview: BuildPlacementPreview
         </p>
       )}
       <div className="flex justify-end gap-2">
-        <GuildButton variant="ghost" onClick={onClose}>
+        {retryPod ? (
+          <GuildButton variant="ghost" disabled={locked} onClick={abandonAndClose}>
+            {t("common.dismiss")}
+          </GuildButton>
+        ) : null}
+        <GuildButton variant="ghost" disabled={locked} onClick={onClose}>
           {t("common.cancel")}
         </GuildButton>
-        <GuildButton type="submit" variant="gold" leadingIcon={<Sparkles />} loading={busy} disabled={!canFound}>
-          {t("projectSetup.submit")}
+        <GuildButton type="submit" variant="gold" leadingIcon={<Sparkles />} loading={submitting} disabled={!canFound || locked || nameError !== null}>
+          {retryPod ? t("common.retry") : t("projectSetup.submit")}
         </GuildButton>
       </div>
     </form>
@@ -205,10 +182,42 @@ function ProjectSetupForm({ preview, onClose }: { preview: BuildPlacementPreview
 export function ProjectSetupModal(): ReactElement {
   const { t } = useI18n();
   const preview = useUiStore((state) => state.projectSetupPreview);
+  const draftId = useUiStore((state) => state.projectFoundingDraftId);
   const closeProjectSetup = useUiStore((state) => state.closeProjectSetup);
+  /** Shared synchronous lock covering Submit, Restore, AND modal dismissal (Escape / backdrop / ×, P2 #7). */
+  const actionLockRef = useRef(false);
+  const [locked, setLocked] = useState(false);
+
+  const tryAcquireLock = (): boolean => {
+    if (actionLockRef.current) return false;
+    actionLockRef.current = true;
+    setLocked(true);
+    return true;
+  };
+
+  const releaseLock = (): void => {
+    actionLockRef.current = false;
+    setLocked(false);
+  };
+
+  const handleClose = (): void => {
+    if (actionLockRef.current) return;
+    closeProjectSetup();
+  };
+
   return (
-    <GuildModal open={preview !== null} onClose={closeProjectSetup} size="md" title={t("projectSetup.title")} subtitle={t("projectSetup.subtitle")} tone="mint">
-      {preview ? <ProjectSetupForm key={`${preview.gx}:${preview.gz}:${preview.rot}`} preview={preview} onClose={closeProjectSetup} /> : null}
+    <GuildModal open={preview !== null} onClose={handleClose} size="md" title={t("projectSetup.title")} subtitle={t("projectSetup.subtitle")} tone="mint">
+      {preview && draftId ? (
+        <ProjectSetupForm
+          key={draftId}
+          draftId={draftId}
+          preview={preview}
+          locked={locked}
+          tryAcquireLock={tryAcquireLock}
+          releaseLock={releaseLock}
+          onClose={closeProjectSetup}
+        />
+      ) : null}
     </GuildModal>
   );
 }

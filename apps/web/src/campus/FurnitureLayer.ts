@@ -1,24 +1,28 @@
 /**
  * All `TownObject` stations + per-Pod Guild Tables.
  *
- * Dual-layer stations (`coding_desk`, `browser_bay`) are split into independent depth-sorted
- * entries: the chair `back` layer (`layerOrder.back`) keyed at the seat anchor, and the `front`
- * layer sliced into `verticalStrips` (`layerOrder.front`), each strip keyed at its own rotated tile.
- * Seated characters (`layerOrder.character`) therefore land in front of the chair back and, for
- * camera-facing seats, behind the desk front — purely from the deterministic depth key.
+ * Stations draw the grid-locked art of their axial direction (`furniture.json → rotations`) and are
+ * split into independent depth-sorted entries: the `front` layer sliced into `verticalStrips`
+ * (`layerOrder.front`, each strip keyed at its tile and fenced against the sitter) and the chair
+ * keyed at the seat anchor. `chairDrawOrder` decides the chair's side of the seated character
+ * (`layerOrder.character`), so the stacking is deterministic in every direction:
+ * - SE / SW (back-3/4 sitter facing the station): desk < character < chair backrest.
+ * - NW / NE (front-3/4 sitter facing the camera): chair < character < desk front.
  */
-import type { GridCoord, ObjectId, ProjectId, StationKind, TownObject } from "@agc/shared-types";
+import type { AxialRotation, GridCoord, ObjectId, ProjectId, StationKind, TownObject } from "@acr/shared-types";
 import { Container, Graphics, Sprite } from "pixi.js";
 
 import type { AssetPackLoader } from "./AssetPackLoader";
 import { POD_GUILD_TABLE_ITEM } from "./constants";
 import {
-  isArtMirrored,
+  frontStripBias,
   itemAnchorPoint,
   itemCells,
+  resolveFurnitureArt,
   resolveItemSpec,
   seatPlacementFor,
   stripDepthTile,
+  type FurnitureArt,
   type SeatPlacement,
 } from "./furnitureGeometry";
 import { floorRectPolygon } from "./graphicsUtils";
@@ -63,6 +67,7 @@ interface PlacedFurniture {
   source: FurnitureSource;
   stationKind: StationKind;
   item: FurnitureItemSpec;
+  art: FurnitureArt;
   gx: number;
   gz: number;
   rot: number;
@@ -80,10 +85,12 @@ export interface GlowPoint {
   radius: number;
 }
 
-/** Light sources baked into specific art (image-space `u, v` fractions of the front layer). */
+/** Light sources baked into specific art (image-space `u, v` fractions of a front-layer file). */
 const GLOW_ANCHORS: Readonly<Record<string, { u: number; v: number; radius: number }>> = {
-  prop_lantern: { u: 0.5, v: 0.14, radius: 150 },
-  coding_desk: { u: 0.22, v: 0.2, radius: 80 },
+  "furniture/prop_lantern.webp": { u: 0.5, v: 0.14, radius: 150 },
+  "furniture/desk_front.webp": { u: 0.22, v: 0.2, radius: 80 },
+  "furniture/desk_front_se.webp": { u: 0.22, v: 0.2, radius: 80 },
+  "furniture/desk_front_nw.webp": { u: 0.79, v: 0.2, radius: 80 },
 };
 
 const POD_TABLE_PREFIX = "pod-table:";
@@ -105,6 +112,11 @@ export class FurnitureLayer {
   setObjects(objects: readonly TownObject[], podTables: readonly PodTablePlacement[]): void {
     const next = new Map<string, Omit<PlacedFurniture, "sprites" | "shadow" | "maxDepth">>();
     for (const obj of objects) {
+      if (obj.kind === "rug_pod") continue;
+      if (!Number.isInteger(obj.rot) || obj.rot < 0 || obj.rot > 3) {
+        console.warn(`[campus] skipped object ${obj.id} with invalid stored rotation`, obj.rot);
+        continue;
+      }
       const item = resolveItemSpec(this.deps.furniture, obj.kind, obj.assetId);
       if (!item) continue;
       next.set(obj.id, this.describe({ kind: "object", objectId: obj.id }, obj.id, obj.kind, item, obj.gx, obj.gz, obj.rot));
@@ -195,11 +207,11 @@ export class FurnitureLayer {
   glowPoints(): GlowPoint[] {
     const points: GlowPoint[] = [];
     for (const entry of this.placed.values()) {
-      const anchor = GLOW_ANCHORS[entry.item.id];
-      const front = entry.item.layers.front;
-      if (!anchor || !front) continue;
-      const p = this.imagePointToWorld(entry, front, anchor.u, anchor.v);
-      points.push({ x: p.x, y: p.y, radius: anchor.radius });
+      const front = entry.art.front;
+      const glow = front ? GLOW_ANCHORS[front.file] : undefined;
+      if (!front || !glow) continue;
+      const p = this.imagePointToWorld(entry, front, glow.u, glow.v);
+      points.push({ x: p.x, y: p.y, radius: glow.radius });
     }
     return points;
   }
@@ -231,13 +243,14 @@ export class FurnitureLayer {
     item: FurnitureItemSpec,
     gx: number,
     gz: number,
-    rot: number,
+    rot: AxialRotation,
   ): Omit<PlacedFurniture, "sprites" | "shadow" | "maxDepth"> {
     return {
       key,
       source,
       stationKind,
       item,
+      art: resolveFurnitureArt(item, rot),
       gx,
       gz,
       rot,
@@ -248,25 +261,27 @@ export class FurnitureLayer {
   }
 
   private buildVisuals(entry: PlacedFurniture): void {
-    const { item, gx, gz, rot } = entry;
+    const { art, gx, gz, rot, seat } = entry;
     const { proj, layerOrder, worldStage } = this.deps;
-    const mirror = isArtMirrored(rot) ? -1 : 1;
     const anchor = itemAnchorPoint(gx, gz);
     const anchorWorld = gridToWorld(anchor.gx, anchor.gz, 0, proj);
-    const front = item.layers.front;
+    const front = art.front;
     if (front) {
       for (const strip of front.verticalStrips) {
-        const tile = stripDepthTile(gx, gz, strip, rot);
-        const z = depthKey(tile.gx + 0.5, tile.gz + 0.5, layerOrder.front, strip.depthBias + front.depthOffset);
-        entry.sprites.push(this.stripSprite(front, strip, anchorWorld, mirror, z));
+        const tile = stripDepthTile(gx, gz, strip, rot, art);
+        const bias = frontStripBias(tile, strip.depthBias + front.depthOffset, seat);
+        const z = depthKey(tile.gx + 0.5, tile.gz + 0.5, layerOrder.front, bias);
+        entry.sprites.push(this.stripSprite(front, strip, anchorWorld, art.mirror, z));
       }
     }
-    const back = item.layers.back;
-    if (back && entry.seat) {
-      const seatWorld = gridToWorld(entry.seat.point.gx, entry.seat.point.gz, 0, proj);
-      for (const strip of back.verticalStrips) {
-        const z = depthKey(entry.seat.point.gx, entry.seat.point.gz, layerOrder.back, strip.depthBias + back.depthOffset);
-        entry.sprites.push(this.stripSprite(back, strip, seatWorld, mirror, z));
+    const chair = art.back;
+    if (chair && seat) {
+      // Centred on the sitter: a backrest covering a back-3/4 sitter outranks `character`; else it sorts below.
+      const chairLayer = art.chairDrawOrder === "in_front_of_character" ? layerOrder.front : layerOrder.back;
+      const seatWorld = gridToWorld(seat.point.gx, seat.point.gz, 0, proj);
+      for (const strip of chair.verticalStrips) {
+        const z = depthKey(seat.point.gx, seat.point.gz, chairLayer, strip.depthBias + chair.depthOffset);
+        entry.sprites.push(this.stripSprite(chair, strip, seatWorld, art.mirror, z));
       }
     }
     for (const sprite of entry.sprites) worldStage.addChild(sprite);
@@ -274,15 +289,24 @@ export class FurnitureLayer {
     this.drawShadow(entry, anchorWorld);
   }
 
-  private stripSprite(layer: FurnitureLayerSpec, strip: VerticalStrip, base: Vec2, mirror: number, zIndex: number): Sprite {
+  /**
+   * One vertical strip of `layer`. All strips share the layer's pixel-snapped origin and snap only
+   * their own edges, so neighbours meet without a seam. Mirrored (`mirror = -1`), the negative x-scale
+   * draws leftward from the sprite position: source column `u` lands at
+   * `base.x - (offset.dx + (u - pivot.px·width)·s)`, the exact flip of the unmirrored
+   * `base.x + offset.dx + (u - pivot.px·width)·s` around `base.x`. The source-left strip therefore
+   * ends up on the world right, matching the flipped silhouette for 1- and 2-strip art alike.
+   */
+  private stripSprite(layer: FurnitureLayerSpec, strip: VerticalStrip, base: Vec2, mirror: 1 | -1, zIndex: number): Sprite {
     const s = this.deps.artScale;
     const texture = this.deps.loader.getStripTexture(layer.file, strip, layer.width, layer.height);
     const sprite = new Sprite(texture);
-    sprite.scale.set(mirror * s * (strip.width / Math.max(1, texture.width)), s * (strip.height / Math.max(1, texture.height)));
-    sprite.position.set(
-      Math.round(base.x + mirror * (layer.offset.dx + (strip.x - layer.pivot.px * layer.width) * s)),
-      Math.round(base.y + layer.offset.dy + (strip.y - layer.pivot.py * layer.height) * s),
-    );
+    const originX = Math.round(base.x + mirror * (layer.offset.dx - layer.pivot.px * layer.width * s));
+    const originY = Math.round(base.y + layer.offset.dy - layer.pivot.py * layer.height * s);
+    const left = Math.round(strip.x * s);
+    const right = Math.round((strip.x + strip.width) * s);
+    sprite.scale.set((mirror * (right - left)) / Math.max(1, texture.width), (s * strip.height) / Math.max(1, texture.height));
+    sprite.position.set(originX + mirror * left, originY + Math.round(strip.y * s));
     sprite.zIndex = zIndex;
     return sprite;
   }
@@ -294,7 +318,7 @@ export class FurnitureLayer {
     if (shadow.enabled) {
       const { rx, ry, offsetY } = entry.item.shadow;
       g.ellipse(anchorWorld.x, anchorWorld.y + offsetY, rx, ry).fill({ color: shadow.color, alpha: shadow.alpha });
-      if (entry.item.layers.back && entry.seat) {
+      if (entry.art.back && entry.seat) {
         const seat = gridToWorld(entry.seat.point.gx, entry.seat.point.gz, 0, proj);
         g.ellipse(seat.x, seat.y + 4, rx * 0.5, ry * 0.55).fill({ color: shadow.color, alpha: shadow.alpha * 0.85 });
       }
@@ -304,12 +328,11 @@ export class FurnitureLayer {
 
   private imagePointToWorld(entry: PlacedFurniture, layer: FurnitureLayerSpec, u: number, v: number): Vec2 {
     const s = this.deps.artScale;
-    const mirror = isArtMirrored(entry.rot) ? -1 : 1;
     const anchor = itemAnchorPoint(entry.gx, entry.gz);
     const base = gridToWorld(anchor.gx, anchor.gz, 0, this.deps.proj);
     return {
-      x: base.x + mirror * (u - layer.pivot.px) * layer.width * s,
-      y: base.y + (v - layer.pivot.py) * layer.height * s,
+      x: base.x + entry.art.mirror * (layer.offset.dx + (u - layer.pivot.px) * layer.width * s),
+      y: base.y + layer.offset.dy + (v - layer.pivot.py) * layer.height * s,
     };
   }
 

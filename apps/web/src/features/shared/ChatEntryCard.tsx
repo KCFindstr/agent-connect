@@ -34,13 +34,13 @@ function Collapsible({ header, children, defaultOpen = false }: { header: ReactN
         aria-expanded={open}
         aria-controls={bodyId}
         onClick={() => setOpen((value) => !value)}
-        className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left"
+        className="flex w-full min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left leading-tight"
       >
         {header}
-        <ChevronDown size={16} strokeWidth={3} aria-hidden="true" className={cx("ms-auto flex-none text-gold-deep transition-transform", open && "rotate-180")} />
+        <ChevronDown size={14} strokeWidth={3} aria-hidden="true" className={cx("ms-auto flex-none text-gold-deep transition-transform", open && "rotate-180")} />
       </button>
       {open ? (
-        <div id={bodyId} className="flex flex-col gap-2 px-3 pb-3">
+        <div id={bodyId} className="flex flex-col gap-1.5 px-2.5 pb-2">
           {children}
         </div>
       ) : null}
@@ -53,27 +53,27 @@ function MessageView({ entry }: { entry: ChatMessageEntry }): ReactElement {
   const { relative } = useFormatters();
   if (entry.author === "system") {
     return (
-      <div className="mx-auto max-w-[92%] rounded-full bg-vellum px-3 py-1 text-center text-[12px] text-ink-soft">
-        <MarkdownLite text={entry.text} className="text-[12px] leading-snug" />
+      <div className="mx-auto max-w-[92%] rounded-full bg-vellum px-2.5 py-0.5 text-center text-ink-soft">
+        <MarkdownLite text={entry.text} className="text-[11.5px] leading-snug" />
       </div>
     );
   }
   const human = entry.author === "human";
   return (
     <div className={cx("flex max-w-[92%] flex-col gap-1", human ? "self-end items-end" : "self-start")}>
-      <span className="px-1 text-[11px] font-bold text-ink-muted">
+      <span className="px-1 text-[10.5px] leading-none font-bold text-ink-muted">
         {human ? t("chat.guildMaster") : entry.authorLabel} · {relative(entry.createdAt)}
       </span>
       <div
         className={cx(
-          "rounded-2xl border-2 px-3 py-2 shadow-xs",
+          "rounded-2xl border-2 px-2.5 py-1.5 shadow-xs",
           human ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated",
         )}
       >
         <MarkdownLite text={entry.text} />
       </div>
       {human && entry.delivery ? (
-        <span className={cx("px-1 text-[11px] font-bold", entry.delivery === "failed" ? "text-rose-deep" : "text-ink-muted")}>
+        <span className={cx("px-1 text-[10.5px] leading-none font-bold", entry.delivery === "failed" ? "text-rose-deep" : "text-ink-muted")}>
           {t(`chat.delivery.${entry.delivery}`)}
         </span>
       ) : null}
@@ -87,9 +87,9 @@ function ToolCallView({ entry }: { entry: ChatToolCallEntry }): ReactElement {
     <Collapsible
       header={
         <>
-          <Wrench size={15} aria-hidden="true" className="flex-none text-oak" />
-          <code className="flex-none font-mono text-[12px] font-bold text-ink">{entry.toolName}</code>
-          <span className="min-w-0 truncate text-[13px] text-ink-soft">{entry.title}</span>
+          <Wrench size={13} aria-hidden="true" className="flex-none text-oak" />
+          <code className="flex-none font-mono text-[11.5px] font-bold text-ink">{entry.toolName}</code>
+          <span className="min-w-0 truncate text-[12.5px] text-ink-soft">{entry.title}</span>
           <GuildBadge size="sm" tone={TOOL_TONE[entry.status]} className={cx(entry.status === "running" && "animate-pulse")}>
             {t(`chat.tool.${entry.status}`)}
           </GuildBadge>
@@ -116,8 +116,8 @@ function DiffView({ entry }: { entry: ChatDiffEntry }): ReactElement {
       defaultOpen
       header={
         <>
-          <span className="min-w-0 truncate font-mono text-[12px] font-bold text-ink">{entry.filePath}</span>
-          <span className="flex-none font-mono text-[12px] font-bold text-mint-deep">{t("chat.diff.stats", { added: stats.added, removed: stats.removed })}</span>
+          <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{entry.filePath}</span>
+          <span className="flex-none font-mono text-[11.5px] font-bold text-mint-deep">{t("chat.diff.stats", { added: stats.added, removed: stats.removed })}</span>
         </>
       }
     >
@@ -129,9 +129,9 @@ function DiffView({ entry }: { entry: ChatDiffEntry }): ReactElement {
 function ExchangeView({ entry }: { entry: ChatAgentExchangeEntry }): ReactElement {
   const { t } = useI18n();
   return (
-    <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-3 py-2", toneClass("lavender"))}>
-      <div className="mb-1 flex items-center gap-2 text-[12px] font-extrabold text-lavender-deep">
-        <ArrowLeftRight size={14} aria-hidden="true" />
+    <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
+      <div className="mb-1 flex items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
+        <ArrowLeftRight size={13} aria-hidden="true" className="flex-none" />
         {t(entry.direction === "to" ? "chat.exchange.to" : "chat.exchange.from", { name: entry.peerLabel })}
         <GuildBadge size="sm" tone="lavender" variant="outline" className="ms-auto">
           {t(`projectTalk.mode.${entry.mode}`)}
@@ -145,11 +145,11 @@ function ExchangeView({ entry }: { entry: ChatAgentExchangeEntry }): ReactElemen
 function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactElement {
   const tone = RESULT_TONE[entry.tone];
   return (
-    <div className={cx("flex items-start gap-2 rounded-xl border-2 border-[var(--tone)] bg-parchment-elevated px-3 py-2", toneClass(tone))}>
-      <Terminal size={15} aria-hidden="true" className="mt-0.5 flex-none text-[var(--tone-deep)]" />
+    <div className={cx("flex items-start gap-1.5 rounded-xl border-2 border-[var(--tone)] bg-parchment-elevated px-2.5 py-1.5", toneClass(tone))}>
+      <Terminal size={14} aria-hidden="true" className="mt-px flex-none text-[var(--tone-deep)]" />
       <div className="min-w-0">
-        <code className="font-mono text-[12px] font-bold text-ink">{entry.commandLabel}</code>
-        <p className="text-[13px] text-ink-soft">{entry.text}</p>
+        <code className="font-mono text-[11.5px] font-bold text-ink">{entry.commandLabel}</code>
+        <p className="text-[12.5px] leading-snug text-ink-soft">{entry.text}</p>
       </div>
     </div>
   );

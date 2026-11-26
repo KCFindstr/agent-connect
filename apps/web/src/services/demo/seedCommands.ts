@@ -7,9 +7,11 @@ import type {
   CommandSource,
   HarnessKind,
   SeatId,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
-import { DEMO_REPO_PATH, MINUTE_MS, SEAT_ARCHIVIST, SEAT_CLAUDE, SEAT_GPT, SEAT_HAGEMI, isoAgo } from "./constants";
+import type { Locale } from "../../i18n";
+import { translate } from "../../i18n";
+import { DEMO_REPO_PATH, MINUTE_MS, SEAT_ARCHIVIST, SEAT_CLAUDE, SEAT_GEMINI, SEAT_GPT, isoAgo } from "./constants";
 
 interface CommandOptions {
   description?: string;
@@ -44,72 +46,74 @@ function cmd(
   };
 }
 
-const GUILD_COMMANDS: CommandEntry[] = [
-  cmd("guild.whiteboard", "/whiteboard", "guild", "guild_reimplemented", "available", {
-    description: "Pin a note to this pod's Guild Whiteboard",
-    argHint: "<note>",
-  }),
-  cmd("guild.handoff", "/handoff", "guild", "guild_reimplemented", "available", {
-    description: "Hand the current quest to another guildmate",
-    argHint: "@Seat·pod <summary>",
-  }),
-  cmd("guild.reward", "/reward", "guild", "guild_reimplemented", "available", {
-    description: "Treat this companion to Guild Coins",
-    argHint: "<amount>",
-  }),
-];
-
-const CLAUDE_COMMANDS: CommandEntry[] = [
-  cmd("claude.compact", "/compact", "claude", "passthrough", "available", {
-    description: "Summarize the conversation to free context",
-    argHint: "[focus instructions]",
-  }),
-  cmd("claude.review", "/review", "claude", "passthrough", "available", { description: "Review the current branch" }),
-  cmd("claude.cost", "/cost", "claude", "mapped_rpc", "available", { description: "Show session token usage" }),
-  cmd("claude.agents", "/agents", "claude", "passthrough", "available", { description: "Manage native subagents" }),
-  cmd("claude.mcp", "/mcp", "claude", "passthrough", "cached_offline", { description: "List MCP servers", unverified: true }),
-  cmd("claude.config", "/config", "claude", "pty_only", "desktop_only", { description: "Interactive settings TUI" }),
-  cmd("claude.login", "/login", "claude", "blocked", "unavailable", { description: "Account switching is managed by the vault" }),
-  cmd("skill.frontend-design", "/frontend-design", "skill", "passthrough", "available", {
-    description: "Project skill: PCR frontend design checklist",
-    unverified: true,
-  }),
-  cmd("plugin.pr-comments", "/pr-comments", "plugin", "passthrough", "cached_offline", {
-    description: "Plugin: fetch GitHub PR comments",
-    shellPreExec: true,
-  }),
-];
-
-const CODEX_COMMANDS: CommandEntry[] = [
-  cmd("codex.review", "/review", "codex", "mapped_rpc", "available", { description: "Review uncommitted changes" }),
-  cmd("codex.compact", "/compact", "codex", "mapped_rpc", "available", { description: "Compact the thread history" }),
-  cmd("codex.diff", "/diff", "codex", "mapped_rpc", "available", { description: "Show the working-tree diff" }),
-  cmd("codex.status", "/status", "codex", "mapped_rpc", "available", { description: "Session, model & token status" }),
-  cmd("codex.model", "/model", "codex", "mapped_rpc", "available", { description: "Switch model", argHint: "<model-slug>" }),
-  cmd("codex.approvals", "/approvals", "codex", "mapped_rpc", "available", { description: "Change the approval policy" }),
-  cmd("codex.init", "/init", "codex", "pty_only", "desktop_only", { description: "Interactive AGENTS.md wizard" }),
-  cmd("codex.logout", "/logout", "codex", "blocked", "unavailable", { description: "Credentials are vault-managed" }),
-];
-
-const ACP_COMMANDS: CommandEntry[] = [
-  cmd("acp.memory", "/memory", "acp", "passthrough", "available", { description: "Show or refresh GEMINI.md memory", argHint: "show | refresh" }),
-  cmd("acp.tools", "/tools", "acp", "passthrough", "available", { description: "List available tools" }),
-  cmd("acp.chat", "/chat", "acp", "passthrough", "available", {
-    description: "Save or resume a checkpoint",
-    argHint: "save <tag> | resume <tag>",
-    unverified: true,
-  }),
-  cmd("acp.stats", "/stats", "acp", "mapped_rpc", "available", { description: "Session statistics" }),
-  cmd("acp.theme", "/theme", "acp", "pty_only", "desktop_only", { description: "Interactive theme picker" }),
-  cmd("acp.auth", "/auth", "acp", "blocked", "unavailable", { description: "Auth is managed by the vault" }),
-];
-
-const HARNESS_COMMANDS: Readonly<Record<HarnessKind, CommandEntry[]>> = {
-  claude_code: CLAUDE_COMMANDS,
-  codex: CODEX_COMMANDS,
-  acp: ACP_COMMANDS,
-  byok: [],
-};
+function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntry[]>> & { guild: CommandEntry[] } {
+  const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
+  return {
+    guild: [
+      cmd("guild.whiteboard", "/whiteboard", "guild", "guild_reimplemented", "available", {
+        description: t("demo.cmd.guild.whiteboard.desc"),
+        argHint: t("demo.cmd.guild.whiteboard.hint"),
+      }),
+      cmd("guild.handoff", "/handoff", "guild", "guild_reimplemented", "available", {
+        description: t("demo.cmd.guild.handoff.desc"),
+        argHint: t("demo.cmd.guild.handoff.hint"),
+      }),
+      cmd("guild.reward", "/reward", "guild", "guild_reimplemented", "available", {
+        description: t("demo.cmd.guild.reward.desc"),
+        argHint: t("demo.cmd.guild.reward.hint"),
+      }),
+    ],
+    claude_code: [
+      cmd("claude.compact", "/compact", "claude", "passthrough", "available", {
+        description: t("demo.cmd.claude.compact.desc"),
+        argHint: t("demo.cmd.claude.compact.hint"),
+      }),
+      cmd("claude.review", "/review", "claude", "passthrough", "available", { description: t("demo.cmd.claude.review.desc") }),
+      cmd("claude.cost", "/cost", "claude", "mapped_rpc", "available", { description: t("demo.cmd.claude.cost.desc") }),
+      cmd("claude.agents", "/agents", "claude", "passthrough", "available", { description: t("demo.cmd.claude.agents.desc") }),
+      cmd("claude.mcp", "/mcp", "claude", "passthrough", "cached_offline", { description: t("demo.cmd.claude.mcp.desc"), unverified: true }),
+      cmd("claude.config", "/config", "claude", "pty_only", "desktop_only", { description: t("demo.cmd.claude.config.desc") }),
+      cmd("claude.login", "/login", "claude", "blocked", "unavailable", { description: t("demo.cmd.claude.login.desc") }),
+      cmd("skill.frontend-design", "/frontend-design", "skill", "passthrough", "available", {
+        description: t("demo.cmd.skill.frontend.desc"),
+        unverified: true,
+      }),
+      cmd("plugin.pr-comments", "/pr-comments", "plugin", "passthrough", "cached_offline", {
+        description: t("demo.cmd.plugin.prComments.desc"),
+        shellPreExec: true,
+      }),
+    ],
+    codex: [
+      cmd("codex.review", "/review", "codex", "mapped_rpc", "available", { description: t("demo.cmd.codex.review.desc") }),
+      cmd("codex.compact", "/compact", "codex", "mapped_rpc", "available", { description: t("demo.cmd.codex.compact.desc") }),
+      cmd("codex.diff", "/diff", "codex", "mapped_rpc", "available", { description: t("demo.cmd.codex.diff.desc") }),
+      cmd("codex.status", "/status", "codex", "mapped_rpc", "available", { description: t("demo.cmd.codex.status.desc") }),
+      cmd("codex.model", "/model", "codex", "mapped_rpc", "available", {
+        description: t("demo.cmd.codex.model.desc"),
+        argHint: t("demo.cmd.codex.model.hint"),
+      }),
+      cmd("codex.approvals", "/approvals", "codex", "mapped_rpc", "available", { description: t("demo.cmd.codex.approvals.desc") }),
+      cmd("codex.init", "/init", "codex", "pty_only", "desktop_only", { description: t("demo.cmd.codex.init.desc") }),
+      cmd("codex.logout", "/logout", "codex", "blocked", "unavailable", { description: t("demo.cmd.codex.logout.desc") }),
+    ],
+    acp: [
+      cmd("acp.memory", "/memory", "acp", "passthrough", "available", {
+        description: t("demo.cmd.acp.memory.desc"),
+        argHint: "show | refresh",
+      }),
+      cmd("acp.tools", "/tools", "acp", "passthrough", "available", { description: t("demo.cmd.acp.tools.desc") }),
+      cmd("acp.chat", "/chat", "acp", "passthrough", "available", {
+        description: t("demo.cmd.acp.chat.desc"),
+        argHint: t("demo.cmd.acp.chat.hint"),
+        unverified: true,
+      }),
+      cmd("acp.stats", "/stats", "acp", "mapped_rpc", "available", { description: t("demo.cmd.acp.stats.desc") }),
+      cmd("acp.theme", "/theme", "acp", "pty_only", "desktop_only", { description: t("demo.cmd.acp.theme.desc") }),
+      cmd("acp.auth", "/auth", "acp", "blocked", "unavailable", { description: t("demo.cmd.acp.auth.desc") }),
+    ],
+    byok: [],
+  };
+}
 
 const CLI_VERSIONS: Readonly<Record<HarnessKind, string>> = {
   claude_code: "2.1.330",
@@ -118,8 +122,9 @@ const CLI_VERSIONS: Readonly<Record<HarnessKind, string>> = {
   byok: "byok",
 };
 
-function catalog(seatId: SeatId, harness: HarnessKind, cached: boolean, revision: number): CommandCatalog {
-  const entries = [...HARNESS_COMMANDS[harness], ...GUILD_COMMANDS].map((entry) =>
+function catalog(seatId: SeatId, harness: HarnessKind, cached: boolean, revision: number, locale: Locale): CommandCatalog {
+  const all = buildCommands(locale);
+  const entries = [...all[harness], ...all.guild].map((entry) =>
     cached && entry.availability === "available" ? { ...entry, availability: "cached_offline" as const } : entry,
   );
   return {
@@ -140,11 +145,11 @@ function catalog(seatId: SeatId, harness: HarnessKind, cached: boolean, revision
   };
 }
 
-export function seedCommandCatalogs(): Record<SeatId, CommandCatalog> {
+export function seedCommandCatalogs(locale: Locale = "en"): Record<SeatId, CommandCatalog> {
   return {
-    [SEAT_HAGEMI]: catalog(SEAT_HAGEMI, "acp", false, 11),
-    [SEAT_CLAUDE]: catalog(SEAT_CLAUDE, "claude_code", false, 23),
-    [SEAT_GPT]: catalog(SEAT_GPT, "codex", false, 17),
-    [SEAT_ARCHIVIST]: catalog(SEAT_ARCHIVIST, "claude_code", true, 4),
+    [SEAT_GEMINI]: catalog(SEAT_GEMINI, "acp", false, 11, locale),
+    [SEAT_CLAUDE]: catalog(SEAT_CLAUDE, "claude_code", false, 23, locale),
+    [SEAT_GPT]: catalog(SEAT_GPT, "codex", false, 17, locale),
+    [SEAT_ARCHIVIST]: catalog(SEAT_ARCHIVIST, "claude_code", true, 4, locale),
   };
 }

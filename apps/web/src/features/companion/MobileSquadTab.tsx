@@ -1,10 +1,10 @@
 /**
- * Touch-first squad: Pod cards → seat cards (portrait + live halo, Approve / Chat / Wake / Interrupt) →
- * subagent chips. Controls follow `capabilities`; on a summary-only transport the runtime state is
- * shown as unknown instead of being guessed.
+ * Touch-first squad: Pod cards (with a Project Showcase shortcut) → seat cards (portrait + live halo,
+ * Approve / Chat / Wake / Interrupt) → subagent chips. Controls follow `capabilities`; on a
+ * summary-only transport the runtime state is shown as unknown instead of being guessed.
  */
-import type { ProjectPod, SeatInstance } from "@agc/shared-types";
-import { AlarmClock, BellRing, MessagesSquare, OctagonX, ScrollText } from "lucide-react";
+import type { ProjectPod, SeatInstance } from "@acr/shared-types";
+import { AlarmClock, BellRing, FolderKanban, MessagesSquare, OctagonX, ScrollText } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
@@ -12,7 +12,7 @@ import { useI18n } from "../../i18n";
 import { findRuntime, liveSeats, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, CollaborationModeChip, CountBubble, GuildButton, GuildPanel, PodShapeGlyph } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
-import { canInterrupt } from "../inspector/SeatModeControls";
+import { canInterrupt } from "../inspector/useSeatControls";
 import { goToPocketTab } from "./pocketStore";
 
 function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
@@ -105,6 +105,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
 function PodCard({ pod, seats }: { pod: ProjectPod; seats: readonly SeatInstance[] }): ReactElement {
   const { t } = useI18n();
   const openWhiteboard = useUiStore((state) => state.openWhiteboard);
+  const openProjectShowcase = useUiStore((state) => state.openProjectShowcase);
   return (
     <GuildPanel
       variant="vellum"
@@ -112,7 +113,14 @@ function PodCard({ pod, seats }: { pod: ProjectPod; seats: readonly SeatInstance
       flourishes={false}
       title={<PodShapeGlyph pod={pod} size={20} showName />}
       headingLevel={2}
-      headerActions={<CollaborationModeChip mode={pod.collaborationMode} size="sm" />}
+      headerActions={
+        <>
+          <CollaborationModeChip mode={pod.collaborationMode} size="sm" />
+          <GuildButton size="sm" variant="gold" iconOnly aria-label={`${t("hud.projects")}: ${pod.name}`} onClick={() => openProjectShowcase(pod.id)}>
+            <FolderKanban />
+          </GuildButton>
+        </>
+      }
       bodyClassName="flex flex-col gap-2"
     >
       <div className="grid grid-cols-2 gap-1.5">

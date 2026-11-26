@@ -1,19 +1,22 @@
 /**
- * Sandbox Project-Pod founding and seat relocation (Two-Layer Drag Guard). Moving a seat never
- * drops its history: `summary_fork` carries the session over, `summon_new` leaves the original
- * working and seats a fresh companion of the same preset in the target pod.
+ * Sandbox Project-Pod founding, project updates, and seat relocation (Two-Layer Drag Guard). Moving a
+ * seat never drops its history: `summary_fork` carries the session over, `summon_new` leaves the
+ * original working and seats a fresh companion of the same preset in the target pod.
  */
-import type { ProjectPod, SeatInstance, SeatRuntimeSnapshot } from "@agc/shared-types";
+import type { ProjectPod, SeatInstance, SeatRuntimeSnapshot, UpdateProjectRequest } from "@acr/shared-types";
 
 import { DaemonClientError } from "../errors";
+import { assertValidProjectName, assertValidProjectPatch } from "../projectPatch";
 import { randomId } from "../requestId";
+import { patchPod } from "../snapshotPatch";
 import type { ProjectPodDraft, SeatRelocationRequest } from "../types";
 import { nowIso } from "./constants";
+import { markProjectFieldUserOwned, syncProjectWorkspaces } from "./world";
 import type { DemoWorld } from "./world";
 
 export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): ProjectPod {
+  assertValidProjectName(draft.name);
   const name = draft.name.trim();
-  if (!name) throw new DaemonClientError("INVALID_INPUT", "A Project Pod needs a name");
   const pod: ProjectPod = {
     id: randomId("pod"),
     name,
@@ -28,6 +31,9 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     policyRevision: 1,
     orphanedAt: null,
     createdAt: nowIso(),
+    maxTurnsPerHour: null,
+    maxTokensPerHour: null,
+    maxSpendUsdPerDay: null,
   };
   world.snapshot = { ...world.snapshot, projects: [...world.snapshot.projects, pod] };
   world.whiteboards[pod.id] = {
@@ -39,6 +45,95 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     artifacts: [],
   };
   return pod;
+}
+
+// ── Project updates (mirrors `acr_core::sqlite::world::update_project` validation) ──
+
+const GLYPH_MAX_CHARS = 8;
+const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+/** Fields an update can change; a request that changes none of them keeps `policyRevision`. */
+const UPDATABLE_FIELDS = [
+  "name",
+  "repoPath",
+  "accentColor",
+  "shapeGlyph",
+  "collaborationMode",
+  "allowMultipleSeatsPerFamily",
+  "maxTurnsPerHour",
+  "maxTokensPerHour",
+  "maxSpendUsdPerDay",
+] as const satisfies readonly (keyof ProjectPod)[];
+
+function invalid(message: string): DaemonClientError {
+  return new DaemonClientError("INVALID_INPUT", message);
+}
+
+/** Rust `char::is_control` (Unicode `Cc`: U+0000..U+001F and U+007F..U+009F). */
+function hasControlChar(text: string): boolean {
+  return Array.from(text).some((char) => {
+    const code = char.codePointAt(0) ?? 0;
+    return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+  });
+}
+
+function validLabel(raw: string, maxChars: number, message: string): string {
+  const value = raw.trim();
+  if (!value || Array.from(value).length > maxChars || hasControlChar(value)) throw invalid(message);
+  return value;
+}
+
+function validAccent(raw: string): string {
+  const accent = raw.trim();
+  if (!HEX_COLOR.test(accent)) throw invalid("project accentColor must be a hex color (#RGB, #RRGGBB, or #RRGGBBAA)");
+  return accent;
+}
+
+/** `undefined` keeps the current value; `null` clears it. */
+function patched<T>(patch: T | null | undefined, current: T | null | undefined): T | null {
+  return patch === undefined ? (current ?? null) : patch;
+}
+
+/**
+ * Patch a pod: omitted keys stay unchanged, explicit `null` (or a blank repo path) clears nullable
+ * fields, and `policyRevision` only advances when something actually changed. Names and caps go
+ * through the shared wire-boundary validation (control characters, line separators, finite caps).
+ * A rename makes the name user-owned, so later locale switches never overwrite it.
+ */
+export function updateDemoProject(world: DemoWorld, request: UpdateProjectRequest): ProjectPod {
+  const existing = world.snapshot.projects.find((pod) => pod.id === request.projectId);
+  if (!existing) throw new DaemonClientError("NOT_FOUND", `project \`${request.projectId}\``);
+  if (request.expectedDaemonEpoch !== undefined && request.expectedDaemonEpoch !== world.snapshot.daemonEpoch) {
+    throw new DaemonClientError("CONFLICT", `Stale daemon epoch ${request.expectedDaemonEpoch} (current ${world.snapshot.daemonEpoch})`);
+  }
+  assertValidProjectPatch(request);
+  const repoPath = request.repoPath === undefined ? existing.repoPath : request.repoPath?.trim() || null;
+  const next: ProjectPod = {
+    ...existing,
+    name: request.name === undefined ? existing.name : request.name.trim(),
+    repoPath,
+    // Re-binding the repository invalidates its trust decision (fail-closed until trusted again).
+    repoTrustHash: repoPath === existing.repoPath ? existing.repoTrustHash : null,
+    accentColor: request.accentColor === undefined ? existing.accentColor : validAccent(request.accentColor),
+    shapeGlyph: request.shapeGlyph === undefined ? existing.shapeGlyph : validLabel(request.shapeGlyph, GLYPH_MAX_CHARS, `project shapeGlyph must be 1..=${GLYPH_MAX_CHARS} non-control characters`),
+    collaborationMode: request.collaborationMode ?? existing.collaborationMode,
+    allowMultipleSeatsPerFamily: request.allowMultipleSeatsPerFamily ?? existing.allowMultipleSeatsPerFamily,
+    maxTurnsPerHour: patched(request.maxTurnsPerHour, existing.maxTurnsPerHour),
+    maxTokensPerHour: patched(request.maxTokensPerHour, existing.maxTokensPerHour),
+    maxSpendUsdPerDay: patched(request.maxSpendUsdPerDay, existing.maxSpendUsdPerDay),
+  };
+  if (existing.allowMultipleSeatsPerFamily && !next.allowMultipleSeatsPerFamily) {
+    const workers = world.snapshot.seats.some(
+      (seat) => seat.projectId === existing.id && seat.seatRole === "worker" && seat.lifecycleState !== "retired",
+    );
+    if (workers) throw new DaemonClientError("CONFLICT", "Retire or move this pod's same-family workers before turning multiple seats off");
+  }
+  if (!UPDATABLE_FIELDS.some((key) => !Object.is(next[key] ?? null, existing[key] ?? null))) return existing;
+  if (next.name !== existing.name) markProjectFieldUserOwned(world, existing.id, "name");
+  const updated: ProjectPod = { ...next, policyRevision: existing.policyRevision + 1 };
+  world.snapshot = patchPod(world.snapshot, existing.id, updated);
+  syncProjectWorkspaces(world);
+  return updated;
 }
 
 function requireSeat(world: DemoWorld, seatId: string): SeatInstance {

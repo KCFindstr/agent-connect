@@ -3,16 +3,18 @@
  * directly. Command names and argument keys mirror `apps/desktop/src-tauri/src/ipc_commands.rs`
  * (Tauri maps camelCase argument keys onto the Rust snake_case parameters).
  *
- * Live updates (P1-03): the bridge subscribes to the daemon's `agc://event` stream through the core
+ * Live updates (P1-03): the bridge subscribes to the daemon's `acr://event` stream through the core
  * event plugin (`plugin:event|listen`, allowed by `core:event:default`) and unlistens on teardown.
  * Polling remains only as a fallback when the listener cannot be registered, plus a slow safety net.
  * Every refresh goes through one coalesced, generation/epoch-fenced refresher (P1-15).
  */
-import type { ApprovalMode, CollaborationMode, SeatId } from "@agc/shared-types";
+import type { ApprovalMode, CampusSnapshot, CollaborationMode, ProjectPod, SeatId } from "@acr/shared-types";
 
 import { createKeyedCoalescer, dispatchDaemonEvent } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { toDaemonClientError, unsupported } from "./errors";
+import { assertValidProjectPatch } from "./projectPatch";
+import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
 import type { ConnectionState, DaemonClient, TauriArgs, TauriCommandName, TauriResult, TransportCapabilities } from "./types";
 import { isDaemonEvent, isRecord } from "./wireGuards";
@@ -26,7 +28,7 @@ interface TauriEventPluginInternals {
   unregisterListener?: (event: string, eventId: number) => void;
 }
 
-const DAEMON_EVENT = "agc://event";
+const DAEMON_EVENT = "acr://event";
 /** Poll cadence when push events are unavailable. */
 const FALLBACK_POLL_MS = 4000;
 /** Slow safety net while push events are live (missed frames, sleep/resume). */
@@ -78,20 +80,36 @@ async function listenTauriEvent(event: string, handler: (payload: unknown) => vo
       void internals.invoke("plugin:event|unlisten", { event, eventId }).catch(() => undefined);
     };
   } catch (error) {
-    console.warn("[tauri] agc://event listener unavailable — falling back to polling", error);
+    console.warn("[tauri] acr://event listener unavailable — falling back to polling", error);
     return null;
   }
 }
 
+/** Desktop responses are authoritative: an omitted nullable cap means explicitly uncapped (`null`, P2 #1). */
+function normalizeDesktopPod(pod: ProjectPod): ProjectPod {
+  return {
+    ...pod,
+    maxTurnsPerHour: pod.maxTurnsPerHour ?? null,
+    maxTokensPerHour: pod.maxTokensPerHour ?? null,
+    maxSpendUsdPerDay: pod.maxSpendUsdPerDay ?? null,
+  };
+}
+
+function normalizeDesktopSnapshot(snapshot: CampusSnapshot): CampusSnapshot {
+  return {
+    ...snapshot,
+    projects: snapshot.projects.map(normalizeDesktopPod),
+  };
+}
+
 const NO_ARGS: Record<string, never> = {};
 
-/** Desktop client: full IPC surface + `agc://event` push, with polling only as a fallback. */
+/** Desktop client: full IPC surface + `acr://event` push, with polling only as a fallback. */
 export function createTauriClient(): DaemonClient {
   const emitter = new ClientEventEmitter();
   const canListen = typeof tauriInternals()?.transformCallback === "function";
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unlisten: (() => void) | null = null;
-  let listening = false;
   let subscribed = false;
   let disposed = false;
   let lastState: ConnectionState | null = null;
@@ -102,9 +120,15 @@ export function createTauriClient(): DaemonClient {
     emitter.emit({ kind: "connection", state });
   };
 
+  let lastTauriEpoch: number | null = null;
+  let tauriScopeGen = 0;
   const refresher = createSnapshotRefresher({
-    fetch: () => tauriInvoke("get_campus_snapshot", NO_ARGS),
+    fetch: async () => normalizeDesktopSnapshot(await tauriInvoke("get_campus_snapshot", NO_ARGS)),
     publish: (snapshot) => {
+      if (lastTauriEpoch !== null && snapshot.daemonEpoch > lastTauriEpoch) {
+        tauriScopeGen += 1;
+      }
+      lastTauriEpoch = snapshot.daemonEpoch;
       setState("connected");
       emitter.emit({ kind: "snapshot", snapshot });
     },
@@ -112,13 +136,26 @@ export function createTauriClient(): DaemonClient {
   });
 
   const refreshWhiteboard = createKeyedCoalescer((projectId) => {
+    const originScope = tauriScopeGen;
+    // Stamp dispatch generation and let the shared store apply fence order successful responses (R10 P2 #1).
+    const dispatchGen = nextResourceGen();
     tauriInvoke("get_whiteboard_snapshot", { projectId })
-      .then((snapshot) => emitter.emit({ kind: "whiteboard", snapshot }))
+      .then((snapshot) => {
+        if (!disposed && tauriScopeGen === originScope) {
+          emitter.emit({ kind: "whiteboard", snapshot, dispatchGen });
+        }
+      })
       .catch(() => undefined);
   });
   const refreshLedgers = createKeyedCoalescer(() => {
+    const originScope = tauriScopeGen;
+    const dispatchGen = nextResourceGen();
     tauriInvoke("get_four_ledgers", NO_ARGS)
-      .then((ledgers) => emitter.emit({ kind: "ledgers", ledgers }))
+      .then((ledgers) => {
+        if (!disposed && tauriScopeGen === originScope) {
+          emitter.emit({ kind: "ledgers", ledgers, dispatchGen });
+        }
+      })
       .catch(() => undefined);
   });
   const sinks = {
@@ -138,7 +175,7 @@ export function createTauriClient(): DaemonClient {
     schedulePoll(FALLBACK_POLL_MS);
     void listenTauriEvent(DAEMON_EVENT, (payload) => {
       if (!isDaemonEvent(payload)) {
-        console.warn("[tauri] dropped a malformed agc://event payload");
+        console.warn("[tauri] dropped a malformed acr://event payload");
         return;
       }
       dispatchDaemonEvent(payload, emitter, sinks);
@@ -149,7 +186,6 @@ export function createTauriClient(): DaemonClient {
         return;
       }
       unlisten = stop;
-      listening = true;
       schedulePoll(SAFETY_POLL_MS);
       refresher.refresh();
     });
@@ -157,7 +193,6 @@ export function createTauriClient(): DaemonClient {
 
   const stopLive = (): void => {
     subscribed = false;
-    listening = false;
     unlisten?.();
     unlisten = null;
     if (pollTimer !== null) clearInterval(pollTimer);
@@ -176,6 +211,8 @@ export function createTauriClient(): DaemonClient {
     commandCompletion: true,
     buildEdit: true,
     podSettings: true,
+    projectEdit: true,
+    projectRepoPathEdit: true,
     runtimeDetail: "full",
   });
 
@@ -205,7 +242,12 @@ export function createTauriClient(): DaemonClient {
     setSeatAwake: () => unsupported(TRANSPORT, "Seat sleep / wake"),
     interruptTurn: (payload) => tauriInvoke("interrupt_turn", payload),
     setPodCollaborationMode: setCollaborationMode,
-    setPodAllowMultipleSeats: () => unsupported(TRANSPORT, "Multiple seats per family"),
+    setPodAllowMultipleSeats: (projectId, allow) =>
+      tauriInvoke("update_project", { request: { projectId, allowMultipleSeatsPerFamily: allow } }).then(() => undefined),
+    updateProject: async (request) => {
+      assertValidProjectPatch(request);
+      return normalizeDesktopPod(await tauriInvoke("update_project", { request }));
+    },
     getWhiteboardSnapshot: (projectId) => tauriInvoke("get_whiteboard_snapshot", { projectId }),
     postWhiteboardMessage: (args) => tauriInvoke("post_whiteboard_message", args),
     createWhiteboardTask: (args) => tauriInvoke("create_whiteboard_task", args),
@@ -237,7 +279,11 @@ export function createTauriClient(): DaemonClient {
       };
     },
     resume: () => {
-      if (!listening && subscribed) refresher.refresh();
+      if (disposed) return;
+      // Invalidate any pre-reset in-flight snapshot GET before `rehydrate()` starts a fresh fetch (P1 #1).
+      tauriScopeGen += 1;
+      lastTauriEpoch = null;
+      refresher.invalidate(null);
     },
     dispose: () => {
       disposed = true;

@@ -1,5 +1,5 @@
 /** Ledger 1 — Provider Account Quotas (5h / 7d windows) with confidence badges and reset countdowns. */
-import type { AccountQuotaRecord } from "@agc/shared-types";
+import type { AccountQuotaRecord } from "@acr/shared-types";
 import { Hourglass } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";

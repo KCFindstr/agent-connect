@@ -2,7 +2,7 @@
  * Guild-channel post composer: IME-safe Enter / Tab / Esc, and the shared `@mention` picker
  * (same parsing + suggestion list as the Inspector composer) scoped to this pod's seats.
  */
-import type { ProjectId } from "@agc/shared-types";
+import type { ProjectId } from "@acr/shared-types";
 import { AtSign, SendHorizontal } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useId, useMemo, useRef, useState } from "react";

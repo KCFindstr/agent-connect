@@ -6,20 +6,20 @@
  *     is pinned to this page's own origin, and only when that origin is `https:`.
  *   · Every request is same-origin, refuses redirects (`redirect: "error"`), and re-asserts the final
  *     response origin, so a 3xx can never move credentials or approval data elsewhere.
- *   · The per-session `X-AGC-CSRF` token lives in module memory only — never `sessionStorage` or
+ *   · The per-session `X-ACR-CSRF` token lives in module memory only — never `sessionStorage` or
  *     `localStorage`. A reload therefore drops write authority until the device re-authenticates.
  *   · `401` clears that memory and notifies listeners so the UI returns to the lock screen.
  *
  * The `DaemonClient` built on top lives in `companionClient.ts`.
  */
-import type { CompanionHttpContract, EnrollDeviceRequest, RejectionCode } from "@agc/shared-types";
+import type { CompanionHttpContract, EnrollDeviceRequest, RejectionCode } from "@acr/shared-types";
 
 import { DaemonClientError, isCoreRejection, toDaemonClientError } from "./errors";
 import type { Guard } from "./wireGuards";
 import { isCompanionHealth, isCompanionSnapshot, isEnrollResponse } from "./wireGuards";
 
-/** Header verified by `CompanionAuthService::verify_mutation_origin_and_csrf` (`x-agc-csrf`). */
-export const COMPANION_CSRF_HEADER = "X-AGC-CSRF";
+/** Header verified by `CompanionAuthService::verify_mutation_origin_and_csrf` (`x-acr-csrf`). */
+export const COMPANION_CSRF_HEADER = "X-ACR-CSRF";
 const PROBE_TIMEOUT_MS = 1200;
 
 export type HttpMethod = "GET" | "POST";
@@ -27,19 +27,46 @@ export type HttpMethod = "GET" | "POST";
 // ── Session-bound memory (never persisted) ──────────────────────────────────
 
 let csrfToken: string | null = null;
+/** Monotonic credential generation bumped whenever the session write key is cleared or replaced (P1 #1). */
+let credGen = 0;
+/** Exact `Error` instances whose `401` actually invalidated the active credential generation (P2 #1). */
+const triggeringUnauthorizedErrors = new WeakSet<Error>();
 const unauthorizedListeners = new Set<() => void>();
+const credentialChangeListeners = new Set<() => void>();
 
 /** True while this page holds the per-session CSRF token needed for mutations. */
 export function hasCompanionWriteKey(): boolean {
   return csrfToken !== null;
 }
 
-/** Forget the in-memory session material (lock, revocation, `401`). */
-export function clearCompanionSession(): void {
-  csrfToken = null;
+/** Monotonic credential generation bumped whenever the Companion session key is cleared or replaced. */
+export function getCompanionCredGen(): number {
+  return credGen;
 }
 
-/** Notified whenever the daemon rejects this session (`401`) or the write key is missing. */
+/** True ONLY for the exact `Error` instance whose `401` triggered credential invalidation (P2 #1). */
+export function isTriggeringUnauthorizedError(error: unknown): boolean {
+  return error instanceof Error && triggeringUnauthorizedErrors.has(error);
+}
+
+function notifyUnauthorized(): void {
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener();
+    } catch (error) {
+      console.error("[companion] unauthorized listener failed", error);
+    }
+  }
+}
+
+/** Forget the in-memory session material (manual lock, revocation, `401`) and retire active transports. */
+export function clearCompanionSession(): void {
+  csrfToken = null;
+  credGen += 1;
+  notifyUnauthorized();
+}
+
+/** Notified whenever the daemon rejects this session (`401`), manual sign-out runs, or the write key is missing. */
 export function onCompanionUnauthorized(listener: () => void): () => void {
   unauthorizedListeners.add(listener);
   return () => {
@@ -47,13 +74,27 @@ export function onCompanionUnauthorized(listener: () => void): () => void {
   };
 }
 
-function signalUnauthorized(): void {
+/** Notified whenever enrollment replaces the session credentials so active transports retire old sockets/caches. */
+export function onCompanionCredentialChange(listener: () => void): () => void {
+  credentialChangeListeners.add(listener);
+  return () => {
+    credentialChangeListeners.delete(listener);
+  };
+}
+
+function signalUnauthorized(expectedCredGen?: number): boolean {
+  // Ignore delayed 401s from requests dispatched under a superseded credential generation (P1 #1).
+  if (expectedCredGen !== undefined && expectedCredGen !== credGen) return false;
   clearCompanionSession();
-  for (const listener of unauthorizedListeners) {
+  return true;
+}
+
+function signalCredentialChange(): void {
+  for (const listener of credentialChangeListeners) {
     try {
       listener();
     } catch (error) {
-      console.error("[companion] unauthorized listener failed", error);
+      console.error("[companion] credential change listener failed", error);
     }
   }
 }
@@ -123,16 +164,32 @@ export interface CompanionRequestOptions<T> {
   signal?: AbortSignal;
 }
 
+function serializeJsonStrict(body: unknown): string {
+  return JSON.stringify(body, (_key, value: unknown) => {
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new DaemonClientError("INVALID_INPUT", "Request body contains a non-finite number");
+    }
+    return value;
+  });
+}
+
 /** One same-origin, redirect-refusing JSON request with ingress validation. */
 export async function companionRequest<T>(options: CompanionRequestOptions<T>): Promise<CompanionResponse<T>> {
   const origin = requirePinnedOrigin();
   const needsCsrf = options.needsCsrf ?? options.method !== "GET";
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  const serializedBody = options.body === undefined ? undefined : serializeJsonStrict(options.body);
+  if (serializedBody !== undefined) headers["Content-Type"] = "application/json";
+  const requestCredGen = credGen;
   if (needsCsrf) {
     if (csrfToken === null) {
-      signalUnauthorized();
-      throw new DaemonClientError("UNAUTHORIZED", "This tab has no Companion write key — unlock again");
+      const triggered = signalUnauthorized(requestCredGen);
+      if (!triggered) {
+        throw new DaemonClientError("CONFLICT", "Companion credentials changed before request could be sent");
+      }
+      const err = new DaemonClientError("UNAUTHORIZED", "This tab has no Companion write key: unlock again");
+      triggeringUnauthorizedErrors.add(err);
+      throw err;
     }
     headers[COMPANION_CSRF_HEADER] = csrfToken;
   }
@@ -147,7 +204,7 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
       cache: "no-store",
       referrerPolicy: "no-referrer",
       signal: options.signal,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: serializedBody,
     });
   } catch (error) {
     throw toDaemonClientError(error);
@@ -156,8 +213,14 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
   const text = await response.text();
   const parsed: unknown = text ? safeJson(text) : undefined;
   if (response.status === 401) {
-    signalUnauthorized();
-    throw new DaemonClientError("UNAUTHORIZED", isCoreRejection(parsed) ? parsed.message : "Companion session expired or revoked");
+    const triggered = signalUnauthorized(requestCredGen);
+    // Only the exact triggering 401 remains `UNAUTHORIZED`; delayed duplicate 401s map to `CONFLICT` at the bridge (P2 #2).
+    if (!triggered) {
+      throw new DaemonClientError("CONFLICT", "Superseded Companion session returned HTTP 401");
+    }
+    const err = new DaemonClientError("UNAUTHORIZED", isCoreRejection(parsed) ? parsed.message : "Companion session expired or revoked");
+    triggeringUnauthorizedErrors.add(err);
+    throw err;
   }
   if (!response.ok) {
     if (isCoreRejection(parsed)) throw new DaemonClientError(parsed.code, parsed.message);
@@ -212,5 +275,7 @@ export async function enrollCompanionDevice(request: EnrollDeviceRequest): Promi
     needsCsrf: false,
   });
   csrfToken = response.csrfToken;
+  credGen += 1;
+  signalCredentialChange();
   return response;
 }

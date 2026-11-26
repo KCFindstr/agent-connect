@@ -19,14 +19,16 @@ import type {
   PendingRequestResolution,
   ProjectId,
   ProjectPod,
+  RemoteApprovalPolicy,
   RewardEvent,
   SeatId,
   SnackType,
   StandingGrant,
   TerminalHandoffLease,
+  UpdateProjectRequest,
   WhiteboardTask,
   WhiteboardTaskStatus,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 import type {
   BuildPlacementPreview,
@@ -39,6 +41,7 @@ import type {
   BuildEditRequest,
   BuildUndoEntry,
   ChatThreads,
+  CompanionPodFieldState,
   ConnectionState,
   ConnectOptions,
   DaemonClientEvent,
@@ -46,6 +49,7 @@ import type {
   GuildSettings,
   ProjectPodDraft,
   SeatRelocationRequest,
+  SnapshotRemotePolicy,
   TransportCapabilities,
   TransportMode,
   WhiteboardSnapshot,
@@ -69,6 +73,13 @@ export interface ApprovalDecisionInput {
   /** Opaque vendor `choiceId`, forwarded verbatim; `null` when the vendor offered none. */
   choiceId?: string | null;
   resolution?: PendingRequestResolution | null;
+  /**
+   * The deciding surface's effective remote policy (`null` on the desktop app). A remote decision is
+   * re-checked against it here, so no path can send an Allow or an answer the policy keeps on the desktop.
+   */
+  remotePolicy: RemoteApprovalPolicy | null;
+  /** High-risk step-up requirement for remote surfaces (`null` / `true` fail closed for high-risk Allows). */
+  requireStepUpForHighRisk?: boolean | null;
 }
 
 /** `null` when the decision was rejected or failed (state is refreshed from the daemon). */
@@ -84,6 +95,10 @@ export interface RewardInput {
 export interface GuildDataState {
   hydration: HydrationState;
   transportMode: TransportMode;
+  /** Monotonic session/scope generation bumped on hydrate, rehydrate, unauthorized, or Companion scope reset. */
+  sessionGen: number;
+  /** Daemon epoch confirmed by an authoritative snapshot in the current `sessionGen` (`null` until confirmed). */
+  confirmedEpoch: number | null;
   /** What the active transport supports — every control gates on this, never on click-time errors. */
   capabilities: Readonly<TransportCapabilities>;
   connectionState: ConnectionState;
@@ -93,8 +108,18 @@ export interface GuildDataState {
   whiteboardsByProject: Record<ProjectId, WhiteboardSnapshot>;
   /** Four strictly separated ledgers + the Ledger-4a reward tail. */
   ledgers: GuildLedgers | null;
+  /** Credential-scoped local confirmed reward-event tail preserved across same-credential reconnects (R11 P2 #2). */
+  localRewardEvents: RewardEvent[];
   commandCatalogsBySeat: Record<SeatId, CommandCatalog>;
   settings: GuildSettings | null;
+  /** Last daemon-confirmed settings snapshot: every queued settings write builds from this (P1 #4). */
+  confirmedSettings: GuildSettings | null;
+  /** Authoritative remote approval policy (from `settings` or scoped `CompanionCampusSnapshot`; `null` = unconfirmed). */
+  remoteApprovalPolicy: RemoteApprovalPolicy | null;
+  /** Authoritative high-risk step-up requirement (`null` when unconfirmed on a scoped remote device). */
+  requireStepUpForHighRisk: boolean | null;
+  /** Per-project Companion field availability (distinguishes legacy omissions from explicit `false`/`null`). */
+  companionPodFields: Readonly<Record<ProjectId, CompanionPodFieldState>>;
   companionDevices: DeviceGrant[];
   standingGrants: StandingGrant[];
   /** Project Storage shelf: pods whose desk was removed (never cascade-deleted). */
@@ -108,13 +133,23 @@ export interface GuildDataState {
   terminalLeases: Record<SeatId, TerminalHandoffLease>;
   buildHistory: BuildHistoryEntry[];
   redoStack: BuildEditRequest[];
+  /** Number of in-flight `updateProject` mutations keyed by `${sessionGen}:${confirmedEpoch}:${projectId}` (P1 #1). */
+  savingProjectCounts: Readonly<Record<string, number>>;
+  /**
+   * Store-owned retry state when `foundProjectPod` created a pod but its initial floor anchor failed
+   * (keyed by a stable founding draft ID so repositioning before retrying reuses the same pod).
+   */
+  pendingFoundedPod: { draftId: string; pod: ProjectPod } | null;
 }
 
 export interface GuildConnectionActions {
   hydrate: (options?: ConnectOptions) => Promise<void>;
   /** Reload every surface over the already-selected client (e.g. right after Companion enrollment). */
   rehydrate: () => Promise<void>;
-  setSnapshot: (snapshot: CampusSnapshot) => void;
+  setSnapshot: (
+    snapshot: CampusSnapshot,
+    meta?: { remotePolicy?: SnapshotRemotePolicy; companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>> },
+  ) => void;
   applyClientEvent: (event: DaemonClientEvent) => void;
 }
 
@@ -148,9 +183,20 @@ export interface GuildSeatActions {
   relocateSeat: (request: SeatRelocationRequest) => Promise<boolean>;
 }
 
+export interface FoundProjectPodResult {
+  pod: ProjectPod;
+  /** `false` when the pod was created on the daemon/shelf but placing its initial floor anchor failed. */
+  placed: boolean;
+}
+
 export interface GuildPodActions {
   setPodCollaborationMode: (projectId: ProjectId, mode: CollaborationMode) => Promise<void>;
   setPodAllowMultipleWorkers: (projectId: ProjectId, allow: boolean) => Promise<void>;
+  /**
+   * Patch a project's identity / budget caps (omit unchanged keys; `null` clears a nullable field).
+   * Rejects with `UNAVAILABLE_ON_REMOTE` if `repoPath` is supplied when `!capabilities.projectRepoPathEdit`.
+   */
+  updateProject: (request: UpdateProjectRequest) => Promise<ProjectPod | null>;
   refreshWhiteboard: (projectId: ProjectId) => Promise<void>;
   postWhiteboardMessage: (projectId: ProjectId, contentMd: string, mentionSeatIds?: SeatId[]) => Promise<boolean>;
   createWhiteboardTask: (projectId: ProjectId, title: string, descriptionMd?: string) => Promise<boolean>;
@@ -159,8 +205,17 @@ export interface GuildPodActions {
 
 export interface GuildBuildActions {
   placeOrMoveObject: (preview: BuildPlacementPreview) => Promise<boolean>;
-  /** Found a Project Pod and place its first coding desk at `preview` (undo re-shelves the pod). */
-  foundProjectPod: (draft: ProjectPodDraft, preview: BuildPlacementPreview) => Promise<ProjectPod | null>;
+  /**
+   * Found a Project Pod and lay its first anchor (Project Carpet or coding desk) at `preview` (undo
+   * re-shelves the pod). Pass `draftId` so retries (even after repositioning) reuse the created pod.
+   */
+  foundProjectPod: (
+    draft: ProjectPodDraft,
+    preview: BuildPlacementPreview,
+    draftId?: string | null,
+  ) => Promise<FoundProjectPodResult | null>;
+  /** Explicitly abandon an incomplete founding retry so the next placement creates a fresh pod. */
+  abandonPendingFounding: () => void;
   rotateObject: (objectId: ObjectId) => Promise<void>;
   orphanDesk: (objectId: ObjectId) => Promise<void>;
   restoreProjectFromStorage: (projectId: ProjectId, deskObjectId: ObjectId) => Promise<void>;

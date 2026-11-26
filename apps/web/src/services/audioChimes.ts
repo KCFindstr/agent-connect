@@ -22,7 +22,7 @@ interface Note {
   wave: OscillatorType;
 }
 
-const STORAGE_KEY = "agc.chimes";
+const STORAGE_KEY = "acr.chimes";
 const THROTTLE_MS = 110;
 const DEFAULT_CONFIG: ChimeConfig = { muted: false, volume: 0.45 };
 

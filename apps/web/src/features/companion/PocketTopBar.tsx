@@ -1,15 +1,16 @@
-/** Compact Pocket HUD: Guild Crest, Guild Coins, Lock / Unlock pill, and the EN / 中文 toggle. */
+/** Compact Pocket HUD: Guild Crest, Guild Coins, Lock / Unlock pill, and the globe language picker. */
 import { LockKeyhole, LockKeyholeOpen } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildBadge, GuildButton } from "../../ui";
+import { LanguageMenu } from "../hud/LanguageMenu";
 import { useFormatters } from "../shared/format";
 import { signOutThisTab } from "./unlockFlow";
 
 export function PocketTopBar(): ReactElement {
-  const { t, locale, setLocale } = useI18n();
+  const { t } = useI18n();
   const { compact } = useFormatters();
   const coins = useGuildCoins();
   const transportMode = useGuildStore((state) => state.transportMode);
@@ -26,7 +27,6 @@ export function PocketTopBar(): ReactElement {
     }
     setCompanionLockPreview(true);
   };
-  const nextLocale = locale === "en" ? "zh-CN" : "en";
 
   return (
     <header className="pcr-panel pcr-panel--glass flex flex-none flex-row items-center gap-2 rounded-none border-x-0 border-t-0 px-3 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2">
@@ -48,9 +48,7 @@ export function PocketTopBar(): ReactElement {
       <GuildButton size="sm" variant="wood" iconOnly aria-label={t("pocket.lockNow")} onClick={lockNow}>
         {transportMode === "companion" ? <LockKeyholeOpen /> : <LockKeyhole />}
       </GuildButton>
-      <GuildButton size="sm" variant="ghost" lang={nextLocale} aria-label={`${t("hud.language")}: ${t(`settings.language.${nextLocale}`)}`} onClick={() => setLocale(nextLocale)}>
-        {nextLocale === "en" ? "EN" : "中文"}
-      </GuildButton>
+      <LanguageMenu variant="compact" />
     </header>
   );
 }

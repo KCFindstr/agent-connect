@@ -1,4 +1,5 @@
 import type {
+  DaemonEpoch,
   IsoTimestamp,
   ObjectId,
   PolicyRevision,
@@ -30,7 +31,7 @@ export type SeatLifecycleState = "active" | "retired";
 /** Workspace trust profile (§3.6). */
 export type TrustProfile = "untrusted" | "user_trusted";
 
-/** Dual-mode campus furniture & station kinds (§7.1). */
+/** Dual-mode Guildhouse furniture, station & Project Carpet kinds (§7.1). */
 export type StationKind =
   | "coding_desk"
   | "browser_bay"
@@ -38,7 +39,8 @@ export type StationKind =
   | "research_nook"
   | "guild_whiteboard"
   | "quest_bell"
-  | "decor";
+  | "decor"
+  | "rug_pod";
 
 /** 3-tier direct subagent / native worker interaction capability (§7.2). */
 export type SubagentInteractionTier =
@@ -90,13 +92,17 @@ export interface TownTile {
   variant: string | null;
 }
 
+/** Strict 4-direction axial isometric rotation (`0=SE, 1=SW, 2=NW, 3=NE`). */
+export type AxialRotation = 0 | 1 | 2 | 3;
+
 export interface TownObject {
   id: ObjectId;
   kind: StationKind;
   assetId: string;
   gx: number;
   gz: number;
-  rot: number;
+  /** Axial rotation in `0..=3` (`AxialRotation`: `0=SE, 1=SW, 2=NW, 3=NE`). */
+  rot: AxialRotation;
   projectId: ProjectId | null;
   metadata: Record<string, unknown>;
 }
@@ -115,6 +121,64 @@ export interface ProjectPod {
   policyRevision: PolicyRevision;
   orphanedAt: IsoTimestamp | null;
   createdAt: IsoTimestamp;
+  /** Optional per-pod hourly turn budget cap. */
+  maxTurnsPerHour?: number | null;
+  /** Optional per-pod hourly token budget cap. */
+  maxTokensPerHour?: number | null;
+  /** Optional per-pod daily USD spend cap. */
+  maxSpendUsdPerDay?: number | null;
+}
+
+/** Grid footprint of a Project Carpet (`rug_pod`) on the continuous Guildhouse floor. */
+export interface ProjectRugBounds {
+  gx: number;
+  gz: number;
+  w: number;
+  h: number;
+}
+
+/** First-class Project Carpet workspace projection for the Project Showcase & Management panel. */
+export interface ProjectWorkspaceSummary {
+  projectId: ProjectId;
+  repoPath: string | null;
+  gitBranch?: string | null;
+  activeWorktreeCount: number;
+  activeSeatCount: number;
+  pendingApprovalCount: number;
+  openQuestCount: number;
+  rugObjectId?: ObjectId | null;
+  rugBounds?: ProjectRugBounds | null;
+  spendTodayUsd: number;
+  turnsThisHour: number;
+}
+
+/** Partial metadata & budget update payload for Desktop `update_project` IPC. */
+export interface UpdateProjectRequest {
+  projectId: ProjectId;
+  name?: string;
+  repoPath?: string | null;
+  accentColor?: string;
+  shapeGlyph?: string;
+  collaborationMode?: CollaborationMode;
+  allowMultipleSeatsPerFamily?: boolean;
+  maxTurnsPerHour?: number | null;
+  maxTokensPerHour?: number | null;
+  maxSpendUsdPerDay?: number | null;
+  /** Optional daemon boot epoch fence; rejects stale cross-epoch writes with `CONFLICT` (HTTP 409). */
+  expectedDaemonEpoch?: DaemonEpoch;
+}
+
+/** Remote Companion project update payload (omits host filesystem `repoPath`, P1-13). */
+export type CompanionUpdateProjectRequest = Omit<
+  UpdateProjectRequest,
+  "projectId" | "repoPath"
+>;
+
+/** Localized quick-prompt starter template rendered for the user's selected locale. */
+export interface QuickPromptTemplate {
+  id: string;
+  label: string;
+  prompt: string;
 }
 
 export interface AgentPreset {

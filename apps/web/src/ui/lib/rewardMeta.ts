@@ -1,4 +1,4 @@
-import type { SnackType } from "@agc/shared-types";
+import type { SnackType } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
 import type { AssetIconName } from "./assets";

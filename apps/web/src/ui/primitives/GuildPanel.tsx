@@ -29,6 +29,8 @@ export interface GuildPanelProps extends Omit<HTMLAttributes<HTMLElement>, "titl
   headerActions?: ReactNode;
   headingLevel?: 2 | 3 | 4;
   flourishes?: boolean;
+  /** Render the inset gold filigree border (turn off on compact HUD pills). */
+  innerBorder?: boolean;
   padding?: GuildPanelPadding;
   bodyClassName?: string;
 }
@@ -42,6 +44,7 @@ export function GuildPanel({
   headerActions,
   headingLevel = 2,
   flourishes = true,
+  innerBorder = true,
   padding = "md",
   className,
   bodyClassName,
@@ -52,7 +55,7 @@ export function GuildPanel({
   const hasHeader = title !== undefined || headerActions !== undefined;
 
   return (
-    <Tag className={cx("pcr-panel", VARIANT_CLASS[variant], className)} {...rest}>
+    <Tag className={cx("pcr-panel", VARIANT_CLASS[variant], !innerBorder && "pcr-panel--no-inner", className)} {...rest}>
       {flourishes ? <CornerFlourishes /> : null}
       {hasHeader ? (
         <header className="pcr-panel-header pcr-wood-grain">

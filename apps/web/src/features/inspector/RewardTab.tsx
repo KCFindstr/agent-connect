@@ -1,5 +1,5 @@
 /** Guild Master reward studio: presets / custom amount, snack, 1–5 stars, note, anti-gaming notice. */
-import type { SeatInstance, SnackType } from "@agc/shared-types";
+import type { SeatInstance, SnackType } from "@acr/shared-types";
 import { Star } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";

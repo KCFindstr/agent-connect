@@ -7,9 +7,9 @@ import type { ReactElement, ReactNode } from "react";
 import { useMemo } from "react";
 
 import { useReducedMotion } from "../../hooks";
-import { useI18n } from "../../i18n";
+import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import type { StatsTab } from "../../stores";
-import { guildCoins, useGuildStore, useUiStore } from "../../stores";
+import { guildCoins, selectLocale, useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import { familyName, providerName } from "../stats/ledgerMeta";
@@ -18,7 +18,7 @@ import { dedupeUsage, usageTotals } from "../stats/usageMath";
 function LedgerCard({ title, tab, children }: { title: string; tab: StatsTab; children: ReactNode }): ReactElement {
   const { t } = useI18n();
   return (
-    <button type="button" onClick={() => useUiStore.getState().setStatsOpen(true, tab)} aria-label={`${title} — ${t("pocket.openLedger")}`} className="flex min-w-0 flex-col gap-1.5 rounded-2xl border-2 border-gold/50 bg-parchment-elevated p-3 text-left active:scale-[0.98]">
+    <button type="button" onClick={() => useUiStore.getState().setStatsOpen(true, tab)} aria-label={`${title} · ${t("pocket.openLedger")}`} className="flex min-w-0 flex-col gap-1.5 rounded-2xl border-2 border-gold/50 bg-parchment-elevated p-3 text-left active:scale-[0.98]">
       <span className="text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">{title}</span>
       {children}
     </button>
@@ -26,7 +26,7 @@ function LedgerCard({ title, tab, children }: { title: string; tab: StatsTab; ch
 }
 
 export function MobileStatsTab(): ReactElement {
-  const { t, locale, setLocale } = useI18n();
+  const { t, locale } = useI18n();
   const { compact } = useFormatters();
   const reducedMotion = useReducedMotion();
   const ledgers = useGuildStore((state) => state.ledgers);
@@ -64,7 +64,7 @@ export function MobileStatsTab(): ReactElement {
             <GuildAssetIcon name="coin" size={18} />
             <span className="pcr-tabular">{compact(guildCoins(ledgers))}</span>
           </span>
-          <span className="truncate text-[11.5px] text-ink-muted">{topCareer ? t("pocket.topFamily", { family: familyName(topCareer.canonicalModelFamily) }) : "—"}</span>
+          <span className="truncate text-[11.5px] text-ink-muted">{topCareer ? t("pocket.topFamily", { family: familyName(topCareer.canonicalModelFamily) }) : "-"}</span>
         </LedgerCard>
       </div>
       <GuildButton variant="gold" leadingIcon={<Trophy />} block onClick={() => ui().setStatsOpen(true)}>
@@ -87,17 +87,18 @@ export function MobileStatsTab(): ReactElement {
         </div>
         <GuildToggle checked={reducedMotion} onChange={(reduce) => ui().setReduceMotionOverride(reduce)} label={t("settings.reduceMotion")} tone="sky" />
         <div role="radiogroup" aria-label={t("settings.language")} className="grid grid-cols-2 gap-1.5">
-          {(["en", "zh-CN"] as const).map((candidate) => (
+          {LOCALE_REGISTRY.map((descriptor) => (
             <button
-              key={candidate}
+              key={descriptor.code}
               type="button"
               role="radio"
-              lang={candidate}
-              aria-checked={candidate === locale}
-              onClick={() => setLocale(candidate)}
-              className={cx("min-h-11 rounded-xl border-2 text-[13px] font-extrabold", candidate === locale ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft")}
+              lang={descriptor.code}
+              dir={descriptor.dir}
+              aria-checked={descriptor.code === locale}
+              onClick={() => selectLocale(descriptor.code)}
+              className={cx("min-h-11 rounded-xl border-2 text-[13px] font-extrabold", descriptor.code === locale ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft")}
             >
-              {t(`settings.language.${candidate}`)}
+              {descriptor.nativeName}
             </button>
           ))}
         </div>

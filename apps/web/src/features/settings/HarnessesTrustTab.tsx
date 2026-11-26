@@ -2,7 +2,7 @@
  * Harness discovery (Codex · Claude Code · Antigravity ACP · BYOK), the per-pod Workspace Trust
  * Profile (untrusted is fail-closed), and the opt-in `world_look` screenshot policy.
  */
-import type { HarnessKind, SeatInstance, TrustProfile } from "@agc/shared-types";
+import type { HarnessKind, SeatInstance, TrustProfile } from "@acr/shared-types";
 import { Camera, PlugZap, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";

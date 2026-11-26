@@ -43,11 +43,16 @@ export class CameraController {
   private velocity: Vec2 = { x: 0, y: 0 };
   private viewportW = 1;
   private viewportH = 1;
+  /** Last transform reported by `update()`: detects immediate pans & resizes without firing on no-op refreshes (P2 #4). */
+  private reportedX = NaN;
+  private reportedY = NaN;
+  private reportedZoom = NaN;
+  private reportedVw = NaN;
+  private reportedVh = NaN;
   private bounds: WorldRect = { x: -800, y: -200, width: 1600, height: 1000 };
   private readonly bookmarks = new Map<string, CameraBookmark>();
   private readonly heldKeys = new Set<string>();
   private spaceHeld = false;
-  private dirty = true;
 
   get transform(): CameraTransform {
     return {
@@ -70,14 +75,12 @@ export class CameraController {
   setViewport(width: number, height: number): void {
     this.viewportW = Math.max(1, width);
     this.viewportH = Math.max(1, height);
-    this.dirty = true;
   }
 
   setWorldBounds(bounds: WorldRect): void {
     this.bounds = bounds;
     this.targetX = this.clampX(this.targetX);
     this.targetY = this.clampY(this.targetY);
-    this.dirty = true;
   }
 
   screenToWorld(sx: number, sy: number): Vec2 {
@@ -108,7 +111,6 @@ export class CameraController {
     this.velocity = { x: 0, y: 0 };
     this.centerX = this.targetX = this.clampX(this.centerX - dxScreen / this.zoom);
     this.centerY = this.targetY = this.clampY(this.centerY - dyScreen / this.zoom);
-    this.dirty = true;
   }
 
   /** Release momentum (screen px/s). */
@@ -133,7 +135,6 @@ export class CameraController {
     this.zoomAnchor = null;
     this.centerX = this.targetX = this.clampX(world.x - (screenX - this.viewportW / 2) / this.zoom);
     this.centerY = this.targetY = this.clampY(world.y - (screenY - this.viewportH / 2) / this.zoom);
-    this.dirty = true;
   }
 
   get currentZoom(): number {
@@ -147,7 +148,6 @@ export class CameraController {
   private zoomTo(zoom: number, screenX: number, screenY: number): void {
     this.targetZoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
     this.zoomAnchor = { world: this.screenToWorld(screenX, screenY), screen: { x: screenX, y: screenY } };
-    this.dirty = true;
   }
 
   // ── focus & bookmarks ─────────────────────────────────────────────────────
@@ -162,7 +162,6 @@ export class CameraController {
     this.velocity = { x: 0, y: 0 };
     this.targetX = this.clampX(wx + rightInsetPx / (2 * this.targetZoom));
     this.targetY = this.clampY(wy);
-    this.dirty = true;
   }
 
   saveBookmark(id: string, label: string | null = null): CameraBookmark {
@@ -238,11 +237,8 @@ export class CameraController {
 
   // ── frame ─────────────────────────────────────────────────────────────────
 
-  /** Advance smoothing; returns true when the view changed this frame. */
+  /** Advance smoothing; returns true ONLY when the camera transform (`centerX`/`centerY`/`zoom`/`viewport`) changed. */
   update(dt: number, reduceMotion: boolean): boolean {
-    let changed = this.dirty;
-    this.dirty = false;
-
     if (this.heldKeys.size > 0) {
       let kx = 0;
       let ky = 0;
@@ -260,7 +256,6 @@ export class CameraController {
         this.centerX = this.targetX;
         this.centerY = this.targetY;
       }
-      changed = true;
     }
 
     if (Math.hypot(this.velocity.x, this.velocity.y) > 4) {
@@ -268,7 +263,6 @@ export class CameraController {
       this.targetY = this.clampY(this.targetY + this.velocity.y * dt);
       const decay = Math.exp(-5 * dt);
       this.velocity = { x: this.velocity.x * decay, y: this.velocity.y * decay };
-      changed = true;
     }
 
     const rate = reduceMotion ? Infinity : CAMERA_FOLLOW_RATE;
@@ -283,15 +277,27 @@ export class CameraController {
       this.targetX = this.clampX(world.x - (screen.x - this.viewportW / 2) / this.targetZoom);
       this.targetY = this.clampY(world.y - (screen.y - this.viewportH / 2) / this.targetZoom);
       if (this.zoom === this.targetZoom) this.zoomAnchor = null;
-      changed = true;
     } else {
       const nx = rate === Infinity ? this.targetX : expSmooth(this.centerX, this.targetX, rate, dt);
       const ny = rate === Infinity ? this.targetY : expSmooth(this.centerY, this.targetY, rate, dt);
-      if (Math.abs(nx - this.centerX) > 0.01 || Math.abs(ny - this.centerY) > 0.01) changed = true;
       this.centerX = Math.abs(nx - this.targetX) < 0.05 ? this.targetX : nx;
       this.centerY = Math.abs(ny - this.targetY) < 0.05 ? this.targetY : ny;
     }
-    return changed;
+    const moved =
+      !Number.isFinite(this.reportedX) ||
+      Math.abs(this.centerX - this.reportedX) > 1e-3 ||
+      Math.abs(this.centerY - this.reportedY) > 1e-3 ||
+      Math.abs(this.zoom - this.reportedZoom) > 1e-4 ||
+      this.viewportW !== this.reportedVw ||
+      this.viewportH !== this.reportedVh;
+    if (moved) {
+      this.reportedX = this.centerX;
+      this.reportedY = this.centerY;
+      this.reportedZoom = this.zoom;
+      this.reportedVw = this.viewportW;
+      this.reportedVh = this.viewportH;
+    }
+    return moved;
   }
 
   /** Apply to the world container with integer-snapped translation (crisp at fractional DPR). */

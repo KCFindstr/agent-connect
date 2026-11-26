@@ -3,7 +3,7 @@
  * Guild quests cannot be created in `native_team` pods (read-only Native Board View), and status
  * transitions follow `capabilities.whiteboardTaskTransition` (P1-10).
  */
-import type { ProjectPod, WhiteboardTask, WhiteboardTaskStatus } from "@agc/shared-types";
+import type { ProjectPod, WhiteboardTask, WhiteboardTaskStatus } from "@acr/shared-types";
 import { Plus } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";

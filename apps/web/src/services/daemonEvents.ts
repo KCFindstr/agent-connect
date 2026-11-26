@@ -1,9 +1,9 @@
 /**
- * Maps validated live `DaemonEvent`s (Tauri `agc://event`, Companion `daemon_event` frames) onto
+ * Maps validated live `DaemonEvent`s (Tauri `acr://event`, Companion `daemon_event` frames) onto
  * client events. Snapshot-affecting events only *request* a refresh — the sinks coalesce bursts, so
  * ten `seat_runtime_updated` frames cost one or two fetches, never ten.
  */
-import type { DaemonEvent, ProjectId } from "@agc/shared-types";
+import type { DaemonEvent, ProjectId } from "@acr/shared-types";
 
 import type { ClientEventEmitter } from "./emitter";
 

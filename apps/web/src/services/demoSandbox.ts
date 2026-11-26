@@ -1,23 +1,25 @@
 /**
- * Rich interactive local sandbox — active when neither the Tauri daemon nor a Companion responds,
+ * Rich interactive local sandbox: active when neither the Tauri daemon nor a Companion responds,
  * so the whole Guildhouse is playable in any browser. Nothing leaves the page.
  */
-import type { DerivedAnimationState, SeatId, SeatRuntimeSnapshot } from "@agc/shared-types";
+import type { DerivedAnimationState, ProjectPod, SeatId, SeatRuntimeSnapshot, UpdateProjectRequest } from "@acr/shared-types";
 
+import type { Locale, TranslationKey } from "../i18n";
+import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { systemMessage } from "./chatFactory";
 import { applyDemoBuildEdit } from "./demo/buildEdits";
 import { awardDemoReward, createDemoTask, demoWhiteboard, postDemoWhiteboard, transitionDemoTask } from "./demo/boards";
-import { SEAT_CLAUDE, SEAT_GPT, SEAT_HAGEMI, nowIso } from "./demo/constants";
+import { SEAT_CLAUDE, SEAT_GEMINI, SEAT_GPT, nowIso } from "./demo/constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
-import { createDemoPod, relocateDemoSeat } from "./demo/podEdits";
+import { createDemoPod, relocateDemoSeat, updateDemoProject } from "./demo/podEdits";
 import { admitDemoOperation, completeDemoCommand, decideDemoApproval, invokeDemoCommand } from "./demo/operations";
 import { DemoScheduler } from "./demo/scheduler";
 import { toFullPayloadView } from "./demo/seedApprovals";
-import { cloneOut, createDemoWorld } from "./demo/world";
+import { cloneOut, createDemoWorld, relocalizeDemoWorld, syncProjectWorkspaces } from "./demo/world";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError } from "./errors";
 import { randomId } from "./requestId";
-import { findApproval, patchPod, patchRuntime, patchSeat } from "./snapshotPatch";
+import { findApproval, patchRuntime, patchSeat } from "./snapshotPatch";
 import { podThreadKey, seatThreadKey } from "./threadKeys";
 import type { DaemonClient, TransportCapabilities } from "./types";
 
@@ -38,6 +40,8 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   commandCompletion: true,
   buildEdit: true,
   podSettings: true,
+  projectEdit: true,
+  projectRepoPathEdit: true,
   runtimeDetail: "full",
 });
 
@@ -46,7 +50,7 @@ function randomSixDigits(): string {
   return String(value % 1_000_000).padStart(6, "0");
 }
 const AMBIENT_INTERVAL_MS = 9000;
-const AMBIENT_LINES: readonly string[] = ["Sipping honey tea ☕", "Humming a guild tune ♪", "Tidying the desk ✨", "Stretching 🙆"];
+const AMBIENT_KEYS: readonly TranslationKey[] = ["demo.ambient.1", "demo.ambient.2", "demo.ambient.3", "demo.ambient.4"];
 
 /** Animation a seat settles into once nothing is running. */
 function restingAnimation(runtime: SeatRuntimeSnapshot): DerivedAnimationState {
@@ -75,6 +79,38 @@ export function createDemoSandboxClient(): DaemonClient {
   let ambientTimer: ReturnType<typeof setInterval> | null = null;
   let ambientTick = 0;
 
+  const emitSeedHints = (locale: Locale): void => {
+    const geminiRt = world.snapshot.runtimes.find((r) => r.seatId === SEAT_GEMINI);
+    if (geminiRt?.activeOperation?.opId === "op-gemini-18") {
+      scheduler.setHint(SEAT_GEMINI, { text: translate(locale, "demo.hint.gemini"), toolLabel: "apply_patch" });
+    }
+    const claudeRt = world.snapshot.runtimes.find((r) => r.seatId === SEAT_CLAUDE);
+    if (claudeRt && claudeRt.pendingApprovals.length > 0) {
+      scheduler.setHint(SEAT_CLAUDE, { text: translate(locale, "demo.hint.claude"), toolLabel: "AskUserQuestion" });
+    }
+    const gptRt = world.snapshot.runtimes.find((r) => r.seatId === SEAT_GPT);
+    if (gptRt && gptRt.pendingApprovals.length > 0) {
+      scheduler.setHint(SEAT_GPT, { text: translate(locale, "demo.hint.gpt"), toolLabel: "shell" });
+    }
+  };
+
+  const unsubscribeLocale = useLocaleStore.subscribe((state, previous) => {
+    if (state.locale === previous.locale) return;
+    relocalizeDemoWorld(world, state.locale);
+    scheduler.emitSnapshot();
+    for (const board of Object.values(world.whiteboards)) {
+      emitter.emit({ kind: "whiteboard", snapshot: cloneOut(board) });
+    }
+    for (const [threadKey, entries] of Object.entries(world.chat)) {
+      for (const entry of entries) {
+        if (entry.id.startsWith("seed-chat-")) {
+          emitter.emit({ kind: "chat_upsert", threadKey, entry: cloneOut(entry) });
+        }
+      }
+    }
+    emitSeedHints(state.locale);
+  });
+
   const patchSeatAndRuntime = (seatId: SeatId, paused: boolean): void => {
     world.snapshot = patchSeat(world.snapshot, seatId, { userPaused: paused });
     world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({
@@ -87,19 +123,32 @@ export function createDemoSandboxClient(): DaemonClient {
 
   const note = (seatId: SeatId, text: string): void => scheduler.upsertChat(seatThreadKey(seatId), systemMessage(text));
 
+  /** Every pod edit (identity, caps, collaboration, multi-seat) funnels through one validated patch. */
+  const applyProjectUpdate = (request: UpdateProjectRequest): ProjectPod => {
+    const previousMode = world.snapshot.projects.find((pod) => pod.id === request.projectId)?.collaborationMode;
+    const pod = updateDemoProject(world, request);
+    scheduler.emitSnapshot();
+    if (previousMode !== undefined && pod.collaborationMode !== previousMode) {
+      scheduler.upsertChat(
+        podThreadKey(pod.id),
+        systemMessage(translateCurrent("demo.sys.collaborationMode", { mode: translateCurrent(`collaborationMode.${pod.collaborationMode}`) })),
+      );
+    }
+    return pod;
+  };
+
   const startAmbient = (): void => {
     scheduler.after(60, () => {
-      scheduler.setHint(SEAT_HAGEMI, { text: "Polishing HUD pills…", toolLabel: "apply_patch" });
-      scheduler.setHint(SEAT_CLAUDE, { text: "Waiting for your answers", toolLabel: "AskUserQuestion" });
-      scheduler.setHint(SEAT_GPT, { text: "Needs approval to run tests", toolLabel: "shell" });
+      emitSeedHints(useLocaleStore.getState().locale);
     });
     ambientTimer ??= setInterval(() => {
       ambientTick += 1;
+      const locale = useLocaleStore.getState().locale;
       for (const seat of world.snapshot.seats) {
         const runtime = world.snapshot.runtimes.find((candidate) => candidate.seatId === seat.seatId);
         if (seat.autonomyMode !== "living" || runtime?.derivedAnimation !== "ready_hot") continue;
-        const line = AMBIENT_LINES[(ambientTick + seat.seatId.length) % AMBIENT_LINES.length] ?? null;
-        scheduler.setHint(seat.seatId, line ? { text: line, toolLabel: null } : null);
+        const key = AMBIENT_KEYS[(ambientTick + seat.seatId.length) % AMBIENT_KEYS.length] ?? null;
+        scheduler.setHint(seat.seatId, key ? { text: translate(locale, key), toolLabel: null } : null);
       }
     }, AMBIENT_INTERVAL_MS);
   };
@@ -107,7 +156,11 @@ export function createDemoSandboxClient(): DaemonClient {
   return {
     mode: "demo",
     capabilities: DEMO_CAPABILITIES,
-    getCampusSnapshot: () => respond(() => world.snapshot),
+    getCampusSnapshot: () =>
+      respond(() => {
+        syncProjectWorkspaces(world);
+        return world.snapshot;
+      }),
     getSeatRuntime: (seatId) => respond(() => world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId) ?? null),
     listCommands: (seatId) =>
       respond(() => {
@@ -122,7 +175,14 @@ export function createDemoSandboxClient(): DaemonClient {
       respond(() => {
         const approval = findApproval(world.snapshot, approvalId);
         if (!approval) throw new DaemonClientError("ALREADY_DECIDED", "This request was already resolved");
-        return toFullPayloadView(approval);
+        const token = randomId(`chal-${approval.approvalId}`);
+        world.issuedChallenges.set(token, {
+          approvalId: approval.approvalId,
+          canonicalActionDigest: approval.canonicalActionDigest,
+          daemonEpoch: approval.daemonEpoch,
+          connGen: approval.connGen,
+        });
+        return toFullPayloadView(approval, token);
       }),
     decideApproval: (request) =>
       respond(() => {
@@ -133,7 +193,7 @@ export function createDemoSandboxClient(): DaemonClient {
       respond(() => {
         world.snapshot = patchSeat(world.snapshot, requireSeat(ctx, seatId).seatId, { approvalMode });
         scheduler.emitSnapshot();
-        note(seatId, `Approval mode → **${approvalMode.replace(/_/g, " ")}**`);
+        note(seatId, translateCurrent("demo.sys.approvalMode", { mode: translateCurrent(`approvalMode.${approvalMode}`) }));
       }),
     setSeatAutonomyMode: (seatId, autonomyMode) =>
       respond(() => {
@@ -172,24 +232,27 @@ export function createDemoSandboxClient(): DaemonClient {
           derivedAnimation: restingAnimation(runtime),
         }));
         scheduler.emitSnapshot();
-        if (running) note(seatId, "Turn interrupted by the Guild Master.");
+        if (running) note(seatId, translateCurrent("demo.sys.interrupted"));
         return { interrupted: running !== null };
       }),
-    setPodCollaborationMode: (projectId, collaborationMode) =>
-      respond(() => {
-        world.snapshot = patchPod(world.snapshot, projectId, { collaborationMode, policyRevision: Date.now() % 100_000 });
-        scheduler.emitSnapshot();
-        scheduler.upsertChat(podThreadKey(projectId), systemMessage(`Collaboration mode → **${collaborationMode.replace(/_/g, " ")}**`));
-      }),
-    setPodAllowMultipleSeats: (projectId, allow) =>
-      respond(() => {
-        world.snapshot = patchPod(world.snapshot, projectId, { allowMultipleSeatsPerFamily: allow });
-        scheduler.emitSnapshot();
-      }),
+    setPodCollaborationMode: (projectId, collaborationMode) => respond(() => void applyProjectUpdate({ projectId, collaborationMode })),
+    setPodAllowMultipleSeats: (projectId, allow) => respond(() => void applyProjectUpdate({ projectId, allowMultipleSeatsPerFamily: allow })),
+    updateProject: (request) => respond(() => applyProjectUpdate(request)),
     getWhiteboardSnapshot: (projectId) => respond(() => demoWhiteboard(ctx, projectId)),
     postWhiteboardMessage: (args) => respond(() => postDemoWhiteboard(ctx, args)),
-    createWhiteboardTask: (args) => respond(() => createDemoTask(ctx, args)),
-    transitionWhiteboardTask: (args) => respond(() => transitionDemoTask(ctx, args)),
+    // Quest edits move each pod's open-quest count, so the workspace summaries are re-published too.
+    createWhiteboardTask: (args) =>
+      respond(() => {
+        const task = createDemoTask(ctx, args);
+        scheduler.emitSnapshot();
+        return task;
+      }),
+    transitionWhiteboardTask: (args) =>
+      respond(() => {
+        const task = transitionDemoTask(ctx, args);
+        scheduler.emitSnapshot();
+        return task;
+      }),
     awardReward: (args) => respond(() => awardDemoReward(ctx, args)),
     getFourLedgers: () => respond(() => world.ledgers),
     listRewardEvents: () => respond(() => world.rewardEvents),
@@ -204,7 +267,9 @@ export function createDemoSandboxClient(): DaemonClient {
       respond(() => {
         const last = world.undoStack.pop() ?? null;
         if (last) {
-          applyDemoBuildEdit(world, last.inverse);
+          const priorOrphaned = world.undoOrphanedSnapshots.get(last.undoId);
+          world.undoOrphanedSnapshots.delete(last.undoId);
+          applyDemoBuildEdit(world, last.inverse, priorOrphaned);
           scheduler.emitSnapshot();
         }
         return last;
@@ -238,7 +303,7 @@ export function createDemoSandboxClient(): DaemonClient {
       }),
     setCompanionPassphrase: (passphrase) =>
       respond(() => {
-        // Simulated: the sandbox only records that a passphrase exists — the plaintext is dropped here.
+        // Simulated: the sandbox only records that a passphrase exists; the plaintext is dropped here.
         if (passphrase.length < MIN_PASSPHRASE_LENGTH) throw new DaemonClientError("INVALID_INPUT", "Passphrase too short");
         return { configured: true };
       }),
@@ -264,6 +329,7 @@ export function createDemoSandboxClient(): DaemonClient {
     },
     resume: () => undefined,
     dispose: () => {
+      unsubscribeLocale();
       if (ambientTimer !== null) clearInterval(ambientTimer);
       ambientTimer = null;
       scheduler.dispose();

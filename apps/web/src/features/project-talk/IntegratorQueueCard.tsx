@@ -1,5 +1,5 @@
 /** Pod Integrator: merge queue (quests in review) and conflict quests (blocked), from the whiteboard. */
-import type { ProjectPod, WhiteboardTask } from "@agc/shared-types";
+import type { ProjectPod, WhiteboardTask } from "@acr/shared-types";
 import { GitMerge, Swords } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
@@ -8,6 +8,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildButton, GuildPanel } from "../../ui";
 import { useFormatters } from "../shared/format";
+import { integratorLanes } from "./integratorQueue";
 
 function TaskRow({ task }: { task: WhiteboardTask }): ReactElement {
   const { relative } = useFormatters();
@@ -21,14 +22,17 @@ function TaskRow({ task }: { task: WhiteboardTask }): ReactElement {
   );
 }
 
-export function IntegratorQueueCard({ pod }: { pod: ProjectPod }): ReactElement {
+export interface IntegratorQueueCardProps {
+  pod: ProjectPod;
+  /** Overrides opening the whiteboard (e.g. a host modal that must close first). */
+  onOpenWhiteboard?: () => void;
+}
+
+export function IntegratorQueueCard({ pod, onOpenWhiteboard }: IntegratorQueueCardProps): ReactElement {
   const { t } = useI18n();
   const board = useGuildStore((state) => state.whiteboardsByProject[pod.id]);
   const openWhiteboard = useUiStore((state) => state.openWhiteboard);
-  const { queue, conflicts } = useMemo(() => {
-    const tasks = board?.tasks ?? [];
-    return { queue: tasks.filter((task) => task.status === "review"), conflicts: tasks.filter((task) => task.status === "blocked") };
-  }, [board]);
+  const { queue, conflicts } = useMemo(() => integratorLanes(board), [board]);
 
   return (
     <GuildPanel
@@ -39,7 +43,7 @@ export function IntegratorQueueCard({ pod }: { pod: ProjectPod }): ReactElement 
       headerIcon={<GitMerge size={16} />}
       headingLevel={3}
       headerActions={
-        <GuildButton size="xs" variant="ghost" leadingIcon={<GuildAssetIcon name="quest" size={14} />} onClick={() => openWhiteboard(pod.id)}>
+        <GuildButton size="xs" variant="ghost" leadingIcon={<GuildAssetIcon name="quest" size={14} />} onClick={onOpenWhiteboard ?? (() => openWhiteboard(pod.id))}>
           {t("projectTalk.openWhiteboard")}
         </GuildButton>
       }

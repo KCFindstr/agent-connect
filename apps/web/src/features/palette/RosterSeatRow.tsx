@@ -1,5 +1,5 @@
 /** One roster seat: portrait, role, live state text, approvals, Focus / Inspect / Approvals, nested subagents. */
-import type { SeatInstance, SeatRuntimeSnapshot } from "@agc/shared-types";
+import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import { BellRing, Crosshair, MessagesSquare } from "lucide-react";
 import type { ReactElement } from "react";
 
@@ -63,7 +63,7 @@ export function RosterSeatRow({ seat, runtime, onFocusSeat }: RosterSeatRowProps
           variant={approvals.length > 0 ? "rose" : "ghost"}
           leadingIcon={<BellRing />}
           disabled={approvals.length === 0}
-          onClick={() => inspect({ childId: null, tab: "approvals", approvalId: approvals[0]?.approvalId ?? null })}
+          onClick={() => inspect({ childId: null, tab: "chat", approvalId: approvals[0]?.approvalId ?? null })}
         >
           {t("roster.approvals", { count: approvals.length })}
         </GuildButton>

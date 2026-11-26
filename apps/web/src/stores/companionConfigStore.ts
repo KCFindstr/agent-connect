@@ -10,10 +10,12 @@
  *     change either; the Demo Sandbox simulates both and is badged as such.
  * Non-secret display preferences (transport choice, public origin) persist locally.
  */
-import type { CompanionAuthConfig, CompanionTransportMode, RemoteApprovalPolicy } from "@agc/shared-types";
+import type { CompanionAuthConfig, CompanionTransportMode, RemoteApprovalPolicy } from "@acr/shared-types";
 import { create } from "zustand";
 
+import { setDemoRequireStepUp } from "../services/approvalModePolicy";
 import { useGuildStore } from "./guildStore";
+import type { GuildDataState } from "./guild/types";
 
 /** Daemon-issued pairing challenge as displayed in Settings. */
 export interface PairingChallenge {
@@ -40,7 +42,7 @@ export interface CompanionConfigStore {
   cancelPairing: () => void;
 }
 
-const STORAGE_KEY = "agc.companion";
+const STORAGE_KEY = "acr.companion";
 export const PAIRING_TTL_MS = 5 * 60_000;
 const PAIRING_SCOPES: readonly string[] = ["companion:read", "companion:write"];
 
@@ -104,7 +106,10 @@ export const useCompanionConfigStore = create<CompanionConfigStore>()((set, get)
       return configured;
     },
     setWebauthnEnabled: (enabled) => patch({ webauthnEnabled: enabled }),
-    setRequireStepUp: (enabled) => patch({ requireStepUpForHighRisk: enabled }),
+    setRequireStepUp: (enabled) => {
+      setDemoRequireStepUp(enabled);
+      patch({ requireStepUpForHighRisk: enabled });
+    },
     setRemoteApprovalPolicy: (policy) => {
       patch({ remoteApprovalPolicy: policy });
       void useGuildStore.getState().updateSettings({ remoteApprovalPolicy: policy });
@@ -143,9 +148,35 @@ useCompanionConfigStore.subscribe((state, previous) => {
   }
 });
 
-/** Effective remote approval policy: persisted `GuildSettings` first, the local config otherwise. */
-export function useRemoteApprovalPolicy(): RemoteApprovalPolicy {
-  const fromSettings = useGuildStore((state) => state.settings?.remoteApprovalPolicy ?? null);
+/**
+ * Single authoritative selector for the confirmed remote approval policy (P1 #2):
+ * - On live Companion: ONLY `state.remoteApprovalPolicy` from an accepted `CompanionCampusSnapshot`
+ *   (`null` while unconfirmed -> fail closed, never trusting `/settings` or local defaults).
+ * - On desktop / demo: ONLY `state.confirmedSettings?.remoteApprovalPolicy` (never unconfirmed
+ *   optimistic settings).
+ */
+export function selectConfirmedRemotePolicy(state: GuildDataState): RemoteApprovalPolicy | null {
+  if (state.transportMode === "companion") return state.remoteApprovalPolicy;
+  return state.confirmedSettings?.remoteApprovalPolicy ?? state.remoteApprovalPolicy;
+}
+
+/**
+ * Single authoritative selector for `requireStepUpForHighRisk` (P1 #3):
+ * - On live Companion: ONLY `state.requireStepUpForHighRisk` from an accepted snapshot (`null` fails closed).
+ * - On desktop / demo preview: returns `null` (caller reads local preview config when needed).
+ */
+export function selectConfirmedRequireStepUp(state: GuildDataState): boolean | null {
+  return state.transportMode === "companion" ? state.requireStepUpForHighRisk : null;
+}
+
+/**
+ * Effective remote approval policy for UI rendering:
+ * - On live Companion: strictly `selectConfirmedRemotePolicy` (`null` while unconfirmed -> fails closed).
+ * - On desktop / demo preview: confirmed settings first, else local Companion preview config.
+ */
+export function useRemoteApprovalPolicy(): RemoteApprovalPolicy | null {
+  const transportMode = useGuildStore((state) => state.transportMode);
+  const confirmed = useGuildStore(selectConfirmedRemotePolicy);
   const local = useCompanionConfigStore((state) => state.config.remoteApprovalPolicy);
-  return fromSettings ?? local;
+  return transportMode === "companion" ? confirmed : (confirmed ?? local);
 }

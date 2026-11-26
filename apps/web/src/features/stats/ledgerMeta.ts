@@ -1,5 +1,5 @@
 /** Shared ledger visuals: quota confidence (tone + shape + label) and display names. */
-import type { QuotaConfidence } from "@agc/shared-types";
+import type { QuotaConfidence } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
 import type { ShapeKind, ToneName } from "../../ui";

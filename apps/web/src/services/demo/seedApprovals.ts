@@ -4,8 +4,10 @@ import type {
   ApprovalRecord,
   InteractiveQuestion,
   OfferedApprovalChoice,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
+import type { Locale } from "../../i18n";
+import { translate } from "../../i18n";
 import {
   APPROVAL_QUESTIONS,
   APPROVAL_TOOL,
@@ -23,62 +25,68 @@ import {
 
 const LONG_TEST_COMMAND = [
   "cd D:/Guild/agent-connect/.worktrees/gpt-dragon && \\",
-  "  RUST_LOG=agc_daemon=debug,agc_drivers=trace,agc_core::sqlite=info \\",
-  "  RUST_BACKTRACE=1 AGC_TEST_FIXTURES=crates/agc-drivers/tests/fixtures \\",
+  "  RUST_LOG=acr_daemon=debug,acr_drivers=trace,acr_core::sqlite=info \\",
+  "  RUST_BACKTRACE=1 ACR_TEST_FIXTURES=crates/acr-drivers/tests/fixtures \\",
   "  cargo test --workspace --all-features --locked -- --test-threads=4 --nocapture 2>&1 \\",
   "  | tee target/test-logs/$(date +%Y%m%dT%H%M%S)-workspace.log && \\",
   "  pnpm install --frozen-lockfile && \\",
-  "  pnpm --filter @agc/shared-types typecheck && \\",
-  "  pnpm --filter @agc/web typecheck && pnpm --filter @agc/web build && \\",
+  "  pnpm --filter @acr/shared-types typecheck && \\",
+  "  pnpm --filter @acr/web typecheck && pnpm --filter @acr/web build && \\",
   "  git diff --stat origin/main...HEAD && \\",
   "  rm -rf target/test-logs/*.tmp apps/web/dist/.vite-cache",
 ].join("\n");
 
-const TOOL_CHOICES: OfferedApprovalChoice[] = [
-  { choiceId: "approved", normalizedChoice: "allow_once", label: "Yes, run it" },
-  { choiceId: "approved_for_session", normalizedChoice: "allow_always", label: "Always allow in this session" },
-  { choiceId: "denied", normalizedChoice: "reject_once", label: "No, tell the agent what to change" },
-  { choiceId: "abort", normalizedChoice: "cancel", label: "Abort the turn" },
-];
+function toolChoices(locale: Locale): OfferedApprovalChoice[] {
+  return [
+    { choiceId: "approved", normalizedChoice: "allow_once", label: translate(locale, "demo.approval.tool.choice.allowOnce") },
+    { choiceId: "approved_for_session", normalizedChoice: "allow_always", label: translate(locale, "demo.approval.tool.choice.allowAlways") },
+    { choiceId: "denied", normalizedChoice: "reject_once", label: translate(locale, "demo.approval.tool.choice.rejectOnce") },
+    { choiceId: "abort", normalizedChoice: "cancel", label: translate(locale, "demo.approval.tool.choice.cancel") },
+  ];
+}
 
-const QUESTIONS: InteractiveQuestion[] = [
-  {
-    questionId: "q-runner",
-    prompt: "Which test runner should Explore Scout wire into the web package?",
-    options: [
-      { id: "vitest", label: "Vitest", description: "Native Vite integration, fastest feedback." },
-      { id: "node_test", label: "node:test", description: "Zero dependencies, fewer DOM helpers." },
-      { id: "playwright_ct", label: "Playwright CT", description: "Real browser component tests." },
-    ],
-    multiSelect: false,
-    allowFreeform: false,
-    isSecret: false,
-  },
-  {
-    questionId: "q-scope",
-    prompt: "Which surfaces should the Companion approval refactor cover?",
-    options: [
-      { id: "inspector", label: "Inspector drawer", description: null },
-      { id: "pocket", label: "Pocket Companion (mobile)", description: null },
-      { id: "whiteboard", label: "Whiteboard quests", description: null },
-      { id: "notices", label: "Notice board toasts", description: null },
-    ],
-    multiSelect: true,
-    allowFreeform: true,
-    isSecret: false,
-  },
-  {
-    questionId: "q-token",
-    prompt: "Paste the staging Companion pairing secret (stored only in the vault).",
-    options: [],
-    multiSelect: false,
-    allowFreeform: true,
-    isSecret: true,
-  },
-];
+function seedQuestions(locale: Locale): InteractiveQuestion[] {
+  const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
+  return [
+    {
+      questionId: "q-runner",
+      prompt: t("demo.approval.q1.prompt"),
+      options: [
+        { id: "vitest", label: t("demo.approval.q1.opt.vitest.label"), description: t("demo.approval.q1.opt.vitest.desc") },
+        { id: "node_test", label: t("demo.approval.q1.opt.nodeTest.label"), description: t("demo.approval.q1.opt.nodeTest.desc") },
+        { id: "playwright_ct", label: t("demo.approval.q1.opt.playwright.label"), description: t("demo.approval.q1.opt.playwright.desc") },
+      ],
+      multiSelect: false,
+      allowFreeform: false,
+      isSecret: false,
+    },
+    {
+      questionId: "q-scope",
+      prompt: t("demo.approval.q2.prompt"),
+      options: [
+        { id: "inspector", label: t("demo.approval.q2.opt.inspector"), description: null },
+        { id: "pocket", label: t("demo.approval.q2.opt.pocket"), description: null },
+        { id: "whiteboard", label: t("demo.approval.q2.opt.whiteboard"), description: null },
+        { id: "notices", label: t("demo.approval.q2.opt.notices"), description: null },
+      ],
+      multiSelect: true,
+      allowFreeform: true,
+      isSecret: false,
+    },
+    {
+      questionId: "q-token",
+      prompt: t("demo.approval.q3.prompt"),
+      options: [],
+      multiSelect: false,
+      allowFreeform: true,
+      isSecret: true,
+    },
+  ];
+}
 
-export function seedToolApproval(): ApprovalRecord {
+export function seedToolApproval(locale: Locale = "en"): ApprovalRecord {
   const digest = pseudoSha256(LONG_TEST_COMMAND);
+  const choices = toolChoices(locale);
   return {
     approvalId: APPROVAL_TOOL,
     connectionId: "conn-gpt-3",
@@ -91,14 +99,14 @@ export function seedToolApproval(): ApprovalRecord {
     threadId: "thr-test-runner",
     turnId: "turn-gpt-12",
     itemId: "item-exec-7",
-    title: "Run the full workspace test & build pipeline",
+    title: translate(locale, "demo.approval.tool.title"),
     canonicalPayload: LONG_TEST_COMMAND,
     payloadByteLen: utf8ByteLength(LONG_TEST_COMMAND),
     canonicalActionDigest: digest,
     cwd: `${DEMO_REPO_PATH}/.worktrees/gpt-dragon`,
     riskClass: "high",
     allowedChoices: ["allow_once", "allow_always", "reject_once", "cancel"],
-    offeredChoices: TOOL_CHOICES,
+    offeredChoices: choices,
     requestPayload: {
       kind: "tool_approval",
       canonicalPayload: LONG_TEST_COMMAND,
@@ -106,7 +114,7 @@ export function seedToolApproval(): ApprovalRecord {
       canonicalActionDigest: digest,
       cwd: `${DEMO_REPO_PATH}/.worktrees/gpt-dragon`,
       riskClass: "high",
-      offeredChoices: TOOL_CHOICES,
+      offeredChoices: choices,
     },
     state: "pending",
     decisionState: "pending",
@@ -119,8 +127,9 @@ export function seedToolApproval(): ApprovalRecord {
   };
 }
 
-export function seedQuestionApproval(): ApprovalRecord {
-  const payload = JSON.stringify({ questions: QUESTIONS.map((question) => question.prompt) }, null, 2);
+export function seedQuestionApproval(locale: Locale = "en"): ApprovalRecord {
+  const questions = seedQuestions(locale);
+  const payload = JSON.stringify({ questions: questions.map((question) => question.prompt) }, null, 2);
   return {
     approvalId: APPROVAL_QUESTIONS,
     connectionId: "conn-claude-5",
@@ -133,15 +142,15 @@ export function seedQuestionApproval(): ApprovalRecord {
     threadId: null,
     turnId: "turn-claude-31",
     itemId: null,
-    title: "Claude needs a few decisions before continuing",
+    title: translate(locale, "demo.approval.questions.title"),
     canonicalPayload: payload,
     payloadByteLen: utf8ByteLength(payload),
     canonicalActionDigest: pseudoSha256(payload),
     cwd: DEMO_REPO_PATH,
     riskClass: "low",
     allowedChoices: ["allow_once", "cancel"],
-    questions: QUESTIONS,
-    requestPayload: { kind: "user_input_questions", questions: QUESTIONS },
+    questions,
+    requestPayload: { kind: "user_input_questions", questions },
     state: "pending",
     decisionState: "pending",
     deliveryState: "not_sent",
@@ -154,7 +163,7 @@ export function seedQuestionApproval(): ApprovalRecord {
 }
 
 /** Authorized full-payload view (what `GET /api/v1/approvals/:id/payload` returns). */
-export function toFullPayloadView(approval: ApprovalRecord): ApprovalFullPayloadView {
+export function toFullPayloadView(approval: ApprovalRecord, challengeToken: string): ApprovalFullPayloadView {
   return {
     approvalId: approval.approvalId,
     seatId: approval.seatId,
@@ -166,7 +175,9 @@ export function toFullPayloadView(approval: ApprovalRecord): ApprovalFullPayload
     payloadByteLen: approval.payloadByteLen,
     canonicalActionDigest: approval.canonicalActionDigest,
     riskClass: approval.riskClass,
+    allowedChoices: [...approval.allowedChoices],
+    ...(approval.requestPayload ? { payload: approval.requestPayload } : {}),
     expiresAt: approval.expiresAt,
-    remoteChallengeToken: `chal-${approval.approvalId}-${Date.now().toString(36)}`,
+    remoteChallengeToken: challengeToken,
   };
 }

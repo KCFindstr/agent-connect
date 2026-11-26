@@ -1,5 +1,5 @@
 /** Recent diffs from this seat's threads + the pod's immutable SHA-256 pinned artifacts. */
-import type { SeatInstance, WhiteboardArtifact } from "@agc/shared-types";
+import type { SeatInstance, WhiteboardArtifact } from "@acr/shared-types";
 import { Copy, FileCode2, Pin } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
@@ -35,7 +35,7 @@ function ArtifactRow({ artifact }: { artifact: WhiteboardArtifact }): ReactEleme
       <p className="break-all font-mono text-[11.5px] text-ink-soft">
         {provenance?.kind === "generated"
           ? t("artifacts.generated", { producer: provenance.producer })
-          : t("artifacts.repo", { branch: artifact.sourceBranch ?? "—", commit: (artifact.sourceCommitSha ?? "").slice(0, 8) || "—" })}
+          : t("artifacts.repo", { branch: artifact.sourceBranch ?? "-", commit: (artifact.sourceCommitSha ?? "").slice(0, 8) || "-" })}
         {" · "}
         {artifact.sourceRelPath}
       </p>

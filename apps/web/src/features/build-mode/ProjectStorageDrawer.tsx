@@ -1,13 +1,15 @@
 /**
- * Project Storage shelf: pods whose last desk was removed. Nothing is ever cascade-deleted — seats,
- * chat, quests, and artifacts wait here until the project is restored onto a desk.
+ * Project Storage shelf: pods whose last anchor (coding desk or Project Carpet) was removed. Nothing is
+ * ever cascade-deleted: seats, chat, quests, and artifacts wait here until the project is restored
+ * onto a free anchor.
  */
-import type { ObjectId, ProjectPod } from "@agc/shared-types";
+import type { ObjectId, ProjectPod } from "@acr/shared-types";
 import { Archive, Hammer, HeartHandshake, Undo2 } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { isProjectAnchorKind } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton, GuildDrawer, GuildSelect, PodShapeGlyph, pushToast } from "../../ui";
 import { useFormatters } from "../shared/format";
@@ -26,7 +28,7 @@ function StoredProjectCard({ pod, freeDeskIds }: { pod: ProjectPod; freeDeskIds:
 
   const deskLabel = (id: ObjectId): string => {
     const desk = objects?.find((object) => object.id === id);
-    const label = typeof desk?.metadata.label === "string" ? desk.metadata.label : t("campus.station.coding_desk");
+    const label = typeof desk?.metadata.label === "string" ? desk.metadata.label : t(`campus.station.${desk?.kind ?? "coding_desk"}`);
     return desk ? `${label} (${desk.gx}, ${desk.gz})` : id;
   };
 
@@ -96,7 +98,7 @@ export function ProjectStorageDrawer(): ReactElement {
   const orphaned = useGuildStore((state) => state.orphanedProjects);
   const objects = useGuildStore((state) => state.snapshot?.objects);
   const freeDeskIds = useMemo(
-    () => (objects ?? []).filter((object) => object.kind === "coding_desk" && object.projectId === null).map((object) => object.id),
+    () => (objects ?? []).filter((object) => isProjectAnchorKind(object.kind) && object.projectId === null).map((object) => object.id),
     [objects],
   );
 

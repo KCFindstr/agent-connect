@@ -1,4 +1,4 @@
-import type { SeatId, StationKind } from "@agc/shared-types";
+import type { SeatId, StationKind } from "@acr/shared-types";
 import type { LucideIcon } from "lucide-react";
 import { Bell, BookOpen, ClipboardList, Code, Globe, Palette, Sparkles } from "lucide-react";
 import type { ReactElement } from "react";
@@ -15,6 +15,7 @@ const STATION_ICON: Readonly<Record<StationKind, LucideIcon>> = {
   guild_whiteboard: ClipboardList,
   quest_bell: Bell,
   decor: Sparkles,
+  rug_pod: Sparkles,
 };
 
 export interface OverlaySpeechBubbleProps {

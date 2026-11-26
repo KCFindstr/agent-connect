@@ -1,5 +1,5 @@
 /** Pocket Companion chat target, shared by the Squad, Campus, and Chat tabs. */
-import type { ProjectId, SeatId } from "@agc/shared-types";
+import type { ProjectId, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import { childThreadKey, podThreadKey, seatThreadKey } from "../../services";

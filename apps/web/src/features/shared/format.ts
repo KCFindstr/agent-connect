@@ -22,9 +22,9 @@ export function formatCompact(locale: Locale, value: number): string {
 
 /** Relative time phrase ("3m ago" / "in 2h") using the i18n `time.*` keys. */
 export function formatRelative(t: TranslateFn, iso: string | null, now: number = Date.now()): string {
-  if (!iso) return "—";
+  if (!iso) return "-";
   const delta = Date.parse(iso) - now;
-  if (Number.isNaN(delta)) return "—";
+  if (Number.isNaN(delta)) return "-";
   const abs = Math.abs(delta);
   if (abs < MINUTE) return t("time.justNow");
   const future = delta > 0;
@@ -60,7 +60,7 @@ export function formatBytes(locale: Locale, bytes: number): string {
 
 /** Estimated USD (sub-dollar amounts keep a third decimal); `—` when unpriced. */
 export function formatUsd(locale: string, value: number | null): string {
-  if (value === null) return "—";
+  if (value === null) return "-";
   return new Intl.NumberFormat(locale, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: value < 1 ? 3 : 2 }).format(value);
 }
 

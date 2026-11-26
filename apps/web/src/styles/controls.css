@@ -26,7 +26,7 @@
     font-family: var(--font-display);
     font-size: var(--btn-font);
     font-weight: 800;
-    line-height: 1;
+    line-height: 1.1;
     letter-spacing: 0.02em;
     white-space: nowrap;
     cursor: pointer;
@@ -123,6 +123,8 @@
 
   .pcr-btn-icon {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex: none;
   }
   .pcr-btn-icon > svg {
@@ -131,37 +133,115 @@
     filter: drop-shadow(0 1px 0 var(--tone-outline));
   }
 
+  /* ── HUD toolbar button: flat parchment orb, single gold border, no lip or sheen ── */
+  .pcr-hud-btn {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1.5px solid var(--color-gold);
+    background: color-mix(in srgb, var(--color-parchment-elevated) 92%, transparent);
+    backdrop-filter: blur(10px) saturate(1.15);
+    -webkit-backdrop-filter: blur(10px) saturate(1.15);
+    color: var(--color-ink-soft);
+    line-height: 0;
+    cursor: pointer;
+    box-shadow: 0 6px 14px -8px var(--pcr-panel-shadow);
+    transition:
+      transform 160ms var(--ease-pcr-out),
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease;
+  }
+  .pcr-hud-btn > svg {
+    display: block;
+    flex: none;
+  }
+  .pcr-hud-btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+    border-color: var(--color-gold-deep);
+    background: color-mix(in srgb, var(--color-amber-hi) 16%, var(--color-parchment-elevated));
+    color: var(--color-ink);
+  }
+  .pcr-hud-btn:active:not(:disabled) {
+    transform: none;
+  }
+  .pcr-hud-btn:focus-visible {
+    outline: 2.5px solid var(--color-sky);
+    outline-offset: 2px;
+  }
+  .pcr-hud-btn[aria-pressed="true"],
+  .pcr-hud-btn[aria-expanded="true"] {
+    border-color: var(--color-gold-deep);
+    background: color-mix(in srgb, var(--color-amber-hi) 42%, var(--color-parchment-elevated));
+    color: var(--color-ink);
+  }
+  .pcr-hud-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+  .pcr-hud-btn-badge {
+    position: absolute;
+    top: -5px;
+    right: -5px;
+    pointer-events: none;
+  }
+  .pcr-hud-btn-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--color-mint);
+    box-shadow: 0 0 0 1.5px var(--color-parchment-elevated);
+    pointer-events: none;
+  }
+
   /* ── GuildBadge & mode chips ────────────────────────────────── */
   .pcr-badge {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 0.35em;
-    height: 24px;
-    padding-inline: 10px;
+    min-height: 24px;
+    padding: 4px 10px;
     border-radius: 999px;
     border: 1.5px solid transparent;
     font-family: var(--font-display);
     font-size: 12px;
     font-weight: 800;
-    line-height: 1;
+    line-height: 1.15;
     letter-spacing: 0.02em;
     white-space: nowrap;
     vertical-align: middle;
   }
   .pcr-badge--sm {
-    height: 20px;
-    padding-inline: 7px;
+    min-height: 20px;
+    padding: 3px 8px;
     font-size: 11px;
   }
   .pcr-badge--lg {
-    height: 30px;
-    padding-inline: 13px;
+    min-height: 30px;
+    padding: 5px 13px;
     font-size: 13.5px;
   }
   .pcr-badge--soft {
     background: color-mix(in srgb, var(--tone) 17%, var(--color-parchment-elevated));
     border-color: color-mix(in srgb, var(--tone) 55%, var(--color-parchment-elevated));
     color: color-mix(in srgb, var(--tone-deep) 68%, var(--color-ink));
+    text-shadow: none;
+  }
+  .pcr-badge--soft.pcr-tone-gold {
+    background: color-mix(in srgb, var(--color-amber-hi) 42%, var(--color-parchment-elevated));
+    border-color: var(--color-gold);
+    color: #3d281a;
+    text-shadow: none;
   }
   .pcr-badge--solid {
     background: linear-gradient(180deg, var(--tone-hi), var(--tone) 60%, var(--tone-deep));
@@ -170,10 +250,19 @@
       inset 0 1.5px 0 rgb(255 255 255 / 0.5),
       0 1.5px 0 rgb(74 53 40 / 0.3);
   }
+  .pcr-badge--solid.pcr-tone-gold {
+    color: #3d281a;
+    text-shadow: none;
+  }
   .pcr-badge--outline {
     background: transparent;
     border-color: var(--tone);
     color: color-mix(in srgb, var(--tone-deep) 72%, var(--color-ink));
+    text-shadow: none;
+  }
+  .pcr-badge--outline.pcr-tone-gold {
+    color: #3d281a;
+    text-shadow: none;
   }
 
   .pcr-count-bubble {
@@ -246,13 +335,14 @@
     align-items: center;
     justify-content: center;
     gap: 6px;
-    height: 32px;
-    padding-inline: 14px;
+    min-height: 36px;
+    padding: 6px 14px;
     border-radius: 999px;
     color: var(--color-ink-soft);
     font-family: var(--font-display);
     font-size: 13px;
     font-weight: 800;
+    line-height: 1.2;
     white-space: nowrap;
     cursor: pointer;
     transition:
@@ -273,6 +363,14 @@
       0 2px 0 var(--tone-deep),
       0 4px 8px -2px rgb(74 53 40 / 0.35);
   }
+  .pcr-tab[aria-selected="true"] .pcr-pod-name {
+    color: inherit;
+  }
+  .pcr-tabs.pcr-tone-gold .pcr-tab[aria-selected="true"],
+  .pcr-tabs.pcr-tone-gold .pcr-tab[aria-selected="true"] .pcr-pod-name {
+    color: #3d281a;
+    text-shadow: none;
+  }
   .pcr-tab:disabled {
     cursor: not-allowed;
     opacity: 0.45;
@@ -291,7 +389,8 @@
     box-shadow: 0 1px 0 rgb(255 255 255 / 0.6);
   }
   .pcr-tabs--ribbon .pcr-tab {
-    height: 36px;
+    min-height: 38px;
+    padding: 6px 14px;
     border-radius: 14px 14px 0 0;
   }
   .pcr-tabs--ribbon .pcr-tab[aria-selected="true"] {
@@ -306,9 +405,23 @@
     gap: 4px;
   }
   .pcr-tabs--wrap .pcr-tab {
-    height: 30px;
-    padding-inline: 10px;
+    min-height: 32px;
+    padding: 5px 10px;
     font-size: 12px;
+    border-radius: 10px 10px 0 0;
+  }
+  .pcr-tabs--dense {
+    gap: 2px;
+    padding-inline: 6px;
+  }
+  .pcr-tabs--dense .pcr-tab {
+    gap: 4px;
+    min-height: 30px;
+    padding: 4px 9px;
+    font-size: 12px;
+    line-height: 1;
+  }
+  .pcr-tabs--ribbon.pcr-tabs--dense .pcr-tab {
     border-radius: 10px 10px 0 0;
   }
 
@@ -370,6 +483,7 @@
   .pcr-select-wrap {
     position: relative;
     display: inline-flex;
+    align-items: center;
     min-width: 0;
   }
   .pcr-select {
@@ -388,6 +502,8 @@
     font-family: var(--font-display);
     font-size: 14px;
     font-weight: 700;
+    line-height: 36px;
+    vertical-align: middle;
     cursor: pointer;
     box-shadow:
       inset 0 1px 0 #ffffff,
@@ -396,9 +512,10 @@
   }
   .pcr-select--sm {
     height: 32px;
-    padding-left: 10px;
+    padding: 0 34px 0 10px;
     border-radius: 11px;
     font-size: 13px;
+    line-height: 28px;
   }
   .pcr-select:hover:not(:disabled) {
     border-color: var(--color-gold-deep);
@@ -503,6 +620,21 @@
     .pcr-select::picker(select) {
       appearance: base-select;
     }
+    .pcr-select {
+      display: inline-flex;
+      align-items: center;
+      padding-block: 0;
+      line-height: 1.2;
+    }
+    .pcr-select selectedcontent {
+      display: inline-flex;
+      align-items: center;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      line-height: 1.2;
+    }
     .pcr-select::picker-icon {
       display: none;
     }
@@ -517,6 +649,7 @@
     .pcr-select option {
       padding: 7px 10px;
       border-radius: 10px;
+      line-height: 1.35;
     }
     .pcr-select option:hover,
     .pcr-select option:focus-visible {

@@ -1,5 +1,5 @@
-/** Pure derivation of DOM overlay items (nameplates, bubbles, seals, arrows, badges) from the scene. */
-import type { DerivedAnimationState } from "@agc/shared-types";
+/** Pure derivation of DOM overlay items (nameplates, bubbles, seals, arrows, badges, carpet tag) from the scene. */
+import type { DerivedAnimationState, ProjectId } from "@acr/shared-types";
 
 import { monogramOf } from "../ui";
 import { MAX_VISIBLE_SUBAGENTS } from "./constants";
@@ -8,6 +8,7 @@ import type {
   CampusSceneState,
   MentionSpotlightTarget,
   OverlayStateTone,
+  ProjectTagOverlayItem,
   ProjectedOverlayItem,
 } from "./types";
 
@@ -22,10 +23,34 @@ export function overlayKey(kind: ProjectedOverlayItem["kind"], id: string): stri
   return `${kind}:${id}`;
 }
 
+/** Floating tag of the hovered Project Carpet: live seat / approval counts plus the host's git branch. */
+function projectTagItem(index: SceneIndex, projectId: ProjectId): ProjectTagOverlayItem | null {
+  const pod = index.podsById.get(projectId);
+  if (!pod) return null;
+  const seats = index.seats.filter((seat) => seat.projectId === projectId);
+  const pendingApprovalCount = seats.reduce(
+    (sum, seat) =>
+      sum + (index.runtimesBySeat.get(seat.seatId)?.pendingApprovals.filter((approval) => approval.state === "pending").length ?? 0),
+    0,
+  );
+  return {
+    kind: "project_tag",
+    key: overlayKey("project_tag", projectId),
+    projectId,
+    name: pod.name,
+    shapeGlyph: pod.shapeGlyph,
+    accentColor: pod.accentColor,
+    gitBranch: index.snapshot?.projectWorkspaces?.find((workspace) => workspace.projectId === projectId)?.gitBranch ?? null,
+    activeSeatCount: seats.length,
+    pendingApprovalCount,
+  };
+}
+
 export function buildOverlayItems(
   index: SceneIndex,
   scene: CampusSceneState,
   mention: MentionSpotlightTarget | null,
+  hoveredPodId: ProjectId | null,
 ): ProjectedOverlayItem[] {
   const items: ProjectedOverlayItem[] = [];
   const { selection, activityHints } = scene;
@@ -97,5 +122,8 @@ export function buildOverlayItems(
       family: mentioned.canonicalModelFamily || mentioned.modelSlug,
     });
   }
+
+  const tag = hoveredPodId ? projectTagItem(index, hoveredPodId) : null;
+  if (tag) items.push(tag);
   return items;
 }

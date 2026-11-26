@@ -18,14 +18,21 @@ import type { GuildDataState, GuildStore } from "./guild/types";
 export const INITIAL_GUILD_DATA: GuildDataState = {
   hydration: "idle",
   transportMode: "demo",
+  sessionGen: 0,
+  confirmedEpoch: null,
   capabilities: NO_TRANSPORT_CAPABILITIES,
   connectionState: "reconnecting",
   snapshot: null,
   chatByThread: {},
   whiteboardsByProject: {},
   ledgers: null,
+  localRewardEvents: [],
   commandCatalogsBySeat: {},
   settings: null,
+  confirmedSettings: null,
+  remoteApprovalPolicy: null,
+  requireStepUpForHighRisk: null,
+  companionPodFields: {},
   companionDevices: [],
   standingGrants: [],
   orphanedProjects: [],
@@ -37,6 +44,8 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   terminalLeases: {},
   buildHistory: [],
   redoStack: [],
+  savingProjectCounts: {},
+  pendingFoundedPod: null,
 };
 
 export const useGuildStore = create<GuildStore>()((set, get) => ({

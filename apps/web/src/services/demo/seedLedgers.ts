@@ -1,6 +1,8 @@
 /** The four strictly separated ledgers + Ledger-4a reward history + Companion devices & grants. */
-import type { DeviceGrant, HarnessKind, RewardEvent, SeatId, SnackType, StandingGrant, UsageSample } from "@agc/shared-types";
+import type { DeviceGrant, HarnessKind, RewardEvent, SeatId, SnackType, StandingGrant, UsageSample } from "@acr/shared-types";
 
+import type { Locale } from "../../i18n";
+import { translate } from "../../i18n";
 import type { FourLedgersSnapshot } from "../types";
 import {
   DAY_MS,
@@ -10,8 +12,8 @@ import {
   MINUTE_MS,
   POD_CORE,
   SEAT_CLAUDE,
+  SEAT_GEMINI,
   SEAT_GPT,
-  SEAT_HAGEMI,
   isoAgo,
   isoIn,
 } from "./constants";
@@ -60,10 +62,10 @@ export function seedLedgers(): FourLedgersSnapshot {
       usage("u1", SEAT_CLAUDE, "claude_code", "claude-opus-5-5", [18_420, 3_910, 142_000, 9_800], 0.94, 6 * MINUTE_MS),
       usage("u2", SEAT_GPT, "codex", "gpt-5.5-codex", [24_100, 2_250, 88_400, 0], 0.41, 4 * MINUTE_MS),
       usage("u3", SEAT_GPT, "codex", "gpt-5.5-codex", [6_300, 940, 12_000, 0], 0.09, 3 * MINUTE_MS, "codex-child-1"),
-      usage("u4", SEAT_HAGEMI, "acp", "gemini-3-pro", [31_800, 5_420, 0, 0], null, 1 * MINUTE_MS),
+      usage("u4", SEAT_GEMINI, "acp", "gemini-3-pro", [31_800, 5_420, 0, 0], null, 1 * MINUTE_MS),
     ],
     sessionContexts: [
-      { seatId: SEAT_HAGEMI, harnessSessionId: `sess-${SEAT_HAGEMI}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 412_000, contextWindowLimit: 1_000_000, fillRatio: 0.412, updatedAt: isoAgo(MINUTE_MS) },
+      { seatId: SEAT_GEMINI, harnessSessionId: `sess-${SEAT_GEMINI}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 412_000, contextWindowLimit: 1_000_000, fillRatio: 0.412, updatedAt: isoAgo(MINUTE_MS) },
       { seatId: SEAT_CLAUDE, harnessSessionId: `sess-${SEAT_CLAUDE}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 171_000, contextWindowLimit: 200_000, fillRatio: 0.855, updatedAt: isoAgo(MINUTE_MS) },
       { seatId: SEAT_GPT, harnessSessionId: `sess-${SEAT_GPT}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 96_000, contextWindowLimit: 272_000, fillRatio: 0.353, updatedAt: isoAgo(2 * MINUTE_MS) },
     ],
@@ -79,24 +81,24 @@ function reward(id: string, seatId: SeatId, family: string, harness: HarnessKind
   return { rewardId: id, harness, modelSlug, canonicalModelFamily: family, seatId, amount, snackType, rating, note, createdAt: isoAgo(agoMs) };
 }
 
-export function seedRewardEvents(): RewardEvent[] {
+export function seedRewardEvents(locale: Locale = "en"): RewardEvent[] {
   return [
-    reward("rw-3", SEAT_HAGEMI, "gemini", "acp", "gemini-3-pro", 50, "mana_parfait", 5, "Gorgeous ribbon headers!", 2 * HOUR_MS),
-    reward("rw-2", SEAT_CLAUDE, "claude", "claude_code", "claude-opus-5-5", 100, "mvp_crown", 5, "Caught the P0 approval race.", 5 * HOUR_MS),
-    reward("rw-1", SEAT_GPT, "gpt", "codex", "gpt-5.5-codex", 10, "honey_scone", 4, "Fast fixture triage.", DAY_MS),
+    reward("rw-3", SEAT_GEMINI, "gemini", "acp", "gemini-3-pro", 50, "mana_parfait", 5, translate(locale, "demo.reward.note3"), 2 * HOUR_MS),
+    reward("rw-2", SEAT_CLAUDE, "claude", "claude_code", "claude-opus-5-5", 100, "mvp_crown", 5, translate(locale, "demo.reward.note2"), 5 * HOUR_MS),
+    reward("rw-1", SEAT_GPT, "gpt", "codex", "gpt-5.5-codex", 10, "honey_scone", 4, translate(locale, "demo.reward.note1"), DAY_MS),
   ];
 }
 
-export function seedDevices(): DeviceGrant[] {
+export function seedDevices(locale: Locale = "en"): DeviceGrant[] {
   return [
-    { deviceId: "dev-iphone", label: "Guild Master's iPhone", scopes: ["companion:read", "companion:write"], hasWebauthnCredential: true, createdAt: isoAgo(12 * DAY_MS), lastSeenAt: isoAgo(8 * MINUTE_MS), revokedAt: null },
-    { deviceId: "dev-ipad", label: "Studio iPad", scopes: ["companion:read"], hasWebauthnCredential: false, createdAt: isoAgo(30 * DAY_MS), lastSeenAt: isoAgo(4 * DAY_MS), revokedAt: null },
+    { deviceId: "dev-iphone", label: translate(locale, "demo.device.iphone"), scopes: ["companion:read", "companion:write"], hasWebauthnCredential: true, createdAt: isoAgo(12 * DAY_MS), lastSeenAt: isoAgo(8 * MINUTE_MS), revokedAt: null },
+    { deviceId: "dev-ipad", label: translate(locale, "demo.device.ipad"), scopes: ["companion:read"], hasWebauthnCredential: false, createdAt: isoAgo(30 * DAY_MS), lastSeenAt: isoAgo(4 * DAY_MS), revokedAt: null },
   ];
 }
 
 export function seedStandingGrants(): StandingGrant[] {
   return [
-    { grantId: "grant-typecheck", projectId: POD_CORE, seatId: SEAT_GPT, canonicalWorkspacePath: DEMO_REPO_PATH, commandPattern: "pnpm --filter @agc/web typecheck", worktreeScoped: true, createdAt: isoAgo(DAY_MS), expiresAt: isoIn(6 * DAY_MS), revokedAt: null },
+    { grantId: "grant-typecheck", projectId: POD_CORE, seatId: SEAT_GPT, canonicalWorkspacePath: DEMO_REPO_PATH, commandPattern: "pnpm --filter @acr/web typecheck", worktreeScoped: true, createdAt: isoAgo(DAY_MS), expiresAt: isoIn(6 * DAY_MS), revokedAt: null },
     { grantId: "grant-cargo-check", projectId: POD_CORE, seatId: null, canonicalWorkspacePath: DEMO_REPO_PATH, commandPattern: "cargo check --workspace", worktreeScoped: true, createdAt: isoAgo(3 * DAY_MS), expiresAt: isoIn(4 * DAY_MS), revokedAt: null },
   ];
 }

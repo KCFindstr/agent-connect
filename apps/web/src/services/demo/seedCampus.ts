@@ -1,20 +1,29 @@
-/** Starter sunlit Guildhouse: 12×10 honey-oak hall + cream-stone terrace, two Project Pods, four seats. */
-import type { ProjectPod, SeatInstance, StationKind, TownObject, TownTile } from "@agc/shared-types";
+/**
+ * Starter sunlit Guildhouse: 12×10 honey-oak hall + cream-stone terrace, two Project Pods (each on its
+ * own Project Carpet), four seats. Stations face all four axial directions (`0=SE, 1=SW, 2=NW, 3=NE`)
+ * with no shared cells: the camera sees Gemini, Claude and the Archivist front-3/4 behind NW / NE
+ * desks and GPT back-3/4 at an SE desk.
+ */
+import type { AxialRotation, ProjectPod, SeatInstance, StationKind, TownObject, TownTile } from "@acr/shared-types";
 
+import type { Locale } from "../../i18n";
+import { translate } from "../../i18n";
 import {
   DAY_MS,
   DEMO_REPO_PATH,
   OBJ_DESK_CLAUDE,
+  OBJ_DESK_GEMINI,
   OBJ_DESK_GPT,
-  OBJ_DESK_HAGEMI,
   OBJ_RESEARCH_NOOK,
+  OBJ_RUG_ART,
+  OBJ_RUG_CORE,
   OBJ_WHITEBOARD_CORE,
   POD_ART,
   POD_CORE,
   SEAT_ARCHIVIST,
   SEAT_CLAUDE,
+  SEAT_GEMINI,
   SEAT_GPT,
-  SEAT_HAGEMI,
   isoAgo,
 } from "./constants";
 
@@ -39,34 +48,46 @@ function obj(
   gz: number,
   projectId: string | null,
   label: string,
+  rot: AxialRotation = 0,
 ): TownObject {
-  return { id, kind, assetId, gx, gz, rot: 0, projectId, metadata: { label } };
+  return { id, kind, assetId, gx, gz, rot, projectId, metadata: { label } };
 }
 
-export function seedObjects(): TownObject[] {
+/** A Project Carpet anchoring a pod; `w × h` is its rot-0 grid footprint. */
+function rug(id: string, gx: number, gz: number, w: number, h: number, projectId: string, label: string): TownObject {
+  return { ...obj(id, "rug_pod", "rug_pod", gx, gz, projectId, label), metadata: { label, w, h } };
+}
+
+export function seedObjects(locale: Locale = "en"): TownObject[] {
+  const t = (key: Parameters<typeof translate>[1]) => translate(locale, key);
   return [
-    obj(OBJ_DESK_HAGEMI, "coding_desk", "coding_desk", 1, 1, POD_CORE, "Hagemi's Coding Desk"),
-    obj(OBJ_DESK_CLAUDE, "coding_desk", "coding_desk", 4, 1, POD_CORE, "Claude's Coding Desk"),
-    obj(OBJ_DESK_GPT, "coding_desk", "coding_desk", 1, 4, POD_CORE, "GPT's Coding Desk"),
-    obj(OBJ_WHITEBOARD_CORE, "guild_whiteboard", "whiteboard", 4, 4, POD_CORE, "Guild Whiteboard"),
-    obj("obj-browser-bay", "browser_bay", "browser_bay", 5, 6, POD_CORE, "Browser / CUA Bay"),
-    obj("obj-quest-bell", "quest_bell", "quest_bell", 0, 6, POD_CORE, "Quest Bell"),
-    obj("obj-drawing-corner", "drawing_corner", "drawing_corner", 9, 1, POD_ART, "Drawing Corner"),
-    obj(OBJ_RESEARCH_NOOK, "research_nook", "research_nook", 8, 4, POD_ART, "Research Nook"),
-    obj("obj-plant-hall", "decor", "prop_plant", 0, 0, null, "Potted Fern"),
-    obj("obj-plant-window", "decor", "prop_plant", 7, 0, null, "Sunny Monstera"),
-    obj("obj-lantern-east", "decor", "prop_lantern", 11, 0, null, "Paper Lantern"),
-    obj("obj-tea-table", "decor", "prop_cafe", 7, 8, null, "Tea Table"),
-    obj("obj-lantern-terrace", "decor", "prop_lantern", 0, 9, null, "Terrace Lantern"),
-    obj("obj-plant-terrace", "decor", "prop_plant", 11, 9, null, "Terrace Olive"),
+    // Core carpet [1, 6) × [1, 7). Cells: Gemini (2,2)+(1,2), Claude (5,2)+(5,1), GPT (1,5)+(2,5),
+    // whiteboard (4,4), browser bay (4,5)+(4,6), quest bell (0,6).
+    rug(OBJ_RUG_CORE, 1, 1, 5, 6, POD_CORE, t("demo.obj.rugCore")),
+    // Art & Research carpet [8, 11) × [1, 5). Cells: drawing corner (9,1), research nook (9,4)+(8,4).
+    rug(OBJ_RUG_ART, 8, 1, 3, 4, POD_ART, t("demo.obj.rugArt")),
+    obj(OBJ_DESK_GEMINI, "coding_desk", "coding_desk", 2, 2, POD_CORE, t("demo.obj.deskGemini"), 2),
+    obj(OBJ_DESK_CLAUDE, "coding_desk", "coding_desk", 5, 2, POD_CORE, t("demo.obj.deskClaude"), 3),
+    obj(OBJ_DESK_GPT, "coding_desk", "coding_desk", 1, 5, POD_CORE, t("demo.obj.deskGpt"), 0),
+    obj(OBJ_WHITEBOARD_CORE, "guild_whiteboard", "whiteboard", 4, 4, POD_CORE, t("demo.obj.whiteboardCore"), 0),
+    obj("obj-browser-bay", "browser_bay", "browser_bay", 4, 5, POD_CORE, t("demo.obj.browserBay"), 1),
+    obj("obj-quest-bell", "quest_bell", "quest_bell", 0, 6, POD_CORE, t("demo.obj.questBell"), 0),
+    obj("obj-drawing-corner", "drawing_corner", "drawing_corner", 9, 1, POD_ART, t("demo.obj.drawingCorner"), 2),
+    obj(OBJ_RESEARCH_NOOK, "research_nook", "research_nook", 9, 4, POD_ART, t("demo.obj.researchNook"), 2),
+    obj("obj-plant-hall", "decor", "prop_plant", 0, 0, null, t("demo.obj.plantHall")),
+    obj("obj-plant-window", "decor", "prop_plant", 7, 0, null, t("demo.obj.plantWindow")),
+    obj("obj-lantern-east", "decor", "prop_lantern", 11, 0, null, t("demo.obj.lanternEast")),
+    obj("obj-tea-table", "decor", "prop_cafe", 7, 8, null, t("demo.obj.teaTable")),
+    obj("obj-lantern-terrace", "decor", "prop_lantern", 0, 9, null, t("demo.obj.lanternTerrace")),
+    obj("obj-plant-terrace", "decor", "prop_plant", 11, 9, null, t("demo.obj.plantTerrace")),
   ];
 }
 
-export function seedProjects(): ProjectPod[] {
+export function seedProjects(locale: Locale = "en"): ProjectPod[] {
   return [
     {
       id: POD_CORE,
-      name: "Agent Connect · Core",
+      name: translate(locale, "demo.pod.core"),
       repoPath: DEMO_REPO_PATH,
       repoTrustHash: "trust-7f3a9c",
       accentColor: "#8B74F5",
@@ -78,10 +99,13 @@ export function seedProjects(): ProjectPod[] {
       policyRevision: 4,
       orphanedAt: null,
       createdAt: isoAgo(9 * DAY_MS),
+      maxTurnsPerHour: 12,
+      maxTokensPerHour: 200_000,
+      maxSpendUsdPerDay: 5,
     },
     {
       id: POD_ART,
-      name: "Guild Art & Research",
+      name: translate(locale, "demo.pod.art"),
       repoPath: "D:/Guild/art-and-research",
       repoTrustHash: null,
       accentColor: "#45C48A",
@@ -93,24 +117,27 @@ export function seedProjects(): ProjectPod[] {
       policyRevision: 1,
       orphanedAt: null,
       createdAt: isoAgo(3 * DAY_MS),
+      maxTurnsPerHour: null,
+      maxTokensPerHour: null,
+      maxSpendUsdPerDay: null,
     },
   ];
 }
 
-export function seedSeats(): SeatInstance[] {
+export function seedSeats(locale: Locale = "en"): SeatInstance[] {
   return [
     {
-      seatId: SEAT_HAGEMI,
+      seatId: SEAT_GEMINI,
       projectId: POD_CORE,
-      presetId: "preset-gemini-hagemi",
-      displayName: "Hagemi",
+      presetId: "preset-gemini",
+      displayName: "Gemini",
       harness: "acp",
       canonicalModelFamily: "gemini",
       modelSlug: "gemini-3-pro",
       seatRole: "lead",
       lifecycleState: "active",
       roleMonogram: "UI",
-      seatObjectId: OBJ_DESK_HAGEMI,
+      seatObjectId: OBJ_DESK_GEMINI,
       approvalMode: "auto_workspace",
       autonomyMode: "living",
       trustProfile: "user_trusted",
@@ -157,7 +184,7 @@ export function seedSeats(): SeatInstance[] {
       seatId: SEAT_ARCHIVIST,
       projectId: POD_ART,
       presetId: "preset-claude-archivist",
-      displayName: "Archivist",
+      displayName: translate(locale, "demo.seat.archivist"),
       harness: "claude_code",
       canonicalModelFamily: "claude",
       modelSlug: "claude-sonnet-5-5",

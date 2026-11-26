@@ -2,7 +2,7 @@
  * Service-layer contracts for the unified daemon client.
  *
  * Every wire DTO (domain, runtime, command, whiteboard, ledger, policy, IPC, Companion HTTP) comes
- * from `@agc/shared-types`; this module only adds client-side view models (chat timeline, push
+ * from `@acr/shared-types`; this module only adds client-side view models (chat timeline, push
  * events) and the `DaemonClient` interface. Wire types are re-exported for ergonomic app imports.
  */
 import type {
@@ -34,6 +34,7 @@ import type {
   OperationAdmissionRequest,
   ProjectId,
   ProjectPod,
+  RemoteApprovalPolicy,
   RewardEvent,
   SeatId,
   SeatInstance,
@@ -42,10 +43,11 @@ import type {
   SetSeatPausedRequest,
   StandingGrant,
   TauriIpcContract,
+  UpdateProjectRequest,
   WhiteboardPost,
   WhiteboardSnapshot,
   WhiteboardTask,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 import type { SeatActivityHint } from "../campus/types";
 
@@ -57,7 +59,7 @@ export type {
   FourLedgersSnapshot,
   GuildSettings,
   WhiteboardSnapshot,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 export type TransportMode = "tauri" | "companion" | "demo";
 /**
@@ -85,7 +87,7 @@ export interface TransportCapabilities {
   companionAdmin: boolean;
   /** Paired-device revocation through daemon authority. */
   deviceRevocation: boolean;
-  /** Push events (Tauri `agc://event` / Companion WS) instead of polling alone. */
+  /** Push events (Tauri `acr://event` / Companion WS) instead of polling alone. */
   liveEvents: boolean;
   /** Typed `/command` argument completion. */
   commandCompletion: boolean;
@@ -93,6 +95,10 @@ export interface TransportCapabilities {
   buildEdit: boolean;
   /** Pod collaboration mode / multi-seat settings. */
   podSettings: boolean;
+  /** Project identity & budget caps through `updateProject` (`update_project` / `POST /projects/:projectId`). */
+  projectEdit: boolean;
+  /** Re-binding a project's host repository folder (desktop authority only, never Remote Companion: P1-13). */
+  projectRepoPathEdit: boolean;
   /**
    * `full`: the snapshot carries all five runtime axes. `summary`: the transport only sends a scoped
    * summary, so transport / binding / operation are unknown and must render as such.
@@ -143,7 +149,7 @@ export interface SeatRelocationRequest {
 export type ChatThreadKey = string;
 
 export type ChatAuthorKind = "human" | "agent" | "system";
-export type ChatDeliveryState = "sending" | "queued" | "delivered" | "failed";
+export type ChatDeliveryState = "sending" | "queued" | "delivered" | "failed" | "unknown";
 export type ToolCallStatus = "running" | "succeeded" | "failed";
 export type ChatTone = "info" | "success" | "warning" | "danger";
 
@@ -204,16 +210,34 @@ export type ChatEntry =
 
 export type ChatThreads = Record<ChatThreadKey, ChatEntry[]>;
 
+/** Per-project field availability from Companion payloads (distinguishes legacy omissions from explicit values). */
+export interface CompanionPodFieldState {
+  allowMultipleSeatsKnown: boolean;
+  rugBoundsState: "present" | "none" | "unknown";
+}
+
+/** Authoritative remote approval policy metadata emitted atomically alongside an accepted Companion snapshot. */
+export interface SnapshotRemotePolicy {
+  remoteApprovalPolicy: RemoteApprovalPolicy | null;
+  requireStepUpForHighRisk: boolean | null;
+}
+
 // ── Push events from a transport into the store ─────────────────────────────
 
 export type DaemonClientEvent =
-  | { kind: "snapshot"; snapshot: CampusSnapshot }
+  | {
+      kind: "snapshot";
+      snapshot: CampusSnapshot;
+      remotePolicy?: SnapshotRemotePolicy;
+      companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>>;
+    }
+  | { kind: "scope_reset"; credentialChanged?: boolean }
   /** The daemon signalled a change; the store should re-fetch the snapshot. */
   | { kind: "snapshot_stale" }
   | { kind: "connection"; state: ConnectionState }
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
-  | { kind: "whiteboard"; snapshot: WhiteboardSnapshot }
-  | { kind: "ledgers"; ledgers: FourLedgersSnapshot }
+  | { kind: "whiteboard"; snapshot: WhiteboardSnapshot; dispatchGen?: number }
+  | { kind: "ledgers"; ledgers: FourLedgersSnapshot; dispatchGen?: number }
   | { kind: "activity"; seatId: SeatId; hint: SeatActivityHint | null }
   | { kind: "agent_exchange"; fromSeatId: SeatId; toSeatId: SeatId }
   | { kind: "chime"; chime: "approval" | "complete" | "mention" };
@@ -240,6 +264,11 @@ export interface DaemonClient {
   interruptTurn(payload: InterruptTurnPayload): Promise<InterruptTurnResponse>;
   setPodCollaborationMode(projectId: ProjectId, mode: CollaborationMode): Promise<void>;
   setPodAllowMultipleSeats(projectId: ProjectId, allow: boolean): Promise<void>;
+  /**
+   * Patch a project's identity / budget caps. Omitted keys stay unchanged; an explicit `null` clears a
+   * nullable field (`repoPath`, `max*`), mirroring the daemon's `Option<Option<T>>` semantics.
+   */
+  updateProject(request: UpdateProjectRequest): Promise<ProjectPod>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
   postWhiteboardMessage(args: PostWhiteboardMessageArgs): Promise<WhiteboardPost>;
   createWhiteboardTask(args: CreateWhiteboardTaskArgs): Promise<WhiteboardTask>;

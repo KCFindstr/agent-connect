@@ -1,4 +1,4 @@
-import type { ClientRequestId } from "@agc/shared-types";
+import type { ClientRequestId } from "@acr/shared-types";
 
 let fallbackSequence = 0;
 

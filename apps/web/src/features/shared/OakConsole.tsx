@@ -1,9 +1,10 @@
 /**
  * Warm dark-oak console block for commands, tool I/O, payloads, and terminal leases. String content
  * renders through `BidiSafeText` (bidi controls become visible `[RLO]` markers) in a fixed LTR,
- * bidi-isolated frame, so a command can never display in a different order than its bytes.
+ * bidi-isolated frame, so a command can never display in a different order than its bytes. Review
+ * surfaces pass `scrollRef` / `onScroll` to measure overflow and track the end-of-content position.
  */
-import type { ReactElement, ReactNode } from "react";
+import type { ReactElement, ReactNode, Ref, UIEventHandler } from "react";
 
 import { cx } from "../../ui";
 import { bidiSafeNode } from "./bidiSafe";
@@ -14,9 +15,12 @@ export interface OakConsoleProps {
   wrap?: boolean;
   label?: ReactNode;
   className?: string;
+  /** The scrolling `<pre>` (overflow measurement). */
+  scrollRef?: Ref<HTMLPreElement>;
+  onScroll?: UIEventHandler<HTMLPreElement>;
 }
 
-export function OakConsole({ children, wrap = false, label, className }: OakConsoleProps): ReactElement {
+export function OakConsole({ children, wrap = false, label, className, scrollRef, onScroll }: OakConsoleProps): ReactElement {
   return (
     <div className={cx("overflow-hidden rounded-xl border-2 border-oak bg-oak-deep shadow-md", className)}>
       {label ? (
@@ -25,7 +29,9 @@ export function OakConsole({ children, wrap = false, label, className }: OakCons
         </div>
       ) : null}
       <pre
+        ref={scrollRef}
         dir="ltr"
+        onScroll={onScroll}
         style={{ unicodeBidi: "isolate" }}
         className={cx(
           "pcr-scroll max-h-[50vh] overflow-auto px-3 py-2 font-mono text-[12px] leading-[1.6] text-parchment-elevated",

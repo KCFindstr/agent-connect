@@ -1,10 +1,9 @@
-import type { SnackType } from "@agc/shared-types";
+import type { SnackType } from "@acr/shared-types";
 import { Hammer, Sparkles } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
-import type { Locale } from "../i18n";
-import { SUPPORTED_LOCALES, useI18n } from "../i18n";
+import { LOCALE_REGISTRY, useI18n } from "../i18n";
 import type { LightingMood, ToastTone } from "../ui";
 import {
   GuildButton,
@@ -36,10 +35,7 @@ export function DesignSystemPreview(): ReactElement {
   useEffect(() => applyLightingMood(mood), [mood]);
   useEffect(() => applyMotionPreference(reduceMotion ? "reduce" : "system"), [reduceMotion]);
 
-  const localeOptions = SUPPORTED_LOCALES.map((value: Locale) => ({
-    value,
-    label: t(`settings.language.${value}`),
-  }));
+  const localeOptions = LOCALE_REGISTRY.map(({ code, nativeName }) => ({ value: code, label: nativeName }));
   const moodOptions = LIGHTING_MOODS.map((value) => ({
     value,
     label: t(`settings.lightingMood.${value}`),

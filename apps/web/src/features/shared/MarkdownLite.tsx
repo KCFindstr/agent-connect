@@ -61,8 +61,12 @@ function checkbox(item: string): { checked: boolean | null; text: string } {
   return match ? { checked: match[1] !== " ", text: item.slice(match[0].length) } : { checked: null, text: item };
 }
 
+/** Compact chat type scale, used when the caller does not supply its own. */
+const DEFAULT_TYPE_SCALE = "text-[13px] leading-[1.45]";
+
 export interface MarkdownLiteProps {
   text: string;
+  /** Type scale & colour; replaces `DEFAULT_TYPE_SCALE`, so include a `text-*` size and leading. */
   className?: string;
 }
 
@@ -70,7 +74,7 @@ export function MarkdownLite({ text, className }: MarkdownLiteProps): ReactEleme
   const { t } = useI18n();
   const { blocks, truncated } = useMemo(() => parseMarkdownBlocks(text), [text]);
   return (
-    <div dir="auto" className={cx("flex flex-col gap-1.5 text-[13.5px] leading-relaxed break-words", className)}>
+    <div dir="auto" className={cx("flex flex-col gap-1.5 break-words", className ?? DEFAULT_TYPE_SCALE)}>
       {blocks.map((block, blockIndex) => {
         const key = `b${blockIndex}`;
         switch (block.kind) {

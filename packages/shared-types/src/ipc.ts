@@ -8,11 +8,16 @@ import type {
 import type {
   ApprovalMode,
   AutonomyMode,
+  AxialRotation,
   CollaborationMode,
+  CompanionUpdateProjectRequest,
   ProjectPod,
+  ProjectRugBounds,
+  ProjectWorkspaceSummary,
   SeatInstance,
   TownObject,
   TownTile,
+  UpdateProjectRequest,
 } from "./domain";
 import type {
   ApprovalId,
@@ -63,7 +68,7 @@ import type {
   WhiteboardTaskStatus,
 } from "./whiteboard";
 
-/** Complete Desktop Campus Snapshot mirroring `agc_core::store::CampusSnapshot`. */
+/** Complete Desktop Guildhouse Campus Snapshot mirroring `acr_core::store::CampusSnapshot`. */
 export interface CampusSnapshot {
   daemonEpoch: DaemonEpoch;
   schemaVersion: number;
@@ -72,6 +77,8 @@ export interface CampusSnapshot {
   projects: ProjectPod[];
   seats: SeatInstance[];
   runtimes: SeatRuntimeSnapshot[];
+  /** Additive Project Carpet workspace summaries for Project Showcase & Management. */
+  projectWorkspaces?: ProjectWorkspaceSummary[];
   generatedAt: IsoTimestamp;
 }
 
@@ -101,8 +108,13 @@ export interface CompanionProjectSummary {
   accentColor: string;
   shapeGlyph: string;
   collaborationMode: CollaborationMode;
+  allowMultipleSeatsPerFamily?: boolean;
   coordinatorSeatId: SeatId | null;
   policyRevision: PolicyRevision;
+  maxTurnsPerHour?: number | null;
+  maxTokensPerHour?: number | null;
+  maxSpendUsdPerDay?: number | null;
+  rugBounds?: ProjectRugBounds | null;
 }
 
 /** Scope-filtered Companion seat summary hydrating live `activeTurnId` for turn-fenced Stop (FE-P0-07). */
@@ -116,10 +128,14 @@ export interface CompanionCampusSnapshot {
   projects: CompanionProjectSummary[];
   seats: CompanionSeatSummary[];
   pendingApprovals: CompanionPendingApprovalSummary[];
+  /** Authoritative host remote approval policy readable by all scoped Companion grants. */
+  remoteApprovalPolicy?: RemoteApprovalPolicy;
+  /** Whether host Companion configuration requires step-up auth for high-risk approvals. */
+  requireStepUpForHighRisk?: boolean;
   generatedAt: IsoTimestamp;
 }
 
-/** Public daemon configuration DTO mirroring `agc_daemon::config::DaemonConfigSummary`. */
+/** Public daemon configuration DTO mirroring `acr_daemon::config::DaemonConfigSummary`. */
 export interface DaemonConfigSummary {
   dataDir: string;
   databasePath: string;
@@ -187,7 +203,7 @@ export interface CompanionHealthResponse {
   daemonEpoch: DaemonEpoch;
 }
 
-/** Live daemon event union emitted on Tauri `agc://event` and Companion `/api/v1/ws` (P1-02). */
+/** Live daemon event union emitted on Tauri `acr://event` and Companion `/api/v1/ws` (P1-02). */
 export type DaemonEvent =
   | { kind: "campus_updated"; daemonEpoch: DaemonEpoch; reason: string }
   | {
@@ -214,7 +230,7 @@ export type DaemonEvent =
   | { kind: "ledger_updated"; ledger: string }
   | { kind: "daemon_draining" };
 
-/** Complete Project Pod Whiteboard modal snapshot mirroring `agc_daemon::WhiteboardSnapshot`. */
+/** Complete Project Pod Whiteboard modal snapshot mirroring `acr_daemon::WhiteboardSnapshot`. */
 export interface WhiteboardSnapshot {
   projectId: ProjectId;
   hasPhysicalWhiteboard: boolean;
@@ -232,7 +248,7 @@ export interface FourLedgersSnapshot {
   modelCareers: ModelCareerView[];
 }
 
-/** Persisted Guild settings mirroring `agc_core::settings::GuildSettings`. */
+/** Persisted Guild settings mirroring `acr_core::settings::GuildSettings`. */
 export interface GuildSettings {
   locale: string;
   reduceMotion: boolean;
@@ -247,10 +263,18 @@ export interface GuildSettings {
   defaultCausalWakeBudget: number;
 }
 
-/** Build-Mode layout edit union mirroring `agc_core::settings::BuildEditRequest`. */
+/** Build-Mode layout edit union mirroring `acr_core::settings::BuildEditRequest`. */
 export type BuildEditRequest =
   | { kind: "place_object"; object: TownObject }
-  | { kind: "move_object"; objectId: ObjectId; gx: number; gz: number; rot: number }
+  | {
+      kind: "move_object";
+      objectId: ObjectId;
+      gx: number;
+      gz: number;
+      rot: AxialRotation;
+      projectId?: ProjectId | null;
+      clearProjectId?: boolean;
+    }
   | { kind: "remove_object"; objectId: ObjectId }
   | { kind: "set_tile"; tile: TownTile }
   | { kind: "remove_tile"; gx: number; gz: number }
@@ -262,7 +286,7 @@ export type BuildEditRequest =
       reorphanProjectId: ProjectId | null;
     };
 
-/** Reversible Build-Mode undo entry mirroring `agc_core::settings::BuildUndoEntry`. */
+/** Reversible Build-Mode undo entry mirroring `acr_core::settings::BuildUndoEntry`. */
 export interface BuildUndoEntry {
   undoId: string;
   description: string;
@@ -362,6 +386,10 @@ export interface TauriIpcContract {
   set_pod_collaboration_mode: {
     args: { projectId: ProjectId; collaborationMode: CollaborationMode };
     result: void;
+  };
+  update_project: {
+    args: { request: UpdateProjectRequest };
+    result: ProjectPod;
   };
   get_whiteboard_snapshot: {
     args: { projectId: ProjectId };
@@ -486,6 +514,10 @@ export interface CompanionHttpContract {
   "POST /api/v1/approvals/:approvalId/decide": {
     request: ApprovalDecisionRequest;
     response: void;
+  };
+  "POST /api/v1/projects/:projectId": {
+    request: CompanionUpdateProjectRequest;
+    response: CompanionProjectSummary;
   };
   "GET /api/v1/projects/:projectId/whiteboard": {
     response: WhiteboardSnapshot;

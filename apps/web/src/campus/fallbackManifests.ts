@@ -10,6 +10,7 @@ import type {
   FurnitureItemSpec,
   FurnitureLayerSpec,
   FurnitureManifest,
+  FurnitureRotationSpec,
   RigCharacterSpec,
   RigManifest,
   RigPartSpec,
@@ -154,14 +155,19 @@ export function createFallbackRigManifest(): RigManifest {
 
 // ── Furniture ───────────────────────────────────────────────────────────────
 
-const ROTATIONS: readonly RotationKey[] = ["0", "1", "2", "3"];
+type RotationIndex = 0 | 1 | 2 | 3;
 
-function strips(width: number, height: number, count: 1 | 2): VerticalStrip[] {
+function perRotation<T>(build: (key: RotationKey, rot: RotationIndex) => T): Record<RotationKey, T> {
+  return { "0": build("0", 0), "1": build("1", 1), "2": build("2", 2), "3": build("3", 3) };
+}
+
+/** Mirrored views (SW / NE) swap which half sorts deeper, exactly as `furniture.json` authors them. */
+function strips(width: number, height: number, count: 1 | 2, mirrored = false): VerticalStrip[] {
   if (count === 1) return [{ stripIndex: 0, x: 0, y: 0, width, height, tileAnchor: { dx: 0, dz: 0 }, depthBias: 0 }];
   const half = Math.floor(width / 2);
   return [
-    { stripIndex: 0, x: 0, y: 0, width: half, height, tileAnchor: { dx: 0, dz: 0 }, depthBias: 0 },
-    { stripIndex: 1, x: half, y: 0, width: width - half, height, tileAnchor: { dx: 1, dz: 0 }, depthBias: 0.5 },
+    { stripIndex: 0, x: 0, y: 0, width: half, height, tileAnchor: { dx: 0, dz: mirrored ? 1 : 0 }, depthBias: mirrored ? 0.5 : 0 },
+    { stripIndex: 1, x: half, y: 0, width: width - half, height, tileAnchor: { dx: mirrored ? 0 : 1, dz: 0 }, depthBias: mirrored ? 0 : 0.5 },
   ];
 }
 
@@ -186,6 +192,30 @@ function seatAnchors(reach: number): Record<RotationKey, SeatAnchorSpec> {
   };
 }
 
+/** Authored SE and NW views of one layer; SW and NE mirror them. */
+interface DirectionalArt {
+  se: FurnitureLayerSpec;
+  nw: FurnitureLayerSpec;
+}
+
+interface StationViews {
+  front: DirectionalArt;
+  chair: DirectionalArt | null;
+}
+
+type ViewSize = readonly [width: number, height: number, pivotY: number];
+
+function directional(stem: string, se: ViewSize, nw: ViewSize, stripCount: 1 | 2, depthOffset: number): DirectionalArt {
+  return {
+    se: layer(`furniture/${stem}_se.webp`, se[0], se[1], stripCount, se[2], depthOffset),
+    nw: layer(`furniture/${stem}_nw.webp`, nw[0], nw[1], stripCount, nw[2], depthOffset),
+  };
+}
+
+const STATION_DIRECTIONS = ["SE", "SW", "NW", "NE"] as const;
+/** A seated character faces its station: the opposite compass direction. */
+const SIT_DIRECTIONS = ["NW", "NE", "SE", "SW"] as const;
+
 interface ItemSeed {
   id: string;
   category: "station" | "prop";
@@ -196,21 +226,52 @@ interface ItemSeed {
   sitDy?: number;
   wide: boolean;
   shadow: readonly [rx: number, ry: number, offsetY: number];
+  /** Grid-locked 4-direction art (rotatable stations only). */
+  views?: StationViews;
+}
+
+function rotationSpecs(
+  seed: ItemSeed,
+  footprints: Record<RotationKey, FootprintSpec>,
+): Record<RotationKey, FurnitureRotationSpec> | null {
+  const views = seed.views;
+  if (!views) return null;
+  const seats = seed.seatReach === undefined ? null : seatAnchors(seed.seatReach);
+  return perRotation((key, rot) => {
+    const mirrored = rot % 2 === 1;
+    // SE / SW sitters show their back to the camera, so the chair backrest covers them.
+    const backToCamera = rot < 2;
+    const view = (art: DirectionalArt): FurnitureLayerSpec => {
+      const base = backToCamera ? art.se : art.nw;
+      const count = base.verticalStrips.length > 1 ? 2 : 1;
+      return mirrored ? { ...base, verticalStrips: strips(base.width, base.height, count, true) } : base;
+    };
+    const seat = seats?.[key] ?? null;
+    return {
+      dir: STATION_DIRECTIONS[rot],
+      flipX: mirrored,
+      footprint: footprints[key],
+      frontLayer: view(views.front),
+      backLayer: views.chair ? view(views.chair) : null,
+      chairDrawOrder: views.chair ? (backToCamera ? "in_front_of_character" : "behind_character") : null,
+      seatAnchorGrid: seat ? { dx: seat.dx, dz: seat.dz } : null,
+      sitOffsetPx: seat ? { dx: 0, dy: seed.sitDy ?? 0 } : null,
+      sitFacing: seat ? { dir: SIT_DIRECTIONS[rot], isBack: seat.isBack, facing: seat.facing } : null,
+    };
+  });
 }
 
 function item(seed: ItemSeed): FurnitureItemSpec {
   const footprint: FootprintSpec = seed.wide ? { w: 2, h: 1 } : { w: 1, h: 1 };
   const rotated: FootprintSpec = { w: footprint.h, h: footprint.w };
-  const byRotation = Object.fromEntries(
-    ROTATIONS.map((key, index) => [key, index % 2 === 0 ? footprint : rotated] as const),
-  ) as Record<RotationKey, FootprintSpec>;
+  const footprints = perRotation((_, rot) => (rot % 2 === 0 ? footprint : rotated));
   return {
     id: seed.id,
     name: seed.id,
     category: seed.category,
     stationKind: seed.stationKind,
     footprint,
-    footprintsByRotation: byRotation,
+    footprintsByRotation: footprints,
     layers: {
       back: seed.back ?? null,
       seat:
@@ -220,6 +281,7 @@ function item(seed: ItemSeed): FurnitureItemSpec {
       front: seed.front,
     },
     shadow: { rx: seed.shadow[0], ry: seed.shadow[1], offsetY: seed.shadow[2] },
+    rotations: rotationSpecs(seed, footprints),
   };
 }
 
@@ -240,17 +302,21 @@ function tile(id: string, kind: TileSpec["kind"], file: string, size: readonly [
 
 export function createFallbackFurnitureManifest(): FurnitureManifest {
   const chair = layer("furniture/chair_back.webp", 313, 352, 1, 0.86, -0.15, 10);
+  const chairViews: DirectionalArt = {
+    se: layer("furniture/chair_back_se.webp", 248, 296, 1, 0.82, 0.08, 4),
+    nw: layer("furniture/chair_front_nw.webp", 226, 331, 1, 0.82, -0.15, 2),
+  };
   const wallStrips = (first: { dx: number; dz: number }, second: { dx: number; dz: number }): VerticalStrip[] => [
     { stripIndex: 0, x: 0, y: 0, width: 204, height: 512, tileAnchor: first, depthBias: 0 },
     { stripIndex: 1, x: 204, y: 0, width: 204, height: 512, tileAnchor: second, depthBias: 0.5 },
   ];
   const items: FurnitureItemSpec[] = [
-    item({ id: "coding_desk", category: "station", stationKind: "code", front: layer("furniture/desk_front.webp", 468, 442, 2, 0.82, 0.18), back: chair, seatReach: 0.88, sitDy: -14, wide: true, shadow: [58, 26, 6] }),
-    item({ id: "browser_bay", category: "station", stationKind: "browser", front: layer("furniture/browser_bay.webp", 488, 502, 2, 0.82, 0.18), back: chair, seatReach: 0.92, sitDy: -14, wide: true, shadow: [62, 28, 6] }),
-    item({ id: "whiteboard", category: "station", stationKind: "whiteboard", front: layer("furniture/whiteboard.webp", 372, 469, 1, 0.88, 0), seatReach: 0.9, wide: false, shadow: [42, 18, 4] }),
-    item({ id: "drawing_corner", category: "station", stationKind: "draw", front: layer("furniture/drawing_corner.webp", 284, 512, 1, 0.88, 0.12), seatReach: 0.85, wide: false, shadow: [38, 18, 4] }),
-    item({ id: "research_nook", category: "station", stationKind: "research", front: layer("furniture/research_nook.webp", 276, 512, 2, 0.88, 0), seatReach: 0.88, wide: true, shadow: [44, 20, 4] }),
-    item({ id: "quest_bell", category: "station", stationKind: "quest_bell", front: layer("furniture/quest_bell.webp", 325, 477, 1, 0.88, 0), wide: false, shadow: [38, 18, 4] }),
+    item({ id: "coding_desk", category: "station", stationKind: "code", front: layer("furniture/desk_front.webp", 468, 442, 2, 0.82, 0.18), back: chair, seatReach: 0.88, sitDy: -14, wide: true, shadow: [58, 26, 6], views: { front: directional("desk_front", [472, 441, 0.75], [472, 486, 0.78], 2, 0.18), chair: chairViews } }),
+    item({ id: "browser_bay", category: "station", stationKind: "browser", front: layer("furniture/browser_bay.webp", 488, 502, 2, 0.82, 0.18), back: chair, seatReach: 0.92, sitDy: -14, wide: true, shadow: [62, 28, 6], views: { front: directional("browser_bay", [486, 509, 0.77], [486, 479, 0.78], 2, 0.18), chair: chairViews } }),
+    item({ id: "whiteboard", category: "station", stationKind: "whiteboard", front: layer("furniture/whiteboard.webp", 372, 469, 1, 0.88, 0), seatReach: 0.9, wide: false, shadow: [42, 18, 4], views: { front: directional("whiteboard", [325, 468, 0.83], [320, 468, 0.83], 1, 0), chair: null } }),
+    item({ id: "drawing_corner", category: "station", stationKind: "draw", front: layer("furniture/drawing_corner.webp", 284, 512, 1, 0.88, 0.12), seatReach: 0.85, wide: false, shadow: [38, 18, 4], views: { front: directional("drawing_corner", [263, 504, 0.85], [274, 504, 0.85], 1, 0.12), chair: null } }),
+    item({ id: "research_nook", category: "station", stationKind: "research", front: layer("furniture/research_nook.webp", 276, 512, 2, 0.88, 0), seatReach: 0.88, wide: true, shadow: [44, 20, 4], views: { front: directional("research_nook", [229, 512, 0.85], [238, 512, 0.85], 2, 0), chair: null } }),
+    item({ id: "quest_bell", category: "station", stationKind: "quest_bell", front: layer("furniture/quest_bell.webp", 325, 477, 1, 0.88, 0), wide: false, shadow: [38, 18, 4], views: { front: directional("quest_bell", [334, 476, 0.81], [338, 476, 0.81], 1, 0), chair: null } }),
     item({ id: "prop_plant", category: "prop", stationKind: null, front: layer("furniture/prop_plant.webp", 398, 512, 1, 0.9, 0), wide: false, shadow: [30, 14, 4] }),
     item({ id: "prop_cafe", category: "prop", stationKind: null, front: layer("furniture/prop_cafe.webp", 470, 502, 1, 0.86, 0), wide: false, shadow: [40, 19, 5] }),
     item({ id: "prop_lantern", category: "prop", stationKind: null, front: layer("furniture/prop_lantern.webp", 147, 512, 1, 0.92, 0), wide: false, shadow: [22, 11, 3] }),
@@ -269,7 +335,7 @@ export function createFallbackFurnitureManifest(): FurnitureManifest {
     tiles: {
       tile_wood: tile("tile_wood", "floor", "tiles/tile_wood.webp", [416, 222]),
       tile_stone: tile("tile_stone", "floor", "tiles/tile_stone.webp", [415, 222]),
-      rug_pod: tile("rug_pod", "rug", "tiles/rug_pod.webp", [437, 236], {
+      rug_pod: tile("rug_pod", "rug", "tiles/rug_pod.webp", [512, 256], {
         footprint: { w: 2, h: 2 },
         anchor: { px: 0.5, py: 0.5 },
       }),

@@ -28,6 +28,7 @@ export {
   gridDistance,
   gridToWorld,
   isPointInViewport,
+  nextRot,
   normalizeRot,
   rotOffset,
   screenToWorld,
@@ -60,15 +61,17 @@ export type { LoadedAssetPack } from "./AssetPackLoader";
 export { parseFurnitureManifest, parsePackManifest, parseRigManifest } from "./manifestParsers";
 
 export {
-  isArtMirrored,
   itemCells,
+  resolveFurnitureArt,
   resolveItemSpec,
+  rotationSpecFor,
+  rugBounds,
   seatPlacementFor,
   stripDepthTile,
   validatePlacement,
   workStyleFor,
 } from "./furnitureGeometry";
-export type { SeatPlacement, WorkStyle } from "./furnitureGeometry";
+export type { FurnitureArt, SeatPlacement, WorkStyle } from "./furnitureGeometry";
 
 export {
   computePodLayouts,

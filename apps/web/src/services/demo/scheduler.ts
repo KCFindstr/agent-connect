@@ -1,5 +1,5 @@
 /** Runs scripted turn steps against the sandbox world and streams events to subscribers. */
-import type { DerivedAnimationState, SeatId } from "@agc/shared-types";
+import type { DerivedAnimationState, SeatId } from "@acr/shared-types";
 
 import type { SeatActivityHint } from "../../campus/types";
 import type { ClientEventEmitter } from "../emitter";
@@ -7,7 +7,7 @@ import { patchRuntime } from "../snapshotPatch";
 import type { ChatEntry, ChatThreadKey } from "../types";
 import { nowIso } from "./constants";
 import type { TurnStep } from "./scriptedTurns";
-import { cloneOut, type DemoWorld } from "./world";
+import { cloneOut, syncProjectWorkspaces, type DemoWorld } from "./world";
 
 type Timer = ReturnType<typeof setTimeout>;
 
@@ -19,7 +19,9 @@ export class DemoScheduler {
     private readonly emitter: ClientEventEmitter,
   ) {}
 
+  /** Publish the world, re-deriving every pod's workspace summary (turns, approvals, quests, spend). */
   emitSnapshot(): void {
+    syncProjectWorkspaces(this.world);
     this.world.snapshot = { ...this.world.snapshot, generatedAt: nowIso() };
     this.emitter.emit({ kind: "snapshot", snapshot: cloneOut(this.world.snapshot) });
   }

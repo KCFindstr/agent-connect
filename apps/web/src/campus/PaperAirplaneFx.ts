@@ -5,7 +5,7 @@
  * - Distant exchange (> 5 tiles): folded paper airplane on a parabolic arc with stardust trail.
  * Reduced motion swaps every flourish for calm glow fades.
  */
-import type { SeatId } from "@agc/shared-types";
+import type { SeatId } from "@acr/shared-types";
 import { Container, Graphics, Sprite, type Texture } from "pixi.js";
 
 import { PEER_EXCHANGE_MAX_TILES } from "./constants";

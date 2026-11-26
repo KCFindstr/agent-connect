@@ -1,13 +1,41 @@
-/** Build Mode: place / move / rotate, desk orphaning to Project Storage, and undo / redo. */
-import type { TownObject } from "@agc/shared-types";
+/** Build Mode: place / move / rotate, anchor orphaning to Project Storage, and undo / redo. */
+import type { AxialRotation, TownObject } from "@acr/shared-types";
 
+import type { BuildPlacementPreview } from "../../campus";
+import { nextRot } from "../../campus/IsoMath";
 import { translateCurrent } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
-import { DaemonClientError, randomId } from "../../services";
+import { DaemonClientError, assertValidProjectName, isProjectAnchorKind, randomId } from "../../services";
 import { pushToast } from "../../ui";
 import type { GuildGet, GuildSet } from "./support";
 import { getClient, reportError } from "./support";
 import type { GuildBuildActions } from "./types";
+
+function assertAxialRot(rot: number): AxialRotation {
+  if (!Number.isInteger(rot) || rot < 0 || rot > 3) {
+    throw new DaemonClientError("INVALID_INPUT", `rotation must be an integer in 0..=3, got ${String(rot)}`);
+  }
+  return rot as AxialRotation;
+}
+
+function rugSpanMetadata(preview: BuildPlacementPreview): Record<string, unknown> {
+  if (preview.stationKind !== "rug_pod" || preview.cells.length === 0) return {};
+  let minGx = Infinity;
+  let maxGx = -Infinity;
+  let minGz = Infinity;
+  let maxGz = -Infinity;
+  for (const cell of preview.cells) {
+    if (cell.gx < minGx) minGx = cell.gx;
+    if (cell.gx > maxGx) maxGx = cell.gx;
+    if (cell.gz < minGz) minGz = cell.gz;
+    if (cell.gz > maxGz) maxGz = cell.gz;
+  }
+  const spanX = maxGx - minGx + 1;
+  const spanZ = maxGz - minGz + 1;
+  // Store rot-0 (w, h) so quarter-turn swaps (rot 1 / 3) reproduce the exact placed footprint.
+  const quarterTurn = preview.rot % 2 === 1;
+  return { w: quarterTurn ? spanZ : spanX, h: quarterTurn ? spanX : spanZ };
+}
 
 function lastIndexWhere<T>(items: readonly T[], predicate: (item: T) => boolean): number {
   for (let index = items.length - 1; index >= 0; index -= 1) {
@@ -27,21 +55,28 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
     return false;
   };
 
-  /** Apply an edit and record it; `keepRedo` preserves the redo stack while redoing. */
+  /** Apply an edit and record it; post-commit snapshot refresh errors never report the committed edit as failed (P2 #7). */
   const applyEdit = async (edit: BuildEditRequest, keepRedo = false): Promise<boolean> => {
     if (!get().capabilities.buildEdit) return unsupported("build.title");
     try {
+      if (edit.kind === "place_object") assertAxialRot(edit.object.rot);
+      else if (edit.kind === "move_object") assertAxialRot(edit.rot);
       const undo = await getClient().applyBuildEdit(edit);
       set((state) => ({
         buildHistory: [...state.buildHistory, { edit, undo }],
         redoStack: keepRedo ? state.redoStack : [],
       }));
-      await refreshSnapshot();
-      return true;
     } catch (error) {
       reportError(error);
       return false;
     }
+    try {
+      await refreshSnapshot();
+    } catch (error) {
+      // Edit is already committed on the daemon; surface refresh warning without rolling back success.
+      reportError(error);
+    }
+    return true;
   };
 
   const findObject = (objectId: string): TownObject | null =>
@@ -50,8 +85,9 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
   return {
     placeOrMoveObject: async (preview) => {
       if (!preview.valid) return false;
+      const rot = assertAxialRot(preview.rot);
       const edit: BuildEditRequest = preview.movingObjectId
-        ? { kind: "move_object", objectId: preview.movingObjectId, gx: preview.gx, gz: preview.gz, rot: preview.rot }
+        ? { kind: "move_object", objectId: preview.movingObjectId, gx: preview.gx, gz: preview.gz, rot }
         : {
             kind: "place_object",
             object: {
@@ -60,59 +96,74 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
               assetId: preview.assetId,
               gx: preview.gx,
               gz: preview.gz,
-              rot: preview.rot,
+              rot,
               projectId: preview.snappedProjectId,
-              metadata: {},
+              metadata: rugSpanMetadata(preview),
             },
           };
       return applyEdit(edit);
     },
 
-    foundProjectPod: async (draft, preview) => {
-      if (!preview.valid || preview.stationKind !== "coding_desk") return null;
+    foundProjectPod: async (draft, preview, draftId?: string | null) => {
+      if (!preview.valid || !isProjectAnchorKind(preview.stationKind)) return null;
       const { capabilities } = get();
       if (!capabilities.podCreation || !capabilities.buildEdit) {
         unsupported("projectSetup.title");
         return null;
       }
+      const stableDraftId = draftId ?? randomId("found");
       try {
-        const pod = await getClient().createProjectPod(draft);
+        const rot = assertAxialRot(preview.rot);
+        const retryEntry = get().pendingFoundedPod;
+        // Key retries by the stable founding draft ID so repositioning to another tile reuses the created pod (P2 #4).
+        let pod = retryEntry && retryEntry.draftId === stableDraftId ? retryEntry.pod : null;
+        if (!pod) {
+          assertValidProjectName(draft.name);
+          pod = await getClient().createProjectPod(draft);
+          set({ pendingFoundedPod: { draftId: stableDraftId, pod } });
+        }
         const placed = await applyEdit({
           kind: "place_object",
           object: {
             id: randomId("obj"),
-            kind: "coding_desk",
+            kind: preview.stationKind,
             assetId: preview.assetId,
             gx: preview.gx,
             gz: preview.gz,
-            rot: preview.rot,
+            rot,
             projectId: pod.id,
-            metadata: { label: translateCurrent("projectSetup.deskLabel", { name: pod.name }) },
+            metadata: {
+              ...rugSpanMetadata(preview),
+              label: translateCurrent(preview.stationKind === "rug_pod" ? "projectSetup.carpetLabel" : "projectSetup.deskLabel", { name: pod.name }),
+            },
           },
         });
         if (!placed) {
-          // The pod exists but has no desk: never report success — it waits in Project Storage.
+          // The pod exists but has no anchor: retain `pendingFoundedPod` so retrying (even at a new tile) reuses it.
           await refreshSnapshot().catch(() => undefined);
           pushToast({
             tone: "warning",
             title: translateCurrent("projectSetup.deskFailed", { name: pod.name }),
             message: translateCurrent("projectSetup.deskFailedHint"),
           });
-          return null;
+          return { pod, placed: false };
         }
+        set({ pendingFoundedPod: null });
         void get().refreshWhiteboard(pod.id);
         pushToast({ tone: "success", title: translateCurrent("projectSetup.founded", { name: pod.name }) });
-        return pod;
+        return { pod, placed: true };
       } catch (error) {
         reportError(error);
         return null;
       }
     },
 
+    abandonPendingFounding: () => set({ pendingFoundedPod: null }),
+
     rotateObject: async (objectId) => {
       const object = findObject(objectId);
       if (!object) return;
-      await applyEdit({ kind: "move_object", objectId, gx: object.gx, gz: object.gz, rot: (object.rot + 1) % 4 });
+      await applyEdit({ kind: "move_object", objectId, gx: object.gx, gz: object.gz, rot: nextRot(object.rot) });
     },
 
     orphanDesk: async (objectId) => {

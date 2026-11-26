@@ -1,13 +1,17 @@
 /**
  * Tool approval: full non-truncated `canonicalPayload`, UTF-8 byte length (verified against the
- * daemon's `payloadByteLen`), digest, cwd, risk, and only the choices the vendor actually offered.
+ * daemon's `payloadByteLen`), digest, cwd, risk, and only the choices the daemon actually allows.
  *
- * Gate (P0-03), identical on desktop, tablet, and phone: a long payload must be opened, scrolled to its
- * end, and acknowledged; the acknowledgement is bound to (approvalId, digest, daemonEpoch, connGen).
- * Remote Allow additionally needs the freshly fetched action-bound view and its server challenge, and
- * the `RemoteApprovalPolicy` may keep Allow desktop-only. The click handler re-verifies the gate and
- * takes a synchronous submission lock, so double clicks / Enter spam cannot bypass or duplicate.
- * Deny / Cancel are never gated.
+ * A matching authorized full view is authoritative over the summary record: its payload, tagged
+ * variant, and `allowedChoices` win. Vendor choices are offered only where their normalized choice is
+ * in that allowed set (opaque `choiceId`s forwarded verbatim), and membership is re-checked at submit.
+ *
+ * Gate (P0-03), identical on desktop, tablet, and phone: a long, scrolling, or hidden-character payload
+ * must be reviewed to its end and acknowledged; the acknowledgement is bound to the exact reviewed
+ * identity (approval, digest, epoch, connGen, byte length, and text). Remote Allow additionally needs
+ * the freshly fetched action-bound view and its server challenge, and the `RemoteApprovalPolicy` may
+ * keep Allow desktop-only. The click handler re-verifies the gate and takes a synchronous submission
+ * lock, so double clicks / Enter spam cannot bypass or duplicate. Deny / Cancel are never gated.
  */
 import type {
   ApprovalChoice,
@@ -15,22 +19,22 @@ import type {
   ApprovalRecord,
   ApprovalRiskClass,
   RemoteApprovalPolicy,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 import { FileDown, Monitor, ShieldAlert, TriangleAlert } from "lucide-react";
 import type { ReactElement } from "react";
 import { useRef, useState } from "react";
 
 import type { TranslateFn } from "../../../i18n";
 import { useI18n } from "../../../i18n";
-import { useGuildStore } from "../../../stores";
+import { authoritativeAllowedChoices, authoritativeRequestPayload, useGuildStore } from "../../../stores";
 import type { GuildButtonVariant, JewelTone } from "../../../ui";
 import { GuildBadge, GuildButton, cx, useLatestRef } from "../../../ui";
-import { IsolatedLabel, countBidiControls } from "../../shared/bidiSafe";
+import { IsolatedLabel, countHiddenControls } from "../../shared/bidiSafe";
 import { formatCountdown, useNow } from "../../shared/useNow";
-import type { ApprovalGateBlock } from "./approvalGate";
-import { approvalAllowBlock } from "./approvalGate";
+import { BLOCK_MESSAGE, approvalAllowBlock, policyBlockOf } from "./approvalGate";
 import { FullCommandGate } from "./FullCommandGate";
-import { reviewBindingKey, utf8ByteLength } from "./remotePolicy";
+import type { ReviewAcknowledgement } from "./remotePolicy";
+import { isReviewAcknowledged, lineCount, reviewBindingKey, reviewIdentityKey, utf8ByteLength } from "./remotePolicy";
 
 const RISK_TONE: Readonly<Record<ApprovalRiskClass, JewelTone>> = { low: "mint", medium: "gold", high: "rose" };
 const CHOICE_VARIANT: Readonly<Record<ApprovalChoice, GuildButtonVariant>> = {
@@ -49,14 +53,16 @@ export interface DecisionOption {
   label: string;
 }
 
-/** Only what the daemon offered: vendor choices verbatim, else the server's allowed normalized choices. */
+/** Only what the daemon allows: vendor choices (verbatim) within the authoritative allowed set, else that set itself. */
 export function decisionOptions(approval: ApprovalRecord, view: ApprovalFullPayloadView | undefined, t: TranslateFn): DecisionOption[] {
-  const tagged = approval.requestPayload ?? view?.payload;
+  const allowed = authoritativeAllowedChoices(approval, view);
+  const tagged = authoritativeRequestPayload(approval, view);
   const offered = tagged?.kind === "tool_approval" ? tagged.offeredChoices : approval.offeredChoices;
   if (offered && offered.length > 0) {
-    return offered.map((choice) => ({ key: `id:${choice.choiceId}`, choiceId: choice.choiceId, normalizedChoice: choice.normalizedChoice, label: choice.label }));
+    return offered
+      .filter((choice) => allowed.includes(choice.normalizedChoice))
+      .map((choice) => ({ key: `id:${choice.choiceId}`, choiceId: choice.choiceId, normalizedChoice: choice.normalizedChoice, label: choice.label }));
   }
-  const allowed = approval.allowedChoices.length > 0 ? approval.allowedChoices : (view?.allowedChoices ?? []);
   return allowed.map((choice) => ({ key: `n:${choice}`, choiceId: null, normalizedChoice: choice, label: t(`approvals.choice.${choice}`) }));
 }
 
@@ -64,14 +70,11 @@ function isAllow(choice: ApprovalChoice): boolean {
   return choice === "allow_once" || choice === "allow_always";
 }
 
-const BLOCK_MESSAGE: Readonly<Record<ApprovalGateBlock, Parameters<TranslateFn>[0]>> = {
-  payload_not_loaded: "approvals.needsFullView",
-  byte_length_mismatch: "approvals.byteMismatch",
-  review_required: "approvals.gate",
-  remote_view_required: "approvals.needsFullView",
-  read_and_stop_only: "approvals.remote.readAndStop",
-  high_risk: "approvals.remote.highRisk",
-};
+/** Overflow measured for one review identity (stale reports of a previous payload never apply). */
+interface OverflowReading {
+  key: string;
+  overflowing: boolean;
+}
 
 export interface ToolApprovalCardProps {
   approval: ApprovalRecord;
@@ -80,41 +83,54 @@ export interface ToolApprovalCardProps {
   /** Remote (Companion) surfaces: remote Allow needs the fetched view + challenge and obeys the policy. */
   remote: boolean;
   remotePolicy: RemoteApprovalPolicy | null;
+  requireStepUpForHighRisk?: boolean | null;
   /** The authorized full view, already checked against this approval's binding. */
   view: ApprovalFullPayloadView | undefined;
 }
 
-export function ToolApprovalCard({ approval, childName, highlighted, remote, remotePolicy, view }: ToolApprovalCardProps): ReactElement {
+export function ToolApprovalCard({
+  approval,
+  childName,
+  highlighted,
+  remote,
+  remotePolicy,
+  requireStepUpForHighRisk = true,
+  view,
+}: ToolApprovalCardProps): ReactElement {
   const { t } = useI18n();
   const now = useNow(1000);
   const fetchApprovalPayload = useGuildStore((state) => state.fetchApprovalPayload);
   const decideApproval = useGuildStore((state) => state.decideApproval);
-  const bindingKey = reviewBindingKey(approval);
-  const [acknowledgedKey, setAcknowledgedKey] = useState<string | null>(null);
+  const [ack, setAck] = useState<ReviewAcknowledgement | null>(null);
+  const [overflow, setOverflow] = useState<OverflowReading | null>(null);
   const [loading, setLoading] = useState(false);
   const [deciding, setDeciding] = useState<string | null>(null);
   const submittingRef = useRef(false);
 
-  const payload = approval.canonicalPayload !== "" ? approval.canonicalPayload : (view?.canonicalPayload ?? "");
+  const payload = view ? view.canonicalPayload : approval.canonicalPayload;
   const declaredBytes = view?.payloadByteLen ?? approval.payloadByteLen;
+  const reviewKey = reviewIdentityKey(reviewBindingKey(approval), declaredBytes, payload);
   const actualBytes = payload === "" ? null : utf8ByteLength(payload);
   const byteMismatch = actualBytes !== null && actualBytes !== declaredBytes;
   const riskClass = view?.riskClass ?? approval.riskClass;
   const allowBlock = approvalAllowBlock({
     payload,
     declaredByteLength: declaredBytes,
-    bindingKey,
-    acknowledgedKey,
+    renderedOverflow: overflow?.key === reviewKey ? overflow.overflowing : null,
+    acknowledged: isReviewAcknowledged(ack, reviewKey, payload),
     remote,
     remotePolicy,
+    requireStepUpForHighRisk,
     riskClass,
     hasBoundChallenge: Boolean(view?.remoteChallengeToken),
   });
   const allowBlockRef = useLatestRef(allowBlock);
+  const allowedRef = useLatestRef(authoritativeAllowedChoices(approval, view));
   const options = decisionOptions(approval, view, t);
-  const policyBlock = allowBlock === "read_and_stop_only" || allowBlock === "high_risk" ? allowBlock : null;
+  const policyBlock = policyBlockOf(allowBlock);
   const needsFetch = payload === "" || (remote && !view);
-  const bidiCount = countBidiControls(payload) + countBidiControls(approval.title) + countBidiControls(approval.cwd ?? "");
+  const cwd = view?.payload?.kind === "tool_approval" ? view.payload.cwd : approval.cwd;
+  const hiddenCount = countHiddenControls(payload, "all") + countHiddenControls(approval.title) + countHiddenControls(cwd ?? "", "all");
 
   const load = async (): Promise<void> => {
     setLoading(true);
@@ -124,12 +140,18 @@ export function ToolApprovalCard({ approval, childName, highlighted, remote, rem
 
   const decide = async (option: DecisionOption): Promise<void> => {
     if (submittingRef.current) return;
-    // Re-verify the gate at submission time, not just at render time.
+    // Re-verify the gate and the authoritative allowed set at submission time, not just at render time.
+    if (!allowedRef.current.includes(option.normalizedChoice)) return;
     if (isAllow(option.normalizedChoice) && allowBlockRef.current !== null) return;
     submittingRef.current = true;
     setDeciding(option.key);
     try {
-      await decideApproval(approval, { choice: option.normalizedChoice, choiceId: option.choiceId });
+      await decideApproval(approval, {
+        choice: option.normalizedChoice,
+        choiceId: option.choiceId,
+        remotePolicy,
+        requireStepUpForHighRisk,
+      });
     } finally {
       submittingRef.current = false;
       setDeciding(null);
@@ -156,7 +178,7 @@ export function ToolApprovalCard({ approval, childName, highlighted, remote, rem
           </GuildBadge>
         ) : null}
         <GuildBadge size="sm" tone="neutral" variant="outline">{t("approvals.bytes", { size: declaredBytes })}</GuildBadge>
-        {payload === "" ? null : <GuildBadge size="sm" tone="neutral" variant="outline">{t("approvals.lines", { count: payload.split("\n").length })}</GuildBadge>}
+        {payload === "" ? null : <GuildBadge size="sm" tone="neutral" variant="outline">{t("approvals.lines", { count: lineCount(payload) })}</GuildBadge>}
         <span className="text-ink-muted">{t("approvals.expiresIn", { time: formatCountdown(Date.parse(approval.expiresAt), now) })}</span>
       </div>
       {byteMismatch ? (
@@ -165,10 +187,10 @@ export function ToolApprovalCard({ approval, childName, highlighted, remote, rem
           {t("approvals.byteMismatchDetail", { declared: declaredBytes, actual: actualBytes ?? 0 })}
         </p>
       ) : null}
-      {bidiCount > 0 ? (
+      {hiddenCount > 0 ? (
         <p role="alert" className="flex items-start gap-1.5 rounded-xl border-2 border-amber bg-amber/12 px-2.5 py-1.5 text-[12px] font-bold text-ink">
           <TriangleAlert size={14} aria-hidden="true" className="mt-0.5 flex-none text-amber-deep" />
-          {t("approvals.bidiWarning", { count: bidiCount })}
+          {t("approvals.bidiWarning", { count: hiddenCount })}
         </p>
       ) : null}
       {needsFetch ? (
@@ -178,19 +200,20 @@ export function ToolApprovalCard({ approval, childName, highlighted, remote, rem
       ) : null}
       {payload === "" ? null : (
         <FullCommandGate
-          key={bindingKey}
+          key={reviewKey}
           payload={payload}
           byteLength={declaredBytes}
-          acknowledged={acknowledgedKey === bindingKey}
-          onAcknowledge={() => setAcknowledgedKey(bindingKey)}
+          acknowledged={isReviewAcknowledged(ack, reviewKey, payload)}
+          onAcknowledge={() => setAck({ key: reviewKey, text: payload })}
+          onOverflowChange={(overflowing) => setOverflow({ key: reviewKey, overflowing })}
         />
       )}
       <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
-        {approval.cwd ? (
+        {cwd ? (
           <>
             <dt className="font-bold text-ink-muted">{t("approvals.cwd")}</dt>
             <dd className="min-w-0 font-mono break-all text-ink">
-              <IsolatedLabel text={approval.cwd} />
+              <IsolatedLabel text={cwd} reveal="all" />
             </dd>
           </>
         ) : null}

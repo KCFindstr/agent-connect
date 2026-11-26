@@ -168,7 +168,7 @@ importers:
 
   apps/web:
     dependencies:
-      '@agc/shared-types':
+      '@acr/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types
       lucide-react:

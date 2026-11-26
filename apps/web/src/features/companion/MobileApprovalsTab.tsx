@@ -8,20 +8,18 @@ import { ShieldHalf } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
-import { findSeat, findSubagent, useGuildStore, usePendingApprovals, useRemoteApprovalPolicy } from "../../stores";
+import { findSeat, findSubagent, useGuildStore, usePendingApprovals } from "../../stores";
 import { GuildAssetIcon, GuildBadge } from "../../ui";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { ApprovalRequestCard } from "../inspector/approvals/ApprovalRequestCard";
+import { useApprovalSurface } from "../inspector/approvals/useApprovalSurface";
 
 export function MobileApprovalsTab(): ReactElement {
   const { t } = useI18n();
   const approvals = usePendingApprovals();
   const snapshot = useGuildStore((state) => state.snapshot);
-  const transportMode = useGuildStore((state) => state.transportMode);
-  const policy = useRemoteApprovalPolicy();
-  // The desktop app itself is never "remote"; Companion is, and the sandbox previews its policy.
-  const remote = transportMode === "companion";
-  const remotePolicy = transportMode === "tauri" ? null : policy;
+  const { policy, requireStepUpForHighRisk, remote, remotePolicy } = useApprovalSurface("pocket");
+  const displayPolicy = policy ?? "read_and_stop_only";
 
   return (
     <div className="flex flex-col gap-3">
@@ -30,9 +28,11 @@ export function MobileApprovalsTab(): ReactElement {
         <div className="min-w-0">
           <p className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-bold text-ink">
             {t("companion.remotePolicy")}
-            <GuildBadge size="sm" tone="sky">{t(`companion.remotePolicy.${policy}`)}</GuildBadge>
+            <GuildBadge size="sm" tone="sky">
+              {policy === null ? t("common.unknown") : t(`companion.remotePolicy.${displayPolicy}`)}
+            </GuildBadge>
           </p>
-          <p className="text-[11.5px] leading-snug text-ink-soft">{t(`settings.companion.policy.${policy}.description`)}</p>
+          <p className="text-[11.5px] leading-snug text-ink-soft">{t(`settings.companion.policy.${displayPolicy}.description`)}</p>
         </div>
       </div>
       {approvals.length === 0 ? (
@@ -58,8 +58,9 @@ export function MobileApprovalsTab(): ReactElement {
                     seatName={seatName}
                     childName={child?.nickname ?? null}
                     highlighted={false}
-                    remote={remote || remotePolicy !== null}
+                    remote={remote}
                     remotePolicy={remotePolicy}
+                    requireStepUpForHighRisk={requireStepUpForHighRisk}
                   />
                 </li>
               );

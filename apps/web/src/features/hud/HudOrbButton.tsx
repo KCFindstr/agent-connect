@@ -1,44 +1,52 @@
-/** Compact jewel orb for the edge HUD: icon-only GuildButton + tooltip + optional count bubble. */
-import type { ReactElement, ReactNode } from "react";
+/** Flat parchment HUD toolbar button: uniform Lucide glyph, tooltip, optional count bubble or live-status dot. */
+import type { LucideIcon } from "lucide-react";
+import type { ComponentPropsWithRef, ReactElement } from "react";
 
-import type { GuildButtonVariant, TooltipSide } from "../../ui";
-import { CountBubble, GuildButton, GuildTooltip, cx } from "../../ui";
+import type { TooltipSide } from "../../ui";
+import { CountBubble, GuildTooltip, cx } from "../../ui";
 
-export interface HudOrbButtonProps {
+/** One stroke weight and size for every toolbar glyph keeps the cluster visually uniform. */
+const HUD_ICON_SIZE = 16;
+const HUD_ICON_STROKE = 2.2;
+
+export interface HudOrbButtonProps extends Omit<ComponentPropsWithRef<"button">, "children" | "aria-label" | "aria-pressed"> {
   label: string;
-  icon: ReactNode;
-  onClick: () => void;
-  active?: boolean;
+  icon: LucideIcon;
+  /** Toggle state: flat warm-gold tint plus `aria-pressed`. Leave undefined for plain action buttons. */
+  pressed?: boolean;
   badge?: number;
-  variant?: GuildButtonVariant;
+  /** Small mint dot for a live background state (e.g. paired Companion devices). */
+  statusDot?: boolean;
   tooltipSide?: TooltipSide;
-  className?: string;
 }
 
 export function HudOrbButton({
   label,
-  icon,
-  onClick,
-  active = false,
+  icon: Icon,
+  pressed,
   badge = 0,
-  variant = "ghost",
+  statusDot = false,
   tooltipSide = "bottom",
+  type = "button",
   className,
+  ...rest
 }: HudOrbButtonProps): ReactElement {
   return (
     <GuildTooltip content={label} side={tooltipSide}>
-      <GuildButton
-        iconOnly
-        size="sm"
-        variant={active ? "gold" : variant}
+      <button
+        type={type}
         aria-label={badge > 0 ? `${label} (${badge})` : label}
-        aria-pressed={active || undefined}
-        onClick={onClick}
-        className={cx("pointer-events-auto overflow-visible shadow-md", className)}
+        aria-pressed={pressed}
+        className={cx("pcr-hud-btn pointer-events-auto", className)}
+        {...rest}
       >
-        {icon}
-        {badge > 0 ? <CountBubble count={badge} className="absolute -top-1.5 -right-1.5" /> : null}
-      </GuildButton>
+        <Icon size={HUD_ICON_SIZE} strokeWidth={HUD_ICON_STROKE} aria-hidden="true" />
+        {badge > 0 ? (
+          <CountBubble count={badge} className="pcr-hud-btn-badge" />
+        ) : statusDot ? (
+          <span className="pcr-hud-btn-dot" aria-hidden="true" />
+        ) : null}
+      </button>
     </GuildTooltip>
   );
 }

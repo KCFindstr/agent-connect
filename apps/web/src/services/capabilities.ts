@@ -13,5 +13,7 @@ export const NO_TRANSPORT_CAPABILITIES: Readonly<TransportCapabilities> = Object
   commandCompletion: false,
   buildEdit: false,
   podSettings: false,
+  projectEdit: false,
+  projectRepoPathEdit: false,
   runtimeDetail: "summary",
 });

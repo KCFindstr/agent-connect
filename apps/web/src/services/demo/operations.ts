@@ -1,6 +1,7 @@
 /** Sandbox turn admission, native `/` command invocation, and approval decisions. */
 import type {
   ApprovalDecisionRequest,
+  ApprovalRecord,
   CommandInvokeRequest,
   CommandInvokeResponse,
   CompletionCandidate,
@@ -11,8 +12,10 @@ import type {
   OperationKind,
   PendingRequestResolution,
   SeatInstance,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
+import { translateCurrent } from "../../i18n";
+import { getDemoRequireStepUp, remoteApproveBlock } from "../approvalModePolicy";
 import { agentMessage, commandResultEntry, systemMessage } from "../chatFactory";
 import { DaemonClientError } from "../errors";
 import { parseMentions } from "../mentions";
@@ -35,7 +38,7 @@ function targetSeat(ctx: SandboxContext, target: DispatchTarget): SeatInstance {
     const coordinator = ctx.world.snapshot.seats.find(
       (seat) => seat.seatId === pod?.coordinatorSeatId || (seat.projectId === target.projectId && seat.seatRole === "lead"),
     );
-    if (!coordinator) throw new DaemonClientError("NOT_FOUND", "This pod has no Chief of Staff yet");
+    if (!coordinator) throw new DaemonClientError("NOT_FOUND", translateCurrent("projectTalk.noCoordinator"));
     return coordinator;
   }
   return requireSeat(ctx, target.parentSeatId);
@@ -83,7 +86,7 @@ export function admitDemoOperation(ctx: SandboxContext, request: OperationAdmiss
   const threadKey = threadKeyForTarget(request.target);
   const text = promptText(request);
   if (seat.userPaused) {
-    ctx.scheduler.after(200, () => ctx.scheduler.upsertChat(threadKey, systemMessage(`${seat.displayName} is paused — queued until resumed.`)));
+    ctx.scheduler.after(200, () => ctx.scheduler.upsertChat(threadKey, systemMessage(translateCurrent("demo.sys.paused", { name: seat.displayName }))));
     return ack;
   }
   wakeSeatIfSleeping(ctx, seat.seatId);
@@ -149,13 +152,13 @@ export function invokeDemoCommand(ctx: SandboxContext, request: CommandInvokeReq
     };
   }
   if (entry.execClass === "guild_reimplemented") {
-    return { kind: "guild_result", message: `${label} handled by the Guild ✓` };
+    return { kind: "guild_result", message: translateCurrent("demo.sys.guildCmdHandled", { label }) };
   }
   wakeSeatIfSleeping(ctx, seat.seatId);
   ctx.scheduler.run(
     [
       { delayMs: 300, animation: "running_turn", hint: { text: label, toolLabel: entry.displayName } },
-      { delayMs: 1200, entries: [commandResultEntry(label, `${seat.displayName} ran ${label} natively.`, "success")], chime: "complete" },
+      { delayMs: 1200, entries: [commandResultEntry(label, translateCurrent("demo.sys.nativeCmdRan", { name: seat.displayName, label }), "success")], chime: "complete" },
       { delayMs: 400, animation: "ready_hot", hint: null },
     ],
     seat.seatId,
@@ -178,12 +181,54 @@ function describeResolution(questions: readonly InteractiveQuestion[], resolutio
     .join("\n");
 }
 
+/**
+ * Mirrors the daemon's decision checks: digest binding, the request's `allowedChoices`, and — for
+ * remote decisions presenting a server challenge — bound single-use challenge verification plus the
+ * guild's `remoteApprovalPolicy`, so `read_and_stop_only` can never carry an Allow or an answer.
+ */
+function assertDecisionAllowed(ctx: SandboxContext, approval: ApprovalRecord, request: ApprovalDecisionRequest): void {
+  if (request.seatId !== approval.seatId || (request.connectionId ?? "") !== (approval.connectionId ?? "")) {
+    throw new DaemonClientError("INVALID_INPUT", "Request seat or connection does not match the pending approval");
+  }
+  if (request.daemonEpoch !== approval.daemonEpoch || request.connGen !== approval.connGen) {
+    throw new DaemonClientError("STALE_CONN_GEN", "Approval connection fence is stale: refresh and retry");
+  }
+  if (approval.canonicalActionDigest !== request.canonicalActionDigest) {
+    throw new DaemonClientError("INVALID_INPUT", "Action digest mismatch: re-open the full payload");
+  }
+  if (!approval.allowedChoices.includes(request.choice)) {
+    throw new DaemonClientError("INVALID_INPUT", `Choice \`${request.choice}\` is not offered for this request`);
+  }
+  const allowing = request.choice === "allow_once" || request.choice === "allow_always";
+  if (request.remoteChallengeToken !== null) {
+    const bound = ctx.world.issuedChallenges.get(request.remoteChallengeToken);
+    if (
+      !bound ||
+      bound.approvalId !== approval.approvalId ||
+      bound.canonicalActionDigest !== approval.canonicalActionDigest ||
+      bound.daemonEpoch !== approval.daemonEpoch ||
+      bound.connGen !== approval.connGen
+    ) {
+      throw new DaemonClientError("INVALID_INPUT", "Remote challenge token is invalid, expired, or does not match this request");
+    }
+    if (allowing) {
+      const block = remoteApproveBlock(ctx.world.settings.remoteApprovalPolicy, approval.riskClass, getDemoRequireStepUp());
+      if (block === "step_up_required") {
+        throw new DaemonClientError("FORBIDDEN", "High-risk remote approval requires step-up authentication on the desktop");
+      }
+      if (block) {
+        throw new DaemonClientError("POLICY_DENIED", "The remote approval policy keeps this decision on the desktop");
+      }
+    }
+    // Consume the single-use challenge ONLY after fences, token binding, and policy all pass (P2 #2).
+    ctx.world.issuedChallenges.delete(request.remoteChallengeToken);
+  }
+}
+
 export function decideDemoApproval(ctx: SandboxContext, request: ApprovalDecisionRequest): void {
   const approval = findApproval(ctx.world.snapshot, request.approvalId);
   if (!approval) throw new DaemonClientError("ALREADY_DECIDED", "This request was already resolved");
-  if (approval.canonicalActionDigest !== request.canonicalActionDigest) {
-    throw new DaemonClientError("INVALID_INPUT", "Action digest mismatch — re-open the full payload");
-  }
+  assertDecisionAllowed(ctx, approval, request);
   ctx.world.snapshot = removeApproval(ctx.world.snapshot, approval.approvalId);
   ctx.scheduler.emitSnapshot();
   const seat = requireSeat(ctx, approval.seatId);
@@ -192,13 +237,18 @@ export function decideDemoApproval(ctx: SandboxContext, request: ApprovalDecisio
     child ? { kind: "subagent_steer_via_lead", parentSeatId: seat.seatId, childId: child.childId } : { kind: "seat", seatId: seat.seatId },
   );
   const allowed = request.choice === "allow_once" || request.choice === "allow_always";
-  ctx.scheduler.upsertChat(threadKey, systemMessage(`Guild Master chose **${request.choice.replace(/_/g, " ")}** · ${approval.title}`));
+  const choiceLabel = translateCurrent(`approvals.choice.${request.choice}`);
+  ctx.scheduler.upsertChat(threadKey, systemMessage(translateCurrent("demo.sys.approvalChosen", { choice: choiceLabel, title: approval.title })));
   if (approval.requestPayload?.kind === "user_input_questions" && allowed) {
     const questions = approval.requestPayload.questions;
     ctx.scheduler.run(
       [
         { delayMs: 300, animation: "running_turn" },
-        { delayMs: 900, entries: [agentMessage(seat.seatId, seat.displayName, `Thanks! Continuing with:\n${describeResolution(questions, request.resolution)}`)], chime: "complete" },
+        {
+          delayMs: 900,
+          entries: [agentMessage(seat.seatId, seat.displayName, translateCurrent("demo.reply.questionsThanks", { answers: describeResolution(questions, request.resolution) }))],
+          chime: "complete",
+        },
         { delayMs: 600, animation: "ready_hot", hint: null },
       ],
       seat.seatId,

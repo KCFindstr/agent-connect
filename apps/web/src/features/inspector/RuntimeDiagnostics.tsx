@@ -1,5 +1,5 @@
 /** Collapsible 5-axis runtime diagnostics (transport · binding · fence · operation · lease · auth) + gauges. */
-import type { AuthState, SeatInstance, SeatRuntimeSnapshot } from "@agc/shared-types";
+import type { AuthState, SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import { Activity, ChevronDown } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
@@ -67,7 +67,7 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
           tone="sky"
           segments={5}
           dimmed={quota?.confidence !== "authoritative"}
-          label={t("diagnostics.quota", { bucket: quota?.limitBucket ?? "—" })}
+          label={t("diagnostics.quota", { bucket: quota?.limitBucket ?? "-" })}
           value={quota?.utilization ?? null}
           valueText={
             quotaMatch.kind === "ambiguous"
@@ -98,7 +98,7 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
             {!known ? t("diagnostics.unknown") : runtime ? t(`diagnostics.binding.${runtime.binding}`) : t("diagnostics.none")}
           </Row>
           <Row label={t("diagnostics.fence")} mono>
-            {runtime ? t("diagnostics.fenceValue", { epoch: runtime.fence.daemonEpoch, gen: runtime.fence.connGen }) : "—"}
+            {runtime ? t("diagnostics.fenceValue", { epoch: runtime.fence.daemonEpoch, gen: runtime.fence.connGen }) : "-"}
             {runtime?.fence.harnessSessionId ? <span className="block text-ink-muted">{runtime.fence.harnessSessionId}</span> : null}
           </Row>
           <Row label={t("diagnostics.activeOperation")} mono>

@@ -1,5 +1,5 @@
 /**
- * Canonical identifier, epoch, and safe-integer aliases mirroring `crates/agc-core/src/ids.rs`.
+ * Canonical identifier, epoch, and safe-integer aliases mirroring `crates/acr-core/src/ids.rs`.
  *
  * Integer width contract (P1-14):
  * All numeric counters (`DaemonEpoch`, `ConnGen`, `PolicyRevision`, `CatalogRevision`,
@@ -45,7 +45,7 @@ export type NativeRequestId =
   | { kind: "int"; value: number }
   | { kind: "str"; value: string };
 
-/** Canonical typed rejection codes mirroring `agc_core::error::RejectionCode`. */
+/** Canonical typed rejection codes mirroring `acr_core::error::RejectionCode`. */
 export type RejectionCode =
   | "STALE_CATALOG"
   | "POLICY_DENIED"

@@ -1,28 +1,34 @@
 /**
- * Floating Build Mode toolbar: art-pack furniture & prop catalog, Rotate (R) / Undo (Ctrl+Z) /
- * Redo (Ctrl+Y), Remove / send-to-storage for a picked-up object, Creative Mode, Project Storage,
- * and Done Building. Only mounted while `uiStore.buildModeEnabled`. Every edit control follows
- * `capabilities.buildEdit` (P1-09): a transport that cannot commit layout edits shows why instead.
+ * Floating Build Mode toolbar: Project Carpet + art-pack furniture & prop catalog, Rotate (R, with the
+ * live axial facing badge) / Undo (Ctrl+Z) / Redo (Ctrl+Y), Remove / send-to-storage for a picked-up
+ * object, Creative Mode, Project Storage, and Done Building. Only mounted while
+ * `uiStore.buildModeEnabled`. The `R` hotkey itself lives in `CampusEngine` (→ `onBuildRotate`).
+ * Every edit control follows `capabilities.buildEdit` (P1-09): a transport that cannot commit layout
+ * edits shows why instead.
  */
 import { Archive, Ban, Check, LockKeyhole, Redo2, RotateCw, Sparkles, Trash2, Undo2 } from "lucide-react";
 import type { ReactElement } from "react";
 
+import { nextRot } from "../../campus";
 import { useI18n } from "../../i18n";
+import { isProjectAnchorKind } from "../../services";
 import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
-import { CountBubble, GuildAssetIcon, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx } from "../../ui";
+import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx } from "../../ui";
 import type { BuildCatalogItem } from "./buildCatalog";
 import { BUILD_CATALOG, catalogItemFor } from "./buildCatalog";
+import { facingLabelKey, facingNameKey } from "./projectFounding";
 import { useBuildHotkeys } from "./useBuildHotkeys";
 
 function CatalogButton({ item, selected, locked, onPick }: { item: BuildCatalogItem; selected: boolean; locked: boolean; onPick: () => void }): ReactElement {
   const { t } = useI18n();
   const label = t(item.labelKey);
+  const lockedHint = t("build.lockedHint", { coins: item.unlockCoins });
   return (
-    <GuildTooltip content={locked ? t("build.lockedHint", { coins: item.unlockCoins }) : label} side="top">
+    <GuildTooltip content={locked ? lockedHint : label} side="top">
       <button
         type="button"
         aria-pressed={selected}
-        aria-label={locked ? `${label} — ${t("build.lockedHint", { coins: item.unlockCoins })}` : label}
+        aria-label={locked ? `${label}: ${lockedHint}` : label}
         disabled={locked}
         onClick={onPick}
         className={cx(
@@ -59,7 +65,7 @@ export function BuildModeDock(): ReactElement {
   const guild = useGuildStore.getState;
   const moving = draft?.movingObjectId ? (snapshot?.objects.find((object) => object.id === draft.movingObjectId) ?? null) : null;
   const movingLabel = moving ? t(catalogItemFor(moving.assetId)?.labelKey ?? `campus.station.${moving.kind}`) : null;
-  const sendsToStorage = moving?.kind === "coding_desk" && moving.projectId !== null;
+  const sendsToStorage = moving !== null && isProjectAnchorKind(moving.kind) && moving.projectId !== null;
 
   const pick = (item: BuildCatalogItem): void => {
     const selected = draft?.assetId === item.assetId && !draft.movingObjectId;
@@ -67,7 +73,7 @@ export function BuildModeDock(): ReactElement {
   };
 
   const rotate = (): void => {
-    if (draft) ui().setBuildDraft({ ...draft, rot: (draft.rot + 1) % 4 });
+    if (draft) ui().setBuildDraft({ ...draft, rot: nextRot(draft.rot) });
   };
 
   const remove = (): void => {
@@ -120,8 +126,22 @@ export function BuildModeDock(): ReactElement {
         ))}
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
-        <GuildButton size="sm" variant="ghost" leadingIcon={<RotateCw />} disabled={!draft || !editable} onClick={rotate} aria-keyshortcuts="R">
-          {t("build.rotate")} <kbd className="font-mono text-[10px] opacity-70">R</kbd>
+        <GuildButton
+          size="sm"
+          variant="ghost"
+          leadingIcon={<RotateCw />}
+          disabled={!draft || !editable}
+          onClick={rotate}
+          aria-keyshortcuts="R"
+          aria-label={draft ? t("build.rotate.aria", { facing: t(facingNameKey(draft.rot)) }) : undefined}
+        >
+          {t("build.rotate")}
+          {draft ? (
+            <GuildBadge size="sm" tone="sky" variant="solid" aria-hidden="true" className="min-w-[2.25rem] justify-center font-mono">
+              {t(facingLabelKey(draft.rot))}
+            </GuildBadge>
+          ) : null}
+          <kbd className="font-mono text-[10px] opacity-70">R</kbd>
         </GuildButton>
         <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("build.undo")} (Ctrl+Z)`} aria-keyshortcuts="Control+Z" disabled={!canUndo || !editable} onClick={() => void guild().undoBuild()}>
           <Undo2 />

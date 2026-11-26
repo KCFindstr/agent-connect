@@ -3,15 +3,17 @@
  * `GuildSettings` with a short debounce, plus a per-Pod turn / token / spend overview derived from
  * Ledger 2 into the shared `PodBudgetSnapshot` shape.
  */
-import type { CampusSnapshot, PodBudgetSnapshot } from "@agc/shared-types";
+import type { CampusSnapshot, PodBudgetSnapshot } from "@acr/shared-types";
 import { Gauge, Minus, Plus, Waves } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useId, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { GuildLedgers } from "../../services";
+import { podUsageWindow } from "../../services";
 import { useGuildStore } from "../../stores";
-import { GuildBadge, GuildButton, GuildGaugeBar, GuildSlider, PodShapeGlyph, useLatestRef } from "../../ui";
+import { GuildBadge, GuildButton, GuildSlider, PodShapeGlyph, useLatestRef } from "../../ui";
+import { BudgetMeter } from "../shared/BudgetMeter";
 import { formatUsd, useFormatters } from "../shared/format";
 import { useNow } from "../shared/useNow";
 import { SettingsSection } from "./SettingsSection";
@@ -21,23 +23,37 @@ const WAKE_MAX = 24;
 const DEBOUNCE_MIN_S = 10;
 const DEBOUNCE_MAX_S = 120;
 const COMMIT_DELAY_MS = 450;
-const HOUR_MS = 3_600_000;
 
-function derivePodBudgets(snapshot: CampusSnapshot | null, ledgers: GuildLedgers | null, now: number): PodBudgetSnapshot[] {
-  const midnight = new Date(now).setHours(0, 0, 0, 0);
+interface DerivedPodBudget extends PodBudgetSnapshot {
+  capTurns: number | null | undefined;
+  capTokens: number | null | undefined;
+  capSpend: number | null | undefined;
+}
+
+function derivePodBudgets(snapshot: CampusSnapshot | null, ledgers: GuildLedgers | null, now: number): DerivedPodBudget[] {
+  const workspacesByProject = new Map((snapshot?.projectWorkspaces ?? []).map((ws) => [ws.projectId, ws] as const));
   return (snapshot?.projects ?? [])
     .filter((pod) => pod.orphanedAt === null)
     .map((pod) => {
-      const seatIds = new Set(snapshot?.seats.filter((seat) => seat.projectId === pod.id).map((seat) => seat.seatId));
-      const samples = (ledgers?.usageSamples ?? []).filter((sample) => seatIds.has(sample.seatId));
-      const lastHour = samples.filter((sample) => now - Date.parse(sample.observedAt) <= HOUR_MS);
+      // Include retired seats in fallback ledger aggregation, and prefer authoritative `projectWorkspaces` totals (P2 #12).
+      const seatIds = new Set((snapshot?.seats ?? []).filter((seat) => seat.projectId === pod.id).map((seat) => seat.seatId));
+      const derived = podUsageWindow(ledgers?.usageSamples ?? [], seatIds, now);
+      const workspace = workspacesByProject.get(pod.id);
       return {
         projectId: pod.id,
-        turnsLastHour: new Set(lastHour.map((sample) => `${sample.seatId}|${sample.harnessTurnId}`)).size,
-        tokensLastHour: lastHour.reduce((sum, sample) => sum + sample.inputTokens + sample.outputTokens, 0),
-        spendUsdToday: samples.filter((sample) => Date.parse(sample.observedAt) >= midnight).reduce((sum, sample) => sum + (sample.estimatedCostUsd ?? 0), 0),
+        turnsLastHour: workspace?.turnsThisHour ?? derived.turnsLastHour,
+        tokensLastHour: derived.tokensLastHour,
+        spendUsdToday: workspace?.spendTodayUsd ?? derived.spendUsdToday,
         pausedByBudget: false,
-        config: { projectId: pod.id, maxTurnsPerHour: null, maxTokensPerHour: null, maxSpendUsdPerDay: null },
+        config: {
+          projectId: pod.id,
+          maxTurnsPerHour: pod.maxTurnsPerHour ?? null,
+          maxTokensPerHour: pod.maxTokensPerHour ?? null,
+          maxSpendUsdPerDay: pod.maxSpendUsdPerDay ?? null,
+        },
+        capTurns: pod.maxTurnsPerHour,
+        capTokens: pod.maxTokensPerHour,
+        capSpend: pod.maxSpendUsdPerDay,
       };
     });
 }
@@ -53,22 +69,6 @@ function useDebouncedSetting(value: number, commit: (next: number) => void): [nu
     return () => window.clearTimeout(timer);
   }, [draft, value, commitRef]);
   return [draft, setDraft];
-}
-
-function BudgetMeter({ label, value, cap, text }: { label: string; value: number; cap: number | null; text: string }): ReactElement {
-  const { t } = useI18n();
-  if (cap === null) {
-    return (
-      <div className="flex items-center justify-between gap-2 text-[12.5px]">
-        <span className="text-ink-soft">{label}</span>
-        <span className="flex items-center gap-1.5">
-          <span className="pcr-tabular font-extrabold text-ink">{text}</span>
-          <GuildBadge size="sm" tone="neutral" variant="outline">{t("settings.swarm.uncapped")}</GuildBadge>
-        </span>
-      </div>
-    );
-  }
-  return <GuildGaugeBar size="sm" value={value} max={cap} label={label} valueText={text} tone="gold" />;
 }
 
 export function SwarmBudgetsTab(): ReactElement {
@@ -144,9 +144,9 @@ export function SwarmBudgetsTab(): ReactElement {
                     {pod ? <PodShapeGlyph pod={pod} size={20} showName className="min-w-0 flex-1" /> : null}
                     {budget.pausedByBudget ? <GuildBadge size="sm" tone="rose">{t("ledgers.pausedByBudget")}</GuildBadge> : null}
                   </div>
-                  <BudgetMeter label={t("ledgers.turnsThisHour")} value={budget.turnsLastHour} cap={budget.config.maxTurnsPerHour} text={String(budget.turnsLastHour)} />
-                  <BudgetMeter label={t("ledgers.tokensThisHour")} value={budget.tokensLastHour} cap={budget.config.maxTokensPerHour} text={compact(budget.tokensLastHour)} />
-                  <BudgetMeter label={t("ledgers.spendToday")} value={budget.spendUsdToday} cap={budget.config.maxSpendUsdPerDay} text={formatUsd(locale, budget.spendUsdToday)} />
+                  <BudgetMeter label={t("ledgers.turnsThisHour")} value={budget.turnsLastHour} cap={budget.capTurns} text={String(budget.turnsLastHour)} />
+                  <BudgetMeter label={t("ledgers.tokensThisHour")} value={budget.tokensLastHour} cap={budget.capTokens} text={compact(budget.tokensLastHour)} />
+                  <BudgetMeter label={t("ledgers.spendToday")} value={budget.spendUsdToday} cap={budget.capSpend} text={formatUsd(locale, budget.spendUsdToday)} />
                 </li>
               );
             })}

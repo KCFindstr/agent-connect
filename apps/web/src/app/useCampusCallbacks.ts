@@ -1,17 +1,21 @@
 /**
- * Campus → app wiring: selection opens the Inspector / Project Talk / Whiteboard, character drops go
- * through the Two-Layer Drag Guard, and placing a desk on an unassigned tile opens Project Setup.
+ * Campus → app wiring: selection opens the Inspector / Project Talk / Whiteboard, a Project Carpet (or
+ * its floating tag) opens the Project Showcase, character drops go through the Two-Layer Drag Guard,
+ * and laying a new Project Carpet (or coding desk) outside every pod opens Project Setup. Rotation
+ * strictly cycles the axial facing `0=SE → 1=SW → 2=NW → 3=NE`.
  */
 import { useMemo } from "react";
 
 import type { BuildPlacementPreview, CampusActionCallbacks } from "../campus";
+import { nextRot, normalizeRot } from "../campus";
 import { handleCharacterDrop } from "../features/drag-guard";
-import { useGuildStore, useUiStore } from "../stores";
+import { isProjectAnchorKind } from "../services";
+import { seatApprovals, useGuildStore, useUiStore } from "../stores";
 
 function placeFromBuildMode(preview: BuildPlacementPreview): void {
   const ui = useUiStore.getState();
   if (!preview.valid) return;
-  const foundsPod = preview.stationKind === "coding_desk" && preview.movingObjectId === null && preview.snappedProjectId === null;
+  const foundsPod = isProjectAnchorKind(preview.stationKind) && preview.movingObjectId === null && preview.snappedProjectId === null;
   if (foundsPod) {
     ui.openProjectSetup(preview);
     return;
@@ -33,8 +37,13 @@ export function useCampusCallbacks(): CampusActionCallbacks {
         if (seatId) ui().openInspector(seatId, { childId: null });
       },
       onSelectSubagent: (parentSeatId, childId) => ui().openInspector(parentSeatId, { childId }),
-      onOpenApprovals: (seatId) => ui().openInspector(seatId, { tab: "approvals" }),
+      onOpenApprovals: (seatId) => {
+        // Approvals live inline in the chat: open the thread that owns the oldest one and focus it.
+        const first = seatApprovals(guild().snapshot, seatId, null)[0];
+        ui().openInspector(seatId, { childId: first?.childId ?? null, tab: "chat", approvalId: first?.approvalId ?? null });
+      },
       onOpenProjectTalk: (projectId) => ui().openProjectTalk(projectId),
+      onOpenProjectShowcase: (projectId) => ui().openProjectShowcase(projectId),
       onInspectStation: (objectId) => {
         const snapshot = guild().snapshot;
         const object = snapshot?.objects.find((candidate) => candidate.id === objectId);
@@ -46,11 +55,11 @@ export function useCampusCallbacks(): CampusActionCallbacks {
       onBuildPlace: placeFromBuildMode,
       onBuildPickUp: (objectId) => {
         const object = guild().snapshot?.objects.find((candidate) => candidate.id === objectId);
-        if (object) ui().setBuildDraft({ assetId: object.assetId, stationKind: object.kind, rot: object.rot, movingObjectId: object.id });
+        if (object) ui().setBuildDraft({ assetId: object.assetId, stationKind: object.kind, rot: normalizeRot(object.rot), movingObjectId: object.id });
       },
       onBuildRotate: () => {
         const draft = ui().buildDraft;
-        if (draft) ui().setBuildDraft({ ...draft, rot: (draft.rot + 1) % 4 });
+        if (draft) ui().setBuildDraft({ ...draft, rot: nextRot(draft.rot) });
       },
       onBuildCancel: () => ui().setBuildDraft(null),
     };

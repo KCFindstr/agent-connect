@@ -1,10 +1,10 @@
 /** Stable identifiers + time helpers shared by every demo-sandbox seed module. */
 export const DEMO_EPOCH = 7;
 
-export const POD_CORE = "pod-agc-core";
+export const POD_CORE = "pod-acr-core";
 export const POD_ART = "pod-guild-art";
 
-export const SEAT_HAGEMI = "seat-hagemi";
+export const SEAT_GEMINI = "seat-gemini";
 export const SEAT_CLAUDE = "seat-claude";
 export const SEAT_GPT = "seat-gpt-dragon";
 export const SEAT_ARCHIVIST = "seat-archivist";
@@ -12,17 +12,20 @@ export const SEAT_ARCHIVIST = "seat-archivist";
 export const CHILD_TEST_RUNNER = "codex-child-1";
 export const CHILD_EXPLORE_SCOUT = "claude-child-1";
 
-export const OBJ_DESK_HAGEMI = "obj-desk-hagemi";
+export const OBJ_DESK_GEMINI = "obj-desk-gemini";
 export const OBJ_DESK_CLAUDE = "obj-desk-claude";
 export const OBJ_DESK_GPT = "obj-desk-gpt";
 export const OBJ_WHITEBOARD_CORE = "obj-whiteboard-core";
 export const OBJ_RESEARCH_NOOK = "obj-research-nook";
+export const OBJ_RUG_CORE = "obj-rug-core";
+export const OBJ_RUG_ART = "obj-rug-art";
 
 export const APPROVAL_TOOL = "appr-gpt-test-suite";
 export const APPROVAL_QUESTIONS = "appr-claude-questions";
 
 export const DEMO_REPO_PATH = "D:/Guild/agent-connect";
-export const DEMO_BRANCH = "feat/phase-c-hud";
+export const DEMO_BRANCH = "feat/guildhouse-redesign";
+export const DEMO_ART_BRANCH = "art/isometric-4dir";
 
 export const MINUTE_MS = 60_000;
 export const HOUR_MS = 60 * MINUTE_MS;

@@ -3,7 +3,7 @@
  * multi-seat pods, and three panes (Comms · Quests · Artifacts) — side by side on desktop, tabbed
  * on tablet and phone.
  */
-import type { ProjectPod } from "@agc/shared-types";
+import type { ProjectPod } from "@acr/shared-types";
 import { Hammer, MessagesSquare, Pin, ScrollText, TriangleAlert, Users } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect, useId, useMemo, useState } from "react";

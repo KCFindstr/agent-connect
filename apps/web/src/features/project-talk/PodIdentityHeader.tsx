@@ -1,30 +1,18 @@
 /** Pod identity: shape glyph, repo path, branch, active seats, Chief of Staff, collaboration chip. */
-import type { ProjectPod } from "@agc/shared-types";
+import type { ProjectPod } from "@acr/shared-types";
 import { FolderGit2, GitBranch, Users } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
+import { latestArtifactBranch } from "../../services";
 import { useActiveSeatCounts, useGuildStore, useSeat } from "../../stores";
 import { CollaborationModeChip, GuildBadge, PodShapeGlyph } from "../../ui";
-
-/** Branch of the newest repository-provenance artifact pinned to this pod's whiteboard. */
-function useActiveBranch(projectId: string): string | null {
-  return useGuildStore((state) => {
-    const artifacts = state.whiteboardsByProject[projectId]?.artifacts ?? [];
-    let newest: { at: string; branch: string } | null = null;
-    for (const artifact of artifacts) {
-      const branch = artifact.provenance?.kind === "repository" ? artifact.provenance.branch : artifact.sourceBranch;
-      if (branch && (!newest || artifact.createdAt > newest.at)) newest = { at: artifact.createdAt, branch };
-    }
-    return newest?.branch ?? null;
-  });
-}
 
 export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
   const { t } = useI18n();
   const counts = useActiveSeatCounts(pod.id);
   const coordinator = useSeat(pod.coordinatorSeatId);
-  const branch = useActiveBranch(pod.id);
+  const branch = useGuildStore((state) => latestArtifactBranch(state.whiteboardsByProject[pod.id]));
 
   return (
     <div className="flex flex-col gap-2">
@@ -50,7 +38,7 @@ export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
           <GitBranch size={13} aria-hidden="true" />
           {t("projectTalk.branch")}
         </dt>
-        <dd className="min-w-0 truncate font-mono text-ink">{branch ?? "—"}</dd>
+        <dd className="min-w-0 truncate font-mono text-ink">{branch ?? t("showcase.hero.noBranch")}</dd>
       </dl>
       <div className="flex flex-wrap items-center gap-1.5">
         <GuildBadge size="sm" tone="mint" icon={<Users size={12} />}>

@@ -1,12 +1,15 @@
-/** Jewel orb cluster: whiteboard, build, treasury, roster, minimap, Companion, palette, settings, language. */
-import { Command, Map as MapIcon, Settings, Smartphone, Users } from "lucide-react";
+/**
+ * Top-right HUD toolbar: uniform Lucide orbs for projects, whiteboard, build, treasury, roster,
+ * minimap, Companion, palette, settings, and the language globe.
+ */
+import { ClipboardList, Command, FolderKanban, Hammer, Map as MapIcon, Settings, Smartphone, Trophy, Users } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
-import { GuildAssetIcon, GuildButton, GuildTooltip } from "../../ui";
 import { HudOrbButton } from "./HudOrbButton";
+import { LanguageMenu } from "./LanguageMenu";
 
 /** Pod the whiteboard orb opens: the inspected seat's pod, else the first live pod. */
 function useWhiteboardPod(): { podId: string | null; unread: number; latestSeq: number } {
@@ -26,21 +29,27 @@ function useWhiteboardPod(): { podId: string | null; unread: number; latestSeq: 
 }
 
 export function TopRightOrbCluster(): ReactElement {
-  const { t, locale, setLocale } = useI18n();
+  const { t } = useI18n();
+  const projectShowcaseOpen = useUiStore((state) => state.projectShowcaseOpen);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
   const minimapOpen = useUiStore((state) => state.minimapOpen);
   const ui = useUiStore.getState;
-  const devices = useGuildStore((state) => state.companionDevices);
-  const activeDevices = devices.filter((device) => device.revokedAt === null).length;
+  const activeDevices = useGuildStore((state) => state.companionDevices.filter((device) => device.revokedAt === null).length);
   const whiteboard = useWhiteboardPod();
-  const nextLocale = locale === "en" ? "zh-CN" : "en";
 
   return (
-    <div role="toolbar" aria-label={t("hud.toolbar")} className="pointer-events-none flex flex-wrap items-center justify-end gap-1.5">
+    <div role="toolbar" aria-label={t("hud.toolbar")} className="pointer-events-none flex flex-wrap items-center justify-end gap-2">
+      <HudOrbButton
+        label={t("hud.projects")}
+        icon={FolderKanban}
+        pressed={projectShowcaseOpen}
+        onClick={() => (projectShowcaseOpen ? ui().closeProjectShowcase() : ui().openProjectShowcase())}
+      />
       <HudOrbButton
         label={t("hud.whiteboard")}
-        icon={<GuildAssetIcon name="quest" size={20} />}
+        icon={ClipboardList}
         badge={whiteboard.unread}
+        disabled={whiteboard.podId === null}
         onClick={() => {
           if (!whiteboard.podId) return;
           ui().openWhiteboard(whiteboard.podId);
@@ -49,33 +58,22 @@ export function TopRightOrbCluster(): ReactElement {
       />
       <HudOrbButton
         label={buildModeEnabled ? t("build.exit") : t("build.enter")}
-        icon={<GuildAssetIcon name="build" size={20} />}
-        active={buildModeEnabled}
+        icon={Hammer}
+        pressed={buildModeEnabled}
         onClick={() => ui().setBuildMode(!buildModeEnabled)}
       />
-      <HudOrbButton label={t("hud.treasury")} icon={<GuildAssetIcon name="crown" size={20} />} onClick={() => ui().setStatsOpen(true)} />
-      <HudOrbButton label={t("hud.roster")} icon={<Users />} onClick={() => ui().setRosterOpen(true)} />
-      <HudOrbButton label={t("hud.minimap")} icon={<MapIcon />} active={minimapOpen} onClick={() => ui().toggleMinimap()} />
+      <HudOrbButton label={t("hud.treasury")} icon={Trophy} onClick={() => ui().setStatsOpen(true)} />
+      <HudOrbButton label={t("hud.roster")} icon={Users} onClick={() => ui().setRosterOpen(true)} />
+      <HudOrbButton label={t("hud.minimap")} icon={MapIcon} pressed={minimapOpen} onClick={() => ui().toggleMinimap()} />
       <HudOrbButton
         label={activeDevices > 0 ? t("hud.companion.on", { count: activeDevices }) : t("hud.companion.off")}
-        icon={<Smartphone />}
-        variant={activeDevices > 0 ? "sky" : "ghost"}
+        icon={Smartphone}
+        statusDot={activeDevices > 0}
         onClick={() => ui().setSettingsOpen(true, "companion")}
       />
-      <HudOrbButton label={`${t("hud.openPalette")} (Ctrl+K)`} icon={<Command />} onClick={() => ui().setPaletteOpen(true)} />
-      <HudOrbButton label={t("hud.openSettings")} icon={<Settings />} onClick={() => ui().setSettingsOpen(true)} />
-      <GuildTooltip content={t("hud.language")} side="bottom">
-        <GuildButton
-          size="sm"
-          variant="ghost"
-          lang={nextLocale}
-          aria-label={`${t("hud.language")}: ${t(`settings.language.${nextLocale}`)}`}
-          onClick={() => setLocale(nextLocale)}
-          className="pointer-events-auto shadow-md"
-        >
-          {nextLocale === "en" ? "EN" : "中文"}
-        </GuildButton>
-      </GuildTooltip>
+      <HudOrbButton label={`${t("hud.openPalette")} (Ctrl+K)`} icon={Command} aria-keyshortcuts="Control+K Meta+K" onClick={() => ui().setPaletteOpen(true)} />
+      <HudOrbButton label={t("hud.openSettings")} icon={Settings} onClick={() => ui().setSettingsOpen(true)} />
+      <LanguageMenu />
     </div>
   );
 }

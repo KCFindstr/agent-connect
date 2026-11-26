@@ -1,5 +1,5 @@
 /** Canonical `@Seat·pod` mention handles, shared by the composer, the store, and the sandbox. */
-import type { ProjectPod, SeatId, SeatInstance } from "@agc/shared-types";
+import type { ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 
 export const MENTION_SEPARATOR = "·";
 

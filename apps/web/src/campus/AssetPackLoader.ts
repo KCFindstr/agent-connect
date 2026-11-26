@@ -271,7 +271,7 @@ export class AssetPackLoader {
       return parse(json);
     } catch (error) {
       if (isLoaderDestroyedError(error)) throw error;
-      console.warn(`[campus] ${path} unavailable — using built-in defaults`, error);
+      console.warn(`[campus] ${path} unavailable: using built-in defaults`, error);
       return null;
     }
   }
@@ -294,7 +294,9 @@ export class AssetPackLoader {
       add(tile.file, tile.size[0], tile.size[1], this.palette.gold, { x: tile.anchor.px, y: tile.anchor.py });
     }
     for (const item of Object.values(furniture.items)) {
-      for (const layer of [item.layers.back, item.layers.front]) {
+      // Every authored direction (`*_se` / `*_nw` art and its chair), deduplicated by file in `add`.
+      const directional = item.rotations ? Object.values(item.rotations).flatMap((spec) => [spec.frontLayer, spec.backLayer]) : [];
+      for (const layer of [item.layers.back, item.layers.front, ...directional]) {
         if (layer) add(layer.file, layer.width, layer.height, this.palette.lavender, { x: layer.pivot.px, y: layer.pivot.py });
       }
     }

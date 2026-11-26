@@ -1,15 +1,18 @@
 /**
- * Every modal & drawer above the campus / Pocket. The heavy modals (Whiteboard, Treasury, Settings)
- * are code-split and only fetched on first open — then kept mounted so their exit animation plays —
- * and prefetched once the browser is idle so the first open still feels instant.
+ * Every modal & drawer above the campus / Pocket. The heavy modals (Whiteboard, Treasury, Settings,
+ * Project Showcase) are code-split and only fetched on first open (then kept mounted so their exit
+ * animation plays) and prefetched once the browser is idle so the first open still feels instant.
  */
 import type { ReactElement } from "react";
-import { Suspense, lazy, useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 
 import { ProjectSetupModal, ProjectStorageDrawer } from "../features/build-mode";
+import { goToPocketTab } from "../features/companion";
 import { SeatMoveConfirmModal } from "../features/drag-guard";
 import type { CanvasActions } from "../features/palette";
 import { AccessibleRosterDrawer, CommandPaletteModal } from "../features/palette";
+import type { ProjectShowcaseNavigator } from "../features/project-showcase";
+import { loadProjectShowcaseModal } from "../features/project-showcase";
 import { useUiStore } from "../stores";
 
 const loadWhiteboard = () => import("../features/whiteboard/WhiteboardModal");
@@ -19,6 +22,7 @@ const loadSettings = () => import("../features/settings/SettingsModal");
 const WhiteboardModal = lazy(loadWhiteboard);
 const StatsModal = lazy(loadStats);
 const SettingsModal = lazy(loadSettings);
+const ProjectShowcaseModal = lazy(loadProjectShowcaseModal);
 
 const PREFETCH_DELAY_MS = 2500;
 
@@ -34,10 +38,36 @@ function useOnceOpened(open: boolean): boolean {
 function usePrefetchModals(): void {
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void Promise.all([loadWhiteboard(), loadStats(), loadSettings()]).catch(() => undefined);
+      void Promise.all([loadWhiteboard(), loadStats(), loadSettings(), loadProjectShowcaseModal()]).catch(() => undefined);
     }, PREFETCH_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, []);
+}
+
+/**
+ * Where Project Showcase hand-offs land: on the campus the Inspector / Project Talk drawer (with the
+ * camera brought to the seat); in the Pocket Companion the matching chat thread.
+ */
+function useShowcaseNavigator(canvas: CanvasActions, campus: boolean): ProjectShowcaseNavigator {
+  return useMemo<ProjectShowcaseNavigator>(() => {
+    if (!campus) {
+      return {
+        canBuild: false,
+        openSeat: (seatId) => goToPocketTab("chat", { kind: "seat", seatId }),
+        openProjectTalk: (projectId) => goToPocketTab("chat", { kind: "pod", projectId }),
+      };
+    }
+    const ui = useUiStore.getState;
+    return {
+      canBuild: true,
+      openSeat: (seatId) => {
+        // Open first so the camera focus already accounts for the Inspector's width.
+        ui().openInspector(seatId, { childId: null });
+        canvas.focusSeat(seatId);
+      },
+      openProjectTalk: (projectId) => ui().openProjectTalk(projectId),
+    };
+  }, [canvas, campus]);
 }
 
 export interface ModalLayerProps {
@@ -50,9 +80,12 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
   const whiteboardOpen = useUiStore((state) => state.whiteboardPodId !== null);
   const statsOpen = useUiStore((state) => state.statsOpen);
   const settingsOpen = useUiStore((state) => state.settingsOpen);
+  const showcaseOpen = useUiStore((state) => state.projectShowcaseOpen);
   const mountWhiteboard = useOnceOpened(whiteboardOpen);
   const mountStats = useOnceOpened(statsOpen);
   const mountSettings = useOnceOpened(settingsOpen);
+  const mountShowcase = useOnceOpened(showcaseOpen);
+  const showcaseNavigator = useShowcaseNavigator(canvas, campus);
   usePrefetchModals();
 
   return (
@@ -61,6 +94,7 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
         {mountWhiteboard ? <WhiteboardModal /> : null}
         {mountStats ? <StatsModal /> : null}
         {mountSettings ? <SettingsModal /> : null}
+        {mountShowcase ? <ProjectShowcaseModal navigator={showcaseNavigator} /> : null}
       </Suspense>
       <CommandPaletteModal canvas={canvas} />
       {campus ? (

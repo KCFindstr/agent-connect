@@ -1,5 +1,5 @@
 /** Paired Companion devices (`DeviceGrant`): last seen, WebAuthn passkey badge, scopes, 1-click revoke. */
-import type { DeviceGrant } from "@agc/shared-types";
+import type { DeviceGrant } from "@acr/shared-types";
 import { Fingerprint, Smartphone, Unplug } from "lucide-react";
 import type { ReactElement } from "react";
 import { useState } from "react";

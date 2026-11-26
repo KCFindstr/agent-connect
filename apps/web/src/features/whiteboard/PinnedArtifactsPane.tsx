@@ -2,7 +2,7 @@
  * Immutable SHA-256 content-addressed artifacts: short/full digest (copyable), size, MIME, source
  * branch / commit / path, pinned-by seat, and an expandable metadata + blob-access detail view.
  */
-import type { SeatInstance, WhiteboardArtifact } from "@agc/shared-types";
+import type { SeatInstance, WhiteboardArtifact } from "@acr/shared-types";
 import { ChevronDown, Copy, FileBox, GitCommitHorizontal, LockKeyhole } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useMemo, useState } from "react";
@@ -57,7 +57,7 @@ function ArtifactCard({ artifact, pinnedBy }: { artifact: WhiteboardArtifact; pi
         <span className="min-w-0 truncate font-mono" title={relPath}>
           {provenance?.kind === "generated"
             ? t("artifacts.generated", { producer: provenance.producer })
-            : t("artifacts.repo", { branch: branch ?? "—", commit: (commit ?? "").slice(0, 8) || "—" })}
+            : t("artifacts.repo", { branch: branch ?? "-", commit: (commit ?? "").slice(0, 8) || "-" })}
           {" · "}
           {relPath}
         </span>
@@ -91,8 +91,8 @@ function ArtifactCard({ artifact, pinnedBy }: { artifact: WhiteboardArtifact; pi
               {t("approvals.bytes", { size: artifact.byteSize })}
             </MetaRow>
             <MetaRow label={t("whiteboard.artifacts.mime")}>{artifact.mimeType}</MetaRow>
-            <MetaRow label={t("whiteboard.artifacts.branch")}>{branch ?? "—"}</MetaRow>
-            <MetaRow label={t("whiteboard.artifacts.commit")}>{commit ?? "—"}</MetaRow>
+            <MetaRow label={t("whiteboard.artifacts.branch")}>{branch ?? "-"}</MetaRow>
+            <MetaRow label={t("whiteboard.artifacts.commit")}>{commit ?? "-"}</MetaRow>
             <MetaRow label={t("whiteboard.artifacts.path")}>{relPath}</MetaRow>
             <MetaRow label={t("whiteboard.artifacts.createdAt")} mono={false}>
               {new Date(artifact.createdAt).toLocaleString(locale)}

@@ -1,19 +1,21 @@
 /**
- * Pocket chat: Seat / Subagent / Project-Talk thread switcher, shared timeline, IME-safe composer.
+ * Pocket chat: Seat / Subagent / Project-Talk thread switcher, shared timeline with the thread's
+ * pending approvals & questions inline (the Approvals tab stays the quick-triage queue), IME-safe composer.
  * Children are listed only when the snapshot carries them, and a child gets a composer only for the
  * actions it explicitly offers (no relay fallback, no inferred handles). A summary-only transport says
  * so instead of implying the squad has no subagents.
  */
-import type { DispatchTarget } from "@agc/shared-types";
+import type { DispatchTarget } from "@acr/shared-types";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, useChatThread, useGuildStore } from "../../stores";
+import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, useChatThread, useGuildStore, useSeatApprovals } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
-import { ChatTimeline } from "../shared/ChatTimeline";
+import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
+import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import type { PocketChatTarget } from "./pocketStore";
 import { chatTargetKey, usePocketStore } from "./pocketStore";
 
@@ -32,6 +34,7 @@ function encodeTarget(target: PocketChatTarget): string {
 }
 
 export function MobileChatTab(): ReactElement {
+  const { nearBottomRef, attachRef } = useScrollerNearBottom();
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
   const chosen = usePocketStore((state) => state.chatTarget);
@@ -58,6 +61,8 @@ export function MobileChatTab(): ReactElement {
   const fallback = options[0] ? parseTarget(options[0].value) : null;
   const target = chosen && options.some((option) => option.value === encodeTarget(chosen)) ? chosen : fallback;
   const entries = useChatThread(target ? chatTargetKey(target) : null);
+  const approvalSeatId = target && target.kind !== "pod" ? target.seatId : null;
+  const approvals = useSeatApprovals(approvalSeatId, target?.kind === "child" ? target.childId : null);
 
   const composer = useMemo((): { dispatch: DispatchTarget | null; placeholder: string; commandSeatId: string | null } | null => {
     if (!target) return null;
@@ -83,7 +88,7 @@ export function MobileChatTab(): ReactElement {
   if (!target || !composer) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("chat.empty")}</p>;
 
   return (
-    <div className="flex min-h-full flex-col gap-3">
+    <div ref={attachRef} className="flex min-h-full flex-col gap-3">
       {runtimeDetail === "summary" ? <p className="text-[11.5px] text-ink-muted">{t("pocket.chatSummaryNote")}</p> : null}
       <GuildSelect
         label={t("pocket.thread")}
@@ -91,7 +96,10 @@ export function MobileChatTab(): ReactElement {
         options={options}
         onChange={(value) => setChatTarget(parseTarget(value))}
       />
-      <ChatTimeline entries={entries} className="flex-1" />
+      <ChatTimeline entries={entries} nearBottomRef={nearBottomRef} className="flex-1" />
+      {approvalSeatId ? (
+        <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
+      ) : null}
       <div className="sticky bottom-0 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
         {composer.dispatch ? (
           <ComposerBar key={encodeTarget(target)} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />

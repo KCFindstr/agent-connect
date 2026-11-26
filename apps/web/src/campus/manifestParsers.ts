@@ -18,12 +18,15 @@ import {
   type JsonRecord,
 } from "./jsonDecode";
 import type {
+  ChairDrawOrder,
   CurveKeyframes,
   FootprintSpec,
+  FurnitureDirection,
   FurnitureItemSpec,
   FurnitureLayerSpec,
   FurnitureManifest,
   FurnitureProjection,
+  FurnitureRotationSpec,
   HeterochromiaSpec,
   IrisSpec,
   LayerName,
@@ -41,7 +44,9 @@ import type {
   SeatAnchorSpec,
   SeatLayerSpec,
   SeatedAdjustment,
+  SitFacingSpec,
   SpringSpec,
+  TileAnchorOffset,
   TileKind,
   TileSpec,
   Vec2,
@@ -51,6 +56,26 @@ import type {
 
 export const ROTATION_KEYS: readonly RotationKey[] = ["0", "1", "2", "3"];
 const LAYER_NAMES = Object.keys(DEFAULT_LAYER_ORDER) as LayerName[];
+const MAX_FOOTPRINT_SPAN = 32;
+const MAX_ASSET_DIMENSION = 8192;
+const MAX_TILE_ANCHOR_OFFSET = 32;
+const MAX_STRIP_INDEX = 1024;
+
+function expectBoundedInt(value: unknown, path: string, min: number, max: number): number {
+  const n = expectNumber(value, path);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`Expected integer in [${min}, ${max}] at "${path}", got ${n}`);
+  }
+  return n;
+}
+
+function expectBoundedNumber(value: unknown, path: string, min: number, max: number): number {
+  const n = expectNumber(value, path);
+  if (n < min || n > max) {
+    throw new Error(`Expected number in [${min}, ${max}] at "${path}", got ${n}`);
+  }
+  return n;
+}
 
 function vec2(value: unknown, path: string): Vec2 {
   const r = expectRecord(value, path);
@@ -76,8 +101,8 @@ function rigPart(value: unknown, path: string): RigPartSpec {
   return {
     file: expectString(r.file, `${path}.file`),
     leftFile: optionalString(r.leftFile, `${path}.leftFile`),
-    width: expectNumber(r.width, `${path}.width`),
-    height: expectNumber(r.height, `${path}.height`),
+    width: expectBoundedInt(r.width, `${path}.width`, 1, MAX_ASSET_DIMENSION),
+    height: expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION),
     parent: rigBone(r.parent, `${path}.parent`),
     scale: expectNumber(r.scale, `${path}.scale`),
     pivot: vec2(r.pivot, `${path}.pivot`),
@@ -98,8 +123,8 @@ function rigDrag(value: unknown, path: string): RigDragSpec {
   const r = expectRecord(value, path);
   return {
     file: expectString(r.file, `${path}.file`),
-    width: expectNumber(r.width, `${path}.width`),
-    height: expectNumber(r.height, `${path}.height`),
+    width: expectBoundedInt(r.width, `${path}.width`, 1, MAX_ASSET_DIMENSION),
+    height: expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION),
     scale: expectNumber(r.scale, `${path}.scale`),
     pivot: vec2(r.pivot, `${path}.pivot`),
     offsetY: expectNumber(r.offsetY, `${path}.offsetY`),
@@ -213,30 +238,65 @@ export function parseRigManifest(json: unknown): RigManifest {
 
 // ── furniture.json ──────────────────────────────────────────────────────────
 
-function strip(value: unknown, path: string): VerticalStrip {
+function gridOffset(value: unknown, path: string): TileAnchorOffset {
   const r = expectRecord(value, path);
-  const anchor = expectRecord(r.tileAnchor, `${path}.tileAnchor`);
   return {
-    stripIndex: expectNumber(r.stripIndex, `${path}.stripIndex`),
-    x: expectNumber(r.x, `${path}.x`),
-    y: expectNumber(r.y, `${path}.y`),
-    width: expectNumber(r.width, `${path}.width`),
-    height: expectNumber(r.height, `${path}.height`),
-    tileAnchor: {
-      dx: expectNumber(anchor.dx, `${path}.tileAnchor.dx`),
-      dz: expectNumber(anchor.dz, `${path}.tileAnchor.dz`),
-    },
+    dx: expectBoundedNumber(r.dx, `${path}.dx`, -MAX_TILE_ANCHOR_OFFSET, MAX_TILE_ANCHOR_OFFSET),
+    dz: expectBoundedNumber(r.dz, `${path}.dz`, -MAX_TILE_ANCHOR_OFFSET, MAX_TILE_ANCHOR_OFFSET),
+  };
+}
+
+function tileAnchorIntOffset(value: unknown, path: string): TileAnchorOffset {
+  const r = expectRecord(value, path);
+  return {
+    dx: expectBoundedInt(r.dx, `${path}.dx`, -MAX_TILE_ANCHOR_OFFSET, MAX_TILE_ANCHOR_OFFSET),
+    dz: expectBoundedInt(r.dz, `${path}.dz`, -MAX_TILE_ANCHOR_OFFSET, MAX_TILE_ANCHOR_OFFSET),
+  };
+}
+
+function pixelOffset(value: unknown, path: string): { dx: number; dy: number } {
+  const r = expectRecord(value, path);
+  return { dx: optionalNumber(r.dx, `${path}.dx`, 0), dy: optionalNumber(r.dy, `${path}.dy`, 0) };
+}
+
+function strip(value: unknown, path: string, maxWidth: number, maxHeight: number): VerticalStrip {
+  const r = expectRecord(value, path);
+  const x = expectBoundedInt(r.x, `${path}.x`, 0, maxWidth - 1);
+  const y = expectBoundedInt(r.y, `${path}.y`, 0, maxHeight - 1);
+  const width = expectBoundedInt(r.width, `${path}.width`, 1, maxWidth - x);
+  const height = expectBoundedInt(r.height, `${path}.height`, 1, maxHeight - y);
+  return {
+    stripIndex: expectBoundedInt(r.stripIndex, `${path}.stripIndex`, 0, MAX_STRIP_INDEX),
+    x,
+    y,
+    width,
+    height,
+    tileAnchor: tileAnchorIntOffset(r.tileAnchor, `${path}.tileAnchor`),
     depthBias: optionalNumber(r.depthBias, `${path}.depthBias`, 0),
   };
 }
 
-function strips(value: unknown, path: string): VerticalStrip[] {
-  return value === undefined || value === null ? [] : expectArray(value, path, strip);
+function strips(value: unknown, path: string, maxWidth: number, maxHeight: number): VerticalStrip[] {
+  return value === undefined || value === null
+    ? []
+    : expectArray(value, path, (entry, entryPath) => strip(entry, entryPath, maxWidth, maxHeight));
 }
 
 function footprint(value: unknown, path: string): FootprintSpec {
   const r = expectRecord(value, path);
-  return { w: expectNumber(r.w, `${path}.w`), h: expectNumber(r.h, `${path}.h`) };
+  return {
+    w: expectBoundedInt(r.w, `${path}.w`, 1, MAX_FOOTPRINT_SPAN),
+    h: expectBoundedInt(r.h, `${path}.h`, 1, MAX_FOOTPRINT_SPAN),
+  };
+}
+
+function assertRotationFootprint(actual: FootprintSpec, base: FootprintSpec, rotKey: RotationKey, path: string): void {
+  const expected = rotKey === "0" || rotKey === "2" ? base : { w: base.h, h: base.w };
+  if (actual.w !== expected.w || actual.h !== expected.h) {
+    throw new Error(
+      `Footprint mismatch at "${path}": expected ${expected.w}x${expected.h} for rot "${rotKey}", got ${actual.w}x${actual.h}`,
+    );
+  }
 }
 
 function byRotation<T>(
@@ -292,26 +352,30 @@ function wallSide(value: unknown, path: string): WallSide | null {
 function tile(value: unknown, path: string, key: string): TileSpec {
   const r = expectRecord(value, path);
   const anchor = expectRecord(r.anchor, `${path}.anchor`);
+  const rawSize = expectPair(r.size, `${path}.size`);
+  const size: [number, number] = [
+    expectBoundedInt(rawSize[0], `${path}.size[0]`, 1, MAX_ASSET_DIMENSION),
+    expectBoundedInt(rawSize[1], `${path}.size[1]`, 1, MAX_ASSET_DIMENSION),
+  ];
   return {
     id: optionalString(r.id, `${path}.id`) ?? key,
     name: optionalString(r.name, `${path}.name`) ?? key,
     kind: tileKind(r.kind, `${path}.kind`),
     side: wallSide(r.side, `${path}.side`),
     file: expectString(r.file, `${path}.file`),
-    size: expectPair(r.size, `${path}.size`),
+    size,
     footprint: footprint(r.footprint, `${path}.footprint`),
     anchor: { px: expectNumber(anchor.px, `${path}.anchor.px`), py: expectNumber(anchor.py, `${path}.anchor.py`) },
-    verticalStrips: strips(r.verticalStrips, `${path}.verticalStrips`),
+    verticalStrips: strips(r.verticalStrips, `${path}.verticalStrips`, size[0], size[1]),
   };
 }
 
 function furnitureLayer(value: unknown, path: string): FurnitureLayerSpec {
   const r = expectRecord(value, path);
   const pivot = expectRecord(r.pivot, `${path}.pivot`);
-  const offset: JsonRecord = r.offset === undefined ? {} : expectRecord(r.offset, `${path}.offset`);
-  const width = expectNumber(r.width, `${path}.width`);
-  const height = expectNumber(r.height, `${path}.height`);
-  const decodedStrips = strips(r.verticalStrips, `${path}.verticalStrips`);
+  const width = expectBoundedInt(r.width, `${path}.width`, 1, MAX_ASSET_DIMENSION);
+  const height = expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION);
+  const decodedStrips = strips(r.verticalStrips, `${path}.verticalStrips`, width, height);
   return {
     file: expectString(r.file, `${path}.file`),
     width,
@@ -321,12 +385,13 @@ function furnitureLayer(value: unknown, path: string): FurnitureLayerSpec {
         ? decodedStrips
         : [{ stripIndex: 0, x: 0, y: 0, width, height, tileAnchor: { dx: 0, dz: 0 }, depthBias: 0 }],
     pivot: { px: expectNumber(pivot.px, `${path}.pivot.px`), py: expectNumber(pivot.py, `${path}.pivot.py`) },
-    offset: {
-      dx: optionalNumber(offset.dx, `${path}.offset.dx`, 0),
-      dy: optionalNumber(offset.dy, `${path}.offset.dy`, 0),
-    },
+    offset: r.offset === undefined ? { dx: 0, dy: 0 } : pixelOffset(r.offset, `${path}.offset`),
     depthOffset: optionalNumber(r.depthOffset, `${path}.depthOffset`, 0),
   };
+}
+
+function facingSign(value: unknown, path: string): 1 | -1 {
+  return expectNumber(value, path) < 0 ? -1 : 1;
 }
 
 function seatAnchor(value: unknown, path: string): SeatAnchorSpec {
@@ -335,19 +400,51 @@ function seatAnchor(value: unknown, path: string): SeatAnchorSpec {
     dx: expectNumber(r.dx, `${path}.dx`),
     dz: expectNumber(r.dz, `${path}.dz`),
     isBack: expectBoolean(r.isBack, `${path}.isBack`),
-    facing: expectNumber(r.facing, `${path}.facing`) < 0 ? -1 : 1,
+    facing: facingSign(r.facing, `${path}.facing`),
   };
 }
 
 function seatLayer(value: unknown, path: string): SeatLayerSpec {
   const r = expectRecord(value, path);
-  const sit: JsonRecord = r.sitOffsetPx === undefined ? {} : expectRecord(r.sitOffsetPx, `${path}.sitOffsetPx`);
   return {
     anchorByRotation: byRotation(r.anchorByRotation, `${path}.anchorByRotation`, seatAnchor),
-    sitOffsetPx: {
-      dx: optionalNumber(sit.dx, `${path}.sitOffsetPx.dx`, 0),
-      dy: optionalNumber(sit.dy, `${path}.sitOffsetPx.dy`, 0),
-    },
+    sitOffsetPx: r.sitOffsetPx === undefined ? { dx: 0, dy: 0 } : pixelOffset(r.sitOffsetPx, `${path}.sitOffsetPx`),
+  };
+}
+
+function direction(value: unknown, path: string): FurnitureDirection {
+  const dir = expectString(value, path);
+  if (dir === "SE" || dir === "SW" || dir === "NW" || dir === "NE") return dir;
+  throw new Error(`Unknown furniture direction "${dir}" at "${path}"`);
+}
+
+function chairDrawOrder(value: unknown, path: string): ChairDrawOrder | null {
+  const order = optionalString(value, path);
+  if (order === null || order === "in_front_of_character" || order === "behind_character") return order;
+  throw new Error(`Unknown chair draw order "${order}" at "${path}"`);
+}
+
+function sitFacing(value: unknown, path: string): SitFacingSpec {
+  const r = expectRecord(value, path);
+  return {
+    dir: direction(r.dir, `${path}.dir`),
+    isBack: expectBoolean(r.isBack, `${path}.isBack`),
+    facing: facingSign(r.facing, `${path}.facing`),
+  };
+}
+
+function rotationSpec(value: unknown, path: string): FurnitureRotationSpec {
+  const r = expectRecord(value, path);
+  return {
+    dir: direction(r.dir, `${path}.dir`),
+    flipX: expectBoolean(r.flipX, `${path}.flipX`),
+    footprint: footprint(r.footprint, `${path}.footprint`),
+    frontLayer: furnitureLayer(r.frontLayer, `${path}.frontLayer`),
+    backLayer: nullable(r.backLayer, `${path}.backLayer`, furnitureLayer),
+    chairDrawOrder: chairDrawOrder(r.chairDrawOrder, `${path}.chairDrawOrder`),
+    seatAnchorGrid: nullable(r.seatAnchorGrid, `${path}.seatAnchorGrid`, gridOffset),
+    sitOffsetPx: nullable(r.sitOffsetPx, `${path}.sitOffsetPx`, pixelOffset),
+    sitFacing: nullable(r.sitFacing, `${path}.sitFacing`, sitFacing),
   };
 }
 
@@ -357,21 +454,31 @@ function item(value: unknown, path: string, key: string): FurnitureItemSpec {
   const shadow = expectRecord(r.shadow, `${path}.shadow`);
   const baseFootprint = footprint(r.footprint, `${path}.footprint`);
   const category = expectString(r.category, `${path}.category`);
+  const footprintsByRotation =
+    r.footprintsByRotation === undefined
+      ? {
+          "0": baseFootprint,
+          "1": { w: baseFootprint.h, h: baseFootprint.w },
+          "2": baseFootprint,
+          "3": { w: baseFootprint.h, h: baseFootprint.w },
+        }
+      : byRotation(r.footprintsByRotation, `${path}.footprintsByRotation`, footprint);
+  for (const rotKey of ROTATION_KEYS) {
+    assertRotationFootprint(footprintsByRotation[rotKey], baseFootprint, rotKey, `${path}.footprintsByRotation.${rotKey}`);
+  }
+  const rotations = nullable(r.rotations, `${path}.rotations`, (v, p) => byRotation(v, p, rotationSpec));
+  if (rotations) {
+    for (const rotKey of ROTATION_KEYS) {
+      assertRotationFootprint(rotations[rotKey].footprint, baseFootprint, rotKey, `${path}.rotations.${rotKey}.footprint`);
+    }
+  }
   return {
     id: optionalString(r.id, `${path}.id`) ?? key,
     name: optionalString(r.name, `${path}.name`) ?? key,
     category: category === "station" ? "station" : "prop",
     stationKind: optionalString(r.stationKind, `${path}.stationKind`),
     footprint: baseFootprint,
-    footprintsByRotation:
-      r.footprintsByRotation === undefined
-        ? {
-            "0": baseFootprint,
-            "1": { w: baseFootprint.h, h: baseFootprint.w },
-            "2": baseFootprint,
-            "3": { w: baseFootprint.h, h: baseFootprint.w },
-          }
-        : byRotation(r.footprintsByRotation, `${path}.footprintsByRotation`, footprint),
+    footprintsByRotation,
     layers: {
       back: nullable(layers.back, `${path}.layers.back`, furnitureLayer),
       seat: nullable(layers.seat, `${path}.layers.seat`, seatLayer),
@@ -382,6 +489,7 @@ function item(value: unknown, path: string, key: string): FurnitureItemSpec {
       ry: expectNumber(shadow.ry, `${path}.shadow.ry`),
       offsetY: optionalNumber(shadow.offsetY, `${path}.shadow.offsetY`, 0),
     },
+    rotations,
   };
 }
 
@@ -403,8 +511,8 @@ function assetEntry(value: unknown, path: string): PackAssetEntry {
   return {
     id: expectString(r.id, `${path}.id`),
     file: expectString(r.file, `${path}.file`),
-    width: expectNumber(r.width, `${path}.width`),
-    height: expectNumber(r.height, `${path}.height`),
+    width: expectBoundedInt(r.width, `${path}.width`, 1, MAX_ASSET_DIMENSION),
+    height: expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION),
     bytes: optionalNumber(r.bytes, `${path}.bytes`, 0),
     sha256: optionalString(r.sha256, `${path}.sha256`) ?? "",
   };

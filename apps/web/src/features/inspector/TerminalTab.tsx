@@ -2,7 +2,7 @@
  * Desktop-only PTY handoff (lazy-loaded; mounts only while the Terminal tab is active). Shows the
  * opaque `TerminalHandoffLease` and quick-launches `pty_only` commands. Owns the `terminal` focus scope.
  */
-import type { SeatInstance, TerminalHandoffLease } from "@agc/shared-types";
+import type { SeatInstance, TerminalHandoffLease } from "@acr/shared-types";
 import { SquareTerminal } from "lucide-react";
 import type { ReactElement } from "react";
 import { useState } from "react";

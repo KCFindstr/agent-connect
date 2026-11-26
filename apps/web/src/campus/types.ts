@@ -2,10 +2,11 @@
  * Campus engine public types.
  *
  * Domain/runtime DTOs (`CampusSnapshot`, `TownObject`, `SeatRuntimeSnapshot`, …) come exclusively
- * from `@agc/shared-types`; this module only declares scene I/O contracts and the typed shape of the
+ * from `@acr/shared-types`; this module only declares scene I/O contracts and the typed shape of the
  * art-pack JSON manifests (`manifest.json`, `rigs.json`, `furniture.json`).
  */
 import type {
+  AxialRotation,
   CampusSnapshot,
   GridCoord,
   ObjectId,
@@ -13,7 +14,7 @@ import type {
   ProjectId,
   SeatId,
   StationKind,
-} from "@agc/shared-types";
+} from "@acr/shared-types";
 
 export type { LightingMood } from "../ui";
 
@@ -248,6 +249,38 @@ export interface SeatLayerSpec {
   sitOffsetPx: { dx: number; dy: number };
 }
 
+/** Screen compass direction of an authored station view (`0=SE, 1=SW, 2=NW, 3=NE`). */
+export type FurnitureDirection = "SE" | "SW" | "NW" | "NE";
+
+/**
+ * Chair vs. seated character: a back-3/4 sitter (SE/SW) is covered by the chair backrest; a
+ * front-3/4 sitter (NW/NE) leans against a chair drawn behind them.
+ */
+export type ChairDrawOrder = "in_front_of_character" | "behind_character";
+
+export interface SitFacingSpec {
+  dir: FurnitureDirection;
+  isBack: boolean;
+  facing: 1 | -1;
+}
+
+/** One authored axial direction of a rotatable station (`furniture.json → items.*.rotations`). */
+export interface FurnitureRotationSpec {
+  dir: FurnitureDirection;
+  /** Mirror the art horizontally: SW / NE reuse the SE / NW art flipped. */
+  flipX: boolean;
+  footprint: FootprintSpec;
+  /** Station body; its strip `tileAnchor`s are already oriented for this rotation. */
+  frontLayer: FurnitureLayerSpec;
+  /** Chair art (`chair_back_se` for SE/SW, `chair_front_nw` for NW/NE). */
+  backLayer: FurnitureLayerSpec | null;
+  chairDrawOrder: ChairDrawOrder | null;
+  /** Seat (character feet) offset from the anchor-tile centre, in grid units. */
+  seatAnchorGrid: TileAnchorOffset | null;
+  sitOffsetPx: { dx: number; dy: number } | null;
+  sitFacing: SitFacingSpec | null;
+}
+
 export interface FurnitureItemSpec {
   id: string;
   name: string;
@@ -262,6 +295,8 @@ export interface FurnitureItemSpec {
     front: FurnitureLayerSpec | null;
   };
   shadow: { rx: number; ry: number; offsetY: number };
+  /** Grid-locked 4-direction art; `null` for non-rotatable props, which render from `layers`. */
+  rotations: Readonly<Record<RotationKey, FurnitureRotationSpec>> | null;
 }
 
 export interface FurnitureManifest {
@@ -353,7 +388,7 @@ export interface BuildPlacementDraft {
   /** `furniture.json` item id (falls back to the station kind default). */
   assetId: string;
   stationKind: StationKind;
-  rot: number;
+  rot: AxialRotation;
   /** Set when relocating an existing object instead of placing a new one. */
   movingObjectId: ObjectId | null;
 }
@@ -370,7 +405,7 @@ export interface BuildPlacementPreview {
   stationKind: StationKind;
   gx: number;
   gz: number;
-  rot: number;
+  rot: AxialRotation;
   cells: readonly GridCoord[];
   valid: boolean;
   blockedReason: BuildBlockedReason | null;
@@ -451,6 +486,7 @@ export type CampusHitResult =
   | { kind: "subagent"; parentSeatId: SeatId; childId: string }
   | { kind: "object"; objectId: ObjectId }
   | { kind: "pod_table"; projectId: ProjectId }
+  | { kind: "pod_rug"; projectId: ProjectId }
   | { kind: "tile"; gx: number; gz: number };
 
 /** Payload dragged in from the bottom CrossPet dock. */
@@ -485,10 +521,14 @@ export type OverlayStateTone = "sleeping" | "ready" | "working" | "alert";
 interface OverlayItemBase {
   /** Stable key; also the position-frame key. */
   key: string;
+}
+
+/** Items anchored to a seated character. */
+interface SeatOverlayItemBase extends OverlayItemBase {
   seatId: SeatId;
 }
 
-export interface NameplateOverlayItem extends OverlayItemBase {
+export interface NameplateOverlayItem extends SeatOverlayItemBase {
   kind: "nameplate";
   displayName: string;
   isLead: boolean;
@@ -499,7 +539,7 @@ export interface NameplateOverlayItem extends OverlayItemBase {
   selected: boolean;
 }
 
-export interface BubbleOverlayItem extends OverlayItemBase {
+export interface BubbleOverlayItem extends SeatOverlayItemBase {
   kind: "bubble";
   text: string;
   toolLabel: string | null;
@@ -508,19 +548,19 @@ export interface BubbleOverlayItem extends OverlayItemBase {
   previewLines: readonly string[];
 }
 
-export interface ApprovalSealOverlayItem extends OverlayItemBase {
+export interface ApprovalSealOverlayItem extends SeatOverlayItemBase {
   kind: "approval_seal";
   count: number;
   displayName: string;
 }
 
-export interface EdgeArrowOverlayItem extends OverlayItemBase {
+export interface EdgeArrowOverlayItem extends SeatOverlayItemBase {
   kind: "edge_arrow";
   displayName: string;
   family: string;
 }
 
-export interface SubagentBadgeOverlayItem extends OverlayItemBase {
+export interface SubagentBadgeOverlayItem extends SeatOverlayItemBase {
   kind: "subagent_badge";
   childId: string;
   nickname: string;
@@ -529,12 +569,25 @@ export interface SubagentBadgeOverlayItem extends OverlayItemBase {
   selected: boolean;
 }
 
+/** Floating tag over the hovered Project Carpet (click → Project Showcase). */
+export interface ProjectTagOverlayItem extends OverlayItemBase {
+  kind: "project_tag";
+  projectId: ProjectId;
+  name: string;
+  shapeGlyph: string;
+  accentColor: string;
+  gitBranch: string | null;
+  activeSeatCount: number;
+  pendingApprovalCount: number;
+}
+
 export type ProjectedOverlayItem =
   | NameplateOverlayItem
   | BubbleOverlayItem
   | ApprovalSealOverlayItem
   | EdgeArrowOverlayItem
-  | SubagentBadgeOverlayItem;
+  | SubagentBadgeOverlayItem
+  | ProjectTagOverlayItem;
 
 export type OverlayItemKind = ProjectedOverlayItem["kind"];
 
@@ -560,6 +613,8 @@ export interface CampusActionCallbacks {
   onOpenApprovals?: (seatId: SeatId) => void;
   onInspectStation?: (objectId: ObjectId) => void;
   onOpenProjectTalk?: (projectId: ProjectId) => void;
+  /** A Project Carpet (or its floating tag) was clicked outside Build Mode. */
+  onOpenProjectShowcase?: (projectId: ProjectId) => void;
   onCharacterDrop?: (drop: CharacterDropResult) => void;
   onBuildPreviewChange?: (preview: BuildPlacementPreview | null) => void;
   onBuildPlace?: (preview: BuildPlacementPreview) => void;

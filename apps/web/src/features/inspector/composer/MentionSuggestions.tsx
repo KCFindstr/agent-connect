@@ -1,5 +1,5 @@
 /** `@mention` picker: canonical `@Seat·pod` handles, live campus spotlight, cold-wake estimates. */
-import type { SeatId } from "@agc/shared-types";
+import type { SeatId } from "@acr/shared-types";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
@@ -58,7 +58,7 @@ export function MentionSuggestions({ listId, items, activeIndex, onHover, onPick
                 <p className="truncate font-mono text-[13px] font-extrabold text-ink">@{entry.handle}</p>
                 <p className="flex items-center gap-1.5 truncate text-[11.5px] text-ink-muted">
                   {entry.pod ? <PodShapeGlyph pod={entry.pod} size={12} /> : null}
-                  {entry.pod?.name ?? "—"}
+                  {entry.pod?.name ?? "-"}
                 </p>
               </div>
               <GuildBadge size="sm" tone={asleep ? "lavender" : "mint"} variant="outline">

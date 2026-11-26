@@ -1,4 +1,4 @@
-/* Scrim, modal dialog, slide-over drawer / bottom sheet, toast cards. */
+/* Scrim, modal dialog, slide-over drawer / bottom sheet, popover menu, toast cards. */
 @layer components {
   .pcr-scrim {
     position: fixed;
@@ -109,11 +109,100 @@
   .pcr-drawer--right .pcr-panel-header {
     border-top-right-radius: 0;
   }
+  .pcr-drawer .pcr-modal-footer {
+    padding: 0.55rem 0.8rem 0.65rem;
+  }
   .pcr-drawer--right .pcr-modal-footer {
     border-bottom-right-radius: 0;
   }
   .pcr-drawer--bottom .pcr-modal-footer {
     border-radius: 0;
+  }
+
+  /* ── Popover menu (language picker): fixed, right-aligned under its trigger ── */
+  .pcr-menu {
+    position: fixed;
+    z-index: 70;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 208px;
+    max-width: calc(100vw - 16px);
+    padding: 5px;
+    border-radius: 16px;
+    border: 1.5px solid var(--color-gold);
+    background: color-mix(in srgb, var(--color-parchment-elevated) 96%, transparent);
+    backdrop-filter: blur(12px) saturate(1.15);
+    -webkit-backdrop-filter: blur(12px) saturate(1.15);
+    color: var(--color-ink);
+    box-shadow: 0 16px 32px -14px var(--pcr-panel-shadow);
+    animation: pcr-fade-in 140ms ease-out both;
+  }
+  .pcr-menu-title {
+    padding: 5px 10px 3px;
+    color: var(--color-ink-muted);
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.2;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .pcr-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 38px;
+    padding: 0 10px;
+    border-radius: 11px;
+    color: var(--color-ink-soft);
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1.2;
+    text-align: start;
+    cursor: pointer;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+  .pcr-menu-item:hover,
+  .pcr-menu-item:focus-visible {
+    background: var(--color-vellum);
+    color: var(--color-ink);
+    outline: none;
+  }
+  .pcr-menu-item:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--color-sky);
+  }
+  .pcr-menu-item[aria-checked="true"] {
+    background: color-mix(in srgb, var(--color-amber-hi) 30%, var(--color-parchment-elevated));
+    color: var(--color-ink);
+    font-weight: 800;
+  }
+  .pcr-menu-code {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    min-width: 34px;
+    height: 20px;
+    padding-inline: 6px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--color-gold) 70%, transparent);
+    color: var(--color-ink-muted);
+    font-family: var(--font-display);
+    font-size: 10.5px;
+    font-weight: 800;
+    line-height: 1;
+  }
+  .pcr-menu-check {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    color: var(--color-gold-deep);
   }
 
   /* ── GuildToast ─────────────────────────────────────────────── */

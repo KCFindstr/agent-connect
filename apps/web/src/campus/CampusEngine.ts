@@ -7,7 +7,7 @@
 // shader & uniform-sync implementations so the packaged Tauri `script-src 'self'` CSP can run it (P0-01).
 import "pixi.js/unsafe-eval";
 
-import type { ObjectId, ProjectId, SeatId } from "@agc/shared-types";
+import type { ObjectId, ProjectId, SeatId } from "@acr/shared-types";
 import { Application, Container, type Ticker } from "pixi.js";
 
 import { isCanvasHotkeyAllowed } from "../hooks";
@@ -17,7 +17,15 @@ import { CameraController } from "./CameraController";
 import { CharacterLayer } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
 import { FurnitureLayer, type PodTablePlacement } from "./FurnitureLayer";
-import { buildOccupancy, itemCells, resolveItemSpec, validatePlacement } from "./furnitureGeometry";
+import {
+  buildOccupancy,
+  draftRugFootprint,
+  placementCells,
+  resolveItemSpec,
+  rugBounds,
+  seatPlacementFor,
+  validatePlacement,
+} from "./furnitureGeometry";
 import { InputRouter } from "./InputRouter";
 import {
   DEFAULT_ISO,
@@ -27,6 +35,9 @@ import {
   createIsoProjection,
   gridToWorld,
   isPointInViewport,
+  nextRot,
+  normalizeRot,
+  worldToGrid,
   worldToScreen,
   worldToTile,
   type IsoProjection,
@@ -61,6 +72,7 @@ import {
   type CameraBookmark,
   type CharacterDragSource,
   type ExternalDragPayload,
+  type FurnitureManifest,
   type LightingMood,
   type MentionSpotlightTarget,
   type MinimapMarker,
@@ -98,6 +110,13 @@ const CAMERA_NOTIFY_INTERVAL_S = 0.1;
 /** Minimap refresh cadence while something actually changed (event-driven, never polled). */
 const MINIMAP_NOTIFY_INTERVAL_S = 0.25;
 const HIDDEN_ANCHOR: Readonly<OverlayAnchor> = Object.freeze({ x: 0, y: 0, visible: false, angleRad: 0 });
+/**
+ * A released Project Carpet hover lingers this long, so the pointer can cross from the carpet onto
+ * its floating DOM tag (which fires the canvas `pointerleave` first) without dismissing the tag.
+ */
+const POD_HOVER_GRACE_S = 0.2;
+/** Gap between a Project Carpet's front corner and its floating tag (CSS px). */
+const PROJECT_TAG_GAP_PX = 6;
 
 export class CampusEngine {
   /** DOM overlay feed (items + per-frame anchors). */
@@ -139,6 +158,8 @@ export class CampusEngine {
   /** Monotonic context-loss generation: a restore only publishes if no newer loss happened (P1-12). */
   private contextGen = 0;
   private contextLost = false;
+  /** True once a WebGL context loss occurred until a post-layers restore completes (P1 #6). */
+  private needsContextRestore = false;
   /** Reused per-frame overlay anchors (zero per-tick Map / object allocation, P2-01). */
   private readonly overlayFrame = new Map<string, OverlayAnchor>();
   private readonly overlayStamp = new Map<string, number>();
@@ -148,6 +169,14 @@ export class CampusEngine {
   private minimapTimer = 0;
   private dragCompat: Map<ObjectId, boolean> | null = null;
   private externalDragCleanup: (() => void) | null = null;
+  /** Project Carpet hover sources: the canvas (`pod_rug` hit) and the floating DOM tag. */
+  private rugHoverPodId: ProjectId | null = null;
+  private tagHoverPodId: ProjectId | null = null;
+  private hoveredPodId: ProjectId | null = null;
+  private podHoverReleaseS = 0;
+  private hoveredTagCandidateIdx = 0;
+  /** Measured CSS size of the rendered `OverlayProjectTag` button for accurate 2D occlusion checks (P2 #5). */
+  private projectTagSize: { width: number; height: number } = { width: 220, height: 28 };
 
   constructor(options: CampusEngineOptions = {}) {
     this.callbacks = options.callbacks ?? {};
@@ -212,7 +241,13 @@ export class CampusEngine {
       this.layers = this.buildLayers(app, pack);
 
       this.input = new InputRouter(canvas, this.camera, this.inputHandlers());
-      this.cleanups.push(this.camera.attachKeyboard(window), this.attachHotkeys());
+      const onWindowBlur = (): void => this.clearHoverState();
+      window.addEventListener("blur", onWindowBlur);
+      this.cleanups.push(
+        this.camera.attachKeyboard(window),
+        this.attachHotkeys(),
+        () => window.removeEventListener("blur", onWindowBlur),
+      );
       this.resizeObserver = new ResizeObserver(() => this.handleResize());
       this.resizeObserver.observe(host);
       this.handleResize();
@@ -229,8 +264,11 @@ export class CampusEngine {
         // Lost while loading: stay parked until `webglcontextrestored` rebuilds the graphics.
         app.ticker.stop();
         this.setStatus("context_lost");
+      } else if (this.needsContextRestore) {
+        // Context lost & restored while assets were still loading: complete recovery now that layers exist.
+        void this.restoreAfterContextLoss(this.contextGen);
       } else {
-        this.setStatus("ready");
+        this.enterReadyState();
       }
       this.callbacks.onAssetsReady?.(pack.report);
     } catch (error) {
@@ -328,9 +366,57 @@ export class CampusEngine {
   setBuildMode(state: BuildModeState): void {
     this.build = state;
     if (!state.enabled) this.localDraft = null;
+    else this.clearHoverState();
     this.layers?.tileMap.setBuildMode(state.enabled);
     this.layers?.furniture.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
     this.refreshBuildPreview();
+  }
+
+  /** Clear all canvas & floating-tag hover state (used on camera moves, modal open, drag start, blur). */
+  clearHoverState(): void {
+    const hadHover =
+      this.hoverSignature !== "" ||
+      this.hoveredPodId !== null ||
+      this.rugHoverPodId !== null ||
+      this.tagHoverPodId !== null ||
+      this.podHoverReleaseS > 0;
+    this.hoverSignature = "";
+    this.layers?.furniture.setHover(null);
+    this.clearPodHover();
+    const canvas = this.app?.canvas;
+    if (canvas && !(this.build.enabled && this.activeDraft())) canvas.style.cursor = "grab";
+    if (hadHover) this.callbacks.onHoverChange?.(null);
+  }
+
+  /**
+   * Resolve a click on the floating Project Carpet tag through the exact same foreground hit test as
+   * the canvas so the tag can never steal a click intended for an overlapping character or station.
+   */
+  activateProjectTag(projectId: ProjectId, clientX: number, clientY: number): void {
+    const layers = this.layers;
+    if (!layers || this.build.enabled) return;
+    if (Number.isFinite(clientX) && Number.isFinite(clientY) && (clientX !== 0 || clientY !== 0)) {
+      const local = this.clientToLocal(clientX, clientY);
+      const world = this.camera.screenToWorld(local.x, local.y);
+      const foreground = layers.characters.hitTest(world.x, world.y) ?? layers.furniture.hitTestObject(world.x, world.y);
+      if (foreground) {
+        this.handleClick(foreground, local.x, local.y);
+        return;
+      }
+    }
+    this.clearHoverState();
+    this.callbacks.onOpenProjectShowcase?.(projectId);
+  }
+
+  /** Update measured DOM dimensions of the floating Project Carpet tag so occlusion tests match its real box. */
+  setProjectTagSize(width: number, height: number): void {
+    if (width > 0 && height > 0) this.projectTagSize = { width, height };
+  }
+
+  /** The floating Project Carpet tag reports pointer enter / leave so crossing onto it keeps it open. */
+  setProjectTagHover(projectId: ProjectId | null): void {
+    this.tagHoverPodId = this.build.enabled ? null : projectId;
+    this.syncPodHover();
   }
 
   /** Width of a right-side drawer covering the canvas (auto-pan + edge-arrow clamp). */
@@ -359,19 +445,23 @@ export class CampusEngine {
   focusSeat(seatId: SeatId, rightInsetPx: number = this.rightInsetPx): boolean {
     const anchor = this.layers?.characters.getSeatAnchor(seatId);
     if (!anchor) return false;
+    this.clearHoverState();
     this.camera.focusWorldPoint(anchor.feet.x, (anchor.feet.y + anchor.headTop.y) / 2, rightInsetPx);
     return true;
   }
 
   focusWorldPoint(wx: number, wy: number, rightInsetPx: number = this.rightInsetPx): void {
+    this.clearHoverState();
     this.camera.focusWorldPoint(wx, wy, rightInsetPx);
   }
 
   zoomBy(steps: number): void {
+    this.clearHoverState();
     this.camera.zoomBy(steps);
   }
 
   resetCamera(): void {
+    this.clearHoverState();
     this.camera.resetView(this.reduceMotion);
   }
 
@@ -380,6 +470,7 @@ export class CampusEngine {
   }
 
   goToBookmark(id: string): boolean {
+    this.clearHoverState();
     return this.camera.goToBookmark(id);
   }
 
@@ -423,13 +514,15 @@ export class CampusEngine {
     };
   }
 
-  /** Canvas-local CSS px hit test (topmost character → furniture → floor tile). */
+  /** Canvas-local CSS px hit test (topmost character → furniture → Project Carpet → floor tile). */
   hitTestScreen(sx: number, sy: number): CampusHitResult | null {
     const layers = this.layers;
     if (!layers) return null;
     const world = this.camera.screenToWorld(sx, sy);
     const hit = layers.characters.hitTest(world.x, world.y) ?? layers.furniture.hitTestObject(world.x, world.y);
     if (hit) return hit;
+    const podRug = layers.tileMap.hitTestPodRug(world.x, world.y);
+    if (podRug) return { kind: "pod_rug", projectId: podRug };
     const tile = worldToTile(world.x, world.y, this.proj);
     return this.index.walkable.has(cellKey(tile.gx, tile.gz)) ? { kind: "tile", gx: tile.gx, gz: tile.gz } : null;
   }
@@ -438,6 +531,7 @@ export class CampusEngine {
   startExternalDrag(payload: ExternalDragPayload, clientX: number, clientY: number): void {
     const layers = this.layers;
     if (!layers || this.status !== "ready") return;
+    this.clearHoverState();
     this.cancelExternalDrag();
     const local = this.clientToLocal(clientX, clientY);
     layers.characters.beginDockDrag(payload.family, this.dragWorldPoint(local));
@@ -578,7 +672,7 @@ export class CampusEngine {
       shadowRoot,
       dragRoot,
     });
-    const ghost = new BuildGhost({ loader: this.loader, proj, artScale, palette });
+    const ghost = new BuildGhost({ loader: this.loader, furniture, proj, artScale, palette });
     const fx = new PaperAirplaneFx(palette, this.loader.glowTexture);
     const lighting = new LightingOverlay(this.loader.glowTexture);
 
@@ -610,7 +704,7 @@ export class CampusEngine {
     const pack = this.pack;
     if (!layers || !pack) return;
     const { furniture } = pack;
-    this.index = indexScene(this.scene.snapshot);
+    this.index = indexScene(this.scene.snapshot, furniture);
     this.podLayouts = computePodLayouts(this.index, furniture);
     this.podTables = this.podLayouts.flatMap((p) => (p.tableTile ? [{ projectId: p.projectId, tile: p.tableTile }] : []));
 
@@ -632,6 +726,7 @@ export class CampusEngine {
     layers.characters.setSelection(this.scene.selection.seatId, this.scene.selection.subagent);
     layers.furniture.setSelectedObject(this.scene.selection.objectId);
     this.camera.setWorldBounds(this.worldBounds());
+    if (this.hoveredPodId !== null && !this.podLayouts.some((pod) => pod.projectId === this.hoveredPodId)) this.clearPodHover();
     this.refreshOverlayItems();
     this.refreshBuildPreview();
     this.minimapDirty = true;
@@ -647,7 +742,97 @@ export class CampusEngine {
   }
 
   private refreshOverlayItems(): void {
-    this.overlay.setItems(buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null));
+    this.overlay.setItems(buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId));
+  }
+
+  // ── Project Carpet hover ──────────────────────────────────────────────────
+
+  /** Show the hovered carpet at once; a release only lands after `POD_HOVER_GRACE_S` (see `tickPodHover`). */
+  private syncPodHover(): void {
+    const wanted = this.tagHoverPodId ?? this.rugHoverPodId;
+    if (wanted !== null) {
+      this.podHoverReleaseS = 0;
+      this.applyHoveredPod(wanted);
+    } else if (this.hoveredPodId !== null && this.podHoverReleaseS <= 0) {
+      this.podHoverReleaseS = POD_HOVER_GRACE_S;
+    }
+  }
+
+  private tickPodHover(dt: number): void {
+    if (this.podHoverReleaseS <= 0) return;
+    this.podHoverReleaseS -= dt;
+    if (this.podHoverReleaseS <= 0) this.applyHoveredPod(this.tagHoverPodId ?? this.rugHoverPodId);
+  }
+
+  private clearPodHover(): void {
+    this.rugHoverPodId = null;
+    this.tagHoverPodId = null;
+    this.podHoverReleaseS = 0;
+    this.applyHoveredPod(null);
+  }
+
+  private applyHoveredPod(projectId: ProjectId | null): void {
+    if (projectId === this.hoveredPodId) return;
+    this.hoveredPodId = projectId;
+    this.layers?.tileMap.setHoveredPod(projectId);
+    this.refreshOverlayItems();
+  }
+
+  /** Candidate anchors for a Project Carpet tag; prefers front-bottom, avoiding foreground hits (P2 #10). */
+  private placeProjectTag(key: string, projectId: ProjectId, viewport: { width: number; height: number }): void {
+    const layers = this.layers;
+    const rug = this.podLayouts.find((pod) => pod.projectId === projectId)?.rug;
+    if (!layers || !rug) {
+      this.writeAnchor(key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+      return;
+    }
+    const cam = this.camera.transform;
+    const candidates: Array<{ world: Vec2; dy: number }> = [
+      { world: gridToWorld(rug.maxGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
+      { world: gridToWorld(rug.minGx, rug.minGz, 0, this.proj), dy: -(PROJECT_TAG_GAP_PX + 28) },
+      { world: gridToWorld(rug.minGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
+      { world: gridToWorld(rug.maxGx, rug.minGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
+    ];
+    const tagW = this.projectTagSize.width;
+    const tagH = this.projectTagSize.height;
+    const halfW = tagW / 2;
+    const occluded = (sx: number, sy: number): boolean => {
+      // Check a 2D 5×3 grid spanning the full measured `[sx - halfW, sx + halfW] × [sy, sy + tagH]` tag rect.
+      for (const fy of [0.1, 0.5, 0.9]) {
+        const py = sy + tagH * fy;
+        for (const fx of [-1, -0.5, 0, 0.5, 1]) {
+          const w = this.camera.screenToWorld(sx + halfW * fx, py);
+          if (layers.characters.hitTest(w.x, w.y) || layers.furniture.hitTestObject(w.x, w.y)) return true;
+        }
+      }
+      return false;
+    };
+    // While the pointer is on the tag, prefer its current anchor only if it stays unobstructed.
+    if (this.tagHoverPodId === projectId) {
+      const chosen = candidates[this.hoveredTagCandidateIdx] ?? candidates[0];
+      if (chosen) {
+        const p = worldToScreen(chosen.world.x, chosen.world.y, cam);
+        const y = p.y + chosen.dy;
+        if (isPointInViewport({ x: p.x, y }, viewport, 48) && !occluded(p.x, y)) {
+          this.writeAnchor(key, p.x, y, true, 0);
+          return;
+        }
+      }
+    }
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      const candidate = candidates[idx];
+      if (!candidate) continue;
+      const p = worldToScreen(candidate.world.x, candidate.world.y, cam);
+      const y = p.y + candidate.dy;
+      if (!isPointInViewport({ x: p.x, y }, viewport, 48)) continue;
+      if (!occluded(p.x, y)) {
+        this.hoveredTagCandidateIdx = idx;
+        this.writeAnchor(key, p.x, y, true, 0);
+        return;
+      }
+    }
+    // Every candidate corner collides with a foreground character or station: hide instead of intercepting clicks.
+    this.writeAnchor(key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
   }
 
   private applyReduceMotion(): void {
@@ -663,7 +848,11 @@ export class CampusEngine {
     const layers = this.layers;
     if (!layers || this.status !== "ready") return;
     const dt = clampFrameDt(ticker.elapsedMS / 1000);
-    if (this.camera.update(dt, this.reduceMotion)) this.cameraDirty = true;
+    if (this.camera.update(dt, this.reduceMotion)) {
+      this.cameraDirty = true;
+      // Clear stale hover whenever wheel, pinch, drag pan, fling, or keyboard pan moves the camera.
+      this.clearHoverState();
+    }
     this.camera.apply(layers.world);
     layers.tileMap.update(dt);
     layers.furniture.update(dt);
@@ -675,6 +864,7 @@ export class CampusEngine {
       screenToWorld: (x, y) => this.camera.screenToWorld(x, y),
     });
     layers.lighting.update(dt, this.reduceMotion);
+    this.tickPodHover(dt);
     this.pushOverlayFrame();
 
     this.cameraNotifyTimer += dt;
@@ -727,6 +917,10 @@ export class CampusEngine {
       this.writeAnchor(key, x, y, isPointInViewport({ x, y }, viewport, 48), 0);
     };
     for (const item of this.overlay.getItems()) {
+      if (item.kind === "project_tag") {
+        this.placeProjectTag(item.key, item.projectId, viewport);
+        continue;
+      }
       if (item.kind === "subagent_badge") {
         place(item.key, layers.characters.getSubagentAnchor(item.seatId, item.childId)?.headTop ?? null, 0, -2);
         continue;
@@ -786,7 +980,7 @@ export class CampusEngine {
       isBuildPlacing: () => this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
       reduceMotion: () => this.reduceMotion,
       onHover: (sx, sy, hit) => this.handleHover(sx, sy, hit),
-      onClick: (hit) => this.handleClick(hit),
+      onClick: (hit, sx, sy) => this.handleClick(hit, sx, sy),
       onDragStart: (hit, sx, sy) => this.handleDragStart(hit, sx, sy),
       onDragMove: (sx, sy, vx) => this.handleDragMove(sx, sy, vx),
       onDragEnd: (sx, sy, cancelled) => this.handleDragEnd(sx, sy, cancelled),
@@ -812,28 +1006,49 @@ export class CampusEngine {
     if (signature === this.hoverSignature) return;
     this.hoverSignature = signature;
     this.layers?.furniture.setHover(hit);
+    if (this.build.enabled) {
+      this.clearPodHover();
+    } else if (hit?.kind === "pod_rug") {
+      this.rugHoverPodId = hit.projectId;
+      this.syncPodHover();
+    } else if (hit !== null && hit.kind !== "tile") {
+      // Moving onto a foreground character, station, or pod table dismisses the carpet tag immediately.
+      this.clearPodHover();
+    } else {
+      this.rugHoverPodId = null;
+      this.syncPodHover();
+    }
     this.callbacks.onHoverChange?.(hit);
   }
 
-  private handleClick(hit: CampusHitResult | null): void {
+  private handleClick(hit: CampusHitResult | null, sx: number, sy: number): void {
     const cb = this.callbacks;
     if (this.build.enabled) {
-      if (hit?.kind === "object") cb.onBuildPickUp?.(hit.objectId);
+      const pickUp = hit?.kind === "object" ? hit.objectId : hit?.kind === "pod_rug" ? this.carpetObjectAt(hit.projectId, sx, sy) : null;
+      if (pickUp) cb.onBuildPickUp?.(pickUp);
       return;
     }
     switch (hit?.kind) {
       case "seat":
+        this.clearHoverState();
         cb.onSelectSeat?.(hit.seatId);
         return;
       case "subagent":
+        this.clearHoverState();
         cb.onSelectSubagent?.(hit.parentSeatId, hit.childId);
         return;
       case "object":
+        this.clearHoverState();
         cb.onSelectObject?.(hit.objectId);
         cb.onInspectStation?.(hit.objectId);
         return;
       case "pod_table":
+        this.clearHoverState();
         cb.onOpenProjectTalk?.(hit.projectId);
+        return;
+      case "pod_rug":
+        this.clearHoverState();
+        cb.onOpenProjectShowcase?.(hit.projectId);
         return;
       default: {
         const sel = this.scene.selection;
@@ -843,6 +1058,18 @@ export class CampusEngine {
     }
   }
 
+  /** The pod's own Project Carpet object under a screen point (Build Mode pick-up), if it has one. */
+  private carpetObjectAt(projectId: ProjectId, sx: number, sy: number): ObjectId | null {
+    const pack = this.pack;
+    if (!pack) return null;
+    const world = this.camera.screenToWorld(sx, sy);
+    const g = worldToGrid(world.x, world.y, this.proj);
+    const carpet = this.index.objects.find(
+      (o) => o.kind === "rug_pod" && o.projectId === projectId && boundsContainTile(rugBounds(o, pack.furniture), g.gx, g.gz),
+    );
+    return carpet?.id ?? null;
+  }
+
   private handleDragStart(hit: CampusHitResult, sx: number, sy: number): boolean {
     const layers = this.layers;
     if (!layers) return false;
@@ -850,8 +1077,9 @@ export class CampusEngine {
       if (hit.kind !== "object") return false;
       const obj = this.index.objectsById.get(hit.objectId);
       if (!obj) return false;
+      this.clearHoverState();
       this.objectDragId = obj.id;
-      this.localDraft = { assetId: obj.assetId, stationKind: obj.kind, rot: obj.rot, movingObjectId: obj.id };
+      this.localDraft = { assetId: obj.assetId, stationKind: obj.kind, rot: normalizeRot(obj.rot), movingObjectId: obj.id };
       layers.furniture.setMovingObject(obj.id);
       this.callbacks.onBuildPickUp?.(obj.id);
       this.updateBuildPreview(sx, sy);
@@ -859,6 +1087,7 @@ export class CampusEngine {
     }
     if (hit.kind !== "seat") return false;
     if (!layers.characters.beginSeatDrag(hit.seatId, this.dragWorldPoint({ x: sx, y: sy }))) return false;
+    this.clearHoverState();
     this.beginCharacterDrag({ kind: "campus", seatId: hit.seatId });
     return true;
   }
@@ -903,7 +1132,7 @@ export class CampusEngine {
       }
       if ((event.key === "r" || event.key === "R") && this.build.enabled && !event.ctrlKey && !event.metaKey && !event.altKey) {
         if (this.localDraft) {
-          this.localDraft = { ...this.localDraft, rot: (this.localDraft.rot + 1) % 4 };
+          this.localDraft = { ...this.localDraft, rot: nextRot(this.localDraft.rot) };
           this.refreshBuildPreview();
         } else {
           this.callbacks.onBuildRotate?.();
@@ -940,7 +1169,7 @@ export class CampusEngine {
     if (!pack) return map;
     for (const obj of this.index.objects) {
       const item = resolveItemSpec(pack.furniture, obj.kind, obj.assetId);
-      if (!item?.layers.seat) continue;
+      if (!item || !seatPlacementFor(item, obj)) continue;
       map.set(obj.id, isStationCompatible(this.index, pack.furniture, obj.id, seat));
     }
     return map;
@@ -1009,9 +1238,21 @@ export class CampusEngine {
     const world = this.camera.screenToWorld(sx, sy);
     const tile = worldToTile(world.x, world.y, this.proj);
     const item = resolveItemSpec(pack.furniture, draft.stationKind, draft.assetId);
-    const cells = item ? itemCells(item, tile.gx, tile.gz, draft.rot) : [tile];
-    const occupancy = buildOccupancy(this.index.objects, pack.furniture, draft.movingObjectId);
-    for (const table of this.podTables) occupancy.set(cellKey(table.tile.gx, table.tile.gz), `pod-table:${table.projectId}`);
+    const moving = draft.movingObjectId ? this.index.objectsById.get(draft.movingObjectId) : undefined;
+    const draftMetadata: Record<string, unknown> =
+      moving?.metadata ??
+      (draft.stationKind === "rug_pod" ? { ...draftRugFootprint(pack.furniture) } : {});
+    const cells = placementCells(pack.furniture, {
+      kind: draft.stationKind,
+      assetId: draft.assetId,
+      gx: tile.gx,
+      gz: tile.gz,
+      rot: draft.rot,
+      metadata: draftMetadata,
+    });
+    // Project Carpets lie under furniture: they neither block nor get blocked by it.
+    const occupancy =
+      draft.stationKind === "rug_pod" ? new Map<string, ObjectId>() : this.furnitureOccupancy(pack.furniture, draft.movingObjectId);
     const { valid, blockedReason } = validatePlacement(cells, occupancy, this.index.walkable);
     const pod = this.podLayouts.find((p) => boundsContainTile(p.rug, tile.gx + 0.5, tile.gz + 0.5)) ?? null;
     const preview: BuildPlacementPreview = {
@@ -1046,6 +1287,13 @@ export class CampusEngine {
     this.setBuildPreview(preview);
   }
 
+  /** Cells claimed by solid furniture and the Pods' Guild Tables. */
+  private furnitureOccupancy(furniture: FurnitureManifest, excludeObjectId: ObjectId | null): Map<string, ObjectId> {
+    const occupancy = buildOccupancy(this.index.objects, furniture, excludeObjectId);
+    for (const table of this.podTables) occupancy.set(cellKey(table.tile.gx, table.tile.gz), `pod-table:${table.projectId}`);
+    return occupancy;
+  }
+
   private setBuildPreview(preview: BuildPlacementPreview | null): void {
     if (!preview) this.layers?.ghost.hide();
     const before = JSON.stringify(this.buildPreview);
@@ -1061,11 +1309,22 @@ export class CampusEngine {
     this.callbacks.onRendererStatusChange?.(status);
   }
 
+  /** Single entry point to `"ready"`: ensures the ticker is running and overlays are positioned (P1 #6). */
+  private enterReadyState(): void {
+    const app = this.app;
+    if (this.destroyed || this.contextLost || !app || !this.layers) return;
+    if (!app.ticker.started) app.ticker.start();
+    this.setStatus("ready");
+    this.pushOverlayFrame();
+  }
+
   private attachContextHandlers(canvas: HTMLCanvasElement): () => void {
     const onLost = (event: Event): void => {
       event.preventDefault();
       this.contextGen += 1;
       this.contextLost = true;
+      this.needsContextRestore = true;
+      this.clearHoverState();
       this.input?.cancel();
       this.cancelExternalDrag();
       this.app?.ticker.stop();
@@ -1085,12 +1344,17 @@ export class CampusEngine {
   /**
    * Rebuild after `webglcontextrestored` for loss generation `gen`. If the context is lost again (or
    * the engine destroyed) while textures reload, this stale restore neither publishes sources nor
-   * restarts the ticker — the newer restore owns recovery.
+   * restarts the ticker; the newer restore owns recovery.
    */
   private async restoreAfterContextLoss(gen: number): Promise<void> {
     if (this.destroyed || gen !== this.contextGen) return;
     const isCurrent = (): boolean => !this.destroyed && gen === this.contextGen;
     this.setStatus("restoring");
+    // Still loading: keep `needsContextRestore = true` so `mount()` finishes recovery once layers exist.
+    if (!this.layers) {
+      this.contextLost = false;
+      return;
+    }
     try {
       await this.loader.reloadAllAfterContextRestore(isCurrent);
     } catch (error) {
@@ -1099,14 +1363,14 @@ export class CampusEngine {
     }
     if (!isCurrent()) return;
     this.contextLost = false;
+    this.needsContextRestore = false;
     const layers = this.layers;
-    if (!layers) return; // Still loading: `mount()` finishes and starts the ticker itself.
+    if (!layers) return;
     layers.tileMap.rebuildGraphics();
     layers.furniture.rebuildGraphics();
     layers.characters.rebuildGraphics();
     layers.lighting.rebuildGraphics();
     this.applyScene();
-    this.app?.ticker.start();
-    this.setStatus("ready");
+    this.enterReadyState();
   }
 }

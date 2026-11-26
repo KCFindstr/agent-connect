@@ -1,5 +1,5 @@
 /** Shared handles + lookups for the sandbox handler modules. */
-import type { SeatId, SeatInstance, SubagentSummary, UsageSample } from "@agc/shared-types";
+import type { SeatId, SeatInstance, SubagentSummary, UsageSample } from "@acr/shared-types";
 
 import type { ClientEventEmitter } from "../emitter";
 import { DaemonClientError } from "../errors";

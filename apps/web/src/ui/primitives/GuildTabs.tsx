@@ -33,6 +33,8 @@ export interface GuildTabsProps<T extends string> {
   block?: boolean;
   /** Wrap tabs onto multiple rows instead of horizontally clipping on narrow containers. */
   wrap?: boolean;
+  /** Compact tab height & padding for dense panels (e.g. the Inspector). */
+  dense?: boolean;
   /** Share with `GuildTabPanel` to wire `aria-controls` / `aria-labelledby`. */
   idBase?: string;
   className?: string;
@@ -48,6 +50,7 @@ export function GuildTabs<T extends string>({
   tone = "gold",
   block = false,
   wrap = false,
+  dense = false,
   idBase,
   className,
   "aria-label": ariaLabel,
@@ -88,6 +91,7 @@ export function GuildTabs<T extends string>({
         variant === "ribbon" && "pcr-tabs--ribbon",
         block && "pcr-tabs--block",
         wrap && "pcr-tabs--wrap",
+        dense && "pcr-tabs--dense",
         toneClass(tone),
         className,
       )}
@@ -109,10 +113,10 @@ export function GuildTabs<T extends string>({
             tabIndex={item.id === focusableId ? 0 : -1}
             disabled={item.disabled}
             onClick={() => onChange(item.id)}
-            className={cx("pcr-tab", selected && "pcr-text-outline")}
+            className={cx("pcr-tab", selected && tone !== "gold" && "pcr-text-outline")}
           >
             {item.icon ? (
-              <span className="inline-flex" aria-hidden="true">
+              <span className="inline-flex items-center justify-center" aria-hidden="true">
                 {item.icon}
               </span>
             ) : null}

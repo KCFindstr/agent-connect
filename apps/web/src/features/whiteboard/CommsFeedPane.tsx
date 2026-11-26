@@ -3,7 +3,7 @@
  * filter, and the human post composer. In `native_team` mode the pane is the read-only Native Board
  * View: the banner explains it and the Guild composer is not offered (P1-10).
  */
-import type { ProjectPod, SeatInstance, WhiteboardPost } from "@agc/shared-types";
+import type { ProjectPod, SeatInstance, WhiteboardPost } from "@acr/shared-types";
 import { LockKeyhole, Radio } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -57,7 +57,7 @@ function PostCard({ post, author, seatsById }: { post: WhiteboardPost; author: S
             #{post.seq} · {relative(post.createdAt)}
           </span>
         </header>
-        <MarkdownLite text={post.contentMd} className="text-[13px] text-ink" />
+        <MarkdownLite text={post.contentMd} className="text-[13px] leading-relaxed text-ink" />
         {post.mentionSeatIds.length > 0 ? (
           <ul aria-label={t("whiteboard.mentions")} className="flex flex-wrap gap-1">
             {post.mentionSeatIds.map((seatId) => (

@@ -33,7 +33,7 @@ export function interpolate(
   });
 }
 
-/** Pure, non-React translation — usable from stores, Pixi scenes, and tests. */
+/** Pure, non-React translation usable from stores, Pixi scenes, and tests. */
 export function translate(
   locale: Locale,
   key: TranslationKey,

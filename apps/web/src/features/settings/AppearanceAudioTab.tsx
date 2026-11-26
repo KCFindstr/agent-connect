@@ -4,10 +4,9 @@ import type { CSSProperties, ReactElement } from "react";
 import { useId, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
-import type { Locale } from "../../i18n";
-import { SUPPORTED_LOCALES, useI18n } from "../../i18n";
+import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import { configureChimes, getChimeConfig, playChime } from "../../services";
-import { useGuildStore, useUiStore } from "../../stores";
+import { selectLocale, useGuildStore, useUiStore } from "../../stores";
 import type { LightingMood } from "../../ui";
 import { GuildButton, GuildSlider, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { SettingsSection } from "./SettingsSection";
@@ -21,7 +20,7 @@ const MOOD_PREVIEW: Readonly<Record<LightingMood, CSSProperties>> = {
 const MOOD_GLYPH: Readonly<Record<LightingMood, string>> = { morning: "☀", afternoon: "☕", "lantern-evening": "🏮" };
 
 export function AppearanceAudioTab(): ReactElement {
-  const { t, locale, setLocale } = useI18n();
+  const { t, locale } = useI18n();
   const languageLabelId = useId();
   const reducedMotion = useReducedMotion();
   const lightingMood = useUiStore((state) => state.lightingMood);
@@ -34,11 +33,6 @@ export function AppearanceAudioTab(): ReactElement {
   const setReduceMotion = (reduce: boolean | null): void => {
     setReduceMotionOverride(reduce);
     void updateSettings({ reduceMotion: reduce ?? false });
-  };
-
-  const changeLocale = (next: Locale): void => {
-    setLocale(next);
-    void updateSettings({ locale: next });
   };
 
   const changeChimes = (patch: Parameters<typeof configureChimes>[0]): void => setChimes(configureChimes(patch));
@@ -89,20 +83,21 @@ export function AppearanceAudioTab(): ReactElement {
         <div className="flex flex-col gap-1.5">
           <span id={languageLabelId} className="pcr-display text-[13.5px] text-ink">{t("settings.language")}</span>
           <div role="radiogroup" aria-labelledby={languageLabelId} className="grid grid-cols-2 gap-2">
-            {SUPPORTED_LOCALES.map((candidate) => (
+            {LOCALE_REGISTRY.map((descriptor) => (
               <button
-                key={candidate}
+                key={descriptor.code}
                 type="button"
                 role="radio"
-                aria-checked={candidate === locale}
-                lang={candidate}
-                onClick={() => changeLocale(candidate)}
+                aria-checked={descriptor.code === locale}
+                lang={descriptor.code}
+                dir={descriptor.dir}
+                onClick={() => selectLocale(descriptor.code)}
                 className={cx(
                   "rounded-2xl border-2 px-3 py-2 text-[14px] font-extrabold",
-                  candidate === locale ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft hover:bg-vellum",
+                  descriptor.code === locale ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft hover:bg-vellum",
                 )}
               >
-                {t(`settings.language.${candidate}`)}
+                {descriptor.nativeName}
               </button>
             ))}
           </div>

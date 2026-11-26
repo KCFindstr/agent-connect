@@ -1,4 +1,4 @@
-import type { SnackType } from "@agc/shared-types";
+import type { SnackType } from "@acr/shared-types";
 import { create } from "zustand";
 
 export interface RewardBurstInput {

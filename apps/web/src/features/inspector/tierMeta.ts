@@ -1,4 +1,4 @@
-import type { SubagentInteractionTier } from "@agc/shared-types";
+import type { SubagentInteractionTier } from "@acr/shared-types";
 
 import type { JewelTone } from "../../ui";
 

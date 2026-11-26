@@ -5,7 +5,7 @@
  *   +gx → screen down-right (SE), +gz → screen down-left (SW), elevation lifts on −y.
  * Grid points are continuous; tile `(i, j)` covers `[i, i+1) × [j, j+1)`.
  */
-import type { GridCoord } from "@agc/shared-types";
+import type { AxialRotation, GridCoord } from "@acr/shared-types";
 
 import { DEFAULT_TILE_HEIGHT_PX, DEFAULT_TILE_WIDTH_PX } from "./constants";
 import type { GridBounds, GridPoint, Vec2, ViewportSize } from "./types";
@@ -62,11 +62,17 @@ export function gridDistance(a: GridPoint, b: GridPoint): number {
   return Math.hypot(a.gx - b.gx, a.gz - b.gz);
 }
 
-export type Rotation = 0 | 1 | 2 | 3;
+/** Strict 4-direction axial rotation (`0=SE, 1=SW, 2=NW, 3=NE`). */
+export type Rotation = AxialRotation;
 
 export function normalizeRot(rot: number): Rotation {
   const r = ((Math.round(rot) % 4) + 4) % 4;
   return r === 1 ? 1 : r === 2 ? 2 : r === 3 ? 3 : 0;
+}
+
+/** One clockwise quarter turn: SE → SW → NW → NE → SE. */
+export function nextRot(rot: number): Rotation {
+  return normalizeRot(normalizeRot(rot) + 1);
 }
 
 /**
@@ -118,6 +124,15 @@ export function boundsOfCells(cells: readonly GridCoord[]): GridBounds | null {
     maxGz = Math.max(maxGz, c.gz + 1);
   }
   return { minGx, minGz, maxGx, maxGz };
+}
+
+/** Integer tiles covered by inclusive-exclusive `bounds` (fractional edges round outward). */
+export function cellsOfBounds(bounds: GridBounds): GridCoord[] {
+  const cells: GridCoord[] = [];
+  for (let gx = Math.floor(bounds.minGx); gx < Math.ceil(bounds.maxGx); gx += 1) {
+    for (let gz = Math.floor(bounds.minGz); gz < Math.ceil(bounds.maxGz); gz += 1) cells.push({ gx, gz });
+  }
+  return cells;
 }
 
 export function boundsContainTile(bounds: GridBounds, gx: number, gz: number): boolean {

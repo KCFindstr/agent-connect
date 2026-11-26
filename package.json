@@ -5,8 +5,8 @@
   "type": "module",
   "packageManager": "pnpm@12.14.0",
   "scripts": {
-    "dev:web": "pnpm --filter @agc/web dev",
-    "build:web": "pnpm --filter @agc/web build",
+    "dev:web": "pnpm --filter @acr/web dev",
+    "build:web": "pnpm --filter @acr/web build",
     "typecheck": "pnpm -r typecheck"
   }
 }

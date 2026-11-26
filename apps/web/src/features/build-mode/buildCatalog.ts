@@ -1,14 +1,15 @@
 /**
- * Build Mode furniture & prop catalog backed by the default art pack (`/assets/pack-default/furniture`).
- * Stations are free; decor and specialty stations unlock with Guild Coins (or Creative Mode).
+ * Build Mode catalog backed by the default art pack: the Project Carpet (`rug_pod`, which founds or
+ * extends a Project Pod's workspace zone) leads, then furniture & props from `/furniture`. Stations
+ * are free; decor and specialty stations unlock with Guild Coins (or Creative Mode).
  */
-import type { StationKind } from "@agc/shared-types";
+import type { StationKind } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
 import { packAssetUrl } from "../../ui";
 
 export interface BuildCatalogItem {
-  /** `furniture.json` item id. */
+  /** `furniture.json` item (or tile) id. */
   assetId: string;
   stationKind: StationKind;
   thumbnail: string;
@@ -17,22 +18,25 @@ export interface BuildCatalogItem {
   unlockCoins: number;
 }
 
-function item(assetId: string, stationKind: StationKind, file: string, labelKey: TranslationKey, unlockCoins = 0): BuildCatalogItem {
-  return { assetId, stationKind, thumbnail: packAssetUrl(`furniture/${file}.webp`), labelKey, unlockCoins };
+function entry(assetId: string, stationKind: StationKind, packPath: string, labelKey: TranslationKey, unlockCoins = 0): BuildCatalogItem {
+  return { assetId, stationKind, thumbnail: packAssetUrl(packPath), labelKey, unlockCoins };
 }
 
+const furniture = (file: string): string => `furniture/${file}.webp`;
+
 export const BUILD_CATALOG: readonly BuildCatalogItem[] = [
-  item("coding_desk", "coding_desk", "desk_front", "campus.station.coding_desk"),
-  item("browser_bay", "browser_bay", "browser_bay", "campus.station.browser_bay", 200),
-  item("drawing_corner", "drawing_corner", "drawing_corner", "campus.station.drawing_corner", 400),
-  item("research_nook", "research_nook", "research_nook", "campus.station.research_nook", 300),
-  item("whiteboard", "guild_whiteboard", "whiteboard", "campus.station.guild_whiteboard"),
-  item("quest_bell", "quest_bell", "quest_bell", "campus.station.quest_bell", 150),
-  item("prop_plant", "decor", "prop_plant", "build.item.prop_plant"),
-  item("prop_cafe", "decor", "prop_cafe", "build.item.prop_cafe", 100),
-  item("prop_lantern", "decor", "prop_lantern", "build.item.prop_lantern", 250),
+  entry("rug_pod", "rug_pod", "tiles/rug_pod.webp", "campus.station.rug_pod"),
+  entry("coding_desk", "coding_desk", furniture("desk_front"), "campus.station.coding_desk"),
+  entry("browser_bay", "browser_bay", furniture("browser_bay"), "campus.station.browser_bay", 200),
+  entry("drawing_corner", "drawing_corner", furniture("drawing_corner"), "campus.station.drawing_corner", 400),
+  entry("research_nook", "research_nook", furniture("research_nook"), "campus.station.research_nook", 300),
+  entry("whiteboard", "guild_whiteboard", furniture("whiteboard"), "campus.station.guild_whiteboard"),
+  entry("quest_bell", "quest_bell", furniture("quest_bell"), "campus.station.quest_bell", 150),
+  entry("prop_plant", "decor", furniture("prop_plant"), "build.item.prop_plant"),
+  entry("prop_cafe", "decor", furniture("prop_cafe"), "build.item.prop_cafe", 100),
+  entry("prop_lantern", "decor", furniture("prop_lantern"), "build.item.prop_lantern", 250),
 ];
 
 export function catalogItemFor(assetId: string): BuildCatalogItem | null {
-  return BUILD_CATALOG.find((entry) => entry.assetId === assetId) ?? null;
+  return BUILD_CATALOG.find((candidate) => candidate.assetId === assetId) ?? null;
 }

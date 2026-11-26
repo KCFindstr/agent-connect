@@ -1,4 +1,4 @@
-import type { ApprovalMode, CollaborationMode } from "@agc/shared-types";
+import type { ApprovalMode, CollaborationMode } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
 import type { ShapeKind } from "./shapes";
