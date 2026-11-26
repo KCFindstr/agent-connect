@@ -50,13 +50,13 @@ interface CharacterEntity {
   dragWorld: Vec2;
   slot: number;
   feet: Vec2;
-  /** Geometry last drawn into `shadow` (skip identical redraws — P2-01). */
+  /** Geometry last drawn into `shadow` (skip identical redraws, P2-01). */
   shadowKey: string;
 }
 
 interface PendingHome {
   home: SeatHome;
-  /** `seatObjectId` at drop time — the override clears once the snapshot moves past it. */
+  /** `seatObjectId` at drop time; the override clears once the snapshot moves past it. */
   baselineObjectId: ObjectId | null;
   expiresAtS: number | null;
 }
@@ -249,6 +249,15 @@ export class CharacterLayer {
     return entity.kind === "subagent" && entity.childId
       ? { kind: "subagent", parentSeatId: entity.seatId, childId: entity.childId }
       : { kind: "seat", seatId: entity.seatId };
+  }
+
+  /** True when the world-space AABB `[minX, maxX] x [minY, maxY]` intersects any visible posed character rig. */
+  intersectsWorldRect(minX: number, minY: number, maxX: number, maxY: number): boolean {
+    for (const entity of this.entities.values()) {
+      if (entity.dragging || entity.kind === "dock_ghost") continue;
+      if (entity.rig.intersectsWorldRect(minX, minY, maxX, maxY)) return true;
+    }
+    return false;
   }
 
   // ── frame ─────────────────────────────────────────────────────────────────

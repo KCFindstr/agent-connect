@@ -15,5 +15,5 @@ export type { CompositionHandlers, ImeGuard, KeyboardLikeEvent } from "./useImeG
 
 export { prefersReducedMotion, useReducedMotion } from "./useReducedMotion";
 
-export { DESKTOP_MIN_WIDTH, TABLET_MIN_WIDTH, getBreakpoint, useViewport } from "./useViewport";
+export { DESKTOP_MIN_WIDTH, TABLET_MIN_WIDTH, getBreakpoint, isDesktopViewport, useViewport } from "./useViewport";
 export type { Breakpoint, ViewportSize, ViewportState } from "./useViewport";

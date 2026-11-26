@@ -202,6 +202,23 @@
     box-shadow: 0 0 0 1.5px var(--color-parchment-elevated);
     pointer-events: none;
   }
+  /* Tablet compact HUD tier (`<64rem`, matching Tailwind `lg`) so all 10 orbs stay on one row with breathing room. */
+  @media (width < 64rem) {
+    .pcr-hud-btn {
+      width: 31px;
+      height: 31px;
+    }
+    .pcr-hud-btn > svg {
+      width: 15px;
+      height: 15px;
+    }
+    .pcr-hud-btn-dot {
+      top: 2px;
+      right: 2px;
+      width: 7px;
+      height: 7px;
+    }
+  }
 
   /* ── GuildBadge & mode chips ────────────────────────────────── */
   .pcr-badge {
@@ -411,15 +428,26 @@
     border-radius: 10px 10px 0 0;
   }
   .pcr-tabs--dense {
-    gap: 2px;
-    padding-inline: 6px;
+    gap: 1px;
+    padding-inline: 5px;
   }
   .pcr-tabs--dense .pcr-tab {
-    gap: 4px;
+    gap: 3px;
     min-height: 30px;
-    padding: 4px 9px;
-    font-size: 12px;
-    line-height: 1;
+    padding: 4px 6.5px;
+    font-size: 11.5px;
+    line-height: 1.1;
+  }
+  .pcr-tabs--dense .pcr-tab:focus-visible {
+    z-index: 1;
+  }
+  .pcr-tabs--dense .pcr-count-bubble {
+    min-width: 16px;
+    height: 16px;
+    padding-inline: 3px;
+    font-size: 9.5px;
+    background: #962f56;
+    text-shadow: none;
   }
   .pcr-tabs--ribbon.pcr-tabs--dense .pcr-tab {
     border-radius: 10px 10px 0 0;
@@ -554,7 +582,7 @@
   .pcr-tooltip {
     position: fixed;
     z-index: 80;
-    max-width: 260px;
+    max-width: min(260px, calc(100vw - 16px));
     padding: 6px 10px;
     border-radius: 10px;
     border: 1.5px solid var(--color-gold);
@@ -563,21 +591,10 @@
     font-size: 12.5px;
     font-weight: 700;
     line-height: 1.35;
+    overflow-wrap: anywhere;
     box-shadow: 0 8px 18px -8px var(--pcr-panel-shadow);
     pointer-events: none;
     animation: pcr-fade-in 140ms ease-out both;
-  }
-  .pcr-tooltip[data-side="top"] {
-    translate: -50% calc(-100% - 10px);
-  }
-  .pcr-tooltip[data-side="bottom"] {
-    translate: -50% 10px;
-  }
-  .pcr-tooltip[data-side="left"] {
-    translate: calc(-100% - 10px) -50%;
-  }
-  .pcr-tooltip[data-side="right"] {
-    translate: 10px -50%;
   }
   .pcr-tooltip-arrow {
     position: absolute;

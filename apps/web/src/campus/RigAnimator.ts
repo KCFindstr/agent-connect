@@ -40,9 +40,9 @@ export interface RigFrameInput {
   dt: number;
   /** Locomotion wants to walk this frame. */
   moving: boolean;
-  /** Horizontal screen velocity (world px/s) — drives secondary springs. */
+  /** Horizontal screen velocity (world px/s), driving secondary springs. */
   screenVx: number;
-  /** Screen speed (world px/s) — drives stride cadence. */
+  /** Screen speed (world px/s), driving stride cadence. */
   screenSpeed: number;
   /** Arrived at a station (null while walking / lounging). */
   station: RigStationPose | null;
@@ -78,7 +78,7 @@ const SWAY_AMP: Readonly<Record<DerivedAnimationState, number>> = {
 const ZZZ_FONT = "Nunito, 'M PLUS Rounded 1c', 'Noto Sans SC', system-ui, sans-serif";
 
 export class RigAnimator {
-  /** Feet anchor — positioned in world space by the owner. */
+  /** Feet anchor, positioned in world space by the owner. */
   readonly root = new Container({ label: "rig" });
   private readonly body = new Container({ label: "rig-body" });
   private readonly dragRoot = new Container({ label: "rig-drag" });
@@ -121,6 +121,8 @@ export class RigAnimator {
   private readonly mNeck = new Affine2D();
   private readonly mPart = new Affine2D();
   private readonly pixiMatrix = new Matrix();
+  /** Cached un-mirrored `body`-local AABB across every visible posed rig part (zero per-frame alloc). */
+  private readonly bodyLocalBounds = { minX: 0, minY: 0, maxX: 0, maxY: 0, valid: false };
 
   /** Head-top height above the feet (world px, positive). */
   readonly headTopPx: number;
@@ -175,7 +177,7 @@ export class RigAnimator {
     return this.scale;
   }
 
-  /** Vertical lift of the body (jumps/hops) in world px — shrinks the contact shadow. */
+  /** Vertical lift of the body (jumps/hops) in world px; shrinks the contact shadow. */
   get lift(): number {
     return this.liftPx;
   }
@@ -193,6 +195,7 @@ export class RigAnimator {
   setView(isBack: boolean): void {
     if (isBack === this.isBack) return;
     this.isBack = isBack;
+    this.bodyLocalBounds.valid = false;
     this.applyView();
   }
 
@@ -444,6 +447,10 @@ export class RigAnimator {
       .translate(0, headMicroBob);
 
     const parts = this.isBack ? this.back : this.front;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
     for (const part of parts) {
       const { name, spec: p } = part;
       const m = this.mPart;
@@ -473,10 +480,63 @@ export class RigAnimator {
         m.translate(p.offset.x, p.offset.y);
       }
       const texture = part.sprite.texture;
-      m.scale(p.scale * (p.width / Math.max(1, texture.width)), p.scale * (p.height / Math.max(1, texture.height)));
+      const tw = Math.max(1, texture.width);
+      const th = Math.max(1, texture.height);
+      m.scale(p.scale * (p.width / tw), p.scale * (p.height / th));
       part.sprite.setFromMatrix(m.writeTo(this.pixiMatrix));
-      part.sprite.visible = p.hideWhenWalkWeightGt === null || walkW <= p.hideWhenWalkWeightGt;
+      const visible = p.hideWhenWalkWeightGt === null || walkW <= p.hideWhenWalkWeightGt;
+      part.sprite.visible = visible;
+      if (!visible) continue;
+      // Exact body-local AABB across all 4 rotated/scaled texture corners using the part's actual pivot.
+      const lx0 = -p.pivot.x * tw;
+      const lx1 = (1 - p.pivot.x) * tw;
+      const ly0 = -p.pivot.y * th;
+      const ly1 = (1 - p.pivot.y) * th;
+      const { a, b, c, d, tx, ty } = m;
+      const x00 = a * lx0 + c * ly0 + tx;
+      const y00 = b * lx0 + d * ly0 + ty;
+      const x10 = a * lx1 + c * ly0 + tx;
+      const y10 = b * lx1 + d * ly0 + ty;
+      const x01 = a * lx0 + c * ly1 + tx;
+      const y01 = b * lx0 + d * ly1 + ty;
+      const x11 = a * lx1 + c * ly1 + tx;
+      const y11 = b * lx1 + d * ly1 + ty;
+      const pMinX = Math.min(x00, x10, x01, x11);
+      const pMaxX = Math.max(x00, x10, x01, x11);
+      const pMinY = Math.min(y00, y10, y01, y11);
+      const pMaxY = Math.max(y00, y10, y01, y11);
+      if (pMinX < minX) minX = pMinX;
+      if (pMaxX > maxX) maxX = pMaxX;
+      if (pMinY < minY) minY = pMinY;
+      if (pMaxY > maxY) maxY = pMaxY;
     }
+    if (minX <= maxX && minY <= maxY) {
+      this.bodyLocalBounds.minX = minX;
+      this.bodyLocalBounds.minY = minY;
+      this.bodyLocalBounds.maxX = maxX;
+      this.bodyLocalBounds.maxY = maxY;
+      this.bodyLocalBounds.valid = true;
+    } else {
+      this.bodyLocalBounds.valid = false;
+    }
+  }
+
+  /** Exact world-space AABB test against every visible posed rig part (honoring mirror, lift, and root snap). */
+  intersectsWorldRect(minX: number, minY: number, maxX: number, maxY: number): boolean {
+    const ox = this.root.x;
+    const oy = this.root.y + this.body.y;
+    if (!this.bodyLocalBounds.valid) {
+      const halfW = Math.max(18, this.headTopPx * 0.55);
+      return maxX >= ox - halfW && minX <= ox + halfW && maxY >= oy - this.headTopPx && minY <= this.root.y + 6;
+    }
+    const sx = this.facing * this.scale;
+    const sy = this.scale;
+    const b = this.bodyLocalBounds;
+    const x0 = ox + Math.min(b.minX * sx, b.maxX * sx);
+    const x1 = ox + Math.max(b.minX * sx, b.maxX * sx);
+    const y0 = oy + b.minY * sy;
+    const y1 = oy + b.maxY * sy;
+    return maxX >= x0 && minX <= x1 && maxY >= y0 && minY <= y1;
   }
 
   // ── state FX (halo, sparkles, Zzz) ────────────────────────────────────────

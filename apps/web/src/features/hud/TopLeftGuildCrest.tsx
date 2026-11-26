@@ -36,15 +36,24 @@ export function TopLeftGuildCrest(): ReactElement {
       padding="none"
       flourishes={false}
       innerBorder={false}
-      className="pointer-events-auto rounded-full shadow-lg"
+      className="pointer-events-auto max-w-full overflow-hidden rounded-full shadow-lg"
       style={cssVars({ "--panel-radius": "999px" })}
-      bodyClassName="flex items-center gap-2 py-1 ps-1.5 pe-2"
+      bodyClassName="flex min-w-0 items-center gap-1 py-1 ps-1 pe-1.5 lg:gap-2 lg:ps-1.5 lg:pe-2"
     >
-      <GuildAssetIcon name="shield" size={30} alt="" />
-      <span className="pcr-display hidden max-w-[11rem] truncate text-[14px] leading-[1.25] text-ink sm:inline">{t("hud.guildName")}</span>
+      <GuildAssetIcon name="shield" size={30} alt="" className="shrink-0 max-lg:size-7" />
+      <span className="pcr-display hidden min-w-[4.5rem] max-w-[8.5rem] shrink truncate text-[13px] leading-[1.25] text-ink sm:inline lg:min-w-0 lg:max-w-[11rem] lg:text-[14px]">
+        {t("hud.guildName")}
+      </span>
       <GuildTooltip content={modeHint} side="bottom">
-        <GuildBadge tabIndex={0} size="sm" tone={tone} shape="circle" aria-label={modeHint} className={connectionState === "reconnecting" ? "animate-pulse" : undefined}>
-          {t(`hud.mode.${transportMode}`)}
+        <GuildBadge
+          tabIndex={0}
+          size="sm"
+          tone={tone}
+          shape="circle"
+          aria-label={modeHint}
+          className={`shrink-0 max-lg:max-w-[5.25rem] max-lg:px-1.5 ${connectionState === "reconnecting" ? "animate-pulse" : ""}`}
+        >
+          <span className="min-w-0 truncate">{t(`hud.mode.${transportMode}`)}</span>
         </GuildBadge>
       </GuildTooltip>
       <GuildTooltip content={t("hud.openTreasury")} side="bottom">
@@ -54,7 +63,7 @@ export function TopLeftGuildCrest(): ReactElement {
           leadingIcon={<GuildAssetIcon name="coin" size={16} />}
           aria-label={`${t("hud.guildCoins")}: ${coins}`}
           onClick={() => setStatsOpen(true)}
-          className="pcr-tabular"
+          className="pcr-tabular shrink-0 max-lg:!px-1.5"
         >
           {compact(coins)}
         </GuildButton>
@@ -65,7 +74,7 @@ export function TopLeftGuildCrest(): ReactElement {
         variant="outline"
         icon={<Users size={12} strokeWidth={2.6} />}
         title={t("hud.seatsActive", { active: seats.active, total: seats.total })}
-        className="pcr-tabular"
+        className="pcr-tabular shrink-0 max-lg:px-1.5"
       >
         {seats.active}/{seats.total}
       </GuildBadge>

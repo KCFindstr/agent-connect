@@ -348,6 +348,22 @@ export class FurnitureLayer {
     return false;
   }
 
+  /** True when the world-space AABB `[minX, maxX] x [minY, maxY]` intersects any rendered furniture sprite. */
+  intersectsWorldRect(minX: number, minY: number, maxX: number, maxY: number): boolean {
+    for (const entry of this.placed.values()) {
+      for (const sprite of entry.sprites) {
+        const w = sprite.texture.width * sprite.scale.x;
+        const h = sprite.texture.height * sprite.scale.y;
+        const x0 = Math.min(sprite.x, sprite.x + w);
+        const x1 = Math.max(sprite.x, sprite.x + w);
+        const y0 = Math.min(sprite.y, sprite.y + h);
+        const y1 = Math.max(sprite.y, sprite.y + h);
+        if (maxX >= x0 && minX <= x1 && maxY >= y0 && minY <= y1) return true;
+      }
+    }
+    return false;
+  }
+
   private applyMovingAlpha(): void {
     for (const entry of this.placed.values()) {
       const objectId = entry.source.kind === "object" ? entry.source.objectId : null;

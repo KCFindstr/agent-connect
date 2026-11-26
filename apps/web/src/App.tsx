@@ -1,5 +1,5 @@
 /**
- * Agent Connect: Re:Code — app shell. Hydrates the unified daemon client (Tauri → Companion → local
+ * Agent Connect: Re:Code app shell. Hydrates the unified daemon client (Tauri → Companion → local
  * sandbox) and switches layout by viewport:
  *   · phone (<640px): the Guild Pocket Companion;
  *   · tablet / desktop: the sunlit campus + edge HUD + Build dock + drawers (right slide-over on
@@ -17,7 +17,7 @@ import type { CampusCanvasHandle } from "./campus";
 import { CompanionUnlockGate, PocketCompanionShell } from "./features/companion";
 import type { CanvasActions } from "./features/palette";
 import { useCommandPaletteHotkey } from "./features/palette";
-import { DESKTOP_MIN_WIDTH, useViewport } from "./hooks";
+import { isDesktopViewport, useViewport } from "./hooks";
 import { DesignSystemPreview } from "./preview/DesignSystemPreview";
 import { useGuildStore, useUiStore } from "./stores";
 import { GuildToastStack, RewardBurstOverlay } from "./ui";
@@ -29,7 +29,7 @@ function useCanvasActions(): { canvasRef: RefObject<CampusCanvasHandle | null>; 
   const canvas = useMemo<CanvasActions>(
     () => ({
       focusSeat: (seatId) => {
-        const inset = window.innerWidth >= DESKTOP_MIN_WIDTH && useUiStore.getState().inspectorOpen ? useUiStore.getState().inspectorWidthPx : 0;
+        const inset = isDesktopViewport() && useUiStore.getState().inspectorOpen ? useUiStore.getState().inspectorWidthPx : 0;
         canvasRef.current?.focusSeat(seatId, inset);
       },
       resetCamera: () => canvasRef.current?.resetCamera(),

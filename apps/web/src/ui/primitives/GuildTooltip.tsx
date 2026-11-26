@@ -1,5 +1,5 @@
-import type { ReactElement, ReactNode } from "react";
-import { cloneElement, useCallback, useEffect, useId, useRef, useState } from "react";
+import type { CSSProperties, ReactElement, ReactNode } from "react";
+import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 export type TooltipSide = "top" | "bottom" | "left" | "right";
@@ -8,24 +8,52 @@ interface TooltipTriggerProps {
   "aria-describedby"?: string | undefined;
 }
 
-interface AnchorPoint {
-  x: number;
-  y: number;
+interface TooltipLayout {
+  left: number;
+  top: number;
+  side: TooltipSide;
+  arrowOffsetPx: number | null;
 }
 
-function anchorPoint(rect: DOMRect, side: TooltipSide): AnchorPoint {
-  const centerX = rect.left + rect.width / 2;
-  const centerY = rect.top + rect.height / 2;
-  switch (side) {
-    case "top":
-      return { x: centerX, y: rect.top };
-    case "bottom":
-      return { x: centerX, y: rect.bottom };
-    case "left":
-      return { x: rect.left, y: centerY };
-    case "right":
-      return { x: rect.right, y: centerY };
+const VIEWPORT_GUTTER_PX = 8;
+const TRIGGER_GAP_PX = 10;
+// Corner radius (10px) + half rotated 9px arrow diagonal (~6.4px) keeps the arrow off rounded corners.
+const ARROW_EDGE_INSET_PX = 16;
+
+function clamp(value: number, min: number, max: number): number {
+  return max < min ? min : Math.min(max, Math.max(min, value));
+}
+
+function computeTooltipLayout(trigger: DOMRect, tipW: number, tipH: number, preferredSide: TooltipSide): TooltipLayout {
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const vh = document.documentElement.clientHeight || window.innerHeight;
+  const cx = trigger.left + trigger.width / 2;
+  const cy = trigger.top + trigger.height / 2;
+  let side = preferredSide;
+
+  if (side === "top" && trigger.top - TRIGGER_GAP_PX - tipH < VIEWPORT_GUTTER_PX && trigger.bottom + TRIGGER_GAP_PX + tipH <= vh - VIEWPORT_GUTTER_PX) {
+    side = "bottom";
+  } else if (side === "bottom" && trigger.bottom + TRIGGER_GAP_PX + tipH > vh - VIEWPORT_GUTTER_PX && trigger.top - TRIGGER_GAP_PX - tipH >= VIEWPORT_GUTTER_PX) {
+    side = "top";
+  } else if (side === "left" && trigger.left - TRIGGER_GAP_PX - tipW < VIEWPORT_GUTTER_PX && trigger.right + TRIGGER_GAP_PX + tipW <= vw - VIEWPORT_GUTTER_PX) {
+    side = "right";
+  } else if (side === "right" && trigger.right + TRIGGER_GAP_PX + tipW > vw - VIEWPORT_GUTTER_PX && trigger.left - TRIGGER_GAP_PX - tipW >= VIEWPORT_GUTTER_PX) {
+    side = "left";
   }
+
+  if (side === "top" || side === "bottom") {
+    const left = clamp(cx - tipW / 2, VIEWPORT_GUTTER_PX, vw - VIEWPORT_GUTTER_PX - tipW);
+    const rawTop = side === "top" ? trigger.top - TRIGGER_GAP_PX - tipH : trigger.bottom + TRIGGER_GAP_PX;
+    const top = clamp(rawTop, VIEWPORT_GUTTER_PX, vh - VIEWPORT_GUTTER_PX - tipH);
+    const arrowOffsetPx = clamp(cx - left, ARROW_EDGE_INSET_PX, Math.max(ARROW_EDGE_INSET_PX, tipW - ARROW_EDGE_INSET_PX));
+    return { left, top, side, arrowOffsetPx };
+  }
+
+  const rawLeft = side === "left" ? trigger.left - TRIGGER_GAP_PX - tipW : trigger.right + TRIGGER_GAP_PX;
+  const left = clamp(rawLeft, VIEWPORT_GUTTER_PX, vw - VIEWPORT_GUTTER_PX - tipW);
+  const top = clamp(cy - tipH / 2, VIEWPORT_GUTTER_PX, vh - VIEWPORT_GUTTER_PX - tipH);
+  const arrowOffsetPx = clamp(cy - top, ARROW_EDGE_INSET_PX, Math.max(ARROW_EDGE_INSET_PX, tipH - ARROW_EDGE_INSET_PX));
+  return { left, top, side, arrowOffsetPx };
 }
 
 export interface GuildTooltipProps {
@@ -37,7 +65,7 @@ export interface GuildTooltipProps {
   disabled?: boolean;
 }
 
-/** Lightweight warm parchment tooltip (hover + keyboard focus, Esc to dismiss). */
+/** Lightweight warm parchment tooltip (hover + keyboard focus, Esc to dismiss, clamped to viewport). */
 export function GuildTooltip({
   content,
   children,
@@ -47,8 +75,10 @@ export function GuildTooltip({
 }: GuildTooltipProps): ReactElement {
   const tooltipId = useId();
   const anchorRef = useRef<HTMLSpanElement>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
   const timerRef = useRef<number | null>(null);
-  const [position, setPosition] = useState<AnchorPoint | null>(null);
+  const [open, setOpen] = useState(false);
+  const [layout, setLayout] = useState<TooltipLayout>({ left: VIEWPORT_GUTTER_PX, top: VIEWPORT_GUTTER_PX, side, arrowOffsetPx: null });
 
   const clearTimer = useCallback((): void => {
     if (timerRef.current !== null) {
@@ -59,39 +89,73 @@ export function GuildTooltip({
 
   const hide = useCallback((): void => {
     clearTimer();
-    setPosition(null);
+    setOpen(false);
   }, [clearTimer]);
 
   const show = useCallback((): void => {
     if (disabled) return;
     clearTimer();
     timerRef.current = window.setTimeout(() => {
-      const anchor = anchorRef.current;
-      if (anchor) setPosition(anchorPoint(anchor.getBoundingClientRect(), side));
+      if (anchorRef.current) setOpen(true);
     }, delayMs);
-  }, [clearTimer, delayMs, disabled, side]);
+  }, [clearTimer, delayMs, disabled]);
 
   useEffect(() => clearTimer, [clearTimer]);
 
+  const reposition = useCallback((): void => {
+    const anchor = anchorRef.current;
+    const tip = tooltipRef.current;
+    if (!anchor || !tip) return;
+    const anchorRect = anchor.getBoundingClientRect();
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    if (
+      anchorRect.width <= 0 ||
+      anchorRect.height <= 0 ||
+      anchorRect.bottom < 0 ||
+      anchorRect.top > vh ||
+      anchorRect.right < 0 ||
+      anchorRect.left > vw
+    ) {
+      setOpen(false);
+      return;
+    }
+    const tipRect = tip.getBoundingClientRect();
+    setLayout(computeTooltipLayout(anchorRect, tipRect.width || tip.offsetWidth, tipRect.height || tip.offsetHeight, side));
+  }, [side]);
+
+  // Measure the mounted tooltip with fractional bounds and clamp to an 8px viewport gutter.
+  useLayoutEffect(() => {
+    if (!open) return;
+    reposition();
+  }, [open, reposition, content]);
+
   useEffect(() => {
-    if (!position) return undefined;
+    if (!open) return undefined;
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === "Escape") hide();
     };
-    window.addEventListener("scroll", hide, true);
-    window.addEventListener("resize", hide);
+    window.addEventListener("scroll", reposition, true);
+    window.addEventListener("resize", reposition);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
-      window.removeEventListener("scroll", hide, true);
-      window.removeEventListener("resize", hide);
+      window.removeEventListener("scroll", reposition, true);
+      window.removeEventListener("resize", reposition);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [position, hide]);
+  }, [open, hide, reposition]);
 
   const describedBy =
-    [children.props["aria-describedby"], position ? tooltipId : undefined]
+    [children.props["aria-describedby"], open ? tooltipId : undefined]
       .filter(Boolean)
       .join(" ") || undefined;
+
+  const arrowStyle: CSSProperties | undefined =
+    layout.arrowOffsetPx === null
+      ? undefined
+      : layout.side === "top" || layout.side === "bottom"
+        ? { left: `${layout.arrowOffsetPx - 4.5}px` }
+        : { top: `${layout.arrowOffsetPx - 4.5}px` };
 
   return (
     <span
@@ -103,17 +167,18 @@ export function GuildTooltip({
       onBlur={hide}
     >
       {cloneElement(children, { "aria-describedby": describedBy })}
-      {position
+      {open
         ? createPortal(
             <div
+              ref={tooltipRef}
               id={tooltipId}
               role="tooltip"
-              data-side={side}
+              data-side={layout.side}
               className="pcr-tooltip"
-              style={{ left: position.x, top: position.y }}
+              style={{ left: layout.left, top: layout.top }}
             >
               {content}
-              <span className="pcr-tooltip-arrow" aria-hidden="true" />
+              <span className="pcr-tooltip-arrow" style={arrowStyle} aria-hidden="true" />
             </div>,
             document.body,
           )

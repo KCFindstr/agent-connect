@@ -1,5 +1,5 @@
 /**
- * `CampusEngine` — owns the PixiJS v8 `Application` and orchestrates every campus subsystem.
+ * `CampusEngine`: owns the PixiJS v8 `Application` and orchestrates every campus subsystem.
  * React never sees a Pixi object: it talks to the engine through this imperative API, typed
  * callbacks and the React-free `OverlayChannel`.
  */
@@ -114,9 +114,13 @@ const HIDDEN_ANCHOR: Readonly<OverlayAnchor> = Object.freeze({ x: 0, y: 0, visib
  * A released Project Carpet hover lingers this long, so the pointer can cross from the carpet onto
  * its floating DOM tag (which fires the canvas `pointerleave` first) without dismissing the tag.
  */
-const POD_HOVER_GRACE_S = 0.2;
+const POD_HOVER_GRACE_S = 0.32;
 /** Gap between a Project Carpet's front corner and its floating tag (CSS px). */
 const PROJECT_TAG_GAP_PX = 6;
+/** Edge gutter kept between floating project tags and visible canvas / HUD bounds (CSS px). */
+const PROJECT_TAG_GUTTER_PX = 8;
+/** Corridor padding keeping carpet hover alive while crossing open floor toward an apron tag. */
+const PROJECT_TAG_CORRIDOR_PAD_PX = 14;
 
 export class CampusEngine {
   /** DOM overlay feed (items + per-frame anchors). */
@@ -174,7 +178,15 @@ export class CampusEngine {
   private tagHoverPodId: ProjectId | null = null;
   private hoveredPodId: ProjectId | null = null;
   private podHoverReleaseS = 0;
-  private hoveredTagCandidateIdx = 0;
+  private hoveredTagCandidateIdx: number | null = null;
+  /** Screen-space box (canvas-local CSS px) of the currently visible project tag, for hover corridor tracking. */
+  private activeProjectTagRect: { x0: number; y0: number; x1: number; y1: number } | null = null;
+  /** Cached HUD/overlay obstacle rects & modal scrim state to avoid per-frame DOM reads on stationary frames. */
+  private hudObstacleCache: {
+    rects: Array<{ x0: number; y0: number; x1: number; y1: number }>;
+    hasModalScrim: boolean;
+    atMs: number;
+  } | null = null;
   /** Measured CSS size of the rendered `OverlayProjectTag` button for accurate 2D occlusion checks (P2 #5). */
   private projectTagSize: { width: number; height: number } = { width: 220, height: 28 };
 
@@ -421,7 +433,11 @@ export class CampusEngine {
 
   /** Width of a right-side drawer covering the canvas (auto-pan + edge-arrow clamp). */
   setRightInset(px: number): void {
-    this.rightInsetPx = Math.max(0, px);
+    const next = Math.max(0, px);
+    if (next !== this.rightInsetPx) {
+      this.rightInsetPx = next;
+      this.hudObstacleCache = null;
+    }
   }
 
   setMentionTarget(target: MentionSpotlightTarget | null): void {
@@ -774,47 +790,166 @@ export class CampusEngine {
   private applyHoveredPod(projectId: ProjectId | null): void {
     if (projectId === this.hoveredPodId) return;
     this.hoveredPodId = projectId;
+    this.hoveredTagCandidateIdx = null;
+    this.activeProjectTagRect = null;
+    this.hudObstacleCache = null;
     this.layers?.tileMap.setHoveredPod(projectId);
     this.refreshOverlayItems();
   }
 
-  /** Candidate anchors for a Project Carpet tag; prefers front-bottom, avoiding foreground hits (P2 #10). */
+  /** Revalidate hover release when a tag moves or disappears so carpet hover can never stick indefinitely. */
+  private revalidatePodCorridor(): void {
+    if (this.hoveredPodId === null || this.rugHoverPodId !== null || this.tagHoverPodId !== null) return;
+    const p = this.lastPointer;
+    const inside = p !== null && this.isPointerInTagCorridor(p.x, p.y, this.hoveredPodId);
+    if (!inside && this.podHoverReleaseS <= 0) {
+      this.podHoverReleaseS = POD_HOVER_GRACE_S;
+    }
+  }
+
+  /** Canvas-local rects of visible HUD chrome, menus, dialogs, and drawers, cached briefly to avoid 60Hz DOM reads. */
+  private readHudObstacles(): { rects: Array<{ x0: number; y0: number; x1: number; y1: number }>; hasModalScrim: boolean } {
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (this.hudObstacleCache && now - this.hudObstacleCache.atMs < 120) {
+      return this.hudObstacleCache;
+    }
+    const host = this.host;
+    if (!host || typeof document === "undefined") {
+      return { rects: [], hasModalScrim: false };
+    }
+    const hasModalScrim = document.querySelector('.pcr-scrim[data-state="open"]') !== null;
+    const hostRect = host.getBoundingClientRect();
+    const rects: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+    const nodes = document.querySelectorAll<HTMLElement>(
+      '[data-campus-hud-obstacle="true"], [role="dialog"], [role="complementary"], [role="menu"], .pcr-menu',
+    );
+    for (const node of nodes) {
+      const r = node.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      rects.push({
+        x0: r.left - hostRect.left - 4,
+        y0: r.top - hostRect.top - 4,
+        x1: r.right - hostRect.left + 4,
+        y1: r.bottom - hostRect.top + 4,
+      });
+    }
+    this.hudObstacleCache = { rects, hasModalScrim, atMs: now };
+    return this.hudObstacleCache;
+  }
+
+  /** Narrow bridge between the nearest carpet point and the visible tag rect (excludes unrelated floor). */
+  private isPointerInTagCorridor(sx: number, sy: number, projectId: ProjectId): boolean {
+    const tagRect = this.activeProjectTagRect;
+    const rug = this.podLayouts.find((pod) => pod.projectId === projectId)?.rug;
+    if (!tagRect || !rug) return false;
+    const tagCx = (tagRect.x0 + tagRect.x1) / 2;
+    const tagCy = (tagRect.y0 + tagRect.y1) / 2;
+    const tagWorld = this.camera.screenToWorld(tagCx, tagCy);
+    const tagGrid = worldToGrid(tagWorld.x, tagWorld.y, this.proj);
+    // Clamp the tag's grid position onto the rug perimeter to find the nearest carpet anchor point.
+    const nearGx = Math.max(rug.minGx, Math.min(rug.maxGx, tagGrid.gx));
+    const nearGz = Math.max(rug.minGz, Math.min(rug.maxGz, tagGrid.gz));
+    const nearWorld = gridToWorld(nearGx, nearGz, 0, this.proj);
+    const nearScreen = worldToScreen(nearWorld.x, nearWorld.y, this.camera.transform);
+    const pad = PROJECT_TAG_CORRIDOR_PAD_PX;
+    const minX = Math.min(nearScreen.x - pad, tagRect.x0 - pad);
+    const maxX = Math.max(nearScreen.x + pad, tagRect.x1 + pad);
+    const minY = Math.min(nearScreen.y - pad, tagRect.y0 - pad);
+    const maxY = Math.max(nearScreen.y + pad, tagRect.y1 + pad);
+    return sx >= minX && sx <= maxX && sy >= minY && sy <= maxY;
+  }
+
+  /** Candidate anchors for a Project Carpet tag; prefers front-bottom, avoiding foreground & HUD overlap. */
   private placeProjectTag(key: string, projectId: ProjectId, viewport: { width: number; height: number }): void {
     const layers = this.layers;
     const rug = this.podLayouts.find((pod) => pod.projectId === projectId)?.rug;
-    if (!layers || !rug) {
+    const hideTag = (): void => {
+      this.hoveredTagCandidateIdx = null;
+      this.activeProjectTagRect = null;
       this.writeAnchor(key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+      this.revalidatePodCorridor();
+    };
+    if (!layers || !rug) {
+      hideTag();
       return;
     }
-    const cam = this.camera.transform;
-    const candidates: Array<{ world: Vec2; dy: number }> = [
-      { world: gridToWorld(rug.maxGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
-      { world: gridToWorld(rug.minGx, rug.minGz, 0, this.proj), dy: -(PROJECT_TAG_GAP_PX + 28) },
-      { world: gridToWorld(rug.minGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
-      { world: gridToWorld(rug.maxGx, rug.minGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
-    ];
+    const { rects: obstacles, hasModalScrim } = this.readHudObstacles();
+    if (hasModalScrim) {
+      hideTag();
+      return;
+    }
+    const visibleWidth = Math.max(0, viewport.width - this.rightInsetPx);
     const tagW = this.projectTagSize.width;
     const tagH = this.projectTagSize.height;
     const halfW = tagW / 2;
+    if (tagW + PROJECT_TAG_GUTTER_PX * 2 > visibleWidth || tagH + PROJECT_TAG_GUTTER_PX * 2 > viewport.height) {
+      // Oversized tag cannot fit cleanly inside the visible canvas without clipping: hide instead of clipping.
+      hideTag();
+      return;
+    }
+    const cam = this.camera.transform;
+    const midGx = (rug.minGx + rug.maxGx) / 2;
+    const midGz = (rug.minGz + rug.maxGz) / 2;
+    const aboveDy = -(PROJECT_TAG_GAP_PX + tagH);
+    const candidates: Array<{ world: Vec2; dx?: number; dy: number }> = [
+      // 1. Default diamond corners (preferred whenever unobstructed).
+      { world: gridToWorld(rug.maxGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
+      { world: gridToWorld(rug.minGx, rug.minGz, 0, this.proj), dy: aboveDy },
+      { world: gridToWorld(rug.minGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
+      { world: gridToWorld(rug.maxGx, rug.minGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
+      // 2. Perimeter edge midpoints & outward aprons on the open terrace (keeps tag beside busy rugs).
+      { world: gridToWorld(midGx, rug.maxGz, 0, this.proj), dx: -Math.round(halfW * 0.45), dy: PROJECT_TAG_GAP_PX + 8 },
+      { world: gridToWorld(rug.maxGx, midGz, 0, this.proj), dx: Math.round(halfW * 0.45), dy: PROJECT_TAG_GAP_PX + 8 },
+      { world: gridToWorld(rug.maxGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX + tagH + 14 },
+      { world: gridToWorld(rug.minGx, rug.maxGz, 0, this.proj), dx: -Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
+      { world: gridToWorld(rug.maxGx, rug.minGz, 0, this.proj), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
+      { world: gridToWorld(midGx, rug.maxGz, 0, this.proj), dx: -Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + tagH + 12 },
+      { world: gridToWorld(rug.maxGx, midGz, 0, this.proj), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + tagH + 12 },
+      { world: gridToWorld(rug.minGx, midGz, 0, this.proj), dx: -Math.round(halfW * 0.7), dy: aboveDy - 8 },
+      { world: gridToWorld(midGx, rug.minGz, 0, this.proj), dx: Math.round(halfW * 0.7), dy: aboveDy - 8 },
+      { world: gridToWorld(rug.maxGx + 0.6, rug.maxGz + 0.6, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
+      { world: gridToWorld(rug.minGx, rug.minGz, 0, this.proj), dy: aboveDy - tagH - 14 },
+    ];
+    const fitsViewport = (sx: number, sy: number): boolean =>
+      sx - halfW >= PROJECT_TAG_GUTTER_PX &&
+      sx + halfW <= visibleWidth - PROJECT_TAG_GUTTER_PX &&
+      sy >= PROJECT_TAG_GUTTER_PX &&
+      sy + tagH <= viewport.height - PROJECT_TAG_GUTTER_PX;
     const occluded = (sx: number, sy: number): boolean => {
-      // Check a 2D 5×3 grid spanning the full measured `[sx - halfW, sx + halfW] × [sy, sy + tagH]` tag rect.
-      for (const fy of [0.1, 0.5, 0.9]) {
-        const py = sy + tagH * fy;
-        for (const fx of [-1, -0.5, 0, 0.5, 1]) {
-          const w = this.camera.screenToWorld(sx + halfW * fx, py);
-          if (layers.characters.hitTest(w.x, w.y) || layers.furniture.hitTestObject(w.x, w.y)) return true;
-        }
+      const x0 = sx - halfW;
+      const x1 = sx + halfW;
+      const y0 = sy;
+      const y1 = sy + tagH;
+      // Exact screen-space AABB check against measured HUD pills, docks, minimap, menus, and open drawers/modals.
+      for (const box of obstacles) {
+        if (x1 >= box.x0 && x0 <= box.x1 && y1 >= box.y0 && y0 <= box.y1) return true;
       }
-      return false;
+      // Exact world-space AABB intersection against full rendered character rigs and furniture sprites.
+      const tl = this.camera.screenToWorld(x0, y0);
+      const br = this.camera.screenToWorld(x1, y1);
+      const minX = Math.min(tl.x, br.x);
+      const maxX = Math.max(tl.x, br.x);
+      const minY = Math.min(tl.y, br.y);
+      const maxY = Math.max(tl.y, br.y);
+      return layers.characters.intersectsWorldRect(minX, minY, maxX, maxY) || layers.furniture.intersectsWorldRect(minX, minY, maxX, maxY);
     };
-    // While the pointer is on the tag, prefer its current anchor only if it stays unobstructed.
-    if (this.tagHoverPodId === projectId) {
-      const chosen = candidates[this.hoveredTagCandidateIdx] ?? candidates[0];
+    const resolveCandidate = (candidate: { world: Vec2; dx?: number; dy: number }): { x: number; y: number } => {
+      const p = worldToScreen(candidate.world.x, candidate.world.y, cam);
+      return { x: p.x + (candidate.dx ?? 0), y: p.y + candidate.dy };
+    };
+    const commit = (idx: number, x: number, y: number): void => {
+      this.hoveredTagCandidateIdx = idx;
+      this.activeProjectTagRect = { x0: x - halfW, y0: y, x1: x + halfW, y1: y + tagH };
+      this.writeAnchor(key, x, y, true, 0);
+      this.revalidatePodCorridor();
+    };
+    // Keep the active candidate sticky for this hovered pod while it stays unobstructed (prevents bob-driven flicker).
+    if (this.hoveredTagCandidateIdx !== null) {
+      const chosen = candidates[this.hoveredTagCandidateIdx];
       if (chosen) {
-        const p = worldToScreen(chosen.world.x, chosen.world.y, cam);
-        const y = p.y + chosen.dy;
-        if (isPointInViewport({ x: p.x, y }, viewport, 48) && !occluded(p.x, y)) {
-          this.writeAnchor(key, p.x, y, true, 0);
+        const { x, y } = resolveCandidate(chosen);
+        if (fitsViewport(x, y) && !occluded(x, y)) {
+          commit(this.hoveredTagCandidateIdx, x, y);
           return;
         }
       }
@@ -822,17 +957,15 @@ export class CampusEngine {
     for (let idx = 0; idx < candidates.length; idx += 1) {
       const candidate = candidates[idx];
       if (!candidate) continue;
-      const p = worldToScreen(candidate.world.x, candidate.world.y, cam);
-      const y = p.y + candidate.dy;
-      if (!isPointInViewport({ x: p.x, y }, viewport, 48)) continue;
-      if (!occluded(p.x, y)) {
-        this.hoveredTagCandidateIdx = idx;
-        this.writeAnchor(key, p.x, y, true, 0);
+      const { x, y } = resolveCandidate(candidate);
+      if (!fitsViewport(x, y)) continue;
+      if (!occluded(x, y)) {
+        commit(idx, x, y);
         return;
       }
     }
-    // Every candidate corner collides with a foreground character or station: hide instead of intercepting clicks.
-    this.writeAnchor(key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+    // Every candidate collides with foreground sprites or HUD chrome: hide instead of intercepting clicks.
+    hideTag();
   }
 
   private applyReduceMotion(): void {
@@ -963,6 +1096,7 @@ export class CampusEngine {
     if (!host || !app) return;
     const width = Math.max(1, Math.floor(host.clientWidth));
     const height = Math.max(1, Math.floor(host.clientHeight));
+    this.hudObstacleCache = null;
     app.renderer.resize(width, height);
     this.camera.setViewport(width, height);
     this.layers?.lighting.setViewport(width, height);
@@ -1003,7 +1137,17 @@ export class CampusEngine {
       const interactive = hit !== null && hit.kind !== "tile";
       canvas.style.cursor = this.build.enabled && this.activeDraft() ? "crosshair" : interactive ? "pointer" : "grab";
     }
-    if (signature === this.hoverSignature) return;
+    if (signature === this.hoverSignature) {
+      // Keep carpet hover alive while crossing open floor along the corridor to an apron tag.
+      if (!this.build.enabled && this.hoveredPodId !== null && (hit === null || hit.kind === "tile")) {
+        if (sx >= 0 && this.isPointerInTagCorridor(sx, sy, this.hoveredPodId)) {
+          this.podHoverReleaseS = 0;
+        } else if (this.rugHoverPodId === null && this.tagHoverPodId === null && this.podHoverReleaseS <= 0) {
+          this.podHoverReleaseS = POD_HOVER_GRACE_S;
+        }
+      }
+      return;
+    }
     this.hoverSignature = signature;
     this.layers?.furniture.setHover(hit);
     if (this.build.enabled) {
@@ -1016,7 +1160,11 @@ export class CampusEngine {
       this.clearPodHover();
     } else {
       this.rugHoverPodId = null;
-      this.syncPodHover();
+      if (this.hoveredPodId !== null && sx >= 0 && this.isPointerInTagCorridor(sx, sy, this.hoveredPodId)) {
+        this.podHoverReleaseS = 0;
+      } else {
+        this.syncPodHover();
+      }
     }
     this.callbacks.onHoverChange?.(hit);
   }

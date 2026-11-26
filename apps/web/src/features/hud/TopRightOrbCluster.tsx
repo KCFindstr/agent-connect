@@ -38,7 +38,7 @@ export function TopRightOrbCluster(): ReactElement {
   const whiteboard = useWhiteboardPod();
 
   return (
-    <div role="toolbar" aria-label={t("hud.toolbar")} className="pointer-events-none flex flex-wrap items-center justify-end gap-2">
+    <div role="toolbar" aria-label={t("hud.toolbar")} className="pointer-events-none flex flex-wrap items-center justify-end gap-1 lg:gap-2">
       <HudOrbButton
         label={t("hud.projects")}
         icon={FolderKanban}
