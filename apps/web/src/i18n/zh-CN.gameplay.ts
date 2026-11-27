@@ -156,6 +156,7 @@ export const zhCNGameplay: { readonly [K in keyof typeof enGameplay]: string } =
   "approvals.questions.single": "单选",
   "approvals.questions.multi": "多选",
   "approvals.questions.freeform": "你的回答",
+  "approvals.questions.freeformOption": "自定义回答",
   "approvals.questions.secret": "机密：已遮蔽且不会写入日志",
   "approvals.questions.reveal": "显示",
   "approvals.questions.hide": "隐藏",

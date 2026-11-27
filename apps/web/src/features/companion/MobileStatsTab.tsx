@@ -10,7 +10,7 @@ import { useReducedMotion } from "../../hooks";
 import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import type { StatsTab } from "../../stores";
 import { guildCoins, selectLocale, useGuildStore, useUiStore } from "../../stores";
-import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
+import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildSelect, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import { familyName, providerName } from "../stats/ledgerMeta";
 import { dedupeUsage, usageTotals } from "../stats/usageMath";
@@ -37,6 +37,16 @@ export function MobileStatsTab(): ReactElement {
   const fullestContext = useMemo(() => [...(ledgers?.sessionContexts ?? [])].sort((a, b) => b.fillRatio - a.fillRatio)[0] ?? null, [ledgers]);
   const topCareer = useMemo(() => [...(ledgers?.modelCareers ?? [])].sort((a, b) => b.coinsBalance - a.coinsBalance)[0] ?? null, [ledgers]);
   const seatName = useGuildStore((state) => state.snapshot?.seats.find((seat) => seat.seatId === fullestContext?.seatId)?.displayName ?? null);
+  const localeOptions = useMemo(
+    () =>
+      LOCALE_REGISTRY.map((descriptor) => ({
+        value: descriptor.code,
+        label: descriptor.nativeName,
+        lang: descriptor.code,
+        dir: descriptor.dir,
+      })),
+    [],
+  );
 
   return (
     <div className="flex flex-col gap-3">
@@ -79,29 +89,25 @@ export function MobileStatsTab(): ReactElement {
               role="radio"
               aria-checked={mood === lightingMood}
               onClick={() => ui().setLightingMood(mood)}
-              className={cx("min-h-11 rounded-xl border-2 px-1 text-[12px] font-extrabold", mood === lightingMood ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft")}
+              className={cx(
+                "flex min-h-[44px] items-center justify-center rounded-xl border-2 px-1.5 py-1 text-center text-[11.5px] font-extrabold leading-tight transition-colors",
+                mood === lightingMood
+                  ? "border-sky-deep bg-sky/18 text-ink shadow-xs"
+                  : "border-gold/40 bg-parchment-elevated text-ink-soft",
+              )}
             >
               {t(`settings.lightingMood.${mood}`)}
             </button>
           ))}
         </div>
         <GuildToggle checked={reducedMotion} onChange={(reduce) => ui().setReduceMotionOverride(reduce)} label={t("settings.reduceMotion")} tone="sky" />
-        <div role="radiogroup" aria-label={t("settings.language")} className="grid grid-cols-2 gap-1.5">
-          {LOCALE_REGISTRY.map((descriptor) => (
-            <button
-              key={descriptor.code}
-              type="button"
-              role="radio"
-              lang={descriptor.code}
-              dir={descriptor.dir}
-              aria-checked={descriptor.code === locale}
-              onClick={() => selectLocale(descriptor.code)}
-              className={cx("min-h-11 rounded-xl border-2 text-[13px] font-extrabold", descriptor.code === locale ? "border-sky bg-sky/12 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft")}
-            >
-              {descriptor.nativeName}
-            </button>
-          ))}
-        </div>
+        <GuildSelect
+          size="sm"
+          label={t("settings.language")}
+          value={locale}
+          options={localeOptions}
+          onChange={selectLocale}
+        />
       </GuildPanel>
       <div className="grid grid-cols-2 gap-2">
         <GuildButton variant="wood" leadingIcon={<LockKeyhole />} onClick={() => ui().setCompanionLockPreview(true)}>

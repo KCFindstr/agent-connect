@@ -9,7 +9,7 @@ import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types
 import type { LightingMood, MotionPreference } from "../ui";
 import { LIGHTING_MOODS, applyLightingMood, applyMotionPreference } from "../ui";
 
-export type InspectorTab = "chat" | "profile" | "subagents" | "artifacts" | "terminal" | "reward";
+export type InspectorTab = "profile" | "chat" | "subagents" | "artifacts" | "terminal" | "reward";
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
 export type StatsTab = "quotas" | "usage" | "context" | "careers";
 export type SettingsTab = "harnesses" | "swarm" | "appearance" | "companion";
@@ -22,6 +22,7 @@ export interface SeatMoveRequest {
 }
 
 export const INSPECTOR_DEFAULT_WIDTH_PX = 460;
+export const PROJECT_TALK_DRAWER_WIDTH_PX = 480;
 const STORAGE_KEY = "acr.ui";
 
 interface PersistedUi {
@@ -178,7 +179,7 @@ export const useUiStore = create<UiStore>()((set) => ({
       projectTalkPodId: null,
       selectedSeatId: seatId,
       selectedChildId: options.childId === undefined ? (state.selectedSeatId === seatId ? state.selectedChildId : null) : options.childId,
-      inspectorTab: options.tab ?? state.inspectorTab,
+      inspectorTab: options.tab ?? (state.inspectorOpen ? state.inspectorTab : "chat"),
       focusedApprovalId: options.approvalId ?? null,
       focusedApprovalNonce: options.approvalId ? state.focusedApprovalNonce + 1 : state.focusedApprovalNonce,
     })),
@@ -244,6 +245,6 @@ useUiStore.subscribe((state, previous) => {
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
   } catch {
-    // Storage unavailable — preferences last for this session only.
+    // Storage unavailable: preferences last for this session only.
   }
 });

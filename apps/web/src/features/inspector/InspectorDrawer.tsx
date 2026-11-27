@@ -41,8 +41,8 @@ export function InspectorDrawer(): ReactElement | null {
   const approvals = useSeatApprovals(seatId, child ? child.childId : null);
 
   const tabs: GuildTabItem<InspectorTab>[] = [
-    { id: "chat", label: t("inspector.tab.chat"), badge: approvals.length },
     { id: "profile", label: t("inspector.tab.profile") },
+    { id: "chat", label: t("inspector.tab.chat"), badge: approvals.length },
     { id: "subagents", label: t("inspector.tab.subagents"), badge: runtime?.subagents.length ?? 0, disabled: Boolean(child) },
     { id: "artifacts", label: t("inspector.tab.artifacts") },
     { id: "terminal", label: t("inspector.tab.terminal"), disabled: Boolean(child) },
@@ -92,11 +92,11 @@ export function InspectorDrawer(): ReactElement | null {
             className="w-full flex-none pt-1.5"
           />
           <div className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
-            <GuildTabPanel idBase={idBase} tabId="chat" active={activeTab === "chat"}>
-              <QuestChatTab seat={seat} child={child} />
-            </GuildTabPanel>
             <GuildTabPanel idBase={idBase} tabId="profile" active={activeTab === "profile"}>
               <ProfileTab seat={seat} runtime={runtime} child={child} />
+            </GuildTabPanel>
+            <GuildTabPanel idBase={idBase} tabId="chat" active={activeTab === "chat"}>
+              <QuestChatTab seat={seat} child={child} />
             </GuildTabPanel>
             <GuildTabPanel idBase={idBase} tabId="subagents" active={activeTab === "subagents"}>
               <SubagentsTab seat={seat} runtime={runtime} selectedChildId={childId} />

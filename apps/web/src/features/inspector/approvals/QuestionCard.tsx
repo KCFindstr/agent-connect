@@ -1,10 +1,13 @@
 /**
- * `user_input_questions` picker: single / multi-select options, freeform answers, secret masking.
+ * `user_input_questions` picker: single / multi-select options, checkable freeform answers, secret masking.
  *
  * Answer rules (P1-14), mirroring the daemon's validation:
  *   · secret (`isSecret`) answers are sent byte-for-byte, never trimmed;
- *   · single-select questions submit at most ONE value: picking an option clears the freeform text,
- *     and typing freeform clears the picked option;
+ *   · single-select questions submit at most ONE value: picking a preset unchecks the freeform radio,
+ *     and selecting or typing in the freeform option clears any picked preset;
+ *   · multi-select questions allow preset selections plus a checkable freeform answer simultaneously;
+ *     unchecking freeform excludes it from submission while preserving the draft text;
+ *   · optionless questions always accept direct freeform input (matching daemon validation);
  *   · local answer state (secrets included) is wiped as soon as the request resolves.
  *
  * Remote surfaces obey the same `RemoteApprovalPolicy` as tool approvals: `read_and_stop_only` (and
@@ -17,7 +20,7 @@
 import type { ApprovalChoice, ApprovalFullPayloadView, ApprovalRecord, InteractiveQuestion, RemoteApprovalPolicy } from "@acr/shared-types";
 import { Check, Eye, EyeOff, FileDown, LockKeyhole, Monitor } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { useImeGuard } from "../../../hooks";
 import { useI18n } from "../../../i18n";
@@ -27,6 +30,9 @@ import {
   authoritativeAllowedChoices,
   clearQuestionDraft,
   getQuestionDraft,
+  readFreeform,
+  readFreeformEnabled,
+  readSelected,
   setQuestionDraft,
   useGuildStore,
   useQuestionDraft,
@@ -39,10 +45,20 @@ import { BLOCK_MESSAGE, policyBlockOf, remoteAllowBlock } from "./approvalGate";
 const ANSWER_CHOICE: ApprovalChoice = "allow_once";
 const STOP_CHOICES: readonly ApprovalChoice[] = ["cancel", "reject_once"];
 
+type RadioTarget = { kind: "option"; id: string } | { kind: "freeform" };
+
 /** The submitted value list for one question (empty when unanswered). */
-export function answerFor(question: InteractiveQuestion, selected: readonly string[], freeform: string): string[] {
+export function answerFor(
+  question: InteractiveQuestion,
+  selected: readonly string[],
+  freeform: string,
+  freeformEnabled: boolean = true,
+): string[] {
+  const hasOptions = question.options.length > 0;
+  // Optionless questions always allow freeform input to match daemon validation (`approvals.rs`).
+  const includeFreeform = !hasOptions || (question.allowFreeform && freeformEnabled);
   const text = question.isSecret ? freeform : freeform.trim();
-  const typed = question.allowFreeform && text.length > 0 ? [text] : [];
+  const typed = includeFreeform && text.length > 0 ? [text] : [];
   if (!question.multiSelect) {
     const picked = selected[0];
     return picked !== undefined ? [picked] : typed;
@@ -54,79 +70,274 @@ function QuestionField({
   question,
   selected,
   freeform,
+  freeformEnabled,
+  disabled,
   onToggle,
+  onToggleFreeform,
   onFreeform,
   onEnter,
 }: {
   question: InteractiveQuestion;
   selected: readonly string[];
   freeform: string;
+  freeformEnabled: boolean;
+  disabled: boolean;
   onToggle: (optionId: string) => void;
+  onToggleFreeform: () => void;
   onFreeform: (value: string) => void;
   onEnter: () => void;
 }): ReactElement {
   const { t } = useI18n();
+  const promptId = useId();
   const ime = useImeGuard();
   const [revealed, setRevealed] = useState(false);
-  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hasOptions = question.options.length > 0;
+
+  const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
     if (ime.isComposing(event) || event.key !== "Enter") return;
     event.preventDefault();
     onEnter();
   };
 
+  /** Toggle freeform; pointer clicks move focus to the input, while keyboard activation keeps focus on the toggle. */
+  const handleToggleFreeform = (focusInputOnEnable: boolean): void => {
+    if (disabled) return;
+    const willEnable = question.multiSelect ? !freeformEnabled : true;
+    onToggleFreeform();
+    if (willEnable && focusInputOnEnable) inputRef.current?.focus();
+  };
+
+  // Single-select WAI-ARIA radiogroup: roving tabIndex + Arrow/Home/End navigation across presets & custom radio.
+  const radioTargets: RadioTarget[] =
+    !question.multiSelect && hasOptions
+      ? [
+          ...question.options.map((option): RadioTarget => ({ kind: "option", id: option.id })),
+          ...(question.allowFreeform ? ([{ kind: "freeform" }] as RadioTarget[]) : []),
+        ]
+      : [];
+  const activeRadioIndex = (() => {
+    if (radioTargets.length === 0) return -1;
+    if (freeformEnabled && question.allowFreeform) return radioTargets.length - 1;
+    const pickedIdx = selected[0] !== undefined ? question.options.findIndex((option) => option.id === selected[0]) : -1;
+    return pickedIdx >= 0 ? pickedIdx : 0;
+  })();
+
+  const onRadioKeyDown = (currentIndex: number) => (event: KeyboardEvent<HTMLButtonElement>): void => {
+    if (disabled || question.multiSelect || radioTargets.length === 0) return;
+    let nextIndex = -1;
+    switch (event.key) {
+      case "ArrowDown":
+      case "ArrowRight":
+        nextIndex = (currentIndex + 1) % radioTargets.length;
+        break;
+      case "ArrowUp":
+      case "ArrowLeft":
+        nextIndex = (currentIndex - 1 + radioTargets.length) % radioTargets.length;
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = radioTargets.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const target = radioTargets[nextIndex];
+    if (target?.kind === "freeform") {
+      onToggleFreeform();
+    } else if (target?.kind === "option") {
+      onToggle(target.id);
+    }
+    radioRefs.current[nextIndex]?.focus();
+  };
+
+  const renderSecretToggle = (stopPropagation: boolean): ReactElement | null =>
+    question.isSecret ? (
+      <GuildButton
+        size="xs"
+        variant="ghost"
+        iconOnly
+        aria-label={revealed ? t("approvals.questions.hide") : t("approvals.questions.reveal")}
+        onClick={(event) => {
+          if (stopPropagation) event.stopPropagation();
+          setRevealed((value) => !value);
+        }}
+      >
+        {revealed ? <EyeOff /> : <Eye />}
+      </GuildButton>
+    ) : null;
+
   return (
     <fieldset className="flex flex-col gap-1.5">
-      <legend className="mb-1 text-[13px] font-bold text-ink">
+      <legend id={promptId} className="mb-1 text-[13px] font-bold text-ink">
         <IsolatedLabel text={question.prompt} />
       </legend>
-      {question.options.length > 0 ? (
+      {hasOptions ? (
         <span className="text-[11px] font-bold text-ink-muted">
           {t(question.multiSelect ? "approvals.questions.multi" : "approvals.questions.single")}
         </span>
       ) : null}
-      <div role={question.multiSelect ? "group" : "radiogroup"} className="flex flex-col gap-1">
-        {question.options.map((option) => {
-          const checked = selected.includes(option.id);
-          return (
-            <button
-              key={option.id}
-              type="button"
-              role={question.multiSelect ? "checkbox" : "radio"}
-              aria-checked={checked}
-              onClick={() => onToggle(option.id)}
-              className={cx(
-                "flex items-start gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition-colors",
-                checked ? "border-sky bg-sky/10" : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
-              )}
-            >
-              <span
-                aria-hidden="true"
+      {hasOptions ? (
+        <>
+          <div role={question.multiSelect ? "group" : "radiogroup"} aria-labelledby={promptId} className="flex flex-col gap-1">
+            {question.options.map((option, index) => {
+              const checked = selected.includes(option.id);
+              return (
+                <button
+                  key={option.id}
+                  ref={(node) => {
+                    radioRefs.current[index] = node;
+                  }}
+                  type="button"
+                  role={question.multiSelect ? "checkbox" : "radio"}
+                  aria-checked={checked}
+                  tabIndex={question.multiSelect ? undefined : index === activeRadioIndex ? 0 : -1}
+                  onClick={() => onToggle(option.id)}
+                  onKeyDown={onRadioKeyDown(index)}
+                  className={cx(
+                    "flex items-start gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/50",
+                    checked ? "border-sky bg-sky/10" : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cx(
+                      "mt-0.5 grid size-4 flex-none place-items-center border-2 border-sky-deep",
+                      question.multiSelect ? "rounded-md" : "rounded-full",
+                      checked && "bg-sky text-white",
+                    )}
+                  >
+                    {checked ? <Check size={11} strokeWidth={4} /> : null}
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-[13px] font-bold text-ink">
+                      <IsolatedLabel text={option.label} />
+                    </span>
+                    {option.description ? (
+                      <span className="block text-[12px] text-ink-muted">
+                        <IsolatedLabel text={option.description} />
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })}
+
+            {/* Multi-select: inline checkbox + input row inside `role="group"`. */}
+            {question.allowFreeform && question.multiSelect ? (
+              <div
+                onClick={(event) => {
+                  if (disabled || event.target === inputRef.current) return;
+                  handleToggleFreeform(true);
+                }}
                 className={cx(
-                  "mt-0.5 grid size-4 flex-none place-items-center border-2 border-sky-deep",
-                  question.multiSelect ? "rounded-md" : "rounded-full",
-                  checked && "bg-sky text-white",
+                  "flex items-center gap-2 rounded-xl border-2 px-2.5 py-1.5 transition-colors",
+                  "focus-within:border-sky focus-within:ring-[3px] focus-within:ring-sky/45",
+                  !disabled && "cursor-pointer",
+                  freeformEnabled
+                    ? "border-sky bg-sky/10"
+                    : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
                 )}
               >
-                {checked ? <Check size={11} strokeWidth={4} /> : null}
-              </span>
-              <span className="min-w-0">
-                <span className="block text-[13px] font-bold text-ink">
-                  <IsolatedLabel text={option.label} />
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={freeformEnabled}
+                  aria-label={t("approvals.questions.freeformOption")}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    handleToggleFreeform(event.detail !== 0);
+                  }}
+                  className={cx(
+                    "grid size-4 flex-none place-items-center rounded-md border-2 border-sky-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/70",
+                    freeformEnabled && "bg-sky text-white",
+                  )}
+                >
+                  {freeformEnabled ? <Check size={11} strokeWidth={4} /> : null}
+                </button>
+                {question.isSecret ? <LockKeyhole size={14} aria-hidden="true" className="flex-none text-rose-deep" /> : null}
+                <input
+                  ref={inputRef}
+                  type={question.isSecret && !revealed ? "password" : "text"}
+                  value={freeform}
+                  autoComplete={question.isSecret ? "off" : undefined}
+                  spellCheck={!question.isSecret}
+                  aria-label={question.prompt}
+                  placeholder={question.isSecret ? t("approvals.questions.secret") : t("approvals.questions.freeform")}
+                  onClick={(event) => event.stopPropagation()}
+                  onChange={(event) => onFreeform(event.target.value)}
+                  onKeyDown={onInputKeyDown}
+                  {...ime.compositionHandlers}
+                  className="min-w-0 flex-1 bg-transparent py-0.5 text-[13px] font-semibold text-ink placeholder:text-ink-muted outline-none"
+                />
+                {renderSecretToggle(true)}
+              </div>
+            ) : null}
+
+            {/* Single-select: pure radio button inside `role="radiogroup"` (editor sits right below the group). */}
+            {question.allowFreeform && !question.multiSelect ? (
+              <button
+                ref={(node) => {
+                  radioRefs.current[question.options.length] = node;
+                }}
+                type="button"
+                role="radio"
+                aria-checked={freeformEnabled}
+                tabIndex={question.options.length === activeRadioIndex ? 0 : -1}
+                onClick={(event) => handleToggleFreeform(event.detail !== 0)}
+                onKeyDown={onRadioKeyDown(question.options.length)}
+                className={cx(
+                  "flex items-center gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/50",
+                  freeformEnabled ? "border-sky bg-sky/10" : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
+                )}
+              >
+                <span
+                  aria-hidden="true"
+                  className={cx(
+                    "grid size-4 flex-none place-items-center rounded-full border-2 border-sky-deep",
+                    freeformEnabled && "bg-sky text-white",
+                  )}
+                >
+                  {freeformEnabled ? <Check size={11} strokeWidth={4} /> : null}
                 </span>
-                {option.description ? (
-                  <span className="block text-[12px] text-ink-muted">
-                    <IsolatedLabel text={option.description} />
-                  </span>
-                ) : null}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      {question.allowFreeform ? (
+                <span className="text-[13px] font-bold text-ink">{t("approvals.questions.freeformOption")}</span>
+              </button>
+            ) : null}
+          </div>
+
+          {/* Single-select custom-answer text editor kept outside `role="radiogroup"` for clean WAI-ARIA tab stops. */}
+          {question.allowFreeform && !question.multiSelect ? (
+            <div className="flex items-center gap-1.5">
+              {question.isSecret ? <LockKeyhole size={14} aria-hidden="true" className="flex-none text-rose-deep" /> : null}
+              <input
+                ref={inputRef}
+                type={question.isSecret && !revealed ? "password" : "text"}
+                value={freeform}
+                autoComplete={question.isSecret ? "off" : undefined}
+                spellCheck={!question.isSecret}
+                aria-label={`${question.prompt} · ${t("approvals.questions.freeformOption")}`}
+                placeholder={question.isSecret ? t("approvals.questions.secret") : t("approvals.questions.freeform")}
+                onChange={(event) => onFreeform(event.target.value)}
+                onKeyDown={onInputKeyDown}
+                {...ime.compositionHandlers}
+                className={cx(
+                  "min-w-0 flex-1 rounded-xl border-2 bg-parchment-elevated px-2.5 py-1.5 text-[13px] font-semibold text-ink placeholder:text-ink-muted outline-none focus-visible:border-sky focus-visible:ring-[3px] focus-visible:ring-sky/45",
+                  freeformEnabled ? "border-sky bg-sky/10" : "border-gold/60",
+                )}
+              />
+              {renderSecretToggle(false)}
+            </div>
+          ) : null}
+        </>
+      ) : (
         <div className="flex items-center gap-1.5">
           {question.isSecret ? <LockKeyhole size={14} aria-hidden="true" className="flex-none text-rose-deep" /> : null}
           <input
+            ref={inputRef}
             type={question.isSecret && !revealed ? "password" : "text"}
             value={freeform}
             autoComplete={question.isSecret ? "off" : undefined}
@@ -134,23 +345,13 @@ function QuestionField({
             aria-label={question.prompt}
             placeholder={question.isSecret ? t("approvals.questions.secret") : t("approvals.questions.freeform")}
             onChange={(event) => onFreeform(event.target.value)}
-            onKeyDown={onKeyDown}
+            onKeyDown={onInputKeyDown}
             {...ime.compositionHandlers}
             className="min-w-0 flex-1 rounded-xl border-2 border-gold bg-parchment-elevated px-2.5 py-1.5 text-[13px] text-ink outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
           />
-          {question.isSecret ? (
-            <GuildButton
-              size="xs"
-              variant="ghost"
-              iconOnly
-              aria-label={revealed ? t("approvals.questions.hide") : t("approvals.questions.reveal")}
-              onClick={() => setRevealed((value) => !value)}
-            >
-              {revealed ? <EyeOff /> : <Eye />}
-            </GuildButton>
-          ) : null}
+          {renderSecretToggle(false)}
         </div>
-      ) : null}
+      )}
     </fieldset>
   );
 }
@@ -182,7 +383,7 @@ export function QuestionCard({
   const decideApproval = useGuildStore((state) => state.decideApproval);
   const fetchApprovalPayload = useGuildStore((state) => state.fetchApprovalPayload);
   // Reactive binding-keyed draft store is the single source of truth so confirmed clears reach every mounted card (R9 P2 #3).
-  const { selected, freeform } = useQuestionDraft(approval);
+  const { selected, freeform, freeformEnabled } = useQuestionDraft(approval);
   const [busy, setBusy] = useState<ApprovalChoice | null>(null);
   const [loading, setLoading] = useState(false);
   const submittingRef = useRef(false);
@@ -204,7 +405,12 @@ export function QuestionCard({
   const allowedRef = useLatestRef(allowed);
 
   const answersOf = (question: InteractiveQuestion): string[] =>
-    answerFor(question, selected[question.questionId] ?? [], freeform[question.questionId] ?? "");
+    answerFor(
+      question,
+      readSelected(selected, question.questionId),
+      readFreeform(freeform, question.questionId),
+      readFreeformEnabled(freeformEnabled, question.questionId),
+    );
   const complete = questions.length > 0 && questions.every((question) => answersOf(question).length > 0);
 
   const updateDraft = (updater: (current: QuestionDraft) => QuestionDraft): void => {
@@ -214,31 +420,55 @@ export function QuestionCard({
 
   const toggle = (question: InteractiveQuestion, optionId: string): void => {
     updateDraft((current) => {
-      const existing = current.selected[question.questionId] ?? [];
+      const qid = question.questionId;
+      const existing = readSelected(current.selected, qid);
       const nextSelected = question.multiSelect
         ? existing.includes(optionId)
           ? existing.filter((id) => id !== optionId)
           : [...existing, optionId]
         : [optionId];
-      // Single-select: an option and freeform text are mutually exclusive.
-      const nextFreeform = question.multiSelect
-        ? current.freeform
-        : { ...current.freeform, [question.questionId]: "" };
+      // Single-select: preset option and freeform radio are mutually exclusive (never submit >1 value).
+      const nextFreeformEnabled = question.multiSelect
+        ? current.freeformEnabled
+        : { ...current.freeformEnabled, [qid]: false };
       return {
-        selected: { ...current.selected, [question.questionId]: nextSelected },
-        freeform: nextFreeform,
+        selected: { ...current.selected, [qid]: nextSelected },
+        freeform: current.freeform,
+        freeformEnabled: nextFreeformEnabled,
+      };
+    });
+  };
+
+  const toggleFreeform = (question: InteractiveQuestion): void => {
+    updateDraft((current) => {
+      const qid = question.questionId;
+      if (question.multiSelect) {
+        return {
+          selected: current.selected,
+          freeform: current.freeform,
+          freeformEnabled: { ...current.freeformEnabled, [qid]: !readFreeformEnabled(current.freeformEnabled, qid) },
+        };
+      }
+      // Single-select radio: selecting freeform clears any picked preset option.
+      return {
+        selected: { ...current.selected, [qid]: [] },
+        freeform: current.freeform,
+        freeformEnabled: { ...current.freeformEnabled, [qid]: true },
       };
     });
   };
 
   const type = (question: InteractiveQuestion, value: string): void => {
-    updateDraft((current) => ({
-      selected:
-        !question.multiSelect && value.length > 0
-          ? { ...current.selected, [question.questionId]: [] }
-          : current.selected,
-      freeform: { ...current.freeform, [question.questionId]: value },
-    }));
+    updateDraft((current) => {
+      const qid = question.questionId;
+      const hasText = value.length > 0;
+      const nextEnabled = question.options.length > 0 ? { ...current.freeformEnabled, [qid]: hasText } : current.freeformEnabled;
+      return {
+        selected: !question.multiSelect && hasText ? { ...current.selected, [qid]: [] } : current.selected,
+        freeform: { ...current.freeform, [qid]: value },
+        freeformEnabled: nextEnabled,
+      };
+    });
   };
 
   const submit = async (): Promise<void> => {
@@ -307,14 +537,17 @@ export function QuestionCard({
           {t(BLOCK_MESSAGE[policyBlock])}
         </p>
       ) : null}
-      <fieldset disabled={answerBlocked} className="flex min-w-0 flex-col gap-3">
+      <fieldset disabled={answerBlocked} className="flex min-w-0 flex-col gap-3 disabled:opacity-60">
         {questions.map((question) => (
           <QuestionField
             key={question.questionId}
             question={question}
-            selected={selected[question.questionId] ?? []}
-            freeform={freeform[question.questionId] ?? ""}
+            selected={readSelected(selected, question.questionId)}
+            freeform={readFreeform(freeform, question.questionId)}
+            freeformEnabled={readFreeformEnabled(freeformEnabled, question.questionId)}
+            disabled={answerBlocked}
             onToggle={(optionId) => toggle(question, optionId)}
+            onToggleFreeform={() => toggleFreeform(question)}
             onFreeform={(value) => type(question, value)}
             onEnter={() => void submit()}
           />

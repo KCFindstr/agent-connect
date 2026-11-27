@@ -58,10 +58,24 @@ export function formatBytes(locale: Locale, bytes: number): string {
   return `${new Intl.NumberFormat(locale, { maximumFractionDigits: digits }).format(value)} ${BYTE_UNITS[unit] ?? "B"}`;
 }
 
-/** Estimated USD (sub-dollar amounts keep a third decimal); `—` when unpriced. */
-export function formatUsd(locale: string, value: number | null): string {
-  if (value === null) return "-";
-  return new Intl.NumberFormat(locale, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: value < 1 ? 3 : 2 }).format(value);
+/** Estimated USD (sub-dollar amounts keep a third decimal unless a valid `fixedFractionDigits` is supplied); `-` when unpriced or non-finite. */
+export function formatUsd(locale: string, value: number | null, fixedFractionDigits?: number): string {
+  if (value === null || !Number.isFinite(value)) return "-";
+  const validFixed =
+    typeof fixedFractionDigits === "number" &&
+    Number.isInteger(fixedFractionDigits) &&
+    fixedFractionDigits >= 0 &&
+    fixedFractionDigits <= 20
+      ? fixedFractionDigits
+      : undefined;
+  const min = validFixed ?? 2;
+  const max = validFixed ?? (Math.abs(value) < 1 ? 3 : 2);
+  return new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: min,
+    maximumFractionDigits: max,
+  }).format(value);
 }
 
 /** `sha256` → `3f9a1c…b27e` for badges (full value stays in `title`). */

@@ -158,6 +158,7 @@ export const enGameplay = {
   "approvals.questions.single": "Choose one",
   "approvals.questions.multi": "Choose any",
   "approvals.questions.freeform": "Your answer",
+  "approvals.questions.freeformOption": "Custom answer",
   "approvals.questions.secret": "Secret: masked and never logged",
   "approvals.questions.reveal": "Show",
   "approvals.questions.hide": "Hide",

@@ -63,6 +63,7 @@ export const enShowcase = {
   "showcase.actions.projectTalkHint": "Brief the Chief of Staff",
   "showcase.queue.count": "{count} waiting to merge",
   "showcase.queue.conflicts": "{count} conflicts",
+  "showcase.queue.conflictOne": "1 conflict",
   "showcase.queue.jump": "Open in Project Talk",
   "showcase.queue.show": "Show merge queue",
   "showcase.queue.hide": "Hide merge queue",

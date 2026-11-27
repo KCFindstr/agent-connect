@@ -10,7 +10,7 @@ export type {
   RewardInput,
 } from "./guildStore";
 
-export { INSPECTOR_DEFAULT_WIDTH_PX, motionPreferenceOf, useUiStore } from "./uiStore";
+export { INSPECTOR_DEFAULT_WIDTH_PX, PROJECT_TALK_DRAWER_WIDTH_PX, motionPreferenceOf, useUiStore } from "./uiStore";
 export type {
   InspectorTab,
   MobileTab,
@@ -41,6 +41,9 @@ export {
   clearQuestionDraft,
   getQuestionDraft,
   questionDraftKey,
+  readFreeform,
+  readFreeformEnabled,
+  readSelected,
   setQuestionDraft,
   subscribeQuestionDrafts,
   useQuestionDraft,
@@ -49,6 +52,7 @@ export type {
   QuestionDraft,
   QuestionDraftBinding,
   QuestionFreeform,
+  QuestionFreeformEnabled,
   QuestionSelections,
 } from "./questionDraftStore";
 

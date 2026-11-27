@@ -45,11 +45,6 @@ export function RosterSeatRow({ seat, runtime, onFocusSeat }: RosterSeatRowProps
             <span className="font-mono text-[11px]">{seat.modelSlug}</span>
           </p>
         </div>
-        {approvals.length > 0 ? (
-          <GuildBadge size="sm" tone="rose" variant="solid" icon={<BellRing size={11} strokeWidth={2.8} />}>
-            {t("hud.pendingApprovals", { count: approvals.length })}
-          </GuildBadge>
-        ) : null}
       </div>
       <div className="flex flex-wrap gap-1.5">
         <GuildButton size="xs" variant="ghost" leadingIcon={<Crosshair />} onClick={() => onFocusSeat(seat.seatId)}>

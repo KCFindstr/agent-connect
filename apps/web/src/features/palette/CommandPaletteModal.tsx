@@ -8,7 +8,7 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildModal, GuildTextField, PodShapeGlyph, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildCloseButton, GuildModal, GuildTextField, PodShapeGlyph, cx } from "../../ui";
 import type { CanvasActions, PaletteItem, PaletteVisual } from "./paletteItems";
 import { usePaletteResults } from "./paletteItems";
 
@@ -75,27 +75,31 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
   };
 
   return (
-    <GuildModal open={open} onClose={() => setPaletteOpen(false)} size="lg" aria-label={t("palette.title")} bodyClassName="flex flex-col gap-2 pt-12">
-      <GuildTextField
-        data-autofocus
-        role="combobox"
-        aria-label={t("palette.title")}
-        aria-expanded={results.length > 0}
-        aria-controls={listId}
-        aria-autocomplete="list"
-        aria-activedescendant={activeItem ? `${listId}-${activeItem.id}` : undefined}
-        autoComplete="off"
-        spellCheck={false}
-        placeholder={t("cmdk.placeholder")}
-        leadingIcon={<Search size={16} />}
-        value={query}
-        onValueChange={(value) => {
-          setQuery(value);
-          setActive(0);
-        }}
-        onKeyDown={onKeyDown}
-        onEnter={() => run(activeItem)}
-      />
+    <GuildModal open={open} onClose={() => setPaletteOpen(false)} hideCloseButton size="lg" aria-label={t("palette.title")} bodyClassName="flex flex-col gap-2 pt-3">
+      <div className="flex items-center gap-2">
+        <GuildTextField
+          data-autofocus
+          role="combobox"
+          aria-label={t("palette.title")}
+          aria-expanded={results.length > 0}
+          aria-controls={listId}
+          aria-autocomplete="list"
+          aria-activedescendant={activeItem ? `${listId}-${activeItem.id}` : undefined}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={t("cmdk.placeholder")}
+          leadingIcon={<Search size={16} />}
+          value={query}
+          onValueChange={(value) => {
+            setQuery(value);
+            setActive(0);
+          }}
+          onKeyDown={onKeyDown}
+          onEnter={() => run(activeItem)}
+          className="min-w-0 flex-1"
+        />
+        <GuildCloseButton onClick={() => setPaletteOpen(false)} className="flex-none" />
+      </div>
       <div ref={listRef} id={listId} role="listbox" aria-label={t("palette.title")} className="pcr-scroll max-h-[55dvh] overflow-y-auto pe-1">
         {results.length === 0 ? (
           <p className="py-8 text-center text-[13px] text-ink-muted">{t("palette.empty")}</p>
@@ -137,7 +141,7 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
           })
         )}
       </div>
-      <p className="px-1 text-[11px] text-ink-muted">{t("palette.hint")}</p>
+      <p className="border-t border-gold/35 px-1 pt-2 text-[11px] text-ink-muted">{t("palette.hint")}</p>
     </GuildModal>
   );
 }

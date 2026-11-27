@@ -50,7 +50,7 @@ const APPROVAL_MODES: readonly ApprovalMode[] = ["manual", "auto_workspace", "fu
 const COLLABORATION_MODES: readonly CollaborationMode[] = ["guild_swarm", "native_team", "hybrid_isolated"];
 const BUTTON_VARIANTS: readonly GuildButtonVariant[] = ["gold", "sky", "rose", "mint", "wood", "ghost"];
 
-type DemoTab = "chat" | "profile" | "stats";
+type DemoTab = "profile" | "chat" | "stats";
 
 export function PortraitShowcase(): ReactElement {
   const { t } = useI18n();
@@ -82,8 +82,8 @@ export function ControlsShowcase(): ReactElement {
   const { t } = useI18n();
   const [tab, setTab] = useState<DemoTab>("chat");
   const tabs: readonly GuildTabItem<DemoTab>[] = [
-    { id: "chat", label: t("inspector.tab.chat"), badge: 3 },
     { id: "profile", label: t("inspector.tab.profile") },
+    { id: "chat", label: t("inspector.tab.chat"), badge: 3 },
     { id: "stats", label: t("inspector.tab.stats"), icon: <Coins size={14} /> },
   ];
 

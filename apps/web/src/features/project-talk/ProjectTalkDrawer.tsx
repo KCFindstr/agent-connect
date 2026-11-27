@@ -7,7 +7,7 @@ import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { podThreadKey } from "../../services";
-import { useChatThread, usePod, useSeat, useUiStore } from "../../stores";
+import { PROJECT_TALK_DRAWER_WIDTH_PX, useChatThread, usePod, useSeat, useUiStore } from "../../stores";
 import { GuildBadge, GuildDrawer, PodShapeGlyph } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { ChatTimeline } from "../shared/ChatTimeline";
@@ -29,7 +29,7 @@ export function ProjectTalkDrawer(): ReactElement {
       open={pod !== null}
       onClose={closeProjectTalk}
       modal={false}
-      defaultWidth={480}
+      defaultWidth={PROJECT_TALK_DRAWER_WIDTH_PX}
       title={pod ? t("projectTalk.title") : undefined}
       subtitle={pod?.name}
       icon={pod ? <PodShapeGlyph pod={pod} size={26} /> : undefined}

@@ -35,6 +35,11 @@ export function SeatEfficiencyTable({ rows, seatsById }: { rows: readonly SeatEf
         <tbody>
           {rows.map((row) => {
             const seat = seatsById.get(row.seatId);
+            const cacheHit =
+              row.cacheHitRatio !== null && Number.isFinite(row.cacheHitRatio)
+                ? Math.min(1, Math.max(0, row.cacheHitRatio))
+                : null;
+            const cacheHitText = cacheHit === null ? "-" : t("common.percent", { value: Math.round(cacheHit * 100) });
             return (
               <tr key={row.seatId} className="border-b border-gold/20 last:border-b-0">
                 <Td>
@@ -49,19 +54,24 @@ export function SeatEfficiencyTable({ rows, seatsById }: { rows: readonly SeatEf
                 <Td end>{compact(row.totals.input)}</Td>
                 <Td end>{compact(row.totals.output)}</Td>
                 <Td>
-                  <GuildGaugeBar
-                    size="sm"
-                    tone="mint"
-                    thresholds={null}
-                    value={row.cacheHitRatio}
-                    label={t("stats.usage.cacheHit")}
-                    showReadout={false}
-                    aria-label={`${t("stats.usage.cacheHit")}: ${row.cacheHitRatio === null ? "-" : `${Math.round(row.cacheHitRatio * 100)}%`}`}
-                    className="min-w-24"
-                  />
+                  <div className="flex items-center gap-2">
+                    <GuildGaugeBar
+                      size="sm"
+                      tone="mint"
+                      thresholds={null}
+                      value={cacheHit}
+                      label={t("stats.usage.cacheHit")}
+                      showReadout={false}
+                      aria-label={`${t("stats.usage.cacheHit")}: ${cacheHitText}`}
+                      className="min-w-20 flex-1"
+                    />
+                    <span className="pcr-tabular w-9 flex-none text-end text-[11.5px] font-bold text-ink-soft">
+                      {cacheHitText}
+                    </span>
+                  </div>
                 </Td>
                 <Td end>{row.totals.unpriced > 0 && row.totals.costUsd === 0 ? "-" : formatUsd(locale, row.totals.costUsd)}</Td>
-                <Td end>{formatUsd(locale, row.costPerKOutput)}</Td>
+                <Td end>{formatUsd(locale, row.costPerKOutput, 3)}</Td>
               </tr>
             );
           })}

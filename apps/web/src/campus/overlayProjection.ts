@@ -1,6 +1,7 @@
 /** Pure derivation of DOM overlay items (nameplates, bubbles, seals, arrows, badges, carpet tag) from the scene. */
 import type { DerivedAnimationState, ProjectId } from "@acr/shared-types";
 
+import { isSeatActive } from "../stores/selectors";
 import { monogramOf } from "../ui";
 import { MAX_VISIBLE_SUBAGENTS } from "./constants";
 import { seatAnimationState, type SceneIndex } from "./sceneModel";
@@ -23,16 +24,43 @@ export function overlayKey(kind: ProjectedOverlayItem["kind"], id: string): stri
   return `${kind}:${id}`;
 }
 
-/** Floating tag of the hovered Project Carpet: live seat / approval counts plus the host's git branch. */
+/** Extract a safe trailing folder name from a host path (`null` when absent, e.g. on Companion). */
+function safeRepoBasename(repoPath: string | null | undefined): string | null {
+  if (!repoPath) return null;
+  const trimmed = repoPath.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  // Bare Windows drive root (`C:`, `D:`) has no folder basename.
+  if (/^[A-Za-z]:$/.test(trimmed)) return null;
+  // Strip leading Windows drive-relative prefix (`C:relative` -> `relative`) while preserving POSIX colons.
+  const normalized = /^[A-Za-z]:/.test(trimmed) ? trimmed.slice(2).replace(/^[\\/]+/, "") : trimmed;
+  if (!normalized) return null;
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  const last = parts[parts.length - 1]?.trim();
+  if (!last || last === "." || last === "..") return null;
+  return last;
+}
+
+/** Floating dossier card of the hovered Project Carpet: identity, telemetry, crew, approvals, and budget. */
 function projectTagItem(index: SceneIndex, projectId: ProjectId): ProjectTagOverlayItem | null {
   const pod = index.podsById.get(projectId);
   if (!pod) return null;
+  const workspace = index.snapshot?.projectWorkspaces?.find((item) => item.projectId === projectId) ?? null;
+  // Scoped Companion snapshots use `schemaVersion: 0` with placeholder `transport: "stopped"`, so live counts are unknown.
+  const liveTransportKnown = (index.snapshot?.schemaVersion ?? 0) > 0 || workspace !== null;
   const seats = index.seats.filter((seat) => seat.projectId === projectId);
+  const activeSeatCount = liveTransportKnown
+    ? seats.filter((seat) => isSeatActive(seat, index.runtimesBySeat.get(seat.seatId) ?? null)).length
+    : null;
   const pendingApprovalCount = seats.reduce(
     (sum, seat) =>
       sum + (index.runtimesBySeat.get(seat.seatId)?.pendingApprovals.filter((approval) => approval.state === "pending").length ?? 0),
     0,
   );
+  const seatSummaries = seats.map((seat) => ({
+    seatId: seat.seatId,
+    displayName: seat.displayName,
+    stateTone: TONE_BY_STATE[seatAnimationState(index, seat.seatId)],
+  }));
   return {
     kind: "project_tag",
     key: overlayKey("project_tag", projectId),
@@ -40,9 +68,19 @@ function projectTagItem(index: SceneIndex, projectId: ProjectId): ProjectTagOver
     name: pod.name,
     shapeGlyph: pod.shapeGlyph,
     accentColor: pod.accentColor,
-    gitBranch: index.snapshot?.projectWorkspaces?.find((workspace) => workspace.projectId === projectId)?.gitBranch ?? null,
-    activeSeatCount: seats.length,
+    collaborationMode: pod.collaborationMode,
+    gitBranch: workspace?.gitBranch ?? null,
+    activeWorktreeCount: workspace ? workspace.activeWorktreeCount : null,
+    repoBasename: safeRepoBasename(workspace?.repoPath ?? pod.repoPath),
+    totalSeatCount: seats.length,
+    activeSeatCount,
+    seatSummaries,
+    openQuestCount: workspace ? workspace.openQuestCount : null,
     pendingApprovalCount,
+    spendTodayUsd: workspace ? workspace.spendTodayUsd : null,
+    maxSpendUsdPerDay: pod.maxSpendUsdPerDay ?? null,
+    turnsThisHour: workspace ? workspace.turnsThisHour : null,
+    maxTurnsPerHour: pod.maxTurnsPerHour ?? null,
   };
 }
 

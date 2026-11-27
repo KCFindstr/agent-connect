@@ -1,4 +1,4 @@
-/** Ledger 1 — Provider Account Quotas (5h / 7d windows) with confidence badges and reset countdowns. */
+/** Ledger 1: Provider Account Quotas (5h / 7d windows) with confidence badges and reset countdowns. */
 import type { AccountQuotaRecord } from "@acr/shared-types";
 import { Hourglass } from "lucide-react";
 import type { ReactElement } from "react";
@@ -8,7 +8,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { GuildBadge, GuildGaugeBar, GuildPanel } from "../../ui";
 import { useFormatters } from "../shared/format";
-import { formatCountdown, useNow } from "../shared/useNow";
+import { formatCountdown, splitCountdownDays, useNow } from "../shared/useNow";
 import { CONFIDENCE_VISUALS, providerName } from "./ledgerMeta";
 
 function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }): ReactElement {
@@ -17,6 +17,13 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
   const visual = CONFIDENCE_VISUALS[record.confidence];
   const value = record.confidence === "unavailable" ? null : record.utilization;
   const resetsAt = record.resetsAt ? Date.parse(record.resetsAt) : null;
+  const multiDay = resetsAt !== null && !Number.isNaN(resetsAt) ? splitCountdownDays(resetsAt, now) : null;
+  const countdownText =
+    resetsAt !== null && !Number.isNaN(resetsAt)
+      ? multiDay !== null
+        ? t("stats.quota.daysHours", multiDay)
+        : formatCountdown(resetsAt, now)
+      : null;
 
   return (
     <li className="flex flex-col gap-1.5 rounded-2xl border-2 border-gold/40 bg-parchment-elevated px-3 py-2">
@@ -27,9 +34,9 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
         </GuildBadge>
         <span className="ms-auto inline-flex items-center gap-1 text-[12px] font-bold text-ink-soft">
           <Hourglass size={13} aria-hidden="true" />
-          {resetsAt !== null && !Number.isNaN(resetsAt) ? (
+          {countdownText !== null ? (
             <span className="pcr-tabular" aria-label={t("ledgers.quotaResets", { time: relative(record.resetsAt) })}>
-              {t("stats.quota.resetsIn", { time: formatCountdown(resetsAt, now) })}
+              {t("stats.quota.resetsIn", { time: countdownText })}
             </span>
           ) : (
             t("stats.quota.noReset")

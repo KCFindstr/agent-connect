@@ -28,7 +28,7 @@ export interface DomOverlayActions {
   /** Pointer entered (project) or left (`null`) the floating Project Carpet tag. */
   onHoverProjectTag: (projectId: ProjectId | null) => void;
   /** Measured CSS size of the rendered floating Project Carpet tag for 2D occlusion checks. */
-  onMeasureProjectTag?: (width: number, height: number) => void;
+  onMeasureProjectTag?: (projectId: ProjectId, width: number, height: number) => void;
 }
 
 export interface DomOverlayBridgeProps extends DomOverlayActions {
@@ -93,33 +93,51 @@ export function DomOverlayBridge({ channel, className, ...actions }: DomOverlayB
       for (const [key, el] of elements.current) {
         const anchor = frame.get(key);
         const visible = anchor?.visible === true;
-        const signature = visible && anchor ? `${anchor.x}|${anchor.y}|${anchor.angleRad.toFixed(3)}` : "hidden";
+        const maxWidth = anchor?.maxWidth ?? 0;
+        const signature =
+          visible && anchor
+            ? `${anchor.x}|${anchor.y}|${anchor.angleRad}|${maxWidth}|${anchor.tailOffsetX}`
+            : `hidden|${maxWidth}`;
         if (applied.current.get(key) === signature) continue;
         applied.current.set(key, signature);
+        if (maxWidth > 0) el.style.setProperty("--overlay-max-w", `${maxWidth}px`);
+        else el.style.removeProperty("--overlay-max-w");
         if (!visible || !anchor) {
           el.style.visibility = "hidden";
           continue;
         }
         el.style.visibility = "visible";
         el.style.transform = `translate3d(${anchor.x}px, ${anchor.y}px, 0)`;
-        if (anchor.angleRad !== 0) el.style.setProperty("--arrow-angle", `${anchor.angleRad}rad`);
+        el.style.setProperty("--arrow-angle", `${anchor.angleRad}rad`);
+        if (anchor.tailOffsetX !== 0) el.style.setProperty("--bubble-tail-x", `${anchor.tailOffsetX}px`);
+        else el.style.removeProperty("--bubble-tail-x");
       }
     };
     channel.setFrameSink(sink);
     return () => channel.setFrameSink(null);
   }, [channel]);
 
-  // Position freshly mounted elements immediately and measure the floating project tag box.
+  // Position freshly mounted elements immediately and track real multi-line project card dimensions.
+  const projectTagItem = items.find((item) => item.kind === "project_tag") ?? null;
+  const projectTagKey = projectTagItem?.key ?? null;
+  const projectTagId = projectTagItem?.projectId ?? null;
   useLayoutEffect(() => {
     channel.replayFrame();
-    if (!actions.onMeasureProjectTag) return;
-    for (const item of items) {
-      if (item.kind !== "project_tag") continue;
-      const host = elements.current.get(item.key);
-      const rect = host?.firstElementChild?.getBoundingClientRect();
-      if (rect && rect.width > 0 && rect.height > 0) actions.onMeasureProjectTag(rect.width, rect.height);
-    }
-  }, [channel, items, actions.onMeasureProjectTag]);
+    const onMeasure = actions.onMeasureProjectTag;
+    if (!onMeasure || !projectTagKey || !projectTagId) return undefined;
+    const host = elements.current.get(projectTagKey);
+    const target = host?.firstElementChild;
+    if (!(target instanceof HTMLElement)) return undefined;
+    const report = (): void => {
+      const rect = target.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) onMeasure(projectTagId, rect.width, rect.height);
+    };
+    report();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(() => report());
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [channel, items, projectTagKey, projectTagId, actions.onMeasureProjectTag]);
 
   return (
     <div className={cx("pointer-events-none absolute inset-0 overflow-hidden", className)}>

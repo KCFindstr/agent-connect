@@ -1,13 +1,13 @@
 /**
  * Pocket Companion lock screen.
  *
- * Live Companion (P0-05, P1-01): the ONLY ways in are daemon-verified — device enrollment
+ * Live Companion (P0-05, P1-01): the ONLY ways in are daemon-verified: device enrollment
  * (passphrase + daemon-issued challenge + 6-digit code → `POST /api/v1/auth/enroll`) or a server
  * session check while this tab still holds its in-memory write key. Success rehydrates the store at
  * once; any later `401` / revocation returns here. There is no browser-side passphrase or passkey
  * shortcut.
  *
- * Preview (manual lock on the desktop app or the Demo Sandbox): an unmistakably badged rehearsal —
+ * Preview (manual lock on the desktop app or the Demo Sandbox): an unmistakably badged rehearsal:
  * nothing is verified and nothing is granted.
  */
 import { KeyRound, LockKeyholeOpen, RefreshCw, Smartphone, X } from "lucide-react";
@@ -157,7 +157,7 @@ export function CompanionUnlockGate(): ReactElement {
             placeholder="000000"
             value={code}
             onValueChange={(value) => setCode(value.replace(/\D/g, "").slice(0, 6))}
-            fieldClassName="text-center text-[22px] tracking-[0.4em]"
+            fieldClassName="text-center text-[22px] tracking-[0.4em] placeholder:text-ink-muted/45"
           />
           {live ? (
             <GuildTextField

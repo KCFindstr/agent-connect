@@ -169,6 +169,7 @@ export const zhCNModals: { readonly [K in keyof typeof enModals]: string } = {
   "stats.ledgerNote.careers": "账本四：推导出的模型家族生涯与不可变奖励记录。",
   "stats.quota.window": "{bucket} 窗口",
   "stats.quota.resetsIn": "{time} 后重置",
+  "stats.quota.daysHours": "{days}天 {hours}小时",
   "stats.quota.noReset": "无重置时间",
   "stats.quota.observed": "来源 {source} · 观测于{time}",
   "stats.quota.empty": "还没有服务商上报额度。",

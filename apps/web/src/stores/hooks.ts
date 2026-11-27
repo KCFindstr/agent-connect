@@ -27,7 +27,7 @@ import {
   liveSeats,
   seatApprovals,
 } from "./selectors";
-import { useUiStore } from "./uiStore";
+import { PROJECT_TALK_DRAWER_WIDTH_PX, useUiStore } from "./uiStore";
 
 const EMPTY_THREAD: readonly ChatEntry[] = Object.freeze([]);
 
@@ -80,7 +80,16 @@ export function useMentionDirectory(): MentionDirectoryEntry[] {
   return useMemo(() => buildMentionDirectory(snapshot?.seats ?? [], snapshot?.projects ?? []), [snapshot]);
 }
 
-/** Right inset the open Inspector covers on the canvas (0 when closed). */
+/** Right inset covered by whichever right-hand drawer (Inspector or Project Talk) is actually rendered on desktop. */
 export function useCanvasRightInset(isDesktop: boolean): number {
-  return useUiStore((state) => (state.inspectorOpen && isDesktop ? state.inspectorWidthPx : 0));
+  const inspectorOpen = useUiStore((state) => state.inspectorOpen);
+  const selectedSeatId = useUiStore((state) => state.selectedSeatId);
+  const inspectorWidthPx = useUiStore((state) => state.inspectorWidthPx);
+  const projectTalkPodId = useUiStore((state) => state.projectTalkPodId);
+  const hasSeat = useGuildStore((state) => findSeat(state.snapshot, selectedSeatId) !== null);
+  const hasPod = useGuildStore((state) => findPod(state.snapshot, projectTalkPodId) !== null);
+  if (!isDesktop) return 0;
+  if (inspectorOpen && hasSeat) return inspectorWidthPx;
+  if (projectTalkPodId !== null && hasPod) return PROJECT_TALK_DRAWER_WIDTH_PX;
+  return 0;
 }

@@ -64,6 +64,20 @@ function checkbox(item: string): { checked: boolean | null; text: string } {
 /** Compact chat type scale, used when the caller does not supply its own. */
 const DEFAULT_TYPE_SCALE = "text-[13px] leading-[1.45]";
 
+export interface MarkdownInlineProps {
+  text: string;
+  className?: string;
+}
+
+/** Inline-only Markdown (`code`, **bold**, _italic_, `@mentions`) without block parsing (fences/lists). */
+export function MarkdownInline({ text, className }: MarkdownInlineProps): ReactElement {
+  return (
+    <span dir="auto" className={cx("break-words", className)}>
+      {renderInline(text, "inline")}
+    </span>
+  );
+}
+
 export interface MarkdownLiteProps {
   text: string;
   /** Type scale & colour; replaces `DEFAULT_TYPE_SCALE`, so include a `text-*` size and leading. */

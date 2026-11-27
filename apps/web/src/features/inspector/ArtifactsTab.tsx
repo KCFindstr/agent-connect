@@ -2,7 +2,7 @@
 import type { SeatInstance, WhiteboardArtifact } from "@acr/shared-types";
 import { Copy, FileCode2, Pin } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
+import { Fragment, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import type { ChatDiffEntry } from "../../services";
@@ -11,6 +11,24 @@ import { GuildBadge, GuildButton } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { DiffBlock, diffStats } from "../shared/DiffBlock";
 import { shortHash, useFormatters } from "../shared/format";
+
+function BreakablePath({ path }: { path: string }): ReactElement {
+  const segments = path.split("/");
+  return (
+    <>
+      {segments.map((segment, index) => (
+        <Fragment key={index}>
+          {index > 0 ? (
+            <>
+              /<wbr />
+            </>
+          ) : null}
+          {segment}
+        </Fragment>
+      ))}
+    </>
+  );
+}
 
 function ArtifactRow({ artifact }: { artifact: WhiteboardArtifact }): ReactElement {
   const { t } = useI18n();
@@ -32,12 +50,12 @@ function ArtifactRow({ artifact }: { artifact: WhiteboardArtifact }): ReactEleme
         </GuildButton>
         <span className="text-[12px] text-ink-muted">{compact(artifact.byteSize)}B · {relative(artifact.createdAt)}</span>
       </div>
-      <p className="break-all font-mono text-[11.5px] text-ink-soft">
+      <p className="break-words font-mono text-[11.5px] text-ink-soft">
         {provenance?.kind === "generated"
           ? t("artifacts.generated", { producer: provenance.producer })
           : t("artifacts.repo", { branch: artifact.sourceBranch ?? "-", commit: (artifact.sourceCommitSha ?? "").slice(0, 8) || "-" })}
         {" · "}
-        {artifact.sourceRelPath}
+        <BreakablePath path={artifact.sourceRelPath} />
       </p>
     </li>
   );

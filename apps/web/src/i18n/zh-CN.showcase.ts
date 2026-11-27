@@ -62,6 +62,7 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "showcase.actions.projectTalkHint": "向幕僚长下达简报",
   "showcase.queue.count": "{count} 个待合并",
   "showcase.queue.conflicts": "{count} 个冲突",
+  "showcase.queue.conflictOne": "1 个冲突",
   "showcase.queue.jump": "在项目对话中打开",
   "showcase.queue.show": "展开合并队列",
   "showcase.queue.hide": "收起合并队列",

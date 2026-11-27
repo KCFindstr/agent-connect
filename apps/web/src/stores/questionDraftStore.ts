@@ -12,10 +12,12 @@ import { onCompanionCredentialChange, onCompanionUnauthorized } from "../service
 
 export type QuestionSelections = Record<string, string[]>;
 export type QuestionFreeform = Record<string, string>;
+export type QuestionFreeformEnabled = Record<string, boolean>;
 
 export interface QuestionDraft {
   readonly selected: QuestionSelections;
   readonly freeform: QuestionFreeform;
+  readonly freeformEnabled: QuestionFreeformEnabled;
 }
 
 export type QuestionDraftBinding = Pick<
@@ -26,7 +28,23 @@ export type QuestionDraftBinding = Pick<
 export const EMPTY_QUESTION_DRAFT: QuestionDraft = Object.freeze({
   selected: Object.freeze({}),
   freeform: Object.freeze({}),
+  freeformEnabled: Object.freeze({}),
 });
+
+/** Prototype-safe own-property lookup for a question's selected option IDs. */
+export function readSelected(map: QuestionSelections, questionId: string): readonly string[] {
+  return Object.hasOwn(map, questionId) ? (map[questionId] ?? []) : [];
+}
+
+/** Prototype-safe own-property lookup for a question's freeform text. */
+export function readFreeform(map: QuestionFreeform, questionId: string): string {
+  return Object.hasOwn(map, questionId) ? (map[questionId] ?? "") : "";
+}
+
+/** Prototype-safe own-property lookup for whether a question's freeform toggle is enabled. */
+export function readFreeformEnabled(map: QuestionFreeformEnabled, questionId: string): boolean {
+  return Object.hasOwn(map, questionId) ? Boolean(map[questionId]) : false;
+}
 
 const drafts = new Map<string, QuestionDraft>();
 const listeners = new Set<() => void>();
@@ -64,7 +82,8 @@ export function getQuestionDraft(binding: QuestionDraftBinding): QuestionDraft |
 export function setQuestionDraft(binding: QuestionDraftBinding, draft: QuestionDraft): void {
   const hasContent =
     Object.values(draft.selected).some((ids) => ids.length > 0) ||
-    Object.values(draft.freeform).some((text) => text.length > 0);
+    Object.values(draft.freeform).some((text) => text.length > 0) ||
+    Object.values(draft.freeformEnabled).some(Boolean);
   const key = questionDraftKey(binding);
   if (!hasContent) {
     if (drafts.delete(key)) notifyListeners();

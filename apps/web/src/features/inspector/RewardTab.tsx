@@ -86,8 +86,10 @@ export function RewardTab({ seat }: { seat: SeatInstance }): ReactElement {
                 selected ? "scale-105 border-[var(--tone)] bg-[var(--tone)]/15 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft",
               )}
             >
-              <GuildAssetIcon name={visual.icon} size={34} />
-              {t(visual.labelKey)}
+              <span className="grid size-9 flex-none place-items-center">
+                <GuildAssetIcon name={visual.icon} size={34} />
+              </span>
+              <span className="text-center leading-tight">{t(visual.labelKey)}</span>
             </button>
           );
         })}

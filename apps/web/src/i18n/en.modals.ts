@@ -171,6 +171,7 @@ export const enModals = {
   "stats.ledgerNote.careers": "Ledger 4: derived model-family careers and the immutable reward log.",
   "stats.quota.window": "{bucket} window",
   "stats.quota.resetsIn": "Resets in {time}",
+  "stats.quota.daysHours": "{days}d {hours}h",
   "stats.quota.noReset": "No reset time",
   "stats.quota.observed": "via {source} · observed {time}",
   "stats.quota.empty": "No provider quotas reported yet.",

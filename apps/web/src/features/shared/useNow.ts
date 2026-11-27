@@ -59,3 +59,11 @@ export function formatCountdown(targetMs: number, now: number): string {
   const seconds = String(total % 60).padStart(2, "0");
   return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
 }
+
+/** Splits `>= 24h` countdowns into `{ days, hours }` for compact multi-day display; `null` under 24h or on non-finite input. */
+export function splitCountdownDays(targetMs: number, now: number): { days: number; hours: number } | null {
+  const deltaMs = targetMs - now;
+  if (!Number.isFinite(deltaMs) || deltaMs < 86_400_000) return null;
+  const totalHours = Math.floor(deltaMs / 3_600_000);
+  return { days: Math.floor(totalHours / 24), hours: totalHours % 24 };
+}

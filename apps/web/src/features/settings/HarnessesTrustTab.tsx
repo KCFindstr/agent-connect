@@ -34,7 +34,11 @@ function HarnessCard({ harness, seats, connected }: { harness: HarnessKind; seat
       </div>
       <p className="text-[12px] leading-snug text-ink-muted">{t(`settings.harness.description.${harness}`)}</p>
       <div className="flex flex-wrap gap-1">
-        <GuildBadge size="sm" tone="neutral" variant="outline">{t("settings.harness.seats", { count: seats.length, connected })}</GuildBadge>
+        <GuildBadge size="sm" tone="neutral" variant="outline">
+          {seats.length === 1
+            ? t("settings.harness.seatOne", { connected })
+            : t("settings.harness.seats", { count: seats.length, connected })}
+        </GuildBadge>
         {models.map((model) => (
           <GuildBadge key={model} size="sm" tone="sky" variant="outline" className="font-mono">{model}</GuildBadge>
         ))}
@@ -52,7 +56,9 @@ function TrustRow({ trust, count }: { trust: TrustProfile; count: number }): Rea
       <div className="min-w-0 flex-1">
         <p className="pcr-display flex items-center gap-1.5 text-[13px] text-ink">
           {t(`seat.trust.${trust}`)}
-          <GuildBadge size="sm" tone={trusted ? "mint" : "rose"} variant="outline">{t("settings.trust.count", { count })}</GuildBadge>
+          <GuildBadge size="sm" tone={trusted ? "mint" : "rose"} variant="outline">
+            {count === 1 ? t("settings.trust.countOne") : t("settings.trust.count", { count })}
+          </GuildBadge>
         </p>
         <p className="text-[12px] leading-snug text-ink-soft">{t(`settings.trust.explain.${trust}`)}</p>
       </div>

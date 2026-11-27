@@ -33,7 +33,7 @@ export function OverlaySpeechBubble({ item, onSelectSeat }: OverlaySpeechBubbleP
       <button
         type="button"
         onClick={() => onSelectSeat(item.seatId)}
-        className="pointer-events-auto relative flex max-w-[14rem] items-start gap-1.5 rounded-pcr-sm border-2 border-gold bg-parchment-elevated px-2 py-1 text-left text-[12px] leading-snug text-ink shadow-md transition-transform hover:-translate-y-0.5"
+        className="pointer-events-auto relative flex min-w-[32px] max-w-[min(14rem,var(--overlay-max-w,calc(100vw-16px)))] items-start gap-1.5 rounded-pcr-sm border-2 border-gold bg-parchment-elevated px-2 py-1 text-left text-[12px] leading-snug text-ink shadow-md transition-transform hover:-translate-y-0.5"
       >
         {Icon ? <Icon aria-hidden="true" size={14} className="mt-0.5 flex-none text-gold-deep" /> : null}
         <span className="flex min-w-0 flex-col gap-0.5">
@@ -44,13 +44,15 @@ export function OverlaySpeechBubble({ item, onSelectSeat }: OverlaySpeechBubbleP
           ) : null}
           <span className="line-clamp-2 break-words">{text}</span>
         </span>
+        {/* Tail sits inside the button body so CSS `clamp` bounds it to the exact rendered width even for short text. */}
+        <span
+          aria-hidden="true"
+          style={{ left: "clamp(14px, calc(50% + var(--bubble-tail-x, 0px)), calc(100% - 14px))" }}
+          className="pointer-events-none absolute -bottom-[7px] size-2.5 -translate-x-1/2 rotate-45 border-b-2 border-r-2 border-gold bg-parchment-elevated"
+        />
       </button>
-      <span
-        aria-hidden="true"
-        className="absolute bottom-[5px] left-1/2 size-2.5 -translate-x-1/2 rotate-45 border-b-2 border-r-2 border-gold bg-parchment-elevated"
-      />
       {item.previewLines.length > 0 ? (
-        <div className="pointer-events-none absolute bottom-full left-1/2 mb-1 hidden w-60 -translate-x-1/2 rounded-pcr-sm border-2 border-gold bg-vellum p-2 shadow-lg group-focus-within:block group-hover:block">
+        <div className="pointer-events-none absolute bottom-full left-1/2 mb-1 hidden w-[min(14rem,var(--overlay-max-w,calc(100vw-16px)))] -translate-x-1/2 rounded-pcr-sm border-2 border-gold bg-vellum p-2 shadow-lg group-focus-within:block group-hover:block">
           <div className="mb-1 font-display text-[10px] font-extrabold uppercase tracking-wide text-gold-deep">
             {t("campus.overlay.preview")}
           </div>

@@ -1,6 +1,6 @@
 /** Companion transport selector. Unauthenticated Cloudflare Quick Tunnels are refused by the daemon. */
 import type { CompanionTransportMode } from "@acr/shared-types";
-import { Globe, ShieldBan } from "lucide-react";
+import { Check, Globe, ShieldBan } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
@@ -36,16 +36,31 @@ export function TransportModeCard(): ReactElement {
               aria-checked={selected}
               onClick={() => setTransportMode(mode)}
               className={cx(
-                "flex items-start gap-2 rounded-2xl border-2 px-3 py-2 text-left",
+                "flex items-start gap-2 rounded-2xl border-2 px-3 py-2 text-left transition-colors",
                 toneClass(tone),
-                selected ? "border-[var(--tone)] bg-[var(--tone)]/12" : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
+                selected
+                  ? mode === "disabled"
+                    ? "border-oak bg-oak/10 ring-2 ring-gold/40"
+                    : "border-[var(--tone)] bg-[var(--tone)]/12"
+                  : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
               )}
             >
               <ShapeGlyph shape={shape} size={16} className="mt-0.5 flex-none" />
-              <span className="min-w-0">
+              <span className="min-w-0 flex-1">
                 <span className="pcr-display block text-[13px] text-ink">{t(`companion.transport.${mode}`)}</span>
                 <span className="block text-[11.5px] leading-snug text-ink-muted">{t(`settings.companion.transport.${mode}.description`)}</span>
               </span>
+              {selected ? (
+                <span
+                  aria-hidden="true"
+                  className={cx(
+                    "mt-0.5 grid size-5 flex-none place-items-center rounded-full text-white shadow-xs",
+                    mode === "disabled" ? "bg-oak" : "bg-[var(--tone)]",
+                  )}
+                >
+                  <Check size={12} strokeWidth={3.5} />
+                </span>
+              ) : null}
             </button>
           );
         })}

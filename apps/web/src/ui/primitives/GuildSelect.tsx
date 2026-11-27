@@ -8,6 +8,8 @@ export interface GuildSelectOption<T extends string> {
   value: T;
   label: string;
   disabled?: boolean;
+  lang?: string;
+  dir?: "ltr" | "rtl" | "auto";
 }
 
 export interface GuildSelectProps<T extends string> {
@@ -71,7 +73,7 @@ export function GuildSelect<T extends string>({
           className={cx("pcr-select", size === "sm" && "pcr-select--sm")}
         >
           {options.map((option) => (
-            <option key={option.value} value={option.value} disabled={option.disabled}>
+            <option key={option.value} value={option.value} disabled={option.disabled} lang={option.lang} dir={option.dir}>
               {option.label}
             </option>
           ))}

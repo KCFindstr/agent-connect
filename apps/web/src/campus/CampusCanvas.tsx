@@ -177,7 +177,7 @@ export function CampusCanvas({
         callbacksRef.current?.onOpenProjectShowcase?.(projectId);
       },
       onHoverProjectTag: (projectId) => engine?.setProjectTagHover(projectId),
-      onMeasureProjectTag: (width, height) => engine?.setProjectTagSize(width, height),
+      onMeasureProjectTag: (projectId, width, height) => engine?.setProjectTagSize(projectId, width, height),
     }),
     [callbacksRef, engine],
   );

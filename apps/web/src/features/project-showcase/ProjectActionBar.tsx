@@ -76,7 +76,9 @@ export function ProjectActionBar({ pod, metrics, onProjectTalk, onWhiteboard }: 
             <TileText title={t("projectTalk.integrator")} hint={t("showcase.queue.count", { count: mergeQueueCount })} />
             {conflictCount > 0 ? (
               <GuildBadge size="sm" tone="rose" variant="solid">
-                {t("showcase.queue.conflicts", { count: conflictCount })}
+                {conflictCount === 1
+                  ? t("showcase.queue.conflictOne")
+                  : t("showcase.queue.conflicts", { count: conflictCount })}
               </GuildBadge>
             ) : null}
           </div>

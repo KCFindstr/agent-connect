@@ -124,7 +124,7 @@ export function SwarmBudgetsTab(): ReactElement {
           value={debounce}
           disabled={disabled}
           onChange={setDebounce}
-          valueText={t("settings.swarm.seconds", { value: debounce })}
+          formatValue={(normalized) => t("settings.swarm.seconds", { value: normalized })}
           minLabel={t("settings.swarm.seconds", { value: DEBOUNCE_MIN_S })}
           maxLabel={t("settings.swarm.seconds", { value: DEBOUNCE_MAX_S })}
           tone="lavender"
@@ -138,15 +138,28 @@ export function SwarmBudgetsTab(): ReactElement {
           <ul className="grid gap-2 md:grid-cols-2">
             {budgets.map((budget) => {
               const pod = snapshot?.projects.find((candidate) => candidate.id === budget.projectId);
+              const fmtInt = (v: number): string => new Intl.NumberFormat(locale).format(v);
+              const turnsText =
+                budget.capTurns == null
+                  ? fmtInt(budget.turnsLastHour)
+                  : t("showcase.budgets.ofCap", { value: fmtInt(budget.turnsLastHour), cap: fmtInt(budget.capTurns) });
+              const tokensText =
+                budget.capTokens == null
+                  ? compact(budget.tokensLastHour)
+                  : t("showcase.budgets.ofCap", { value: compact(budget.tokensLastHour), cap: compact(budget.capTokens) });
+              const spendText =
+                budget.capSpend == null
+                  ? formatUsd(locale, budget.spendUsdToday)
+                  : t("showcase.budgets.ofCap", { value: formatUsd(locale, budget.spendUsdToday), cap: formatUsd(locale, budget.capSpend) });
               return (
                 <li key={budget.projectId} className="flex flex-col gap-1.5 rounded-2xl border-2 border-gold/50 bg-parchment-elevated p-3">
                   <div className="flex items-center gap-2">
                     {pod ? <PodShapeGlyph pod={pod} size={20} showName className="min-w-0 flex-1" /> : null}
                     {budget.pausedByBudget ? <GuildBadge size="sm" tone="rose">{t("ledgers.pausedByBudget")}</GuildBadge> : null}
                   </div>
-                  <BudgetMeter label={t("ledgers.turnsThisHour")} value={budget.turnsLastHour} cap={budget.capTurns} text={String(budget.turnsLastHour)} />
-                  <BudgetMeter label={t("ledgers.tokensThisHour")} value={budget.tokensLastHour} cap={budget.capTokens} text={compact(budget.tokensLastHour)} />
-                  <BudgetMeter label={t("ledgers.spendToday")} value={budget.spendUsdToday} cap={budget.capSpend} text={formatUsd(locale, budget.spendUsdToday)} />
+                  <BudgetMeter label={t("ledgers.turnsThisHour")} value={budget.turnsLastHour} cap={budget.capTurns} text={turnsText} />
+                  <BudgetMeter label={t("ledgers.tokensThisHour")} value={budget.tokensLastHour} cap={budget.capTokens} text={tokensText} />
+                  <BudgetMeter label={t("ledgers.spendToday")} value={budget.spendUsdToday} cap={budget.capSpend} text={spendText} />
                 </li>
               );
             })}

@@ -8,6 +8,7 @@
 import type {
   AxialRotation,
   CampusSnapshot,
+  CollaborationMode,
   GridCoord,
   ObjectId,
   PresetId,
@@ -285,7 +286,7 @@ export interface FurnitureItemSpec {
   id: string;
   name: string;
   category: "station" | "prop";
-  /** Pack-local station label (`code`, `browser`, …) — not the shared-types `StationKind`. */
+  /** Pack-local station label (`code`, `browser`, …): not the shared-types `StationKind`. */
   stationKind: string | null;
   footprint: FootprintSpec;
   footprintsByRotation: Readonly<Record<RotationKey, FootprintSpec>>;
@@ -493,7 +494,7 @@ export type CampusHitResult =
 export interface ExternalDragPayload {
   seatId: SeatId | null;
   presetId: PresetId | null;
-  /** `canonicalModelFamily` / model slug — resolved onto a rig family. */
+  /** `canonicalModelFamily` / model slug, resolved onto a rig family. */
   family: string;
   displayName: string;
 }
@@ -569,16 +570,39 @@ export interface SubagentBadgeOverlayItem extends SeatOverlayItemBase {
   selected: boolean;
 }
 
-/** Floating tag over the hovered Project Carpet (click → Project Showcase). */
+/** Compact seated-agent summary shown inside the Project Carpet hover dossier card. */
+export interface ProjectTagSeatSummary {
+  seatId: SeatId;
+  displayName: string;
+  stateTone: OverlayStateTone;
+}
+
+/** Floating multi-line dossier card over the hovered Project Carpet (click → Project Showcase). */
 export interface ProjectTagOverlayItem extends OverlayItemBase {
   kind: "project_tag";
   projectId: ProjectId;
   name: string;
   shapeGlyph: string;
   accentColor: string;
+  collaborationMode: CollaborationMode;
   gitBranch: string | null;
-  activeSeatCount: number;
+  /** `null` when host repository telemetry is unavailable (e.g. Companion summary). */
+  activeWorktreeCount: number | null;
+  /** Safe folder basename on desktop; `null` on Companion or when no repository is bound. */
+  repoBasename: string | null;
+  totalSeatCount: number;
+  /** `null` when live transport/activity state is unavailable (e.g. Companion summary transport). */
+  activeSeatCount: number | null;
+  seatSummaries: readonly ProjectTagSeatSummary[];
+  /** `null` when workspace summary telemetry is unavailable (e.g. Companion summary). */
+  openQuestCount: number | null;
   pendingApprovalCount: number;
+  /** `null` when workspace usage summary is unavailable. */
+  spendTodayUsd: number | null;
+  maxSpendUsdPerDay: number | null;
+  /** `null` when workspace usage summary is unavailable. */
+  turnsThisHour: number | null;
+  maxTurnsPerHour: number | null;
 }
 
 export type ProjectedOverlayItem =
@@ -598,6 +622,10 @@ export interface OverlayAnchor {
   visible: boolean;
   /** Edge-arrow pointing angle (radians, 0 = right). */
   angleRad: number;
+  /** Shared horizontal max-width bound (CSS px, 0 = unconstrained) for clamped bubbles & project cards. */
+  maxWidth: number;
+  /** Horizontal offset (CSS px) from bubble center back toward the speaker's true head x. */
+  tailOffsetX: number;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

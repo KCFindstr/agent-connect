@@ -8,6 +8,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildButton, GuildPanel } from "../../ui";
 import { useFormatters } from "../shared/format";
+import { MarkdownInline, MarkdownLite } from "../shared/MarkdownLite";
 import { integratorLanes } from "./integratorQueue";
 
 function TaskRow({ task }: { task: WhiteboardTask }): ReactElement {
@@ -69,11 +70,13 @@ export function IntegratorQueueCard({ pod, onOpenWhiteboard }: IntegratorQueueCa
         {conflicts.length === 0 ? (
           <p className="text-[12px] text-ink-muted">{t("projectTalk.conflict.none")}</p>
         ) : (
-          <ul className="flex flex-col gap-1">
+          <ul className="flex flex-col gap-1.5">
             {conflicts.map((task) => (
-              <li key={task.taskId} className="flex flex-col">
-                <span className="text-[12.5px] font-bold text-ink">{task.title}</span>
-                <span className="text-[12px] text-ink-muted">{task.descriptionMd}</span>
+              <li key={task.taskId} className="flex flex-col gap-0.5">
+                <MarkdownInline text={task.title} className="text-[12.5px] font-bold leading-snug text-ink" />
+                {task.descriptionMd ? (
+                  <MarkdownLite text={task.descriptionMd} className="text-[12px] leading-snug text-ink-muted" />
+                ) : null}
               </li>
             ))}
           </ul>
