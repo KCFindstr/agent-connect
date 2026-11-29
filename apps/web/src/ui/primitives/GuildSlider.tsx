@@ -23,6 +23,7 @@ export interface GuildSliderProps {
   disabled?: boolean;
   className?: string;
   "aria-label"?: string;
+  "aria-describedby"?: string;
 }
 
 /** Native range input (full keyboard + screen-reader support) dressed in a jewel tone. */
@@ -41,6 +42,7 @@ export function GuildSlider({
   disabled = false,
   className,
   "aria-label": ariaLabel,
+  "aria-describedby": ariaDescribedBy,
 }: GuildSliderProps): ReactElement {
   const inputId = useId();
   const safeMin = Number.isFinite(min) ? min : 0;
@@ -77,6 +79,7 @@ export function GuildSlider({
         value={safeValue}
         disabled={disabled}
         aria-label={label !== undefined ? undefined : ariaLabel}
+        aria-describedby={ariaDescribedBy}
         aria-valuetext={readout}
         onChange={(event) => onChange(Number(event.target.value))}
         style={trackStyle}

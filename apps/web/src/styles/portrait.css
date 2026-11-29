@@ -59,6 +59,20 @@
       color-mix(in srgb, var(--pf-accent) 62%, var(--color-vellum)) 100%
     );
   }
+  .pcr-portrait--plain .pcr-portrait-well {
+    inset: 0;
+  }
+  .pcr-portrait--plain.pcr-portrait--hex .pcr-portrait-well {
+    box-shadow: inset 0 0 0 1px rgb(74 53 40 / 0.14);
+  }
+  .pcr-portrait--plain.pcr-portrait--circle .pcr-portrait-well::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px rgb(74 53 40 / 0.14);
+    pointer-events: none;
+  }
   .pcr-portrait-img {
     width: 100%;
     height: 100%;

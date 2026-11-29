@@ -4,9 +4,12 @@
  * gate applies on every surface; on Companion, Allow also needs the fetched view + challenge, and the
  * `RemoteApprovalPolicy` may keep Approve desktop-only. The sandbox previews the remote rules.
  */
+import type { SeatId } from "@acr/shared-types";
 import { ShieldHalf } from "lucide-react";
 import type { ReactElement } from "react";
+import { useMemo, useRef } from "react";
 
+import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { findSeat, findSubagent, useGuildStore, usePendingApprovals } from "../../stores";
 import { GuildAssetIcon, GuildBadge } from "../../ui";
@@ -16,10 +19,41 @@ import { useApprovalSurface } from "../inspector/approvals/useApprovalSurface";
 
 export function MobileApprovalsTab(): ReactElement {
   const { t } = useI18n();
+  const reducedMotion = useReducedMotion();
   const approvals = usePendingApprovals();
   const snapshot = useGuildStore((state) => state.snapshot);
   const { policy, requireStepUpForHighRisk, remote, remotePolicy } = useApprovalSurface("pocket");
   const displayPolicy = policy ?? "read_and_stop_only";
+  const cardRefs = useRef(new Map<string, HTMLLIElement>());
+
+  const seatJumps = useMemo(() => {
+    const entries = new Map<SeatId, { seatId: SeatId; seatName: string; count: number; firstApprovalId: string }>();
+    for (const approval of approvals) {
+      const existing = entries.get(approval.seatId);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        const seat = findSeat(snapshot, approval.seatId);
+        entries.set(approval.seatId, {
+          seatId: approval.seatId,
+          seatName: seat?.displayName ?? approval.seatId,
+          count: 1,
+          firstApprovalId: approval.approvalId,
+        });
+      }
+    }
+    return [...entries.values()];
+  }, [approvals, snapshot]);
+
+  const jumpToApproval = (approvalId: string): void => {
+    const node = cardRefs.current.get(approvalId);
+    if (!node) return;
+    node.scrollIntoView({
+      behavior: reducedMotion ? "auto" : "smooth",
+      block: "start",
+    });
+    node.focus({ preventScroll: true });
+  };
 
   return (
     <div className="flex flex-col gap-3">
@@ -42,14 +76,39 @@ export function MobileApprovalsTab(): ReactElement {
         </div>
       ) : (
         <>
-          <p className="text-[12px] font-bold text-ink-muted">{t("approvals.queueCount", { count: approvals.length })}</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <p className="text-[12px] font-bold text-ink-muted">{t("approvals.queueCount", { count: approvals.length })}</p>
+            {seatJumps.length > 1 ? (
+              <div role="navigation" aria-label={t("approvals.jumpToSeat")} className="flex flex-wrap items-center gap-1">
+                {seatJumps.map((entry) => (
+                  <button
+                    key={entry.seatId}
+                    type="button"
+                    onClick={() => jumpToApproval(entry.firstApprovalId)}
+                    className="inline-flex items-center gap-1 rounded-full border border-gold/65 bg-parchment-elevated px-2.5 py-0.5 font-display text-[11.5px] font-extrabold text-ink shadow-xs transition-colors hover:border-gold-deep hover:bg-vellum focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
+                  >
+                    <IsolatedLabel text={entry.seatName} />
+                    {entry.count > 1 ? <span className="pcr-tabular text-ink-muted">· {entry.count}</span> : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
           <ul className="flex flex-col gap-3">
             {approvals.map((approval) => {
               const seat = findSeat(snapshot, approval.seatId);
               const child = findSubagent(snapshot, approval.seatId, approval.childId);
               const seatName = seat?.displayName ?? approval.seatId;
               return (
-                <li key={approval.approvalId} className="flex flex-col gap-1">
+                <li
+                  key={approval.approvalId}
+                  tabIndex={-1}
+                  ref={(node) => {
+                    if (node) cardRefs.current.set(approval.approvalId, node);
+                    else cardRefs.current.delete(approval.approvalId);
+                  }}
+                  className="flex scroll-mt-2 flex-col gap-1 rounded-2xl focus:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
+                >
                   <span className="ps-1 text-[11.5px] font-extrabold text-ink-soft">
                     <IsolatedLabel text={seatName} />
                   </span>

@@ -66,17 +66,24 @@ export interface UsageTotals {
   turns: number;
 }
 
+function safeTokenCount(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 export function usageTotals(samples: readonly UsageSample[]): UsageTotals {
   const turns = new Set<string>();
   const totals: UsageTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, unpriced: 0, turns: 0 };
   for (const sample of samples) {
     if (isWatermarkSentinel(sample)) continue;
-    totals.input += sample.inputTokens;
-    totals.output += sample.outputTokens;
-    totals.cacheRead += sample.cacheReadTokens;
-    totals.cacheWrite += sample.cacheWriteTokens;
-    if (sample.estimatedCostUsd === null) totals.unpriced += 1;
-    else if (Number.isFinite(sample.estimatedCostUsd) && sample.estimatedCostUsd > 0) totals.costUsd += sample.estimatedCostUsd;
+    totals.input += safeTokenCount(sample.inputTokens);
+    totals.output += safeTokenCount(sample.outputTokens);
+    totals.cacheRead += safeTokenCount(sample.cacheReadTokens);
+    totals.cacheWrite += safeTokenCount(sample.cacheWriteTokens);
+    if (sample.estimatedCostUsd === null || !Number.isFinite(sample.estimatedCostUsd) || sample.estimatedCostUsd < 0) {
+      totals.unpriced += 1;
+    } else {
+      totals.costUsd += sample.estimatedCostUsd;
+    }
     turns.add(`${sample.seatId}|${sample.harnessTurnId}`);
   }
   totals.turns = turns.size;

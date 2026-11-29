@@ -17,7 +17,7 @@ import { OverlayNameplate } from "./overlay/OverlayNameplate";
 import { OverlayProjectTag } from "./overlay/OverlayProjectTag";
 import { OverlaySpeechBubble } from "./overlay/OverlaySpeechBubble";
 import { OverlaySubagentBadge } from "./overlay/OverlaySubagentBadge";
-import type { OverlayItemKind, ProjectedOverlayItem } from "./types";
+import type { NameplateOverlayItem, OverlayItemKind, ProjectedOverlayItem } from "./types";
 
 export interface DomOverlayActions {
   onSelectSeat: (seatId: SeatId) => void;
@@ -29,6 +29,14 @@ export interface DomOverlayActions {
   onHoverProjectTag: (projectId: ProjectId | null) => void;
   /** Measured CSS size of the rendered floating Project Carpet tag for 2D occlusion checks. */
   onMeasureProjectTag?: (projectId: ProjectId, width: number, height: number) => void;
+  /** Pointer entered (seat) or left (`null`) a character nameplate pill / stats card. */
+  onHoverNameplate?: (seatId: SeatId | null) => void;
+  /** Keyboard focus entered (seat) or left (`null`) a character nameplate pill / stats card. */
+  onFocusNameplate?: (seatId: SeatId | null) => void;
+  /** Pointer pressed on a character nameplate pill / stats card (hides hover card immediately). */
+  onPointerDownNameplate?: () => void;
+  /** Measured CSS size of an expanded character stats card for clean viewport clamping. */
+  onMeasureNameplate?: (seatId: SeatId, width: number, height: number) => void;
 }
 
 export interface DomOverlayBridgeProps extends DomOverlayActions {
@@ -49,7 +57,15 @@ const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
 function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): ReactElement {
   switch (item.kind) {
     case "nameplate":
-      return <OverlayNameplate item={item} onSelectSeat={actions.onSelectSeat} />;
+      return (
+        <OverlayNameplate
+          item={item}
+          onSelectSeat={actions.onSelectSeat}
+          onHoverChange={actions.onHoverNameplate}
+          onFocusChange={actions.onFocusNameplate}
+          onPointerDown={actions.onPointerDownNameplate}
+        />
+      );
     case "bubble":
       return <OverlaySpeechBubble item={item} onSelectSeat={actions.onSelectSeat} />;
     case "approval_seal":
@@ -117,27 +133,53 @@ export function DomOverlayBridge({ channel, className, ...actions }: DomOverlayB
     return () => channel.setFrameSink(null);
   }, [channel]);
 
-  // Position freshly mounted elements immediately and track real multi-line project card dimensions.
+  // Position freshly mounted elements immediately and track real multi-line project card + hovered nameplate dimensions.
   const projectTagItem = items.find((item) => item.kind === "project_tag") ?? null;
   const projectTagKey = projectTagItem?.key ?? null;
   const projectTagId = projectTagItem?.projectId ?? null;
+  const hoveredPlateItem =
+    items.find((item): item is NameplateOverlayItem => item.kind === "nameplate" && item.hovered) ?? null;
+  const hoveredPlateKey = hoveredPlateItem?.key ?? null;
+  const hoveredPlateSeatId = hoveredPlateItem?.seatId ?? null;
   useLayoutEffect(() => {
     channel.replayFrame();
-    const onMeasure = actions.onMeasureProjectTag;
-    if (!onMeasure || !projectTagKey || !projectTagId) return undefined;
-    const host = elements.current.get(projectTagKey);
-    const target = host?.firstElementChild;
-    if (!(target instanceof HTMLElement)) return undefined;
-    const report = (): void => {
-      const rect = target.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) onMeasure(projectTagId, rect.width, rect.height);
+    const cleanups: Array<() => void> = [];
+    const observe = (key: string | null, reportSize: ((width: number, height: number) => void) | null): void => {
+      if (!key || !reportSize) return;
+      const host = elements.current.get(key);
+      const target = host?.firstElementChild;
+      if (!(target instanceof HTMLElement)) return;
+      const report = (): void => {
+        const rect = target.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) reportSize(rect.width, rect.height);
+      };
+      report();
+      if (typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(() => report());
+      observer.observe(target);
+      cleanups.push(() => observer.disconnect());
     };
-    report();
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(() => report());
-    observer.observe(target);
-    return () => observer.disconnect();
-  }, [channel, items, projectTagKey, projectTagId, actions.onMeasureProjectTag]);
+    if (actions.onMeasureProjectTag && projectTagKey && projectTagId) {
+      const onMeasure = actions.onMeasureProjectTag;
+      observe(projectTagKey, (w, h) => onMeasure(projectTagId, w, h));
+    }
+    if (actions.onMeasureNameplate && hoveredPlateKey && hoveredPlateSeatId) {
+      const onMeasure = actions.onMeasureNameplate;
+      observe(hoveredPlateKey, (w, h) => onMeasure(hoveredPlateSeatId, w, h));
+    }
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }, [
+    channel,
+    items,
+    projectTagKey,
+    projectTagId,
+    actions.onMeasureProjectTag,
+    hoveredPlateKey,
+    hoveredPlateSeatId,
+    actions.onMeasureNameplate,
+  ]);
 
   return (
     <div className={cx("pointer-events-none absolute inset-0 overflow-hidden", className)}>
@@ -146,7 +188,10 @@ export function DomOverlayBridge({ channel, className, ...actions }: DomOverlayB
           key={item.key}
           ref={refFor(item.key)}
           data-overlay-kind={item.kind}
-          className={cx("invisible absolute left-0 top-0 will-change-transform", Z_BY_KIND[item.kind])}
+          className={cx(
+            "invisible absolute left-0 top-0 will-change-transform",
+            item.kind === "nameplate" && item.hovered ? "z-[38]" : Z_BY_KIND[item.kind],
+          )}
         >
           {renderItem(item, actions)}
         </div>

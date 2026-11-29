@@ -32,21 +32,24 @@ export function SettingsModal(): ReactElement {
       open={open}
       onClose={() => setSettingsOpen(false)}
       size="xl"
+      fixedHeight
       title={t("settings.title")}
       subtitle={t("settings.subtitle")}
       emblem={<GuildAssetIcon name="shield" size={30} />}
       tone="sky"
+      subHeader={
+        <GuildTabs
+          idBase={idBase}
+          items={tabs}
+          value={tab}
+          onChange={(next) => setSettingsOpen(true, next)}
+          variant="ribbon"
+          aria-label={t("settings.tabs")}
+          className="pcr-no-scrollbar w-full overflow-x-auto"
+        />
+      }
       bodyClassName="flex flex-col gap-3"
     >
-      <GuildTabs
-        idBase={idBase}
-        items={tabs}
-        value={tab}
-        onChange={(next) => setSettingsOpen(true, next)}
-        variant="ribbon"
-        aria-label={t("settings.tabs")}
-        className="pcr-no-scrollbar flex-none overflow-x-auto"
-      />
       <GuildTabPanel idBase={idBase} tabId="harnesses" active={tab === "harnesses"}>
         <HarnessesTrustTab />
       </GuildTabPanel>

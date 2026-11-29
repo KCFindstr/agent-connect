@@ -1,4 +1,4 @@
-/** Pure derivations over store data (no React) — reused by hooks, actions, and the sandbox UI. */
+/** Pure derivations over store data (no React), reused by hooks, actions, and the sandbox UI. */
 import type {
   AccountQuotaRecord,
   ApprovalChoice,
@@ -134,31 +134,101 @@ export function sessionContextFor(
   );
 }
 
-const PROVIDER_BY_HARNESS: Readonly<Record<HarnessKind, string>> = {
-  claude_code: "anthropic",
-  codex: "openai",
-  acp: "google",
-  byok: "byok",
+/**
+ * Ledger-3 context fill strictly fenced to a connected, bound live lead session so stopped/unbound
+ * seats and Companion summary snapshots never surface stale context metrics.
+ */
+export function liveSessionContextFor(
+  ledgers: FourLedgersSnapshot | null,
+  seatId: SeatId,
+  runtime: SeatRuntimeSnapshot | null | undefined,
+): SessionContextMetrics | null {
+  if (
+    !runtime ||
+    runtime.transport !== "connected" ||
+    runtime.binding !== "bound" ||
+    runtime.fence.harnessSessionId === null
+  ) {
+    return null;
+  }
+  return sessionContextFor(ledgers, seatId, runtime);
+}
+
+const PROVIDERS_BY_HARNESS: Readonly<Record<HarnessKind, readonly string[]>> = {
+  claude_code: ["anthropic"],
+  codex: ["openai-codex", "openai"],
+  acp: ["google"],
+  byok: ["byok"],
 };
 
+const SEAT_SCOPED_ACCOUNT_RE = /-seat-(.+)$/;
+
+function seatScopedOwner(accountId: string): string | null {
+  const match = SEAT_SCOPED_ACCOUNT_RE.exec(accountId);
+  return match?.[1] ?? null;
+}
+
+function isFiveHourBucket(bucket: string): boolean {
+  return bucket === "5h" || bucket === "five_hour" || bucket.endsWith(":five_hour");
+}
+
 /**
- * Ledger-1 quota match for a seat. Seats carry no account binding, so a gauge is shown only when the
- * seat's provider has exactly ONE account on record; several accounts are reported as ambiguous
- * (never guessed), and none as unmatched.
+ * Ledger-1 quota match for a seat.
+ *   1. Matches driver canonical provider names (including `"openai-codex"` + `"openai"` for Codex).
+ *   2. Prefers exact seat-scoped `accountId` records (`*-seat-<seatId>`).
+ *   3. Counts ALL distinct accounts across the provider before fallback (never hides ambiguity).
+ *   4. Never attributes another seat's seat-scoped quota (`*-seat-<otherSeatId>`) or fans out an
+ *      unscoped provider record across multiple same-provider seats without explicit binding.
  */
 export type SeatQuotaMatch =
   | { kind: "matched"; record: AccountQuotaRecord }
   | { kind: "ambiguous"; accountIds: string[] }
   | { kind: "unmatched" };
 
-export function quotaForSeat(ledgers: FourLedgersSnapshot | null, seat: SeatInstance): SeatQuotaMatch {
-  const provider = PROVIDER_BY_HARNESS[seat.harness];
-  const records = (ledgers?.accountQuotas ?? []).filter((record) => record.provider === provider);
-  const accountIds = [...new Set(records.map((record) => record.accountId))].sort();
-  if (accountIds.length === 0) return { kind: "unmatched" };
-  if (accountIds.length > 1) return { kind: "ambiguous", accountIds };
-  const record = records.find((candidate) => candidate.limitBucket === "5h") ?? records[0];
-  return record ? { kind: "matched", record } : { kind: "unmatched" };
+export function quotaForSeat(
+  ledgers: FourLedgersSnapshot | null,
+  seat: SeatInstance,
+  allSeats?: readonly SeatInstance[],
+): SeatQuotaMatch {
+  const providers = PROVIDERS_BY_HARNESS[seat.harness];
+  const records = (ledgers?.accountQuotas ?? []).filter((record) => providers.includes(record.provider));
+  if (records.length === 0) return { kind: "unmatched" };
+
+  const pickWindow = (pool: readonly AccountQuotaRecord[]): SeatQuotaMatch => {
+    const sorted = [...pool].sort((a, b) => {
+      const fiveHourDiff = Number(isFiveHourBucket(b.limitBucket)) - Number(isFiveHourBucket(a.limitBucket));
+      if (fiveHourDiff !== 0) return fiveHourDiff;
+      const aTime = Date.parse(a.observedAt);
+      const bTime = Date.parse(b.observedAt);
+      const timeDiff = (Number.isNaN(bTime) ? -Infinity : bTime) - (Number.isNaN(aTime) ? -Infinity : aTime);
+      if (timeDiff !== 0) return timeDiff;
+      return providers.indexOf(a.provider) - providers.indexOf(b.provider);
+    });
+    const record = sorted[0];
+    return record ? { kind: "matched", record } : { kind: "unmatched" };
+  };
+
+  // 1. Exact seat-scoped quota records take priority.
+  const ownSeatRecords = records.filter((record) => seatScopedOwner(record.accountId) === seat.seatId);
+  if (ownSeatRecords.length > 0) return pickWindow(ownSeatRecords);
+
+  // 2. Count ALL distinct account IDs across the provider before considering unscoped fallback.
+  const allAccountIds = [...new Set(records.map((record) => record.accountId))].sort();
+  if (allAccountIds.length === 0) return { kind: "unmatched" };
+  if (allAccountIds.length > 1) return { kind: "ambiguous", accountIds: allAccountIds };
+
+  // 3. Never attribute another seat's seat-scoped quota to this seat.
+  const soleAccountId = allAccountIds[0]!;
+  if (seatScopedOwner(soleAccountId) !== null) return { kind: "unmatched" };
+
+  // 4. Only fall back to an unscoped provider record when at most one live seat shares this harness.
+  if (allSeats !== undefined) {
+    const sameProviderSeatCount = allSeats.filter(
+      (candidate) => candidate.lifecycleState !== "retired" && candidate.harness === seat.harness,
+    ).length;
+    if (sameProviderSeatCount > 1) return { kind: "unmatched" };
+  }
+  return pickWindow(records);
 }
 
 /** Baseline system-prompt + tool schema cost of a cold session. */
@@ -199,7 +269,7 @@ const DIRECT_HANDLE_KINDS: ReadonlySet<ChildAddressHandle["kind"]> = new Set<Chi
  *   · `subagent_direct` only when the child explicitly offers `direct_chat` / `direct_steer` AND carries
  *     a typed, directly addressable handle (never inferred from `nativeThreadId`);
  *   · `subagent_steer_via_lead` only when the child explicitly offers `steer_via_lead` AND has a handle;
- *   · `null` otherwise (e.g. `approval_and_cancel` children) — the UI must not offer chat at all.
+ *   · `null` otherwise (e.g. `approval_and_cancel` children): the UI must not offer chat at all.
  */
 export function dispatchTargetFor(seatId: SeatId, child: SubagentSummary | null): DispatchTarget | null {
   if (!child) return { kind: "seat", seatId };

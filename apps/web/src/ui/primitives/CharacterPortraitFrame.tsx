@@ -22,7 +22,7 @@ const SIZE_PX: Readonly<Record<PortraitSize, number>> = {
 };
 
 export interface CharacterPortraitFrameProps {
-  /** `canonicalModelFamily` or model slug — resolved onto the art-pack portrait. */
+  /** `canonicalModelFamily` or model slug, resolved onto the art-pack portrait. */
   family: string;
   /** Seat display name (accessible label + fallback monogram). */
   name: string;
@@ -31,6 +31,8 @@ export interface CharacterPortraitFrameProps {
   animationState?: DerivedAnimationState | null;
   shape?: PortraitShape;
   size?: PortraitSize | number;
+  /** Render the ornate multi-layer PCR medallion frame (default true). Set false for compact inline/list avatars. */
+  framed?: boolean;
   /** Tiny crown on lead seats (default on). */
   showCrown?: boolean;
   className?: string;
@@ -48,6 +50,7 @@ export function CharacterPortraitFrame({
   animationState,
   shape = "circle",
   size = "md",
+  framed = true,
   showCrown = true,
   className,
 }: CharacterPortraitFrameProps): ReactElement {
@@ -70,6 +73,7 @@ export function CharacterPortraitFrame({
         "pcr-portrait",
         `pcr-portrait--${shape}`,
         !isLead && "pcr-portrait--worker",
+        !framed && "pcr-portrait--plain",
         className,
       )}
       style={cssVars({
@@ -78,10 +82,14 @@ export function CharacterPortraitFrame({
         "--pf-accent": familyAccentColor(portraitFamily),
       })}
     >
-      <span className="pcr-portrait-halo" />
-      <span className="pcr-portrait-layer pcr-portrait-edge" />
-      <span className="pcr-portrait-layer pcr-portrait-ring" />
-      <span className="pcr-portrait-layer pcr-portrait-bevel" />
+      {framed || animationState ? <span className="pcr-portrait-halo" /> : null}
+      {framed ? (
+        <>
+          <span className="pcr-portrait-layer pcr-portrait-edge" />
+          <span className="pcr-portrait-layer pcr-portrait-ring" />
+          <span className="pcr-portrait-layer pcr-portrait-bevel" />
+        </>
+      ) : null}
       <span className="pcr-portrait-layer pcr-portrait-well">
         {src && !failed ? (
           <img

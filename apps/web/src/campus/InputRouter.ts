@@ -15,6 +15,7 @@ export interface InputRouterHandlers {
   /** Build Mode with an active placement draft (clicks commit, moves preview). */
   isBuildPlacing(): boolean;
   reduceMotion(): boolean;
+  onPointerDown?(): void;
   onHover(sx: number, sy: number, hit: CampusHitResult | null): void;
   onClick(hit: CampusHitResult | null, sx: number, sy: number): void;
   /** Return true to take over the gesture as an entity drag. */
@@ -103,6 +104,8 @@ export class InputRouter {
     this.velocity = { x: 0, y: 0 };
     this.lastMoveAt = performance.now();
 
+    this.handlers.onPointerDown?.();
+    this.handlers.onHover(-1, -1, null);
     if (e.pointerType === "touch" && this.pointers.size === 2) {
       if (this.gesture.kind === "entity") this.handlers.onDragEnd(p.x, p.y, true);
       const [a, b] = [...this.pointers.values()];
@@ -133,7 +136,11 @@ export class InputRouter {
     switch (g.kind) {
       case "idle":
         if (this.handlers.isBuildPlacing()) this.handlers.onBuildMove(p.x, p.y);
-        this.handlers.onHover(p.x, p.y, this.handlers.hitTest(p.x, p.y));
+        if (e.pointerType !== "touch" && e.buttons === 0) {
+          this.handlers.onHover(p.x, p.y, this.handlers.hitTest(p.x, p.y));
+        } else {
+          this.handlers.onHover(-1, -1, null);
+        }
         break;
       case "pinching": {
         const [a, b] = [...this.pointers.values()];

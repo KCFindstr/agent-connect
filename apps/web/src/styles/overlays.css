@@ -27,6 +27,30 @@
   .pcr-modal[data-state="closing"] {
     animation: pcr-modal-out 180ms ease-in both;
   }
+  .pcr-modal--fixed-height {
+    height: min(780px, 86dvh);
+  }
+  .pcr-modal--fixed-height .pcr-modal-scroll {
+    overflow-y: auto;
+  }
+  /* On very short viewports / 400% zoom, fall back to a single modal scrollport so pinned headers never starve the body. */
+  @media (max-height: 520px) {
+    .pcr-modal--fixed-height {
+      height: auto;
+      max-height: calc(100dvh - 1.5rem);
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    .pcr-modal--fixed-height .pcr-modal-scroll-wrap {
+      flex: none;
+    }
+    .pcr-modal--fixed-height .pcr-modal-scroll {
+      overflow-y: visible;
+    }
+    .pcr-modal--fixed-height .pcr-modal-overflow-fade {
+      display: none;
+    }
+  }
   .pcr-modal-footer {
     position: relative;
     z-index: 1;

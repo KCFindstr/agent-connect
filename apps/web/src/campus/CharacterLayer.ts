@@ -406,6 +406,7 @@ export class CharacterLayer {
     const dgz = entity.target.gz - entity.pos.gz;
     const dist = Math.hypot(dgx, dgz);
     if (ctx.reduceMotion || dist > 6) {
+      if (dist > 1e-4) this.anyMoved = true;
       entity.pos = { ...entity.target };
     } else if (dist > 0.06) {
       const step = Math.min(dist, entity.speed * dt);

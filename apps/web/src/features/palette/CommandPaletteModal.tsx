@@ -23,9 +23,9 @@ function ItemVisual({ visual }: { visual: PaletteVisual }): ReactElement {
       );
     }
     case "seat":
-      return <CharacterPortraitFrame family={visual.seat.canonicalModelFamily} name={visual.seat.displayName} seatRole={visual.seat.seatRole} size={32} showCrown={false} />;
+      return <CharacterPortraitFrame family={visual.seat.canonicalModelFamily} name={visual.seat.displayName} seatRole={visual.seat.seatRole} size={32} showCrown={false} framed={false} />;
     case "subagent":
-      return <CharacterPortraitFrame family={visual.family} name={visual.name} size={28} showCrown={false} className="mx-0.5" />;
+      return <CharacterPortraitFrame family={visual.family} name={visual.name} size={28} showCrown={false} framed={false} className="mx-0.5" />;
     case "pod":
       return <PodShapeGlyph pod={visual.pod} size={28} className="mx-0.5" />;
   }
@@ -100,7 +100,7 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
         />
         <GuildCloseButton onClick={() => setPaletteOpen(false)} className="flex-none" />
       </div>
-      <div ref={listRef} id={listId} role="listbox" aria-label={t("palette.title")} className="pcr-scroll max-h-[55dvh] overflow-y-auto pe-1">
+      <div ref={listRef} id={listId} role="listbox" aria-label={t("palette.title")} className="pcr-scroll max-h-[55dvh] overflow-y-auto px-1">
         {results.length === 0 ? (
           <p className="py-8 text-center text-[13px] text-ink-muted">{t("palette.empty")}</p>
         ) : (
@@ -125,7 +125,10 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
                       onMouseMove={() => setActive(results.indexOf(item))}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => run(item)}
-                      className={cx("flex cursor-pointer items-center gap-2.5 rounded-xl px-2 py-1.5", selected ? "bg-sky/15 ring-2 ring-sky/40" : "hover:bg-vellum")}
+                      className={cx(
+                        "flex cursor-pointer items-center gap-2.5 rounded-xl border-2 px-2 py-1.5",
+                        selected ? "border-sky/60 bg-sky/15" : "border-transparent hover:bg-vellum",
+                      )}
                     >
                       <ItemVisual visual={item.visual} />
                       <span className="min-w-0 flex-1">

@@ -14,7 +14,7 @@ import { IsolatedLabel } from "../../shared/bidiSafe";
 import { copyToClipboard } from "../../shared/clipboard";
 import { formatCountdown, useNow } from "../../shared/useNow";
 import { SettingsSection } from "../SettingsSection";
-import { CompanionAdminBadge, CompanionAdminNote, useCompanionAdminMode } from "./adminMode";
+import { CompanionAdminBadge, useCompanionAdminMode } from "./adminMode";
 import { QrCodeSvg } from "./QrCodeSvg";
 
 export function PairingCard(): ReactElement {
@@ -43,11 +43,10 @@ export function PairingCard(): ReactElement {
       icon={<QrCode size={16} />}
       actions={<CompanionAdminBadge mode={mode} />}
     >
-      <CompanionAdminNote mode={mode} />
       {!ready ? (
         mode === "unavailable" ? null : (
-          <p className="rounded-2xl border-2 border-dashed border-gold/60 px-3 py-2 text-[12.5px] text-ink-muted">
-            {enabled ? t("settings.companion.pairing.needPassphrase") : t("companion.disabledNotice")}
+          <p className="rounded-2xl border border-gold/55 bg-vellum/60 px-3 py-2 text-[12.5px] text-ink-muted">
+            {enabled ? t("settings.companion.pairing.needPassphrase") : t("settings.companion.pairing.enableTransport")}
           </p>
         )
       ) : pairing && !expired ? (

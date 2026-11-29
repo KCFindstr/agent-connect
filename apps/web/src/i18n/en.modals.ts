@@ -182,6 +182,7 @@ export const enModals = {
   "stats.usage.activity": "Activity",
   "stats.usage.activityLabel": "Token activity: {tokens} tokens in total. Use ← and → to inspect each interval.",
   "stats.usage.tokens": "{value} tokens",
+  "stats.usage.peak": "Peak: {value}",
   "stats.usage.perSeat": "Per-seat efficiency",
   "stats.usage.samples": "Usage samples",
   "stats.usage.deduped": "{raw} raw → {kept} unique",

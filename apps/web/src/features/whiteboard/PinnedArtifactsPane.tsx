@@ -37,7 +37,7 @@ function ArtifactCard({ artifact, pinnedBy }: { artifact: WhiteboardArtifact; pi
     <li className="flex flex-col gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated p-2.5">
       <header className="flex items-start gap-2">
         <FileBox size={16} aria-hidden="true" className="mt-0.5 flex-none text-oak" />
-        <h4 className="pcr-display min-w-0 flex-1 text-[13.5px] leading-snug text-ink">{artifact.title}</h4>
+        <h4 className="pcr-display min-w-0 flex-1 break-words text-[13.5px] leading-snug text-ink">{artifact.title}</h4>
         <GuildBadge size="sm" tone="neutral" variant="outline" icon={<LockKeyhole size={11} strokeWidth={2.6} />} title={t("whiteboard.artifacts.immutableHint")}>
           {t("whiteboard.artifacts.immutable")}
         </GuildBadge>
@@ -65,7 +65,7 @@ function ArtifactCard({ artifact, pinnedBy }: { artifact: WhiteboardArtifact; pi
       <div className="flex items-center gap-2 text-[12px]">
         {pinnedBy ? (
           <>
-            <CharacterPortraitFrame family={pinnedBy.canonicalModelFamily} name={pinnedBy.displayName} seatRole={pinnedBy.seatRole} size={24} showCrown={false} />
+            <CharacterPortraitFrame family={pinnedBy.canonicalModelFamily} name={pinnedBy.displayName} seatRole={pinnedBy.seatRole} size={24} showCrown={false} framed={false} />
             <span className="min-w-0 truncate text-ink-soft">{t("whiteboard.artifacts.pinnedBy", { name: pinnedBy.displayName })}</span>
           </>
         ) : (
@@ -123,7 +123,7 @@ export function PinnedArtifactsPane({ board }: { board: WhiteboardSnapshot | und
   const artifacts = useMemo(() => [...(board?.artifacts ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [board?.artifacts]);
 
   return (
-    <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto pe-1">
+    <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
       {artifacts.length === 0 ? (
         <p className="py-10 text-center text-[13px] text-ink-muted">{t("whiteboard.artifacts.empty")}</p>
       ) : (

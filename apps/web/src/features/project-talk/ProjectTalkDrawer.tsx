@@ -34,7 +34,7 @@ export function ProjectTalkDrawer(): ReactElement {
       subtitle={pod?.name}
       icon={pod ? <PodShapeGlyph pod={pod} size={26} /> : undefined}
       aria-label={t("projectTalk.title")}
-      bodyClassName="flex flex-col gap-4"
+      bodyClassName="flex flex-col gap-3"
       footer={
         pod && target ? (
           <div className="flex w-full flex-col gap-1">
@@ -53,9 +53,9 @@ export function ProjectTalkDrawer(): ReactElement {
       {pod ? (
         <>
           <PodIdentityHeader pod={pod} />
-          <CollaborationModeSwitcher pod={pod} />
+          <CollaborationModeSwitcher key={pod.id} pod={pod} collapsible />
           <IntegratorQueueCard pod={pod} />
-          <section className="flex flex-col gap-2">
+          <section className="flex min-h-0 flex-1 flex-col gap-2">
             <h3 className="pcr-display text-[13px] text-ink-soft">{t("projectTalk.feed")}</h3>
             <ChatTimeline entries={feed} />
           </section>

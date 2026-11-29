@@ -58,13 +58,13 @@ export function GuildBadge({
           {icon}
         </span>
       ) : null}
-      {children}
+      {children != null && children !== false ? <span className="pcr-badge-label">{children}</span> : null}
       {count != null && count > 0 ? <CountBubble count={count} /> : null}
     </span>
   );
 }
 
-/** Amber shield crest with a rose "!" — the unmistakable `full_control` warning mark. */
+/** Amber shield crest with a rose "!", the unmistakable `full_control` warning mark. */
 function WarningCrest({ size }: { size: number }): ReactElement {
   return (
     <svg

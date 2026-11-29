@@ -1,8 +1,8 @@
 /** Guild Master reward studio: presets / custom amount, snack, 1–5 stars, note, anti-gaming notice. */
 import type { SeatInstance, SnackType } from "@acr/shared-types";
 import { Star } from "lucide-react";
-import type { ReactElement } from "react";
-import { useMemo, useState } from "react";
+import type { KeyboardEvent, ReactElement } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { TranslationKey } from "../../i18n";
@@ -28,8 +28,31 @@ export function RewardTab({ seat }: { seat: SeatInstance }): ReactElement {
   const [rating, setRating] = useState(5);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const snackRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const ratingRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const recent = useMemo(() => (rewardEvents ?? []).filter((event) => event.seatId === seat.seatId).slice(0, 4), [rewardEvents, seat.seatId]);
   const valid = Number.isInteger(amount) && amount > 0 && amount <= MAX_AMOUNT;
+
+  const onSnackKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+    if (step === 0) return;
+    event.preventDefault();
+    const nextIndex = (index + step + SNACKS.length) % SNACKS.length;
+    const nextSnack = SNACKS[nextIndex];
+    if (nextSnack) {
+      setSnack(nextSnack);
+      snackRefs.current[nextIndex]?.focus();
+    }
+  };
+
+  const onRatingKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+    if (step === 0) return;
+    event.preventDefault();
+    const nextIndex = (index + step + 5) % 5;
+    setRating(nextIndex + 1);
+    ratingRefs.current[nextIndex]?.focus();
+  };
 
   const submit = async (): Promise<void> => {
     if (!valid) return;
@@ -70,18 +93,23 @@ export function RewardTab({ seat }: { seat: SeatInstance }): ReactElement {
         />
       </label>
       <div role="radiogroup" aria-label={t("reward.snack")} className="grid grid-cols-4 gap-2">
-        {SNACKS.map((type) => {
+        {SNACKS.map((type, index) => {
           const visual = REWARD_SNACK_VISUALS[type];
           const selected = snack === type;
           return (
             <button
               key={type}
+              ref={(el) => {
+                snackRefs.current[index] = el;
+              }}
               type="button"
               role="radio"
+              tabIndex={selected ? 0 : -1}
               aria-checked={selected}
+              onKeyDown={(event) => onSnackKeyDown(event, index)}
               onClick={() => setSnack(type)}
               className={cx(
-                "flex flex-col items-center gap-1 rounded-2xl border-2 px-1 py-2 text-[11.5px] font-bold transition-transform",
+                "flex h-full flex-col items-center justify-center gap-2.5 rounded-2xl border-2 px-1.5 py-2.5 text-[11.5px] font-bold transition-transform",
                 toneClass(visual.tone),
                 selected ? "scale-105 border-[var(--tone)] bg-[var(--tone)]/15 text-ink" : "border-gold/40 bg-parchment-elevated text-ink-soft",
               )}
@@ -89,20 +117,25 @@ export function RewardTab({ seat }: { seat: SeatInstance }): ReactElement {
               <span className="grid size-9 flex-none place-items-center">
                 <GuildAssetIcon name={visual.icon} size={34} />
               </span>
-              <span className="text-center leading-tight">{t(visual.labelKey)}</span>
+              <span className="flex w-full flex-1 items-center justify-center text-center leading-[1.25]">{t(visual.labelKey)}</span>
             </button>
           );
         })}
       </div>
       <div role="radiogroup" aria-label={t("reward.rating")} className="flex items-center gap-1">
         <span className="pcr-display me-2 text-[13px] text-ink-soft">{t("reward.rating")}</span>
-        {[1, 2, 3, 4, 5].map((value) => (
+        {[1, 2, 3, 4, 5].map((value, index) => (
           <button
             key={value}
+            ref={(el) => {
+              ratingRefs.current[index] = el;
+            }}
             type="button"
             role="radio"
+            tabIndex={rating === value ? 0 : -1}
             aria-checked={rating === value}
             aria-label={t("reward.stars", { count: value })}
+            onKeyDown={(event) => onRatingKeyDown(event, index)}
             onClick={() => setRating(value)}
             className="rounded-full p-0.5"
           >

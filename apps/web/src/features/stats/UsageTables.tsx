@@ -44,7 +44,7 @@ export function SeatEfficiencyTable({ rows, seatsById }: { rows: readonly SeatEf
               <tr key={row.seatId} className="border-b border-gold/20 last:border-b-0">
                 <Td>
                   <span className="flex min-w-0 items-center gap-2">
-                    <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? row.modelSlug} name={seat?.displayName ?? row.seatId} seatRole={seat?.seatRole} size={28} showCrown={false} />
+                    <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? row.modelSlug} name={seat?.displayName ?? row.seatId} seatRole={seat?.seatRole} size={28} showCrown={false} framed={false} />
                     <span className="min-w-0">
                       <span className="block truncate font-bold">{seat?.displayName ?? row.seatId}</span>
                       <span className="block truncate font-mono text-[11px] text-ink-muted">{row.modelSlug}</span>

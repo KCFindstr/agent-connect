@@ -27,7 +27,7 @@ export function OverlayEdgeArrow({ item, onFocusSeat }: OverlayEdgeArrowProps): 
         <span aria-hidden="true" className="absolute inset-0" style={{ transform: "rotate(var(--arrow-angle, 0rad))" }}>
           <span className="absolute -right-3 top-1/2 size-0 -translate-y-1/2 border-y-[7px] border-l-[10px] border-y-transparent border-l-gold-deep" />
         </span>
-        <CharacterPortraitFrame family={item.family} name={item.displayName} size={30} showCrown={false} />
+        <CharacterPortraitFrame family={item.family} name={item.displayName} size={30} showCrown={false} framed={false} />
       </span>
       <span className="flex flex-col items-start leading-tight">
         <span className="max-w-[8rem] truncate font-display text-[11px] font-extrabold text-ink">{item.displayName}</span>

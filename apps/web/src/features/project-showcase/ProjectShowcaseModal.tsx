@@ -69,13 +69,13 @@ function ProjectShowcaseBody({ pod, navigator }: { pod: ProjectPod; navigator: P
       <div className="grid items-start gap-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-4">
           <ProjectIdentityForm key={identityDraftKey(pod)} pod={pod} />
-          <ShowcaseSection title={t("collaborationMode.label")} icon={<Handshake size={16} />}>
-            <CollaborationModeSwitcher pod={pod} showHeading={false} />
-          </ShowcaseSection>
+          <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
         </div>
         <div className="flex min-w-0 flex-col gap-4">
           <ProjectBudgetsSection key={capDraftsKey(pod)} pod={pod} metrics={metrics} />
-          <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
+          <ShowcaseSection title={t("collaborationMode.label")} icon={<Handshake size={16} />}>
+            <CollaborationModeSwitcher pod={pod} showHeading={false} />
+          </ShowcaseSection>
         </div>
       </div>
     </div>

@@ -65,7 +65,9 @@ export function activityBuckets(samples: readonly UsageSample[], now: number, co
     const time = times[index];
     if (time === undefined || Number.isNaN(time) || time < start) return;
     const bucket = buckets[Math.min(Math.floor((time - start) / size), count - 1)];
-    if (bucket) bucket.tokens += sample.inputTokens + sample.outputTokens;
+    const input = Number.isFinite(sample.inputTokens) && sample.inputTokens > 0 ? sample.inputTokens : 0;
+    const output = Number.isFinite(sample.outputTokens) && sample.outputTokens > 0 ? sample.outputTokens : 0;
+    if (bucket) bucket.tokens += input + output;
   });
   return buckets;
 }

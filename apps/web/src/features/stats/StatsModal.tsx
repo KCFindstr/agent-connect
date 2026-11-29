@@ -1,5 +1,5 @@
 /**
- * Guild Treasury & Analytics: the four strictly separated ledgers (§5.3, §8.2) in their own tabs —
+ * Guild Treasury & Analytics: the four strictly separated ledgers (§5.3, §8.2) in their own tabs:
  * quotas, usage & cost, context fill, and careers & rewards are never summed into one number.
  */
 import { RefreshCw } from "lucide-react";
@@ -49,17 +49,28 @@ export function StatsModal(): ReactElement {
       open={open}
       onClose={() => setStatsOpen(false)}
       size="xl"
+      fixedHeight
       title={t("stats.title")}
       subtitle={t("stats.subtitle", { coins })}
       emblem={<GuildAssetIcon name="coin" size={30} />}
+      subHeader={
+        <div className="flex flex-wrap items-center gap-2">
+          <GuildTabs
+            idBase={idBase}
+            items={tabs}
+            value={tab}
+            onChange={(next) => setStatsOpen(true, next)}
+            variant="ribbon"
+            aria-label={t("stats.ledgers")}
+            className="pcr-no-scrollbar min-w-0 flex-1 overflow-x-auto"
+          />
+          <GuildButton size="sm" variant="ghost" leadingIcon={<RefreshCw />} loading={refreshing} onClick={() => void refresh()}>
+            {t("stats.refresh")}
+          </GuildButton>
+        </div>
+      }
       bodyClassName="flex flex-col gap-3"
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <GuildTabs idBase={idBase} items={tabs} value={tab} onChange={(next) => setStatsOpen(true, next)} variant="ribbon" aria-label={t("stats.ledgers")} className="pcr-no-scrollbar min-w-0 flex-1 overflow-x-auto" />
-        <GuildButton size="sm" variant="ghost" leadingIcon={<RefreshCw />} loading={refreshing} onClick={() => void refresh()}>
-          {t("stats.refresh")}
-        </GuildButton>
-      </div>
       <p className="text-[12px] text-ink-muted">{t(`stats.ledgerNote.${tab}`)}</p>
       {hasLedgers ? (
         <>

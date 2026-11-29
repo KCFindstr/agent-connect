@@ -5,6 +5,7 @@
 import type { ApprovalId, ObjectId, ProjectId, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
+import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
 import type { LightingMood, MotionPreference } from "../ui";
 import { LIGHTING_MOODS, applyLightingMood, applyMotionPreference } from "../ui";
@@ -21,6 +22,7 @@ export interface SeatMoveRequest {
   targetObjectId: ObjectId;
 }
 
+export { DEFAULT_HOVER_TIP_DELAY_MS };
 export const INSPECTOR_DEFAULT_WIDTH_PX = 460;
 export const PROJECT_TALK_DRAWER_WIDTH_PX = 480;
 const STORAGE_KEY = "acr.ui";
@@ -30,6 +32,7 @@ interface PersistedUi {
   reduceMotionOverride: boolean | null;
   inspectorWidthPx: number;
   minimapOpen: boolean;
+  hoverTipDelayMs: number;
 }
 
 export interface UiState extends PersistedUi {
@@ -100,6 +103,7 @@ export interface UiActions {
   toggleMinimap: () => void;
   setLightingMood: (mood: LightingMood) => void;
   setReduceMotionOverride: (override: boolean | null) => void;
+  setHoverTipDelayMs: (ms: number) => void;
   setMobileTab: (tab: MobileTab) => void;
   setCompanionUnlocked: (unlocked: boolean) => void;
   setCompanionLockPreview: (locked: boolean) => void;
@@ -117,6 +121,7 @@ function loadPersisted(): PersistedUi {
     reduceMotionOverride: null,
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
     minimapOpen: false,
+    hoverTipDelayMs: DEFAULT_HOVER_TIP_DELAY_MS,
   };
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -127,6 +132,7 @@ function loadPersisted(): PersistedUi {
       reduceMotionOverride: typeof parsed.reduceMotionOverride === "boolean" ? parsed.reduceMotionOverride : null,
       inspectorWidthPx: typeof parsed.inspectorWidthPx === "number" ? parsed.inspectorWidthPx : fallback.inspectorWidthPx,
       minimapOpen: parsed.minimapOpen === true,
+      hoverTipDelayMs: typeof parsed.hoverTipDelayMs === "number" ? clampHoverTipDelayMs(parsed.hoverTipDelayMs) : fallback.hoverTipDelayMs,
     };
   } catch {
     return fallback;
@@ -219,6 +225,7 @@ export const useUiStore = create<UiStore>()((set) => ({
   toggleMinimap: () => set((state) => ({ minimapOpen: !state.minimapOpen })),
   setLightingMood: (mood) => set({ lightingMood: mood }),
   setReduceMotionOverride: (override) => set({ reduceMotionOverride: override }),
+  setHoverTipDelayMs: (ms) => set({ hoverTipDelayMs: clampHoverTipDelayMs(ms) }),
   setMobileTab: (tab) => set({ mobileTab: tab }),
   setCompanionUnlocked: (unlocked) => set(unlocked ? { companionUnlocked: true, companionLockPreview: false } : { companionUnlocked: false }),
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
@@ -234,7 +241,8 @@ useUiStore.subscribe((state, previous) => {
     state.lightingMood !== previous.lightingMood ||
     state.reduceMotionOverride !== previous.reduceMotionOverride ||
     state.inspectorWidthPx !== previous.inspectorWidthPx ||
-    state.minimapOpen !== previous.minimapOpen;
+    state.minimapOpen !== previous.minimapOpen ||
+    state.hoverTipDelayMs !== previous.hoverTipDelayMs;
   if (!changed) return;
   try {
     const snapshot: PersistedUi = {
@@ -242,6 +250,7 @@ useUiStore.subscribe((state, previous) => {
       reduceMotionOverride: state.reduceMotionOverride,
       inspectorWidthPx: state.inspectorWidthPx,
       minimapOpen: state.minimapOpen,
+      hoverTipDelayMs: state.hoverTipDelayMs,
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
   } catch {

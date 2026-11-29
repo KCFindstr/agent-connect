@@ -2,8 +2,9 @@
 import type { LucideIcon } from "lucide-react";
 import { Bell, Coffee, Flame, Languages, Palette, Sun, Volume2, VolumeX } from "lucide-react";
 import type { CSSProperties, ReactElement } from "react";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
+import { MAX_HOVER_TIP_DELAY_MS } from "../../campus/hoverTiming";
 import { useReducedMotion } from "../../hooks";
 import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import { configureChimes, getChimeConfig, playChime } from "../../services";
@@ -32,11 +33,14 @@ const MOOD_PREVIEW: Readonly<Record<LightingMood, { bg: CSSProperties; icon: Luc
 
 export function AppearanceAudioTab(): ReactElement {
   const { t, locale } = useI18n();
+  const hoverDelayDescId = useId();
   const reducedMotion = useReducedMotion();
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceOverride = useUiStore((state) => state.reduceMotionOverride);
+  const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const setLightingMood = useUiStore((state) => state.setLightingMood);
   const setReduceMotionOverride = useUiStore((state) => state.setReduceMotionOverride);
+  const setHoverTipDelayMs = useUiStore((state) => state.setHoverTipDelayMs);
   const updateSettings = useGuildStore((state) => state.updateSettings);
   const [chimes, setChimes] = useState(getChimeConfig);
   const localeOptions = useMemo(
@@ -104,6 +108,24 @@ export function AppearanceAudioTab(): ReactElement {
             {t("settings.reduceMotion.useSystem")}
           </GuildButton>
         ) : null}
+        <div className="flex flex-col gap-1">
+          <GuildSlider
+            label={t("settings.hoverTipDelay")}
+            min={0}
+            max={MAX_HOVER_TIP_DELAY_MS}
+            step={50}
+            value={hoverTipDelayMs}
+            formatValue={(ms) => (ms === 0 ? t("settings.hoverTipDelay.instant") : t("settings.hoverTipDelay.ms", { ms }))}
+            minLabel={t("settings.hoverTipDelay.instant")}
+            maxLabel={t("settings.hoverTipDelay.ms", { ms: MAX_HOVER_TIP_DELAY_MS })}
+            aria-describedby={hoverDelayDescId}
+            onChange={setHoverTipDelayMs}
+            tone="sky"
+          />
+          <p id={hoverDelayDescId} className="text-[12px] leading-snug text-ink-muted">
+            {t("settings.hoverTipDelay.description")}
+          </p>
+        </div>
         <GuildSelect
           label={t("settings.language")}
           value={locale}

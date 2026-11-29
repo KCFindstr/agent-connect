@@ -141,6 +141,19 @@
     justify-content: center;
     flex: none;
   }
+  .pcr-btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45em;
+    min-width: 0;
+    max-width: 100%;
+    padding-bottom: 0.11em;
+    line-height: 1;
+  }
+  .pcr-btn-label > .truncate,
+  .pcr-badge-label > .truncate {
+    line-height: 1.25;
+  }
   .pcr-btn-icon > svg {
     width: 1.15em;
     height: 1.15em;
@@ -251,6 +264,15 @@
     letter-spacing: 0.02em;
     white-space: nowrap;
     vertical-align: middle;
+  }
+  .pcr-badge-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35em;
+    min-width: 0;
+    max-width: 100%;
+    padding-bottom: 0.09em;
+    line-height: 1;
   }
   .pcr-badge--sm {
     min-height: 20px;

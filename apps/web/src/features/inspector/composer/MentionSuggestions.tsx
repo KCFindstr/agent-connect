@@ -53,6 +53,7 @@ export function MentionSuggestions({ listId, items, activeIndex, onHover, onPick
                 animationState={runtime?.derivedAnimation ?? null}
                 size={34}
                 showCrown={false}
+                framed={false}
               />
               <div className="min-w-0 flex-1">
                 <p className="truncate font-mono text-[13px] font-extrabold text-ink">@{entry.handle}</p>

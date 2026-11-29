@@ -21,6 +21,7 @@ import { cx, useLatestRef } from "../ui";
 import { CampusEngine } from "./CampusEngine";
 import { DomOverlayBridge, type DomOverlayActions } from "./DomOverlayBridge";
 import { CROSSPET_DRAG_MIME, parseExternalDragPayload } from "./dragPayload";
+import { DEFAULT_HOVER_TIP_DELAY_MS } from "./hoverTiming";
 import type {
   BuildModeState,
   CameraBookmark,
@@ -61,6 +62,8 @@ export interface CampusCanvasProps {
   mentionTarget?: MentionSpotlightTarget | null;
   /** Width of the open Inspector drawer covering the canvas (auto-pan & arrow clamp). */
   rightInsetPx?: number;
+  /** Mouse hover delay (ms) before opening Character & Project Carpet stats cards. */
+  hoverTipDelayMs?: number;
   callbacks?: CampusActionCallbacks;
   className?: string;
   ref?: Ref<CampusCanvasHandle>;
@@ -75,6 +78,7 @@ export function CampusCanvas({
   buildMode = BUILD_OFF,
   mentionTarget = null,
   rightInsetPx = 0,
+  hoverTipDelayMs = DEFAULT_HOVER_TIP_DELAY_MS,
   callbacks,
   className,
   ref,
@@ -86,7 +90,7 @@ export function CampusCanvas({
   const [engine, setEngine] = useState<CampusEngine | null>(null);
   const [status, setStatus] = useState<RendererStatus>("booting");
   const callbacksRef = useLatestRef(callbacks);
-  const initialRef = useLatestRef({ lightingMood, reduceMotion: effectiveReduceMotion });
+  const initialRef = useLatestRef({ lightingMood, reduceMotion: effectiveReduceMotion, hoverTipDelayMs });
 
   /** Stable proxy so the engine always reaches the latest parent callbacks. */
   const proxy = useMemo<CampusActionCallbacks>(
@@ -123,6 +127,7 @@ export function CampusCanvas({
       callbacks: proxy,
       lightingMood: initialRef.current.lightingMood,
       reduceMotion: initialRef.current.reduceMotion,
+      hoverTipDelayMs: initialRef.current.hoverTipDelayMs,
     });
     setEngine(instance);
     instance.mount(host).catch((error: unknown) => {
@@ -141,6 +146,7 @@ export function CampusCanvas({
   useEffect(() => engine?.setBuildMode(buildMode), [engine, buildMode]);
   useEffect(() => engine?.setMentionTarget(mentionTarget), [engine, mentionTarget]);
   useEffect(() => engine?.setRightInset(rightInsetPx), [engine, rightInsetPx]);
+  useEffect(() => engine?.setHoverTipDelayMs(hoverTipDelayMs), [engine, hoverTipDelayMs]);
 
   useImperativeHandle(
     ref,
@@ -163,9 +169,18 @@ export function CampusCanvas({
 
   const overlayActions = useMemo<DomOverlayActions>(
     () => ({
-      onSelectSeat: (seatId) => callbacksRef.current?.onSelectSeat?.(seatId),
-      onOpenApprovals: (seatId) => callbacksRef.current?.onOpenApprovals?.(seatId),
-      onSelectSubagent: (parentSeatId, childId) => callbacksRef.current?.onSelectSubagent?.(parentSeatId, childId),
+      onSelectSeat: (seatId) => {
+        engine?.clearHoverState();
+        callbacksRef.current?.onSelectSeat?.(seatId);
+      },
+      onOpenApprovals: (seatId) => {
+        engine?.clearHoverState();
+        callbacksRef.current?.onOpenApprovals?.(seatId);
+      },
+      onSelectSubagent: (parentSeatId, childId) => {
+        engine?.clearHoverState();
+        callbacksRef.current?.onSelectSubagent?.(parentSeatId, childId);
+      },
       onFocusSeat: (seatId) => {
         engine?.focusSeat(seatId);
       },
@@ -178,6 +193,10 @@ export function CampusCanvas({
       },
       onHoverProjectTag: (projectId) => engine?.setProjectTagHover(projectId),
       onMeasureProjectTag: (projectId, width, height) => engine?.setProjectTagSize(projectId, width, height),
+      onHoverNameplate: (seatId) => engine?.setNameplateHover(seatId),
+      onFocusNameplate: (seatId) => engine?.setNameplateFocus(seatId),
+      onPointerDownNameplate: () => engine?.clearHoverState(),
+      onMeasureNameplate: (seatId, width, height) => engine?.setHoveredNameplateSize(seatId, width, height),
     }),
     [callbacksRef, engine],
   );

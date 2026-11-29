@@ -9,14 +9,24 @@ export function packAssetUrl(relativePath: string): string {
   return `${PACK_BASE}/${relativePath.replace(/^\/+/, "")}`;
 }
 
-export type AssetIconName = "coin" | "snack" | "quest" | "shield" | "crown" | "build";
+export type AssetIconName = "coin" | "snack" | "scone" | "quest" | "shield" | "crown" | "build";
+
+export const ASSET_ICONS: Readonly<Record<AssetIconName, string>> = {
+  coin: "icons/icon_coin.webp",
+  snack: "icons/icon_snack.webp",
+  scone: "icons/icon_scone.webp",
+  quest: "icons/icon_quest.webp",
+  shield: "icons/icon_shield.webp",
+  crown: "icons/icon_crown.webp",
+  build: "icons/icon_build.webp",
+};
 
 export type PortraitFamily = "gemini" | "claude" | "gpt";
 
 export const PORTRAIT_FAMILIES: readonly PortraitFamily[] = ["gemini", "claude", "gpt"];
 
 export function iconSrc(name: AssetIconName): string {
-  return `${PACK_BASE}/icons/icon_${name}.webp`;
+  return `${PACK_BASE}/${ASSET_ICONS[name]}`;
 }
 
 export function portraitSrc(family: PortraitFamily): string {

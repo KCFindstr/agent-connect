@@ -47,10 +47,12 @@ export function QuestTaskCard({ task, podSeats, defaultSeatId }: QuestTaskCardPr
   };
 
   return (
-    <li className={`${toneClass(visual.tone)} flex flex-col gap-2 rounded-2xl border-2 border-gold/60 border-s-[5px] border-s-[var(--tone)] bg-parchment-elevated p-2.5`}>
+    <li
+      className={`${toneClass(visual.tone)} flex flex-col gap-2 rounded-2xl border-2 border-gold/60 border-s-[5px] ${task.status === "todo" ? "border-s-oak-light" : "border-s-[var(--tone)]"} bg-parchment-elevated p-2.5`}
+    >
       <header className="flex items-start gap-2">
         <ShapeGlyph shape={visual.shape} size={14} className="mt-1 flex-none" />
-        <h4 className="pcr-display min-w-0 flex-1 text-[13.5px] leading-snug text-ink">
+        <h4 className="pcr-display min-w-0 flex-1 break-words text-[13.5px] leading-snug text-ink">
           <IsolatedLabel text={task.title} />
         </h4>
         <GuildBadge size="sm" tone="neutral" variant="outline" className="pcr-tabular font-mono" title={t("whiteboard.quests.versionHint")}>
@@ -61,7 +63,7 @@ export function QuestTaskCard({ task, podSeats, defaultSeatId }: QuestTaskCardPr
       <div className="flex items-center gap-2 text-[12px]">
         {claimer ? (
           <>
-            <CharacterPortraitFrame family={claimer.canonicalModelFamily} name={claimer.displayName} seatRole={claimer.seatRole} size={26} showCrown={false} />
+            <CharacterPortraitFrame family={claimer.canonicalModelFamily} name={claimer.displayName} seatRole={claimer.seatRole} size={26} showCrown={false} framed={false} />
             <span className="min-w-0 truncate font-bold text-ink">{t("whiteboard.claimedBy", { name: claimer.displayName })}</span>
           </>
         ) : (

@@ -180,6 +180,7 @@ export const zhCNModals: { readonly [K in keyof typeof enModals]: string } = {
   "stats.usage.activity": "活跃度",
   "stats.usage.activityLabel": "令牌活跃度：共 {tokens} 个令牌。使用 ← 和 → 查看每个时段。",
   "stats.usage.tokens": "{value} 个令牌",
+  "stats.usage.peak": "峰值：{value}",
   "stats.usage.perSeat": "各席位效率",
   "stats.usage.samples": "用量样本",
   "stats.usage.deduped": "原始 {raw} 条 → 去重 {kept} 条",

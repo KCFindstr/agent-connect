@@ -16,6 +16,7 @@ export function MobileCampusTab(): ReactElement {
   const canvasRef = useRef<CampusCanvasHandle>(null);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceMotion = useUiStore((state) => state.reduceMotionOverride);
+  const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const mentionTarget = useGuildStore((state) => state.mentionTarget);
   const sceneState = useCampusSceneState(null, null);
   const callbacks = useMemo<CampusActionCallbacks>(
@@ -44,6 +45,7 @@ export function MobileCampusTab(): ReactElement {
           sceneState={sceneState}
           lightingMood={lightingMood}
           reduceMotion={reduceMotion ?? undefined}
+          hoverTipDelayMs={hoverTipDelayMs}
           mentionTarget={mentionTarget}
           callbacks={callbacks}
         />

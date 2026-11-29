@@ -13,9 +13,12 @@ import type {
   ObjectId,
   PresetId,
   ProjectId,
+  QuotaConfidence,
   SeatId,
   StationKind,
 } from "@acr/shared-types";
+
+import type { FourLedgersSnapshot } from "../services";
 
 export type { LightingMood } from "../ui";
 
@@ -377,6 +380,7 @@ export interface SeatActivityHint {
 
 export interface CampusSceneState {
   snapshot: CampusSnapshot | null;
+  ledgers?: FourLedgersSnapshot | null;
   selection: CampusSelection;
   activityHints: Readonly<Record<SeatId, SeatActivityHint>>;
 }
@@ -529,6 +533,37 @@ interface SeatOverlayItemBase extends OverlayItemBase {
   seatId: SeatId;
 }
 
+export interface NameplateQuotaStat {
+  bucket: string;
+  remainingPct: number | null;
+  resetsAt: string | null;
+  observedAt: string | null;
+  confidence: QuotaConfidence;
+}
+
+export interface NameplateContextStat {
+  used: number;
+  limit: number;
+  fillPct: number;
+}
+
+export interface NameplateUsageStat {
+  tokens: number;
+  costUsd: number | null;
+}
+
+export interface NameplateHoverStats {
+  modelSlug: string;
+  paused: boolean;
+  /** ISO timestamp of the current activity / approval / runtime update for live elapsed display. */
+  sinceIso: string | null;
+  activeSummary: string | null;
+  quota: NameplateQuotaStat | null;
+  context: NameplateContextStat | null;
+  usage: NameplateUsageStat | null;
+  subagentCount: number;
+}
+
 export interface NameplateOverlayItem extends SeatOverlayItemBase {
   kind: "nameplate";
   displayName: string;
@@ -538,6 +573,8 @@ export interface NameplateOverlayItem extends SeatOverlayItemBase {
   podAccentColor: string | null;
   stateTone: OverlayStateTone;
   selected: boolean;
+  hovered: boolean;
+  hoverStats: NameplateHoverStats | null;
 }
 
 export interface BubbleOverlayItem extends SeatOverlayItemBase {

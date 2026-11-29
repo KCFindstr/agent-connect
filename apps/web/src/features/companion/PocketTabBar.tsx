@@ -23,25 +23,37 @@ export function PocketTabBar({ panelId }: { panelId: string }): ReactElement {
   const pending = usePendingApprovals().length;
 
   return (
-    <nav aria-label={t("pocket.tabs")} className="pcr-panel pcr-panel--wood flex-none rounded-none border-x-0 border-b-0 px-2.5 pt-2.5 pb-[max(0.65rem,env(safe-area-inset-bottom))]">
-      <ul className="relative z-[1] grid grid-cols-5 gap-1">
+    <nav
+      aria-label={t("pocket.tabs")}
+      className="pcr-panel pcr-panel--no-inner pcr-wood-bar flex-none rounded-none border-x-0 border-b-0 border-t-2 border-gold-deep p-0 shadow-[inset_0_1px_0_rgb(255_249_238_/_0.4)]"
+    >
+      <ul className="relative z-[1] grid grid-cols-5 items-stretch">
         {TABS.map(({ id, icon: Icon }) => {
           const selected = id === active;
           return (
-            <li key={id}>
+            <li key={id} className="min-w-0 border-s border-ink/25 first:border-s-0">
               <button
                 type="button"
                 aria-current={selected ? "page" : undefined}
                 aria-controls={panelId}
+                aria-label={id === "approvals" && pending > 0 ? `${t(`mobile.tab.${id}`)} (${pending})` : undefined}
                 onClick={() => setMobileTab(id)}
                 className={cx(
-                  "relative flex min-h-13 w-full flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[11px] font-extrabold leading-tight transition-colors",
-                  selected ? "bg-parchment-elevated text-ink shadow-sm [text-shadow:none]" : "text-parchment-elevated/90",
+                  "relative flex h-full min-h-[64px] w-full min-w-0 flex-col items-center justify-center gap-1 rounded-none px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] text-[10.5px] font-extrabold leading-tight transition-colors focus-visible:outline-offset-[-3px] sm:text-[11px]",
+                  selected
+                    ? "bg-parchment-elevated text-ink shadow-[inset_0_2px_0_var(--color-gold-hi)] [text-shadow:none]"
+                    : "text-parchment-elevated/92 hover:bg-oak-light/25",
                 )}
               >
-                <Icon size={22} strokeWidth={selected ? 2.6 : 2.1} aria-hidden="true" />
-                {t(`mobile.tab.${id}`)}
-                {id === "approvals" && pending > 0 ? <CountBubble count={pending} className="absolute top-1 right-[18%]" /> : null}
+                <span className="inline-flex items-center justify-center gap-0.5">
+                  <Icon size={20} strokeWidth={selected ? 2.6 : 2.1} aria-hidden="true" />
+                  {id === "approvals" && pending > 0 ? (
+                    <span aria-hidden="true">
+                      <CountBubble count={pending} />
+                    </span>
+                  ) : null}
+                </span>
+                <span className="max-w-full truncate">{t(`mobile.tab.${id}`)}</span>
               </button>
             </li>
           );

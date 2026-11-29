@@ -1,8 +1,8 @@
 /**
  * Who can actually administer the Remote Companion on this connection (P0-05):
- *   · `daemon` — the desktop app: passphrase + pairing challenge go to the daemon over IPC;
- *   · `demo` — the Demo Sandbox simulates them locally (always badged "Demo Sandbox");
- *   · `unavailable` — e.g. a phone on the Companion itself: daemon administration is desktop-only.
+ *   · `daemon`: the desktop app; passphrase + pairing challenge go to the daemon over IPC;
+ *   · `demo`: the Demo Sandbox simulates them locally (always badged "Demo Sandbox");
+ *   · `unavailable`: e.g. a phone on the Companion itself; daemon administration is desktop-only.
  */
 import { FlaskConical, MonitorSmartphone, ShieldCheck } from "lucide-react";
 import type { ReactElement } from "react";
@@ -43,13 +43,16 @@ export function CompanionAdminBadge({ mode }: { mode: CompanionAdminMode }): Rea
   );
 }
 
-/** Explains why a control is disabled or simulated on this connection. */
+/** Top-level banner explaining why Companion administration is simulated or desktop-only. */
 export function CompanionAdminNote({ mode }: { mode: CompanionAdminMode }): ReactElement | null {
   const { t } = useI18n();
   if (mode === "daemon") return null;
   return (
-    <p role="note" className="rounded-2xl border-2 border-dashed border-lavender/60 bg-lavender/8 px-3 py-2 text-[12px] leading-snug text-ink-soft">
-      {mode === "demo" ? t("settings.companion.demoNote") : t("settings.companion.adminPending")}
-    </p>
+    <div role="note" className="flex flex-wrap items-center gap-2 rounded-2xl border-2 border-lavender/55 bg-lavender/10 px-3 py-2 text-[12.5px] leading-snug text-ink-soft">
+      <CompanionAdminBadge mode={mode} />
+      <p className="min-w-0 flex-1">
+        {mode === "demo" ? t("settings.companion.demoNote") : t("settings.companion.adminPending")}
+      </p>
+    </div>
   );
 }

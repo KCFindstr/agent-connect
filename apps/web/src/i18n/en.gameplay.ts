@@ -226,6 +226,10 @@ export const enGameplay = {
   "projectTalk.allowMultiple": "Allow multiple seats per family (≤ 3)",
   "projectTalk.allowMultiple.description":
     "Lets up to three seats of the same model family share this pod (e.g. two Claudes).",
+  "projectTalk.mode.change": "Change",
+  "projectTalk.mode.done": "Done",
+  "projectTalk.multiSeat.multi": "≤3 / family",
+  "projectTalk.multiSeat.single": "1 / family",
   "projectTalk.goal": "Chief of Staff goal",
   "projectTalk.feed": "Pod coordination feed",
   "projectTalk.integrator": "Pod Integrator",

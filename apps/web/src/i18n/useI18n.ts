@@ -25,6 +25,9 @@ function persistLocale(locale: Locale): void {
 }
 
 function detectBrowserLocale(): Locale {
+  if (typeof navigator === "undefined" || !Array.isArray(navigator.languages)) {
+    return DEFAULT_LOCALE;
+  }
   for (const tag of navigator.languages) {
     const match = matchLocale(tag);
     if (match) return match;
@@ -33,6 +36,7 @@ function detectBrowserLocale(): Locale {
 }
 
 function syncDocumentLanguage(locale: Locale): void {
+  if (typeof document === "undefined") return;
   document.documentElement.lang = locale;
   document.documentElement.dir = localeDescriptor(locale).dir;
 }

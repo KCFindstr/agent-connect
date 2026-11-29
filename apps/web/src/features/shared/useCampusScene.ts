@@ -7,13 +7,19 @@ import { useGuildStore } from "../../stores";
 
 export function useCampusSceneState(seatId: SeatId | null, childId: string | null): CampusSceneState {
   const snapshot = useGuildStore((state) => state.snapshot);
+  const ledgers = useGuildStore((state) => state.ledgers);
   const activityHints = useGuildStore((state) => state.activityHints);
+  const selection = useMemo(
+    () => ({ seatId, objectId: null, subagent: seatId && childId ? { parentSeatId: seatId, childId } : null }),
+    [seatId, childId],
+  );
   return useMemo<CampusSceneState>(
     () => ({
       snapshot,
-      selection: { seatId, objectId: null, subagent: seatId && childId ? { parentSeatId: seatId, childId } : null },
+      ledgers,
+      selection,
       activityHints,
     }),
-    [snapshot, seatId, childId, activityHints],
+    [snapshot, ledgers, selection, activityHints],
   );
 }

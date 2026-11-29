@@ -65,7 +65,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
       </div>
       {nativeTeam ? <p role="note" className="text-[12px] text-ink-muted">{t("whiteboard.nativeBanner.readOnly")}</p> : null}
       {composing && !nativeTeam ? <NewQuestForm projectId={pod.id} onDone={() => setComposing(false)} /> : null}
-      <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto pe-1">
+      <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
         {tasks.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-ink-muted">{t("whiteboard.quests.empty")}</p>
         ) : (

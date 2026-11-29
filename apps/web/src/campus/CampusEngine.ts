@@ -26,6 +26,7 @@ import {
   seatPlacementFor,
   validatePlacement,
 } from "./furnitureGeometry";
+import { DEFAULT_HOVER_TIP_DELAY_MS, HoverCardController, clampHoverTipDelayMs } from "./hoverTiming";
 import { InputRouter } from "./InputRouter";
 import {
   DEFAULT_ISO,
@@ -88,6 +89,7 @@ export interface CampusEngineOptions {
   callbacks?: CampusActionCallbacks;
   lightingMood?: LightingMood;
   reduceMotion?: boolean;
+  hoverTipDelayMs?: number;
 }
 
 interface EngineLayers {
@@ -111,10 +113,15 @@ const CAMERA_NOTIFY_INTERVAL_S = 0.1;
 const MINIMAP_NOTIFY_INTERVAL_S = 0.25;
 const HIDDEN_ANCHOR: Readonly<OverlayAnchor> = Object.freeze({ x: 0, y: 0, visible: false, angleRad: 0, maxWidth: 0, tailOffsetX: 0 });
 /**
- * A released Project Carpet hover lingers this long, so the pointer can cross from the carpet onto
+ * A released Project Carpet hover lingers this long (ms), so the pointer can cross from the carpet onto
  * its floating DOM tag (which fires the canvas `pointerleave` first) without dismissing the tag.
  */
-const POD_HOVER_GRACE_S = 0.32;
+const POD_HOVER_GRACE_MS = 320;
+/** Short hover grace (ms) while crossing between a Pixi character rig and its expanded DOM stats card. */
+const SEAT_HOVER_GRACE_MS = 250;
+/** Max CSS width and viewport gutter for expanded character hover cards. */
+const NAMEPLATE_CARD_MAX_W = 264;
+const NAMEPLATE_GUTTER_PX = 8;
 /** Gap between a Project Carpet's front corner and its floating tag (CSS px). */
 const PROJECT_TAG_GAP_PX = 6;
 /** Edge gutter kept between floating project tags and visible canvas / HUD bounds (CSS px). */
@@ -180,7 +187,16 @@ export class CampusEngine {
   private rugHoverPodId: ProjectId | null = null;
   private tagHoverPodId: ProjectId | null = null;
   private hoveredPodId: ProjectId | null = null;
-  private podHoverReleaseS = 0;
+  private readonly podHover = new HoverCardController<ProjectId>();
+  /** Character hover/focus sources: Pixi character rig, DOM nameplate pointer hover, and keyboard focus. */
+  private rigHoverSeatId: SeatId | null = null;
+  private plateHoverSeatId: SeatId | null = null;
+  private focusSeatId: SeatId | null = null;
+  private hoveredSeatId: SeatId | null = null;
+  private readonly seatHover = new HoverCardController<SeatId>();
+  private hoverTipDelayMs: number;
+  private hoveredPlateSize: { width: number; height: number } = { width: NAMEPLATE_CARD_MAX_W, height: 152 };
+  private hoveredPlateMeasuredFor: SeatId | null = null;
   private hoveredTagCandidateIdx: number | null = null;
   /** Screen-space box (canvas-local CSS px) of the currently visible project tag, for hover corridor tracking. */
   private activeProjectTagRect: { x0: number; y0: number; x1: number; y1: number } | null = null;
@@ -201,6 +217,7 @@ export class CampusEngine {
     this.callbacks = options.callbacks ?? {};
     this.mood = options.lightingMood ?? "morning";
     this.reduceMotion = options.reduceMotion ?? false;
+    this.hoverTipDelayMs = clampHoverTipDelayMs(options.hoverTipDelayMs ?? DEFAULT_HOVER_TIP_DELAY_MS);
     this.palette = resolveCampusPalette();
     this.loader = new AssetPackLoader(this.palette);
   }
@@ -367,7 +384,18 @@ export class CampusEngine {
   }
 
   setSceneState(state: CampusSceneState): void {
+    const prev = this.scene;
     this.scene = state;
+    const sameSelection =
+      state.selection.seatId === prev.selection.seatId &&
+      state.selection.objectId === prev.selection.objectId &&
+      state.selection.subagent?.parentSeatId === prev.selection.subagent?.parentSeatId &&
+      state.selection.subagent?.childId === prev.selection.subagent?.childId;
+    if (this.layers && state.snapshot === prev.snapshot && sameSelection) {
+      // Ledger or activity-hint-only updates never change tiles, furniture, or rigs.
+      this.refreshOverlayItems();
+      return;
+    }
     this.applyScene();
   }
 
@@ -382,6 +410,22 @@ export class CampusEngine {
     this.applyReduceMotion();
   }
 
+  /** Configure mouse hover delay (ms, clamped 0..1000) before Character & Project Carpet stats cards open. */
+  setHoverTipDelayMs(ms: number): void {
+    const next = clampHoverTipDelayMs(ms);
+    if (next === this.hoverTipDelayMs) return;
+    this.hoverTipDelayMs = next;
+    const nowMs = CampusEngine.monotonicNowMs();
+    const seatAfter = this.seatHover.updateDelay(next, this.plateHoverSeatId ?? this.rigHoverSeatId, nowMs);
+    if (seatAfter !== this.hoveredSeatId) this.applyHoveredSeat(seatAfter);
+    const podAfter = this.podHover.updateDelay(next, this.tagHoverPodId ?? this.rugHoverPodId, nowMs);
+    if (podAfter !== this.hoveredPodId) this.applyHoveredPod(podAfter);
+  }
+
+  private isHoverBlocked(): boolean {
+    return this.build.enabled || this.dragSource !== null || this.objectDragId !== null || this.dragCompat !== null;
+  }
+
   setBuildMode(state: BuildModeState): void {
     this.build = state;
     if (!state.enabled) this.localDraft = null;
@@ -391,17 +435,23 @@ export class CampusEngine {
     this.refreshBuildPreview();
   }
 
-  /** Clear all canvas & floating-tag hover state (used on camera moves, modal open, drag start, blur). */
+  /** Clear all canvas & floating-tag hover state (used on camera moves, modal open, drag start, pointerdown, blur). */
   clearHoverState(): void {
     const hadHover =
       this.hoverSignature !== "" ||
       this.hoveredPodId !== null ||
       this.rugHoverPodId !== null ||
       this.tagHoverPodId !== null ||
-      this.podHoverReleaseS > 0;
+      this.podHover.hasWork ||
+      this.hoveredSeatId !== null ||
+      this.rigHoverSeatId !== null ||
+      this.plateHoverSeatId !== null ||
+      this.focusSeatId !== null ||
+      this.seatHover.hasWork;
     this.hoverSignature = "";
     this.layers?.furniture.setHover(null);
     this.clearPodHover();
+    this.clearSeatHover();
     const canvas = this.app?.canvas;
     if (canvas && !(this.build.enabled && this.activeDraft())) canvas.style.cursor = "grab";
     if (hadHover) this.callbacks.onHoverChange?.(null);
@@ -444,8 +494,34 @@ export class CampusEngine {
 
   /** The floating Project Carpet tag reports pointer enter / leave so crossing onto it keeps it open. */
   setProjectTagHover(projectId: ProjectId | null): void {
-    this.tagHoverPodId = this.build.enabled ? null : projectId;
+    this.tagHoverPodId = this.isHoverBlocked() ? null : projectId;
     this.syncPodHover();
+  }
+
+  /** Character nameplate reports mouse pointer enter / leave independently of keyboard focus. */
+  setNameplateHover(seatId: SeatId | null): void {
+    this.plateHoverSeatId = this.isHoverBlocked() ? null : seatId;
+    if (this.plateHoverSeatId !== null) this.clearPodHover();
+    this.syncSeatHover();
+  }
+
+  /** Character nameplate reports keyboard focus / blur independently of mouse pointer hover. */
+  setNameplateFocus(seatId: SeatId | null): void {
+    this.focusSeatId = this.isHoverBlocked() ? null : seatId;
+    if (this.focusSeatId !== null) this.clearPodHover();
+    this.syncSeatHover();
+  }
+
+  /** Track the rendered CSS dimensions of the expanded character stats card for clean viewport clamping. */
+  setHoveredNameplateSize(seatId: SeatId, width: number, height: number): void {
+    if (seatId !== this.hoveredSeatId || !(width > 0 && height > 0)) return;
+    const changed =
+      this.hoveredPlateMeasuredFor !== seatId ||
+      Math.abs(width - this.hoveredPlateSize.width) >= 0.5 ||
+      Math.abs(height - this.hoveredPlateSize.height) >= 0.5;
+    this.hoveredPlateSize = { width, height };
+    this.hoveredPlateMeasuredFor = seatId;
+    if (changed && this.status === "ready") this.pushOverlayFrame();
   }
 
   /** Width of a right-side drawer covering the canvas (auto-pan + edge-arrow clamp). */
@@ -608,6 +684,7 @@ export class CampusEngine {
 
   /** HTML5 drag-over: highlight compatible stations for a dock drag without a ghost. */
   previewExternalDrop(clientX: number, clientY: number): CampusDropTarget {
+    this.clearHoverState();
     if (!this.dragCompat) {
       this.dragCompat = this.computeCompatibility(null);
       this.layers?.furniture.setDragCompatibility(this.dragCompat);
@@ -618,6 +695,7 @@ export class CampusEngine {
 
   /** HTML5 drop: resolve the target and report it. */
   dropExternalPayload(payload: ExternalDragPayload, clientX: number, clientY: number): void {
+    this.clearHoverState();
     this.dragCompat = this.computeCompatibility(payload.seatId ? this.index.seatsById.get(payload.seatId) ?? null : null);
     const local = this.clientToLocal(clientX, clientY);
     const target = this.dropTargetAt(local.x, local.y);
@@ -760,6 +838,7 @@ export class CampusEngine {
     layers.furniture.setSelectedObject(this.scene.selection.objectId);
     this.camera.setWorldBounds(this.worldBounds());
     if (this.hoveredPodId !== null && !this.podLayouts.some((pod) => pod.projectId === this.hoveredPodId)) this.clearPodHover();
+    if (this.hoveredSeatId !== null && !this.index.seatsById.has(this.hoveredSeatId)) this.clearSeatHover();
     this.refreshOverlayItems();
     this.refreshBuildPreview();
     this.minimapDirty = true;
@@ -775,33 +854,117 @@ export class CampusEngine {
   }
 
   private refreshOverlayItems(): void {
-    this.overlay.setItems(buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId));
+    this.overlay.setItems(
+      buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId, this.hoveredSeatId),
+    );
+  }
+
+  // ── Character nameplate hover ─────────────────────────────────────────────
+
+  private static monotonicNowMs(): number {
+    return typeof performance !== "undefined" ? performance.now() : Date.now();
+  }
+
+  /** Minimum vertical height required before expanding a character stats card. */
+  private minSeatCardHeight(): number {
+    return Math.max(130, Math.ceil(this.hoveredPlateSize.height));
+  }
+
+  /** Open after `hoverTipDelayMs` on mouse hover (0ms on keyboard focus); release after monotonic `SEAT_HOVER_GRACE_MS`. */
+  private syncSeatHover(): void {
+    const hoverTarget = this.plateHoverSeatId ?? this.rigHoverSeatId;
+    const focusTarget = this.focusSeatId;
+    if ((hoverTarget !== null || focusTarget !== null) && this.availableSeatCardHeight() < this.minSeatCardHeight()) {
+      this.applyHoveredSeat(this.seatHover.clear());
+      return;
+    }
+    const next = this.seatHover.sync(
+      hoverTarget,
+      focusTarget,
+      this.hoverTipDelayMs,
+      SEAT_HOVER_GRACE_MS,
+      CampusEngine.monotonicNowMs(),
+    );
+    this.applyHoveredSeat(next);
+  }
+
+  private availableSeatCardHeight(): number {
+    const cam = this.camera.transform;
+    const { rects: obstacles, hasModalScrim } = this.readHudObstacles();
+    if (hasModalScrim) return 0;
+    let topSafe = 56;
+    let bottomSafe = cam.viewportHeight - 88;
+    for (const box of obstacles) {
+      if (box.y1 >= cam.viewportHeight - 24 && box.y0 > 24) {
+        bottomSafe = Math.min(bottomSafe, Math.floor(box.y0 - 4));
+      } else if (box.y0 <= 24 && box.y1 < cam.viewportHeight * 0.45) {
+        topSafe = Math.max(topSafe, Math.ceil(box.y1 + 4));
+      }
+    }
+    return Math.max(0, Math.min(cam.viewportHeight - NAMEPLATE_GUTTER_PX, bottomSafe) - topSafe);
+  }
+
+  private tickSeatHover(): void {
+    if (
+      (this.hoveredSeatId !== null || this.seatHover.pendingId !== null) &&
+      (this.readHudObstacles().hasModalScrim || this.availableSeatCardHeight() < this.minSeatCardHeight())
+    ) {
+      this.clearSeatHover();
+      return;
+    }
+    if (!this.seatHover.hasWork) return;
+    const next = this.seatHover.tick(
+      this.plateHoverSeatId ?? this.rigHoverSeatId,
+      this.focusSeatId,
+      CampusEngine.monotonicNowMs(),
+    );
+    this.applyHoveredSeat(next);
+  }
+
+  private clearSeatHover(): void {
+    this.rigHoverSeatId = null;
+    this.plateHoverSeatId = null;
+    this.focusSeatId = null;
+    this.applyHoveredSeat(this.seatHover.clear());
+  }
+
+  private applyHoveredSeat(seatId: SeatId | null): void {
+    if (seatId === this.hoveredSeatId) return;
+    this.hoveredSeatId = seatId;
+    this.hoveredPlateMeasuredFor = null;
+    if (seatId !== null) this.clearPodHover();
+    this.refreshOverlayItems();
   }
 
   // ── Project Carpet hover ──────────────────────────────────────────────────
 
-  /** Show the hovered carpet at once; a release only lands after `POD_HOVER_GRACE_S` (see `tickPodHover`). */
+  /** Open after `hoverTipDelayMs` on carpet hover; release only lands after `POD_HOVER_GRACE_MS` (see `tickPodHover`). */
   private syncPodHover(): void {
-    const wanted = this.tagHoverPodId ?? this.rugHoverPodId;
-    if (wanted !== null) {
-      this.podHoverReleaseS = 0;
-      this.applyHoveredPod(wanted);
-    } else if (this.hoveredPodId !== null && this.podHoverReleaseS <= 0) {
-      this.podHoverReleaseS = POD_HOVER_GRACE_S;
-    }
+    const hoverTarget = this.tagHoverPodId ?? this.rugHoverPodId;
+    const next = this.podHover.sync(
+      hoverTarget,
+      null,
+      this.hoverTipDelayMs,
+      POD_HOVER_GRACE_MS,
+      CampusEngine.monotonicNowMs(),
+    );
+    this.applyHoveredPod(next);
   }
 
-  private tickPodHover(dt: number): void {
-    if (this.podHoverReleaseS <= 0) return;
-    this.podHoverReleaseS -= dt;
-    if (this.podHoverReleaseS <= 0) this.applyHoveredPod(this.tagHoverPodId ?? this.rugHoverPodId);
+  private tickPodHover(): void {
+    if (!this.podHover.hasWork) return;
+    const next = this.podHover.tick(
+      this.tagHoverPodId ?? this.rugHoverPodId,
+      null,
+      CampusEngine.monotonicNowMs(),
+    );
+    this.applyHoveredPod(next);
   }
 
   private clearPodHover(): void {
     this.rugHoverPodId = null;
     this.tagHoverPodId = null;
-    this.podHoverReleaseS = 0;
-    this.applyHoveredPod(null);
+    this.applyHoveredPod(this.podHover.clear());
   }
 
   private applyHoveredPod(projectId: ProjectId | null): void {
@@ -821,8 +984,8 @@ export class CampusEngine {
     if (this.hoveredPodId === null || this.rugHoverPodId !== null || this.tagHoverPodId !== null) return;
     const p = this.lastPointer;
     const inside = p !== null && this.isPointerInTagCorridor(p.x, p.y, this.hoveredPodId);
-    if (!inside && this.podHoverReleaseS <= 0) {
-      this.podHoverReleaseS = POD_HOVER_GRACE_S;
+    if (!inside) {
+      this.podHover.armRelease(POD_HOVER_GRACE_MS, CampusEngine.monotonicNowMs());
     }
   }
 
@@ -903,7 +1066,7 @@ export class CampusEngine {
     else if (origin.y > tagRect.y1) edges.push([tagRect.x0, tagRect.y1, tagRect.x1, tagRect.y1]);
     if (origin.x < tagRect.x0) edges.push([tagRect.x0, tagRect.y0, tagRect.x0, tagRect.y1]);
     else if (origin.x > tagRect.x1) edges.push([tagRect.x1, tagRect.y0, tagRect.x1, tagRect.y1]);
-    if (edges.length === 0) return true;
+    if (edges.length === 0) return false;
     const padSq = PROJECT_TAG_CORRIDOR_PAD_PX * PROJECT_TAG_CORRIDOR_PAD_PX;
     for (const [ax, ay, bx, by] of edges) {
       if (
@@ -932,16 +1095,16 @@ export class CampusEngine {
       hideTag();
       return;
     }
-    const { rects: obstacles, hasModalScrim } = this.readHudObstacles();
-    if (hasModalScrim) {
-      hideTag();
-      return;
-    }
     const visibleWidth = Math.max(0, viewport.width - this.rightInsetPx);
     const usableWidth = Math.max(0, visibleWidth - PROJECT_TAG_GUTTER_PX * 2);
     const maxTagW = Math.round(Math.min(276, usableWidth));
+    const { rects: obstacles, hasModalScrim } = this.readHudObstacles();
+    if (hasModalScrim) {
+      hideTag(maxTagW > 0 ? maxTagW : 0);
+      return;
+    }
     if (usableWidth < 180 || maxTagW <= 0) {
-      hideTag();
+      hideTag(maxTagW > 0 ? maxTagW : 0);
       return;
     }
     // Wait until ResizeObserver reports the real height at this exact width so a widen/narrow never paints over obstacles.
@@ -1091,7 +1254,18 @@ export class CampusEngine {
       screenToWorld: (x, y) => this.camera.screenToWorld(x, y),
     });
     layers.lighting.update(dt, this.reduceMotion);
-    this.tickPodHover(dt);
+    // Revalidate stationary rig hover if a character moved out from under the pointer.
+    if (layers.characters.movedLastFrame && this.rigHoverSeatId !== null && this.lastPointer !== null) {
+      const hit = this.hitTestScreen(this.lastPointer.x, this.lastPointer.y);
+      if (hit?.kind !== "seat" || hit.seatId !== this.rigHoverSeatId) {
+        this.hoverSignature = hit ? JSON.stringify(hit) : "";
+        this.layers?.furniture.setHover(hit);
+        this.rigHoverSeatId = hit?.kind === "seat" ? hit.seatId : null;
+        this.syncSeatHover();
+      }
+    }
+    this.tickPodHover();
+    this.tickSeatHover();
     this.pushOverlayFrame();
 
     this.cameraNotifyTimer += dt;
@@ -1164,9 +1338,63 @@ export class CampusEngine {
       }
       const anchor = layers.characters.getSeatAnchor(item.seatId);
       switch (item.kind) {
-        case "nameplate":
-          place(item.key, anchor?.feet ?? null, 0, 10);
+        case "nameplate": {
+          if (!item.hovered) {
+            place(item.key, anchor?.feet ?? null, 0, 10);
+            break;
+          }
+          const world = anchor?.feet ?? null;
+          const { rects: obstacles, hasModalScrim } = this.readHudObstacles();
+          const visibleWidth = Math.max(0, viewportWidth - this.rightInsetPx);
+          const usableWidth = Math.max(0, visibleWidth - NAMEPLATE_GUTTER_PX * 2);
+          if (hasModalScrim || !world || usableWidth < 160) {
+            this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+            break;
+          }
+          const p = worldToScreen(world.x, world.y, cam);
+          const occludedByDrawer = this.rightInsetPx > 0 && p.x > visibleWidth;
+          if (occludedByDrawer || !isPointInViewport({ x: p.x, y: p.y }, { width: visibleWidth, height: viewportHeight }, 72)) {
+            this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+            break;
+          }
+          const maxCardW = Math.round(Math.min(NAMEPLATE_CARD_MAX_W, usableWidth));
+          const measured = this.hoveredPlateMeasuredFor === item.seatId;
+          const cardW = measured ? Math.min(maxCardW, Math.max(180, this.hoveredPlateSize.width)) : maxCardW;
+          const cardH = measured ? Math.max(88, this.hoveredPlateSize.height) : 164;
+          const halfW = cardW / 2;
+          const minX = halfW + NAMEPLATE_GUTTER_PX;
+          const maxX = Math.max(minX, visibleWidth - halfW - NAMEPLATE_GUTTER_PX);
+          const clampedX = Math.min(maxX, Math.max(minX, p.x));
+          // Compute unobstructed top/bottom safe margins from HUD bars & tablet bottom sheets (never inflate over bottom sheets).
+          let topSafe = 56;
+          let bottomSafe = viewportHeight - 88;
+          for (const box of obstacles) {
+            const overlapsX = clampedX + halfW >= box.x0 && clampedX - halfW <= box.x1;
+            if (!overlapsX) continue;
+            if (box.y1 >= viewportHeight - 24 && box.y0 > 24) {
+              bottomSafe = Math.min(bottomSafe, Math.floor(box.y0 - 4));
+            } else if (box.y0 <= 24 && box.y1 < viewportHeight * 0.45) {
+              topSafe = Math.max(topSafe, Math.ceil(box.y1 + 4));
+            }
+          }
+          bottomSafe = Math.min(viewportHeight - NAMEPLATE_GUTTER_PX, bottomSafe);
+          if (bottomSafe - topSafe < cardH) {
+            // Unobstructed band is too short for the expanded card (e.g. tall tablet bottom sheet): hide anchor cleanly.
+            this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+            break;
+          }
+          const belowY = p.y + 10;
+          const headScreenY = anchor ? worldToScreen(anchor.headTop.x, anchor.headTop.y, cam).y : p.y - 64;
+          const aboveY = headScreenY - 10 - cardH;
+          let clampedY = belowY;
+          if (belowY + cardH > bottomSafe && aboveY >= topSafe) {
+            clampedY = aboveY;
+          } else {
+            clampedY = Math.max(topSafe, Math.min(bottomSafe - cardH, belowY));
+          }
+          this.writeAnchor(item.key, clampedX, clampedY, true, 0, maxCardW, 0);
           break;
+        }
         case "bubble": {
           const world = anchor?.headTop ?? null;
           const visibleWidth = Math.max(0, viewportWidth - this.rightInsetPx);
@@ -1241,6 +1469,7 @@ export class CampusEngine {
       hitTest: (sx, sy) => this.hitTestScreen(sx, sy),
       isBuildPlacing: () => this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
       reduceMotion: () => this.reduceMotion,
+      onPointerDown: () => this.clearHoverState(),
       onHover: (sx, sy, hit) => this.handleHover(sx, sy, hit),
       onClick: (hit, sx, sy) => this.handleClick(hit, sx, sy),
       onDragStart: (hit, sx, sy) => this.handleDragStart(hit, sx, sy),
@@ -1266,36 +1495,51 @@ export class CampusEngine {
       canvas.style.cursor = this.build.enabled && this.activeDraft() ? "crosshair" : interactive ? "pointer" : "grab";
     }
     if (signature === this.hoverSignature) {
-      if (!this.build.enabled && hit?.kind === "pod_rug" && sx >= 0) {
+      if (!this.isHoverBlocked() && hit?.kind === "seat") {
+        this.seatHover.keepOpen();
+      }
+      if (!this.isHoverBlocked() && hit?.kind === "pod_rug" && sx >= 0) {
         this.lastRugHoverScreen = { x: sx, y: sy };
       }
       // Keep carpet hover alive while crossing open floor along the corridor to an apron tag.
-      if (!this.build.enabled && this.hoveredPodId !== null && (hit === null || hit.kind === "tile")) {
+      if (!this.isHoverBlocked() && this.hoveredPodId !== null && (hit === null || hit.kind === "tile")) {
         if (sx >= 0 && this.isPointerInTagCorridor(sx, sy, this.hoveredPodId)) {
-          this.podHoverReleaseS = 0;
-        } else if (this.rugHoverPodId === null && this.tagHoverPodId === null && this.podHoverReleaseS <= 0) {
-          this.podHoverReleaseS = POD_HOVER_GRACE_S;
+          this.podHover.keepOpen();
+        } else if (this.rugHoverPodId === null && this.tagHoverPodId === null) {
+          this.podHover.armRelease(POD_HOVER_GRACE_MS, CampusEngine.monotonicNowMs());
         }
       }
       return;
     }
     this.hoverSignature = signature;
     this.layers?.furniture.setHover(hit);
-    if (this.build.enabled) {
+    if (this.isHoverBlocked()) {
       this.clearPodHover();
-    } else if (hit?.kind === "pod_rug") {
-      this.rugHoverPodId = hit.projectId;
-      if (sx >= 0) this.lastRugHoverScreen = { x: sx, y: sy };
-      this.syncPodHover();
-    } else if (hit !== null && hit.kind !== "tile") {
-      // Moving onto a foreground character, station, or pod table dismisses the carpet tag immediately.
-      this.clearPodHover();
+      this.clearSeatHover();
     } else {
-      this.rugHoverPodId = null;
-      if (this.hoveredPodId !== null && sx >= 0 && this.isPointerInTagCorridor(sx, sy, this.hoveredPodId)) {
-        this.podHoverReleaseS = 0;
+      if (hit?.kind === "seat") {
+        this.rigHoverSeatId = hit.seatId;
+        this.syncSeatHover();
       } else {
-        this.syncPodHover();
+        this.rigHoverSeatId = null;
+        this.syncSeatHover();
+      }
+      if (hit?.kind === "pod_rug") {
+        if (this.plateHoverSeatId === null) {
+          this.rugHoverPodId = hit.projectId;
+          if (sx >= 0) this.lastRugHoverScreen = { x: sx, y: sy };
+          this.syncPodHover();
+        }
+      } else if (hit !== null && hit.kind !== "tile") {
+        // Moving onto a foreground character, station, or pod table dismisses the carpet tag immediately.
+        this.clearPodHover();
+      } else {
+        this.rugHoverPodId = null;
+        if (this.hoveredPodId !== null && sx >= 0 && this.isPointerInTagCorridor(sx, sy, this.hoveredPodId)) {
+          this.podHover.keepOpen();
+        } else {
+          this.syncPodHover();
+        }
       }
     }
     this.callbacks.onHoverChange?.(hit);
@@ -1407,6 +1651,8 @@ export class CampusEngine {
         else if (this.build.enabled && this.activeDraft()) {
           this.localDraft = null;
           this.callbacks.onBuildCancel?.();
+        } else if (this.hoveredSeatId !== null || this.hoveredPodId !== null || this.seatHover.hasWork || this.podHover.hasWork) {
+          this.clearHoverState();
         }
         return;
       }

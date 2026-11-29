@@ -69,6 +69,7 @@ export function InspectorDrawer(): ReactElement | null {
             seatRole={child ? "worker" : seat.seatRole}
             size={32}
             showCrown={false}
+            framed={false}
           />
         ) : undefined
       }

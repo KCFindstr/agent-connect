@@ -6,7 +6,7 @@ import type { ReactElement } from "react";
 import { useI18n } from "../../i18n";
 import { latestArtifactBranch } from "../../services";
 import { useActiveSeatCounts, useGuildStore, useSeat } from "../../stores";
-import { CollaborationModeChip, GuildBadge, PodShapeGlyph } from "../../ui";
+import { GuildBadge, PodShapeGlyph } from "../../ui";
 
 export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
   const { t } = useI18n();
@@ -24,7 +24,6 @@ export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
             {coordinator ? t("projectTalk.coordinator", { name: coordinator.displayName }) : t("projectTalk.noCoordinator")}
           </p>
         </div>
-        <CollaborationModeChip mode={pod.collaborationMode} size="sm" />
       </div>
       <dl className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1 text-[12.5px]">
         <dt className="flex items-center gap-1 font-bold text-ink-muted">

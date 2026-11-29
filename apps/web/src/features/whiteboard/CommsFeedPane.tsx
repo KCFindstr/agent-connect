@@ -35,7 +35,7 @@ function PostCard({ post, author, seatsById }: { post: WhiteboardPost; author: S
     >
       <span className="flex-none pt-0.5">
         {author ? (
-          <CharacterPortraitFrame family={author.canonicalModelFamily} name={author.displayName} seatRole={author.seatRole} size={34} showCrown={false} />
+          <CharacterPortraitFrame family={author.canonicalModelFamily} name={author.displayName} seatRole={author.seatRole} size={34} showCrown={false} framed={false} />
         ) : (
           <GuildAssetIcon name="shield" size={34} />
         )}
@@ -61,9 +61,9 @@ function PostCard({ post, author, seatsById }: { post: WhiteboardPost; author: S
         {post.mentionSeatIds.length > 0 ? (
           <ul aria-label={t("whiteboard.mentions")} className="flex flex-wrap gap-1">
             {post.mentionSeatIds.map((seatId) => (
-              <li key={seatId}>
-                <GuildBadge size="sm" tone="sky" variant="outline">
-                  @{seatsById.get(seatId)?.displayName ?? seatId}
+              <li key={seatId} className="max-w-full">
+                <GuildBadge size="sm" tone="sky" variant="outline" className="max-w-full">
+                  <span className="min-w-0 truncate">@{seatsById.get(seatId)?.displayName ?? seatId}</span>
                 </GuildBadge>
               </li>
             ))}
@@ -119,7 +119,7 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
           </div>
         </div>
       ) : null}
-      <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto pe-1">
+      <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
         {posts.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : t("whiteboard.empty")}</p>
         ) : (

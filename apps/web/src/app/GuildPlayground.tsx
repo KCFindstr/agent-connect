@@ -20,6 +20,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   const selectedChildId = useUiStore((state) => state.selectedChildId);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceMotionOverride = useUiStore((state) => state.reduceMotionOverride);
+  const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
   const buildDraft = useUiStore((state) => state.buildDraft);
   const rightInset = useCanvasRightInset(isDesktop);
@@ -40,6 +41,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
           buildMode={buildMode}
           mentionTarget={mentionTarget}
           rightInsetPx={rightInset}
+          hoverTipDelayMs={hoverTipDelayMs}
           callbacks={callbacks}
         />
       </div>

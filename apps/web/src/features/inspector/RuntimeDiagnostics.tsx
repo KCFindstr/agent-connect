@@ -6,7 +6,7 @@ import { useId, useState } from "react";
 
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
-import { quotaForSeat, sessionContextFor, useGuildStore } from "../../stores";
+import { liveSeats, liveSessionContextFor, quotaForSeat, useGuildStore } from "../../stores";
 import { GuildGaugeBar, cx } from "../../ui";
 import { humanizeId, useFormatters } from "../shared/format";
 
@@ -40,10 +40,11 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
   const [open, setOpen] = useState(false);
   const bodyId = useId();
   const ledgers = useGuildStore((state) => state.ledgers);
+  const snapshot = useGuildStore((state) => state.snapshot);
   const runtimeDetail = useGuildStore((state) => state.capabilities.runtimeDetail);
-  const quotaMatch = quotaForSeat(ledgers, seat);
+  const quotaMatch = quotaForSeat(ledgers, seat, liveSeats(snapshot));
   const quota = quotaMatch.kind === "matched" ? quotaMatch.record : null;
-  const context = sessionContextFor(ledgers, seat.seatId, runtime);
+  const context = liveSessionContextFor(ledgers, seat.seatId, runtime);
   const known = runtimeDetail === "full";
   const operation = runtime?.activeOperation ?? null;
   const lease = runtime?.writerLease ?? null;

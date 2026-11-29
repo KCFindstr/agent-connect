@@ -24,7 +24,7 @@ export interface GuildButtonProps extends ComponentPropsWithRef<"button"> {
   loading?: boolean;
   leadingIcon?: ReactNode;
   trailingIcon?: ReactNode;
-  /** Square/round icon button — supply `aria-label`. */
+  /** Square/round icon button: supply `aria-label`. */
   iconOnly?: boolean;
   block?: boolean;
 }
@@ -76,7 +76,7 @@ export function GuildButton({
       ) : (
         <>
           {loading ? spinner : leadingIcon ? <span className="pcr-btn-icon" aria-hidden="true">{leadingIcon}</span> : null}
-          {children}
+          {children != null && children !== false ? <span className="pcr-btn-label">{children}</span> : null}
           {trailingIcon ? <span className="pcr-btn-icon" aria-hidden="true">{trailingIcon}</span> : null}
         </>
       )}

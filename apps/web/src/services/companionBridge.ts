@@ -6,7 +6,7 @@
  *     is pinned to this page's own origin, and only when that origin is `https:`.
  *   · Every request is same-origin, refuses redirects (`redirect: "error"`), and re-asserts the final
  *     response origin, so a 3xx can never move credentials or approval data elsewhere.
- *   · The per-session `X-ACR-CSRF` token lives in module memory only — never `sessionStorage` or
+ *   · The per-session `X-ACR-CSRF` token lives in module memory only: never `sessionStorage` or
  *     `localStorage`. A reload therefore drops write authority until the device re-authenticates.
  *   · `401` clears that memory and notifies listeners so the UI returns to the lock screen.
  *
@@ -176,6 +176,18 @@ function serializeJsonStrict(body: unknown): string {
 /** One same-origin, redirect-refusing JSON request with ingress validation. */
 export async function companionRequest<T>(options: CompanionRequestOptions<T>): Promise<CompanionResponse<T>> {
   const origin = requirePinnedOrigin();
+  if (!options.path.startsWith("/") || options.path.startsWith("//") || options.path.startsWith("/\\")) {
+    throw new DaemonClientError("FORBIDDEN", "Companion request path must be origin-relative");
+  }
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(options.path, `${origin}/`);
+  } catch {
+    throw new DaemonClientError("FORBIDDEN", "Companion request path is malformed");
+  }
+  if (targetUrl.protocol !== "https:" || targetUrl.origin !== origin) {
+    throw new DaemonClientError("FORBIDDEN", "Companion request must stay on the pinned HTTPS origin");
+  }
   const needsCsrf = options.needsCsrf ?? options.method !== "GET";
   const headers: Record<string, string> = { Accept: "application/json" };
   const serializedBody = options.body === undefined ? undefined : serializeJsonStrict(options.body);
@@ -195,10 +207,12 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
   }
   let response: Response;
   try {
-    response = await fetch(`${origin}${options.path}`, {
+    // Use `mode: "cors"` after strict pre-send origin validation so Firefox does not send `Origin: null`
+    // under `mode: "same-origin"` + `referrerPolicy: "no-referrer"` on `POST` mutations.
+    response = await fetch(targetUrl.toString(), {
       method: options.method,
       headers,
-      mode: "same-origin",
+      mode: "cors",
       credentials: "same-origin",
       redirect: "error",
       cache: "no-store",

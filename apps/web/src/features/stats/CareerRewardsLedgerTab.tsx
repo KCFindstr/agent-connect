@@ -1,5 +1,5 @@
 /**
- * Ledger 4 — Model-family careers (4b, derived) as a trophy podium + leaderboard, and the immutable
+ * Ledger 4: Model-family careers (4b, derived) as a trophy podium + leaderboard, and the immutable
  * append-only `RewardEvent` history (4a), newest first.
  */
 import type { ModelCareerView, RewardEvent, SeatInstance } from "@acr/shared-types";
@@ -106,7 +106,7 @@ export function CareerRewardsLedgerTab(): ReactElement {
           {rest.map((career, index) => (
             <li key={career.canonicalModelFamily} className="flex items-center gap-2 rounded-2xl border-2 border-gold/40 bg-parchment-elevated px-3 py-1.5">
               <span className="pcr-display w-6 text-[13px] text-ink-muted">{index + 4}</span>
-              <CharacterPortraitFrame family={career.canonicalModelFamily} name={familyName(career.canonicalModelFamily)} size={28} showCrown={false} />
+              <CharacterPortraitFrame family={career.canonicalModelFamily} name={familyName(career.canonicalModelFamily)} size={28} showCrown={false} framed={false} />
               <span className="pcr-display min-w-0 flex-1 truncate text-[13px] text-ink">{familyName(career.canonicalModelFamily)}</span>
               <Stars rating={career.averageRating} />
               <span className="inline-flex items-center gap-1 font-extrabold text-ink">

@@ -13,7 +13,7 @@ import { useI18n } from "../../../i18n";
 import { useCompanionConfigStore } from "../../../stores";
 import { GuildBadge, GuildButton, GuildTextField, pushToast } from "../../../ui";
 import { SettingsSection } from "../SettingsSection";
-import { CompanionAdminBadge, CompanionAdminNote, useCompanionAdminMode } from "./adminMode";
+import { CompanionAdminBadge, useCompanionAdminMode } from "./adminMode";
 
 const MIN_LENGTH = 12;
 
@@ -74,7 +74,6 @@ export function PassphraseCard(): ReactElement {
         </span>
       }
     >
-      <CompanionAdminNote mode={mode} />
       <form className="grid gap-2 sm:grid-cols-2" autoComplete="off" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void submit())}>
         <GuildTextField
           type={revealed ? "text" : "password"}

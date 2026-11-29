@@ -1,4 +1,4 @@
-/** Ledger 2 — Usage & Cost: KPI stat tiles, activity sparkline, per-seat efficiency, de-duplicated samples. */
+/** Ledger 2 (Usage & Cost): KPI stat tiles, activity sparkline, per-seat efficiency, de-duplicated samples. */
 import type { ReactElement, ReactNode } from "react";
 import { useMemo } from "react";
 
@@ -32,6 +32,10 @@ export function UsageCostLedgerTab(): ReactElement {
   const totals = useMemo(() => usageTotals(samples), [samples]);
   const bySeat = useMemo(() => usageBySeat(samples), [samples]);
   const buckets = useMemo(() => activityBuckets(samples, now), [samples, now]);
+  const plottedTokens = useMemo(
+    () => buckets.reduce((sum, bucket) => sum + (Number.isFinite(bucket.tokens) && bucket.tokens > 0 ? bucket.tokens : 0), 0),
+    [buckets],
+  );
   const timeFormat = useMemo(() => new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }), [locale]);
   const rawCount = raw?.length ?? 0;
 
@@ -55,8 +59,9 @@ export function UsageCostLedgerTab(): ReactElement {
       <GuildPanel variant="vellum" padding="sm" flourishes={false} title={t("stats.usage.activity")} headingLevel={3}>
         <UsageSparkline
           buckets={buckets}
-          label={t("stats.usage.activityLabel", { tokens: compact(totals.input + totals.output) })}
+          label={t("stats.usage.activityLabel", { tokens: compact(plottedTokens) })}
           formatValue={(tokens) => t("stats.usage.tokens", { value: compact(tokens) })}
+          formatPeak={(tokens) => t("stats.usage.peak", { value: compact(tokens) })}
           formatTime={(epochMs) => timeFormat.format(epochMs)}
         />
       </GuildPanel>
