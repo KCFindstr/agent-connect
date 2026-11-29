@@ -412,9 +412,9 @@
     color: var(--tone-on);
     background: linear-gradient(180deg, var(--tone-hi), var(--tone) 58%, var(--tone-deep));
     box-shadow:
-      inset 0 2px 0 rgb(255 255 255 / 0.5),
-      0 2px 0 var(--tone-deep),
-      0 4px 8px -2px rgb(74 53 40 / 0.35);
+      inset 0 1.5px 0 rgb(255 255 255 / 0.5),
+      inset 0 -1.5px 0 color-mix(in srgb, var(--tone-deep) 75%, var(--color-ink)),
+      0 1px 2px rgb(74 53 40 / 0.16);
   }
   .pcr-tab[aria-selected="true"] .pcr-pod-name {
     color: inherit;
