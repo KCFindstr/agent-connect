@@ -6795,7 +6795,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                             "thread/start" | "thread/resume" => {
                                 // Emit 128 pre-bind quota frames (> 508 control events > 128-slot `control_tx`):
                                 // frame 0 sets `shared_bucket_r7` to 100% (exhausted), BEFORE `account/rateLimits/read`
-                                // later reports it recovered at 42% — proving `account/rateLimits/read` normalizes
+                                // later reports it recovered at 42%, proving `account/rateLimits/read` normalizes
                                 // strictly AFTER staged pre-bind frames (R7 P1 #3)!
                                 let pre_exhaust = serde_json::json!({
                                     "method": "account/rateLimits/updated",
@@ -7463,7 +7463,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                             "turn/start" => {
                                 // BEFORE replying to `turn/start`:
                                 // (a) Emit stale lead `turn/completed` (`turn-stale-prev`) AND child
-                                //     `turn/completed` (`turn-child-1`) — BOTH must be ignored by runtime_manager!
+                                //     `turn/completed` (`turn-child-1`); BOTH must be ignored by runtime_manager!
                                 // (b) Emit 150 streaming deltas (> 128) + the REAL `turn/completed` for
                                 //     `turn-r8-real` BEFORE the RPC response arrives, exercising the
                                 //     ProvisionalAckBuffer split delta vs control budget!
@@ -13401,6 +13401,617 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
         matching_dto.policy_revision,
         before_stale.policy_revision + 1
     );
+
+    daemon.graceful_shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Companion SPA security headers: `GET`/`HEAD` on `/` and SPA fallback routes (e.g. `/pocket/squad`),
+/// conditional `304 Not Modified` revalidation, direct `.HTML`/`.xhtml` documents, and HTML under
+/// `/assets/pack-default` all return the strict origin-scoped `Content-Security-Policy`
+/// (`connect-src 'self' wss://<allowed_origin_host[:port]>`), `X-Frame-Options: DENY`,
+/// `Cache-Control: private, no-cache`, `X-Content-Type-Options: nosniff`, and
+/// `Referrer-Policy: no-referrer`. Unmatched `/api/*` paths return JSON `404` (never SPA HTML),
+/// while valid API JSON and static JS assets remain intact with `nosniff` + `no-referrer`.
+#[tokio::test]
+async fn companion_spa_security_headers_and_csp() {
+    let dir = unique_temp_dir("companion-csp");
+    let web_dir = dir.join("web");
+    let web_assets = web_dir.join("assets");
+    let web_subdir = web_dir.join("sub");
+    let pack_assets = dir.join("pack-default");
+    std::fs::create_dir_all(&web_assets).unwrap();
+    std::fs::create_dir_all(&web_subdir).unwrap();
+    std::fs::create_dir_all(&pack_assets).unwrap();
+
+    let index_html = "<!doctype html><html><head><title>Companion</title></head><body><div id=\"root\"></div></body></html>";
+    let upper_html = "<!doctype html><html><body>upper</body></html>";
+    let hxt_html = "<!doctype html><html><body>hxt</body></html>";
+    let xhtml_doc = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body>xhtml</body></html>";
+    let sub_index_html = "<!doctype html><html><body>subdir-index</body></html>";
+    let pack_html = "<!doctype html><html><body>pack-doc</body></html>";
+    let js_body = "console.log('companion');";
+    let css_body = "body { color: #4A3528; }";
+    let wasm_stub = b"\x00asm\x01\x00\x00\x00";
+    let webp_stub = b"RIFF\x00\x00\x00\x00WEBPVP8 ";
+
+    std::fs::write(web_dir.join("index.html"), index_html).unwrap();
+    std::fs::write(web_dir.join("UPPER.HTML"), upper_html).unwrap();
+    std::fs::write(web_dir.join("page.hxt"), hxt_html).unwrap();
+    std::fs::write(web_dir.join("doc.xhtml"), xhtml_doc).unwrap();
+    std::fs::write(web_subdir.join("index.html"), sub_index_html).unwrap();
+    std::fs::write(web_assets.join("app.js"), js_body).unwrap();
+    std::fs::write(web_assets.join("app.css"), css_body).unwrap();
+    std::fs::write(web_assets.join("app.wasm"), wasm_stub).unwrap();
+    std::fs::write(pack_assets.join("preview.html"), pack_html).unwrap();
+    std::fs::write(pack_assets.join("sprite.webp"), webp_stub).unwrap();
+
+    // Reject CSP-injecting, wildcard-port, out-of-range-port, legacy numeric IPv4, malformed-IPv6,
+    // or non-HTTPS origins fail-closed BOTH in `companion_spa_csp_for_origin` AND `build_companion_router`.
+    for bad_origin in [
+        "https://evil.test;script-src *",
+        "http://insecure.test",
+        "https://example.test:*",
+        "https://example.test:65536",
+        "https://example.test:0",
+        "https://example.test:0443",
+        "https://example.test:",
+        "https://*.example.test",
+        "https://[::1",
+        "https://[not-ipv6]:8443",
+        "https://[::1]extra",
+        "https://999.999.999.999",
+        "https://0x7f000001",
+        "https://127.0.0.0x1",
+        "https://0177.0.0.1",
+        "https://127.1",
+        "https://2130706433",
+    ] {
+        assert!(
+            acr_daemon::companion::companion_spa_csp_for_origin(bad_origin).is_err(),
+            "malformed origin `{bad_origin}` must be rejected fail-closed"
+        );
+    }
+
+    // Verify `build_companion_router` also fails closed on invalid origins.
+    {
+        let mut bad_cfg = DaemonConfig::for_testing();
+        bad_cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+        bad_cfg.companion.allowed_origin = Some("https://example.test:*".into());
+        let bad_daemon = DaemonHandle::bootstrap(bad_cfg).await.unwrap();
+        assert!(build_companion_router(
+            bad_daemon.clone(),
+            bad_daemon.companion_auth().clone(),
+            bad_daemon.ws_registry().clone(),
+        )
+        .is_err());
+        bad_daemon.graceful_shutdown().await.unwrap();
+    }
+
+    // Valid IPv6 origins compress cleanly and use `'self'` alone for `connect-src`.
+    for ipv6_origin in [
+        "https://[0:0:0:0:0:0:0:1]:443",
+        "https://[2001:0DB8::0001]:8443",
+    ] {
+        let ipv6_csp = acr_daemon::companion::companion_spa_csp_for_origin(ipv6_origin).unwrap();
+        assert!(ipv6_csp.contains("connect-src 'self';"));
+        assert!(!ipv6_csp.contains("wss://["));
+        assert!(!ipv6_csp.contains(" wss:"));
+    }
+
+    // Canonicalization consistency: uppercase host + default `:443` normalize identically for
+    // both CSP (`wss://companion.guild.ts.net`) and exact-Origin auth (`https://companion.guild.ts.net`).
+    {
+        let mut canon_cfg = DaemonConfig::for_testing();
+        canon_cfg.static_web_dir = Some(web_dir.clone());
+        canon_cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+        canon_cfg.companion.allowed_origin = Some("https://COMPANION.Guild.ts.net:443".into());
+        let canon_daemon = DaemonHandle::bootstrap(canon_cfg).await.unwrap();
+        let canon_router = build_companion_router(
+            canon_daemon.clone(),
+            canon_daemon.companion_auth().clone(),
+            canon_daemon.ws_registry().clone(),
+        )
+        .unwrap();
+
+        let root_resp = canon_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        let root_csp = root_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(
+            root_csp.contains("connect-src 'self' wss://companion.guild.ts.net;"),
+            "default :443 and uppercase host must canonicalize in CSP, got: {root_csp}"
+        );
+
+        // Browser-canonical Origin `https://companion.guild.ts.net` passes Origin check
+        // (fails later on missing passphrase/challenge rather than Origin mismatch).
+        let enroll_canon = canon_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/enroll")
+                    .header(header::ORIGIN, "https://companion.guild.ts.net")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"passphrase":"bad","challengeId":"c","sixDigitCode":"000000","deviceLabel":"p"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let enroll_canon_body = axum::body::to_bytes(enroll_canon.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let enroll_canon_text = std::str::from_utf8(&enroll_canon_body).unwrap();
+        assert!(
+            !enroll_canon_text.contains("Origin mismatch"),
+            "browser-canonical Origin must match normalized allowed_origin, got: {enroll_canon_text}"
+        );
+
+        // Non-canonical raw Origin with `:443` / uppercase is rejected as Origin mismatch.
+        let enroll_raw = canon_router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/enroll")
+                    .header(header::ORIGIN, "https://COMPANION.Guild.ts.net:443")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"passphrase":"bad","challengeId":"c","sixDigitCode":"000000","deviceLabel":"p"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enroll_raw.status(), StatusCode::FORBIDDEN);
+        let enroll_raw_body = axum::body::to_bytes(enroll_raw.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&enroll_raw_body)
+            .unwrap()
+            .contains("Origin mismatch"));
+        canon_daemon.graceful_shutdown().await.unwrap();
+    }
+
+    let origin = "https://companion.guild.ts.net:8443";
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.data_dir = dir.clone();
+    cfg.static_web_dir = Some(web_dir);
+    cfg.static_assets_dir = Some(pack_assets);
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+    cfg.companion.allowed_origin = Some(origin.into());
+
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+
+    let expected_csp = acr_daemon::companion::companion_spa_csp_for_origin(origin).unwrap();
+    assert_eq!(
+        expected_csp,
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' wss://companion.guild.ts.net:8443; frame-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    assert!(expected_csp.contains("script-src 'self'"));
+    assert!(expected_csp.contains("connect-src 'self' wss://companion.guild.ts.net:8443"));
+    assert!(expected_csp.contains("frame-ancestors 'none'"));
+    assert!(expected_csp.contains("object-src 'none'"));
+    assert!(!expected_csp.contains("'unsafe-eval'"));
+    assert!(!expected_csp.contains(" ws:"));
+    assert!(!expected_csp.contains(" wss:;"));
+
+    let assert_document_headers = |headers: &axum::http::HeaderMap, label: &str| {
+        assert_eq!(
+            headers
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_csp.as_str()),
+            "{label} must return exact origin-scoped Companion CSP"
+        );
+        assert_eq!(
+            headers
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{label} must return X-Content-Type-Options: nosniff"
+        );
+        assert_eq!(
+            headers
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer"),
+            "{label} must return Referrer-Policy: no-referrer"
+        );
+        assert_eq!(
+            headers
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "{label} must return X-Frame-Options: DENY"
+        );
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache"),
+            "{label} must return Cache-Control: private, no-cache"
+        );
+    };
+
+    // 1. SPA root and fallback routes: GET, HEAD, and conditional If-Modified-Since 304 revalidation.
+    let mut index_last_modified = String::new();
+    for spa_uri in ["/", "/pocket/squad"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(spa_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {spa_uri}");
+        assert_document_headers(resp.headers(), &format!("GET {spa_uri}"));
+        let last_modified = resp
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .expect("ServeDir/ServeFile must emit Last-Modified")
+            .to_string();
+        if spa_uri == "/" {
+            index_last_modified = last_modified.clone();
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), index_html);
+
+        let head_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri(spa_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK, "HEAD {spa_uri}");
+        assert_document_headers(head_resp.headers(), &format!("HEAD {spa_uri}"));
+        let head_body = axum::body::to_bytes(head_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(head_body.is_empty(), "HEAD {spa_uri} must have empty body");
+
+        let reval_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(spa_uri)
+                    .header(header::IF_MODIFIED_SINCE, &last_modified)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reval_resp.status(),
+            StatusCode::NOT_MODIFIED,
+            "304 revalidation for {spa_uri}"
+        );
+        assert_document_headers(reval_resp.headers(), &format!("304 {spa_uri}"));
+    }
+
+    // 2. Direct & percent-encoded uppercase .HTML, .hxt, application/xhtml+xml, subdirectory
+    //    index, double-encoded non-API SPA route, and asset-mount HTML (200 + 304).
+    for (uri, expected_mime_prefix, expected_body) in [
+        ("/UPPER.HTML", "text/html", upper_html),
+        ("/%55PPER.HTML", "text/html", upper_html),
+        ("/page.hxt", "text/html", hxt_html),
+        ("/doc.xhtml", "application/xhtml+xml", xhtml_doc),
+        ("/sub/", "text/html", sub_index_html),
+        ("/%2561pi/missing", "text/html", index_html),
+        ("/assets/pack-default/preview.html", "text/html", pack_html),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            ct.starts_with(expected_mime_prefix),
+            "GET {uri} expected Content-Type starting with {expected_mime_prefix}, got {ct}"
+        );
+        assert_document_headers(resp.headers(), &format!("GET {uri}"));
+        let doc_last_modified = resp
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .expect("static document must emit Last-Modified")
+            .to_string();
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), expected_body);
+
+        let reval = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::IF_MODIFIED_SINCE, &doc_last_modified)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reval.status(), StatusCode::NOT_MODIFIED, "304 {uri}");
+        assert_document_headers(reval.headers(), &format!("304 {uri}"));
+    }
+
+    // 3. Static JS, CSS, WASM & WebP assets retain MIME + body with nosniff + no-referrer on
+    //    BOTH 200 and 304 and MUST NOT receive HTML document headers.
+    let mut asset_cases: Vec<(&str, &str, &[u8])> = vec![
+        ("/assets/app.js", "javascript", js_body.as_bytes()),
+        ("/assets/app.css", "text/css", css_body.as_bytes()),
+        ("/assets/app.wasm", "application/wasm", wasm_stub.as_slice()),
+        (
+            "/assets/pack-default/sprite.webp",
+            "image/webp",
+            webp_stub.as_slice(),
+        ),
+    ];
+    #[cfg(windows)]
+    asset_cases.push(("/assets%5capp.js", "javascript", js_body.as_bytes()));
+    for (asset_uri, expected_mime_substr, expected_bytes) in asset_cases {
+        let asset_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(asset_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK, "GET {asset_uri}");
+        let asset_ct = asset_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            asset_ct.contains(expected_mime_substr),
+            "expected Content-Type containing {expected_mime_substr} for {asset_uri}, got {asset_ct}"
+        );
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(asset_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_none());
+        assert!(asset_resp.headers().get(header::X_FRAME_OPTIONS).is_none());
+        assert!(asset_resp.headers().get(header::CACHE_CONTROL).is_none());
+        let asset_last_modified = asset_resp
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .expect("static asset must emit Last-Modified")
+            .to_string();
+        let asset_body = axum::body::to_bytes(asset_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(asset_body.as_ref(), expected_bytes);
+
+        let asset_reval = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(asset_uri)
+                    .header(header::IF_MODIFIED_SINCE, &asset_last_modified)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            asset_reval.status(),
+            StatusCode::NOT_MODIFIED,
+            "304 {asset_uri}"
+        );
+        assert_eq!(
+            asset_reval
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            asset_reval
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(
+            asset_reval
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none(),
+            "304 for static asset {asset_uri} must not attach document CSP"
+        );
+        assert!(
+            asset_reval.headers().get(header::X_FRAME_OPTIONS).is_none(),
+            "304 for static asset {asset_uri} must not attach X-Frame-Options"
+        );
+        assert!(
+            asset_reval.headers().get(header::CACHE_CONTROL).is_none(),
+            "304 for static asset {asset_uri} must not attach document Cache-Control"
+        );
+    }
+
+    // 4. Unmatched `/api`, dot-segment `/./api/*`, and percent-encoded `/%61pi/*` paths return
+    //    JSON 404 across all methods, even with real index `Last-Modified` in `If-Modified-Since`.
+    for (method, api_uri) in [
+        (Method::GET, "/api"),
+        (Method::GET, "/api/"),
+        (Method::GET, "/api/v1/health/"),
+        (Method::GET, "/api/nonexistent"),
+        (Method::GET, "/./api/missing"),
+        (Method::GET, "/././api/missing"),
+        (Method::GET, "/%2e/api/missing"),
+        (Method::GET, "//./api"),
+        (Method::GET, "/%2e/%61pi/missing"),
+        (Method::GET, "/%61pi/missing"),
+        (Method::GET, "/%61%70%69"),
+        (Method::GET, "/%41PI/missing"),
+        (Method::GET, "/%61pi%2fmissing"),
+        (Method::HEAD, "/api/nonexistent"),
+        (Method::HEAD, "/./api/missing"),
+        (Method::HEAD, "/%61pi/missing"),
+        (Method::POST, "/api/v1/nonexistent"),
+        (Method::PUT, "/%61pi/missing"),
+        (Method::DELETE, "/%61pi/missing"),
+        (Method::OPTIONS, "/%61pi/missing"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(api_uri)
+                    .header(header::IF_MODIFIED_SINCE, &index_last_modified)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{method} {api_uri} must return JSON 404 rather than SPA fallback"
+        );
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            ct.starts_with("application/json"),
+            "{method} {api_uri} must return application/json, got {ct}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_none());
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        if method == Method::HEAD {
+            assert!(body.is_empty(), "HEAD {api_uri} must have empty body");
+        } else {
+            let err_json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(err_json.get("code"), Some(&json!("NOT_FOUND")));
+        }
+    }
+
+    // 5. Valid API JSON endpoints remain intact with nosniff + no-referrer and no HTML CSP header.
+    let health_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    assert_eq!(
+        health_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        health_resp
+            .headers()
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert!(health_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .is_none());
+    let health_body = axum::body::to_bytes(health_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let health_json: Value = serde_json::from_slice(&health_body).unwrap();
+    assert_eq!(health_json.get("status"), Some(&json!("ok")));
 
     daemon.graceful_shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);

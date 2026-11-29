@@ -21,11 +21,14 @@ use acr_core::whiteboard::{WhiteboardPost, WhiteboardTask};
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, IF_MODIFIED_SINCE, LAST_MODIFIED,
+    ORIGIN, REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -39,6 +42,154 @@ use crate::state::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
 
 /// Maximum incoming WebSocket frame size accepted before closing (DoS guard, §10.2).
 pub const MAX_COMPANION_WS_FRAME_BYTES: usize = 16 * 1024;
+
+fn parse_strict_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    port_str.parse::<u16>().ok()
+}
+
+fn is_legacy_numeric_label(label: &str) -> bool {
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    // Reject WHATWG legacy numeric IPv4 spellings (decimal/octal/hex final labels such as
+    // `999.999.999.999`, `127.1`, `2130706433`, `0177.0.0.1`, `0x7f000001`, `127.0.0.0x1`).
+    !is_legacy_numeric_label(last_label)
+}
+
+/// Parses and normalizes an HTTPS origin into `(canonical_origin, spa_csp)`:
+/// - Lowercases DNS hostnames, compresses IPv6 literals per RFC 5952, and strips default `:443`
+///   so CSP and exact-Origin authorization share one browser-canonical representation.
+/// - Rejects non-HTTPS schemes, userinfo, paths/queries/fragments, wildcard/out-of-range ports,
+///   legacy numeric IPv4 spellings, and CSP metacharacters fail-closed.
+fn parse_canonical_https_origin(allowed_origin: &str) -> CoreResult<(String, String)> {
+    let invalid = || {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "Remote Companion requires an exact https://host[:port] allowed_origin",
+        )
+    };
+    let authority = allowed_origin
+        .strip_prefix("https://")
+        .ok_or_else(invalid)?;
+    if authority.is_empty()
+        || authority.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'@' | b'/' | b'?' | b'#' | b';' | b',' | b'\'' | b'"' | b'\\' | b'*'
+                )
+        })
+    {
+        return Err(invalid());
+    }
+
+    let (canonical_authority, is_ipv6) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6_lit, after)) = rest.split_once(']') else {
+            return Err(invalid());
+        };
+        if ipv6_lit.contains('%') {
+            return Err(invalid());
+        }
+        let ipv6 = ipv6_lit
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| invalid())?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return Err(invalid());
+            };
+            Some(parse_strict_port(port_str).ok_or_else(invalid)?)
+        };
+        let auth = match port {
+            Some(p) if p != 443 => format!("[{ipv6}]:{p}"),
+            _ => format!("[{ipv6}]"),
+        };
+        (auth, true)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(invalid());
+        }
+        let (host, port) = if let Some((h, port_str)) = authority.split_once(':') {
+            if port_str.contains(':') {
+                return Err(invalid());
+            }
+            let p = parse_strict_port(port_str).ok_or_else(invalid)?;
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+        let canonical_host = if let Ok(ipv4) = host.parse::<std::net::Ipv4Addr>() {
+            ipv4.to_string()
+        } else if is_valid_dns_hostname(host) {
+            host.to_ascii_lowercase()
+        } else {
+            return Err(invalid());
+        };
+        let auth = match port {
+            Some(p) if p != 443 => format!("{canonical_host}:{p}"),
+            _ => canonical_host,
+        };
+        (auth, false)
+    };
+
+    let canonical_origin = format!("https://{canonical_authority}");
+    let connect_src = if is_ipv6 {
+        "'self'".to_string()
+    } else {
+        format!("'self' wss://{canonical_authority}")
+    };
+    let csp = format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src {connect_src}; frame-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    Ok((canonical_origin, csp))
+}
+
+/// Builds the strict `Content-Security-Policy` for the standalone Remote Companion SPA document,
+/// aligned with the desktop Tauri CSP (`apps/desktop/src-tauri/tauri.conf.json`) while scoping
+/// `connect-src` to `'self'` plus the exact canonical `wss://<host[:port]>` origin derived from
+/// `allowed_origin` (never wildcard `ws:`/`wss:` or wildcard ports). For IPv6 origins,
+/// `connect-src` uses `'self'` alone because bracketed IPv6 literals are outside CSP host-source grammar.
+pub fn companion_spa_csp_for_origin(allowed_origin: &str) -> CoreResult<String> {
+    parse_canonical_https_origin(allowed_origin).map(|(_, csp)| csp)
+}
 
 /// Response body for `/api/v1/health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,8 +540,184 @@ struct CompanionState {
     daemon: DaemonHandle,
     auth: Arc<dyn CompanionAuthService>,
     allowed_origin: String,
+    spa_csp: HeaderValue,
     ws_registry: Arc<DeviceWsRegistry>,
     ws_conn_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// Extension attached to responses that represent an HTML/XHTML document or the SPA fallback
+/// shell (including conditional `304 Not Modified` revalidations classified directly from the
+/// serving path's resolved MIME with zero extra filesystem lookup).
+#[derive(Clone, Copy)]
+struct CompanionDocumentResponse;
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path_lossy(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_api_namespace_path(raw_path: &str) -> bool {
+    let matches_api = |p: &str| {
+        p.split(['/', '\\'])
+            .find(|seg| !seg.is_empty() && *seg != ".")
+            .is_some_and(|first_seg| first_seg.eq_ignore_ascii_case("api"))
+    };
+    matches_api(raw_path) || matches_api(&percent_decode_path_lossy(raw_path))
+}
+
+fn is_document_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mime| {
+            let mime = mime.trim();
+            mime.eq_ignore_ascii_case("text/html")
+                || mime.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+}
+
+fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%a, %d %b %Y %H:%M:%S GMT") {
+        return Some(dt.and_utc().timestamp());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%A, %d-%b-%y %H:%M:%S GMT") {
+        return Some(dt.and_utc().timestamp());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%a %b %e %H:%M:%S %Y") {
+        return Some(dt.and_utc().timestamp());
+    }
+    None
+}
+
+async fn mark_document_response_middleware(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    response.extensions_mut().insert(CompanionDocumentResponse);
+    response
+}
+
+async fn companion_static_conditional_middleware(mut req: Request, next: Next) -> Response {
+    let ims_secs = if matches!(*req.method(), Method::GET | Method::HEAD) {
+        req.headers()
+            .get(IF_MODIFIED_SINCE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_date_unix_secs)
+    } else {
+        None
+    };
+
+    if ims_secs.is_some() {
+        req.headers_mut().remove(IF_MODIFIED_SINCE);
+    }
+
+    let mut response = next.run(req).await;
+    let is_doc = is_document_content_type(response.headers())
+        || response
+            .extensions()
+            .get::<CompanionDocumentResponse>()
+            .is_some();
+    if is_doc {
+        response.extensions_mut().insert(CompanionDocumentResponse);
+    }
+
+    if let Some(ims) = ims_secs {
+        if matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT
+        ) {
+            let last_mod_secs = response
+                .headers()
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date_unix_secs);
+            if let Some(last_mod) = last_mod_secs {
+                if last_mod <= ims {
+                    let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
+                    if let Some(lm) = response.headers().get(LAST_MODIFIED).cloned() {
+                        not_mod.headers_mut().insert(LAST_MODIFIED, lm);
+                    }
+                    if is_doc {
+                        not_mod.extensions_mut().insert(CompanionDocumentResponse);
+                    }
+                    return not_mod;
+                }
+            }
+        }
+    }
+
+    response
+}
+
+async fn companion_security_headers_middleware(
+    State(state): State<CompanionState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(req).await;
+    let attach_document_headers = is_document_content_type(response.headers())
+        || response
+            .extensions()
+            .get::<CompanionDocumentResponse>()
+            .is_some();
+
+    let headers = response.headers_mut();
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if attach_document_headers {
+        headers.insert(CONTENT_SECURITY_POLICY, state.spa_csp.clone());
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    }
+    response
+}
+
+fn api_not_found_response(method: &Method) -> Response {
+    let mut resp = map_error_response(CoreError::rejected(
+        RejectionCode::NotFound,
+        "unknown Companion API route",
+    ))
+    .into_response();
+    if *method == Method::HEAD {
+        *resp.body_mut() = axum::body::Body::empty();
+    }
+    resp
+}
+
+async fn api_not_found_handler(method: Method) -> Response {
+    api_not_found_response(&method)
+}
+
+async fn spa_api_namespace_guard_middleware(req: Request, next: Next) -> Response {
+    if is_api_namespace_path(req.uri().path()) {
+        return api_not_found_response(req.method());
+    }
+    next.run(req).await
 }
 
 async fn companion_ingress_guard_middleware(
@@ -419,24 +746,19 @@ pub fn build_companion_router(
             "Remote Companion transport is disabled; refusing to build router",
         ));
     }
-    let allowed_origin = companion
-        .allowed_origin
-        .as_deref()
-        .filter(|o| {
-            o.starts_with("https://")
-                && !o.contains('@')
-                && !o.contains('?')
-                && !o.contains('#')
-                && !o["https://".len()..].contains('/')
-                && o.len() > "https://".len()
-        })
-        .ok_or_else(|| {
-            CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "Remote Companion requires an exact https://host[:port] allowed_origin",
-            )
-        })?
-        .to_string();
+    let raw_allowed_origin = companion.allowed_origin.as_deref().ok_or_else(|| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "Remote Companion requires an exact https://host[:port] allowed_origin",
+        )
+    })?;
+    let (allowed_origin, spa_csp_raw) = parse_canonical_https_origin(raw_allowed_origin)?;
+    let spa_csp = HeaderValue::from_str(&spa_csp_raw).map_err(|_| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "Remote Companion allowed_origin produced an invalid CSP header value",
+        )
+    })?;
 
     let static_web = daemon.config().static_web_dir.clone();
     let static_assets = daemon.config().static_assets_dir.clone();
@@ -445,6 +767,7 @@ pub fn build_companion_router(
         daemon,
         auth,
         allowed_origin,
+        spa_csp,
         ws_registry,
         ws_conn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_COMPANION_WS_CONNECTIONS)),
     };
@@ -498,15 +821,31 @@ pub fn build_companion_router(
         .route("/api/v1/ledgers", get(get_ledgers_handler))
         .route("/api/v1/settings", get(get_settings_handler))
         .route("/api/v1/devices", get(list_devices_handler))
-        .route("/api/v1/ws", get(ws_readonly_handler));
+        .route("/api/v1/ws", get(ws_readonly_handler))
+        // Reserve `/api` and unmatched `/api/*` paths to return JSON 404 rather than falling
+        // through to the SPA HTML fallback (which would bypass API 404 semantics and `304` CSP).
+        .route("/api", any(api_not_found_handler))
+        .route("/api/", any(api_not_found_handler))
+        .route("/api/{*rest}", any(api_not_found_handler));
 
     if let Some(assets_dir) = static_assets {
-        router = router.nest_service("/assets/pack-default", ServeDir::new(assets_dir));
+        let assets = Router::new()
+            .fallback_service(ServeDir::new(assets_dir))
+            .layer(middleware::from_fn(companion_static_conditional_middleware));
+        router = router.nest_service("/assets/pack-default", assets);
     }
     if let Some(web_dir) = static_web {
-        // SPA fallback serves `index.html` for client routes such as `/pair` (FE-P0-05).
+        // SPA fallback serves `index.html` for non-API client routes such as `/pair` (FE-P0-05).
+        // Mark the SPA fallback directly as a document, classify conditional `304`s from the
+        // serving path's resolved MIME, and block raw/encoded/dot-segment `/api` fallthrough.
         let index_html = web_dir.join("index.html");
-        let spa = ServeDir::new(web_dir).fallback(ServeFile::new(index_html));
+        let spa_index = Router::new()
+            .fallback_service(ServeFile::new(index_html))
+            .layer(middleware::from_fn(mark_document_response_middleware));
+        let spa = Router::new()
+            .fallback_service(ServeDir::new(web_dir).fallback(spa_index))
+            .layer(middleware::from_fn(companion_static_conditional_middleware))
+            .layer(middleware::from_fn(spa_api_namespace_guard_middleware));
         router = router.fallback_service(spa);
     }
 
@@ -514,6 +853,10 @@ pub fn build_companion_router(
         .layer(middleware::from_fn_with_state(
             state.clone(),
             companion_ingress_guard_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            companion_security_headers_middleware,
         ))
         .with_state(state);
 
