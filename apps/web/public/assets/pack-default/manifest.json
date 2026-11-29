@@ -9,14 +9,14 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 76,
-    "totalBytes": 2324422,
+    "totalWebpCount": 77,
+    "totalBytes": 2346610,
     "countsByCategory": {
       "characters": 38,
       "tiles": 5,
       "furniture": 24,
       "portraits": 3,
-      "icons": 6
+      "icons": 7
     }
   },
   "assets": {
@@ -620,6 +620,14 @@
         "height": 228,
         "bytes": 20140,
         "sha256": "39e95683afa1aaec"
+      },
+      {
+        "id": "icon_scone",
+        "file": "icons/icon_scone.webp",
+        "width": 254,
+        "height": 256,
+        "bytes": 22188,
+        "sha256": "3e545a74be071bba"
       },
       {
         "id": "icon_shield",

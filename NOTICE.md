@@ -16,7 +16,7 @@
 
 ---
 
-## Per-Asset Provenance Manifest (`assets/pack-default/` - 76 WebPs)
+## Per-Asset Provenance Manifest (`assets/pack-default/` - 77 WebPs)
 
 > Every visual asset shipped in `assets/pack-default/` (mirrored into `apps/web/public/assets/pack-default/` for Vite serving) is recorded below with dimensions, generator, reference inputs, SHA-256 digest, and clearance status.
 
@@ -96,6 +96,7 @@
 | `assets/pack-default/icons/icon_coin.webp` | UI Icon | 247x256 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `b0fee0e11b2ec3fa` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/icons/icon_crown.webp` | UI Icon | 256x233 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `bea68b8ae49d8616` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/icons/icon_quest.webp` | UI Icon | 256x228 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `39e95683afa1aaec` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/icons/icon_scone.webp` | UI Icon | 254x256 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `icon_snack.webp`, `icon_coin.webp`, `icon_crown.webp` | `3e545a74be071bba` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/icons/icon_shield.webp` | UI Icon | 235x256 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `4446d7937ace7443` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/icons/icon_snack.webp` | UI Icon | 195x256 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `26a684daf6df0e31` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 
@@ -104,5 +105,5 @@
 ## Pre-Release Verification Checklist
 
 - [ ] Confirm upstream written/explicit license compatibility for all derived character references.
-- [x] Verify every generated/imported asset file (76/76 WebPs) has a matching row in the provenance table above.
+- [x] Verify every generated/imported asset file (77/77 WebPs) has a matching row in the provenance table above.
 - [ ] Replace any unverified asset with independently cleared originals prior to public v1.0 distribution.
