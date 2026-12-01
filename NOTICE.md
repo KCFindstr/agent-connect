@@ -3,8 +3,8 @@
 ## Dual-License Boundary
 
 - **Source Code (`crates/`, `apps/`, `packages/`, `tools/`, `docs/`):** Licensed under the **MIT License** (see [`LICENSE`](./LICENSE)).
-- **Default Character, Furniture & Campus Art (`assets/pack-default/`):** Licensed under **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (`CC BY-NC-SA 4.0`)** unless an individual entry below specifies a more permissive license.
-- **Modular Asset Packs:** All visual assets load dynamically from open packs (`~/.agent-connect/packs/`), enabling clean replacement for custom themes or commercial distributions.
+- **Default & Bundled Theme Art Packs (`assets/pack-default/`, `assets/pack-modern/`, `assets/pack-cyberpunk/`):** Licensed under **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (`CC BY-NC-SA 4.0`)** unless an individual entry below specifies a more permissive license.
+- **Bundled Modular Asset Packs:** Visual assets are organized into self-contained bundled packs (`assets/pack-default/`, `assets/pack-modern/`, `assets/pack-cyberpunk/`, mirrored into `apps/web/public/assets/` for Vite serving), with per-file dimensions and 16-character SHA-256 digest prefixes recorded in each pack's `manifest.json`.
 
 ---
 
@@ -18,7 +18,7 @@
 
 ## Per-Asset Provenance Manifest (`assets/pack-default/` - 77 WebPs)
 
-> Every visual asset shipped in `assets/pack-default/` (mirrored into `apps/web/public/assets/pack-default/` for Vite serving) is recorded below with dimensions, generator, reference inputs, SHA-256 digest, and clearance status.
+> Every visual asset shipped in `assets/pack-default/` (mirrored into `apps/web/public/assets/pack-default/` for Vite serving) is recorded below with dimensions, generator, reference inputs, 16-character SHA-256 digest prefix, and clearance status.
 
 | Asset Path | Category | Dimensions | Generator / Author | Reference Inputs | SHA-256 (16-hex) | License | Clearance Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -102,8 +102,19 @@
 
 ---
 
+## Bundled Theme Scene Packs (`assets/pack-modern/` & `assets/pack-cyberpunk/`)
+
+> Each theme scene pack provides 29 theme-specific tiles and furniture WebPs (5 tiles + 24 furniture/prop sprites, mirrored into `apps/web/public/assets/<pack-id>/` for Vite serving) with per-file dimensions and 16-character SHA-256 digest prefixes tracked in its `manifest.json`. Shared character rigs, portraits, and UI icons resolve from `assets/pack-default/`.
+
+| Pack Path | Theme | Asset Count | Manifest | License | Clearance Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `assets/pack-modern/` | Modern Studio (`modern`, default) | 29 WebPs (5 tiles, 24 furniture) | `assets/pack-modern/manifest.json` | `CC BY-NC-SA 4.0` | Original generated studio pack |
+| `assets/pack-cyberpunk/` | Cyberpunk Loft (`cyberpunk`) | 29 WebPs (5 tiles, 24 furniture) | `assets/pack-cyberpunk/manifest.json` | `CC BY-NC-SA 4.0` | Original generated cyberpunk pack |
+
+---
+
 ## Pre-Release Verification Checklist
 
 - [ ] Confirm upstream written/explicit license compatibility for all derived character references.
-- [x] Verify every generated/imported asset file (77/77 WebPs) has a matching row in the provenance table above.
+- [x] Verify every generated/imported asset file (77/77 in `pack-default`, 29/29 in `pack-modern`, 29/29 in `pack-cyberpunk`) is tracked in this notice or its pack manifest.
 - [ ] Replace any unverified asset with independently cleared originals prior to public v1.0 distribution.
