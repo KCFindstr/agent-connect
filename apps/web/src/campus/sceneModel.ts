@@ -1,5 +1,5 @@
 /**
- * Pure snapshot → scene model derivation (no Pixi): indexing, default room synthesis, rig family
+ * Pure snapshot → scene model derivation (no renderer): indexing, default room synthesis, rig family
  * resolution, Project Pod layouts (rug region, Guild Table, cable chain) and seat homes.
  */
 import type {

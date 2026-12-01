@@ -1,35 +1,86 @@
 /**
- * Every on-campus character: Lead/Worker seats and their clickable mini-chibi subagents.
- * Owns locomotion (4-directional Front/Back-3/4 walking), station seating, drag pick-up, tether
- * dots, selection rings, off-screen freezing and hit-testing. Rig posing lives in `RigAnimator`.
+ * Every on-campus character in the 2.5D Guildhouse: Lead/Worker seats and their clickable mini-chibi
+ * subagents, as crisp camera-facing 2D cutout rigs (`RigAnimator`) standing strictly vertical at their
+ * true floor point `(pos.gx, 0, pos.gz)`, so the hardware depth buffer sorts them against desks,
+ * chairs and each other per pixel (no painter bias, none for subagents either).
+ * Owns locomotion (4-directional Front/Back-3/4 walking resolved against the fixed iso camera),
+ * station seating, drag pick-up + physical drop landing, contact shadows, tether dots, selection
+ * rings, off-screen freezing and screen-space hit-testing. Floor FX live in the decal pass.
+ *
+ * Drag landing: a held character hangs above the floor with its contact shadow marking the exact
+ * touch-down point. By default (`mode === "direct"`), releasing lands them directly at the drop
+ * point (station seat or walkable floor) with zero walk animation; when the dev-only `walkOnDrop`
+ * switch is enabled (`mode === "walk"`), they walk from their pre-drag spot to the drop target.
  */
 import type { DerivedAnimationState, ObjectId, SeatId, SubagentSummary } from "@acr/shared-types";
-import { Container, Graphics } from "pixi.js";
+import {
+  CircleGeometry,
+  type BufferGeometry,
+  Group,
+  Mesh,
+  type MeshBasicMaterial,
+  type Object3D,
+  PlaneGeometry,
+  type Raycaster,
+  RingGeometry,
+  Vector3,
+} from "three";
 
 import type { AssetPackLoader } from "./AssetPackLoader";
+import type { ScreenPoint } from "./CameraController";
 import { LEAD_WALK_SPEED_TILES, MAX_VISIBLE_SUBAGENTS, SUBAGENT_WALK_SPEED_TILES } from "./constants";
+import type { DragLanding } from "./dragLanding";
 import { crewSlotPoint, type SeatPlacement } from "./furnitureGeometry";
-import { depthKey, gridDeltaToScreen, gridToWorld, type IsoProjection } from "./IsoMath";
+import type { IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { RigAnimator } from "./RigAnimator";
 import { resolveRigFamily, seatAnimationState, type SceneIndex, type SeatHome } from "./sceneModel";
-import { expSmooth, shouldFreezeSprings } from "./SpringPhysics";
-import type { CampusHitResult, GridPoint, LayerOrderMap, RigManifest, Vec2, WorldRect } from "./types";
+import { clamp, expSmooth, shouldFreezeSprings } from "./SpringPhysics";
+import type { CampusHitResult, GridPoint, RigManifest, Vec3 } from "./types";
+import {
+  deterministicTieOffset,
+  disposeObject3D,
+  elevPxPerUnit,
+  floorMaterial,
+  FLOOR_ORDER,
+  ISO_AZIMUTH,
+  pxPerUnit,
+  ROOM_HEIGHTS,
+  viewRayShift,
+} from "./world3d";
 
 export interface CharacterLayerDeps {
   loader: AssetPackLoader;
   rigs: RigManifest;
   proj: IsoProjection;
   palette: CampusPalette;
-  layerOrder: LayerOrderMap;
   shadow: { color: number; alpha: number };
-  worldStage: Container;
-  shadowRoot: Container;
-  /** Top-most container for the character currently being dragged. */
-  dragRoot: Container;
+}
+
+export interface CharacterFrameContext {
+  dt: number;
+  reduceMotion: boolean;
+  project: (x: number, y: number, z: number) => ScreenPoint;
+  viewport: { width: number; height: number };
+}
+
+/** Drop-target preview ring under a held character. */
+export interface DropMarker {
+  point: GridPoint;
+  tone: "seat" | "floor" | "invalid";
 }
 
 type EntityKind = "lead" | "subagent" | "dock_ghost";
+
+interface Airborne {
+  /** Height of the feet above the floor (scene units). */
+  height: number;
+  /** Downward speed (units/s). */
+  velocity: number;
+  startHeight: number;
+  /** Floor point under the release position; the fall arcs from here onto `pos`. */
+  from: GridPoint;
+}
 
 interface CharacterEntity {
   key: string;
@@ -38,7 +89,7 @@ interface CharacterEntity {
   childId: string | null;
   family: string;
   rig: RigAnimator;
-  shadow: Graphics;
+  shadow: Mesh<PlaneGeometry, MeshBasicMaterial>;
   pos: GridPoint;
   target: GridPoint;
   placement: SeatPlacement | null;
@@ -47,11 +98,15 @@ interface CharacterEntity {
   sitBlend: number;
   offscreen: boolean;
   dragging: boolean;
-  dragWorld: Vec2;
+  /** Feet position while held (world, includes the hang height). */
+  dragPoint: Vec3;
+  /** Post-drop fall (null when grounded). */
+  air: Airborne | null;
+  /** Seconds left to stand still after touching down. */
+  settleT: number;
   slot: number;
-  feet: Vec2;
-  /** Geometry last drawn into `shadow` (skip identical redraws, P2-01). */
-  shadowKey: string;
+  /** World feet (includes sit lift and fall height). */
+  feet: Vec3;
 }
 
 interface PendingHome {
@@ -59,11 +114,12 @@ interface PendingHome {
   /** `seatObjectId` at drop time; the override clears once the snapshot moves past it. */
   baselineObjectId: ObjectId | null;
   expiresAtS: number | null;
+  mode: "direct" | "walk";
 }
 
 export interface CharacterAnchor {
-  feet: Vec2;
-  headTop: Vec2;
+  feet: Vec3;
+  headTop: Vec3;
 }
 
 export interface SubagentAnchor extends CharacterAnchor {
@@ -71,10 +127,26 @@ export interface SubagentAnchor extends CharacterAnchor {
   childId: string;
 }
 
+type FloorMesh = Mesh<BufferGeometry, MeshBasicMaterial>;
+
+interface Puff {
+  mesh: Mesh<RingGeometry, MeshBasicMaterial>;
+  age: number;
+}
+
 const DOCK_GHOST_KEY = "dock-ghost";
 const ORBIT_RADIUS = 0.85;
 const ORBIT_SPEED = 0.35;
 const STATION_PENDING_TIMEOUT_S = 8;
+/** Gravity for the post-drop fall (scene units/s²). */
+const DROP_GRAVITY = 22;
+/** Pause after touching down before walking on (s). */
+const LANDING_SETTLE_S = 0.45;
+/** Beyond this distance a re-homed character teleports instead of walking (tiles). */
+const TELEPORT_TILES = 24;
+const PUFF_LIFE_S = 0.45;
+/** The fixed iso camera's azimuth: walking directions resolve their 4-dir views against it. */
+const CAMERA_YAW = ISO_AZIMUTH;
 
 function subagentMood(child: SubagentSummary): DerivedAnimationState {
   if (child.pendingApprovalCount > 0) return "awaiting_approval";
@@ -83,36 +155,80 @@ function subagentMood(child: SubagentSummary): DerivedAnimationState {
 }
 
 export class CharacterLayer {
+  /** Character sprite planes (world pass). */
+  readonly root = new Group();
+  /** Contact shadows, rings, halos, tether dots, drop marker, landing puffs (decal pass). */
+  readonly groundRoot = new Group();
   private readonly entities = new Map<string, CharacterEntity>();
   private readonly pending = new Map<SeatId, PendingHome>();
-  private readonly overlays = new Graphics({ label: "character-floor-fx" });
+  private readonly homes = new Map<SeatId, SeatHome>();
   private readonly seatToObject = new Map<SeatId, ObjectId | null>();
+  /** Iso px per scene unit along screen-right / of height. */
+  private readonly ppu: number;
+  private readonly elevPpu: number;
+  private readonly plane = new PlaneGeometry(1, 1);
+  private readonly selectionRings: Array<{ ring: FloorMesh; fill: FloorMesh }> = [];
+  private readonly tetherDots: FloorMesh[] = [];
+  private readonly dropMarker: FloorMesh;
+  private readonly dropMarkerFill: FloorMesh;
+  private dropMarkerState: DropMarker | null = null;
+  private puffs: Puff[] = [];
   private selectedSeatId: SeatId | null = null;
   private selectedChildKey: string | null = null;
   private dragKey: string | null = null;
   private clock = 0;
   private anyMoved = false;
+  /** Sticky dirty flag set by direct teleports / rollbacks between frames so `movedLastFrame` never drops them. */
+  private pendingMoved = false;
   private orbitClock = 0;
+  private readonly scratch = new Vector3();
 
   constructor(private readonly deps: CharacterLayerDeps) {
-    deps.shadowRoot.addChild(this.overlays);
+    this.root.name = "campus:characters";
+    this.groundRoot.name = "campus:character-floor";
+    this.ppu = pxPerUnit(deps.proj);
+    this.elevPpu = elevPxPerUnit(deps.proj);
+    const { palette } = deps;
+    for (let i = 0; i < 2; i += 1) {
+      const fill = this.floorMesh(new CircleGeometry(0.3, 40), palette.goldHi, FLOOR_ORDER.ring);
+      const ring = this.floorMesh(new RingGeometry(0.34, 0.4, 40), palette.goldHi, FLOOR_ORDER.ring + 0.25);
+      this.selectionRings.push({ ring, fill });
+    }
+    this.dropMarkerFill = this.floorMesh(new CircleGeometry(0.28, 40), palette.mint, FLOOR_ORDER.marker);
+    this.dropMarker = this.floorMesh(new RingGeometry(0.3, 0.38, 40), palette.mint, FLOOR_ORDER.marker + 0.5);
   }
 
   /** Reconcile seats + subagents with the current snapshot. */
-  sync(index: SceneIndex, homes: ReadonlyMap<SeatId, SeatHome>): void {
+  sync(index: SceneIndex, homes: ReadonlyMap<SeatId, SeatHome>, walkOnDrop = false): void {
     const alive = new Set<string>();
+    this.homes.clear();
+    for (const [seatId, home] of homes) this.homes.set(seatId, home);
     for (const seat of index.seats) {
       const seatObjectId = seat.seatObjectId ?? null;
+      const prevObjectId = this.seatToObject.get(seat.seatId);
       const pending = this.pending.get(seat.seatId);
+      const stationChanged = prevObjectId !== undefined && prevObjectId !== seatObjectId;
       if (pending && pending.baselineObjectId !== seatObjectId) this.pending.delete(seat.seatId);
       this.seatToObject.set(seat.seatId, seatObjectId);
       const home = this.pending.get(seat.seatId)?.home ?? homes.get(seat.seatId);
       if (!home) continue;
       const family = resolveRigFamily(seat.canonicalModelFamily || seat.modelSlug, this.deps.rigs);
+      const existed = this.entities.has(seat.seatId);
       const lead = this.ensureEntity(seat.seatId, "lead", seat.seatId, null, family, home.point);
       lead.target = home.point;
       lead.placement = home.placement;
       lead.mood = seatAnimationState(index, seat.seatId);
+      // Production (`walkOnDrop === false`): confirmed relocations / cross-pod Summary Fork moves
+      // place the seat directly at its confirmed station instead of walking across the room.
+      if (existed && stationChanged && !walkOnDrop && !lead.dragging) {
+        lead.pos = { ...home.point };
+        lead.air = null;
+        lead.settleT = 0;
+        lead.sitBlend = home.placement ? 1 : 0;
+        lead.feet = { x: home.point.gx, y: 0, z: home.point.gz };
+        lead.rig.resetTransientMotion();
+        this.pendingMoved = true;
+      }
       alive.add(lead.key);
 
       const children = index.runtimesBySeat.get(seat.seatId)?.subagents ?? [];
@@ -134,23 +250,84 @@ export class CharacterLayer {
     }
   }
 
+  /** Update contact shadow color/opacity/visibility when hot-swapping themes or moods. */
+  refreshShadow(shadow: { color: number; alpha: number; enabled: boolean }): void {
+    this.deps.shadow = shadow;
+    for (const entity of this.entities.values()) {
+      entity.shadow.material.color.setHex(shadow.color);
+      entity.shadow.material.opacity = shadow.alpha * 1.6;
+      entity.shadow.visible = shadow.enabled;
+    }
+  }
+
   setSelection(seatId: SeatId | null, subagent: { parentSeatId: SeatId; childId: string } | null): void {
     this.selectedSeatId = seatId;
     this.selectedChildKey = subagent ? `${subagent.parentSeatId}/${subagent.childId}` : null;
   }
 
-  /** Locally keep a dropped character in place until the snapshot acknowledges the move. */
-  setPendingHome(seatId: SeatId, home: SeatHome, kind: "station" | "floor"): void {
+  /** Locally keep a dropped character at `home` until the snapshot acknowledges the move. */
+  setPendingHome(seatId: SeatId, home: SeatHome, kind: "station" | "floor", mode: "direct" | "walk" = "direct"): void {
     this.pending.set(seatId, {
       home,
       baselineObjectId: this.seatToObject.get(seatId) ?? null,
       expiresAtS: kind === "station" ? this.clock + STATION_PENDING_TIMEOUT_S : null,
+      mode,
     });
     const entity = this.entities.get(seatId);
     if (entity) {
       entity.target = home.point;
       entity.placement = home.placement;
     }
+  }
+
+  /** Drop any local home override so the seat uses its snapshot home again. */
+  clearPendingHome(seatId: SeatId): void {
+    this.pending.delete(seatId);
+    const entity = this.entities.get(seatId);
+    const home = this.homes.get(seatId);
+    if (entity && home) {
+      entity.target = home.point;
+      entity.placement = home.placement;
+    }
+  }
+
+  /** Restore a seat to its snapshot home (directly when `walk` is false, or walking when true). */
+  restoreSeatHome(seatId: SeatId, walk = false): void {
+    this.pending.delete(seatId);
+    const entity = this.entities.get(seatId);
+    const home = this.homes.get(seatId);
+    if (!entity || !home) return;
+    entity.target = { ...home.point };
+    entity.placement = home.placement;
+    entity.air = null;
+    entity.settleT = 0;
+    entity.rig.resetTransientMotion();
+    if (!walk) {
+      entity.pos = { ...home.point };
+      entity.sitBlend = home.placement ? 1 : 0;
+      entity.feet = { x: home.point.gx, y: 0, z: home.point.gz };
+    }
+    this.anyMoved = true;
+    this.pendingMoved = true;
+  }
+
+  /** Directly place a seat at `home` without a walk animation (used for dock/HTML5 direct drops). */
+  placeSeatDirect(seatId: SeatId, home: SeatHome, kind: "station" | "floor"): void {
+    this.setPendingHome(seatId, home, kind, "direct");
+    const entity = this.entities.get(seatId);
+    if (!entity) return;
+    entity.pos = { ...home.point };
+    entity.air = null;
+    entity.settleT = 0;
+    entity.sitBlend = kind === "station" ? 1 : 0;
+    entity.feet = { x: home.point.gx, y: 0, z: home.point.gz };
+    entity.rig.resetTransientMotion();
+    this.anyMoved = true;
+    this.pendingMoved = true;
+  }
+
+  getSeatHomePoint(seatId: SeatId): GridPoint | null {
+    return this.homes.get(seatId)?.point ?? null;
   }
 
   triggerCelebration(seatId: SeatId): void {
@@ -163,38 +340,87 @@ export class CharacterLayer {
 
   // ── drag ──────────────────────────────────────────────────────────────────
 
-  beginSeatDrag(seatId: SeatId, world: Vec2): boolean {
+  beginSeatDrag(seatId: SeatId, point: Vec3): boolean {
     const entity = this.entities.get(seatId);
     if (!entity) return false;
-    this.startDrag(entity, world);
+    this.startDrag(entity, point);
     return true;
   }
 
-  beginDockDrag(modelFamily: string, world: Vec2): void {
+  beginDockDrag(modelFamily: string, point: Vec3): void {
     this.removeEntity(DOCK_GHOST_KEY);
     const family = resolveRigFamily(modelFamily, this.deps.rigs);
-    const ghost = this.ensureEntity(DOCK_GHOST_KEY, "dock_ghost", "", null, family, { gx: 0, gz: 0 });
-    this.startDrag(ghost, world);
+    const ghost = this.ensureEntity(DOCK_GHOST_KEY, "dock_ghost", "", null, family, { gx: point.x, gz: point.z });
+    this.startDrag(ghost, point);
   }
 
-  moveDrag(world: Vec2, pointerVx: number): void {
+  /** Move the held character's feet to `point` (world; `y` = hang height above the floor). */
+  moveDrag(point: Vec3, pointerVx: number): void {
     const entity = this.dragKey ? this.entities.get(this.dragKey) : undefined;
     if (!entity) return;
-    entity.dragWorld = world;
+    entity.dragPoint = { ...point };
     entity.rig.nudgeDrag(pointerVx);
   }
 
-  /** Ends the drag; returns the dragged seat id (null for a dock ghost). */
-  endDrag(): SeatId | null {
+  /** Grab-point height above the feet of the held character (scene units), for pointer alignment. */
+  get dragHangHeight(): number {
+    const entity = this.dragKey ? this.entities.get(this.dragKey) : undefined;
+    return entity ? entity.rig.dragHangPx / this.elevPpu : 0;
+  }
+
+  /** Feet of the held character (world), or `null` when nothing is held. */
+  get dragPoint(): Vec3 | null {
+    const entity = this.dragKey ? this.entities.get(this.dragKey) : undefined;
+    return entity ? entity.dragPoint : null;
+  }
+
+  /**
+   * Release the held character. Under `"direct"` (default), a seat lands immediately at
+   * `landing.point` with zero walk animation; under `"walk"` (dev-only toggle), it keeps its
+   * pre-drag `pos` and walks across the 3D floor to the destination. A dock ghost dissolves.
+   */
+  endDrag(landing: DragLanding | null, reduceMotion = false): SeatId | null {
     const entity = this.dragKey ? this.entities.get(this.dragKey) : undefined;
     this.dragKey = null;
+    this.setDropMarker(null);
     if (!entity) return null;
     if (entity.kind === "dock_ghost") {
+      this.spawnPuff({ gx: entity.dragPoint.x, gz: entity.dragPoint.z }, 0.8);
       this.removeEntity(entity.key);
       return null;
     }
     entity.dragging = false;
-    this.deps.worldStage.addChild(entity.rig.root);
+    const release = { gx: entity.dragPoint.x, gz: entity.dragPoint.z };
+    const mode = landing?.mode ?? "direct";
+    if (mode === "walk") {
+      entity.air = null;
+      entity.settleT = 0;
+      entity.sitBlend = 0;
+      entity.rig.resetTransientMotion();
+      entity.feet = { x: entity.pos.gx, y: 0, z: entity.pos.gz };
+      if (landing?.home) this.setPendingHome(entity.seatId, landing.home.home, landing.home.kind, "walk");
+      else this.clearPendingHome(entity.seatId);
+      this.anyMoved = true;
+      this.pendingMoved = true;
+      return entity.seatId;
+    }
+    const point = landing?.point ?? release;
+    const height = Math.max(0, entity.dragPoint.y);
+    const isStation = landing?.home?.kind === "station";
+    entity.pos = { ...point };
+    entity.sitBlend = isStation ? 1 : 0;
+    entity.air = reduceMotion || height < 1e-3 ? null : { height, velocity: 0, startHeight: height, from: release };
+    entity.settleT = reduceMotion || isStation ? 0 : LANDING_SETTLE_S;
+    if (!entity.air) entity.rig.resetTransientMotion();
+    entity.feet = { x: entity.air ? release.gx : point.gx, y: entity.air?.height ?? 0, z: entity.air ? release.gz : point.gz };
+    if (!entity.air && !reduceMotion) entity.rig.triggerLand(0.4);
+    if (landing?.home) {
+      this.setPendingHome(entity.seatId, landing.home.home, landing.home.kind, "direct");
+    } else {
+      this.restoreSeatHome(entity.seatId, false);
+    }
+    this.anyMoved = true;
+    this.pendingMoved = true;
     return entity.seatId;
   }
 
@@ -205,6 +431,10 @@ export class CharacterLayer {
   get draggedSeatId(): SeatId | null {
     const entity = this.dragKey ? this.entities.get(this.dragKey) : undefined;
     return entity && entity.kind === "lead" ? entity.seatId : null;
+  }
+
+  setDropMarker(marker: DropMarker | null): void {
+    this.dropMarkerState = marker;
   }
 
   // ── queries ───────────────────────────────────────────────────────────────
@@ -218,7 +448,7 @@ export class CharacterLayer {
     return this.entities.get(seatId)?.pos ?? null;
   }
 
-  /** Allocation-free per-frame lookup of one subagent's anchor (`null` when it is not on stage). */
+  /** Per-frame lookup of one subagent's anchor (`null` when it is not on stage). */
   getSubagentAnchor(seatId: SeatId, childId: string): CharacterAnchor | null {
     const entity = this.entities.get(`${seatId}/${childId}`);
     return entity && entity.kind === "subagent" ? this.anchorOf(entity) : null;
@@ -233,16 +463,51 @@ export class CharacterLayer {
     return out;
   }
 
-  /** Mini-chibis first (they are small and sit on top), then leads; topmost depth wins. */
-  hitTest(wx: number, wy: number): CampusHitResult | null {
+  /**
+   * Pixel-accurate orthographic ray hit test against every posed character part (leads & subagents),
+   * sorted strictly front-to-back by true 3D ray distance with sprite alpha coverage verification.
+   */
+  hitTestRayWithDepth(
+    raycaster: Raycaster,
+    excludeKey?: string,
+    minAlpha = 0.1,
+  ): { hit: CampusHitResult; distance: number; entityKey: string } | null {
+    this.root.updateMatrixWorld(true);
+    const meshes: Object3D[] = [];
+    const owners = new Map<Object3D, { entity: CharacterEntity; file: string }>();
+    for (const entity of this.entities.values()) {
+      if (entity.dragging || entity.kind === "dock_ghost" || entity.key === excludeKey) continue;
+      for (const part of entity.rig.pickableParts()) {
+        meshes.push(part.mesh);
+        owners.set(part.mesh, { entity, file: part.file });
+      }
+    }
+    if (meshes.length === 0) return null;
+    const hits = raycaster.intersectObjects(meshes, false);
+    for (const hit of hits) {
+      if (!hit.object.visible) continue;
+      const owner = owners.get(hit.object);
+      if (!owner) continue;
+      if (hit.uv && this.deps.loader.alphaAt(owner.file, hit.uv.x, hit.uv.y) < minAlpha) continue;
+      const { entity } = owner;
+      const result: CampusHitResult =
+        entity.kind === "subagent" && entity.childId
+          ? { kind: "subagent", parentSeatId: entity.seatId, childId: entity.childId }
+          : { kind: "seat", seatId: entity.seatId };
+      return { hit: result, distance: hit.distance, entityKey: entity.key };
+    }
+    return null;
+  }
+
+  /** Screen-space fallback hit test (canvas-local CSS px). */
+  hitTestScreen(sx: number, sy: number, project: CharacterFrameContext["project"]): CampusHitResult | null {
     let best: { entity: CharacterEntity; depth: number } | null = null;
     for (const entity of this.entities.values()) {
       if (entity.dragging || entity.kind === "dock_ghost") continue;
-      const { feet, headTop } = this.anchorOf(entity);
-      const halfW = Math.max(14, (feet.y - headTop.y) * 0.3);
-      if (wx < feet.x - halfW || wx > feet.x + halfW || wy < headTop.y || wy > feet.y + 6) continue;
-      const depth = entity.rig.root.zIndex + (entity.kind === "subagent" ? 1e15 : 0);
-      if (!best || depth > best.depth) best = { entity, depth };
+      const rect = this.screenRect(entity, project, 0.12);
+      if (!rect || sx < rect.x0 || sx > rect.x1 || sy < rect.y0 || sy > rect.y1 + 6) continue;
+      const depth = project(entity.feet.x, entity.feet.y, entity.feet.z).depth;
+      if (!best || depth < best.depth) best = { entity, depth };
     }
     if (!best) return null;
     const { entity } = best;
@@ -251,11 +516,12 @@ export class CharacterLayer {
       : { kind: "seat", seatId: entity.seatId };
   }
 
-  /** True when the world-space AABB `[minX, maxX] x [minY, maxY]` intersects any visible posed character rig. */
-  intersectsWorldRect(minX: number, minY: number, maxX: number, maxY: number): boolean {
+  /** True when the canvas-local rect overlaps any visible character's projected silhouette. */
+  intersectsScreenRect(x0: number, y0: number, x1: number, y1: number, project: CharacterFrameContext["project"]): boolean {
     for (const entity of this.entities.values()) {
       if (entity.dragging || entity.kind === "dock_ghost") continue;
-      if (entity.rig.intersectsWorldRect(minX, minY, maxX, maxY)) return true;
+      const rect = this.screenRect(entity, project, 0);
+      if (rect && x1 >= rect.x0 && x0 <= rect.x1 && y1 >= rect.y0 && y0 <= rect.y1) return true;
     }
     return false;
   }
@@ -267,32 +533,44 @@ export class CharacterLayer {
     return this.anyMoved;
   }
 
-  update(dt: number, ctx: { reduceMotion: boolean; viewWorld: WorldRect }): void {
-    this.anyMoved = false;
+  update(ctx: CharacterFrameContext): void {
+    const { dt } = ctx;
+    this.anyMoved = this.pendingMoved;
+    this.pendingMoved = false;
     this.clock += dt;
     if (!ctx.reduceMotion) this.orbitClock += dt;
     for (const [seatId, pending] of this.pending) {
-      if (pending.expiresAtS !== null && this.clock > pending.expiresAtS) this.pending.delete(seatId);
+      if (pending.expiresAtS !== null && this.clock > pending.expiresAtS) {
+        this.restoreSeatHome(seatId, pending.mode === "walk");
+      }
     }
     for (const entity of this.entities.values()) {
       if (entity.kind === "subagent") this.updateMiniTarget(entity, ctx.reduceMotion);
-      this.updateEntity(entity, dt, ctx);
+      this.updateEntity(entity, ctx);
     }
-    this.drawFloorFx(ctx.reduceMotion);
-  }
-
-  rebuildGraphics(): void {
-    this.overlays.clear();
-    // Force every contact shadow to redraw on the restored context.
-    for (const entity of this.entities.values()) entity.shadowKey = "";
+    this.drawFloorFx(ctx);
   }
 
   destroy(): void {
     for (const key of [...this.entities.keys()]) this.removeEntity(key);
-    this.overlays.destroy();
+    for (const puff of this.puffs) disposeObject3D(puff.mesh);
+    this.puffs = [];
+    this.plane.dispose();
+    disposeObject3D(this.root);
+    disposeObject3D(this.groundRoot);
   }
 
   // ── internals ─────────────────────────────────────────────────────────────
+
+  private floorMesh(geometry: BufferGeometry, color: number, renderOrder: number): FloorMesh {
+    const mesh: FloorMesh = new Mesh(geometry, floorMaterial({ color, opacity: 0 }));
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.renderOrder = renderOrder;
+    mesh.visible = false;
+    mesh.raycast = () => undefined;
+    this.groundRoot.add(mesh);
+    return mesh;
+  }
 
   private ensureEntity(
     key: string,
@@ -305,14 +583,20 @@ export class CharacterLayer {
     const existing = this.entities.get(key);
     if (existing && existing.family === family) return existing;
     if (existing) this.removeEntity(key);
-    const { rigs, loader, palette } = this.deps;
+    const { rigs, loader, palette, shadow } = this.deps;
     const spec = rigs.characters[family] ?? Object.values(rigs.characters)[0];
     if (!spec) throw new Error("rigs manifest has no characters");
     const scale = kind === "subagent" ? rigs.kinematics.scales.subagent : rigs.kinematics.scales.lead;
-    const rig = new RigAnimator(spec, rigs.kinematics, loader, scale, palette);
-    const shadow = new Graphics({ label: `char-shadow:${key}` });
-    this.deps.shadowRoot.addChild(shadow);
-    this.deps.worldStage.addChild(rig.root);
+    const rig = new RigAnimator(spec, rigs.kinematics, loader, scale, palette, this.ppu);
+    // Strictly vertical plane facing the fixed camera; the `1 / cos 30°` stretch keeps rig px 1:1.
+    rig.root.rotation.y = CAMERA_YAW;
+    rig.lean.scale.y = this.ppu / this.elevPpu;
+    const blob = new Mesh(this.plane, floorMaterial({ color: shadow.color, map: loader.utilityTexture("blobShadow"), opacity: shadow.alpha * 1.6 }));
+    blob.rotation.x = -Math.PI / 2;
+    blob.renderOrder = FLOOR_ORDER.characterShadow;
+    blob.raycast = () => undefined;
+    this.groundRoot.add(blob, rig.floorFx);
+    this.root.add(rig.root);
     const entity: CharacterEntity = {
       key,
       kind,
@@ -320,19 +604,20 @@ export class CharacterLayer {
       childId,
       family,
       rig,
-      shadow,
+      shadow: blob,
       pos: { ...spawn },
       target: { ...spawn },
       placement: null,
       mood: "ready_hot",
       speed: kind === "subagent" ? SUBAGENT_WALK_SPEED_TILES : LEAD_WALK_SPEED_TILES,
       sitBlend: 0,
-      shadowKey: "",
       offscreen: false,
       dragging: false,
-      dragWorld: { x: 0, y: 0 },
+      dragPoint: { x: spawn.gx, y: 0, z: spawn.gz },
+      air: null,
+      settleT: 0,
       slot: 0,
-      feet: gridToWorld(spawn.gx, spawn.gz, 0, this.deps.proj),
+      feet: { x: spawn.gx, y: 0, z: spawn.gz },
     };
     this.entities.set(key, entity);
     return entity;
@@ -343,23 +628,55 @@ export class CharacterLayer {
     if (!entity) return;
     if (this.dragKey === key) this.dragKey = null;
     entity.rig.destroy();
-    entity.shadow.destroy();
+    entity.shadow.material.dispose();
+    entity.shadow.removeFromParent();
     this.entities.delete(key);
   }
 
-  private startDrag(entity: CharacterEntity, world: Vec2): void {
+  private startDrag(entity: CharacterEntity, point: Vec3): void {
     this.dragKey = entity.key;
     entity.dragging = true;
-    entity.dragWorld = world;
-    this.deps.dragRoot.addChild(entity.rig.root);
+    entity.air = null;
+    entity.settleT = 0;
+    entity.rig.resetTransientMotion();
+    entity.dragPoint = { ...point };
   }
 
   private anchorOf(entity: CharacterEntity): CharacterAnchor {
-    const feet = entity.dragging ? entity.dragWorld : entity.feet;
-    const head = entity.dragging
-      ? feet.y + entity.rig.rigScale * -230
-      : feet.y - entity.rig.headTopPx - entity.rig.lift;
-    return { feet, headTop: { x: feet.x, y: head } };
+    const rig = entity.rig;
+    const headLocal = entity.dragging ? rig.dragHangPx + 0.1 * rig.headTopPx : rig.headTopPx + rig.lift;
+    const head = rig.billboardToWorld(0, headLocal, this.scratch);
+    return { feet: { ...entity.feet }, headTop: { x: head.x, y: head.y, z: head.z } };
+  }
+
+  /** Projected silhouette rect (canvas-local CSS px), shrunk horizontally by `insetX` of its width. */
+  private screenRect(
+    entity: CharacterEntity,
+    project: CharacterFrameContext["project"],
+    insetX: number,
+  ): { x0: number; y0: number; x1: number; y1: number } | null {
+    const b = entity.rig.billboardBounds();
+    if (!b) return null;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const [lx, ly] of [
+      [b.x0, b.y0],
+      [b.x1, b.y0],
+      [b.x0, b.y1],
+      [b.x1, b.y1],
+    ] as const) {
+      const w = entity.rig.billboardToWorld(lx, ly, this.scratch);
+      const p = project(w.x, w.y, w.z);
+      if (!p.inFront) return null;
+      x0 = Math.min(x0, p.x);
+      y0 = Math.min(y0, p.y);
+      x1 = Math.max(x1, p.x);
+      y1 = Math.max(y1, p.y);
+    }
+    const inset = (x1 - x0) * insetX;
+    return { x0: x0 + inset, y0, x1: x1 - inset, y1 };
   }
 
   private updateMiniTarget(entity: CharacterEntity, reduceMotion: boolean): void {
@@ -377,14 +694,24 @@ export class CharacterLayer {
     }
   }
 
-  private updateEntity(entity: CharacterEntity, dt: number, ctx: { reduceMotion: boolean; viewWorld: WorldRect }): void {
-    const { proj, layerOrder } = this.deps;
+  /** Resolve Front/Back-3/4 and the mirror for a floor direction against the fixed camera. */
+  private faceAlong(rig: RigAnimator, dirX: number, dirZ: number, yaw: number, threshold: { x: number; z: number }): void {
+    const screenX = dirX * Math.cos(yaw) - dirZ * Math.sin(yaw);
+    const toward = dirX * Math.sin(yaw) + dirZ * Math.cos(yaw);
+    if (Math.abs(screenX) > threshold.x) rig.setFacing(screenX > 0 ? 1 : -1);
+    if (Math.abs(toward) > threshold.z) rig.setView(toward < 0);
+  }
+
+  private updateEntity(entity: CharacterEntity, ctx: CharacterFrameContext): void {
+    const { dt } = ctx;
     const rig = entity.rig;
 
     if (entity.dragging) {
-      rig.root.position.set(entity.dragWorld.x, entity.dragWorld.y);
-      entity.shadow.clear();
-      entity.shadowKey = "";
+      const p = entity.dragPoint;
+      entity.feet = { ...p };
+      rig.root.position.set(p.x, p.y, p.z);
+      rig.floorFx.position.set(p.x, ROOM_HEIGHTS.decal * 2, p.z);
+      this.placeShadow(entity, p.x, p.z, p.y);
       rig.update({
         dt,
         moving: false,
@@ -402,52 +729,100 @@ export class CharacterLayer {
     let moving = false;
     let screenVx = 0;
     let screenSpeed = 0;
+    let height = 0;
+    let groundX = entity.pos.gx;
+    let groundZ = entity.pos.gz;
     const dgx = entity.target.gx - entity.pos.gx;
     const dgz = entity.target.gz - entity.pos.gz;
     const dist = Math.hypot(dgx, dgz);
-    if (ctx.reduceMotion || dist > 6) {
+
+    if (entity.air) {
+      // Post-drop fall straight down onto the landing point.
+      const air = entity.air;
+      air.velocity += DROP_GRAVITY * dt;
+      air.height -= air.velocity * dt;
+      rig.setFallStretch(air.velocity / 6);
+      if (air.height <= 0) {
+        entity.air = null;
+        rig.setFallStretch(0);
+        rig.triggerLand(clamp(air.startHeight / 1.2, 0.35, 1));
+        this.spawnPuff(entity.pos, entity.kind === "subagent" ? 0.6 : 1);
+      } else {
+        height = air.height;
+        // Arc from the release point onto the landing point (a straight drop when they coincide).
+        const t = 1 - air.height / Math.max(1e-3, air.startHeight);
+        const e = t * t * (3 - 2 * t);
+        groundX = air.from.gx + (entity.pos.gx - air.from.gx) * e;
+        groundZ = air.from.gz + (entity.pos.gz - air.from.gz) * e;
+      }
+      this.anyMoved = true;
+    } else if (entity.settleT > 0) {
+      rig.setFallStretch(0);
+      entity.settleT = Math.max(0, entity.settleT - dt);
+    } else if (ctx.reduceMotion || dist > TELEPORT_TILES) {
+      rig.setFallStretch(0);
       if (dist > 1e-4) this.anyMoved = true;
       entity.pos = { ...entity.target };
     } else if (dist > 0.06) {
-      const step = Math.min(dist, entity.speed * dt);
+      rig.setFallStretch(0);
+      // Hurry a little on long trips (e.g. walking home from a far-away drop).
+      const speed = entity.speed * clamp(dist / 5, 1, 2.2);
+      const step = Math.min(dist, speed * dt);
       const nx = dgx / dist;
       const nz = dgz / dist;
       entity.pos = { gx: entity.pos.gx + nx * step, gz: entity.pos.gz + nz * step };
-      const sd = gridDeltaToScreen(nx, nz, proj);
-      screenVx = sd.x * entity.speed;
-      screenSpeed = Math.hypot(sd.x, sd.y) * entity.speed;
-      if (Math.abs(sd.x) > 1.5) rig.setFacing(sd.x > 0 ? 1 : -1);
-      if (Math.abs(sd.y) > 3) rig.setView(sd.y < 0);
+      const screenX = nx * Math.cos(CAMERA_YAW) - nz * Math.sin(CAMERA_YAW);
+      screenVx = screenX * speed * this.ppu;
+      screenSpeed = speed * this.ppu * 0.85;
+      this.faceAlong(rig, nx, nz, CAMERA_YAW, { x: 0.15, z: 0.3 });
       moving = true;
     } else {
       entity.pos = { ...entity.target };
     }
 
     if (moving) this.anyMoved = true;
-    const arrived = !moving && dist <= 0.06;
+    const grounded = entity.air === null && entity.settleT <= 0;
+    const arrived = grounded && !moving && Math.hypot(entity.target.gx - entity.pos.gx, entity.target.gz - entity.pos.gz) <= 0.06;
     const atStation = arrived && entity.placement !== null && entity.kind === "lead";
     if (atStation && entity.placement) {
-      rig.setView(entity.placement.isBack);
-      rig.setFacing(entity.placement.facing);
-    } else if (arrived && !ctx.reduceMotion) {
+      const f = entity.placement.faceDir;
+      this.faceAlong(rig, f.gx, f.gz, CAMERA_YAW, { x: 0.02, z: 0.02 });
+    } else if ((arrived || !grounded) && !ctx.reduceMotion) {
       rig.setView(false);
     }
     entity.sitBlend = expSmooth(entity.sitBlend, atStation ? 1 : 0, 10, dt);
 
-    const base = gridToWorld(entity.pos.gx, entity.pos.gz, 0, proj);
+    if (!entity.air) {
+      groundX = entity.pos.gx;
+      groundZ = entity.pos.gz;
+    }
+    // Sit offsets are authored in iso px: lift maps through the exact vertical scale, side along screen-right.
     const sit = entity.placement?.sitOffsetPx ?? { x: 0, y: 0 };
-    entity.feet = { x: base.x + sit.x * entity.sitBlend, y: base.y + sit.y * entity.sitBlend };
-    rig.root.position.set(Math.round(entity.feet.x), Math.round(entity.feet.y));
-    rig.root.zIndex = depthKey(entity.pos.gx, entity.pos.gz, layerOrder.character, entity.kind === "subagent" ? 0.25 : 0);
+    const sitLift = (-sit.y / this.elevPpu) * entity.sitBlend;
+    const sitSide = (sit.x / this.ppu) * entity.sitBlend;
+    const fx = groundX + Math.cos(CAMERA_YAW) * sitSide;
+    const fz = groundZ - Math.sin(CAMERA_YAW) * sitSide;
+    const tie = viewRayShift(deterministicTieOffset(entity.key), this.deps.proj);
+    const rx = fx + tie.x;
+    const ry = height + sitLift + tie.y;
+    const rz = fz + tie.z;
+    entity.feet = { x: rx, y: ry, z: rz };
+    rig.root.position.set(rx, ry, rz);
+    rig.setDepthOrder(rx + rz);
+    rig.floorFx.position.set(groundX, ROOM_HEIGHTS.decal * 2, groundZ);
 
-    const v = ctx.viewWorld;
+    const headWorldY = entity.feet.y + (rig.headTopPx + rig.lift) / this.elevPpu;
+    const pf = ctx.project(rx, ry, rz);
+    const ph = ctx.project(rx, headWorldY, rz);
     const margin = 160;
+    const { width, height: vh } = ctx.viewport;
     entity.offscreen =
-      entity.feet.x < v.x - margin ||
-      entity.feet.x > v.x + v.width + margin ||
-      entity.feet.y < v.y - margin ||
-      entity.feet.y - rig.headTopPx > v.y + v.height + margin;
-    const frozenOffscreen = entity.offscreen && entity.mood === "idle_sleeping" && !moving;
+      !pf.inFront ||
+      Math.max(pf.x, ph.x) < -margin ||
+      Math.min(pf.x, ph.x) > width + margin ||
+      Math.max(pf.y, ph.y) < -margin ||
+      Math.min(pf.y, ph.y) > vh + margin;
+    const frozenOffscreen = entity.offscreen && entity.mood === "idle_sleeping" && !moving && grounded;
     if (!frozenOffscreen) {
       rig.update({
         dt,
@@ -461,50 +836,108 @@ export class CharacterLayer {
         freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: entity.mood }),
       });
     }
-    // A frozen, sleeping, off-screen character keeps its last contact shadow (P2-01).
-    if (!frozenOffscreen || entity.shadowKey === "") this.drawShadow(entity, base);
+    this.placeShadow(entity, groundX, groundZ, height + rig.lift / this.elevPpu);
   }
 
-  private drawShadow(entity: CharacterEntity, base: Vec2): void {
-    const { shadow } = this.deps;
-    const k = entity.rig.rigScale;
-    const shrink = 1 - 0.5 * Math.min(1, entity.rig.lift / 40);
-    const x = Math.round(entity.feet.x);
-    const y = Math.round(base.y + 2);
-    const rx = 46 * k * shrink;
-    const ry = 14 * k * shrink;
-    const key = `${x}|${y}|${rx.toFixed(2)}|${ry.toFixed(2)}`;
-    if (key === entity.shadowKey) return;
-    entity.shadowKey = key;
-    entity.shadow.clear();
-    entity.shadow.ellipse(x, y, rx, ry).fill({ color: shadow.color, alpha: shadow.alpha * 1.2 });
+  /** Contact shadow on the floor under `(x, z)`, shrinking and fading with height above it. */
+  private placeShadow(entity: CharacterEntity, x: number, z: number, height: number): void {
+    const k = entity.rig.rigScale / 0.49;
+    const shrink = 1 - 0.55 * Math.min(1, height / 1.4);
+    const size = 0.78 * k * shrink;
+    entity.shadow.position.set(x, ROOM_HEIGHTS.decal * 1.4, z);
+    entity.shadow.scale.set(size, size * 0.8, 1);
+    entity.shadow.material.opacity = this.deps.shadow.alpha * 1.6 * (1 - 0.45 * Math.min(1, height / 1.4));
   }
 
-  private drawFloorFx(reduceMotion: boolean): void {
+  private spawnPuff(point: GridPoint, scale: number): void {
+    const mesh = new Mesh(new RingGeometry(0.2 * scale, 0.32 * scale, 32), floorMaterial({ color: this.deps.palette.parchmentElevated, opacity: 0.7 }));
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(point.gx, ROOM_HEIGHTS.decal * 2.5, point.gz);
+    mesh.renderOrder = FLOOR_ORDER.puff;
+    mesh.raycast = () => undefined;
+    this.groundRoot.add(mesh);
+    this.puffs.push({ mesh, age: 0 });
+  }
+
+  private drawFloorFx(ctx: CharacterFrameContext): void {
     const { palette } = this.deps;
-    const g = this.overlays;
-    g.clear();
-    const pulse = reduceMotion ? 0.8 : 0.65 + 0.35 * Math.sin(this.clock * 3.6);
+    const pulse = ctx.reduceMotion ? 0.8 : 0.65 + 0.35 * Math.sin(this.clock * 3.6);
+    const y = ROOM_HEIGHTS.decal * 2;
+
+    // Selection rings (one Lead + one mini-chibi at most).
+    let ringIndex = 0;
+    let dotIndex = 0;
     for (const entity of this.entities.values()) {
       if (entity.dragging) continue;
-      const selected =
-        (entity.kind === "lead" && entity.seatId === this.selectedSeatId) || entity.key === this.selectedChildKey;
-      if (selected) {
+      const selected = (entity.kind === "lead" && entity.seatId === this.selectedSeatId) || entity.key === this.selectedChildKey;
+      const slot = selected ? this.selectionRings[ringIndex] : undefined;
+      if (slot) {
+        ringIndex += 1;
         const k = entity.rig.rigScale / 0.49;
-        g.ellipse(entity.feet.x, entity.feet.y + 2, 40 * k, 15 * k).stroke({ width: 3, color: palette.goldHi, alpha: pulse });
-        g.ellipse(entity.feet.x, entity.feet.y + 2, 31 * k, 11 * k).fill({ color: palette.goldHi, alpha: 0.16 * pulse });
+        slot.ring.visible = true;
+        slot.fill.visible = true;
+        slot.ring.position.set(entity.pos.gx, y + 0.002, entity.pos.gz);
+        slot.fill.position.set(entity.pos.gx, y + 0.001, entity.pos.gz);
+        slot.ring.scale.setScalar(k);
+        slot.fill.scale.setScalar(k);
+        slot.ring.material.opacity = pulse;
+        slot.fill.material.opacity = 0.16 * pulse;
       }
       if (entity.kind !== "subagent") continue;
       const parent = this.entities.get(entity.seatId);
       if (!parent || parent.dragging) continue;
       for (let i = 1; i <= 3; i += 1) {
         const t = i / 4;
-        g.circle(
-          parent.feet.x + (entity.feet.x - parent.feet.x) * t,
-          parent.feet.y + (entity.feet.y - parent.feet.y) * t,
-          2.2,
-        ).fill({ color: palette.goldHi, alpha: 0.6 });
+        let dot = this.tetherDots[dotIndex];
+        if (!dot) {
+          dot = this.floorMesh(new CircleGeometry(0.03, 12), palette.goldHi, FLOOR_ORDER.ring + 0.75);
+          this.tetherDots.push(dot);
+        }
+        dotIndex += 1;
+        dot.visible = true;
+        dot.material.opacity = 0.6;
+        dot.position.set(parent.pos.gx + (entity.pos.gx - parent.pos.gx) * t, y, parent.pos.gz + (entity.pos.gz - parent.pos.gz) * t);
       }
     }
+    for (let i = ringIndex; i < this.selectionRings.length; i += 1) {
+      const slot = this.selectionRings[i];
+      if (slot) {
+        slot.ring.visible = false;
+        slot.fill.visible = false;
+      }
+    }
+    for (let i = dotIndex; i < this.tetherDots.length; i += 1) {
+      const dot = this.tetherDots[i];
+      if (dot) dot.visible = false;
+    }
+
+    // Drop-target ring under the held character.
+    const marker = this.dropMarkerState;
+    this.dropMarker.visible = marker !== null;
+    this.dropMarkerFill.visible = marker !== null;
+    if (marker) {
+      const color = marker.tone === "invalid" ? palette.rose : marker.tone === "seat" ? palette.mint : palette.goldHi;
+      const s = ctx.reduceMotion ? 1 : 1 + 0.08 * Math.sin(this.clock * 6);
+      for (const mesh of [this.dropMarker, this.dropMarkerFill]) {
+        mesh.position.set(marker.point.gx, y + 0.003, marker.point.gz);
+        mesh.scale.setScalar(s);
+        mesh.material.color.setHex(color);
+      }
+      this.dropMarker.material.opacity = 0.95;
+      this.dropMarkerFill.material.opacity = 0.18 + 0.08 * pulse;
+    }
+
+    // Landing dust puffs.
+    this.puffs = this.puffs.filter((puff) => {
+      puff.age += ctx.dt;
+      const t = puff.age / PUFF_LIFE_S;
+      if (t >= 1 || ctx.reduceMotion) {
+        disposeObject3D(puff.mesh);
+        return false;
+      }
+      puff.mesh.scale.setScalar(1 + t * 1.4);
+      puff.mesh.material.opacity = 0.7 * (1 - t);
+      return true;
+    });
   }
 }

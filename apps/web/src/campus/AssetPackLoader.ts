@@ -1,42 +1,65 @@
 /**
- * Loads `/assets/pack-default/{manifest,rigs,furniture}.json` + every referenced WebP through
- * `fetch` and PixiJS v8 `Assets.load`, substituting validated built-in manifests and procedural
- * canvas art whenever anything fails — the campus always renders.
+ * Loads the active theme pack's `{manifest,rigs,furniture}.json` + every referenced WebP (floor tiles,
+ * carpets, back-wall art, furniture and chair art, character rigs; decoded as same-origin `<img>`
+ * elements, allowed by the packaged `img-src 'self'` CSP) into Three.js textures, substituting
+ * validated built-in manifests and procedural canvas art whenever anything fails, so the campus
+ * always renders. Theme swaps stage every theme-owned texture (tiles, walls, furniture) atomically.
  *
- * Ownership: textures from `Assets` are shared through a ref-counted cache (StrictMode remounts
- * reuse them); procedural textures and strip sub-textures are owned and destroyed by this loader.
+ * Ownership: decoded images are shared through a ref-counted module cache (StrictMode remounts reuse
+ * them); every GPU `Texture` is owned by this loader and disposed with it. Textures keep their image
+ * CPU-side, so Three.js re-uploads them by itself after `webglcontextrestored`.
  */
-import { Assets, CanvasSource, ImageSource, Rectangle, Texture } from "pixi.js";
+import {
+  ClampToEdgeWrapping,
+  LinearFilter,
+  LinearMipmapLinearFilter,
+  RepeatWrapping,
+  SRGBColorSpace,
+  Texture,
+} from "three";
 
-import { packAssetUrl } from "../ui";
-import { DEFAULT_FLOOR_ART_WIDTH_PX, DEFAULT_TILE_WIDTH_PX } from "./constants";
+import { DEFAULT_GUILD_THEME, PACK_BASE_URL, packAssetUrl, packBaseUrlForTheme } from "../ui";
 import { createFallbackFurnitureManifest, createFallbackRigManifest } from "./fallbackManifests";
 import { parseFurnitureManifest, parsePackManifest, parseRigManifest } from "./manifestParsers";
 import type { CampusPalette } from "./palette";
-import { parseHexColor } from "./palette";
+import { palettesEqual, parseHexColor } from "./palette";
 import {
+  createBlobShadowCanvas,
   createCanvasTexture,
+  createDashCanvas,
   createRadialGlowCanvas,
+  createSparkleCanvas,
   createSunShaftCanvas,
+  createZzzCanvas,
   drawFallbackArt,
 } from "./ProceduralTextures";
+import { computeArtScale } from "./spritePlanes";
 import type {
   AssetLoadReport,
+  FurnitureLayerSpec,
   FurnitureManifest,
+  GuildTheme,
   ManifestName,
   PackManifest,
   RigManifest,
   Vec2,
-  VerticalStrip,
 } from "./types";
 
 export interface LoadedAssetPack {
   manifest: PackManifest | null;
   rigs: RigManifest;
   furniture: FurnitureManifest;
-  /** World pixels per source pixel for tiles & furniture (floor tile width → projection width). */
+  /** Furniture art px → iso world px (`tileWidthPx / floor art width`, 128 / 416 for the shipped packs). */
   artScale: number;
   report: AssetLoadReport;
+}
+
+export interface PreparedThemeSwap {
+  readonly pack: LoadedAssetPack;
+  /** Atomically commit staged textures & live palette, disposing superseded scene textures. */
+  commit: (commitPalette?: CampusPalette) => void;
+  /** Dispose staged textures without touching live textures (called if a swap is superseded). */
+  discard: () => void;
 }
 
 interface TextureRequest {
@@ -45,37 +68,89 @@ interface TextureRequest {
   height: number;
   accent: number;
   pivot: Vec2 | undefined;
+  /** True for shared rig art when the active scene-only theme manifest omits `manifests.rigs`. */
+  defaultPackOnly?: boolean;
 }
 
-// ── Shared ref-counted `Assets` cache ───────────────────────────────────────
+/** Resolve ordered fetch URLs for a pack asset (shared rigs skip absent theme URLs directly). */
+export function resolveAssetCandidates(file: string, theme: GuildTheme, defaultPackOnly = false): string[] {
+  const defaultUrl = packAssetUrl(file);
+  if (defaultPackOnly) return [defaultUrl];
+  const primaryUrl = packAssetUrl(file, theme);
+  return primaryUrl === defaultUrl ? [defaultUrl] : [primaryUrl, defaultUrl];
+}
+
+interface LoadedSlotBatch {
+  slots: LoadedTextureSlot[];
+  /** Unregister this batch from `activeBatchCleanups` once slots have been adopted or disposed. */
+  adopt: () => void;
+  /** Synchronously dispose all remaining slots in this batch and unregister it. */
+  dispose: () => void;
+}
+
+type LoadedTextureSource = "pack" | "fallback-pack" | "procedural";
+
+interface LoadedTextureSlot {
+  request: TextureRequest;
+  texture: Texture;
+  url: string | null;
+  source: LoadedTextureSource;
+  fallback: boolean;
+}
+
+/** Procedural utility textures shared by the room, furniture, characters and FX. */
+export type UtilityTextureKey = "glow" | "sunShaft" | "blobShadow" | "dash" | "sparkle" | "zzz";
+
+/** Longest side (px) of the CPU alpha masks used for pixel-accurate sprite hit testing. */
+const ALPHA_MASK_MAX_PX = 256;
+
+interface AlphaMask {
+  width: number;
+  height: number;
+  alpha: Uint8Array;
+}
+
+
+// ── Shared ref-counted decoded-image cache ─────────────────────────────────
 
 const RELEASE_GRACE_MS = 4000;
-const urlRefCounts = new Map<string, number>();
-const pendingReleases = new Map<string, ReturnType<typeof setTimeout>>();
+const imageCache = new Map<string, { promise: Promise<HTMLImageElement>; refs: number; timer: ReturnType<typeof setTimeout> | null }>();
 
-function retainUrl(url: string): void {
-  const timer = pendingReleases.get(url);
-  if (timer !== undefined) {
-    clearTimeout(timer);
-    pendingReleases.delete(url);
+function retainImage(url: string): Promise<HTMLImageElement> {
+  const cached = imageCache.get(url);
+  if (cached) {
+    if (cached.timer !== null) {
+      clearTimeout(cached.timer);
+      cached.timer = null;
+    }
+    cached.refs += 1;
+    return cached.promise;
   }
-  urlRefCounts.set(url, (urlRefCounts.get(url) ?? 0) + 1);
+  const promise = new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.decoding = "async";
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error(`image failed: ${url}`));
+    image.src = url;
+  });
+  imageCache.set(url, { promise, refs: 1, timer: null });
+  // A failed decode must not poison later mounts: forget it immediately.
+  promise.catch(() => {
+    const entry = imageCache.get(url);
+    if (entry?.promise === promise) imageCache.delete(url);
+  });
+  return promise;
 }
 
-function releaseUrl(url: string): void {
-  const next = (urlRefCounts.get(url) ?? 1) - 1;
-  if (next > 0) {
-    urlRefCounts.set(url, next);
-    return;
-  }
-  urlRefCounts.delete(url);
-  pendingReleases.set(
-    url,
-    setTimeout(() => {
-      pendingReleases.delete(url);
-      if (!urlRefCounts.has(url)) void Assets.unload(url).catch(() => undefined);
-    }, RELEASE_GRACE_MS),
-  );
+function releaseImage(url: string): void {
+  const entry = imageCache.get(url);
+  if (!entry) return;
+  entry.refs -= 1;
+  if (entry.refs > 0 || entry.timer !== null) return;
+  entry.timer = setTimeout(() => {
+    const current = imageCache.get(url);
+    if (current === entry && current.refs <= 0) imageCache.delete(url);
+  }, RELEASE_GRACE_MS);
 }
 
 class LoaderDestroyedError extends Error {
@@ -93,39 +168,72 @@ export function isLoaderDestroyedError(error: unknown): boolean {
 
 export class AssetPackLoader {
   private readonly textures = new Map<string, Texture>();
+  private readonly textureUrls = new Map<string, string>();
+  private readonly sceneFiles = new Set<string>();
   private readonly fallbackFiles = new Set<string>();
-  private readonly ownedTextures = new Set<Texture>();
-  private readonly stripTextures = new Map<string, { texture: Texture; baseFile: string }>();
-  private readonly retainedUrls = new Set<string>();
   private readonly requests = new Map<string, TextureRequest>();
-  private glow: Texture | null = null;
-  private sunShaft: Texture | null = null;
+  private readonly utility = new Map<UtilityTextureKey, Texture>();
+  private readonly alphaMasks = new Map<string, AlphaMask | null>();
+  private readonly activeBatchCleanups = new Set<() => void>();
+  private palette: CampusPalette;
+  private theme: GuildTheme;
+  private rigsManifest: RigManifest | null = null;
+  private rigsFallback = false;
+  private anisotropy = 1;
   private pack: LoadedAssetPack | null = null;
   private destroyed = false;
 
-  constructor(private readonly palette: CampusPalette) {}
+  constructor(palette: CampusPalette, theme: GuildTheme = DEFAULT_GUILD_THEME) {
+    this.palette = palette;
+    this.theme = theme;
+  }
 
   get loaded(): LoadedAssetPack | null {
     return this.pack;
   }
 
+  get activeTheme(): GuildTheme {
+    return this.theme;
+  }
+
   async load(): Promise<LoadedAssetPack> {
-    // Decode on the main thread: Pixi's worker path probes ImageBitmap support by fetching a `data:`
-    // URL, which the packaged CSP (`connect-src 'self' ipc:`) refuses. The pack is small.
-    Assets.setPreferences({ preferWorkers: false });
     const manifestFallbacks: ManifestName[] = [];
-    const manifest = await this.fetchManifest("manifest.json", parsePackManifest);
+    const manifest = await this.fetchThemeManifest("manifest.json", parsePackManifest, this.theme);
     if (!manifest) manifestFallbacks.push("manifest");
-    const rigs = await this.fetchManifest(manifest?.manifests.rigs ?? "rigs.json", parseRigManifest);
+    // Scene-only theme packs omit `manifests.rigs`; shared character rigs always come from `pack-default`.
+    const rigsPath = manifest?.manifests.rigs ?? "rigs.json";
+    const rigs = await this.fetchUrlManifest(`${PACK_BASE_URL}/${rigsPath}`, "rigs.json", parseRigManifest);
     if (!rigs) manifestFallbacks.push("rigs");
-    const furniture = await this.fetchManifest(manifest?.manifests.furniture ?? "furniture.json", parseFurnitureManifest);
+    const furniture = await this.fetchThemeManifest(manifest?.manifests.furniture ?? "furniture.json", parseFurnitureManifest, this.theme);
     if (!furniture) manifestFallbacks.push("furniture");
 
     const rigManifest = rigs ?? createFallbackRigManifest();
     const furnitureManifest = furniture ?? createFallbackFurnitureManifest();
-    this.collectRequests(rigManifest, furnitureManifest);
-    await Promise.all(Array.from(this.requests.values(), (request) => this.loadTexture(request)));
-    this.assertAlive();
+    this.rigsManifest = rigManifest;
+    this.rigsFallback = !rigs;
+
+    // Scene-only theme packs omit `manifests.rigs`; route shared character rig art directly to `pack-default`.
+    const sharedDefaultRigs = !manifest?.manifests.rigs;
+    const rigRequests = this.collectRigRequests(rigManifest, this.palette, sharedDefaultRigs);
+    const sceneRequests = this.collectSceneRequests(furnitureManifest, this.palette);
+    for (const [file, req] of rigRequests) this.requests.set(file, req);
+    for (const [file, req] of sceneRequests) {
+      this.requests.set(file, req);
+      this.sceneFiles.add(file);
+    }
+
+    const allRequests = Array.from(this.requests.values());
+    const batch = await this.loadSlotsSafely(allRequests, this.theme, this.palette);
+    if (this.destroyed) {
+      batch.dispose();
+      throw new LoaderDestroyedError();
+    }
+    for (const slot of batch.slots) {
+      this.textures.set(slot.request.file, slot.texture);
+      if (slot.url) this.textureUrls.set(slot.request.file, slot.url);
+      if (slot.fallback) this.fallbackFiles.add(slot.request.file);
+    }
+    batch.adopt();
 
     const pack: LoadedAssetPack = {
       manifest,
@@ -142,6 +250,122 @@ export class AssetPackLoader {
     return pack;
   }
 
+  /**
+   * Preload a new theme's manifests & every theme-owned texture (floor tiles, carpets, back-wall art,
+   * furniture and chairs) into a staging buffer without touching live GPU textures. Call `commit()`
+   * right after destroying the old room/furniture/ghost layers, or `discard()` if a newer theme switch
+   * superseded this one.
+   */
+  async prepareThemeSwap(theme: GuildTheme, nextPalette: CampusPalette): Promise<PreparedThemeSwap> {
+    const manifestFallbacks: ManifestName[] = [];
+    if (this.rigsFallback) manifestFallbacks.push("rigs");
+    const manifest = await this.fetchThemeManifest("manifest.json", parsePackManifest, theme);
+    if (!manifest) manifestFallbacks.push("manifest");
+    const furniture = await this.fetchThemeManifest(manifest?.manifests.furniture ?? "furniture.json", parseFurnitureManifest, theme);
+    if (!furniture) manifestFallbacks.push("furniture");
+
+    const rigManifest = this.rigsManifest ?? this.pack?.rigs ?? createFallbackRigManifest();
+    const furnitureManifest = furniture ?? createFallbackFurnitureManifest();
+    const sceneRequests = this.collectSceneRequests(furnitureManifest, nextPalette);
+    const batch = await this.loadSlotsSafely(Array.from(sceneRequests.values()), theme, nextPalette);
+    const staged = batch.slots;
+
+    if (this.destroyed) {
+      batch.dispose();
+      throw new LoaderDestroyedError();
+    }
+
+    let settled = false;
+    const nextFallbackSet = new Set(this.fallbackFiles);
+    for (const file of this.sceneFiles) nextFallbackSet.delete(file);
+    for (const slot of staged) {
+      if (slot.fallback) nextFallbackSet.add(slot.request.file);
+    }
+    const nextTextureCount = this.textures.size - this.sceneFiles.size + staged.length;
+    const pack: LoadedAssetPack = {
+      manifest,
+      rigs: rigManifest,
+      furniture: furnitureManifest,
+      artScale: computeArtScale(furnitureManifest),
+      report: {
+        texturesLoaded: nextTextureCount - nextFallbackSet.size,
+        textureFallbacks: Array.from(nextFallbackSet).sort(),
+        manifestFallbacks,
+      },
+    };
+
+    return {
+      pack,
+      discard: () => {
+        if (settled) return;
+        settled = true;
+        batch.dispose();
+      },
+      commit: (commitPalette?: CampusPalette) => {
+        if (settled) return;
+        settled = true;
+        if (this.destroyed) {
+          batch.dispose();
+          return;
+        }
+        batch.adopt();
+        const livePalette = commitPalette ?? nextPalette;
+        // Release the old theme's tile/wall/furniture textures & palette-tinted room utility textures.
+        for (const file of this.sceneFiles) {
+          this.alphaMasks.delete(file);
+          this.textures.get(file)?.dispose();
+          this.textures.delete(file);
+          const oldUrl = this.textureUrls.get(file);
+          if (oldUrl) {
+            releaseImage(oldUrl);
+            this.textureUrls.delete(file);
+          }
+          this.fallbackFiles.delete(file);
+          this.requests.delete(file);
+        }
+        this.sceneFiles.clear();
+
+        // Install staged scene textures and update live palette & theme. Compare palettes by value
+        // and only regenerate truly procedural placeholders (never replace valid decoded fallback-pack
+        // images or leak their image refs!).
+        this.theme = theme;
+        this.palette = livePalette;
+        const paletteChanged = commitPalette !== undefined && !palettesEqual(livePalette, nextPalette);
+        for (const slot of staged) {
+          const { file } = slot.request;
+          let texture = slot.texture;
+          let request = slot.request;
+          if (slot.source === "procedural" && paletteChanged) {
+            const accent = file.startsWith("tiles/") ? livePalette.gold : livePalette.lavender;
+            request = { ...slot.request, accent };
+            texture.dispose();
+            texture = this.buildFallbackTexture(request, livePalette);
+          }
+          this.sceneFiles.add(file);
+          this.requests.set(file, request);
+          this.textures.set(file, texture);
+          if (slot.url) this.textureUrls.set(file, slot.url);
+          if (slot.fallback) this.fallbackFiles.add(file);
+        }
+        this.pack = pack;
+      },
+    };
+  }
+
+  /** Adopt a new live palette (procedural fallback art drawn from now on uses it). */
+  refreshPalette(nextPalette: CampusPalette): void {
+    this.palette = nextPalette;
+  }
+
+  /** Max anisotropic filtering for floor-grazing views (call once the renderer exists). */
+  setAnisotropy(level: number): void {
+    this.anisotropy = Math.max(1, Math.min(8, Math.floor(level)));
+    for (const texture of this.textures.values()) {
+      texture.anisotropy = this.anisotropy;
+      texture.needsUpdate = true;
+    }
+  }
+
   /** Texture for a pack-relative file (procedural fallback if it never loaded). */
   getTexture(file: string): Texture {
     return this.textures.get(file) ?? this.createFallback(this.requestFor(file));
@@ -151,102 +375,55 @@ export class AssetPackLoader {
     return this.fallbackFiles.has(file);
   }
 
-  /** Declared (manifest) width ÷ actual texture width — keeps layout stable for any art size. */
-  sizeCorrection(file: string, declaredWidth: number): number {
-    const texture = this.getTexture(file);
-    return texture.width > 0 ? declaredWidth / texture.width : 1;
-  }
-
-  /** Sub-texture for one `verticalStrips` entry, sharing the base GPU source (no duplication). */
-  getStripTexture(file: string, strip: VerticalStrip, declaredWidth: number, declaredHeight: number): Texture {
-    const key = `${file}#${strip.x},${strip.y},${strip.width},${strip.height}`;
-    const cached = this.stripTextures.get(key);
-    if (cached && !cached.texture.destroyed) return cached.texture;
-    const base = this.getTexture(file);
-    const sx = declaredWidth > 0 ? base.frame.width / declaredWidth : 1;
-    const sy = declaredHeight > 0 ? base.frame.height / declaredHeight : 1;
-    const x = Math.max(0, Math.min(base.frame.width - 1, strip.x * sx));
-    const y = Math.max(0, Math.min(base.frame.height - 1, strip.y * sy));
-    const frame = new Rectangle(
-      base.frame.x + x,
-      base.frame.y + y,
-      Math.max(1, Math.min(base.frame.width - x, strip.width * sx)),
-      Math.max(1, Math.min(base.frame.height - y, strip.height * sy)),
-    );
-    const texture = new Texture({ source: base.source, frame, label: key });
-    this.stripTextures.set(key, { texture, baseFile: file });
-    return texture;
-  }
-
-  /** Soft white radial glow (tint at use). */
-  get glowTexture(): Texture {
-    this.glow ??= this.own(createCanvasTexture(createRadialGlowCanvas(), "campus:glow"));
-    return this.glow;
-  }
-
-  /** Feathered sunlight shaft gradient. */
-  get sunShaftTexture(): Texture {
-    this.sunShaft ??= this.own(createCanvasTexture(createSunShaftCanvas(), "campus:sun-shaft"));
-    return this.sunShaft;
+  /** Pixel size of a loaded texture's image (declared size for fallbacks). */
+  textureSize(file: string): { width: number; height: number } {
+    const image = this.getTexture(file).image as { width?: number; height?: number } | null;
+    const request = this.requestFor(file);
+    return { width: image?.width || request.width, height: image?.height || request.height };
   }
 
   /**
-   * After `webglcontextrestored`: Pixi re-uploads CPU-resident sources lazily; this marks every
-   * source dirty and rebuilds any source whose CPU resource was lost (re-fetch or re-draw).
-   *
-   * `isCurrent` fences the asynchronous work (P1-12): after every await the loader re-checks that it is
-   * alive and that no newer context loss superseded this restore; a source recovered for an abandoned
-   * restore is destroyed (its `ImageBitmap` closed) instead of being published.
+   * Alpha (0‥1) of a pack file at texture coordinate `(u, v)` (three.js `flipY` convention), from a
+   * lazily built CPU mask. `1` when the image cannot be read back (hit tests then use the quad).
    */
-  async reloadAllAfterContextRestore(isCurrent: () => boolean = () => true): Promise<void> {
-    const rebuilt = new Set<string>();
-    for (const [file, texture] of this.textures) {
-      this.assertCurrent(isCurrent);
-      const source = texture.source;
-      if (!source.destroyed && source.resource) {
-        source.update();
-        continue;
-      }
-      const request = this.requestFor(file);
-      let recovered: CanvasSource | ImageSource;
-      if (this.fallbackFiles.has(file)) {
-        recovered = new CanvasSource({ resource: this.drawFallback(request), transparent: true });
-      } else {
-        recovered = await this.fetchBitmapSource(file).catch(
-          () => new CanvasSource({ resource: this.drawFallback(request), transparent: true }),
-        );
-      }
-      if (this.destroyed || !isCurrent() || texture.destroyed) {
-        releaseSource(recovered);
-        this.assertCurrent(isCurrent);
-        continue;
-      }
-      texture.source = recovered;
-      rebuilt.add(file);
+  alphaAt(file: string, u: number, v: number): number {
+    let mask = this.alphaMasks.get(file);
+    if (mask === undefined) {
+      mask = this.buildAlphaMask(file);
+      this.alphaMasks.set(file, mask);
     }
-    this.assertCurrent(isCurrent);
-    for (const { texture, baseFile } of this.stripTextures.values()) {
-      if (!rebuilt.has(baseFile) || texture.destroyed) continue;
-      const base = this.textures.get(baseFile);
-      if (base) texture.source = base.source;
-    }
-    for (const owned of [this.glow, this.sunShaft]) owned?.source.update();
+    if (!mask) return 1;
+    const x = Math.min(mask.width - 1, Math.max(0, Math.floor(u * mask.width)));
+    const y = Math.min(mask.height - 1, Math.max(0, Math.floor((1 - v) * mask.height)));
+    return (mask.alpha[y * mask.width + x] ?? 255) / 255;
+  }
+
+  /** Lazily drawn procedural utility texture (owned and disposed by the loader). */
+  utilityTexture(key: UtilityTextureKey): Texture {
+    const cached = this.utility.get(key);
+    if (cached) return cached;
+    const texture = this.drawUtility(key);
+    this.utility.set(key, texture);
+    return texture;
   }
 
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    for (const { texture } of this.stripTextures.values()) texture.destroy(false);
-    this.stripTextures.clear();
-    for (const texture of this.ownedTextures) texture.destroy(true);
-    this.ownedTextures.clear();
-    for (const url of this.retainedUrls) releaseUrl(url);
-    this.retainedUrls.clear();
+    // Immediately cancel & release any already-fulfilled slots from in-flight load batches without
+    // waiting for stalled sibling requests to settle.
+    for (const cleanup of [...this.activeBatchCleanups]) cleanup();
+    this.activeBatchCleanups.clear();
+    for (const texture of this.textures.values()) texture.dispose();
+    for (const texture of this.utility.values()) texture.dispose();
     this.textures.clear();
+    this.utility.clear();
+    this.alphaMasks.clear();
+    for (const url of this.textureUrls.values()) releaseImage(url);
+    this.textureUrls.clear();
+    this.sceneFiles.clear();
     this.fallbackFiles.clear();
     this.requests.clear();
-    this.glow = null;
-    this.sunShaft = null;
     this.pack = null;
   }
 
@@ -256,14 +433,19 @@ export class AssetPackLoader {
     if (this.destroyed) throw new LoaderDestroyedError();
   }
 
-  /** Abort a restore once the loader died or a newer context loss superseded it. */
-  private assertCurrent(isCurrent: () => boolean): void {
-    if (this.destroyed || !isCurrent()) throw new LoaderDestroyedError();
+  private async fetchThemeManifest<T>(path: string, parse: (json: unknown) => T, theme: GuildTheme): Promise<T | null> {
+    const normalized = path.replace(/^\/+/, "");
+    const primaryUrl = `${packBaseUrlForTheme(theme)}/${normalized}`;
+    const primary = await this.fetchUrlManifest(primaryUrl, normalized, parse, theme !== "fantasy");
+    if (primary !== null) return primary;
+    if (theme === "fantasy") return null;
+    const fallbackUrl = `${PACK_BASE_URL}/${normalized}`;
+    return this.fetchUrlManifest(fallbackUrl, normalized, parse, false);
   }
 
-  private async fetchManifest<T>(path: string, parse: (json: unknown) => T): Promise<T | null> {
+  private async fetchUrlManifest<T>(url: string, label: string, parse: (json: unknown) => T, quiet = false): Promise<T | null> {
     try {
-      const response = await fetch(packAssetUrl(path), { cache: "no-cache" });
+      const response = await fetch(url, { cache: "no-cache" });
       this.assertAlive();
       if (!response.ok) return null;
       const json: unknown = await response.json();
@@ -271,17 +453,22 @@ export class AssetPackLoader {
       return parse(json);
     } catch (error) {
       if (isLoaderDestroyedError(error)) throw error;
-      console.warn(`[campus] ${path} unavailable: using built-in defaults`, error);
+      if (!quiet) console.warn(`[campus] ${label} unavailable: using built-in defaults`, error);
       return null;
     }
   }
 
-  private collectRequests(rigs: RigManifest, furniture: FurnitureManifest): void {
+  private collectRigRequests(
+    rigs: RigManifest,
+    palette: CampusPalette,
+    defaultPackOnly: boolean,
+  ): Map<string, TextureRequest> {
+    const map = new Map<string, TextureRequest>();
     const add = (file: string, width: number, height: number, accent: number, pivot?: Vec2): void => {
-      if (!this.requests.has(file)) this.requests.set(file, { file, width, height, accent, pivot });
+      if (!map.has(file)) map.set(file, { file, width, height, accent, pivot, defaultPackOnly });
     };
     for (const character of Object.values(rigs.characters)) {
-      const accent = parseHexColor(character.accentColor) ?? this.palette.gold;
+      const accent = parseHexColor(character.accentColor) ?? palette.gold;
       for (const view of [character.front, character.back]) {
         for (const spec of Object.values(view.parts)) {
           add(spec.file, spec.width, spec.height, accent);
@@ -290,15 +477,70 @@ export class AssetPackLoader {
       }
       add(character.drag.file, character.drag.width, character.drag.height, accent);
     }
+    return map;
+  }
+
+  /** Theme-owned art: floor tiles, carpets, back-wall art, every furniture layer and chair. */
+  private collectSceneRequests(furniture: FurnitureManifest, palette: CampusPalette): Map<string, TextureRequest> {
+    const map = new Map<string, TextureRequest>();
     for (const tile of Object.values(furniture.tiles)) {
-      add(tile.file, tile.size[0], tile.size[1], this.palette.gold, { x: tile.anchor.px, y: tile.anchor.py });
-    }
-    for (const item of Object.values(furniture.items)) {
-      // Every authored direction (`*_se` / `*_nw` art and its chair), deduplicated by file in `add`.
-      const directional = item.rotations ? Object.values(item.rotations).flatMap((spec) => [spec.frontLayer, spec.backLayer]) : [];
-      for (const layer of [item.layers.back, item.layers.front, ...directional]) {
-        if (layer) add(layer.file, layer.width, layer.height, this.palette.lavender, { x: layer.pivot.px, y: layer.pivot.py });
+      if (!map.has(tile.file)) {
+        map.set(tile.file, {
+          file: tile.file,
+          width: tile.size[0],
+          height: tile.size[1],
+          accent: palette.gold,
+          pivot: { x: tile.anchor.px, y: tile.anchor.py },
+        });
       }
+    }
+    const addLayer = (layer: FurnitureLayerSpec | null): void => {
+      if (!layer || map.has(layer.file)) return;
+      map.set(layer.file, {
+        file: layer.file,
+        width: layer.width,
+        height: layer.height,
+        accent: palette.lavender,
+        pivot: { x: layer.pivot.px, y: layer.pivot.py },
+      });
+    };
+    for (const item of Object.values(furniture.items)) {
+      addLayer(item.layers.front);
+      addLayer(item.layers.back);
+      for (const rotation of Object.values(item.rotations ?? {})) {
+        addLayer(rotation.frontLayer);
+        addLayer(rotation.backLayer);
+      }
+    }
+    return map;
+  }
+
+  private buildAlphaMask(file: string): AlphaMask | null {
+    if (typeof document === "undefined") return null;
+    const image: unknown = this.getTexture(file).image;
+    const drawable =
+      (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement) ||
+      (typeof HTMLCanvasElement !== "undefined" && image instanceof HTMLCanvasElement) ||
+      (typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap)
+        ? image
+        : null;
+    if (!drawable || drawable.width <= 0 || drawable.height <= 0) return null;
+    const scale = Math.min(1, ALPHA_MASK_MAX_PX / Math.max(drawable.width, drawable.height));
+    const width = Math.max(1, Math.round(drawable.width * scale));
+    const height = Math.max(1, Math.round(drawable.height * scale));
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const g = canvas.getContext("2d", { willReadFrequently: true });
+      if (!g) return null;
+      g.drawImage(drawable, 0, 0, width, height);
+      const rgba = g.getImageData(0, 0, width, height).data;
+      const alpha = new Uint8Array(width * height);
+      for (let i = 0; i < alpha.length; i += 1) alpha[i] = rgba[i * 4 + 3] ?? 0;
+      return { width, height, alpha };
+    } catch {
+      return null;
     }
   }
 
@@ -306,65 +548,150 @@ export class AssetPackLoader {
     return this.requests.get(file) ?? { file, width: 128, height: 128, accent: this.palette.gold, pivot: undefined };
   }
 
-  private async loadTexture(request: TextureRequest): Promise<void> {
-    const url = packAssetUrl(request.file);
-    try {
-      const texture: unknown = await Assets.load<Texture>(url);
-      if (texture instanceof Texture && !texture.destroyed) {
-        retainUrl(url);
-        if (this.destroyed) {
-          releaseUrl(url);
-          return;
-        }
-        this.retainedUrls.add(url);
-        this.textures.set(request.file, texture);
-        return;
+  /**
+   * Load every texture slot concurrently with per-batch immediate cancellation: if `destroy()` fires
+   * mid-load OR during the promise handoff before the caller adopts the slots, every fulfilled GPU
+   * texture & image ref is released synchronously and the loader never publishes after destruction.
+   */
+  private async loadSlotsSafely(
+    requests: readonly TextureRequest[],
+    theme: GuildTheme,
+    palette: CampusPalette,
+  ): Promise<LoadedSlotBatch> {
+    let aborted = false;
+    const owned: LoadedTextureSlot[] = [];
+    const disposeOwned = (): void => {
+      aborted = true;
+      for (const slot of owned) {
+        slot.texture.dispose();
+        if (slot.url) releaseImage(slot.url);
       }
-    } catch {
-      // Fall through to procedural art.
+      owned.length = 0;
+      this.activeBatchCleanups.delete(disposeOwned);
+    };
+    this.activeBatchCleanups.add(disposeOwned);
+    const tasks = requests.map(async (req): Promise<LoadedTextureSlot> => {
+      const slot = await this.loadTextureSlot(req, theme, palette, () => aborted || this.destroyed);
+      if (aborted || this.destroyed) {
+        slot.texture.dispose();
+        if (slot.url) releaseImage(slot.url);
+        throw new LoaderDestroyedError();
+      }
+      owned.push(slot);
+      return slot;
+    });
+    const results = await Promise.allSettled(tasks);
+    if (aborted || this.destroyed) {
+      disposeOwned();
+      throw new LoaderDestroyedError();
     }
-    if (!this.destroyed) this.createFallback(request);
+    const rejected = results.find((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+    if (rejected) {
+      disposeOwned();
+      throw rejected.reason;
+    }
+    // Keep `disposeOwned` registered across the async return handoff until the caller synchronously
+    // calls `adopt()` (after taking ownership) or `dispose()`.
+    const slots = results.map((entry) => (entry as PromiseFulfilledResult<LoadedTextureSlot>).value);
+    return {
+      slots,
+      adopt: () => {
+        this.activeBatchCleanups.delete(disposeOwned);
+      },
+      dispose: disposeOwned,
+    };
   }
 
-  private drawFallback(request: TextureRequest): HTMLCanvasElement {
-    return drawFallbackArt(request.file, request.width, request.height, {
-      palette: this.palette,
+  private async loadTextureSlot(
+    request: TextureRequest,
+    theme: GuildTheme,
+    palette: CampusPalette,
+    isCancelled: () => boolean = () => this.destroyed,
+  ): Promise<LoadedTextureSlot> {
+    const candidates = resolveAssetCandidates(request.file, theme, request.defaultPackOnly);
+    for (let i = 0; i < candidates.length; i += 1) {
+      const url = candidates[i]!;
+      const isCrossPackFallback = i > 0;
+      try {
+        const image = await retainImage(url);
+        if (isCancelled()) {
+          releaseImage(url);
+          throw new LoaderDestroyedError();
+        }
+        // Never pair a pack-default sprite with mismatched themed pixel geometry (e.g. 486x509
+        // stretched into 486x389): fall through to a geometry-matched procedural placeholder.
+        if (isCrossPackFallback && request.width > 0 && request.height > 0) {
+          const reqRatio = request.width / request.height;
+          const imgRatio = image.width / Math.max(1, image.height);
+          const ratioDelta = Math.abs(reqRatio - imgRatio) / reqRatio;
+          if (ratioDelta > 0.05) {
+            releaseImage(url);
+            continue;
+          }
+        }
+        const source: LoadedTextureSource = isCrossPackFallback ? "fallback-pack" : "pack";
+        return { request, texture: this.configure(new Texture(image), request.file), url, source, fallback: isCrossPackFallback };
+      } catch (error) {
+        if (isLoaderDestroyedError(error)) throw error;
+      }
+    }
+    if (isCancelled()) throw new LoaderDestroyedError();
+    return { request, texture: this.buildFallbackTexture(request, palette), url: null, source: "procedural", fallback: true };
+  }
+
+  private configure(texture: Texture, label: string): Texture {
+    texture.name = label;
+    texture.colorSpace = SRGBColorSpace;
+    texture.wrapS = ClampToEdgeWrapping;
+    texture.wrapT = ClampToEdgeWrapping;
+    texture.minFilter = LinearMipmapLinearFilter;
+    texture.magFilter = LinearFilter;
+    texture.generateMipmaps = true;
+    texture.anisotropy = this.anisotropy;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  private buildFallbackTexture(request: TextureRequest, palette: CampusPalette): Texture {
+    const canvas = drawFallbackArt(request.file, request.width, request.height, {
+      palette,
       accent: request.accent,
       pivot: request.pivot,
     });
+    return this.configure(createCanvasTexture(canvas, `fallback:${request.file}`), `fallback:${request.file}`);
   }
 
   private createFallback(request: TextureRequest): Texture {
-    const texture = this.own(createCanvasTexture(this.drawFallback(request), `fallback:${request.file}`));
+    const texture = this.buildFallbackTexture(request, this.palette);
     this.textures.set(request.file, texture);
     this.fallbackFiles.add(request.file);
     return texture;
   }
 
-  private own(texture: Texture): Texture {
-    this.ownedTextures.add(texture);
-    return texture;
+  private drawUtility(key: UtilityTextureKey): Texture {
+    const palette = this.palette;
+    const colour = (canvas: HTMLCanvasElement, repeat = false): Texture => {
+      const texture = createCanvasTexture(canvas, `campus:${key}`);
+      if (repeat) {
+        texture.wrapS = RepeatWrapping;
+        texture.wrapT = RepeatWrapping;
+      }
+      texture.anisotropy = this.anisotropy;
+      return texture;
+    };
+    switch (key) {
+      case "glow":
+        return colour(createRadialGlowCanvas());
+      case "sunShaft":
+        return colour(createSunShaftCanvas());
+      case "blobShadow":
+        return colour(createBlobShadowCanvas());
+      case "dash":
+        return colour(createDashCanvas(), true);
+      case "sparkle":
+        return colour(createSparkleCanvas());
+      case "zzz":
+        return colour(createZzzCanvas(palette));
+    }
   }
-
-  private async fetchBitmapSource(file: string): Promise<ImageSource> {
-    const response = await fetch(packAssetUrl(file));
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const bitmap = await createImageBitmap(await response.blob());
-    return new ImageSource({ resource: bitmap });
-  }
-}
-
-/** Free a recovered-but-abandoned source (and its decoded `ImageBitmap`, if any). */
-function releaseSource(source: CanvasSource | ImageSource): void {
-  const resource: unknown = source.resource;
-  if (typeof ImageBitmap !== "undefined" && resource instanceof ImageBitmap) resource.close();
-  source.destroy();
-}
-
-function computeArtScale(furniture: FurnitureManifest): number {
-  const floor =
-    furniture.tiles.tile_wood ?? Object.values(furniture.tiles).find((tile) => tile.kind === "floor");
-  const width = floor?.size[0] ?? DEFAULT_FLOOR_ART_WIDTH_PX;
-  const tileWidth = furniture.projection.tileWidthPx || DEFAULT_TILE_WIDTH_PX;
-  return width > 0 ? tileWidth / width : DEFAULT_TILE_WIDTH_PX / DEFAULT_FLOOR_ART_WIDTH_PX;
 }

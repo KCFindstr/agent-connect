@@ -26,7 +26,7 @@ crates/acr-cli  apps/desktop/src-tauri
 packages/shared-types  (1:1 TypeScript mirror of Rust IPC/HTTP/WS contracts)
    ▲
    │
-apps/web               (Vite + React + Tailwind + Zustand + PixiJS v8 UI)
+apps/web               (Vite + React + Tailwind + Zustand + Three.js 3D UI)
 
 assets/ & tools/asset-pipeline/   (Art pipeline & modular CC BY-NC-SA 4.0 asset packs)
 ```

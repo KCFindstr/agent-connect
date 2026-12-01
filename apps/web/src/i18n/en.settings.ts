@@ -50,6 +50,14 @@ export const enSettings = {
   "settings.swarm.uncapped": "No cap",
 
   // ── Appearance & Audio ───────────────────────────────────────
+  "settings.theme": "Guild Theme & Scene",
+  "settings.theme.description": "Switch the interface skin and 3D campus furniture style together.",
+  "settings.theme.modern": "Modern Studio",
+  "settings.theme.modern.description": "Clean porcelain glass, cobalt accents, and bright birch studio floors.",
+  "settings.theme.fantasy": "Sunlit Fantasy",
+  "settings.theme.fantasy.description": "Warm parchment, antique gold trim, and cosy honey-oak guildhall.",
+  "settings.theme.cyberpunk": "Cyberpunk Loft",
+  "settings.theme.cyberpunk.description": "Obsidian glass HUD, neon cyan rails, and dark netrunner loft tiles.",
   "settings.lightingMood.description": "Sets the ambience of the whole guildhouse.",
   "settings.lightingMood.morning.description": "Bright, airy, sky-blue sunlight.",
   "settings.lightingMood.afternoon.description": "Warm honey light through tall windows.",
@@ -60,6 +68,11 @@ export const enSettings = {
   "settings.hoverTipDelay.description": "How long to pause over a companion or Project Carpet before its stats card opens.",
   "settings.hoverTipDelay.instant": "Instant",
   "settings.hoverTipDelay.ms": "{ms} ms",
+  "settings.section.developer": "Developer",
+  "settings.dev.badge": "Dev build only",
+  "settings.dev.walkOnDrop": "Walk after drag drop",
+  "settings.dev.walkOnDrop.description":
+    "Play a walk animation from the previous position to the drop target after releasing a dragged character so you can inspect walking and 3D layering.",
   "settings.audio.description": "Gentle harp and bell chimes for approvals, mentions, and rewards.",
   "settings.audio.on": "Chimes on",
   "settings.audio.muted": "Chimes muted",

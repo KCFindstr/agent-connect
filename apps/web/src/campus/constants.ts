@@ -18,14 +18,17 @@ export const DEFAULT_LAYER_ORDER: LayerOrderMap = Object.freeze({
 export const DEFAULT_TILE_WIDTH_PX = 128;
 export const DEFAULT_TILE_HEIGHT_PX = 64;
 
-/** Source pixel width of the reference floor tile — the pack's art density anchor. */
+/** Source pixel width of the reference floor tile (the pack's art density anchor). */
 export const DEFAULT_FLOOR_ART_WIDTH_PX = 416;
 
 /** Frame delta clamp after tab hide / breakpoint stalls (seconds). */
 export const MAX_FRAME_DT_S = 0.05;
 
-/** Quantized camera zoom steps (`0.55` → `2.0`). */
-export const ZOOM_STEPS: readonly number[] = [0.55, 0.65, 0.75, 0.875, 1, 1.15, 1.3, 1.5, 1.75, 2];
+/**
+ * Quantized camera zoom steps (`0.4` → `2.0`). Two extra wide steps let the reset view frame a whole
+ * room (floor diamond + back-wall art) on laptop screens.
+ */
+export const ZOOM_STEPS: readonly number[] = [0.4, 0.47, 0.55, 0.65, 0.75, 0.875, 1, 1.15, 1.3, 1.5, 1.75, 2];
 export const DEFAULT_ZOOM = 1;
 
 /** Keyboard pan speed in CSS px/s (divided by zoom so it feels constant on screen). */
@@ -52,7 +55,7 @@ export const PEER_EXCHANGE_MAX_TILES = 5;
 /** Mini-chibis rendered per Lead before collapsing into a `+N` badge. */
 export const MAX_VISIBLE_SUBAGENTS = 6;
 
-/** Far-limb cool anime shadow as a multiplicative Pixi tint (≈ `#261C44 @ 0.18`). */
+/** Far-limb cool anime shadow as a multiplicative cutout material tint (≈ `#261C44 @ 0.18`). */
 export const FAR_LIMB_TINT = 0xd7d2e6;
 
 /** Procedural contact shadow defaults (`furniture.json → projection.proceduralShadow`). */

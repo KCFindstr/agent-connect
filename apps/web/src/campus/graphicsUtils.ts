@@ -1,49 +1,6 @@
-/** Small shared Pixi helpers (dashed polylines, iso diamonds, draped carpets, Pod glyphs). */
-import type { Graphics, Sprite } from "pixi.js";
-
+/** Small pure geometry helpers shared by the 3D campus (Bézier sampling, Pod shape glyphs). */
 import type { ShapeKind } from "../ui";
-import { affineFromTriangles, toPixiMatrix } from "./Affine";
-import { gridToWorld, type IsoProjection } from "./IsoMath";
-import type { GridBounds, Vec2 } from "./types";
-
-/**
- * Append a dashed polyline to `g` (stroke afterwards). `offset` scrolls the dash pattern,
- * which animates "flowing" cables and tethers.
- */
-export function dashPolyline(g: Graphics, points: readonly Vec2[], dash: number, gap: number, offset = 0): Graphics {
-  const period = Math.max(0.001, dash + gap);
-  let phase = ((offset % period) + period) % period;
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const a = points[i];
-    const b = points[i + 1];
-    if (!a || !b) continue;
-    const len = Math.hypot(b.x - a.x, b.y - a.y);
-    if (len < 1e-3) continue;
-    const ux = (b.x - a.x) / len;
-    const uy = (b.y - a.y) / len;
-    let t = -phase;
-    while (t < len) {
-      const start = Math.max(0, t);
-      const end = Math.min(len, t + dash);
-      if (end > start) {
-        g.moveTo(a.x + ux * start, a.y + uy * start);
-        g.lineTo(a.x + ux * end, a.y + uy * end);
-      }
-      t += period;
-    }
-    phase = (phase + len) % period;
-  }
-  return g;
-}
-
-/** Append a solid polyline (stroke afterwards). */
-export function polyline(g: Graphics, points: readonly Vec2[]): Graphics {
-  const first = points[0];
-  if (!first) return g;
-  g.moveTo(first.x, first.y);
-  for (const p of points.slice(1)) g.lineTo(p.x, p.y);
-  return g;
-}
+import type { Vec2, Vec3 } from "./types";
 
 /** Sample a quadratic Bézier (for arcs that also need dashing / tangents). */
 export function sampleQuadratic(p0: Vec2, c: Vec2, p1: Vec2, segments: number): Vec2[] {
@@ -59,37 +16,21 @@ export function sampleQuadratic(p0: Vec2, c: Vec2, p1: Vec2, segments: number): 
   return pts;
 }
 
-/** Flat `[x, y, …]` corners of a continuous floor rectangle (top, right, bottom, left). */
-export function floorRectPolygon(bounds: GridBounds, proj: IsoProjection): number[] {
-  const corners = [
-    gridToWorld(bounds.minGx, bounds.minGz, 0, proj),
-    gridToWorld(bounds.maxGx, bounds.minGz, 0, proj),
-    gridToWorld(bounds.maxGx, bounds.maxGz, 0, proj),
-    gridToWorld(bounds.minGx, bounds.maxGz, 0, proj),
-  ];
-  return corners.flatMap((p) => [p.x, p.y]);
+/** Point on a 3D quadratic Bézier at `t ∈ [0, 1]`. */
+export function quadraticPoint3(p0: Vec3, c: Vec3, p1: Vec3, t: number): Vec3 {
+  const mt = 1 - t;
+  return {
+    x: mt * mt * p0.x + 2 * mt * t * c.x + t * t * p1.x,
+    y: mt * mt * p0.y + 2 * mt * t * c.y + t * t * p1.y,
+    z: mt * mt * p0.z + 2 * mt * t * c.z + t * t * p1.z,
+  };
 }
 
-/** Drape the diamond `rug_pod` art (top, right and left texture corners) over a floor rectangle. */
-export function drapeRugSprite(sprite: Sprite, bounds: GridBounds, proj: IsoProjection): void {
-  const { width, height } = sprite.texture;
-  const matrix = affineFromTriangles(
-    [
-      { x: width / 2, y: 0 },
-      { x: width, y: height / 2 },
-      { x: 0, y: height / 2 },
-    ],
-    [
-      gridToWorld(bounds.minGx, bounds.minGz, 0, proj),
-      gridToWorld(bounds.maxGx, bounds.minGz, 0, proj),
-      gridToWorld(bounds.minGx, bounds.maxGz, 0, proj),
-    ],
-  );
-  sprite.setFromMatrix(toPixiMatrix(matrix));
-}
-
-export function tileDiamond(gx: number, gz: number, proj: IsoProjection, inset = 0): number[] {
-  return floorRectPolygon({ minGx: gx + inset, minGz: gz + inset, maxGx: gx + 1 - inset, maxGz: gz + 1 - inset }, proj);
+/** Sample a 3D quadratic Bézier into `segments + 1` points. */
+export function sampleQuadratic3(p0: Vec3, c: Vec3, p1: Vec3, segments: number): Vec3[] {
+  const pts: Vec3[] = [];
+  for (let i = 0; i <= segments; i += 1) pts.push(quadraticPoint3(p0, c, p1, i / segments));
+  return pts;
 }
 
 function regular(sides: number, r: number, rotation: number): Vec2[] {
@@ -133,11 +74,4 @@ export function shapeGlyphPolygon(shape: ShapeKind, r: number): Vec2[] | null {
         { x: -r * 0.85, y: -r * 0.7 },
       ];
   }
-}
-
-/** Append a glyph (optionally squashed onto the floor plane with `yScale`) — fill/stroke after. */
-export function glyphPath(g: Graphics, shape: ShapeKind, cx: number, cy: number, r: number, yScale = 1): Graphics {
-  const pts = shapeGlyphPolygon(shape, r);
-  if (!pts) return g.ellipse(cx, cy, r, r * yScale);
-  return g.poly(pts.flatMap((p) => [cx + p.x, cy + p.y * yScale]), true);
 }

@@ -1,6 +1,6 @@
 # Agent Connect: Re:Code
 
-A cross-platform desktop **Guildhouse Campus** for orchestrating Claude Code, Codex, ACP agents (`agy acp`, Gemini CLI, OpenCode), and BYOK models side by side, powered by a pure-Rust core daemon, Tauri v2 desktop shell, React + TypeScript UI, and PixiJS v8 2.5D isometric renderer.
+A cross-platform desktop **Guildhouse Campus** for orchestrating Claude Code, Codex, ACP agents (`agy acp`, Gemini CLI, OpenCode), and BYOK models side by side, powered by a pure-Rust core daemon, Tauri v2 desktop shell, React + TypeScript UI, and a Three.js real-time 3D campus renderer.
 
 ## Architecture Overview
 
@@ -10,7 +10,7 @@ A cross-platform desktop **Guildhouse Campus** for orchestrating Claude Code, Co
 - **Stdio MCP Shim & CLI (`crates/acr-cli`)**: The `acr` binary exposing `acr mcp serve` (uniform stdio MCP shim over private local IPC) and `acr world|board|stats` subcommands.
 - **Desktop Shell (`apps/desktop/src-tauri`)**: Tauri v2 wrapper with narrow IPC commands, system tray lifecycle, strict CSP, and isolated unprivileged secondary preview WebView.
 - **Shared Frontend Contracts (`packages/shared-types`)**: Strict TypeScript DTOs mirroring Rust IPC, HTTP, and WebSocket contracts.
-- **Frontend Web App (`apps/web`)**: Vite + React + TypeScript + Tailwind CSS + Zustand + PixiJS v8 + Lucide icons.
+- **Frontend Web App (`apps/web`)**: Vite + React + TypeScript + Tailwind CSS + Zustand + Three.js + Lucide icons.
 
 See [`docs/contracts.md`](./docs/contracts.md) for module boundaries, wire contracts, SQLite schema overview, and coding standards.
 

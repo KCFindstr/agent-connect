@@ -6,38 +6,93 @@
  * Every edit control follows `capabilities.buildEdit` (P1-09): a transport that cannot commit layout
  * edits shows why instead.
  */
-import { Archive, Ban, Check, LockKeyhole, Redo2, RotateCw, Sparkles, Trash2, Undo2 } from "lucide-react";
+import { Archive, Ban, Check, LockKeyhole, Package, Redo2, RotateCw, Sparkles, Trash2, Undo2 } from "lucide-react";
 import type { ReactElement } from "react";
+import { useState } from "react";
 
 import { nextRot } from "../../campus";
 import { useI18n } from "../../i18n";
 import { isProjectAnchorKind } from "../../services";
 import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
+import type { GuildTheme } from "../../ui";
 import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx } from "../../ui";
 import type { BuildCatalogItem } from "./buildCatalog";
-import { BUILD_CATALOG, catalogItemFor } from "./buildCatalog";
+import { BUILD_CATALOG, catalogFallbackThumbnailUrl, catalogItemFor, catalogThumbnailUrl } from "./buildCatalog";
 import { facingLabelKey, facingNameKey } from "./projectFounding";
 import { useBuildHotkeys } from "./useBuildHotkeys";
 
-function CatalogButton({ item, selected, locked, onPick }: { item: BuildCatalogItem; selected: boolean; locked: boolean; onPick: () => void }): ReactElement {
+function CatalogThumbnail({ item, theme }: { item: BuildCatalogItem; theme: GuildTheme }): ReactElement {
+  const primaryUrl = catalogThumbnailUrl(item, theme);
+  const fallbackUrl = catalogFallbackThumbnailUrl(item);
+  const [stage, setStage] = useState<"theme" | "default" | "placeholder">("theme");
+  const activeSrc = stage === "theme" ? primaryUrl : stage === "default" ? fallbackUrl : null;
+
+  const onThumbnailError = (): void => {
+    if (stage === "theme" && fallbackUrl !== primaryUrl) {
+      setStage("default");
+    } else {
+      setStage("placeholder");
+    }
+  };
+
+  if (!activeSrc) {
+    return (
+      <span
+        aria-hidden="true"
+        className="grid size-12 place-items-center rounded-xl border border-gold/40 bg-vellum text-ink-soft"
+      >
+        <Package size={22} strokeWidth={2.2} />
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={activeSrc}
+      alt=""
+      draggable={false}
+      decoding="async"
+      onError={onThumbnailError}
+      className="size-14 object-contain"
+    />
+  );
+}
+
+function CatalogButton({
+  item,
+  theme,
+  selected,
+  locked,
+  disabled = false,
+  onPick,
+}: {
+  item: BuildCatalogItem;
+  theme: GuildTheme;
+  selected: boolean;
+  locked: boolean;
+  disabled?: boolean;
+  onPick: () => void;
+}): ReactElement {
   const { t } = useI18n();
   const label = t(item.labelKey);
   const lockedHint = t("build.lockedHint", { coins: item.unlockCoins });
+  const isDisabled = locked || disabled;
+
   return (
     <GuildTooltip content={locked ? lockedHint : label} side="top">
       <button
         type="button"
         aria-pressed={selected}
         aria-label={locked ? `${label}: ${lockedHint}` : label}
-        disabled={locked}
+        disabled={isDisabled}
         onClick={onPick}
         className={cx(
           "relative grid size-16 flex-none place-items-center rounded-2xl border-2 bg-parchment-elevated p-1 transition-transform",
           selected ? "scale-105 border-sky bg-sky/15 shadow-md" : "border-gold/50 hover:-translate-y-0.5 hover:border-gold",
-          locked && "cursor-not-allowed opacity-55 grayscale",
+          isDisabled && "cursor-not-allowed opacity-55 grayscale",
         )}
       >
-        <img src={item.thumbnail} alt="" draggable={false} decoding="async" className="size-14 object-contain" />
+        <CatalogThumbnail key={`${item.assetId}:${theme}`} item={item} theme={theme} />
         {locked ? (
           <span className="absolute -top-1.5 -right-1.5 inline-flex items-center gap-0.5 rounded-full border-2 border-parchment-elevated bg-oak px-1 py-0.5 text-[10px] font-extrabold text-white">
             <LockKeyhole size={10} strokeWidth={3} aria-hidden="true" />
@@ -49,9 +104,15 @@ function CatalogButton({ item, selected, locked, onPick }: { item: BuildCatalogI
   );
 }
 
-export function BuildModeDock(): ReactElement {
+export interface BuildModeDockProps {
+  /** True only while the owning desktop campus renderer is `"ready"` (gates layout mutations during context loss). */
+  campusReady?: boolean;
+}
+
+export function BuildModeDock({ campusReady = true }: BuildModeDockProps): ReactElement {
   const { t } = useI18n();
   const coins = useGuildCoins();
+  const guildTheme = useUiStore((state) => state.guildTheme);
   const draft = useUiStore((state) => state.buildDraft);
   const creative = useUiStore((state) => state.creativeModeUnlocked);
   const snapshot = useGuildStore((state) => state.snapshot);
@@ -59,7 +120,8 @@ export function BuildModeDock(): ReactElement {
   const canRedo = useGuildStore((state) => state.redoStack.length > 0);
   const orphanCount = useGuildStore((state) => state.orphanedProjects.length);
   const editable = useGuildStore((state) => state.capabilities.buildEdit);
-  useBuildHotkeys(editable);
+  const canMutate = editable && campusReady;
+  useBuildHotkeys(canMutate);
 
   const ui = useUiStore.getState;
   const guild = useGuildStore.getState;
@@ -68,20 +130,33 @@ export function BuildModeDock(): ReactElement {
   const sendsToStorage = moving !== null && isProjectAnchorKind(moving.kind) && moving.projectId !== null;
 
   const pick = (item: BuildCatalogItem): void => {
+    if (!canMutate) return;
     const selected = draft?.assetId === item.assetId && !draft.movingObjectId;
     ui().setBuildDraft(selected ? null : { assetId: item.assetId, stationKind: item.stationKind, rot: draft?.rot ?? 0, movingObjectId: null });
   };
 
   const rotate = (): void => {
-    if (draft) ui().setBuildDraft({ ...draft, rot: nextRot(draft.rot) });
+    if (!canMutate || !draft) return;
+    ui().setBuildDraft({ ...draft, rot: nextRot(draft.rot) });
+  };
+
+  const undo = (): void => {
+    if (!canMutate || !canUndo) return;
+    void guild().undoBuild();
+  };
+
+  const redo = (): void => {
+    if (!canMutate || !canRedo) return;
+    void guild().redoBuild();
   };
 
   const remove = (): void => {
-    if (!moving) return;
+    if (!canMutate || !moving) return;
     void guild().orphanDesk(moving.id).then(() => ui().setBuildDraft(null));
   };
 
   const setCreative = (enabled: boolean): void => {
+    if (!canMutate) return;
     ui().setCreativeModeUnlocked(enabled);
     void guild().updateSettings({ creativeUnlockAll: enabled });
   };
@@ -119,8 +194,10 @@ export function BuildModeDock(): ReactElement {
           <CatalogButton
             key={item.assetId}
             item={item}
+            theme={guildTheme}
             selected={draft?.assetId === item.assetId && !draft.movingObjectId}
             locked={!editable || (!creative && coins < item.unlockCoins)}
+            disabled={!campusReady}
             onPick={() => pick(item)}
           />
         ))}
@@ -130,7 +207,7 @@ export function BuildModeDock(): ReactElement {
           size="sm"
           variant="ghost"
           leadingIcon={<RotateCw />}
-          disabled={!draft || !editable}
+          disabled={!draft || !canMutate}
           onClick={rotate}
           aria-keyshortcuts="R"
           aria-label={draft ? t("build.rotate.aria", { facing: t(facingNameKey(draft.rot)) }) : undefined}
@@ -143,19 +220,19 @@ export function BuildModeDock(): ReactElement {
           ) : null}
           <kbd className="font-mono text-[10px] opacity-70">R</kbd>
         </GuildButton>
-        <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("build.undo")} (Ctrl+Z)`} aria-keyshortcuts="Control+Z" disabled={!canUndo || !editable} onClick={() => void guild().undoBuild()}>
+        <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("build.undo")} (Ctrl+Z)`} aria-keyshortcuts="Control+Z" disabled={!canUndo || !canMutate} onClick={undo}>
           <Undo2 />
         </GuildButton>
-        <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("build.redo")} (Ctrl+Y)`} aria-keyshortcuts="Control+Y" disabled={!canRedo || !editable} onClick={() => void guild().redoBuild()}>
+        <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("build.redo")} (Ctrl+Y)`} aria-keyshortcuts="Control+Y" disabled={!canRedo || !canMutate} onClick={redo}>
           <Redo2 />
         </GuildButton>
         {moving ? (
-          <GuildButton size="sm" variant="rose" leadingIcon={sendsToStorage ? <Archive /> : <Trash2 />} disabled={!editable} onClick={remove}>
+          <GuildButton size="sm" variant="rose" leadingIcon={sendsToStorage ? <Archive /> : <Trash2 />} disabled={!canMutate} onClick={remove}>
             {sendsToStorage ? t("build.sendToStorage") : t("build.remove")}
           </GuildButton>
         ) : null}
         <span className="mx-1 h-6 w-px bg-gold/50" aria-hidden="true" />
-        <GuildToggle size="sm" tone="lavender" checked={creative} onChange={setCreative} label={<span className="inline-flex items-center gap-1"><Sparkles size={13} aria-hidden="true" />{t("build.creative")}</span>} />
+        <GuildToggle size="sm" tone="lavender" checked={creative} disabled={!canMutate} onChange={setCreative} label={<span className="inline-flex items-center gap-1"><Sparkles size={13} aria-hidden="true" />{t("build.creative")}</span>} />
         <GuildButton size="sm" variant="wood" leadingIcon={<Archive />} onClick={() => ui().setProjectStorageOpen(true)} className="relative overflow-visible">
           {t("build.storage.title")}
           {orphanCount > 0 ? <CountBubble count={orphanCount} className="absolute -top-1.5 -right-1.5" /> : null}

@@ -55,6 +55,8 @@ export const en = {
   "campus.zoomIn": "Zoom in",
   "campus.zoomOut": "Zoom out",
   "campus.resetCamera": "Reset view",
+  "campus.rotateLeft": "Rotate view left",
+  "campus.rotateRight": "Rotate view right",
   "campus.focusSeat": "Focus on {name}",
   "campus.noPods": "No Project Pods yet. Found your first guild project to begin!",
   "campus.createPod": "Found a Project Pod",
@@ -74,7 +76,7 @@ export const en = {
   "campus.station.decor": "Decoration",
   "campus.station.rug_pod": "Project Carpet",
   "campus.canvasLabel":
-    "Guildhouse campus map. Drag to pan, scroll or pinch to zoom, WASD or arrow keys to move the camera.",
+    "2.5D Guildhouse campus. Drag or right-drag to pan, scroll or pinch to zoom, WASD or arrow keys to move the camera.",
   "campus.renderer.contextLost": "Repainting the guildhouse…",
   "campus.renderer.failed": "The campus canvas couldn't start: WebGL is unavailable on this device.",
   "campus.overlay.openApprovals": "{name}: {count} awaiting approval · open Approvals",

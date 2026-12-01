@@ -10,7 +10,7 @@ export interface OverlayApprovalSealProps {
   onOpenApprovals: (seatId: SeatId) => void;
 }
 
-/** Pulsing amber "!" crest above a seat with pending approvals — opens the Approvals tab. */
+/** Pulsing amber "!" crest above a seat with pending approvals that opens the Approvals tab. */
 export function OverlayApprovalSeal({ item, onOpenApprovals }: OverlayApprovalSealProps): ReactElement {
   const { t } = useI18n();
   return (

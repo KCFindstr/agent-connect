@@ -7,8 +7,15 @@ import { create } from "zustand";
 
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
-import type { LightingMood, MotionPreference } from "../ui";
-import { LIGHTING_MOODS, applyLightingMood, applyMotionPreference } from "../ui";
+import type { GuildTheme, LightingMood, MotionPreference } from "../ui";
+import {
+  DEFAULT_GUILD_THEME,
+  LIGHTING_MOODS,
+  applyGuildTheme,
+  applyLightingMood,
+  applyMotionPreference,
+  isGuildTheme,
+} from "../ui";
 
 export type InspectorTab = "profile" | "chat" | "subagents" | "artifacts" | "terminal" | "reward";
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
@@ -25,15 +32,55 @@ export interface SeatMoveRequest {
 export { DEFAULT_HOVER_TIP_DELAY_MS };
 export const INSPECTOR_DEFAULT_WIDTH_PX = 460;
 export const PROJECT_TALK_DRAWER_WIDTH_PX = 480;
-const STORAGE_KEY = "acr.ui";
+/** Legacy single-JSON storage key retained as a read-only migration fallback. */
+export const UI_STORAGE_KEY = "acr.ui";
 
-interface PersistedUi {
+/** Independent per-preference localStorage keys so concurrent cross-tab writes never clobber unrelated settings. */
+export const UI_PREF_KEYS = {
+  guildTheme: "acr.ui.guildTheme",
+  lightingMood: "acr.ui.lightingMood",
+  reduceMotionOverride: "acr.ui.motion",
+  inspectorWidthPx: "acr.ui.inspectorWidthPx",
+  minimapOpen: "acr.ui.minimapOpen",
+  hoverTipDelayMs: "acr.ui.hoverTipDelayMs",
+  devWalkOnDrop: "acr.ui.devWalkOnDrop",
+} as const;
+
+export type UiPrefField = keyof typeof UI_PREF_KEYS;
+export type UiPrefStorageKey = (typeof UI_PREF_KEYS)[UiPrefField];
+
+const PREF_KEY_TO_FIELD: Readonly<Record<UiPrefStorageKey, UiPrefField>> = {
+  [UI_PREF_KEYS.guildTheme]: "guildTheme",
+  [UI_PREF_KEYS.lightingMood]: "lightingMood",
+  [UI_PREF_KEYS.reduceMotionOverride]: "reduceMotionOverride",
+  [UI_PREF_KEYS.inspectorWidthPx]: "inspectorWidthPx",
+  [UI_PREF_KEYS.minimapOpen]: "minimapOpen",
+  [UI_PREF_KEYS.hoverTipDelayMs]: "hoverTipDelayMs",
+  [UI_PREF_KEYS.devWalkOnDrop]: "devWalkOnDrop",
+};
+
+function fieldForPrefKey(key: string): UiPrefField | null {
+  return Object.prototype.hasOwnProperty.call(PREF_KEY_TO_FIELD, key)
+    ? PREF_KEY_TO_FIELD[key as UiPrefStorageKey]
+    : null;
+}
+
+export interface PersistedUi {
+  guildTheme: GuildTheme;
   lightingMood: LightingMood;
   reduceMotionOverride: boolean | null;
   inspectorWidthPx: number;
   minimapOpen: boolean;
   hoverTipDelayMs: number;
+  /**
+   * Dev-build-only campus toggle: play a walk animation from the pre-drag spot to the drop point
+   * after releasing a dragged character. Always `false` in production builds.
+   */
+  devWalkOnDrop: boolean;
 }
+
+/** Developer toggles exist only in `vite dev` builds and are compiled out of production bundles. */
+export const DEV_TOGGLES_ENABLED = import.meta.env.DEV;
 
 export interface UiState extends PersistedUi {
   inspectorOpen: boolean;
@@ -64,6 +111,8 @@ export interface UiState extends PersistedUi {
   /** Pod the Project Showcase opens focused on (null = the full showcase overview). */
   projectShowcasePodId: ProjectId | null;
   seatMoveRequest: SeatMoveRequest | null;
+  /** Emitted when the cross-pod confirmation modal is cancelled so the campus restores the prior seat. */
+  seatMoveCancelled: { seatId: SeatId; nonce: number } | null;
   paletteOpen: boolean;
   rosterOpen: boolean;
   quickPromptExpanded: boolean;
@@ -97,13 +146,16 @@ export interface UiActions {
   openProjectShowcase: (projectId?: ProjectId | null) => void;
   closeProjectShowcase: () => void;
   requestSeatMove: (request: SeatMoveRequest | null) => void;
+  cancelSeatMove: () => void;
   setPaletteOpen: (open: boolean) => void;
   setRosterOpen: (open: boolean) => void;
   setQuickPromptExpanded: (expanded: boolean) => void;
   toggleMinimap: () => void;
+  setGuildTheme: (theme: GuildTheme) => void;
   setLightingMood: (mood: LightingMood) => void;
   setReduceMotionOverride: (override: boolean | null) => void;
   setHoverTipDelayMs: (ms: number) => void;
+  setDevWalkOnDrop: (enabled: boolean) => void;
   setMobileTab: (tab: MobileTab) => void;
   setCompanionUnlocked: (unlocked: boolean) => void;
   setCompanionLockPreview: (locked: boolean) => void;
@@ -115,28 +167,165 @@ function isLightingMood(value: unknown): value is LightingMood {
   return typeof value === "string" && (LIGHTING_MOODS as readonly string[]).includes(value);
 }
 
-function loadPersisted(): PersistedUi {
-  const fallback: PersistedUi = {
+function defaultPersistedUi(): PersistedUi {
+  return {
+    guildTheme: DEFAULT_GUILD_THEME,
     lightingMood: "morning",
     reduceMotionOverride: null,
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
     minimapOpen: false,
     hoverTipDelayMs: DEFAULT_HOVER_TIP_DELAY_MS,
+    devWalkOnDrop: false,
   };
+}
+
+const hasOwn = Object.prototype.hasOwnProperty;
+
+export function parsePersistedUi(raw: string | null): PersistedUi {
+  const fallback = defaultPersistedUi();
+  if (!raw) return fallback;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<Record<keyof PersistedUi, unknown>>;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
+    const record = parsed as Partial<Record<keyof PersistedUi, unknown>>;
+    const rawTheme = hasOwn.call(record, "guildTheme") ? record.guildTheme : undefined;
+    const rawMood = hasOwn.call(record, "lightingMood") ? record.lightingMood : undefined;
+    const rawMotion = hasOwn.call(record, "reduceMotionOverride") ? record.reduceMotionOverride : undefined;
+    const rawWidth = hasOwn.call(record, "inspectorWidthPx") ? record.inspectorWidthPx : undefined;
+    const rawMinimap = hasOwn.call(record, "minimapOpen") ? record.minimapOpen : undefined;
+    const rawHover = hasOwn.call(record, "hoverTipDelayMs") ? record.hoverTipDelayMs : undefined;
+    const rawDevWalk = hasOwn.call(record, "devWalkOnDrop") ? record.devWalkOnDrop : undefined;
     return {
-      lightingMood: isLightingMood(parsed.lightingMood) ? parsed.lightingMood : fallback.lightingMood,
-      reduceMotionOverride: typeof parsed.reduceMotionOverride === "boolean" ? parsed.reduceMotionOverride : null,
-      inspectorWidthPx: typeof parsed.inspectorWidthPx === "number" ? parsed.inspectorWidthPx : fallback.inspectorWidthPx,
-      minimapOpen: parsed.minimapOpen === true,
-      hoverTipDelayMs: typeof parsed.hoverTipDelayMs === "number" ? clampHoverTipDelayMs(parsed.hoverTipDelayMs) : fallback.hoverTipDelayMs,
+      guildTheme: isGuildTheme(rawTheme) ? rawTheme : fallback.guildTheme,
+      lightingMood: isLightingMood(rawMood) ? rawMood : fallback.lightingMood,
+      reduceMotionOverride: typeof rawMotion === "boolean" ? rawMotion : null,
+      inspectorWidthPx: typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : fallback.inspectorWidthPx,
+      minimapOpen: rawMinimap === true,
+      hoverTipDelayMs: typeof rawHover === "number" && Number.isFinite(rawHover) ? clampHoverTipDelayMs(rawHover) : fallback.hoverTipDelayMs,
+      devWalkOnDrop: DEV_TOGGLES_ENABLED && rawDevWalk === true,
     };
   } catch {
     return fallback;
   }
+}
+
+type StorageReadResult = { ok: true; value: string | null } | { ok: false };
+
+function readStorageItemResult(key: string): StorageReadResult {
+  try {
+    if (typeof window === "undefined") return { ok: false };
+    return { ok: true, value: window.localStorage.getItem(key) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function parseFiniteNumber(raw: string, fallback: number): number {
+  if (raw.trim() === "") return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseMotionOverrideKey(raw: string): boolean | null {
+  if (raw === "reduce") return true;
+  if (raw === "full") return false;
+  return null;
+}
+
+function parsePrefKeyValue<F extends UiPrefField>(field: F, raw: string): PersistedUi[F] {
+  const defaults = defaultPersistedUi();
+  switch (field) {
+    case "guildTheme":
+      return (isGuildTheme(raw) ? raw : defaults.guildTheme) as PersistedUi[F];
+    case "lightingMood":
+      return (isLightingMood(raw) ? raw : defaults.lightingMood) as PersistedUi[F];
+    case "reduceMotionOverride":
+      return parseMotionOverrideKey(raw) as PersistedUi[F];
+    case "inspectorWidthPx":
+      return parseFiniteNumber(raw, defaults.inspectorWidthPx) as PersistedUi[F];
+    case "minimapOpen":
+      return (raw === "true") as PersistedUi[F];
+    case "hoverTipDelayMs":
+      return clampHoverTipDelayMs(parseFiniteNumber(raw, defaults.hoverTipDelayMs)) as PersistedUi[F];
+    case "devWalkOnDrop":
+      return (DEV_TOGGLES_ENABLED && raw === "true") as PersistedUi[F];
+  }
+}
+
+type PrefReadSnapshot<F extends UiPrefField = UiPrefField> =
+  | { ok: true; token: string; value: PersistedUi[F] }
+  | { ok: false };
+
+function readPrefSnapshot<F extends UiPrefField>(field: F, legacyRead?: StorageReadResult): PrefReadSnapshot<F> {
+  const keyRead = readStorageItemResult(UI_PREF_KEYS[field]);
+  if (!keyRead.ok) return { ok: false };
+  if (keyRead.value !== null) {
+    const value = parsePrefKeyValue(field, keyRead.value);
+    return { ok: true, token: JSON.stringify([keyRead.value, value]), value };
+  }
+  const legacyResult = legacyRead ?? readStorageItemResult(UI_STORAGE_KEY);
+  if (!legacyResult.ok) return { ok: false };
+  const legacy = parsePersistedUi(legacyResult.value);
+  const value = legacy[field];
+  return { ok: true, token: JSON.stringify([null, value]), value };
+}
+
+function loadPrefFieldWithFallback<F extends UiPrefField>(field: F, legacyFallback: PersistedUi): PersistedUi[F] {
+  const keyRead = readStorageItemResult(UI_PREF_KEYS[field]);
+  if (!keyRead.ok || keyRead.value === null) return legacyFallback[field];
+  return parsePrefKeyValue(field, keyRead.value);
+}
+
+export function loadPersistedUi(): PersistedUi {
+  const legacyRead = readStorageItemResult(UI_STORAGE_KEY);
+  const legacy = legacyRead.ok ? parsePersistedUi(legacyRead.value) : defaultPersistedUi();
+  return {
+    guildTheme: loadPrefFieldWithFallback("guildTheme", legacy),
+    lightingMood: loadPrefFieldWithFallback("lightingMood", legacy),
+    reduceMotionOverride: loadPrefFieldWithFallback("reduceMotionOverride", legacy),
+    inspectorWidthPx: loadPrefFieldWithFallback("inspectorWidthPx", legacy),
+    minimapOpen: loadPrefFieldWithFallback("minimapOpen", legacy),
+    hoverTipDelayMs: loadPrefFieldWithFallback("hoverTipDelayMs", legacy),
+    devWalkOnDrop: loadPrefFieldWithFallback("devWalkOnDrop", legacy),
+  };
+}
+
+/**
+ * Per-preference baseline token captured when `localStorage.setItem` throws so subsequent `storage`
+ * events that re-read the exact same unchanged stored value do not erase a session-only local choice.
+ * A `null` entry records a write failure that occurred while reads were also unavailable.
+ */
+const failedWriteBaselines = new Map<UiPrefField, string | null>();
+
+const ALL_PREF_FIELDS: readonly UiPrefField[] = [
+  "guildTheme",
+  "lightingMood",
+  "reduceMotionOverride",
+  "inspectorWidthPx",
+  "minimapOpen",
+  "hoverTipDelayMs",
+  "devWalkOnDrop",
+];
+
+function persistExplicitPref(field: UiPrefField, value: string): void {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(UI_PREF_KEYS[field], value);
+    failedWriteBaselines.delete(field);
+  } catch {
+    // Storage unavailable or write-denied: preserve session-only preference against unchanged live reads.
+    const snapshot = readPrefSnapshot(field);
+    if (snapshot.ok) {
+      failedWriteBaselines.set(field, snapshot.token);
+    } else if (!failedWriteBaselines.has(field)) {
+      failedWriteBaselines.set(field, null);
+    }
+  }
+}
+
+/** Reset recorded failed-write baselines (for isolated unit tests). */
+export function clearUiFailedWriteBaselines(): void {
+  failedWriteBaselines.clear();
 }
 
 export function motionPreferenceOf(override: boolean | null): MotionPreference {
@@ -144,7 +333,8 @@ export function motionPreferenceOf(override: boolean | null): MotionPreference {
   return override ? "reduce" : "full";
 }
 
-const persisted = loadPersisted();
+const persisted = loadPersistedUi();
+applyGuildTheme(persisted.guildTheme);
 applyLightingMood(persisted.lightingMood);
 applyMotionPreference(motionPreferenceOf(persisted.reduceMotionOverride));
 
@@ -172,6 +362,7 @@ export const useUiStore = create<UiStore>()((set) => ({
   projectShowcaseOpen: false,
   projectShowcasePodId: null,
   seatMoveRequest: null,
+  seatMoveCancelled: null,
   paletteOpen: false,
   rosterOpen: false,
   quickPromptExpanded: false,
@@ -193,7 +384,11 @@ export const useUiStore = create<UiStore>()((set) => ({
   clearFocusedApproval: () => set({ focusedApprovalId: null }),
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
   selectChild: (childId) => set({ selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null }),
-  setInspectorWidth: (px) => set({ inspectorWidthPx: Math.round(px) }),
+  setInspectorWidth: (px) => {
+    const next = Math.round(px);
+    set({ inspectorWidthPx: next });
+    persistExplicitPref("inspectorWidthPx", String(next));
+  },
   // One right-hand drawer at a time: Project Talk and the Inspector replace each other.
   openProjectTalk: (projectId) => set({ projectTalkPodId: projectId, inspectorOpen: false, focusedApprovalId: null }),
   closeProjectTalk: () => set({ projectTalkPodId: null }),
@@ -219,41 +414,129 @@ export const useUiStore = create<UiStore>()((set) => ({
   openProjectShowcase: (projectId = null) => set({ projectShowcaseOpen: true, projectShowcasePodId: projectId }),
   closeProjectShowcase: () => set({ projectShowcaseOpen: false, projectShowcasePodId: null }),
   requestSeatMove: (request) => set({ seatMoveRequest: request }),
+  cancelSeatMove: () =>
+    set((state) => ({
+      seatMoveRequest: null,
+      seatMoveCancelled: state.seatMoveRequest
+        ? { seatId: state.seatMoveRequest.seatId, nonce: (state.seatMoveCancelled?.nonce ?? 0) + 1 }
+        : state.seatMoveCancelled,
+    })),
   setPaletteOpen: (open) => set({ paletteOpen: open }),
   setRosterOpen: (open) => set({ rosterOpen: open }),
   setQuickPromptExpanded: (expanded) => set({ quickPromptExpanded: expanded }),
-  toggleMinimap: () => set((state) => ({ minimapOpen: !state.minimapOpen })),
-  setLightingMood: (mood) => set({ lightingMood: mood }),
-  setReduceMotionOverride: (override) => set({ reduceMotionOverride: override }),
-  setHoverTipDelayMs: (ms) => set({ hoverTipDelayMs: clampHoverTipDelayMs(ms) }),
+  toggleMinimap: () =>
+    set((state) => {
+      const next = !state.minimapOpen;
+      persistExplicitPref("minimapOpen", next ? "true" : "false");
+      return { minimapOpen: next };
+    }),
+  setGuildTheme: (theme) => {
+    set({ guildTheme: theme });
+    persistExplicitPref("guildTheme", theme);
+  },
+  setLightingMood: (mood) => {
+    set({ lightingMood: mood });
+    persistExplicitPref("lightingMood", mood);
+  },
+  setReduceMotionOverride: (override) => {
+    set({ reduceMotionOverride: override });
+    persistExplicitPref("reduceMotionOverride", motionPreferenceOf(override));
+  },
+  setHoverTipDelayMs: (ms) => {
+    const clamped = clampHoverTipDelayMs(ms);
+    set({ hoverTipDelayMs: clamped });
+    persistExplicitPref("hoverTipDelayMs", String(clamped));
+  },
+  setDevWalkOnDrop: (enabled) => {
+    const next = DEV_TOGGLES_ENABLED && enabled;
+    set({ devWalkOnDrop: next });
+    persistExplicitPref("devWalkOnDrop", next ? "true" : "false");
+  },
   setMobileTab: (tab) => set({ mobileTab: tab }),
   setCompanionUnlocked: (unlocked) => set(unlocked ? { companionUnlocked: true, companionLockPreview: false } : { companionUnlocked: false }),
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
 }));
 
-// Mirror ambient presentation onto <html> and persist the few durable preferences.
+// Mirror ambient presentation onto <html> whenever theme, mood, or motion preference changes.
 useUiStore.subscribe((state, previous) => {
+  if (state.guildTheme !== previous.guildTheme) applyGuildTheme(state.guildTheme);
   if (state.lightingMood !== previous.lightingMood) applyLightingMood(state.lightingMood);
   if (state.reduceMotionOverride !== previous.reduceMotionOverride) {
     applyMotionPreference(motionPreferenceOf(state.reduceMotionOverride));
   }
-  const changed =
-    state.lightingMood !== previous.lightingMood ||
-    state.reduceMotionOverride !== previous.reduceMotionOverride ||
-    state.inspectorWidthPx !== previous.inspectorWidthPx ||
-    state.minimapOpen !== previous.minimapOpen ||
-    state.hoverTipDelayMs !== previous.hoverTipDelayMs;
-  if (!changed) return;
-  try {
-    const snapshot: PersistedUi = {
-      lightingMood: state.lightingMood,
-      reduceMotionOverride: state.reduceMotionOverride,
-      inspectorWidthPx: state.inspectorWidthPx,
-      minimapOpen: state.minimapOpen,
-      hoverTipDelayMs: state.hoverTipDelayMs,
-    };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-  } catch {
-    // Storage unavailable: preferences last for this session only.
-  }
 });
+
+/** Re-read live localStorage for a changed key (or all keys on clear/legacy) without echoing a write back. */
+export function syncUiStoreFromLiveStorage(changedKey: string | null = null): void {
+  const fields: readonly UiPrefField[] =
+    changedKey === null || changedKey === UI_STORAGE_KEY
+      ? ALL_PREF_FIELDS
+      : (() => {
+          const single = fieldForPrefKey(changedKey);
+          return single ? [single] : [];
+        })();
+  if (fields.length === 0) return;
+
+  let cachedLegacyRead: StorageReadResult | undefined;
+  const getLegacyRead = (): StorageReadResult => {
+    if (cachedLegacyRead === undefined) {
+      cachedLegacyRead = readStorageItemResult(UI_STORAGE_KEY);
+    }
+    return cachedLegacyRead;
+  };
+
+  const patch: Partial<Record<UiPrefField, PersistedUi[UiPrefField]>> = {};
+  let hasUpdate = false;
+  for (const field of fields) {
+    // Single read snapshot per pref; unavailable reads never clear baselines or reset local choices.
+    const keyRead = readStorageItemResult(UI_PREF_KEYS[field]);
+    if (!keyRead.ok) continue;
+
+    let live: PrefReadSnapshot;
+    if (keyRead.value !== null) {
+      const value = parsePrefKeyValue(field, keyRead.value);
+      live = { ok: true, token: JSON.stringify([keyRead.value, value]), value };
+    } else {
+      const legacyRead = getLegacyRead();
+      if (!legacyRead.ok) continue;
+      const legacy = parsePersistedUi(legacyRead.value);
+      const value = legacy[field];
+      live = { ok: true, token: JSON.stringify([null, value]), value };
+    }
+
+    if (failedWriteBaselines.has(field)) {
+      const baseline = failedWriteBaselines.get(field);
+      if (baseline !== null && live.token === baseline) {
+        // Live storage still holds the same value present when our write failed: preserve session-only choice.
+        continue;
+      }
+      failedWriteBaselines.delete(field);
+    }
+    patch[field] = live.value;
+    hasUpdate = true;
+  }
+  if (!hasUpdate) return;
+  useUiStore.setState(patch as Partial<PersistedUi>);
+}
+
+/** Subscribe to cross-tab `storage` events so theme, mood, and UI preferences stay in sync live. */
+export function attachUiStorageSync(): () => void {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return () => {};
+  }
+  const onStorage = (event: StorageEvent): void => {
+    if (event.key !== null && event.key !== UI_STORAGE_KEY && fieldForPrefKey(event.key) === null) return;
+    try {
+      if (event.storageArea && event.storageArea !== window.localStorage) return;
+    } catch {
+      return;
+    }
+    syncUiStoreFromLiveStorage(event.key);
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+attachUiStorageSync();

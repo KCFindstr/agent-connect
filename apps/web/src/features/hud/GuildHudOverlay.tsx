@@ -25,9 +25,11 @@ const SEAL_GAP_PX = 12;
 
 export interface GuildHudOverlayProps {
   canvasRef: RefObject<CampusCanvasHandle | null>;
+  /** True only when the owning desktop campus WebGL renderer is in the `"ready"` state. */
+  campusReady?: boolean;
 }
 
-export function GuildHudOverlay({ canvasRef }: GuildHudOverlayProps): ReactElement {
+export function GuildHudOverlay({ canvasRef, campusReady = true }: GuildHudOverlayProps): ReactElement {
   const { locale } = useI18n();
   const { isDesktop, width: viewportWidth } = useViewport();
   const rightInset = useCanvasRightInset(isDesktop);
@@ -118,7 +120,7 @@ export function GuildHudOverlay({ canvasRef }: GuildHudOverlayProps): ReactEleme
       )}
       <div className="pointer-events-none absolute inset-x-0 flex justify-center px-3" style={{ bottom: EDGE_PX }}>
         <div data-campus-hud-obstacle="true" className="inline-flex max-w-full">
-          {building ? <BuildModeDock /> : <BottomPartyAndPromptBar canvasRef={canvasRef} />}
+          {building ? <BuildModeDock campusReady={campusReady} /> : <BottomPartyAndPromptBar canvasRef={canvasRef} />}
         </div>
       </div>
     </div>

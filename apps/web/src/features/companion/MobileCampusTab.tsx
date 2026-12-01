@@ -1,4 +1,4 @@
-/** Pocket campus peek: the live campus canvas with touch-sized Zoom ± and Reset Camera orbs. */
+/** Pocket campus peek: the live 2.5D campus canvas with touch-sized Zoom ± and Reset Camera orbs. */
 import { LocateFixed, Minus, Plus } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useRef } from "react";
@@ -14,9 +14,11 @@ import { goToPocketTab } from "./pocketStore";
 export function MobileCampusTab(): ReactElement {
   const { t } = useI18n();
   const canvasRef = useRef<CampusCanvasHandle>(null);
+  const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceMotion = useUiStore((state) => state.reduceMotionOverride);
   const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
+  const devWalkOnDrop = useUiStore((state) => state.devWalkOnDrop);
   const mentionTarget = useGuildStore((state) => state.mentionTarget);
   const sceneState = useCampusSceneState(null, null);
   const callbacks = useMemo<CampusActionCallbacks>(
@@ -43,9 +45,11 @@ export function MobileCampusTab(): ReactElement {
           ref={canvasRef}
           className="size-full"
           sceneState={sceneState}
+          guildTheme={guildTheme}
           lightingMood={lightingMood}
           reduceMotion={reduceMotion ?? undefined}
           hoverTipDelayMs={hoverTipDelayMs}
+          walkOnDrop={import.meta.env.DEV && devWalkOnDrop}
           mentionTarget={mentionTarget}
           callbacks={callbacks}
         />

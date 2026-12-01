@@ -1,58 +1,56 @@
 /**
- * All `TownObject` stations + per-Pod Guild Tables.
+ * All `TownObject` stations + per-Pod Guild Tables as crisp hand-drawn 2D art composed in real 3D.
  *
- * Stations draw the grid-locked art of their axial direction (`furniture.json → rotations`) and are
- * split into independent depth-sorted entries: the `front` layer sliced into `verticalStrips`
- * (`layerOrder.front`, each strip keyed at its tile and fenced against the sitter) and the chair
- * keyed at the seat anchor. `chairDrawOrder` decides the chair's side of the seated character
- * (`layerOrder.character`), so the stacking is deterministic in every direction:
- * - SE / SW (back-3/4 sitter facing the station): desk < character < chair backrest.
- * - NW / NE (front-3/4 sitter facing the camera): chair < character < desk front.
+ * Each station draws the grid-locked art of its axial direction (`furniture.json → rotations`,
+ * `0=SE, 1=SW, 2=NW, 3=NE`, SW/NE mirrored by `flipX`): every `front` vertical strip and the separate
+ * chair (`art.back`) is a 2-pass alpha sprite quad standing in the camera-facing vertical plane of its
+ * true floor point (`spritePlanes.ts`), so the hardware depth buffer resolves desks, chairs, sitters
+ * and passing walkers per pixel with no painter keys. Soft elliptical contact shadows, hover /
+ * selection / drag-compatibility footprints live in the painter-ordered decal pass.
  */
 import type { AxialRotation, GridCoord, ObjectId, ProjectId, StationKind, TownObject } from "@acr/shared-types";
-import { Container, Graphics, Sprite } from "pixi.js";
+import { Group, Mesh, type MeshBasicMaterial, type Object3D, type Raycaster } from "three";
 
 import type { AssetPackLoader } from "./AssetPackLoader";
+import type { ScreenPoint } from "./CameraController";
 import { POD_GUILD_TABLE_ITEM } from "./constants";
-import {
-  frontStripBias,
-  itemAnchorPoint,
-  itemCells,
-  resolveFurnitureArt,
-  resolveItemSpec,
-  seatPlacementFor,
-  stripDepthTile,
-  type FurnitureArt,
-  type SeatPlacement,
-} from "./furnitureGeometry";
-import { floorRectPolygon } from "./graphicsUtils";
-import { boundsOfCells, depthKey, gridToWorld, type IsoProjection } from "./IsoMath";
+import { itemAnchorPoint, resolveItemSpec, type SeatPlacement } from "./furnitureGeometry";
+import { boundsOfCells, cellKey, gridToWorld, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
-import type {
-  CampusHitResult,
-  FurnitureItemSpec,
-  FurnitureLayerSpec,
-  FurnitureManifest,
-  GridPoint,
-  LayerOrderMap,
-  Vec2,
-  VerticalStrip,
-} from "./types";
+import {
+  furnitureSpritePlanes,
+  glowAnchorFor,
+  layerImagePoint,
+  srcUv,
+  type GlowHue,
+  type SpritePlane,
+} from "./spritePlanes";
+import type { CampusHitResult, FurnitureItemSpec, FurnitureLayerSpec, FurnitureManifest, GridPoint, Vec3 } from "./types";
+import {
+  CUTOUT_ALPHA_TEST,
+  disposeObject3D,
+  floorMaterial,
+  FLOOR_ORDER,
+  floorRectGeometry,
+  floorRectOutlineGeometry,
+  levelPointAt,
+  planePointAt,
+  pxPerUnit,
+  quadGeometry,
+  ROOM_HEIGHTS,
+  SpriteQuad,
+  tieBreakGround,
+  TRANSPARENT_BAND,
+} from "./world3d";
 
 export interface FurnitureLayerDeps {
   loader: AssetPackLoader;
   furniture: FurnitureManifest;
   proj: IsoProjection;
+  /** Furniture art px → iso world px. */
   artScale: number;
   palette: CampusPalette;
-  layerOrder: LayerOrderMap;
   shadow: { color: number; alpha: number; enabled: boolean };
-  /** Depth-sorted world container (`sortableChildren`). */
-  worldStage: Container;
-  /** Floor-level contact shadows (shared with characters). */
-  shadowRoot: Container;
-  /** Floor-level footprint highlights. */
-  highlightRoot: Container;
 }
 
 export interface PodTablePlacement {
@@ -62,42 +60,56 @@ export interface PodTablePlacement {
 
 type FurnitureSource = { kind: "object"; objectId: ObjectId } | { kind: "pod_table"; projectId: ProjectId };
 
+interface PlacedSprite {
+  quad: SpriteQuad;
+  plane: SpritePlane;
+  /** World corners (top-left, bottom-right) for screen-space occlusion tests. */
+  topLeft: Vec3;
+  bottomRight: Vec3;
+}
+
 interface PlacedFurniture {
   key: string;
   source: FurnitureSource;
   stationKind: StationKind;
   item: FurnitureItemSpec;
-  art: FurnitureArt;
   gx: number;
   gz: number;
   rot: number;
   cells: GridCoord[];
   seat: SeatPlacement | null;
-  sprites: Sprite[];
-  shadow: Graphics;
   signature: string;
-  maxDepth: number;
+  /** Sprite quads (world pass). */
+  group: Group;
+  /** Contact shadows (decal pass). */
+  decals: Group;
+  sprites: PlacedSprite[];
+  glows: GlowPoint[];
+  highlight: { group: Group; fill: MeshBasicMaterial; edge: MeshBasicMaterial } | null;
+  opacity: number;
 }
 
 export interface GlowPoint {
-  x: number;
-  y: number;
+  position: Vec3;
+  /** Glow pool radius (scene units along screen-right). */
   radius: number;
+  hue: GlowHue;
 }
 
-/** Light sources baked into specific art (image-space `u, v` fractions of a front-layer file). */
-const GLOW_ANCHORS: Readonly<Record<string, { u: number; v: number; radius: number }>> = {
-  "furniture/prop_lantern.webp": { u: 0.5, v: 0.14, radius: 150 },
-  "furniture/desk_front.webp": { u: 0.22, v: 0.2, radius: 80 },
-  "furniture/desk_front_se.webp": { u: 0.22, v: 0.2, radius: 80 },
-  "furniture/desk_front_nw.webp": { u: 0.79, v: 0.2, radius: 80 },
-};
-
 const POD_TABLE_PREFIX = "pod-table:";
+const HIGHLIGHT_Y = ROOM_HEIGHTS.decal * 2.2;
+/** Minimum art alpha under the pointer for a sprite pixel to count as a hit. */
+const HIT_ALPHA = 0.3;
 
 export class FurnitureLayer {
+  /** Raycast-able sprite quads (world pass). */
+  readonly root = new Group();
+  /** Floor-level contact shadows + footprints (decal pass), never raycast. */
+  readonly decalRoot = new Group();
   private readonly placed = new Map<string, PlacedFurniture>();
-  private readonly highlight = new Graphics({ label: "furniture-highlight" });
+  private readonly cellOwners = new Map<string, string>();
+  private readonly pickOwners = new Map<Object3D, { key: string; file: string }>();
+  private pickables: Object3D[] = [];
   private hoverKey: string | null = null;
   private selectedObjectId: ObjectId | null = null;
   private movingObjectId: ObjectId | null = null;
@@ -106,11 +118,13 @@ export class FurnitureLayer {
   private time = 0;
 
   constructor(private readonly deps: FurnitureLayerDeps) {
-    deps.highlightRoot.addChild(this.highlight);
+    this.root.name = "campus:furniture";
+    this.decalRoot.name = "campus:furniture-decals";
   }
 
   setObjects(objects: readonly TownObject[], podTables: readonly PodTablePlacement[]): void {
-    const next = new Map<string, Omit<PlacedFurniture, "sprites" | "shadow" | "maxDepth">>();
+    type Description = ReturnType<FurnitureLayer["describe"]>;
+    const next = new Map<string, Description>();
     for (const obj of objects) {
       if (obj.kind === "rug_pod") continue;
       if (!Number.isInteger(obj.rot) || obj.rot < 0 || obj.rot > 3) {
@@ -134,11 +148,14 @@ export class FurnitureLayer {
     }
     for (const [key, desc] of next) {
       if (this.placed.has(key)) continue;
-      const entry: PlacedFurniture = { ...desc, sprites: [], shadow: new Graphics({ label: `shadow:${key}` }), maxDepth: 0 };
-      this.buildVisuals(entry);
-      this.placed.set(key, entry);
+      this.placed.set(key, this.build(desc));
     }
-    this.applyMovingAlpha();
+    this.cellOwners.clear();
+    for (const entry of this.placed.values()) {
+      for (const cell of entry.cells) this.cellOwners.set(cellKey(cell.gx, cell.gz), entry.key);
+    }
+    this.rebuildPickables();
+    this.applyOpacity();
   }
 
   setHover(hit: CampusHitResult | null): void {
@@ -152,20 +169,20 @@ export class FurnitureLayer {
 
   setMovingObject(objectId: ObjectId | null): void {
     this.movingObjectId = objectId;
-    this.applyMovingAlpha();
+    this.applyOpacity();
   }
 
   /** Map of seatable objectId → compatible, while a character is being dragged (null = idle). */
   setDragCompatibility(map: ReadonlyMap<ObjectId, boolean> | null): void {
     this.compatibility = map;
-    this.applyMovingAlpha();
+    this.applyOpacity();
   }
 
   setReduceMotion(reduce: boolean): void {
     this.reduceMotion = reduce;
   }
 
-  /** Exact seat anchor for a station (feet point, facing, sit offset, seated pose). */
+  /** Exact seat anchor for a station (feet point, facing, sit lift, seated pose). */
   getSeatAnchor(objectId: ObjectId): SeatPlacement | null {
     return this.placed.get(objectId)?.seat ?? null;
   }
@@ -176,44 +193,93 @@ export class FurnitureLayer {
     return entry ? itemAnchorPoint(entry.gx, entry.gz) : null;
   }
 
-  /** World point just above the tallest part of the object (station bubbles). */
-  getObjectTopWorld(objectId: ObjectId): Vec2 | null {
-    const entry = this.placed.get(objectId);
-    if (!entry) return null;
-    let top = Infinity;
-    for (const sprite of entry.sprites) top = Math.min(top, sprite.y);
-    const c = itemAnchorPoint(entry.gx, entry.gz);
-    const base = gridToWorld(c.gx, c.gz, 0, this.deps.proj);
-    return { x: base.x, y: Number.isFinite(top) ? top : base.y - 80 };
+  /** Placed object (not a Guild Table) whose footprint covers tile `(gx, gz)`. */
+  objectAtCell(gx: number, gz: number): ObjectId | null {
+    const key = this.cellOwners.get(cellKey(gx, gz));
+    const entry = key ? this.placed.get(key) : undefined;
+    return entry?.source.kind === "object" ? entry.source.objectId : null;
   }
 
-  /** Topmost furniture under a world point (sprite bounds, then footprint). */
-  hitTestObject(wx: number, wy: number): CampusHitResult | null {
-    let best: PlacedFurniture | null = null;
-    let bestDepth = -Infinity;
+  /** Station or Guild Table whose footprint covers the floor point (clicks between transparent art). */
+  hitTestFootprint(point: GridPoint): CampusHitResult | null {
+    const key = this.cellOwners.get(cellKey(Math.floor(point.gx), Math.floor(point.gz)));
+    const entry = key ? this.placed.get(key) : undefined;
+    if (!entry || this.isMoving(entry)) return null;
+    return this.resultOf(entry);
+  }
+
+  /**
+   * Seatable object whose seat anchor lies nearest to `point` within `radius` tiles, among `allowed`
+   * ids (drop targeting: releasing a character beside a chair or easel still seats it).
+   */
+  nearestSeatWithin(point: GridPoint, radius: number, allowed: ReadonlyMap<ObjectId, boolean>): ObjectId | null {
+    let best: ObjectId | null = null;
+    let bestDist = radius;
     for (const entry of this.placed.values()) {
-      if (entry.maxDepth <= bestDepth) continue;
-      if (this.entryContains(entry, wx, wy)) {
-        best = entry;
-        bestDepth = entry.maxDepth;
+      if (entry.source.kind !== "object" || !entry.seat || !allowed.has(entry.source.objectId)) continue;
+      const d = Math.hypot(entry.seat.point.gx - point.gx, entry.seat.point.gz - point.gz);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = entry.source.objectId;
       }
     }
-    if (!best) return null;
-    return best.source.kind === "object"
-      ? { kind: "object", objectId: best.source.objectId }
-      : { kind: "pod_table", projectId: best.source.projectId };
+    return best;
+  }
+
+  /**
+   * Nearest station sprite under the ray, pixel-accurate with exact 3D camera distance: the ray
+   * meets the camera-facing sprite planes nearest-first and only opaque art counts.
+   * When `opaqueOnly` is true (used for overlay occlusion checks), faded/translucent stations whose
+   * cutout mesh is hidden are skipped and texels must clear `CUTOUT_ALPHA_TEST`.
+   */
+  hitTestRayWithDepth(
+    raycaster: Raycaster,
+    options?: { opaqueOnly?: boolean },
+  ): { hit: CampusHitResult; distance: number } | null {
+    const opaqueOnly = options?.opaqueOnly ?? false;
+    const minAlpha = opaqueOnly ? CUTOUT_ALPHA_TEST : HIT_ALPHA;
+    this.root.updateMatrixWorld(true);
+    const hits = raycaster.intersectObjects(this.pickables, false);
+    for (const hit of hits) {
+      if (opaqueOnly && !hit.object.visible) continue;
+      const owner = this.pickOwners.get(hit.object);
+      const entry = owner ? this.placed.get(owner.key) : undefined;
+      if (!owner || !entry || this.isMoving(entry)) continue;
+      if (opaqueOnly && entry.opacity < 0.999) continue;
+      if (hit.uv && this.deps.loader.alphaAt(owner.file, hit.uv.x, hit.uv.y) < minAlpha) continue;
+      return { hit: this.resultOf(entry), distance: hit.distance };
+    }
+    return null;
+  }
+
+  /** Nearest opaque station sprite under the ray (pixel-accurate). */
+  hitTestRay(raycaster: Raycaster): CampusHitResult | null {
+    return this.hitTestRayWithDepth(raycaster)?.hit ?? null;
   }
 
   glowPoints(): GlowPoint[] {
     const points: GlowPoint[] = [];
-    for (const entry of this.placed.values()) {
-      const front = entry.art.front;
-      const glow = front ? GLOW_ANCHORS[front.file] : undefined;
-      if (!front || !glow) continue;
-      const p = this.imagePointToWorld(entry, front, glow.u, glow.v);
-      points.push({ x: p.x, y: p.y, radius: glow.radius });
-    }
+    for (const entry of this.placed.values()) points.push(...entry.glows);
     return points;
+  }
+
+  /** True when the canvas-local rect overlaps any station sprite's projected silhouette core. */
+  intersectsScreenRect(x0: number, y0: number, x1: number, y1: number, project: (x: number, y: number, z: number) => ScreenPoint): boolean {
+    for (const entry of this.placed.values()) {
+      for (const sprite of entry.sprites) {
+        const a = project(sprite.topLeft.x, sprite.topLeft.y, sprite.topLeft.z);
+        const b = project(sprite.bottomRight.x, sprite.bottomRight.y, sprite.bottomRight.z);
+        const sx0 = Math.min(a.x, b.x);
+        const sx1 = Math.max(a.x, b.x);
+        const sy0 = Math.min(a.y, b.y);
+        const sy1 = Math.max(a.y, b.y);
+        // Shrink to the art's silhouette core (quads include transparent margins).
+        const insetX = (sx1 - sx0) * 0.08;
+        const insetY = (sy1 - sy0) * 0.06;
+        if (x1 >= sx0 + insetX && x0 <= sx1 - insetX && y1 >= sy0 + insetY && y0 <= sy1) return true;
+      }
+    }
+    return false;
   }
 
   update(dt: number): void {
@@ -221,17 +287,12 @@ export class FurnitureLayer {
     this.drawHighlights();
   }
 
-  rebuildGraphics(): void {
-    for (const entry of this.placed.values()) {
-      this.destroyVisuals(entry);
-      this.buildVisuals(entry);
-    }
-    this.applyMovingAlpha();
-  }
-
   destroy(): void {
     for (const key of [...this.placed.keys()]) this.removeEntry(key);
-    this.highlight.destroy();
+    this.pickables = [];
+    this.pickOwners.clear();
+    this.root.removeFromParent();
+    this.decalRoot.removeFromParent();
   }
 
   // ── internals ─────────────────────────────────────────────────────────────
@@ -244,178 +305,186 @@ export class FurnitureLayer {
     gx: number,
     gz: number,
     rot: AxialRotation,
-  ): Omit<PlacedFurniture, "sprites" | "shadow" | "maxDepth"> {
-    return {
-      key,
-      source,
-      stationKind,
-      item,
-      art: resolveFurnitureArt(item, rot),
-      gx,
-      gz,
-      rot,
-      cells: itemCells(item, gx, gz, rot),
-      seat: seatPlacementFor(item, { gx, gz, rot, kind: stationKind }),
-      signature: `${item.id}:${gx}:${gz}:${rot}:${stationKind}`,
+  ): { key: string; source: FurnitureSource; stationKind: StationKind; item: FurnitureItemSpec; gx: number; gz: number; rot: number; signature: string } {
+    return { key, source, stationKind, item, gx, gz, rot, signature: `${item.id}:${gx}:${gz}:${rot}:${stationKind}` };
+  }
+
+  private build(desc: ReturnType<FurnitureLayer["describe"]>): PlacedFurniture {
+    const { loader, proj, artScale } = this.deps;
+    const layout = furnitureSpritePlanes(desc.item, { gx: desc.gx, gz: desc.gz, rot: desc.rot, kind: desc.stationKind }, artScale, proj);
+    const group = new Group();
+    group.name = `furniture:${desc.key}`;
+    const decals = new Group();
+    const sprites: PlacedSprite[] = [];
+    layout.planes.forEach((plane, index) => {
+      const { rect } = plane;
+      const tieKey = `${desc.key}:${plane.role}:${index}`;
+      const resolvedGround = tieBreakGround(plane.ground, tieKey);
+      const tl = planePointAt(resolvedGround, rect.x, rect.y, proj);
+      const tr = planePointAt(resolvedGround, rect.x + rect.width, rect.y, proj);
+      const br = planePointAt(resolvedGround, rect.x + rect.width, rect.y + rect.height, proj);
+      const bl = planePointAt(resolvedGround, rect.x, rect.y + rect.height, proj);
+      const quad = new SpriteQuad(quadGeometry([tl, tr, br, bl], srcUv(plane.src, plane.artWidth, plane.artHeight, plane.mirror)), plane.file, loader.getTexture(plane.file), {
+        name: `${plane.role}:${desc.key}`,
+        sortKey: { band: TRANSPARENT_BAND.worldSprites, depth: resolvedGround.gx + resolvedGround.gz, tie: index },
+      });
+      group.add(quad.root);
+      sprites.push({ quad, plane: { ...plane, ground: resolvedGround }, topLeft: tl, bottomRight: br });
+    });
+    const entry: PlacedFurniture = {
+      ...desc,
+      cells: layout.cells,
+      seat: layout.seat,
+      group,
+      decals,
+      sprites,
+      glows: [],
+      highlight: null,
+      opacity: 1,
     };
+    entry.glows = this.glowsFor(entry, layout.art.front, layout.art.mirror);
+    this.addContactShadows(entry);
+    this.root.add(group);
+    this.decalRoot.add(decals);
+    return entry;
   }
 
-  private buildVisuals(entry: PlacedFurniture): void {
-    const { art, gx, gz, rot, seat } = entry;
-    const { proj, layerOrder, worldStage } = this.deps;
-    const anchor = itemAnchorPoint(gx, gz);
-    const anchorWorld = gridToWorld(anchor.gx, anchor.gz, 0, proj);
-    const front = art.front;
-    if (front) {
-      for (const strip of front.verticalStrips) {
-        const tile = stripDepthTile(gx, gz, strip, rot, art);
-        const bias = frontStripBias(tile, strip.depthBias + front.depthOffset, seat);
-        const z = depthKey(tile.gx + 0.5, tile.gz + 0.5, layerOrder.front, bias);
-        entry.sprites.push(this.stripSprite(front, strip, anchorWorld, art.mirror, z));
-      }
-    }
-    const chair = art.back;
-    if (chair && seat) {
-      // Centred on the sitter: a backrest covering a back-3/4 sitter outranks `character`; else it sorts below.
-      const chairLayer = art.chairDrawOrder === "in_front_of_character" ? layerOrder.front : layerOrder.back;
-      const seatWorld = gridToWorld(seat.point.gx, seat.point.gz, 0, proj);
-      for (const strip of chair.verticalStrips) {
-        const z = depthKey(seat.point.gx, seat.point.gz, chairLayer, strip.depthBias + chair.depthOffset);
-        entry.sprites.push(this.stripSprite(chair, strip, seatWorld, art.mirror, z));
-      }
-    }
-    for (const sprite of entry.sprites) worldStage.addChild(sprite);
-    entry.maxDepth = Math.max(0, ...entry.sprites.map((s) => s.zIndex));
-    this.drawShadow(entry, anchorWorld);
-  }
-
-  /**
-   * One vertical strip of `layer`. All strips share the layer's pixel-snapped origin and snap only
-   * their own edges, so neighbours meet without a seam. Mirrored (`mirror = -1`), the negative x-scale
-   * draws leftward from the sprite position: source column `u` lands at
-   * `base.x - (offset.dx + (u - pivot.px·width)·s)`, the exact flip of the unmirrored
-   * `base.x + offset.dx + (u - pivot.px·width)·s` around `base.x`. The source-left strip therefore
-   * ends up on the world right, matching the flipped silhouette for 1- and 2-strip art alike.
-   */
-  private stripSprite(layer: FurnitureLayerSpec, strip: VerticalStrip, base: Vec2, mirror: 1 | -1, zIndex: number): Sprite {
-    const s = this.deps.artScale;
-    const texture = this.deps.loader.getStripTexture(layer.file, strip, layer.width, layer.height);
-    const sprite = new Sprite(texture);
-    const originX = Math.round(base.x + mirror * (layer.offset.dx - layer.pivot.px * layer.width * s));
-    const originY = Math.round(base.y + layer.offset.dy - layer.pivot.py * layer.height * s);
-    const left = Math.round(strip.x * s);
-    const right = Math.round((strip.x + strip.width) * s);
-    sprite.scale.set((mirror * (right - left)) / Math.max(1, texture.width), (s * strip.height) / Math.max(1, texture.height));
-    sprite.position.set(originX + mirror * left, originY + Math.round(strip.y * s));
-    sprite.zIndex = zIndex;
-    return sprite;
-  }
-
-  private drawShadow(entry: PlacedFurniture, anchorWorld: Vec2): void {
-    const { shadow, shadowRoot, proj } = this.deps;
-    const g = entry.shadow;
-    g.clear();
-    if (shadow.enabled) {
-      const { rx, ry, offsetY } = entry.item.shadow;
-      g.ellipse(anchorWorld.x, anchorWorld.y + offsetY, rx, ry).fill({ color: shadow.color, alpha: shadow.alpha });
-      if (entry.art.back && entry.seat) {
-        const seat = gridToWorld(entry.seat.point.gx, entry.seat.point.gz, 0, proj);
-        g.ellipse(seat.x, seat.y + 4, rx * 0.5, ry * 0.55).fill({ color: shadow.color, alpha: shadow.alpha * 0.85 });
-      }
-    }
-    shadowRoot.addChild(g);
-  }
-
-  private imagePointToWorld(entry: PlacedFurniture, layer: FurnitureLayerSpec, u: number, v: number): Vec2 {
-    const s = this.deps.artScale;
+  /** Lamps / lanterns / screens baked into the art (`GLOW_ANCHORS`), on the anchor's depth plane. */
+  private glowsFor(entry: PlacedFurniture, front: FurnitureLayerSpec | null, mirror: 1 | -1): GlowPoint[] {
+    const { proj, artScale, furniture } = this.deps;
+    if (!front) return [];
+    const glow = glowAnchorFor(furniture.packId, front.file);
+    if (!glow) return [];
     const anchor = itemAnchorPoint(entry.gx, entry.gz);
-    const base = gridToWorld(anchor.gx, anchor.gz, 0, this.deps.proj);
-    return {
-      x: base.x + entry.art.mirror * (layer.offset.dx + (u - layer.pivot.px) * layer.width * s),
-      y: base.y + layer.offset.dy + (v - layer.pivot.py) * layer.height * s,
+    const base = gridToWorld(anchor.gx, anchor.gz, 0, proj);
+    const p = layerImagePoint(front, glow.u, glow.v, base, mirror, artScale);
+    return [{ position: planePointAt(anchor, p.x, p.y, proj), radius: glow.radiusPx / pxPerUnit(proj), hue: glow.hue }];
+  }
+
+  /** Soft elliptical contact shadows on the floor (station body + chair), exactly the 2D ellipses. */
+  private addContactShadows(entry: PlacedFurniture): void {
+    const { shadow, loader, proj } = this.deps;
+    if (!shadow.enabled) return;
+    const anchor = itemAnchorPoint(entry.gx, entry.gz);
+    const base = gridToWorld(anchor.gx, anchor.gz, 0, proj);
+    const { rx, ry, offsetY } = entry.item.shadow;
+    const blob = (cx: number, cy: number, ex: number, ey: number, alpha: number): void => {
+      const y = ROOM_HEIGHTS.decal * 0.6;
+      const geometry = quadGeometry(
+        [levelPointAt(cx - ex, cy - ey, y, proj), levelPointAt(cx + ex, cy - ey, y, proj), levelPointAt(cx + ex, cy + ey, y, proj), levelPointAt(cx - ex, cy + ey, y, proj)],
+        { u0: 0, v0: 1, u1: 1, v1: 0 },
+      );
+      const mesh = new Mesh(geometry, floorMaterial({ color: shadow.color, map: loader.utilityTexture("blobShadow"), opacity: Math.min(0.6, alpha) }));
+      mesh.renderOrder = FLOOR_ORDER.furnitureShadow;
+      mesh.raycast = () => undefined;
+      entry.decals.add(mesh);
     };
-  }
-
-  private entryContains(entry: PlacedFurniture, wx: number, wy: number): boolean {
-    for (const sprite of entry.sprites) {
-      const w = sprite.texture.width * sprite.scale.x;
-      const h = sprite.texture.height * sprite.scale.y;
-      const x0 = Math.min(sprite.x, sprite.x + w);
-      const x1 = Math.max(sprite.x, sprite.x + w);
-      const insetX = (x1 - x0) * 0.08;
-      if (wx >= x0 + insetX && wx <= x1 - insetX && wy >= sprite.y + h * 0.06 && wy <= sprite.y + h) return true;
+    // The radial blob texture fades to zero at its rim: scale up so the visible core matches rx/ry.
+    blob(base.x, base.y + offsetY, rx * 1.25, ry * 1.25, shadow.alpha * 1.6);
+    const seat = entry.seat;
+    if (seat?.seatedPose) {
+      const s = gridToWorld(seat.point.gx, seat.point.gz, 0, proj);
+      blob(s.x, s.y + 4, rx * 0.5 * 1.25, ry * 0.55 * 1.25, shadow.alpha * 1.4);
     }
-    return false;
   }
 
-  /** True when the world-space AABB `[minX, maxX] x [minY, maxY]` intersects any rendered furniture sprite. */
-  intersectsWorldRect(minX: number, minY: number, maxX: number, maxY: number): boolean {
+  private resultOf(entry: PlacedFurniture): CampusHitResult {
+    return entry.source.kind === "object"
+      ? { kind: "object", objectId: entry.source.objectId }
+      : { kind: "pod_table", projectId: entry.source.projectId };
+  }
+
+  private isMoving(entry: PlacedFurniture): boolean {
+    return entry.source.kind === "object" && entry.source.objectId === this.movingObjectId;
+  }
+
+  private rebuildPickables(): void {
+    this.pickOwners.clear();
+    this.pickables = [];
     for (const entry of this.placed.values()) {
       for (const sprite of entry.sprites) {
-        const w = sprite.texture.width * sprite.scale.x;
-        const h = sprite.texture.height * sprite.scale.y;
-        const x0 = Math.min(sprite.x, sprite.x + w);
-        const x1 = Math.max(sprite.x, sprite.x + w);
-        const y0 = Math.min(sprite.y, sprite.y + h);
-        const y1 = Math.max(sprite.y, sprite.y + h);
-        if (maxX >= x0 && minX <= x1 && maxY >= y0 && minY <= y1) return true;
+        this.pickables.push(sprite.quad.cutout);
+        this.pickOwners.set(sprite.quad.cutout, { key: entry.key, file: sprite.plane.file });
       }
     }
-    return false;
   }
 
-  private applyMovingAlpha(): void {
+  private applyOpacity(): void {
     for (const entry of this.placed.values()) {
       const objectId = entry.source.kind === "object" ? entry.source.objectId : null;
-      let alpha = 1;
-      if (objectId !== null && objectId === this.movingObjectId) alpha = 0.3;
-      else if (this.compatibility && objectId !== null && this.compatibility.get(objectId) === false) alpha = 0.5;
-      else if (this.compatibility && entry.seat === null) alpha = 0.72;
-      for (const sprite of entry.sprites) sprite.alpha = alpha;
+      let opacity = 1;
+      if (objectId !== null && objectId === this.movingObjectId) opacity = 0.3;
+      else if (this.compatibility && objectId !== null && this.compatibility.get(objectId) === false) opacity = 0.5;
+      else if (this.compatibility && entry.seat === null) opacity = 0.72;
+      if (opacity === entry.opacity) continue;
+      entry.opacity = opacity;
+      for (const sprite of entry.sprites) sprite.quad.setOpacity(opacity);
     }
+  }
+
+  private ensureHighlight(entry: PlacedFurniture): NonNullable<PlacedFurniture["highlight"]> {
+    if (entry.highlight) return entry.highlight;
+    const bounds = boundsOfCells(entry.cells) ?? { minGx: entry.gx, minGz: entry.gz, maxGx: entry.gx + 1, maxGz: entry.gz + 1 };
+    const group = new Group();
+    const fill = floorMaterial();
+    const edge = floorMaterial();
+    const fillMesh = new Mesh(floorRectGeometry(bounds, HIGHLIGHT_Y), fill);
+    const edgeMesh = new Mesh(floorRectOutlineGeometry(bounds, 0.05, HIGHLIGHT_Y), edge);
+    fillMesh.renderOrder = FLOOR_ORDER.highlight;
+    edgeMesh.renderOrder = FLOOR_ORDER.highlight + 0.5;
+    group.add(fillMesh, edgeMesh);
+    group.visible = false;
+    group.traverse((node) => {
+      node.raycast = () => undefined;
+    });
+    this.decalRoot.add(group);
+    entry.highlight = { group, fill, edge };
+    return entry.highlight;
   }
 
   private drawHighlights(): void {
-    const { palette, proj } = this.deps;
-    const g = this.highlight;
-    g.clear();
+    const { palette } = this.deps;
     const pulse = this.reduceMotion ? 0.75 : 0.6 + 0.4 * Math.sin(this.time * 4.2);
-    const outline = (entry: PlacedFurniture): number[] | null => {
-      const b = boundsOfCells(entry.cells);
-      return b ? floorRectPolygon(b, proj) : null;
-    };
-    if (this.compatibility) {
-      for (const [objectId, compatible] of this.compatibility) {
-        const entry = this.placed.get(objectId);
-        const poly = entry ? outline(entry) : null;
-        if (!poly || !compatible) continue;
-        g.poly(poly, true).fill({ color: palette.mint, alpha: 0.18 + 0.12 * pulse }).stroke({ width: 2.5, color: palette.mint, alpha: 0.9 });
+    for (const entry of this.placed.values()) {
+      const objectId = entry.source.kind === "object" ? entry.source.objectId : null;
+      const compatible = this.compatibility && objectId !== null ? this.compatibility.get(objectId) === true : false;
+      const selected = objectId !== null && objectId === this.selectedObjectId;
+      const hovered = entry.key === this.hoverKey && !selected;
+      if (!compatible && !selected && !hovered) {
+        if (entry.highlight) entry.highlight.group.visible = false;
+        continue;
+      }
+      const h = this.ensureHighlight(entry);
+      h.group.visible = true;
+      if (compatible) {
+        h.fill.color.setHex(palette.mint);
+        h.fill.opacity = 0.18 + 0.12 * pulse;
+        h.edge.color.setHex(palette.mint);
+        h.edge.opacity = 0.9;
+      } else if (selected) {
+        h.fill.color.setHex(palette.goldHi);
+        h.fill.opacity = 0.12 + 0.1 * pulse;
+        h.edge.color.setHex(palette.goldHi);
+        h.edge.opacity = 0.75 + 0.25 * pulse;
+      } else {
+        h.fill.color.setHex(palette.gold);
+        h.fill.opacity = 0.08;
+        h.edge.color.setHex(palette.gold);
+        h.edge.opacity = 0.85;
       }
     }
-    const selected = this.selectedObjectId ? this.placed.get(this.selectedObjectId) : undefined;
-    const selectedPoly = selected ? outline(selected) : null;
-    if (selectedPoly) {
-      g.poly(selectedPoly, true)
-        .fill({ color: palette.goldHi, alpha: 0.12 + 0.1 * pulse })
-        .stroke({ width: 3, color: palette.goldHi, alpha: 0.75 + 0.25 * pulse });
-    }
-    const hovered = this.hoverKey && this.hoverKey !== this.selectedObjectId ? this.placed.get(this.hoverKey) : undefined;
-    const hoverPoly = hovered ? outline(hovered) : null;
-    if (hoverPoly) g.poly(hoverPoly, true).stroke({ width: 2, color: palette.gold, alpha: 0.85 });
-  }
-
-  private destroyVisuals(entry: PlacedFurniture): void {
-    for (const sprite of entry.sprites) sprite.destroy();
-    entry.sprites = [];
-    entry.shadow.clear();
-    entry.shadow.removeFromParent();
   }
 
   private removeEntry(key: string): void {
     const entry = this.placed.get(key);
     if (!entry) return;
-    this.destroyVisuals(entry);
-    entry.shadow.destroy();
+    for (const sprite of entry.sprites) {
+      this.pickOwners.delete(sprite.quad.cutout);
+      sprite.quad.dispose();
+    }
+    disposeObject3D(entry.group);
+    disposeObject3D(entry.decals);
+    if (entry.highlight) disposeObject3D(entry.highlight.group);
     this.placed.delete(key);
   }
 }

@@ -1,15 +1,36 @@
 /**
- * Hierarchical 2D cutout rig for one CrossPet (Gemini / Claude / GPT), driven by `rigs.json`.
+ * Hierarchical 2D cutout rig for one CrossPet (Gemini / Claude / GPT), driven by `rigs.json`,
+ * standing strictly vertical in the 2.5D Guildhouse as a camera-facing sprite plane (PCR style: crisp
+ * hand-drawn anime cutouts composed in real 3D, viewed through the fixed 2:1 orthographic camera).
  *
  * Bones (rig units, PoC-identical):
  *   Root(feet) → Pelvis(0, hipY + pelvisY) → Torso(0, torsoPivotY; rot; squash sx/sy)
  *     → Neck socket(neckOffset; un-squashed 1/sx, 1/sy; ±2.5px micro-bob) → backHair + head
- * Every part is a flat child of `body` in the manifest `zOrder`, and receives the full composed
- * bone matrix (`Container.setFromMatrix`). This keeps the hierarchy exact (zero neck gap) while
- * honouring the interleaved draw order (e.g. backHair under the legs, head over the torso).
+ * Every part is a textured quad on the plane receiving the full composed bone matrix (the y-down 2D
+ * affine lifted into a `Matrix4`), drawn with the 2-pass alpha pair (depth cutout + edge blend) and
+ * nudged toward the camera by a micro step per manifest `zOrder` layer (whole stack < 0.03 tiles),
+ * so the depth buffer keeps the interleaved draw order (e.g. backHair under the legs) without any
+ * z-fighting while the character as a whole sorts by its true floor position.
+ *
+ * Object graph: `root` (feet, facing the camera, positioned by the owner) → `lean` (the `1 / cos 30°`
+ * vertical stretch that keeps rig px 1:1 on screen) → `px` (rig px → scene units) → `body` /
+ * `dragRoot` / sparkles / Zzz. `floorFx` (awaiting-approval halo) is placed on the floor by the owner.
  */
 import type { DerivedAnimationState } from "@acr/shared-types";
-import { Container, Graphics, Matrix, Sprite, Text, type Texture } from "pixi.js";
+import {
+  Color,
+  DoubleSide,
+  Group,
+  Mesh,
+  MeshBasicMaterial,
+  PlaneGeometry,
+  RingGeometry,
+  CircleGeometry,
+  Sprite,
+  SpriteMaterial,
+  Vector3,
+  type Texture,
+} from "three";
 
 import { Affine2D } from "./Affine";
 import type { AssetPackLoader } from "./AssetPackLoader";
@@ -29,6 +50,7 @@ import {
   frac,
 } from "./SpringPhysics";
 import type { RigCharacterSpec, RigKinematics, RigPartSpec, RigView } from "./types";
+import { artMaterial, disposeObject3D, floorMaterial, FLOOR_ORDER, setTransparentSortKey, spriteArtMaterials, TRANSPARENT_BAND } from "./world3d";
 
 export interface RigStationPose {
   /** Fold legs into the chair pose (stations with a chair layer). */
@@ -56,9 +78,14 @@ export interface RigFrameInput {
 interface PartView {
   name: string;
   spec: RigPartSpec;
-  sprite: Sprite;
+  /** Pass 1 (depth cutout) carrying the posed matrix. */
+  mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  /** Pass 2 (edge blend) child sharing the quad and the posed matrix. */
+  edge: Mesh<PlaneGeometry, MeshBasicMaterial>;
   texture: Texture;
   leftTexture: Texture | null;
+  /** Depth (rig px toward the camera) of this part's layer in `zOrder`. */
+  z: number;
 }
 
 const BREATH_PERIOD: Readonly<Record<DerivedAnimationState, number>> = {
@@ -75,18 +102,41 @@ const SWAY_AMP: Readonly<Record<DerivedAnimationState, number>> = {
   awaiting_approval: 1.25,
 };
 
-const ZZZ_FONT = "Nunito, 'M PLUS Rounded 1c', 'Noto Sans SC', system-ui, sans-serif";
+/**
+ * Scene units between successive `zOrder` layers along the plane normal (resolved by the depth
+ * buffer). Ten layers stay under 0.015 tiles, far below the 0.03-tile budget, so whole characters
+ * sort by their floor point while their own parts never z-fight.
+ */
+export const RIG_LAYER_STEP_UNITS = 0.0015;
+/** Landing squash length (s) after a dropped character touches down. */
+const LAND_DURATION_S = 0.55;
 
 export class RigAnimator {
-  /** Feet anchor, positioned in world space by the owner. */
-  readonly root = new Container({ label: "rig" });
-  private readonly body = new Container({ label: "rig-body" });
-  private readonly dragRoot = new Container({ label: "rig-drag" });
-  private readonly fx = new Graphics({ label: "rig-fx" });
-  private readonly zzz: Text[] = [];
-  private readonly dragSprite: Sprite;
+  /** Feet anchor, positioned (and turned to face the camera) in world space by the owner. */
+  readonly root = new Group();
+  /** Vertical `1 / cos(elevation)` stretch (set once by the owner for the fixed camera). */
+  readonly lean = new Group();
+  /** Floor halo rings (placed under the feet in the decal pass by the owner). */
+  readonly floorFx = new Group();
+  /** Rig px → scene units, y-up. */
+  readonly px = new Group();
+  private readonly body = new Group();
+  private readonly dragRoot = new Group();
+  private readonly dragPivot = new Group();
+  private readonly geometry = new PlaneGeometry(1, 1);
+  private readonly zzz: Sprite[] = [];
+  private readonly sparkles: Array<Mesh<PlaneGeometry, MeshBasicMaterial>> = [];
+  private readonly haloRing: Mesh<RingGeometry, MeshBasicMaterial>;
+  private readonly haloFill: Mesh<CircleGeometry, MeshBasicMaterial>;
+  private readonly dragMesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
   private readonly front: PartView[];
   private readonly back: PartView[];
+  /** Rig px per `zOrder` layer (`RIG_LAYER_STEP_UNITS` in the `px` group's units). */
+  private readonly zStep: number;
+  /** Rig px in front of the topmost part for sparkles and Zzz. */
+  private get fxZ(): number {
+    return this.zStep * (Math.max(this.front.length, this.back.length) + 1);
+  }
 
   private facing: 1 | -1 = 1;
   private isBack = false;
@@ -109,6 +159,9 @@ export class RigAnimator {
   };
   private celebrateT = 0;
   private hopT = 0;
+  private landT = 0;
+  private landImpact = 0;
+  private fallStretch = 0;
   private liftPx = 0;
   private sparkleTime = 0;
   private readonly hair: SecondOrderSpring;
@@ -120,11 +173,10 @@ export class RigAnimator {
   private readonly mTorso = new Affine2D();
   private readonly mNeck = new Affine2D();
   private readonly mPart = new Affine2D();
-  private readonly pixiMatrix = new Matrix();
-  /** Cached un-mirrored `body`-local AABB across every visible posed rig part (zero per-frame alloc). */
+  /** Cached un-mirrored `body`-local AABB (rig px, y-down) across every visible posed part (zero per-frame alloc). */
   private readonly bodyLocalBounds = { minX: 0, minY: 0, maxX: 0, maxY: 0, valid: false };
 
-  /** Head-top height above the feet (world px, positive). */
+  /** Head-top height above the feet (rig-scaled px, positive). */
   readonly headTopPx: number;
 
   constructor(
@@ -133,39 +185,73 @@ export class RigAnimator {
     loader: AssetPackLoader,
     private readonly scale: number,
     private readonly palette: CampusPalette,
+    private readonly pxPerUnit: number,
   ) {
     this.hair = new SecondOrderSpring(kin.springs.hair.freqHz, kin.springs.hair.zeta);
     this.tail = new SecondOrderSpring(kin.springs.tail.freqHz, kin.springs.tail.zeta);
     this.wing = new SecondOrderSpring(kin.springs.wing.freqHz, kin.springs.wing.zeta);
+    this.zStep = RIG_LAYER_STEP_UNITS * pxPerUnit;
     this.front = this.buildView("front", loader);
     this.back = this.buildView("back", loader);
 
-    const dragTexture = loader.getTexture(spec.drag.file);
-    this.dragSprite = new Sprite(dragTexture);
-    this.dragSprite.anchor.set(spec.drag.pivot.x, spec.drag.pivot.y);
-    this.dragSprite.scale.set(spec.drag.scale * (spec.drag.width / Math.max(1, dragTexture.width)));
-    this.dragRoot.addChild(this.dragSprite);
-    this.dragRoot.scale.set(scale);
+    const drag = spec.drag;
+    // The lifted `drag.webp` pose draws cleanly in the dedicated held-drag band above all world sprites.
+    this.dragMesh = new Mesh(
+      this.geometry,
+      artMaterial({ map: loader.getTexture(drag.file), transparent: true, depthTest: false, depthWrite: false, side: DoubleSide }),
+    );
+    setTransparentSortKey(this.dragMesh, TRANSPARENT_BAND.heldDrag, 0, 0);
+    const dragW = drag.width * drag.scale;
+    const dragH = drag.height * drag.scale;
+    this.dragMesh.scale.set(dragW, dragH, 1);
+    // Pivot (0.5, 0.08) of the y-down art → offset the quad so the pivot sits at the group origin.
+    this.dragMesh.position.set((0.5 - drag.pivot.x) * dragW, -(0.5 - drag.pivot.y) * dragH, 0);
+    this.dragPivot.add(this.dragMesh);
+    this.dragRoot.add(this.dragPivot);
+    this.dragRoot.scale.set(scale, scale, 1);
     this.dragRoot.visible = false;
 
+    const zzzTexture = loader.utilityTexture("zzz");
     for (let i = 0; i < 3; i += 1) {
-      const z = new Text({
-        text: "z",
-        style: {
-          fontFamily: ZZZ_FONT,
-          fontSize: 13 + i * 4,
-          fontWeight: "800",
-          fill: palette.lavender,
-          stroke: { color: palette.parchmentElevated, width: 3 },
-        },
-      });
-      z.anchor.set(0.5);
+      const z = new Sprite(new SpriteMaterial({ map: zzzTexture, transparent: true, depthWrite: false, toneMapped: false }));
+      z.raycast = () => undefined;
       z.visible = false;
+      z.renderOrder = 6;
       this.zzz.push(z);
+      this.px.add(z);
+    }
+    const sparkleTexture = loader.utilityTexture("sparkle");
+    for (let i = 0; i < 8; i += 1) {
+      const sparkle = new Mesh(
+        this.geometry,
+        new MeshBasicMaterial({ map: sparkleTexture, transparent: true, depthWrite: false, toneMapped: false, side: DoubleSide }),
+      );
+      sparkle.visible = false;
+      sparkle.renderOrder = 6;
+      sparkle.raycast = () => undefined;
+      this.sparkles.push(sparkle);
+      this.px.add(sparkle);
     }
 
-    this.root.addChild(this.fx, this.body, this.dragRoot, ...this.zzz);
-    this.body.scale.set(scale);
+    // Awaiting-approval halo lies on the floor (real 3D ring around the feet).
+    const k = scale / 0.49;
+    const halo = (34 * k) / pxPerUnit;
+    this.haloRing = new Mesh(new RingGeometry(halo * 0.86, halo, 40), floorMaterial({ color: palette.rose, opacity: 0 }));
+    this.haloFill = new Mesh(new CircleGeometry(halo * 0.78, 40), floorMaterial({ color: palette.amberHi, opacity: 0 }));
+    for (const mesh of [this.haloRing, this.haloFill]) {
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.renderOrder = FLOOR_ORDER.ring;
+      mesh.visible = false;
+      mesh.raycast = () => undefined;
+    }
+    this.haloRing.renderOrder = FLOOR_ORDER.ring + 0.5;
+    this.floorFx.add(this.haloFill, this.haloRing);
+
+    this.body.scale.set(scale, scale, 1);
+    this.px.scale.setScalar(1 / pxPerUnit);
+    this.px.add(this.body, this.dragRoot);
+    this.lean.add(this.px);
+    this.root.add(this.lean);
     const head = spec.front.parts.head;
     const neckY = spec.hipY + spec.torsoPivotY + spec.neckOffset.y;
     const headTop = head ? neckY + head.offset.y - head.pivot.y * head.height * head.scale : neckY - spec.headH;
@@ -177,9 +263,14 @@ export class RigAnimator {
     return this.scale;
   }
 
-  /** Vertical lift of the body (jumps/hops) in world px; shrinks the contact shadow. */
+  /** Vertical lift of the body (jumps/hops) in rig-scaled px; shrinks the contact shadow. */
   get lift(): number {
     return this.liftPx;
+  }
+
+  /** Grab-point height above the feet while dragged (rig-scaled px). */
+  get dragHangPx(): number {
+    return -this.spec.drag.offsetY * this.scale;
   }
 
   get facingSign(): 1 | -1 {
@@ -208,6 +299,57 @@ export class RigAnimator {
     this.hopT = MENTION_HOP_DURATION_S;
   }
 
+  /** Touch-down after a drop: squash-and-stretch scaled by the fall `impact` (0‥1). */
+  triggerLand(impact: number): void {
+    this.landT = LAND_DURATION_S;
+    this.landImpact = clamp(impact, 0, 1);
+  }
+
+  /** Mid-air stretch while falling back to the floor after a drop (0 = grounded). */
+  setFallStretch(amount: number): void {
+    this.fallStretch = clamp(amount, 0, 1);
+  }
+
+  /** Clear transient airborne stretch, landing squash, and drag swing (used on rollback/cancel). */
+  resetTransientMotion(): void {
+    this.fallStretch = 0;
+    this.landT = 0;
+    this.landImpact = 0;
+    this.pendulum.reset();
+  }
+
+  /** Active posed cutout part meshes & their live texture files for ray+alpha hit testing. */
+  pickableParts(): Array<{ mesh: Mesh<PlaneGeometry, MeshBasicMaterial>; file: string }> {
+    const list = this.isBack ? this.back : this.front;
+    const out: Array<{ mesh: Mesh<PlaneGeometry, MeshBasicMaterial>; file: string }> = [];
+    for (const part of list) {
+      if (!part.mesh.visible) continue;
+      const wantLeft = !this.isBack && this.facing < 0 && part.leftTexture !== null && part.spec.leftFile !== null;
+      out.push({ mesh: part.mesh, file: wantLeft && part.spec.leftFile ? part.spec.leftFile : part.spec.file });
+    }
+    return out;
+  }
+
+  /**
+   * Update continuous back-to-front transparent sort keys for every edge & FX child of this rig
+   * from its exact floating-point 3D plane depth sum (`baseDepthSum` = tied `root.x + root.z`),
+   * matching each part's physical `part.z` offset toward the camera with zero rounding collisions.
+   */
+  setDepthOrder(baseDepthSum: number): void {
+    const zToDepthSum = Math.SQRT2 / this.pxPerUnit;
+    for (let i = 0; i < this.front.length; i += 1) {
+      const part = this.front[i]!;
+      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + part.z * zToDepthSum, i);
+    }
+    for (let i = 0; i < this.back.length; i += 1) {
+      const part = this.back[i]!;
+      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + part.z * zToDepthSum, i);
+    }
+    const fxDepth = baseDepthSum + this.fxZ * zToDepthSum;
+    for (const z of this.zzz) setTransparentSortKey(z, TRANSPARENT_BAND.worldSprites, fxDepth, 0);
+    for (const sparkle of this.sparkles) setTransparentSortKey(sparkle, TRANSPARENT_BAND.worldSprites, fxDepth, 1);
+  }
+
   update(input: RigFrameInput): void {
     const { dt, reduceMotion } = input;
     const motion = reduceMotion ? 0.3 : 1;
@@ -215,6 +357,7 @@ export class RigAnimator {
     this.workClock += dt;
     this.celebrateT = Math.max(0, this.celebrateT - dt);
     this.hopT = Math.max(0, this.hopT - dt);
+    this.landT = Math.max(0, this.landT - dt);
     this.sparkleTime += dt;
 
     for (const key of Object.keys(this.moodWeights) as DerivedAnimationState[]) {
@@ -224,8 +367,9 @@ export class RigAnimator {
     this.body.visible = !input.dragging;
     this.dragRoot.visible = input.dragging;
     if (input.dragging) {
-      this.dragRoot.position.set(0, this.spec.drag.offsetY * this.scale);
-      this.dragSprite.rotation = this.pendulum.step(dt, input.freezeSprings);
+      this.dragRoot.position.set(0, this.dragHangPx, 0);
+      // 2D rotation is clockwise on a y-down screen: negate on the y-up billboard.
+      this.dragPivot.rotation.z = -this.pendulum.step(dt, input.freezeSprings);
       this.liftPx = 0;
       this.drawFx(input);
       return;
@@ -243,14 +387,15 @@ export class RigAnimator {
   }
 
   destroy(): void {
-    this.root.destroy({ children: true });
+    disposeObject3D(this.root);
+    disposeObject3D(this.floorFx);
   }
 
   // ── construction ──────────────────────────────────────────────────────────
 
   private buildView(view: RigView, loader: AssetPackLoader): PartView[] {
     const viewSpec = this.spec[view];
-    return viewSpec.zOrder.flatMap((name) => {
+    return viewSpec.zOrder.flatMap((name, index) => {
       const spec = viewSpec.parts[name];
       if (!spec) return [];
       const texture = loader.getTexture(spec.file);
@@ -258,26 +403,36 @@ export class RigAnimator {
         spec.leftFile && (this.spec.heterochromia.enabled || this.spec.heterochromia.swapHeadKeyWhenFacingLeft)
           ? loader.getTexture(spec.leftFile)
           : null;
-      const sprite = new Sprite(texture);
-      sprite.anchor.set(spec.pivot.x, spec.pivot.y);
-      if (spec.farTint) sprite.tint = FAR_LIMB_TINT;
-      sprite.visible = false;
-      this.body.addChild(sprite);
-      return [{ name, spec, sprite, texture, leftTexture }];
+      const color = new Color(spec.farTint ? FAR_LIMB_TINT : 0xffffff).getHex();
+      const materials = spriteArtMaterials(texture, color);
+      const mesh = new Mesh(this.geometry, materials.cutout);
+      mesh.matrixAutoUpdate = false;
+      mesh.visible = false;
+      // Pass 2 rides on the posed part (identity local transform, same quad).
+      const edge = new Mesh(this.geometry, materials.edge);
+      edge.raycast = () => undefined;
+      mesh.add(edge);
+      this.body.add(mesh);
+      return [{ name, spec, mesh, edge, texture, leftTexture, z: index * this.zStep }];
     });
   }
 
   private applyView(): void {
     this.body.scale.x = this.facing * this.scale;
     for (const part of this.front) {
-      part.sprite.visible = !this.isBack;
+      part.mesh.visible = !this.isBack;
       // Gemini heterochromia: the left-facing head art keeps rose-pink/golden irises anatomically
       // correct after the horizontal mirror.
       const wantLeft = this.facing < 0 && part.leftTexture !== null;
       const texture = wantLeft && part.leftTexture ? part.leftTexture : part.texture;
-      if (part.sprite.texture !== texture) part.sprite.texture = texture;
+      if (part.mesh.material.map !== texture) {
+        part.mesh.material.map = texture;
+        part.mesh.material.needsUpdate = true;
+        part.edge.material.map = texture;
+        part.edge.material.needsUpdate = true;
+      }
     }
-    for (const part of this.back) part.sprite.visible = this.isBack;
+    for (const part of this.back) part.mesh.visible = this.isBack;
   }
 
   // ── gait ──────────────────────────────────────────────────────────────────
@@ -435,7 +590,17 @@ export class RigAnimator {
       }
     }
     this.liftPx = lift;
-    this.body.y = -lift;
+    // Landing squash (damped wobble) and mid-air fall stretch, pivoting at the feet.
+    let squash = 0;
+    if (this.landT > 0 && !input.reduceMotion) {
+      const p = LAND_DURATION_S - this.landT;
+      squash = (0.1 + 0.16 * this.landImpact) * Math.exp(-7.5 * p) * Math.cos(17 * p);
+    }
+    const stretch = 0.08 * this.fallStretch;
+    const sy = (1 - squash + stretch) * this.scale;
+    const sx = (1 + squash * 0.6 - stretch * 0.5) * this.scale;
+    this.body.scale.set(this.facing * sx, sy, 1);
+    this.body.position.y = lift;
 
     // Bones.
     const pelvis = this.mPelvis.identity().translate(0, spec.hipY + pelvisY).rotate(pelvisRot);
@@ -479,13 +644,13 @@ export class RigAnimator {
       } else {
         m.translate(p.offset.x, p.offset.y);
       }
-      const texture = part.sprite.texture;
-      const tw = Math.max(1, texture.width);
-      const th = Math.max(1, texture.height);
-      m.scale(p.scale * (p.width / tw), p.scale * (p.height / th));
-      part.sprite.setFromMatrix(m.writeTo(this.pixiMatrix));
+      // Declared quad size (texture-size independent: fallbacks and real WebPs pose identically).
+      const tw = p.width;
+      const th = p.height;
+      m.scale(p.scale, p.scale);
+      this.writePartMatrix(part, m, tw, th);
       const visible = p.hideWhenWalkWeightGt === null || walkW <= p.hideWhenWalkWeightGt;
-      part.sprite.visible = visible;
+      part.mesh.visible = visible;
       if (!visible) continue;
       // Exact body-local AABB across all 4 rotated/scaled texture corners using the part's actual pivot.
       const lx0 = -p.pivot.x * tw;
@@ -521,75 +686,99 @@ export class RigAnimator {
     }
   }
 
-  /** Exact world-space AABB test against every visible posed rig part (honoring mirror, lift, and root snap). */
-  intersectsWorldRect(minX: number, minY: number, maxX: number, maxY: number): boolean {
-    const ox = this.root.x;
-    const oy = this.root.y + this.body.y;
-    if (!this.bodyLocalBounds.valid) {
-      const halfW = Math.max(18, this.headTopPx * 0.55);
-      return maxX >= ox - halfW && minX <= ox + halfW && maxY >= oy - this.headTopPx && minY <= this.root.y + 6;
-    }
-    const sx = this.facing * this.scale;
-    const sy = this.scale;
+  /**
+   * Lift a y-down rig affine (pre-scaled to rig px) onto the y-up billboard plane: the unit quad
+   * `[-½, ½]²` maps to the part's pivot-anchored `tw × th` rect, then through `m` with y flipped.
+   */
+  private writePartMatrix(part: PartView, m: Affine2D, tw: number, th: number): void {
+    const { a, b, c, d, tx, ty } = m;
+    const px = part.spec.pivot.x;
+    const py = part.spec.pivot.y;
+    const ox = a * tw * (0.5 - px) + c * th * (0.5 - py) + tx;
+    const oy = -(b * tw * (0.5 - px) + d * th * (0.5 - py) + ty);
+    part.mesh.matrix.set(a * tw, -c * th, 0, ox, -b * tw, d * th, 0, oy, 0, 0, 1, part.z, 0, 0, 0, 1);
+    part.mesh.matrixWorldNeedsUpdate = true;
+  }
+
+  /**
+   * Posed silhouette rectangle on the billboard, in `px`-group coordinates (y-up, mirrored by
+   * facing, including lift). `null` before the first pose.
+   */
+  billboardBounds(): { x0: number; y0: number; x1: number; y1: number } | null {
     const b = this.bodyLocalBounds;
-    const x0 = ox + Math.min(b.minX * sx, b.maxX * sx);
-    const x1 = ox + Math.max(b.minX * sx, b.maxX * sx);
-    const y0 = oy + b.minY * sy;
-    const y1 = oy + b.maxY * sy;
-    return maxX >= x0 && minX <= x1 && maxY >= y0 && minY <= y1;
+    if (!b.valid) {
+      const halfW = Math.max(18, this.headTopPx * 0.55);
+      return { x0: -halfW, y0: 0, x1: halfW, y1: this.headTopPx };
+    }
+    const sx = this.body.scale.x;
+    const sy = this.body.scale.y;
+    const lift = this.body.position.y;
+    return {
+      x0: Math.min(b.minX * sx, b.maxX * sx),
+      x1: Math.max(b.minX * sx, b.maxX * sx),
+      y0: lift - b.maxY * sy,
+      y1: lift - b.minY * sy,
+    };
+  }
+
+  /** World point at `px`-local `(x, y)` on the billboard (call after the scene's matrices update). */
+  billboardToWorld(x: number, y: number, out: Vector3): Vector3 {
+    return this.px.localToWorld(out.set(x, y, 0));
   }
 
   // ── state FX (halo, sparkles, Zzz) ────────────────────────────────────────
 
   private drawFx(input: RigFrameInput): void {
-    const { palette } = this;
-    const g = this.fx;
     const mw = this.moodWeights;
     const motion = input.reduceMotion ? 0 : 1;
     const k = this.scale / 0.49;
-    g.clear();
 
     const alertW = mw.awaiting_approval;
-    if (alertW > 0.02 && !input.dragging) {
+    const showHalo = alertW > 0.02 && !input.dragging;
+    this.haloRing.visible = showHalo;
+    this.haloFill.visible = showHalo;
+    if (showHalo) {
       const pulse = motion ? 0.6 + 0.4 * Math.sin(this.idleClock * 4.5) : 0.8;
-      g.ellipse(0, 2, 34 * k * (0.92 + 0.12 * pulse), 13 * k * (0.92 + 0.12 * pulse)).stroke({
-        width: 3,
-        color: palette.rose,
-        alpha: 0.85 * alertW * pulse,
-      });
-      g.ellipse(0, 2, 26 * k, 9.5 * k).fill({ color: palette.amberHi, alpha: 0.22 * alertW * pulse });
+      const s = 0.92 + 0.12 * pulse;
+      this.haloRing.scale.set(s, s, 1);
+      this.haloRing.material.opacity = 0.85 * alertW * pulse;
+      this.haloFill.material.opacity = 0.22 * alertW * pulse;
     }
 
-    if (this.celebrateT > 0) {
-      const p = 1 - this.celebrateT / CELEBRATION_DURATION_S;
-      const fade = Math.sin(Math.PI * clamp(p, 0, 1));
-      const cy = -this.headTopPx * 0.55 - this.liftPx;
+    const celebrating = this.celebrateT > 0;
+    const p = celebrating ? 1 - this.celebrateT / CELEBRATION_DURATION_S : 0;
+    const fade = Math.sin(Math.PI * clamp(p, 0, 1));
+    const cy = this.headTopPx * 0.55 + this.liftPx;
+    this.sparkles.forEach((sparkle, i) => {
+      const show = celebrating && (!input.reduceMotion || i === 0);
+      sparkle.visible = show;
+      if (!show) return;
       if (input.reduceMotion) {
-        g.circle(0, cy, this.headTopPx * 0.62).fill({ color: palette.goldHi, alpha: 0.22 * fade });
-      } else {
-        const radius = this.headTopPx * (0.5 + 0.25 * p);
-        for (let i = 0; i < 8; i += 1) {
-          const a = (i * TAU) / 8 + this.sparkleTime * 2.2;
-          const x = Math.cos(a) * radius;
-          const y = cy + Math.sin(a) * radius * 0.6;
-          const size = (5 + 2 * Math.sin(this.sparkleTime * 10 + i)) * k;
-          g.star(x, y, 4, size, size * 0.42, this.sparkleTime * 3).fill({
-            color: i % 2 === 0 ? palette.goldHi : palette.rose,
-            alpha: fade,
-          });
-        }
+        sparkle.position.set(0, cy, this.fxZ);
+        sparkle.scale.setScalar(this.headTopPx * 1.24);
+        sparkle.material.color.setHex(this.palette.goldHi);
+        sparkle.material.opacity = 0.22 * fade;
+        return;
       }
-    }
+      const radius = this.headTopPx * (0.5 + 0.25 * p);
+      const a = (i * TAU) / 8 + this.sparkleTime * 2.2;
+      const size = (5 + 2 * Math.sin(this.sparkleTime * 10 + i)) * k * 4.2;
+      sparkle.position.set(Math.cos(a) * radius, cy - Math.sin(a) * radius * 0.6, this.fxZ);
+      sparkle.rotation.z = -this.sparkleTime * 3;
+      sparkle.scale.setScalar(size);
+      sparkle.material.color.setHex(i % 2 === 0 ? this.palette.goldHi : this.palette.rose);
+      sparkle.material.opacity = fade;
+    });
 
     const sleepW = mw.idle_sleeping;
     const showZzz = sleepW > 0.3 && !input.dragging && this.walkWeight < 0.3;
     this.zzz.forEach((z, i) => {
       z.visible = showZzz;
       if (!showZzz) return;
-      const p = motion ? frac(this.idleClock / 2.4 + i / 3) : 0.15 + i * 0.28;
-      z.position.set(14 * k + p * 16 * k, -this.headTopPx + 6 - p * 32 * k);
-      z.alpha = Math.sin(p * Math.PI) * clamp((sleepW - 0.3) / 0.5, 0, 1);
-      z.scale.set(k);
+      const t = motion ? frac(this.idleClock / 2.4 + i / 3) : 0.15 + i * 0.28;
+      z.position.set(14 * k + t * 16 * k, this.headTopPx - 6 + t * 32 * k, this.fxZ);
+      z.material.opacity = Math.sin(t * Math.PI) * clamp((sleepW - 0.3) / 0.5, 0, 1);
+      z.scale.setScalar(((13 + i * 4) / 0.8) * k);
     });
   }
 }

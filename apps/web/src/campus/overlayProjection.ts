@@ -266,3 +266,73 @@ export function buildOverlayItems(
   if (tag) items.push(tag);
   return items;
 }
+
+/** `OverlayApprovalSeal` button footprint (`size-9`, `-translate-x-1/2 -translate-y-full`, plus count bubble margin). */
+export const APPROVAL_SEAL_HALF_W_PX = 20;
+export const APPROVAL_SEAL_HEIGHT_PX = 40;
+const APPROVAL_SEAL_GUTTER_PX = 4;
+
+export interface ApprovalSealPlacementInput {
+  headScreen: { x: number; y: number };
+  midScreen: { x: number; y: number } | null;
+  viewport: { width: number; height: number };
+  rightInsetPx: number;
+  isPointOccluded: (sx: number, sy: number) => boolean;
+}
+
+/**
+ * Resolve an in-bounds, reachable screen anchor for a lead's `OverlayApprovalSeal`:
+ * 1. Lead visibility uses multi-sample head + upper-torso checks (hide only when both are occluded
+ *    or the lead is outside the usable viewport left of the Inspector drawer).
+ * 2. Every candidate (`(+38, +34)`, `(-38, +34)`, `(0, -14)`) must fit the FULL 36 px button box
+ *    strictly inside `[0, viewport.width - rightInsetPx] × [0, viewport.height]`.
+ * 3. Prefer the first fitting & unoccluded candidate, else the first fitting candidate, else clamp
+ *    strictly inside the usable viewport so an urgent approval CTA on a visible lead is never clipped.
+ */
+export function resolveApprovalSealAnchor(input: ApprovalSealPlacementInput): { x: number; y: number } | null {
+  const { headScreen: p, midScreen, viewport, rightInsetPx, isPointOccluded } = input;
+  const usableWidth = Math.max(0, viewport.width - Math.max(0, rightInsetPx));
+  const minX = APPROVAL_SEAL_HALF_W_PX + APPROVAL_SEAL_GUTTER_PX;
+  const maxX = usableWidth - APPROVAL_SEAL_HALF_W_PX - APPROVAL_SEAL_GUTTER_PX;
+  const minY = APPROVAL_SEAL_HEIGHT_PX + APPROVAL_SEAL_GUTTER_PX;
+  const maxY = viewport.height - APPROVAL_SEAL_GUTTER_PX;
+  if (minX > maxX || minY > maxY) return null;
+
+  // Determine lead visibility from BOTH head and upper-torso samples inside the usable viewport
+  // (e.g. a torso at y=+35 remains visible even when the head extends above the top edge at y=-30).
+  const inUsableView = (pt: { x: number; y: number }): boolean =>
+    pt.x >= 0 && pt.x <= usableWidth && pt.y >= 0 && pt.y <= viewport.height;
+  const headVisible = inUsableView(p) && !isPointOccluded(p.x, p.y + 4);
+  const bodyVisible = midScreen !== null && inUsableView(midScreen) && !isPointOccluded(midScreen.x, midScreen.y);
+  if (!headVisible && !bodyVisible) return null;
+
+  const fitsFullButton = (cx: number, cy: number): boolean => cx >= minX && cx <= maxX && cy >= minY && cy <= maxY;
+  const candidates: ReadonlyArray<readonly [number, number]> = [
+    [38, 34],
+    [-38, 34],
+    [0, -14],
+  ];
+  let fallbackFitting: { x: number; y: number } | null = null;
+  for (const [dx, dy] of candidates) {
+    const cx = Math.round(p.x + dx);
+    const cy = Math.round(p.y + dy);
+    if (!fitsFullButton(cx, cy)) continue;
+    if (!fallbackFitting) fallbackFitting = { x: cx, y: cy };
+    if (!isPointOccluded(cx, cy - 18)) return { x: cx, y: cy };
+  }
+  if (fallbackFitting) return fallbackFitting;
+
+  // Lead is visible near an edge/corner where all 3 nominal offsets clip: clamp candidate offsets
+  // strictly inside usable bounds and pick the first unoccluded position (else the first clamped one).
+  const clampPoint = (cx: number, cy: number): { x: number; y: number } => ({
+    x: Math.round(Math.min(maxX, Math.max(minX, cx))),
+    y: Math.round(Math.min(maxY, Math.max(minY, cy))),
+  });
+  let fallbackClamped: { x: number; y: number } | null = null;
+  for (const [dx, dy] of candidates) {
+    const clamped = clampPoint(p.x + dx, p.y + dy);
+    if (!fallbackClamped) fallbackClamped = clamped;
+    if (!isPointOccluded(clamped.x, clamped.y - 18)) return clamped;
+  }
+  return fallbackClamped ?? clampPoint(p.x, p.y - 14);
+}

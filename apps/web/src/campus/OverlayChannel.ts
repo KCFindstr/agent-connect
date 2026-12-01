@@ -2,7 +2,7 @@
  * React-free bridge between `CampusEngine` and `DomOverlayBridge`.
  *
  * - The overlay *item list* changes rarely (snapshot / selection / mention) and is exposed as a
- *   `useSyncExternalStore` source — React re-renders only when its content signature changes.
+ *   `useSyncExternalStore` source so React re-renders only when its content signature changes.
  * - Per-frame *anchors* are pushed to a sink that writes `transform: translate3d()` directly on
  *   DOM refs (zero React work per frame).
  */

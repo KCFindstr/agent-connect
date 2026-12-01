@@ -15,6 +15,7 @@ export {
   familyAccentColor,
   iconSrc,
   packAssetUrl,
+  packBaseUrlForTheme,
   portraitSrc,
   resolvePortraitFamily,
 } from "./assets";
@@ -29,8 +30,17 @@ export type { ModeVisual } from "./modeMeta";
 export { REWARD_SNACK_VISUALS } from "./rewardMeta";
 export type { RewardSnackVisual } from "./rewardMeta";
 
-export { LIGHTING_MOODS, applyLightingMood, applyMotionPreference } from "./theme";
-export type { LightingMood, MotionPreference } from "./theme";
+export {
+  DEFAULT_GUILD_THEME,
+  GUILD_THEMES,
+  LIGHTING_MOODS,
+  applyGuildTheme,
+  applyLightingMood,
+  applyMotionPreference,
+  isGuildTheme,
+  packIdForTheme,
+} from "./theme";
+export type { GuildTheme, LightingMood, MotionPreference, ThemePackId } from "./theme";
 
 export { useImageFallback } from "./useImageFallback";
 export type { ImageFallbackState } from "./useImageFallback";

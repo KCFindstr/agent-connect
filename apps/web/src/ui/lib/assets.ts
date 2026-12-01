@@ -1,12 +1,32 @@
-/** Asset-pack paths served from `apps/web/public/assets/pack-default/`. */
-const PACK_BASE = `${import.meta.env.BASE_URL}assets/pack-default`;
+import type { GuildTheme } from "./theme";
+import { packIdForTheme } from "./theme";
+
+/** Root of served asset packs under `apps/web/public/assets/`. */
+const ASSETS_BASE = `${import.meta.env.BASE_URL}assets`;
+
+/** Default art-pack path served from `apps/web/public/assets/pack-default/`. */
+const PACK_BASE = `${ASSETS_BASE}/pack-default`;
 
 /** Absolute URL of the default pack root (no trailing slash). */
 export const PACK_BASE_URL: string = PACK_BASE;
 
-/** Resolve a pack-relative file (e.g. `characters/gemini/head.webp`) to its served URL. */
-export function packAssetUrl(relativePath: string): string {
-  return `${PACK_BASE}/${relativePath.replace(/^\/+/, "")}`;
+/** Absolute URL of the active scene pack root for a Guild theme (no trailing slash). */
+export function packBaseUrlForTheme(theme: GuildTheme): string {
+  return `${ASSETS_BASE}/${packIdForTheme(theme)}`;
+}
+
+/**
+ * Resolve a pack-relative file (e.g. `characters/gemini/head.webp` or `furniture/desk_front.webp`)
+ * to its served URL. When `theme` is supplied, `tiles/` and `furniture/` resolve against that theme's
+ * scene pack (`pack-modern` / `pack-default` / `pack-cyberpunk`), while shared `characters/`,
+ * `portraits/`, and `icons/` always resolve against `pack-default`.
+ */
+export function packAssetUrl(relativePath: string, theme?: GuildTheme): string {
+  const normalized = relativePath.replace(/^\/+/, "");
+  if (theme && (normalized.startsWith("tiles/") || normalized.startsWith("furniture/"))) {
+    return `${packBaseUrlForTheme(theme)}/${normalized}`;
+  }
+  return `${PACK_BASE}/${normalized}`;
 }
 
 export type AssetIconName = "coin" | "snack" | "scone" | "quest" | "shield" | "crown" | "build";

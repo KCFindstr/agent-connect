@@ -117,11 +117,34 @@ export function itemAnchorPoint(gx: number, gz: number): GridPoint {
   return { gx: gx + 0.5, gz: gz + 0.5 };
 }
 
-/** Tile whose depth a vertical strip inherits (legacy strip anchors rotate with the item). */
-export function stripDepthTile(gx: number, gz: number, strip: VerticalStrip, rot: number, art: FurnitureArt): GridCoord {
+/**
+ * Footprint tile a vertical strip is keyed at (legacy strip anchors rotate with the item).
+ * Pre-rotated packs author `dx`/`dz` in non-negative local coordinates (`[0, 1]`), while NW (`rot=2`)
+ * footprints extend along `-gx` and NE (`rot=3`) extend along `-gz`; passing `allStrips` shifts NW
+ * and negates NE onto their distinct negative-axis footprint tiles instead of collapsing onto `(gx, gz)`.
+ */
+export function stripDepthTile(
+  gx: number,
+  gz: number,
+  strip: VerticalStrip,
+  rot: number,
+  art: FurnitureArt,
+  allStrips?: readonly VerticalStrip[],
+): GridCoord {
   const { dx, dz } = strip.tileAnchor;
-  const o = art.preRotated ? { x: dx, z: dz } : rotOffset(dx, dz, rot);
-  return { gx: gx + Math.round(o.x), gz: gz + Math.round(o.z) };
+  if (!art.preRotated) {
+    const o = rotOffset(dx, dz, rot);
+    return { gx: gx + Math.round(o.x), gz: gz + Math.round(o.z) };
+  }
+  const r = normalizeRot(rot);
+  if (r === 2) {
+    const maxDx = allStrips ? allStrips.reduce((m, s) => Math.max(m, Math.round(s.tileAnchor.dx)), 0) : Math.max(0, Math.round(dx));
+    return { gx: gx + Math.round(dx) - maxDx, gz: gz + Math.round(dz) };
+  }
+  if (r === 3) {
+    return { gx: gx + Math.round(dx), gz: gz - Math.round(dz) };
+  }
+  return { gx: gx + Math.round(dx), gz: gz + Math.round(dz) };
 }
 
 export interface SeatPlacement {
@@ -135,6 +158,12 @@ export interface SeatPlacement {
   seatedPose: boolean;
   /** Open floor on the camera side of the station where the Lead's mini-chibis gather. */
   crewOrigin: GridPoint;
+  /**
+   * Unit floor direction the sitter faces (toward the station body). The campus derives the
+   * Front/Back-3/4 view and mirror from it, and the 2.5D sprite placement uses it for the physical
+   * gap between a sitter and the station edge they face.
+   */
+  faceDir: GridPoint;
   workStyle: WorkStyle;
   stationKind: StationKind;
 }
@@ -177,6 +206,9 @@ export function seatPlacementFor(
   if (!seat) return null;
   const origin = itemAnchorPoint(obj.gx, obj.gz);
   const point = { gx: origin.gx + seat.anchor.dx, gz: origin.gz + seat.anchor.dz };
+  const towardX = origin.gx - point.gx;
+  const towardZ = origin.gz - point.gz;
+  const towardLen = Math.hypot(towardX, towardZ);
   return {
     point,
     isBack: seat.isBack,
@@ -185,23 +217,16 @@ export function seatPlacementFor(
     seatedPose: seat.chaired,
     // A front-3/4 sitter works behind the station: mirror the seat through it onto the camera side.
     crewOrigin: seat.isBack ? point : { gx: 2 * origin.gx - point.gx, gz: 2 * origin.gz - point.gz },
+    // A seat on the anchor centre faces away from the camera (back-3/4) or toward it (front-3/4).
+    faceDir:
+      towardLen > 1e-6
+        ? { gx: towardX / towardLen, gz: towardZ / towardLen }
+        : seat.isBack
+          ? { gx: -Math.SQRT1_2, gz: -Math.SQRT1_2 }
+          : { gx: Math.SQRT1_2, gz: Math.SQRT1_2 },
     workStyle: workStyleFor(obj.kind),
     stationKind: obj.kind,
   };
-}
-
-/** Painter-sum margin (tiles) that keeps a station's front strictly on its side of the sitter. */
-const SEAT_DEPTH_FENCE = 1 / 16;
-
-/**
- * Depth bias of one front-layer strip keyed at `tile`, fenced against the station's sitter so the
- * authored stacking always holds: a back-3/4 sitter faces the station (its front sorts strictly
- * behind them), a front-3/4 sitter faces the camera from behind it (its front sorts strictly ahead).
- */
-export function frontStripBias(tile: GridCoord, bias: number, seat: SeatPlacement | null): number {
-  if (!seat) return bias;
-  const headroom = seat.point.gx + seat.point.gz - (tile.gx + tile.gz + 1);
-  return seat.isBack ? Math.min(bias, headroom - SEAT_DEPTH_FENCE) : Math.max(bias, headroom + SEAT_DEPTH_FENCE);
 }
 
 /** Foreground (+gx / +gz, camera side) offsets from a `crewOrigin`, one per visible mini-chibi. */

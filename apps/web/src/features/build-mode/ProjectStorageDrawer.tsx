@@ -13,8 +13,17 @@ import { isProjectAnchorKind } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton, GuildDrawer, GuildSelect, PodShapeGlyph, pushToast } from "../../ui";
 import { useFormatters } from "../shared/format";
+import { useDesktopCampusReady } from "./campusReadiness";
 
-function StoredProjectCard({ pod, freeDeskIds }: { pod: ProjectPod; freeDeskIds: readonly ObjectId[] }): ReactElement {
+function StoredProjectCard({
+  pod,
+  freeDeskIds,
+  canMutate,
+}: {
+  pod: ProjectPod;
+  freeDeskIds: readonly ObjectId[];
+  canMutate: boolean;
+}): ReactElement {
   const { t } = useI18n();
   const { relative } = useFormatters();
   const seats = useGuildStore((state) => state.snapshot?.seats);
@@ -33,13 +42,14 @@ function StoredProjectCard({ pod, freeDeskIds }: { pod: ProjectPod; freeDeskIds:
   };
 
   const restore = async (): Promise<void> => {
-    if (!chosenDesk) return;
+    if (!canMutate || !chosenDesk) return;
     setBusy(true);
     await restoreProjectFromStorage(pod.id, chosenDesk);
     setBusy(false);
   };
 
   const placeDesk = (): void => {
+    if (!canMutate) return;
     const ui = useUiStore.getState();
     ui.setProjectStorageOpen(false);
     ui.setBuildMode(true);
@@ -75,14 +85,14 @@ function StoredProjectCard({ pod, freeDeskIds }: { pod: ProjectPod; freeDeskIds:
             options={freeDeskIds.map((id) => ({ value: id, label: deskLabel(id) }))}
             className="min-w-0 flex-1"
           />
-          <GuildButton size="sm" variant="mint" leadingIcon={<Undo2 />} loading={busy} onClick={() => void restore()}>
+          <GuildButton size="sm" variant="mint" leadingIcon={<Undo2 />} loading={busy} disabled={!canMutate || busy} onClick={() => void restore()}>
             {t("build.storage.restore")}
           </GuildButton>
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           <p className="min-w-0 flex-1 text-[12px] text-ink-muted">{t("build.storage.noFreeDesk")}</p>
-          <GuildButton size="sm" variant="gold" leadingIcon={<Hammer />} onClick={placeDesk}>
+          <GuildButton size="sm" variant="gold" leadingIcon={<Hammer />} disabled={!canMutate} onClick={placeDesk}>
             {t("build.storage.placeDesk")}
           </GuildButton>
         </div>
@@ -97,6 +107,9 @@ export function ProjectStorageDrawer(): ReactElement {
   const setOpen = useUiStore((state) => state.setProjectStorageOpen);
   const orphaned = useGuildStore((state) => state.orphanedProjects);
   const objects = useGuildStore((state) => state.snapshot?.objects);
+  const editable = useGuildStore((state) => state.capabilities.buildEdit);
+  const campusReady = useDesktopCampusReady();
+  const canMutate = editable && campusReady;
   const freeDeskIds = useMemo(
     () => (objects ?? []).filter((object) => isProjectAnchorKind(object.kind) && object.projectId === null).map((object) => object.id),
     [objects],
@@ -121,7 +134,7 @@ export function ProjectStorageDrawer(): ReactElement {
       ) : (
         <ul aria-label={t("build.storage.title")} className="flex flex-col gap-2.5">
           {orphaned.map((pod) => (
-            <StoredProjectCard key={pod.id} pod={pod} freeDeskIds={freeDeskIds} />
+            <StoredProjectCard key={pod.id} pod={pod} freeDeskIds={freeDeskIds} canMutate={canMutate} />
           ))}
         </ul>
       )}

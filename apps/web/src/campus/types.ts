@@ -20,7 +20,7 @@ import type {
 
 import type { FourLedgersSnapshot } from "../services";
 
-export type { LightingMood } from "../ui";
+export type { GuildTheme, LightingMood } from "../ui";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Geometry primitives
@@ -29,6 +29,16 @@ export type { LightingMood } from "../ui";
 export interface Vec2 {
   x: number;
   y: number;
+}
+
+/**
+ * 3D world point (Three.js scene units): `x = gx`, `z = gz` (one unit per floor tile), `y` up.
+ * Screen-space and iso-world APIs keep using `Vec2`.
+ */
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
 }
 
 /** Continuous (fractional) grid point; `GridCoord` is reserved for integer tiles. */
@@ -330,7 +340,7 @@ export interface PackManifest {
   name: string;
   license: string;
   style: string;
-  manifests: { rigs: string; furniture: string };
+  manifests: { rigs: string | null; furniture: string };
   stats: {
     totalWebpCount: number;
     totalBytes: number;
@@ -452,17 +462,25 @@ export interface PaperAirplaneFlight {
 export interface CameraBookmark {
   id: string;
   label: string | null;
+  /** Orbit target in iso world px (`gridToWorld` of the focused floor point). */
   centerX: number;
   centerY: number;
   zoom: number;
+  /** Orbit yaw around the vertical axis (radians, `π/4` = classic south-east 3/4 view). */
+  yawRad: number;
+  /** Orbit elevation above the floor plane (radians). */
+  pitchRad: number;
 }
 
 export interface CameraViewState {
+  /** Orbit target in iso world px (`gridToWorld` of the focused floor point). */
   centerX: number;
   centerY: number;
   zoom: number;
   viewportWidth: number;
   viewportHeight: number;
+  yawRad: number;
+  pitchRad: number;
 }
 
 export interface MinimapMarker {
@@ -697,6 +715,7 @@ export type CampusEngineCommand =
   | { kind: "focus_seat"; seatId: SeatId; rightInsetPx?: number }
   | { kind: "focus_world_point"; wx: number; wy: number; rightInsetPx?: number }
   | { kind: "zoom_by"; steps: number }
+  | { kind: "rotate_camera"; steps: number }
   | { kind: "reset_camera" }
   | { kind: "save_bookmark"; id: string; label?: string | null }
   | { kind: "go_to_bookmark"; id: string }

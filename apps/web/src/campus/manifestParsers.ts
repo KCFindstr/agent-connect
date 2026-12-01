@@ -529,7 +529,7 @@ export function parsePackManifest(json: unknown): PackManifest {
     license: optionalString(r.license, "manifest.license") ?? "",
     style: optionalString(r.style, "manifest.style") ?? "",
     manifests: {
-      rigs: expectString(manifests.rigs, "manifest.manifests.rigs"),
+      rigs: optionalString(manifests.rigs, "manifest.manifests.rigs"),
       furniture: expectString(manifests.furniture, "manifest.manifests.furniture"),
     },
     stats: {

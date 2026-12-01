@@ -1,17 +1,93 @@
-/** Root-attribute appliers for the ambient theme (consumed by `styles/moods.css` + `styles/motion.css`). */
+/** Root-attribute appliers for the Guild theme and ambient mood (consumed by `styles/moods.css`, `styles/motion.css`, and `styles/theme-*.css`). */
+
+export type GuildTheme = "modern" | "fantasy" | "cyberpunk";
+
+export const GUILD_THEMES: readonly GuildTheme[] = ["modern", "fantasy", "cyberpunk"];
+
+export const DEFAULT_GUILD_THEME: GuildTheme = "modern";
+
+export function isGuildTheme(value: unknown): value is GuildTheme {
+  return typeof value === "string" && (GUILD_THEMES as readonly string[]).includes(value);
+}
+
+export interface ThemeMeta {
+  themeColor: string;
+  colorScheme: "light" | "dark";
+}
+
+const THEME_META: Readonly<Record<GuildTheme, Readonly<Record<LightingMood, ThemeMeta>>>> = {
+  modern: {
+    morning: { themeColor: "#F5F8FD", colorScheme: "light" },
+    afternoon: { themeColor: "#F7F3EA", colorScheme: "light" },
+    "lantern-evening": { themeColor: "#0F1624", colorScheme: "dark" },
+  },
+  fantasy: {
+    morning: { themeColor: "#FFF4DE", colorScheme: "light" },
+    afternoon: { themeColor: "#FBE2B4", colorScheme: "light" },
+    "lantern-evening": { themeColor: "#4B3340", colorScheme: "light" },
+  },
+  cyberpunk: {
+    morning: { themeColor: "#0B0F20", colorScheme: "dark" },
+    afternoon: { themeColor: "#120C22", colorScheme: "dark" },
+    "lantern-evening": { themeColor: "#070A18", colorScheme: "dark" },
+  },
+};
+
+export function isLightingMood(value: unknown): value is LightingMood {
+  return typeof value === "string" && (LIGHTING_MOODS as readonly string[]).includes(value);
+}
+
+export function resolveThemeMeta(theme: GuildTheme, mood: LightingMood): ThemeMeta {
+  return THEME_META[theme][mood];
+}
+
+function syncThemeMeta(theme: GuildTheme, mood: LightingMood): void {
+  if (typeof document === "undefined" || typeof document.querySelector !== "function") return;
+  const meta = resolveThemeMeta(theme, mood);
+  const themeColor = document.querySelector('meta[name="theme-color"]');
+  if (themeColor) themeColor.setAttribute("content", meta.themeColor);
+  const colorScheme = document.querySelector('meta[name="color-scheme"]');
+  if (colorScheme) colorScheme.setAttribute("content", meta.colorScheme);
+}
+
+export function applyGuildTheme(theme: GuildTheme): void {
+  if (typeof document === "undefined") return;
+  const { dataset } = document.documentElement;
+  dataset.guildTheme = theme;
+  const mood: LightingMood = isLightingMood(dataset.lightingMood) ? dataset.lightingMood : "morning";
+  syncThemeMeta(theme, mood);
+}
+
+export type ThemePackId = "pack-modern" | "pack-default" | "pack-cyberpunk";
+
+export function packIdForTheme(theme: GuildTheme): ThemePackId {
+  switch (theme) {
+    case "modern":
+      return "pack-modern";
+    case "fantasy":
+      return "pack-default";
+    case "cyberpunk":
+      return "pack-cyberpunk";
+  }
+}
 
 export type LightingMood = "morning" | "afternoon" | "lantern-evening";
 
 export const LIGHTING_MOODS: readonly LightingMood[] = ["morning", "afternoon", "lantern-evening"];
 
 export function applyLightingMood(mood: LightingMood): void {
-  document.documentElement.dataset.lightingMood = mood;
+  if (typeof document === "undefined") return;
+  const { dataset } = document.documentElement;
+  dataset.lightingMood = mood;
+  const theme: GuildTheme = isGuildTheme(dataset.guildTheme) ? dataset.guildTheme : DEFAULT_GUILD_THEME;
+  syncThemeMeta(theme, mood);
 }
 
 /** `system` follows the OS; `reduce` / `full` override it in either direction. */
 export type MotionPreference = "system" | "reduce" | "full";
 
 export function applyMotionPreference(preference: MotionPreference): void {
+  if (typeof document === "undefined") return;
   const { dataset } = document.documentElement;
   if (preference === "system") {
     delete dataset.reduceMotion;

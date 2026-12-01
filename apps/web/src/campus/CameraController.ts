@@ -1,18 +1,42 @@
 /**
- * Smooth camera: drag/fling pan, quantized wheel zoom anchored at the cursor, pinch zoom,
- * WASD/Arrow panning gated by `isCanvasHotkeyAllowed`, Inspector-aware focus, bookmarks and
- * minimap viewport export.
+ * Fixed 2:1 isometric `OrthographicCamera` for the PCR-style 2.5D Guildhouse: the room is composed in
+ * real 3D space and viewed from azimuth 45° / elevation `asin(0.5)` (30°) with zero perspective, so
+ * every scene point `(gx, elevY / elevPxPerUnit, gz)` lands pixel-for-pixel on
+ * `IsoMath.gridToWorld(gx, gz, elevY)` and the 2:1 anime art locks onto the grid.
+ *
+ * Screen mapping at zoom `z` (canvas-local CSS px):
+ *   `screen = viewport / 2 + z × (gridToWorld(point) − center)`
+ * where `center` is the iso world px of the floor target at the viewport centre.
+ *
+ * Smooth drag/fling pan, cursor-anchored quantized wheel zoom, pinch zoom, WASD/Arrow panning gated
+ * by `isCanvasHotkeyAllowed`, Inspector-aware focus, bookmarks and minimap viewport export. There is
+ * no free orbit: the 2D art is authored for this exact view.
  */
-import type { Container } from "pixi.js";
+import { OrthographicCamera, Plane, Raycaster, Vector2, Vector3 } from "three";
 
 import { isCanvasHotkeyAllowed } from "../hooks";
 import { CAMERA_FOLLOW_RATE, DEFAULT_ZOOM, KEYBOARD_PAN_SPEED_PX, ZOOM_STEPS } from "./constants";
-import { cameraOrigin, screenToWorld, worldToGrid, type CameraTransform, type IsoProjection } from "./IsoMath";
+import { DEFAULT_ISO, gridToWorld, worldToGrid, type IsoProjection } from "./IsoMath";
 import { clamp, expSmooth } from "./SpringPhysics";
-import type { CameraBookmark, CameraViewState, GridPoint, Vec2, WorldRect } from "./types";
+import type { CameraBookmark, CameraViewState, GridBounds, GridPoint, Vec2 } from "./types";
+import { ISO_AZIMUTH, isoElevation, pxPerUnit } from "./world3d";
 
-const MIN_ZOOM = ZOOM_STEPS[0] ?? 0.55;
+const MIN_ZOOM = ZOOM_STEPS[0] ?? 0.4;
 const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1] ?? 2;
+/** Fixed camera azimuth (south-east 3/4 view, back walls NW/NE). */
+export const DEFAULT_YAW = ISO_AZIMUTH;
+/** Fixed camera elevation for 2:1 art. */
+export const DEFAULT_PITCH = Math.asin(0.5);
+/** Camera distance from its floor target along the view ray (orthographic: only depth range). */
+const CAMERA_DISTANCE = 64;
+/** Depth range margin (scene units) beyond the room's extent along the view ray. */
+const DEPTH_MARGIN = 12;
+/** Ground margin (tiles) the camera target may roam beyond the room bounds. */
+const TARGET_MARGIN = 1.5;
+/** Back-wall art height above the floor line used when framing the room (iso world px at zoom 1). */
+const FRAME_WALL_PX = 140;
+/** Slab + drop-shadow depth below the front floor corner used when framing the room (iso world px). */
+const FRAME_SLAB_PX = 30;
 const PAN_KEYS: Readonly<Record<string, readonly [number, number]>> = {
   KeyW: [0, -1],
   ArrowUp: [0, -1],
@@ -32,75 +56,196 @@ function nearestStepIndex(zoom: number): number {
   return best;
 }
 
+export interface ScreenPoint {
+  x: number;
+  y: number;
+  /** Inside the camera's depth range (always true for points within the room). */
+  inFront: boolean;
+  /** View-space distance from the camera plane (smaller = nearer; for nearest-first hit ordering). */
+  depth: number;
+}
+
 export class CameraController {
-  private centerX = 0;
-  private centerY = 0;
+  readonly camera = new OrthographicCamera(-1, 1, 1, -1, 0.1, CAMERA_DISTANCE * 2);
+
+  private tx = 0;
+  private tz = 0;
+  private goalX = 0;
+  private goalZ = 0;
   private zoom = DEFAULT_ZOOM;
-  private targetX = 0;
-  private targetY = 0;
   private targetZoom = DEFAULT_ZOOM;
-  private zoomAnchor: { world: Vec2; screen: Vec2 } | null = null;
-  private velocity: Vec2 = { x: 0, y: 0 };
+  private zoomAnchor: { ground: GridPoint; screen: Vec2 } | null = null;
+  private velocity = { x: 0, z: 0 };
   private viewportW = 1;
   private viewportH = 1;
-  /** Last transform reported by `update()`: detects immediate pans & resizes without firing on no-op refreshes (P2 #4). */
-  private reportedX = NaN;
-  private reportedY = NaN;
-  private reportedZoom = NaN;
-  private reportedVw = NaN;
-  private reportedVh = NaN;
-  private bounds: WorldRect = { x: -800, y: -200, width: 1600, height: 1000 };
+  private proj: IsoProjection = DEFAULT_ISO;
+  private bounds: GridBounds = { minGx: 0, minGz: 0, maxGx: 14, maxGz: 12 };
+  /** Last pose reported by `update()`: detects any pan/zoom/resize without firing on no-ops. */
+  private reported = { x: NaN, z: NaN, zoom: NaN, w: NaN, h: NaN };
   private readonly bookmarks = new Map<string, CameraBookmark>();
   private readonly heldKeys = new Set<string>();
   private spaceHeld = false;
+  private poseDirty = true;
 
-  get transform(): CameraTransform {
-    return {
-      centerX: this.centerX,
-      centerY: this.centerY,
-      zoom: this.zoom,
-      viewportWidth: this.viewportW,
-      viewportHeight: this.viewportH,
-    };
+  private readonly raycaster = new Raycaster();
+  private readonly ndc = new Vector2();
+  private readonly scratch = new Vector3();
+  private readonly viewScratch = new Vector3();
+  private readonly hit = new Vector3();
+  private readonly ground = new Plane(new Vector3(0, 1, 0), 0);
+
+  setProjection(proj: IsoProjection): void {
+    this.proj = proj;
+    this.poseDirty = true;
   }
 
   get viewState(): CameraViewState {
-    return { centerX: this.centerX, centerY: this.centerY, zoom: this.zoom, viewportWidth: this.viewportW, viewportHeight: this.viewportH };
+    const center = gridToWorld(this.tx, this.tz, 0, this.proj);
+    return {
+      centerX: center.x,
+      centerY: center.y,
+      zoom: this.zoom,
+      viewportWidth: this.viewportW,
+      viewportHeight: this.viewportH,
+      yawRad: DEFAULT_YAW,
+      pitchRad: isoElevation(this.proj),
+    };
+  }
+
+  get viewportWidth(): number {
+    return this.viewportW;
+  }
+
+  get viewportHeight(): number {
+    return this.viewportH;
   }
 
   get isSpaceHeld(): boolean {
     return this.spaceHeld;
   }
 
+  get currentZoom(): number {
+    return this.zoom;
+  }
+
+  /** Fixed camera azimuth (characters resolve their 4-dir views against it). */
+  get yawRad(): number {
+    return DEFAULT_YAW;
+  }
+
+  /** Fixed camera elevation. */
+  get pitchRad(): number {
+    return isoElevation(this.proj);
+  }
+
+  /** Floor point at the viewport centre. */
+  get targetPoint(): GridPoint {
+    return { gx: this.tx, gz: this.tz };
+  }
+
   setViewport(width: number, height: number): void {
     this.viewportW = Math.max(1, width);
     this.viewportH = Math.max(1, height);
+    this.poseDirty = true;
   }
 
-  setWorldBounds(bounds: WorldRect): void {
+  setGridBounds(bounds: GridBounds): void {
     this.bounds = bounds;
-    this.targetX = this.clampX(this.targetX);
-    this.targetY = this.clampY(this.targetY);
+    this.goalX = this.clampX(this.goalX);
+    this.goalZ = this.clampZ(this.goalZ);
+    this.poseDirty = true;
   }
 
+  // ── projection queries ────────────────────────────────────────────────────
+
+  /** Push the pose into the Three.js camera (cheap; idempotent while nothing changed). */
+  sync(): OrthographicCamera {
+    if (!this.poseDirty) return this.camera;
+    this.poseDirty = false;
+    const cam = this.camera;
+    const elevation = isoElevation(this.proj);
+    const horizontal = CAMERA_DISTANCE * Math.cos(elevation);
+    cam.position.set(
+      this.tx + horizontal * Math.sin(ISO_AZIMUTH),
+      CAMERA_DISTANCE * Math.sin(elevation),
+      this.tz + horizontal * Math.cos(ISO_AZIMUTH),
+    );
+    cam.up.set(0, 1, 0);
+    cam.lookAt(this.tx, 0, this.tz);
+    // One scene unit along screen-right spans `zoom × pxPerUnit` CSS px, along the camera's up axis too.
+    const halfW = this.viewportW / (2 * this.zoom * pxPerUnit(this.proj));
+    const halfH = this.viewportH / (2 * this.zoom * pxPerUnit(this.proj));
+    cam.left = -halfW;
+    cam.right = halfW;
+    cam.top = halfH;
+    cam.bottom = -halfH;
+    // Tight depth range around the room keeps the depth buffer precise for micro layer offsets.
+    const b = this.bounds;
+    const reach = Math.hypot(b.maxGx - b.minGx, b.maxGz - b.minGz) + Math.hypot(this.tx - (b.minGx + b.maxGx) / 2, this.tz - (b.minGz + b.maxGz) / 2);
+    cam.near = Math.max(0.1, CAMERA_DISTANCE - reach - DEPTH_MARGIN);
+    cam.far = CAMERA_DISTANCE + reach + DEPTH_MARGIN;
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld(true);
+    return cam;
+  }
+
+  /** Canvas-local CSS px of a scene point (through the real orthographic camera matrices). */
+  project(x: number, y: number, z: number): ScreenPoint {
+    const cam = this.sync();
+    const depth = -this.viewScratch.set(x, y, z).applyMatrix4(cam.matrixWorldInverse).z;
+    const v = this.scratch.set(x, y, z).project(cam);
+    return {
+      x: ((v.x + 1) / 2) * this.viewportW,
+      y: ((1 - v.y) / 2) * this.viewportH,
+      inFront: v.z >= -1 && v.z <= 1,
+      depth,
+    };
+  }
+
+  /** Iso world px → canvas-local CSS px (the exact 2D campus mapping). */
+  worldToScreen(wx: number, wy: number): Vec2 {
+    const center = gridToWorld(this.tx, this.tz, 0, this.proj);
+    return {
+      x: this.viewportW / 2 + (wx - center.x) * this.zoom,
+      y: this.viewportH / 2 + (wy - center.y) * this.zoom,
+    };
+  }
+
+  /** World ray through a canvas-local CSS px (parallel rays along the fixed view direction). */
+  rayAt(sx: number, sy: number): Raycaster {
+    const cam = this.sync();
+    this.ndc.set((sx / this.viewportW) * 2 - 1, -((sy / this.viewportH) * 2 - 1));
+    this.raycaster.setFromCamera(this.ndc, cam);
+    return this.raycaster;
+  }
+
+  /** Floor point (at height `planeY`) under a canvas-local CSS px. */
+  screenToGround(sx: number, sy: number, planeY = 0): GridPoint {
+    const ray = this.rayAt(sx, sy).ray;
+    this.ground.constant = -planeY;
+    const hit = ray.intersectPlane(this.ground, this.hit);
+    if (hit) return { gx: hit.x, gz: hit.z };
+    // Unreachable for the fixed downward view; fall back to the exact 2D inverse.
+    const [wx, wy] = this.screenToWorldTuple(sx, sy);
+    return worldToGrid(wx, wy, this.proj);
+  }
+
+  /** Iso world px under a canvas-local CSS px (exact inverse of the 2D campus mapping). */
   screenToWorld(sx: number, sy: number): Vec2 {
-    return screenToWorld(sx, sy, this.transform);
+    const [x, y] = this.screenToWorldTuple(sx, sy);
+    return { x, y };
   }
 
-  /** Visible world rectangle (for culling / off-screen freezing). */
-  viewWorldRect(): WorldRect {
-    const w = this.viewportW / this.zoom;
-    const h = this.viewportH / this.zoom;
-    return { x: this.centerX - w / 2, y: this.centerY - h / 2, width: w, height: h };
+  /** Scene units per CSS px along screen-right. */
+  unitsPerPixel(zoom = this.zoom): number {
+    return 1 / (Math.max(1e-3, zoom) * pxPerUnit(this.proj));
   }
 
   /** Viewport corners projected onto the floor (TL, TR, BR, BL) for the Minimap. */
-  viewportGridCorners(proj: IsoProjection): [GridPoint, GridPoint, GridPoint, GridPoint] {
-    const corner = (sx: number, sy: number): GridPoint => {
-      const w = this.screenToWorld(sx, sy);
-      return worldToGrid(w.x, w.y, proj);
-    };
-    return [corner(0, 0), corner(this.viewportW, 0), corner(this.viewportW, this.viewportH), corner(0, this.viewportH)];
+  viewportGridCorners(): [GridPoint, GridPoint, GridPoint, GridPoint] {
+    const w = this.viewportW;
+    const h = this.viewportH;
+    return [this.screenToGround(0, 0), this.screenToGround(w, 0), this.screenToGround(w, h), this.screenToGround(0, h)];
   }
 
   // ── pan ───────────────────────────────────────────────────────────────────
@@ -108,20 +253,31 @@ export class CameraController {
   /** Drag-pan by a screen delta (applied immediately, no lag under the finger). */
   panBy(dxScreen: number, dyScreen: number): void {
     this.zoomAnchor = null;
-    this.velocity = { x: 0, y: 0 };
-    this.centerX = this.targetX = this.clampX(this.centerX - dxScreen / this.zoom);
-    this.centerY = this.targetY = this.clampY(this.centerY - dyScreen / this.zoom);
+    this.velocity = { x: 0, z: 0 };
+    const d = this.screenDeltaToGround(dxScreen, dyScreen);
+    this.tx = this.goalX = this.clampX(this.tx - d.x);
+    this.tz = this.goalZ = this.clampZ(this.tz - d.z);
+    this.poseDirty = true;
   }
 
   /** Release momentum (screen px/s). */
   fling(vxScreen: number, vyScreen: number, reduceMotion: boolean): void {
     if (reduceMotion) return;
-    this.velocity = { x: -vxScreen / this.zoom, y: -vyScreen / this.zoom };
+    const d = this.screenDeltaToGround(vxScreen, vyScreen);
+    this.velocity = { x: -d.x, z: -d.z };
+  }
+
+  /**
+   * The 2.5D view is fixed (the anime art is authored for it): rotation requests are accepted and
+   * ignored so existing callers and commands stay valid.
+   */
+  rotateBy(_steps: number): void {
+    // Intentionally a no-op.
   }
 
   // ── zoom ──────────────────────────────────────────────────────────────────
 
-  /** Step through the quantized zoom levels, keeping the point under the cursor fixed. */
+  /** Step through the quantized zoom levels, keeping the floor point under the cursor fixed. */
   zoomBy(steps: number, screenX = this.viewportW / 2, screenY = this.viewportH / 2): void {
     if (steps === 0) return;
     const index = clamp(nearestStepIndex(this.targetZoom) + Math.sign(steps) * Math.max(1, Math.round(Math.abs(steps))), 0, ZOOM_STEPS.length - 1);
@@ -130,15 +286,21 @@ export class CameraController {
 
   /** Continuous zoom (pinch); call `snapZoom()` on release. */
   setZoomContinuous(zoom: number, screenX: number, screenY: number): void {
-    const world = this.screenToWorld(screenX, screenY);
+    const anchor = this.screenToGround(screenX, screenY);
     this.zoom = this.targetZoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
     this.zoomAnchor = null;
-    this.centerX = this.targetX = this.clampX(world.x - (screenX - this.viewportW / 2) / this.zoom);
-    this.centerY = this.targetY = this.clampY(world.y - (screenY - this.viewportH / 2) / this.zoom);
+    this.poseDirty = true;
+    this.pinGround(anchor, screenX, screenY);
   }
 
-  get currentZoom(): number {
-    return this.zoom;
+  /** Combined two-finger pinch+pan: aligns the floor point under `prevMid` onto `currMid` at the new zoom with a single final clamp. */
+  pinchZoom(zoom: number, prevMidX: number, prevMidY: number, currMidX: number, currMidY: number): void {
+    const anchor = this.screenToGround(prevMidX, prevMidY);
+    this.zoom = this.targetZoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+    this.zoomAnchor = null;
+    this.velocity = { x: 0, z: 0 };
+    this.poseDirty = true;
+    this.pinGround(anchor, currMidX, currMidY);
   }
 
   snapZoom(screenX = this.viewportW / 2, screenY = this.viewportH / 2): void {
@@ -147,25 +309,41 @@ export class CameraController {
 
   private zoomTo(zoom: number, screenX: number, screenY: number): void {
     this.targetZoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
-    this.zoomAnchor = { world: this.screenToWorld(screenX, screenY), screen: { x: screenX, y: screenY } };
+    this.zoomAnchor = { ground: this.screenToGround(screenX, screenY), screen: { x: screenX, y: screenY } };
   }
 
   // ── focus & bookmarks ─────────────────────────────────────────────────────
 
   /**
-   * Centre `(wx, wy)` inside the visible canvas area left of an open Inspector drawer
+   * Centre the floor point `(gx, gz)` inside the visible canvas area left of an open Inspector drawer
    * (`rightInsetPx` wide).
    */
-  focusWorldPoint(wx: number, wy: number, rightInsetPx = 0, zoom?: number): void {
+  focusGridPoint(gx: number, gz: number, rightInsetPx = 0, zoom?: number): void {
     if (zoom !== undefined) this.targetZoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
     this.zoomAnchor = null;
-    this.velocity = { x: 0, y: 0 };
-    this.targetX = this.clampX(wx + rightInsetPx / (2 * this.targetZoom));
-    this.targetY = this.clampY(wy);
+    this.velocity = { x: 0, z: 0 };
+    const shift = this.screenDeltaToGround(rightInsetPx / 2, 0, this.targetZoom);
+    this.goalX = this.clampX(gx + shift.x);
+    this.goalZ = this.clampZ(gz + shift.z);
+  }
+
+  /** Iso world px variant (`gridToWorld` space, e.g. the HUD minimap). */
+  focusWorldPoint(wx: number, wy: number, rightInsetPx = 0, zoom?: number): void {
+    const g = worldToGrid(wx, wy, this.proj);
+    this.focusGridPoint(g.gx, g.gz, rightInsetPx, zoom);
   }
 
   saveBookmark(id: string, label: string | null = null): CameraBookmark {
-    const bookmark: CameraBookmark = { id, label, centerX: this.targetX, centerY: this.targetY, zoom: this.targetZoom };
+    const center = gridToWorld(this.goalX, this.goalZ, 0, this.proj);
+    const bookmark: CameraBookmark = {
+      id,
+      label,
+      centerX: center.x,
+      centerY: center.y,
+      zoom: this.targetZoom,
+      yawRad: DEFAULT_YAW,
+      pitchRad: isoElevation(this.proj),
+    };
     this.bookmarks.set(id, bookmark);
     return bookmark;
   }
@@ -181,25 +359,52 @@ export class CameraController {
     return [...this.bookmarks.values()];
   }
 
-  /** Fit the whole Guildhouse (largest quantized zoom that fits). */
+  /**
+   * Frame the whole Guildhouse: the largest quantized zoom whose screen box (floor diamond, back-wall
+   * art and slab) fits 94 % of the viewport, centred on that box.
+   */
   resetView(immediate = false): void {
-    const fit = Math.min(this.viewportW / Math.max(1, this.bounds.width), this.viewportH / Math.max(1, this.bounds.height)) * 0.94;
-    const zoom = [...ZOOM_STEPS].reverse().find((step) => step <= fit) ?? MIN_ZOOM;
-    this.focusWorldPoint(this.bounds.x + this.bounds.width / 2, this.bounds.y + this.bounds.height / 2, 0, zoom);
+    const b = this.bounds;
+    const top = gridToWorld(b.minGx, b.minGz, 0, this.proj);
+    const left = gridToWorld(b.minGx, b.maxGz, 0, this.proj);
+    const right = gridToWorld(b.maxGx, b.minGz, 0, this.proj);
+    const bottom = gridToWorld(b.maxGx, b.maxGz, 0, this.proj);
+    const box = {
+      x0: left.x,
+      x1: right.x,
+      y0: Math.min(top.y, left.y, right.y) - FRAME_WALL_PX,
+      y1: bottom.y + FRAME_SLAB_PX,
+    };
+    let fit = MIN_ZOOM;
+    for (const step of [...ZOOM_STEPS].reverse()) {
+      if ((box.x1 - box.x0) * step <= this.viewportW * 0.94 && (box.y1 - box.y0) * step <= this.viewportH * 0.94) {
+        fit = step;
+        break;
+      }
+    }
+    const center = worldToGrid((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2, this.proj);
+    this.focusGridPoint(center.gx, center.gz, 0, fit);
     if (immediate) {
-      this.centerX = this.targetX;
-      this.centerY = this.targetY;
+      this.tx = this.goalX;
+      this.tz = this.goalZ;
       this.zoom = this.targetZoom;
+      this.poseDirty = true;
     }
   }
 
   // ── keyboard ──────────────────────────────────────────────────────────────
 
-  /** WASD / Arrow panning, `+`/`-` zoom and Space-drag, only while canvas hotkeys are allowed. */
-  attachKeyboard(target: Window): () => void {
+  /** Release all held movement keys & Space-drag state (e.g. on blur or WebGL context loss). */
+  clearHeldKeys(): void {
+    this.heldKeys.clear();
+    this.spaceHeld = false;
+  }
+
+  /** WASD / Arrow panning, `+`/`-` zoom and Space-drag, only while interactive & canvas hotkeys are allowed. */
+  attachKeyboard(target: Window, isInteractive?: () => boolean): () => void {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (!isCanvasHotkeyAllowed(event)) {
-        this.heldKeys.clear();
+      if ((isInteractive && !isInteractive()) || !isCanvasHotkeyAllowed(event)) {
+        this.clearHeldKeys();
         return;
       }
       if (event.code === "Space") {
@@ -237,7 +442,7 @@ export class CameraController {
 
   // ── frame ─────────────────────────────────────────────────────────────────
 
-  /** Advance smoothing; returns true ONLY when the camera transform (`centerX`/`centerY`/`zoom`/`viewport`) changed. */
+  /** Advance smoothing; returns true ONLY when the camera pose (target/zoom/viewport) changed. */
   update(dt: number, reduceMotion: boolean): boolean {
     if (this.heldKeys.size > 0) {
       let kx = 0;
@@ -249,69 +454,88 @@ export class CameraController {
           ky += dir[1];
         }
       }
-      const speed = (KEYBOARD_PAN_SPEED_PX / this.zoom) * dt;
-      this.targetX = this.clampX(this.targetX + kx * speed);
-      this.targetY = this.clampY(this.targetY + ky * speed);
+      const speed = KEYBOARD_PAN_SPEED_PX * dt;
+      const d = this.screenDeltaToGround(kx * speed, ky * speed);
+      this.goalX = this.clampX(this.goalX + d.x);
+      this.goalZ = this.clampZ(this.goalZ + d.z);
       if (reduceMotion) {
-        this.centerX = this.targetX;
-        this.centerY = this.targetY;
+        this.tx = this.goalX;
+        this.tz = this.goalZ;
       }
     }
 
-    if (Math.hypot(this.velocity.x, this.velocity.y) > 4) {
-      this.targetX = this.clampX(this.targetX + this.velocity.x * dt);
-      this.targetY = this.clampY(this.targetY + this.velocity.y * dt);
+    if (Math.hypot(this.velocity.x, this.velocity.z) > 0.05) {
+      this.goalX = this.clampX(this.goalX + this.velocity.x * dt);
+      this.goalZ = this.clampZ(this.goalZ + this.velocity.z * dt);
       const decay = Math.exp(-5 * dt);
-      this.velocity = { x: this.velocity.x * decay, y: this.velocity.y * decay };
+      this.velocity = { x: this.velocity.x * decay, z: this.velocity.z * decay };
     }
 
-    const rate = reduceMotion ? Infinity : CAMERA_FOLLOW_RATE;
-    const nextZoom = rate === Infinity ? this.targetZoom : expSmooth(this.zoom, this.targetZoom, rate, dt);
-    if (Math.abs(nextZoom - this.targetZoom) < 1e-4) this.zoom = this.targetZoom;
-    else this.zoom = nextZoom;
+    const instant = reduceMotion;
+    const smooth = (current: number, goal: number, epsilon: number): number => {
+      if (instant) return goal;
+      const next = expSmooth(current, goal, CAMERA_FOLLOW_RATE, dt);
+      return Math.abs(next - goal) < epsilon ? goal : next;
+    };
+    this.zoom = smooth(this.zoom, this.targetZoom, 1e-4);
+    this.poseDirty = true;
 
     if (this.zoomAnchor) {
-      const { world, screen } = this.zoomAnchor;
-      this.centerX = this.clampX(world.x - (screen.x - this.viewportW / 2) / this.zoom);
-      this.centerY = this.clampY(world.y - (screen.y - this.viewportH / 2) / this.zoom);
-      this.targetX = this.clampX(world.x - (screen.x - this.viewportW / 2) / this.targetZoom);
-      this.targetY = this.clampY(world.y - (screen.y - this.viewportH / 2) / this.targetZoom);
+      const { ground, screen } = this.zoomAnchor;
+      this.tx = this.goalX;
+      this.tz = this.goalZ;
+      this.pinGround(ground, screen.x, screen.y);
       if (this.zoom === this.targetZoom) this.zoomAnchor = null;
     } else {
-      const nx = rate === Infinity ? this.targetX : expSmooth(this.centerX, this.targetX, rate, dt);
-      const ny = rate === Infinity ? this.targetY : expSmooth(this.centerY, this.targetY, rate, dt);
-      this.centerX = Math.abs(nx - this.targetX) < 0.05 ? this.targetX : nx;
-      this.centerY = Math.abs(ny - this.targetY) < 0.05 ? this.targetY : ny;
+      this.tx = smooth(this.tx, this.goalX, 1e-3);
+      this.tz = smooth(this.tz, this.goalZ, 1e-3);
     }
+    this.poseDirty = true;
+    this.sync();
+
+    const r = this.reported;
     const moved =
-      !Number.isFinite(this.reportedX) ||
-      Math.abs(this.centerX - this.reportedX) > 1e-3 ||
-      Math.abs(this.centerY - this.reportedY) > 1e-3 ||
-      Math.abs(this.zoom - this.reportedZoom) > 1e-4 ||
-      this.viewportW !== this.reportedVw ||
-      this.viewportH !== this.reportedVh;
+      !Number.isFinite(r.x) ||
+      Math.abs(this.tx - r.x) > 1e-4 ||
+      Math.abs(this.tz - r.z) > 1e-4 ||
+      Math.abs(this.zoom - r.zoom) > 1e-4 ||
+      this.viewportW !== r.w ||
+      this.viewportH !== r.h;
     if (moved) {
-      this.reportedX = this.centerX;
-      this.reportedY = this.centerY;
-      this.reportedZoom = this.zoom;
-      this.reportedVw = this.viewportW;
-      this.reportedVh = this.viewportH;
+      this.reported = { x: this.tx, z: this.tz, zoom: this.zoom, w: this.viewportW, h: this.viewportH };
     }
     return moved;
   }
 
-  /** Apply to the world container with integer-snapped translation (crisp at fractional DPR). */
-  apply(world: Container): void {
-    const origin = cameraOrigin(this.transform);
-    world.position.set(origin.x, origin.y);
-    world.scale.set(this.zoom);
+  // ── internals ─────────────────────────────────────────────────────────────
+
+  private screenToWorldTuple(sx: number, sy: number): [number, number] {
+    const center = gridToWorld(this.tx, this.tz, 0, this.proj);
+    return [center.x + (sx - this.viewportW / 2) / this.zoom, center.y + (sy - this.viewportH / 2) / this.zoom];
+  }
+
+  /** Exact floor delta (scene units) for a screen delta: the inverse of the 2:1 projection. */
+  private screenDeltaToGround(dxScreen: number, dyScreen: number, zoom = this.zoom): { x: number; z: number } {
+    const z = Math.max(1e-3, zoom);
+    const u = dxScreen / z / (this.proj.tileWidthPx / 2);
+    const v = dyScreen / z / (this.proj.tileHeightPx / 2);
+    return { x: (u + v) / 2, z: (v - u) / 2 };
+  }
+
+  /** Translate the target so the floor point `ground` sits under screen `(sx, sy)`. */
+  private pinGround(ground: GridPoint, sx: number, sy: number): void {
+    this.poseDirty = true;
+    const now = this.screenToGround(sx, sy);
+    this.tx = this.goalX = this.clampX(this.tx + (ground.gx - now.gx));
+    this.tz = this.goalZ = this.clampZ(this.tz + (ground.gz - now.gz));
+    this.poseDirty = true;
   }
 
   private clampX(x: number): number {
-    return clamp(x, this.bounds.x, this.bounds.x + this.bounds.width);
+    return clamp(x, this.bounds.minGx - TARGET_MARGIN, this.bounds.maxGx + TARGET_MARGIN);
   }
 
-  private clampY(y: number): number {
-    return clamp(y, this.bounds.y, this.bounds.y + this.bounds.height);
+  private clampZ(z: number): number {
+    return clamp(z, this.bounds.minGz - TARGET_MARGIN, this.bounds.maxGz + TARGET_MARGIN);
   }
 }

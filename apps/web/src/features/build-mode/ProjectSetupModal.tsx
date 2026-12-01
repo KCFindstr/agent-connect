@@ -18,9 +18,11 @@ import { GuildButton, GuildModal, GuildTextField, PodShapeGlyph } from "../../ui
 import { CollaborationModeOptions } from "../shared/CollaborationModeOptions";
 import { AccentSwatchPicker, ShapeGlyphPicker } from "../shared/PodIdentityPickers";
 import { POD_ACCENTS, POD_NAME_MAX_LENGTH, POD_SHAPES, sameAccent } from "../shared/podIdentityPalette";
+import { useDesktopCampusReady } from "./campusReadiness";
 
 interface RestoreShelfOptionProps {
   preview: BuildPlacementPreview;
+  campusReady: boolean;
   locked: boolean;
   tryAcquireLock: () => boolean;
   releaseLock: () => void;
@@ -28,15 +30,17 @@ interface RestoreShelfOptionProps {
 }
 
 /** Shelved projects can move straight onto the new anchor instead of founding a fresh pod. */
-function RestoreShelfOption({ preview, locked, tryAcquireLock, releaseLock, onClose }: RestoreShelfOptionProps): ReactElement | null {
+function RestoreShelfOption({ preview, campusReady, locked, tryAcquireLock, releaseLock, onClose }: RestoreShelfOptionProps): ReactElement | null {
   const { t } = useI18n();
   const orphaned = useGuildStore((state) => state.orphanedProjects);
+  const editable = useGuildStore((state) => state.capabilities.buildEdit);
   const placeOrMoveObject = useGuildStore((state) => state.placeOrMoveObject);
   const [busyId, setBusyId] = useState<string | null>(null);
   if (orphaned.length === 0) return null;
+  const canRestore = editable && campusReady;
 
   const restore = async (projectId: string): Promise<void> => {
-    if (!tryAcquireLock()) return;
+    if (!canRestore || !tryAcquireLock()) return;
     setBusyId(projectId);
     try {
       const ok = await placeOrMoveObject({ ...preview, snappedProjectId: projectId, movingObjectId: null });
@@ -60,7 +64,7 @@ function RestoreShelfOption({ preview, locked, tryAcquireLock, releaseLock, onCl
         {orphaned.map((pod) => (
           <li key={pod.id} className="flex items-center gap-2">
             <PodShapeGlyph pod={pod} size={18} showName className="min-w-0 flex-1" />
-            <GuildButton size="xs" variant="wood" loading={busyId === pod.id} disabled={locked && busyId !== pod.id} onClick={() => void restore(pod.id)}>
+            <GuildButton size="xs" variant="wood" loading={busyId === pod.id} disabled={!canRestore || (locked && busyId !== pod.id)} onClick={() => void restore(pod.id)}>
               {t("build.storage.restore")}
             </GuildButton>
           </li>
@@ -73,13 +77,14 @@ function RestoreShelfOption({ preview, locked, tryAcquireLock, releaseLock, onCl
 interface ProjectSetupFormProps {
   draftId: string;
   preview: BuildPlacementPreview;
+  campusReady: boolean;
   locked: boolean;
   tryAcquireLock: () => boolean;
   releaseLock: () => void;
   onClose: () => void;
 }
 
-function ProjectSetupForm({ draftId, preview, locked, tryAcquireLock, releaseLock, onClose }: ProjectSetupFormProps): ReactElement {
+function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLock, releaseLock, onClose }: ProjectSetupFormProps): ReactElement {
   const { t } = useI18n();
   const projects = useGuildStore((state) => state.snapshot?.projects);
   const pods = projects ?? [];
@@ -109,7 +114,7 @@ function ProjectSetupForm({ draftId, preview, locked, tryAcquireLock, releaseLoc
 
   const submit = async (): Promise<void> => {
     setTouched(true);
-    if (!trimmedName || !isValidProjectName(name) || !tryAcquireLock()) return;
+    if (!canFound || !campusReady || !trimmedName || !isValidProjectName(name) || !tryAcquireLock()) return;
     setSubmitting(true);
     try {
       const result = await foundProjectPod({ ...draft, name }, preview, draftId);
@@ -133,7 +138,7 @@ function ProjectSetupForm({ draftId, preview, locked, tryAcquireLock, releaseLoc
 
   return (
     <form className="flex flex-col gap-4" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void submit())}>
-      <RestoreShelfOption preview={preview} locked={locked} tryAcquireLock={tryAcquireLock} releaseLock={releaseLock} onClose={onClose} />
+      <RestoreShelfOption preview={preview} campusReady={campusReady} locked={locked} tryAcquireLock={tryAcquireLock} releaseLock={releaseLock} onClose={onClose} />
       <div className="flex items-center gap-3 rounded-2xl border-2 border-gold/50 bg-vellum/60 px-3 py-2">
         <PodShapeGlyph pod={draft} size={40} />
         <div className="min-w-0">
@@ -171,7 +176,7 @@ function ProjectSetupForm({ draftId, preview, locked, tryAcquireLock, releaseLoc
         <GuildButton variant="ghost" disabled={locked} onClick={onClose}>
           {t("common.cancel")}
         </GuildButton>
-        <GuildButton type="submit" variant="gold" leadingIcon={<Sparkles />} loading={submitting} disabled={!canFound || locked || nameError !== null}>
+        <GuildButton type="submit" variant="gold" leadingIcon={<Sparkles />} loading={submitting} disabled={!canFound || !campusReady || locked || nameError !== null}>
           {retryPod ? t("common.retry") : t("projectSetup.submit")}
         </GuildButton>
       </div>
@@ -184,6 +189,7 @@ export function ProjectSetupModal(): ReactElement {
   const preview = useUiStore((state) => state.projectSetupPreview);
   const draftId = useUiStore((state) => state.projectFoundingDraftId);
   const closeProjectSetup = useUiStore((state) => state.closeProjectSetup);
+  const campusReady = useDesktopCampusReady();
   /** Shared synchronous lock covering Submit, Restore, AND modal dismissal (Escape / backdrop / ×, P2 #7). */
   const actionLockRef = useRef(false);
   const [locked, setLocked] = useState(false);
@@ -212,6 +218,7 @@ export function ProjectSetupModal(): ReactElement {
           key={draftId}
           draftId={draftId}
           preview={preview}
+          campusReady={campusReady}
           locked={locked}
           tryAcquireLock={tryAcquireLock}
           releaseLock={releaseLock}

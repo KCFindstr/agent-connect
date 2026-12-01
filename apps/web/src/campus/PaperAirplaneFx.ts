@@ -1,51 +1,72 @@
 /**
- * Inter-agent communication choreography:
- * - `@mention` live spotlight: pulsing golden/jewel ring + glowing dashed tether from the origin.
- * - Nearby peer exchange (≤ 5 tiles): soft glowing link arc.
- * - Distant exchange (> 5 tiles): folded paper airplane on a parabolic arc with stardust trail.
+ * Inter-agent communication choreography in the 2.5D Guildhouse:
+ * - `@mention` live spotlight: pulsing golden/jewel floor rings (decal pass) + a glowing dashed tether
+ *   arcing through the air from the origin (a seat's head, or the composer caret on screen).
+ * - Nearby peer exchange (≤ 5 tiles): soft glowing link arc between the two heads.
+ * - Distant exchange (> 5 tiles): a folded 3D paper airplane on a parabolic arc with stardust trail.
  * Reduced motion swaps every flourish for calm glow fades.
  */
 import type { SeatId } from "@acr/shared-types";
-import { Container, Graphics, Sprite, type Texture } from "pixi.js";
+import {
+  AdditiveBlending,
+  BufferGeometry,
+  DoubleSide,
+  Float32BufferAttribute,
+  Group,
+  Mesh,
+  MeshBasicMaterial,
+  PlaneGeometry,
+  RingGeometry,
+  Sprite,
+  SpriteMaterial,
+  Vector3,
+  type Texture,
+} from "three";
 
 import { PEER_EXCHANGE_MAX_TILES } from "./constants";
-import { dashPolyline, polyline, sampleQuadratic } from "./graphicsUtils";
+import { quadraticPoint3, sampleQuadratic3 } from "./graphicsUtils";
 import { gridDistance } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { clamp } from "./SpringPhysics";
-import type { GridPoint, MentionSpotlightTarget, PaperAirplaneFlight, Vec2 } from "./types";
+import type { GridPoint, MentionSpotlightTarget, PaperAirplaneFlight, Vec3 } from "./types";
+import { DashedTube, disposeObject3D, floorMaterial, FLOOR_ORDER, ROOM_HEIGHTS, setTransparentSortKey, TRANSPARENT_BAND } from "./world3d";
 
 export interface FxSeatLocator {
   /** World-space head-top / feet of a seat's character. */
-  anchor(seatId: SeatId): { feet: Vec2; headTop: Vec2 } | null;
+  anchor(seatId: SeatId): { feet: Vec3; headTop: Vec3 } | null;
   gridPoint(seatId: SeatId): GridPoint | null;
 }
 
 export interface FxFrameContext {
   reduceMotion: boolean;
   locate: FxSeatLocator;
-  /** Canvas-local CSS px → world px (for composer-origin tethers). */
-  screenToWorld: (x: number, y: number) => Vec2;
+  /** Canvas-local CSS px → a world point hovering above the floor (composer-origin tethers). */
+  screenToWorld: (x: number, y: number) => Vec3;
+}
+
+export interface FxTextures {
+  glow: Texture;
+  dash: Texture;
+  sparkle: Texture;
 }
 
 interface ActiveFlight extends PaperAirplaneFlight {
-  plane: Graphics;
+  plane: Group | null;
+  link: DashedTube | null;
   sparkleAccumulator: number;
 }
 
 interface Stardust {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
+  sprite: Sprite;
+  velocity: Vector3;
   age: number;
   life: number;
   size: number;
-  rose: boolean;
 }
 
 const PEER_LINK_DURATION_S = 1.8;
 const CALM_PULSE_DURATION_S = 1.4;
+const MAX_STARDUST = 96;
 
 let flightCounter = 0;
 
@@ -60,25 +81,49 @@ function envelope(elapsed: number, duration: number, fade = 0.25): number {
 }
 
 export class PaperAirplaneFx {
-  readonly root = new Container({ label: "campus:fx" });
-  private readonly floorGlow = new Container({ label: "fx-glow" });
-  private readonly lines = new Graphics({ label: "fx-lines" });
-  private readonly dust = new Graphics({ label: "fx-stardust" });
-  private readonly planes = new Container({ label: "fx-planes" });
-  private readonly spotlightGlow: Sprite;
-  private readonly pulseGlows: Sprite[] = [];
+  /** Tethers, links, airplanes and stardust (world pass). */
+  readonly root = new Group();
+  /** Mention spotlight rings and calm pulse glows on the floor (decal pass). */
+  readonly groundRoot = new Group();
+  private readonly spotlight = new Group();
+  private readonly spotGlow: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  private readonly spotRing: Mesh<RingGeometry, MeshBasicMaterial>;
+  private readonly spotRingOuter: Mesh<RingGeometry, MeshBasicMaterial>;
+  private readonly tether: DashedTube;
+  private readonly pulseGlows: Array<Mesh<PlaneGeometry, MeshBasicMaterial>> = [];
+  private readonly calmLinks: DashedTube[] = [];
   private mention: MentionSpotlightTarget | null = null;
   private mentionAge = 0;
   private flights: ActiveFlight[] = [];
   private stardust: Stardust[] = [];
+  private readonly dustPool: Sprite[] = [];
   private time = 0;
 
   constructor(
     private readonly palette: CampusPalette,
-    private readonly glowTexture: Texture,
+    private readonly textures: FxTextures,
   ) {
-    this.spotlightGlow = this.makeGlow(palette.goldHi);
-    this.root.addChild(this.floorGlow, this.lines, this.planes, this.dust);
+    this.root.name = "campus:fx";
+    this.spotGlow = this.makeGlow(palette.goldHi);
+    this.spotRing = this.floorRing(0.5, 0.56, palette.goldHi);
+    this.spotRingOuter = this.floorRing(0.62, 0.66, palette.lavender);
+    this.spotlight.add(this.spotGlow, this.spotRing, this.spotRingOuter);
+    this.spotlight.visible = false;
+    this.tether = new DashedTube({
+      radius: 0.022,
+      color: palette.goldHi,
+      opacity: 0.95,
+      dashTexture: textures.dash,
+      dashLength: 0.22,
+      halo: { color: palette.goldHi, opacity: 0.16, radiusScale: 3 },
+      smooth: true,
+      renderOrder: 7,
+      sortBand: TRANSPARENT_BAND.worldFx,
+    });
+    this.tether.setVisible(false);
+    this.groundRoot.name = "campus:fx-floor";
+    this.groundRoot.add(this.spotlight);
+    this.root.add(this.tether.root);
   }
 
   setMentionTarget(target: MentionSpotlightTarget | null): void {
@@ -107,66 +152,77 @@ export class PaperAirplaneFx {
       distanceTiles,
       durationS: style === "peer_link" ? PEER_LINK_DURATION_S : clamp(0.9 + distanceTiles * 0.12, 1.2, 2.6),
       elapsedS: 0,
-      plane: this.makePlane(),
+      plane: null,
+      link: null,
       sparkleAccumulator: 0,
     };
-    flight.plane.visible = false;
-    this.planes.addChild(flight.plane);
     this.flights.push(flight);
-    return { ...flight };
+    return { id: flight.id, fromSeatId, toSeatId, style, distanceTiles, durationS: flight.durationS, elapsedS: 0 };
   }
 
   update(dt: number, ctx: FxFrameContext): void {
     this.time += dt;
     this.mentionAge += dt;
-    this.lines.clear();
-    this.dust.clear();
     this.drawMention(ctx);
     this.drawFlights(dt, ctx);
     this.drawStardust(dt);
   }
 
   destroy(): void {
-    this.root.destroy({ children: true });
+    for (const flight of this.flights) this.disposeFlight(flight);
+    this.flights = [];
+    this.tether.dispose();
+    for (const link of this.calmLinks) link.dispose();
+    for (const sprite of [...this.dustPool, ...this.stardust.map((p) => p.sprite)]) sprite.material.dispose();
+    this.dustPool.length = 0;
+    this.stardust = [];
+    disposeObject3D(this.root);
+    disposeObject3D(this.groundRoot);
   }
 
   // ── mention ───────────────────────────────────────────────────────────────
 
   private drawMention(ctx: FxFrameContext): void {
     const target = this.mention ? ctx.locate.anchor(this.mention.seatId) : null;
-    this.spotlightGlow.visible = target !== null;
-    if (!this.mention || !target) return;
-    const { palette } = this;
+    this.spotlight.visible = target !== null;
+    if (!this.mention || !target) {
+      this.tether.setVisible(false);
+      return;
+    }
     const fadeIn = clamp(this.mentionAge / 0.35, 0, 1);
     const pulse = ctx.reduceMotion ? 0.85 : 0.6 + 0.4 * Math.sin(this.time * 4);
     const { feet, headTop } = target;
-
-    this.spotlightGlow.position.set(feet.x, feet.y);
-    this.spotlightGlow.scale.set(1.4, 0.62);
-    this.spotlightGlow.alpha = 0.55 * fadeIn * pulse;
-
+    this.spotlight.position.set(feet.x, ROOM_HEIGHTS.decal * 3, feet.z);
+    this.spotGlow.material.opacity = 0.55 * fadeIn * pulse;
     const ring = ctx.reduceMotion ? 1 : 1 + 0.08 * Math.sin(this.time * 4);
-    this.lines.ellipse(feet.x, feet.y + 2, 48 * ring, 19 * ring).stroke({ width: 3, color: palette.goldHi, alpha: 0.95 * fadeIn });
-    this.lines.ellipse(feet.x, feet.y + 2, 58 * ring, 24 * ring).stroke({ width: 2, color: palette.lavender, alpha: 0.55 * fadeIn * pulse });
+    this.spotRing.scale.setScalar(ring);
+    this.spotRingOuter.scale.setScalar(ring);
+    this.spotRing.material.opacity = 0.95 * fadeIn;
+    this.spotRingOuter.material.opacity = 0.55 * fadeIn * pulse;
 
     const origin = this.mention.origin;
-    let from: Vec2 | null = null;
+    let from: Vec3 | null = null;
     if (origin?.kind === "seat") from = ctx.locate.anchor(origin.seatId)?.headTop ?? null;
     else if (origin?.kind === "screen") from = ctx.screenToWorld(origin.x, origin.y);
-    if (!from) return;
-    const to = { x: headTop.x, y: headTop.y - 8 };
-    const control = { x: (from.x + to.x) / 2, y: Math.min(from.y, to.y) - 60 - Math.abs(from.x - to.x) * 0.12 };
-    const path = sampleQuadratic(from, control, to, 28);
-    polyline(this.lines, path).stroke({ width: 9, color: palette.goldHi, alpha: 0.16 * fadeIn, cap: "round", join: "round" });
-    const offset = ctx.reduceMotion ? 0 : -this.time * 70;
-    dashPolyline(this.lines, path, 12, 9, offset).stroke({ width: 3, color: palette.goldHi, alpha: 0.95 * fadeIn, cap: "round" });
+    if (!from) {
+      this.tether.setVisible(false);
+      return;
+    }
+    const to = { x: headTop.x, y: headTop.y + 0.1, z: headTop.z };
+    const span = Math.hypot(to.x - from.x, to.z - from.z);
+    const control = { x: (from.x + to.x) / 2, y: Math.max(from.y, to.y) + 0.7 + span * 0.12, z: (from.z + to.z) / 2 };
+    this.tether.setPath(sampleQuadratic3(from, control, to, 20));
+    this.tether.setVisible(true);
+    this.tether.setOpacity(fadeIn);
+    this.tether.setFlow(ctx.reduceMotion ? 0 : -this.time * 0.8);
   }
 
   // ── exchanges ─────────────────────────────────────────────────────────────
 
   private drawFlights(dt: number, ctx: FxFrameContext): void {
-    const { palette } = this;
     const finished: ActiveFlight[] = [];
+    let calmIndex = 0;
+    let glowIndex = 0;
     for (const flight of this.flights) {
       flight.elapsedS += dt;
       const a = ctx.locate.anchor(flight.fromSeatId);
@@ -176,104 +232,193 @@ export class PaperAirplaneFx {
         finished.push(flight);
         continue;
       }
-      const from = { x: a.headTop.x, y: a.headTop.y - 6 };
-      const to = { x: b.headTop.x, y: b.headTop.y - 6 };
+      const from = { x: a.headTop.x, y: a.headTop.y + 0.08, z: a.headTop.z };
+      const to = { x: b.headTop.x, y: b.headTop.y + 0.08, z: b.headTop.z };
 
       if (ctx.reduceMotion) {
         const env = envelope(flight.elapsedS, duration, 0.4);
-        flight.plane.visible = false;
-        this.lines.circle(from.x, from.y + 20, 22).fill({ color: palette.goldHi, alpha: 0.22 * env });
-        this.lines.circle(to.x, to.y + 20, 22).fill({ color: palette.goldHi, alpha: 0.22 * env });
-        polyline(this.lines, [from, to]).stroke({ width: 2, color: palette.goldHi, alpha: 0.25 * env });
+        if (flight.plane) flight.plane.visible = false;
+        for (const feet of [a.feet, b.feet]) {
+          const glow = this.pulseGlow(glowIndex);
+          glowIndex += 1;
+          glow.visible = true;
+          glow.position.set(feet.x, ROOM_HEIGHTS.decal * 3, feet.z);
+          glow.material.opacity = 0.5 * env;
+        }
+        const link = this.calmLink(calmIndex);
+        calmIndex += 1;
+        link.setPath([from, to]);
+        link.setVisible(true);
+        link.setOpacity(0.3 * env);
         continue;
       }
 
+      const span = Math.hypot(to.x - from.x, to.z - from.z);
       if (flight.style === "peer_link") {
         const env = envelope(flight.elapsedS, duration);
-        const control = { x: (from.x + to.x) / 2, y: Math.min(from.y, to.y) - 42 };
-        const path = sampleQuadratic(from, control, to, 24);
-        polyline(this.lines, path).stroke({ width: 8, color: palette.sky, alpha: 0.18 * env, cap: "round", join: "round" });
-        dashPolyline(this.lines, path, 6, 6, -this.time * 40).stroke({ width: 2.5, color: palette.skyHi, alpha: 0.9 * env, cap: "round" });
+        flight.link ??= this.makeLink(this.palette.skyHi, this.palette.sky);
+        const control = { x: (from.x + to.x) / 2, y: Math.max(from.y, to.y) + 0.45 + span * 0.08, z: (from.z + to.z) / 2 };
+        flight.link.setPath(sampleQuadratic3(from, control, to, 18));
+        flight.link.setOpacity(env);
+        flight.link.setFlow(-this.time * 0.6);
         continue;
       }
 
       const t = easeInOutSine(clamp(flight.elapsedS / duration, 0, 1));
-      const control = { x: (from.x + to.x) / 2, y: Math.min(from.y, to.y) - 80 - flight.distanceTiles * 12 };
-      const mt = 1 - t;
-      const x = mt * mt * from.x + 2 * mt * t * control.x + t * t * to.x;
-      const y = mt * mt * from.y + 2 * mt * t * control.y + t * t * to.y;
-      const tx = 2 * mt * (control.x - from.x) + 2 * t * (to.x - control.x);
-      const ty = 2 * mt * (control.y - from.y) + 2 * t * (to.y - control.y);
-      flight.plane.visible = true;
-      flight.plane.position.set(x, y);
-      flight.plane.rotation = Math.atan2(ty, tx) + Math.sin(this.time * 9) * 0.06;
-      flight.plane.alpha = envelope(flight.elapsedS, duration, 0.15);
+      const control = { x: (from.x + to.x) / 2, y: Math.max(from.y, to.y) + 0.9 + flight.distanceTiles * 0.14, z: (from.z + to.z) / 2 };
+      const p = quadraticPoint3(from, control, to, t);
+      const ahead = quadraticPoint3(from, control, to, Math.min(1, t + 0.02));
+      const plane = (flight.plane ??= this.makePlane());
+      plane.visible = true;
+      plane.position.set(p.x, p.y, p.z);
+      if (Math.hypot(ahead.x - p.x, ahead.y - p.y, ahead.z - p.z) > 1e-5) plane.lookAt(ahead.x, ahead.y, ahead.z);
+      plane.rotateZ(Math.sin(this.time * 9) * 0.12);
+      const alpha = envelope(flight.elapsedS, duration, 0.15);
+      plane.traverse((node) => {
+        const material = (node as Partial<Mesh>).material;
+        if (material instanceof MeshBasicMaterial) material.opacity = alpha;
+      });
       flight.sparkleAccumulator += dt;
       while (flight.sparkleAccumulator > 0.028) {
         flight.sparkleAccumulator -= 0.028;
-        this.stardust.push({
-          x: x - Math.cos(flight.plane.rotation) * 12,
-          y: y - Math.sin(flight.plane.rotation) * 12,
-          vx: (Math.random() - 0.5) * 18,
-          vy: 10 + Math.random() * 14,
-          age: 0,
-          life: 0.55 + Math.random() * 0.35,
-          size: 2.2 + Math.random() * 2.4,
-          rose: Math.random() < 0.3,
-        });
+        this.emitStardust(p, Math.random() < 0.3 ? this.palette.rose : this.palette.goldHi);
       }
     }
-    for (const flight of finished) {
-      flight.plane.destroy();
-      this.flights = this.flights.filter((f) => f !== flight);
+    for (const flight of finished) this.disposeFlight(flight);
+    if (finished.length > 0) this.flights = this.flights.filter((f) => !finished.includes(f));
+    for (let i = glowIndex; i < this.pulseGlows.length; i += 1) {
+      const glow = this.pulseGlows[i];
+      if (glow) glow.visible = false;
     }
-    this.syncPulseGlows(ctx);
+    for (let i = calmIndex; i < this.calmLinks.length; i += 1) this.calmLinks[i]?.setVisible(false);
   }
 
-  /** Reduced-motion arrival glows (one per active flight endpoint). */
-  private syncPulseGlows(ctx: FxFrameContext): void {
-    const wanted = ctx.reduceMotion ? this.flights.length * 2 : 0;
-    while (this.pulseGlows.length < wanted) this.pulseGlows.push(this.makeGlow(this.palette.goldHi));
-    this.pulseGlows.forEach((glow, i) => {
-      const flight = this.flights[Math.floor(i / 2)];
-      const anchor = flight ? ctx.locate.anchor(i % 2 === 0 ? flight.fromSeatId : flight.toSeatId) : null;
-      glow.visible = i < wanted && anchor !== null;
-      if (!flight || !anchor) return;
-      glow.position.set(anchor.feet.x, anchor.feet.y);
-      glow.scale.set(1.1, 0.5);
-      glow.alpha = 0.5 * envelope(flight.elapsedS, CALM_PULSE_DURATION_S, 0.45);
+  private disposeFlight(flight: ActiveFlight): void {
+    if (flight.plane) disposeObject3D(flight.plane);
+    flight.link?.dispose();
+    flight.plane = null;
+    flight.link = null;
+  }
+
+  private emitStardust(at: Vec3, color: number): void {
+    if (this.stardust.length >= MAX_STARDUST) return;
+    const sprite =
+      this.dustPool.pop() ??
+      new Sprite(
+        new SpriteMaterial({ map: this.textures.sparkle, transparent: true, depthWrite: false, blending: AdditiveBlending, toneMapped: false }),
+      );
+    sprite.material.color.setHex(color);
+    sprite.position.set(at.x + (Math.random() - 0.5) * 0.08, at.y, at.z + (Math.random() - 0.5) * 0.08);
+    sprite.visible = true;
+    sprite.renderOrder = 9;
+    setTransparentSortKey(sprite, TRANSPARENT_BAND.worldFx, 9, 0);
+    this.root.add(sprite);
+    this.stardust.push({
+      sprite,
+      velocity: new Vector3((Math.random() - 0.5) * 0.25, -0.15 - Math.random() * 0.2, (Math.random() - 0.5) * 0.25),
+      age: 0,
+      life: 0.55 + Math.random() * 0.35,
+      size: 0.06 + Math.random() * 0.06,
     });
   }
 
   private drawStardust(dt: number): void {
-    const { palette } = this;
     this.stardust = this.stardust.filter((p) => {
       p.age += dt;
-      if (p.age >= p.life) return false;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      const alpha = 1 - p.age / p.life;
-      this.dust.star(p.x, p.y, 4, p.size, p.size * 0.42, p.age * 4).fill({ color: p.rose ? palette.rose : palette.goldHi, alpha });
+      if (p.age >= p.life) {
+        p.sprite.visible = false;
+        p.sprite.removeFromParent();
+        this.dustPool.push(p.sprite);
+        return false;
+      }
+      p.sprite.position.addScaledVector(p.velocity, dt);
+      p.sprite.material.opacity = 1 - p.age / p.life;
+      p.sprite.material.rotation = p.age * 4;
+      p.sprite.scale.setScalar(p.size);
       return true;
     });
   }
 
-  private makeGlow(tint: number): Sprite {
-    const glow = new Sprite(this.glowTexture);
-    glow.anchor.set(0.5);
-    glow.tint = tint;
-    glow.blendMode = "add";
-    glow.visible = false;
-    this.floorGlow.addChild(glow);
+  // ── builders ──────────────────────────────────────────────────────────────
+
+  private makeGlow(color: number): Mesh<PlaneGeometry, MeshBasicMaterial> {
+    const glow = new Mesh(
+      new PlaneGeometry(1.5, 1.5),
+      floorMaterial({ map: this.textures.glow, color, opacity: 0, blending: AdditiveBlending }),
+    );
+    glow.rotation.x = -Math.PI / 2;
+    glow.renderOrder = FLOOR_ORDER.fx;
+    glow.raycast = () => undefined;
     return glow;
   }
 
-  private makePlane(): Graphics {
+  private floorRing(inner: number, outer: number, color: number): Mesh<RingGeometry, MeshBasicMaterial> {
+    const ring = new Mesh(new RingGeometry(inner, outer, 48), floorMaterial({ color, opacity: 0 }));
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.002;
+    ring.renderOrder = FLOOR_ORDER.fx + 0.5;
+    ring.raycast = () => undefined;
+    return ring;
+  }
+
+  private pulseGlow(index: number): Mesh<PlaneGeometry, MeshBasicMaterial> {
+    let glow = this.pulseGlows[index];
+    if (!glow) {
+      glow = this.makeGlow(this.palette.goldHi);
+      this.pulseGlows.push(glow);
+      this.groundRoot.add(glow);
+    }
+    return glow;
+  }
+
+  private calmLink(index: number): DashedTube {
+    let link = this.calmLinks[index];
+    if (!link) {
+      link = this.makeLink(this.palette.goldHi, this.palette.goldHi);
+      this.calmLinks.push(link);
+    }
+    return link;
+  }
+
+  private makeLink(color: number, haloColor: number): DashedTube {
+    const link = new DashedTube({
+      radius: 0.018,
+      color,
+      opacity: 0.9,
+      dashTexture: this.textures.dash,
+      dashLength: 0.14,
+      halo: { color: haloColor, opacity: 0.18, radiusScale: 3.2 },
+      smooth: true,
+      renderOrder: 7,
+      sortBand: TRANSPARENT_BAND.worldFx,
+    });
+    this.root.add(link.root);
+    return link;
+  }
+
+  /**
+   * Folded paper airplane pointing down its local `+Z` (so `lookAt` aims the nose along the arc),
+   * flat cel-shaded like the anime art: a bright and a shaded wing plus a gold keel.
+   */
+  private makePlane(): Group {
     const { palette } = this;
-    const g = new Graphics({ label: "paper-airplane" });
-    g.poly([16, 0, -11, -9, -5, 0], true).fill({ color: palette.parchmentElevated }).stroke({ width: 1.5, color: palette.ink, join: "round" });
-    g.poly([16, 0, -5, 0, -11, 9], true).fill({ color: palette.vellum }).stroke({ width: 1.5, color: palette.ink, join: "round" });
-    g.moveTo(16, 0).lineTo(-8, 3).stroke({ width: 1, color: palette.goldDeep, alpha: 0.8 });
-    return g;
+    const group = new Group();
+    const unlit = (color: number): MeshBasicMaterial =>
+      new MeshBasicMaterial({ color, side: DoubleSide, transparent: true, opacity: 0, depthWrite: true, toneMapped: false });
+    const wing = (side: 1 | -1, color: number): Mesh => {
+      const geometry = new BufferGeometry();
+      // Nose (0,0,0.2), tail root (0,-0.03,-0.14), wing tip (±0.13, 0.02, -0.14).
+      geometry.setAttribute("position", new Float32BufferAttribute([0, 0, 0.2, 0, -0.035, -0.14, side * 0.13, 0.02, -0.14], 3));
+      return new Mesh(geometry, unlit(color));
+    };
+    const keel = new BufferGeometry();
+    keel.setAttribute("position", new Float32BufferAttribute([0, 0, 0.2, 0, -0.035, -0.14, 0, -0.08, -0.1], 3));
+    group.add(wing(1, palette.parchmentElevated), wing(-1, palette.vellum), new Mesh(keel, unlit(palette.goldHi)));
+    group.traverse((node) => {
+      node.raycast = () => undefined;
+      setTransparentSortKey(node, TRANSPARENT_BAND.worldFx, 8, 0);
+    });
+    this.root.add(group);
+    return group;
   }
 }

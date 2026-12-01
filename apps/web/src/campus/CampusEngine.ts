@@ -1,21 +1,35 @@
 /**
- * `CampusEngine`: owns the PixiJS v8 `Application` and orchestrates every campus subsystem.
- * React never sees a Pixi object: it talks to the engine through this imperative API, typed
+ * `CampusEngine`: owns the Three.js `WebGLRenderer` and orchestrates every subsystem of the PCR-style
+ * 2.5D Guildhouse (room, furniture, characters, Build ghost, FX, lighting, fixed iso camera).
+ * React never sees a Three.js object: it talks to the engine through this imperative API, typed
  * callbacks and the React-free `OverlayChannel`.
+ *
+ * The room is composed in real 3D space and rendered through a fixed 2:1 `OrthographicCamera` with
+ * crisp 2D anime art, in four explicit passes per frame:
+ * 1. backdrop (painter-ordered floor: slab, tiles, carpets, shafts, cables, grid),
+ * 2. walls (the pack's back-wall art on the real wall planes, 2-pass alpha),
+ * 3. decals (painter-ordered floor decals: highlights, contact shadows, rings, FX floor glows),
+ *    after clearing depth so the walls can never occlude an interior sprite,
+ * 4. world (furniture, chairs, characters and FX as camera-facing 2-pass sprite planes sorted per
+ *    pixel by the hardware depth buffer, then lamp glows, the Build Mode ghost overlay and the
+ *    mood wash).
+ *
+ * Coordinates: scene units are floor tiles (`x = gx`, `z = gz`, `y` up). Public "world" APIs
+ * (`focusWorldPoint`, bookmarks, camera view state) keep the 2:1 iso world-px space of `IsoMath`; the
+ * orthographic camera maps both pixel-identically, so HUD consumers such as the minimap and every DOM
+ * overlay stay exact.
  */
-// Must load before `Application.init`: installs Pixi's CSP-compatible (no `new Function` / `eval`)
-// shader & uniform-sync implementations so the packaged Tauri `script-src 'self'` CSP can run it (P0-01).
-import "pixi.js/unsafe-eval";
-
 import type { ObjectId, ProjectId, SeatId } from "@acr/shared-types";
-import { Application, Container, type Ticker } from "pixi.js";
+import { NoToneMapping, SRGBColorSpace, Scene, WebGLRenderer } from "three";
 
 import { isCanvasHotkeyAllowed } from "../hooks";
+import { DEFAULT_GUILD_THEME } from "../ui";
 import { AssetPackLoader, isLoaderDestroyedError, type LoadedAssetPack } from "./AssetPackLoader";
 import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
-import { CameraController } from "./CameraController";
-import { CharacterLayer } from "./CharacterLayer";
+import { CameraController, type ScreenPoint } from "./CameraController";
+import { CharacterLayer, type DropMarker } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
+import { nearestFreeFloorPoint, planDragLanding, type DragLanding } from "./dragLanding";
 import { FurnitureLayer, type PodTablePlacement } from "./FurnitureLayer";
 import {
   buildOccupancy,
@@ -34,19 +48,15 @@ import {
   cellKey,
   computeOffscreenEdgeArrow,
   createIsoProjection,
-  gridToWorld,
   isPointInViewport,
   nextRot,
   normalizeRot,
-  worldToGrid,
-  worldToScreen,
-  worldToTile,
   type IsoProjection,
 } from "./IsoMath";
-import { LightingOverlay } from "./LightingOverlay";
+import { LightingRig } from "./LightingRig";
 import { OverlayChannel } from "./OverlayChannel";
-import { buildOverlayItems } from "./overlayProjection";
-import { parseHexColor, resolveCampusPalette, type CampusPalette } from "./palette";
+import { buildOverlayItems, resolveApprovalSealAnchor } from "./overlayProjection";
+import { palettesEqual, parseHexColor, resolveCampusPalette, type CampusPalette } from "./palette";
 import { PaperAirplaneFx, type FxSeatLocator } from "./PaperAirplaneFx";
 import {
   computePodLayouts,
@@ -57,7 +67,7 @@ import {
   type SceneIndex,
   type SeatHome,
 } from "./sceneModel";
-import { clampFrameDt } from "./SpringPhysics";
+import { clamp, clampFrameDt } from "./SpringPhysics";
 import { TileMapLayer } from "./TileMapLayer";
 import {
   EMPTY_CAMPUS_SELECTION,
@@ -74,6 +84,8 @@ import {
   type CharacterDragSource,
   type ExternalDragPayload,
   type FurnitureManifest,
+  type GridPoint,
+  type GuildTheme,
   type LightingMood,
   type MentionSpotlightTarget,
   type MinimapMarker,
@@ -82,32 +94,51 @@ import {
   type PaperAirplaneFlight,
   type RendererStatus,
   type Vec2,
-  type WorldRect,
+  type Vec3,
 } from "./types";
+import { compareTransparentRenderItems, CUTOUT_ALPHA_TEST, ROOM_HEIGHTS } from "./world3d";
 
 export interface CampusEngineOptions {
   callbacks?: CampusActionCallbacks;
+  guildTheme?: GuildTheme;
   lightingMood?: LightingMood;
   reduceMotion?: boolean;
   hoverTipDelayMs?: number;
+  /** Dev-only: play a walk animation from the prior position to the drop target (always false in production). */
+  walkOnDrop?: boolean;
+  /** Whether character drag/drop interactions are enabled (false on view-only canvases like Pocket preview). */
+  characterDropEnabled?: boolean;
+}
+
+/** Developer affordances are compiled out of production bundles. */
+const DEV_TOOLS_ENABLED = import.meta.env.DEV;
+
+/** Render passes, drawn in this order each frame (see the module doc). */
+interface RenderPasses {
+  backdrop: Scene;
+  walls: Scene;
+  decals: Scene;
+  world: Scene;
 }
 
 interface EngineLayers {
-  world: Container;
+  passes: RenderPasses;
   tileMap: TileMapLayer;
-  highlightRoot: Container;
-  shadowRoot: Container;
-  worldStage: Container;
   furniture: FurnitureLayer;
   characters: CharacterLayer;
   ghost: BuildGhost;
   fx: PaperAirplaneFx;
-  lighting: LightingOverlay;
-  dragRoot: Container;
+  lighting: LightingRig;
 }
 
-/** The held character hangs slightly below the pointer (PoC `dragScreenPos = pointer + 36`). */
-const DRAG_HANG_OFFSET_PX = 36;
+/** A held character's feet float this high above the floor (its shadow marks the landing point). */
+const DRAG_LIFT_UNITS = 0.55;
+/** A drop whose landing point is this close (tiles) to a station's seat anchor targets that station. */
+const DROP_SEAT_SNAP_TILES = 0.7;
+/** Fallback grab height (scene units above the feet) before a rig reports its own. */
+const DEFAULT_DRAG_HANG_UNITS = 1.1;
+/** Composer-origin `@mention` tethers start this high above the floor. */
+const SCREEN_TETHER_HEIGHT = 1.6;
 const CAMERA_NOTIFY_INTERVAL_S = 0.1;
 /** Minimap refresh cadence while something actually changed (event-driven, never polled). */
 const MINIMAP_NOTIFY_INTERVAL_S = 0.25;
@@ -117,7 +148,7 @@ const HIDDEN_ANCHOR: Readonly<OverlayAnchor> = Object.freeze({ x: 0, y: 0, visib
  * its floating DOM tag (which fires the canvas `pointerleave` first) without dismissing the tag.
  */
 const POD_HOVER_GRACE_MS = 320;
-/** Short hover grace (ms) while crossing between a Pixi character rig and its expanded DOM stats card. */
+/** Short hover grace (ms) while crossing between a character rig and its expanded DOM stats card. */
 const SEAT_HOVER_GRACE_MS = 250;
 /** Max CSS width and viewport gutter for expanded character hover cards. */
 const NAMEPLATE_CARD_MAX_W = 264;
@@ -136,7 +167,7 @@ export class CampusEngine {
   /** DOM overlay feed (items + per-frame anchors). */
   readonly overlay = new OverlayChannel();
 
-  private app: Application | null = null;
+  private renderer: WebGLRenderer | null = null;
   private host: HTMLElement | null = null;
   private readonly palette: CampusPalette;
   private readonly loader: AssetPackLoader;
@@ -153,6 +184,9 @@ export class CampusEngine {
   private index: SceneIndex = indexScene(null);
   private podLayouts: PodLayout[] = [];
   private podTables: PodTablePlacement[] = [];
+  private guildTheme: GuildTheme;
+  private themeGen = 0;
+  private vignetteCleanup: (() => void) | null = null;
   private mood: LightingMood;
   private reduceMotion: boolean;
   private build: BuildModeState = { enabled: false, draft: null };
@@ -169,6 +203,11 @@ export class CampusEngine {
   private cameraNotifyTimer = 0;
   private cameraDirty = false;
   private dragSource: CharacterDragSource | null = null;
+  /** Last pointer position of an active character drag (re-aims the hold when camera or snapshot changes). */
+  private dragScreen: Vec2 | null = null;
+  private walkOnDrop: boolean;
+  private characterDropEnabled: boolean;
+  private lastFrameMs: number | null = null;
   /** Monotonic context-loss generation: a restore only publishes if no newer loss happened (P1-12). */
   private contextGen = 0;
   private contextLost = false;
@@ -182,13 +221,14 @@ export class CampusEngine {
   private minimapDirty = true;
   private minimapTimer = 0;
   private dragCompat: Map<ObjectId, boolean> | null = null;
+  private html5DragActive = false;
   private externalDragCleanup: (() => void) | null = null;
   /** Project Carpet hover sources: the canvas (`pod_rug` hit) and the floating DOM tag. */
   private rugHoverPodId: ProjectId | null = null;
   private tagHoverPodId: ProjectId | null = null;
   private hoveredPodId: ProjectId | null = null;
   private readonly podHover = new HoverCardController<ProjectId>();
-  /** Character hover/focus sources: Pixi character rig, DOM nameplate pointer hover, and keyboard focus. */
+  /** Character hover/focus sources: 3D character billboard, DOM nameplate pointer hover, and keyboard focus. */
   private rigHoverSeatId: SeatId | null = null;
   private plateHoverSeatId: SeatId | null = null;
   private focusSeatId: SeatId | null = null;
@@ -215,11 +255,14 @@ export class CampusEngine {
 
   constructor(options: CampusEngineOptions = {}) {
     this.callbacks = options.callbacks ?? {};
+    this.guildTheme = options.guildTheme ?? DEFAULT_GUILD_THEME;
     this.mood = options.lightingMood ?? "morning";
     this.reduceMotion = options.reduceMotion ?? false;
     this.hoverTipDelayMs = clampHoverTipDelayMs(options.hoverTipDelayMs ?? DEFAULT_HOVER_TIP_DELAY_MS);
+    this.walkOnDrop = DEV_TOOLS_ENABLED && (options.walkOnDrop ?? false);
+    this.characterDropEnabled = options.characterDropEnabled ?? Boolean(options.callbacks?.onCharacterDrop);
     this.palette = resolveCampusPalette();
-    this.loader = new AssetPackLoader(this.palette);
+    this.loader = new AssetPackLoader(this.palette, this.guildTheme);
   }
 
   get rendererStatus(): RendererStatus {
@@ -233,35 +276,27 @@ export class CampusEngine {
   // ── lifecycle ─────────────────────────────────────────────────────────────
 
   async mount(host: HTMLElement): Promise<void> {
-    if (this.app || this.destroyed) return;
+    if (this.renderer || this.destroyed) return;
     this.host = host;
     this.setStatus("booting");
-    const app = new Application();
+    let renderer: WebGLRenderer;
     try {
-      await app.init({
-        width: Math.max(1, host.clientWidth),
-        height: Math.max(1, host.clientHeight),
-        antialias: true,
-        autoDensity: true,
-        resolution: Math.min(window.devicePixelRatio || 1, 2),
-        backgroundAlpha: 0,
-        preference: "webgl",
-      });
+      renderer = new WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
     } catch (error) {
-      try {
-        app.destroy({ removeView: true }, { children: true });
-      } catch {
-        // A half-initialized renderer may not be destroyable; nothing else references it.
-      }
       if (!this.destroyed) this.setStatus("failed");
       throw error;
     }
-    if (this.destroyed) {
-      app.destroy({ removeView: true }, { children: true });
-      return;
-    }
-    this.app = app;
-    const canvas = app.canvas;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(Math.max(1, host.clientWidth), Math.max(1, host.clientHeight));
+    renderer.setClearColor(0x000000, 0);
+    // Hand-drawn anime art is authored in sRGB: no tone mapping (never washed out or darkened).
+    renderer.outputColorSpace = SRGBColorSpace;
+    renderer.toneMapping = NoToneMapping;
+    renderer.shadowMap.enabled = false;
+    renderer.autoClear = false;
+    renderer.setTransparentSort(compareTransparentRenderItems);
+    this.renderer = renderer;
+    const canvas = renderer.domElement;
     canvas.style.display = "block";
     canvas.style.touchAction = "none";
     canvas.tabIndex = -1;
@@ -270,19 +305,31 @@ export class CampusEngine {
     this.cleanups.push(this.attachContextHandlers(canvas));
 
     try {
+      Object.assign(this.palette, resolveCampusPalette());
+      const bootTheme = this.guildTheme;
       const pack = await this.loader.load();
       if (this.destroyed) return;
       this.pack = pack;
       this.proj = createIsoProjection(pack.furniture.projection.tileWidthPx, pack.furniture.projection.tileHeightPx);
-      this.layers = this.buildLayers(app, pack);
+      this.camera.setProjection(this.proj);
+      this.loader.setAnisotropy(renderer.capabilities.getMaxAnisotropy());
+      this.layers = this.buildLayers(pack);
+      this.vignetteCleanup = this.layers.lighting.attachVignette(host);
 
       this.input = new InputRouter(canvas, this.camera, this.inputHandlers());
-      const onWindowBlur = (): void => this.clearHoverState();
+      const onWindowBlur = (): void => {
+        this.clearHoverState();
+        this.cancelAllDrags();
+      };
+      const onWindowDragEnd = (): void => this.clearExternalDropPreview();
       window.addEventListener("blur", onWindowBlur);
+      window.addEventListener("dragend", onWindowDragEnd);
       this.cleanups.push(
-        this.camera.attachKeyboard(window),
+        this.camera.attachKeyboard(window, () => this.status === "ready"),
         this.attachHotkeys(),
+        this.attachDprWatcher(),
         () => window.removeEventListener("blur", onWindowBlur),
+        () => window.removeEventListener("dragend", onWindowDragEnd),
       );
       this.resizeObserver = new ResizeObserver(() => this.handleResize());
       this.resizeObserver.observe(host);
@@ -295,10 +342,9 @@ export class CampusEngine {
       this.applyReduceMotion();
       this.applyScene();
       this.camera.resetView(true);
-      app.ticker.add(this.tick);
+      renderer.setAnimationLoop(this.tick);
       if (this.contextLost) {
-        // Lost while loading: stay parked until `webglcontextrestored` rebuilds the graphics.
-        app.ticker.stop();
+        // Lost while loading: stay parked until `webglcontextrestored` re-initialises the renderer.
         this.setStatus("context_lost");
       } else if (this.needsContextRestore) {
         // Context lost & restored while assets were still loading: complete recovery now that layers exist.
@@ -307,6 +353,9 @@ export class CampusEngine {
         this.enterReadyState();
       }
       this.callbacks.onAssetsReady?.(pack.report);
+      if (this.guildTheme !== bootTheme) {
+        void this.applyThemeSwap(this.guildTheme, ++this.themeGen);
+      }
     } catch (error) {
       if (isLoaderDestroyedError(error) || this.destroyed) return;
       this.teardownPartialMount();
@@ -321,16 +370,13 @@ export class CampusEngine {
     this.input = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.vignetteCleanup?.();
+    this.vignetteCleanup = null;
     for (const cleanup of this.cleanups.splice(0)) cleanup();
-    const app = this.app;
-    if (app) {
-      app.ticker.remove(this.tick);
-      this.destroyLayers();
-      app.destroy({ removeView: true }, { children: true });
-    }
+    this.destroyLayers();
+    this.disposeRenderer();
     this.layers = null;
     this.pack = null;
-    this.app = null;
   }
 
   private destroyLayers(): void {
@@ -342,7 +388,19 @@ export class CampusEngine {
     layers.fx.destroy();
     layers.ghost.destroy();
     layers.lighting.destroy();
+    for (const scene of Object.values(layers.passes)) scene.clear();
     this.layers = null;
+  }
+
+  /** Stop the frame loop, free GPU resources and release the WebGL context (browsers cap live contexts). */
+  private disposeRenderer(): void {
+    const renderer = this.renderer;
+    if (!renderer) return;
+    this.renderer = null;
+    renderer.setAnimationLoop(null);
+    renderer.dispose();
+    renderer.forceContextLoss();
+    renderer.domElement.remove();
   }
 
   /** Notified (throttled) when the minimap's camera, scene, or character positions change. */
@@ -361,15 +419,12 @@ export class CampusEngine {
     this.input = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.vignetteCleanup?.();
+    this.vignetteCleanup = null;
     for (const cleanup of this.cleanups.splice(0)) cleanup();
-    const app = this.app;
-    if (app) {
-      app.ticker.remove(this.tick);
-      this.destroyLayers();
-      app.destroy({ removeView: true }, { children: true });
-    }
+    this.destroyLayers();
+    this.disposeRenderer();
     this.layers = null;
-    this.app = null;
     this.loader.destroy();
     this.minimapListeners.clear();
     this.overlayFrame.clear();
@@ -381,6 +436,13 @@ export class CampusEngine {
 
   setCallbacks(callbacks: CampusActionCallbacks): void {
     this.callbacks = callbacks;
+  }
+
+  /** Enable or disable character dragging & dropping (false on view-only canvases like Pocket preview). */
+  setCharacterDropEnabled(enabled: boolean): void {
+    if (enabled === this.characterDropEnabled) return;
+    this.characterDropEnabled = enabled;
+    if (!enabled) this.cancelAllDrags();
   }
 
   setSceneState(state: CampusSceneState): void {
@@ -399,10 +461,24 @@ export class CampusEngine {
     this.applyScene();
   }
 
+  setGuildTheme(theme: GuildTheme): void {
+    if (theme === this.guildTheme) return;
+    this.guildTheme = theme;
+    const gen = ++this.themeGen;
+    if (!this.layers || !this.pack) return;
+    void this.applyThemeSwap(theme, gen);
+  }
+
   setLightingMood(mood: LightingMood): void {
     this.mood = mood;
     this.layers?.lighting.setMood(mood, this.reduceMotion);
     this.layers?.tileMap.setLightingMood(mood);
+    if (this.layers && this.pack) {
+      const nextPalette = resolveCampusPalette();
+      if (!palettesEqual(this.palette, nextPalette)) {
+        this.rebuildThemedLayers(this.pack, nextPalette, () => this.loader.refreshPalette(nextPalette), false);
+      }
+    }
   }
 
   setReduceMotion(reduce: boolean): void {
@@ -452,7 +528,7 @@ export class CampusEngine {
     this.layers?.furniture.setHover(null);
     this.clearPodHover();
     this.clearSeatHover();
-    const canvas = this.app?.canvas;
+    const canvas = this.renderer?.domElement;
     if (canvas && !(this.build.enabled && this.activeDraft())) canvas.style.cursor = "grab";
     if (hadHover) this.callbacks.onHoverChange?.(null);
   }
@@ -466,8 +542,7 @@ export class CampusEngine {
     if (!layers || this.build.enabled) return;
     if (Number.isFinite(clientX) && Number.isFinite(clientY) && (clientX !== 0 || clientY !== 0)) {
       const local = this.clientToLocal(clientX, clientY);
-      const world = this.camera.screenToWorld(local.x, local.y);
-      const foreground = layers.characters.hitTest(world.x, world.y) ?? layers.furniture.hitTestObject(world.x, world.y);
+      const foreground = this.foregroundHit(local.x, local.y);
       if (foreground) {
         this.handleClick(foreground, local.x, local.y);
         return;
@@ -552,16 +627,22 @@ export class CampusEngine {
   }
 
   focusSeat(seatId: SeatId, rightInsetPx: number = this.rightInsetPx): boolean {
-    const anchor = this.layers?.characters.getSeatAnchor(seatId);
-    if (!anchor) return false;
+    const point = this.layers?.characters.getSeatGridPoint(seatId);
+    if (!point) return false;
     this.clearHoverState();
-    this.camera.focusWorldPoint(anchor.feet.x, (anchor.feet.y + anchor.headTop.y) / 2, rightInsetPx);
+    this.camera.focusGridPoint(point.gx, point.gz, rightInsetPx);
     return true;
   }
 
+  /** Centre an iso world-px point (`gridToWorld` space, e.g. from the HUD minimap). */
   focusWorldPoint(wx: number, wy: number, rightInsetPx: number = this.rightInsetPx): void {
     this.clearHoverState();
     this.camera.focusWorldPoint(wx, wy, rightInsetPx);
+  }
+
+  /** The 2.5D view is a fixed 2:1 isometric camera: kept as a harmless no-op for existing callers. */
+  rotateCamera(steps: number): void {
+    this.camera.rotateBy(steps);
   }
 
   zoomBy(steps: number): void {
@@ -617,74 +698,212 @@ export class CampusEngine {
     }
     return {
       gridBounds: this.index.bounds,
-      viewportCorners: this.camera.viewportGridCorners(this.proj),
+      viewportCorners: this.camera.viewportGridCorners(),
       zoom: this.camera.currentZoom,
       markers,
     };
   }
 
-  /** Canvas-local CSS px hit test (topmost character → furniture → Project Carpet → floor tile). */
+  /**
+   * Canvas-local CSS px hit test: nearest character → opaque furniture sprite pixel → furniture
+   * footprint → Project Carpet → floor tile.
+   */
   hitTestScreen(sx: number, sy: number): CampusHitResult | null {
     const layers = this.layers;
     if (!layers) return null;
-    const world = this.camera.screenToWorld(sx, sy);
-    const hit = layers.characters.hitTest(world.x, world.y) ?? layers.furniture.hitTestObject(world.x, world.y);
+    const hit = this.foregroundHit(sx, sy);
     if (hit) return hit;
-    const podRug = layers.tileMap.hitTestPodRug(world.x, world.y);
+    const ground = this.camera.screenToGround(sx, sy);
+    const footprint = layers.furniture.hitTestFootprint(ground);
+    if (footprint) return footprint;
+    const podRug = layers.tileMap.hitTestPodRug(ground);
     if (podRug) return { kind: "pod_rug", projectId: podRug };
-    const tile = worldToTile(world.x, world.y, this.proj);
-    return this.index.walkable.has(cellKey(tile.gx, tile.gz)) ? { kind: "tile", gx: tile.gx, gz: tile.gz } : null;
+    const gx = Math.floor(ground.gx);
+    const gz = Math.floor(ground.gz);
+    return this.index.walkable.has(cellKey(gx, gz)) ? { kind: "tile", gx, gz } : null;
   }
 
-  /** Begin a pointer-driven drag of a CrossPet from the bottom dock (window-level tracking). */
-  startExternalDrag(payload: ExternalDragPayload, clientX: number, clientY: number): void {
+  /** Unified orthographic ray + alpha coverage picking across leads, subagents, and furniture sorted by 3D depth. */
+  private foregroundHit(sx: number, sy: number): CampusHitResult | null {
     const layers = this.layers;
-    if (!layers || this.status !== "ready") return;
-    this.clearHoverState();
+    if (!layers) return null;
+    const ray = this.camera.rayAt(sx, sy);
+    const charHit = layers.characters.hitTestRayWithDepth(ray);
+    const furnHit = layers.furniture.hitTestRayWithDepth(ray);
+    if (charHit && furnHit) {
+      return charHit.distance <= furnHit.distance ? charHit.hit : furnHit.hit;
+    }
+    return charHit?.hit ?? furnHit?.hit ?? null;
+  }
+
+  /**
+   * True when an opaque foreground furniture or other character sprite sits strictly in front of the
+   * owner's vertical camera-facing plane `x + z = ownerPlaneDepthSum` along the EXACT sampled ray at
+   * `(sx, sy)` (zoom- and offset-invariant across all camera scales).
+   */
+  private isAnchorOccluded(sx: number, sy: number, ownerPlaneDepthSum: number, selfKey: string): boolean {
+    const layers = this.layers;
+    if (!layers) return false;
+    const ray = this.camera.rayAt(sx, sy);
+    const denom = ray.ray.direction.x + ray.ray.direction.z;
+    if (Math.abs(denom) < 1e-6) return false;
+    const planeDist = (ownerPlaneDepthSum - (ray.ray.origin.x + ray.ray.origin.z)) / denom;
+    if (!Number.isFinite(planeDist) || planeDist <= 0) return true;
+    const threshold = planeDist - 0.05;
+    const furnHit = layers.furniture.hitTestRayWithDepth(ray, { opaqueOnly: true });
+    if (furnHit && furnHit.distance < threshold) return true;
+    const charHit = layers.characters.hitTestRayWithDepth(ray, selfKey, CUTOUT_ALPHA_TEST);
+    if (charHit && charHit.distance < threshold) return true;
+    return false;
+  }
+
+  /** True when a non-HTML5 pointer drag (campus seat, dock pointer, or build object) owns the drag state. */
+  private hasPointerDrag(): boolean {
+    return (
+      this.dragSource !== null ||
+      this.externalDragCleanup !== null ||
+      this.objectDragId !== null ||
+      (this.layers?.characters.isDragging ?? false)
+    );
+  }
+
+  /** True when any campus seat drag, dock drag, HTML5 drag preview, or build-mode object drag is active. */
+  private hasActiveDrag(): boolean {
+    return this.hasPointerDrag() || this.html5DragActive;
+  }
+
+  /** Idempotently cancel every active pointer gesture (including armed Build presses), dock drag, and HTML5 preview. */
+  private cancelAllDrags(): void {
     this.cancelExternalDrag();
+    this.clearExternalDropPreview();
+    this.input?.cancel();
+    if (this.dragCompat) this.endCharacterDrag();
+  }
+
+  /** Bound projector (canvas-local CSS px) shared with the layers' screen-space tests. */
+  private readonly project = (x: number, y: number, z: number): ScreenPoint => this.camera.project(x, y, z);
+
+  /** Begin a pointer-driven drag of a CrossPet from the bottom dock (isolated to the initiating pointer). */
+  startExternalDrag(
+    payload: ExternalDragPayload,
+    clientX: number,
+    clientY: number,
+    pointerId?: number,
+    onEnd?: () => void,
+  ): void {
+    const layers = this.layers;
+    if (!layers || this.status !== "ready" || !this.characterDropEnabled || this.hasActiveDrag()) {
+      onEnd?.();
+      return;
+    }
+    this.clearHoverState();
     const local = this.clientToLocal(clientX, clientY);
-    layers.characters.beginDockDrag(payload.family, this.dragWorldPoint(local));
+    this.dragScreen = local;
+    layers.characters.beginDockDrag(payload.family, this.dragPointFor(local));
+    layers.characters.moveDrag(this.dragPointFor(local), 0);
     this.beginCharacterDrag({ kind: "dock", payload });
-    const move = (e: PointerEvent): void => this.updateExternalDrag(e.clientX, e.clientY);
-    const up = (e: PointerEvent): void => this.completeExternalDrag(e.clientX, e.clientY);
-    const cancel = (): void => this.cancelExternalDrag();
+    this.updateDropPreview(local.x, local.y);
+    const canvas = this.renderer?.domElement;
+    if (pointerId !== undefined) {
+      try {
+        canvas?.setPointerCapture?.(pointerId);
+      } catch {
+        // Capture may be unavailable if the pointer was not down on the canvas element.
+      }
+    }
+    const matches = (e: PointerEvent): boolean => pointerId === undefined || e.pointerId === pointerId;
+    const move = (e: PointerEvent): void => {
+      if (!matches(e)) return;
+      this.updateExternalDrag(e.clientX, e.clientY);
+    };
+    const up = (e: PointerEvent): void => {
+      if (!matches(e)) return;
+      this.completeExternalDrag(e.clientX, e.clientY);
+    };
+    const cancel = (e: PointerEvent): void => {
+      if (!matches(e)) return;
+      this.cancelExternalDrag();
+    };
+    const onBlur = (): void => this.cancelExternalDrag();
+    const onLostCapture = (e: PointerEvent): void => {
+      if (!matches(e)) return;
+      this.cancelExternalDrag();
+    };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", onBlur);
+    canvas?.addEventListener("lostpointercapture", onLostCapture);
     this.externalDragCleanup = () => {
+      if (pointerId !== undefined) {
+        try {
+          canvas?.releasePointerCapture?.(pointerId);
+        } catch {
+          // Ignore if already released.
+        }
+      }
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", onBlur);
+      canvas?.removeEventListener("lostpointercapture", onLostCapture);
+      onEnd?.();
     };
   }
 
   updateExternalDrag(clientX: number, clientY: number): void {
+    if (this.status !== "ready") return;
     const local = this.clientToLocal(clientX, clientY);
-    this.layers?.characters.moveDrag(this.dragWorldPoint(local), 0);
+    this.dragScreen = local;
+    this.layers?.characters.moveDrag(this.dragPointFor(local), 0);
+    this.updateDropPreview(local.x, local.y);
   }
 
   completeExternalDrag(clientX: number, clientY: number): void {
     const source = this.dragSource;
+    const inside = this.status === "ready" && this.characterDropEnabled && this.isInsideCanvas(clientX, clientY);
     const local = this.clientToLocal(clientX, clientY);
-    const target = this.isInsideCanvas(clientX, clientY) ? this.dropTargetAt(local.x, local.y) : ({ kind: "none" } as const);
-    this.externalDragCleanup?.();
+    const seatId = source?.kind === "dock" ? source.payload.seatId ?? null : null;
+    if (inside) {
+      this.layers?.characters.moveDrag(this.dragPointFor(local), 0);
+    }
+    const freshCompat = inside ? this.computeCompatibility(seatId ? this.index.seatsById.get(seatId) ?? null : null) : null;
+    const release = inside
+      ? (() => {
+          const held = this.layers?.characters.dragPoint;
+          return held ? { gx: held.x, gz: held.z } : this.camera.screenToGround(local.x, local.y);
+        })()
+      : this.camera.screenToGround(local.x, local.y);
+    const target = inside ? this.dropTargetAt(local.x, local.y, freshCompat) : ({ kind: "none" } as const);
+    const cleanup = this.externalDragCleanup;
     this.externalDragCleanup = null;
-    this.layers?.characters.endDrag();
+    cleanup?.();
+    this.dragScreen = null;
+    this.layers?.characters.endDrag(null, this.reduceMotion);
     this.endCharacterDrag();
-    if (source?.kind === "dock") this.finishDrop(source, target);
+    if (inside && source?.kind === "dock") {
+      if (seatId) this.applyDropHome(seatId, target, release);
+      this.finishDrop(source, target);
+    }
   }
 
   cancelExternalDrag(): void {
-    if (!this.externalDragCleanup) return;
-    this.externalDragCleanup();
+    const cleanup = this.externalDragCleanup;
+    if (!cleanup) return;
     this.externalDragCleanup = null;
-    this.layers?.characters.endDrag();
+    cleanup();
+    this.dragScreen = null;
+    this.layers?.characters.endDrag(null, this.reduceMotion);
     this.endCharacterDrag();
   }
 
   /** HTML5 drag-over: highlight compatible stations for a dock drag without a ghost. */
   previewExternalDrop(clientX: number, clientY: number): CampusDropTarget {
+    if (this.status !== "ready" || !this.characterDropEnabled || this.hasPointerDrag() || !this.isInsideCanvas(clientX, clientY)) {
+      return { kind: "none" };
+    }
     this.clearHoverState();
+    this.html5DragActive = true;
     if (!this.dragCompat) {
       this.dragCompat = this.computeCompatibility(null);
       this.layers?.furniture.setDragCompatibility(this.dragCompat);
@@ -693,19 +912,41 @@ export class CampusEngine {
     return this.dropTargetAt(local.x, local.y);
   }
 
-  /** HTML5 drop: resolve the target and report it. */
+  /** HTML5 drop: resolve the target against the live snapshot, apply unified landing, and report it. */
   dropExternalPayload(payload: ExternalDragPayload, clientX: number, clientY: number): void {
+    if (this.status !== "ready" || !this.characterDropEnabled || this.hasPointerDrag() || !this.isInsideCanvas(clientX, clientY)) {
+      this.clearExternalDropPreview();
+      return;
+    }
     this.clearHoverState();
-    this.dragCompat = this.computeCompatibility(payload.seatId ? this.index.seatsById.get(payload.seatId) ?? null : null);
+    this.html5DragActive = false;
+    const seat = payload.seatId ? this.index.seatsById.get(payload.seatId) ?? null : null;
+    const freshCompat = this.computeCompatibility(seat);
     const local = this.clientToLocal(clientX, clientY);
-    const target = this.dropTargetAt(local.x, local.y);
+    const release = this.camera.screenToGround(local.x, local.y);
+    const target = this.dropTargetAt(local.x, local.y, freshCompat);
     this.endCharacterDrag();
+    if (payload.seatId) this.applyDropHome(payload.seatId, target, release);
     this.finishDrop({ kind: "dock", payload }, target);
   }
 
-  /** HTML5 drag left the canvas without dropping. */
+  /** HTML5 drag left the canvas or ended without dropping. */
   clearExternalDropPreview(): void {
+    this.html5DragActive = false;
     if (!this.dragSource) this.endCharacterDrag();
+  }
+
+  /**
+   * Dev-only switch (always forced `false` in production builds): when enabled, releasing a dragged
+   * character plays a walk animation from their previous position to the drop target.
+   */
+  setWalkOnDrop(enabled: boolean): void {
+    this.walkOnDrop = DEV_TOOLS_ENABLED && enabled;
+  }
+
+  /** Restore a seat to its snapshot home (e.g. after cancelling the cross-pod confirmation modal). */
+  restoreSeatHome(seatId: SeatId): void {
+    this.layers?.characters.restoreSeatHome(seatId, this.walkOnDrop);
   }
 
   dispatch(command: CampusEngineCommand): void {
@@ -718,6 +959,9 @@ export class CampusEngine {
         return;
       case "zoom_by":
         this.zoomBy(command.steps);
+        return;
+      case "rotate_camera":
+        this.rotateCamera(command.steps);
         return;
       case "reset_camera":
         this.resetCamera();
@@ -742,65 +986,119 @@ export class CampusEngine {
 
   // ── construction ──────────────────────────────────────────────────────────
 
-  private buildLayers(app: Application, pack: LoadedAssetPack): EngineLayers {
+  private buildLayers(pack: LoadedAssetPack): EngineLayers {
     const { furniture, rigs, artScale } = pack;
     const proj = this.proj;
     const palette = this.palette;
-    const layerOrder = furniture.projection.layerOrder;
-    const shadowSpec = furniture.projection.proceduralShadow;
-    const shadow = {
-      color: parseHexColor(shadowSpec.color) ?? DEFAULT_CONTACT_SHADOW.color,
-      alpha: shadowSpec.alpha,
-      enabled: shadowSpec.enabled,
-    };
-
-    const world = new Container({ label: "campus:world" });
-    const highlightRoot = new Container({ label: "campus:highlights" });
-    const shadowRoot = new Container({ label: "campus:shadows" });
-    const worldStage = new Container({ label: "campus:stage", sortableChildren: true });
-    const dragRoot = new Container({ label: "campus:drag" });
-    const tileMap = new TileMapLayer({ loader: this.loader, furniture, proj, palette });
-    const furnitureLayer = new FurnitureLayer({
-      loader: this.loader,
-      furniture,
-      proj,
-      artScale,
-      palette,
-      layerOrder,
-      shadow,
-      worldStage,
-      shadowRoot,
-      highlightRoot,
+    const shadow = this.shadowSpec(furniture);
+    const passes: RenderPasses = { backdrop: new Scene(), walls: new Scene(), decals: new Scene(), world: new Scene() };
+    for (const [name, scene] of Object.entries(passes)) scene.name = `campus:${name}`;
+    const tileMap = new TileMapLayer({ loader: this.loader, furniture, palette, proj, theme: this.guildTheme });
+    const furnitureLayer = new FurnitureLayer({ loader: this.loader, furniture, proj, artScale, palette, shadow });
+    const characters = new CharacterLayer({ loader: this.loader, rigs, proj, palette, shadow });
+    const ghost = new BuildGhost({ loader: this.loader, furniture, palette, proj, artScale });
+    const fx = new PaperAirplaneFx(palette, {
+      glow: this.loader.utilityTexture("glow"),
+      dash: this.loader.utilityTexture("dash"),
+      sparkle: this.loader.utilityTexture("sparkle"),
     });
-    const characters = new CharacterLayer({
-      loader: this.loader,
-      rigs,
-      proj,
-      palette,
-      layerOrder,
-      shadow,
-      worldStage,
-      shadowRoot,
-      dragRoot,
-    });
-    const ghost = new BuildGhost({ loader: this.loader, furniture, proj, artScale, palette });
-    const fx = new PaperAirplaneFx(palette, this.loader.glowTexture);
-    const lighting = new LightingOverlay(this.loader.glowTexture);
+    const lighting = new LightingRig(this.loader.utilityTexture("glow"), this.guildTheme);
+    passes.backdrop.add(tileMap.floorRoot);
+    passes.walls.add(tileMap.wallRoot);
+    passes.decals.add(furnitureLayer.decalRoot, characters.groundRoot, fx.groundRoot);
+    passes.world.add(furnitureLayer.root, characters.root, fx.root, lighting.root, ghost.groundRoot, ghost.root);
+    return { passes, tileMap, furniture: furnitureLayer, characters, ghost, fx, lighting };
+  }
 
-    world.addChild(
-      tileMap.floorRoot,
-      tileMap.wallRoot,
-      highlightRoot,
-      shadowRoot,
-      worldStage,
-      lighting.worldRoot,
-      fx.root,
-      ghost.root,
-      dragRoot,
-    );
-    app.stage.addChild(world, lighting.screenRoot);
-    app.stage.eventMode = "none";
-    return { world, tileMap, highlightRoot, shadowRoot, worldStage, furniture: furnitureLayer, characters, ghost, fx, lighting, dragRoot };
+  private shadowSpec(furniture: FurnitureManifest): { color: number; alpha: number; enabled: boolean } {
+    const spec = furniture.projection.proceduralShadow;
+    return { color: parseHexColor(spec.color) ?? DEFAULT_CONTACT_SHADOW.color, alpha: spec.alpha, enabled: spec.enabled };
+  }
+
+  private async applyThemeSwap(theme: GuildTheme, gen: number): Promise<void> {
+    const initialPalette = resolveCampusPalette();
+    try {
+      const prepared = await this.loader.prepareThemeSwap(theme, initialPalette);
+      if (this.destroyed || gen !== this.themeGen || !this.layers) {
+        prepared.discard();
+        return;
+      }
+      // Resolve live CSS palette at commit time so any mood change during async pack loading is preserved.
+      const commitPalette = resolveCampusPalette();
+      this.rebuildThemedLayers(prepared.pack, commitPalette, () => prepared.commit(commitPalette), true);
+      this.callbacks.onAssetsReady?.(prepared.pack.report);
+    } catch (error) {
+      if (isLoaderDestroyedError(error) || this.destroyed) return;
+      console.warn(`[campus] failed to switch theme pack to ${theme}`, error);
+    }
+  }
+
+  /**
+   * Swap room / walls / furniture / ghost / FX (and optionally lighting) layers for a new theme or mood
+   * palette while keeping camera position, character positions, animations, and selection intact.
+   * Old layers are destroyed before `beforeRebuild` commits the staged textures (which disposes the
+   * superseded theme's GPU textures), so no live mesh ever references a disposed texture.
+   */
+  private rebuildThemedLayers(
+    pack: LoadedAssetPack,
+    nextPalette: CampusPalette,
+    beforeRebuild: () => void,
+    rebuildLighting: boolean,
+  ): void {
+    const layers = this.layers;
+    if (!layers) return;
+    layers.tileMap.destroy();
+    layers.furniture.destroy();
+    layers.ghost.destroy();
+    layers.fx.destroy();
+    let lighting = layers.lighting;
+    if (rebuildLighting) {
+      this.vignetteCleanup?.();
+      this.vignetteCleanup = null;
+      lighting.destroy();
+    }
+
+    beforeRebuild();
+    Object.assign(this.palette, nextPalette);
+    this.pack = pack;
+
+    const { furniture, artScale } = pack;
+    const shadow = this.shadowSpec(furniture);
+    layers.characters.refreshShadow(shadow);
+    const tileMap = new TileMapLayer({ loader: this.loader, furniture, palette: this.palette, proj: this.proj, theme: this.guildTheme });
+    const furnitureLayer = new FurnitureLayer({ loader: this.loader, furniture, proj: this.proj, artScale, palette: this.palette, shadow });
+    const ghost = new BuildGhost({ loader: this.loader, furniture, palette: this.palette, proj: this.proj, artScale });
+    const fx = new PaperAirplaneFx(this.palette, {
+      glow: this.loader.utilityTexture("glow"),
+      dash: this.loader.utilityTexture("dash"),
+      sparkle: this.loader.utilityTexture("sparkle"),
+    });
+    const { passes } = layers;
+    if (rebuildLighting) {
+      lighting = new LightingRig(this.loader.utilityTexture("glow"), this.guildTheme);
+      if (this.host) this.vignetteCleanup = lighting.attachVignette(this.host);
+      lighting.setMood(this.mood, true);
+    }
+    passes.backdrop.add(tileMap.floorRoot);
+    passes.walls.add(tileMap.wallRoot);
+    passes.decals.add(furnitureLayer.decalRoot, fx.groundRoot);
+    passes.world.add(furnitureLayer.root, fx.root, lighting.root, ghost.groundRoot, ghost.root);
+    this.layers = { ...layers, tileMap, furniture: furnitureLayer, ghost, fx, lighting };
+
+    tileMap.setLightingMood(this.mood);
+    tileMap.setBuildMode(this.build.enabled);
+    tileMap.setHoveredPod(this.hoveredPodId);
+    fx.setMentionTarget(this.mention);
+    this.applyReduceMotion();
+
+    tileMap.setTiles(this.index.tiles, this.index.bounds);
+    furnitureLayer.setObjects(this.index.objects, this.podTables);
+    tileMap.setPods(this.podLayouts, (id) => furnitureLayer.getObjectCenter(id));
+    furnitureLayer.setSelectedObject(this.scene.selection.objectId);
+    furnitureLayer.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
+    if (this.dragCompat) furnitureLayer.setDragCompatibility(this.dragCompat);
+    lighting.setGlowPoints(furnitureLayer.glowPoints());
+    this.refreshBuildPreview();
   }
 
   private readonly seatLocator: FxSeatLocator = {
@@ -833,24 +1131,35 @@ export class CampusEngine {
       if (!home.placement) loungeSlots.set(seat.projectId, slot + 1);
       homes.set(seat.seatId, home);
     }
-    layers.characters.sync(this.index, homes);
+    layers.characters.sync(this.index, homes, this.walkOnDrop);
+    // P2-2: If the snapshot removed the seat currently being dragged, cancel the full gesture cleanly.
+    if (this.dragSource?.kind === "campus" && (!this.index.seatsById.has(this.dragSource.seatId) || !layers.characters.isDragging)) {
+      this.input?.cancel();
+      this.dragScreen = null;
+      this.endCharacterDrag();
+    } else if (this.dragSource?.kind === "dock" && this.dragSource.payload.seatId && !this.index.seatsById.has(this.dragSource.payload.seatId)) {
+      this.cancelExternalDrag();
+    }
     layers.characters.setSelection(this.scene.selection.seatId, this.scene.selection.subagent);
     layers.furniture.setSelectedObject(this.scene.selection.objectId);
-    this.camera.setWorldBounds(this.worldBounds());
+    if (this.dragSource !== null || this.dragCompat !== null) {
+      const draggedSeatId =
+        this.dragSource?.kind === "campus"
+          ? this.dragSource.seatId
+          : this.dragSource?.payload.seatId ?? null;
+      const draggedSeat = draggedSeatId ? this.index.seatsById.get(draggedSeatId) ?? null : null;
+      this.dragCompat = this.computeCompatibility(draggedSeat);
+      layers.furniture.setDragCompatibility(this.dragCompat);
+      if (this.dragScreen && layers.characters.isDragging) {
+        this.updateDropPreview(this.dragScreen.x, this.dragScreen.y);
+      }
+    }
+    this.camera.setGridBounds(this.index.bounds);
     if (this.hoveredPodId !== null && !this.podLayouts.some((pod) => pod.projectId === this.hoveredPodId)) this.clearPodHover();
     if (this.hoveredSeatId !== null && !this.index.seatsById.has(this.hoveredSeatId)) this.clearSeatHover();
     this.refreshOverlayItems();
     this.refreshBuildPreview();
     this.minimapDirty = true;
-  }
-
-  private worldBounds(): WorldRect {
-    const b = this.index.bounds;
-    const left = gridToWorld(b.minGx, b.maxGz, 0, this.proj).x;
-    const right = gridToWorld(b.maxGx, b.minGz, 0, this.proj).x;
-    const top = gridToWorld(b.minGx, b.minGz, 0, this.proj).y - 210;
-    const bottom = gridToWorld(b.maxGx, b.maxGz, 0, this.proj).y + 40;
-    return { x: left, y: top, width: right - left, height: bottom - top };
   }
 
   private refreshOverlayItems(): void {
@@ -889,19 +1198,19 @@ export class CampusEngine {
   }
 
   private availableSeatCardHeight(): number {
-    const cam = this.camera.transform;
+    const viewportHeight = this.camera.viewportHeight;
     const { rects: obstacles, hasModalScrim } = this.readHudObstacles();
     if (hasModalScrim) return 0;
     let topSafe = 56;
-    let bottomSafe = cam.viewportHeight - 88;
+    let bottomSafe = viewportHeight - 88;
     for (const box of obstacles) {
-      if (box.y1 >= cam.viewportHeight - 24 && box.y0 > 24) {
+      if (box.y1 >= viewportHeight - 24 && box.y0 > 24) {
         bottomSafe = Math.min(bottomSafe, Math.floor(box.y0 - 4));
-      } else if (box.y0 <= 24 && box.y1 < cam.viewportHeight * 0.45) {
+      } else if (box.y0 <= 24 && box.y1 < viewportHeight * 0.45) {
         topSafe = Math.max(topSafe, Math.ceil(box.y1 + 4));
       }
     }
-    return Math.max(0, Math.min(cam.viewportHeight - NAMEPLATE_GUTTER_PX, bottomSafe) - topSafe);
+    return Math.max(0, Math.min(viewportHeight - NAMEPLATE_GUTTER_PX, bottomSafe) - topSafe);
   }
 
   private tickSeatHover(): void {
@@ -1053,12 +1362,11 @@ export class CampusEngine {
     if (!origin) {
       const tagCx = (tagRect.x0 + tagRect.x1) / 2;
       const tagCy = (tagRect.y0 + tagRect.y1) / 2;
-      const tagWorld = this.camera.screenToWorld(tagCx, tagCy);
-      const tagGrid = worldToGrid(tagWorld.x, tagWorld.y, this.proj);
+      const tagGrid = this.camera.screenToGround(tagCx, tagCy);
       const nearGx = Math.max(rug.minGx, Math.min(rug.maxGx, tagGrid.gx));
       const nearGz = Math.max(rug.minGz, Math.min(rug.maxGz, tagGrid.gz));
-      const nearWorld = gridToWorld(nearGx, nearGz, 0, this.proj);
-      origin = worldToScreen(nearWorld.x, nearWorld.y, this.camera.transform);
+      const near = this.camera.project(nearGx, 0, nearGz);
+      origin = { x: near.x, y: near.y };
     }
     // Collect every card edge exposed toward the rug-exit origin (one edge orthogonally, two diagonally).
     const edges: Array<readonly [number, number, number, number]> = [];
@@ -1123,37 +1431,38 @@ export class CampusEngine {
       hideTag(maxTagW);
       return;
     }
-    const cam = this.camera.transform;
     const midGx = (rug.minGx + rug.maxGx) / 2;
     const midGz = (rug.minGz + rug.maxGz) / 2;
     const aboveDy = -(PROJECT_TAG_GAP_PX + tagH);
     const sideCenterDy = -Math.round(tagH / 2);
-    const candidates: Array<{ world: Vec2; dx?: number; dy: number }> = [
+    const at = (gx: number, gz: number): GridPoint => ({ gx, gz });
+    // Floor anchors around the carpet (projected through the live 3D camera each frame).
+    const candidates: Array<{ world: GridPoint; dx?: number; dy: number }> = [
       // 1. Default diamond corners (preferred whenever unobstructed).
-      { world: gridToWorld(rug.maxGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
-      { world: gridToWorld(rug.minGx, rug.minGz, 0, this.proj), dy: aboveDy },
-      { world: gridToWorld(rug.minGx, rug.maxGz, 0, this.proj), dx: -Math.round(halfW * 0.4), dy: PROJECT_TAG_GAP_PX },
-      { world: gridToWorld(rug.maxGx, rug.minGz, 0, this.proj), dx: Math.round(halfW * 0.4), dy: PROJECT_TAG_GAP_PX },
+      { world: at(rug.maxGx, rug.maxGz), dy: PROJECT_TAG_GAP_PX },
+      { world: at(rug.minGx, rug.minGz), dy: aboveDy },
+      { world: at(rug.minGx, rug.maxGz), dx: -Math.round(halfW * 0.4), dy: PROJECT_TAG_GAP_PX },
+      { world: at(rug.maxGx, rug.minGz), dx: Math.round(halfW * 0.4), dy: PROJECT_TAG_GAP_PX },
       // 2. Perimeter edge midpoints & side aisles (keeps multi-line dossier cards beside busy rugs).
-      { world: gridToWorld(midGx, rug.maxGz, 0, this.proj), dx: -Math.round(halfW * 0.45), dy: PROJECT_TAG_GAP_PX + 8 },
-      { world: gridToWorld(rug.maxGx, midGz, 0, this.proj), dx: Math.round(halfW * 0.45), dy: PROJECT_TAG_GAP_PX + 8 },
-      { world: gridToWorld(rug.maxGx, midGz, 0, this.proj), dx: Math.round(halfW + 10), dy: sideCenterDy },
-      { world: gridToWorld(rug.minGx, midGz, 0, this.proj), dx: -Math.round(halfW + 10), dy: sideCenterDy },
-      { world: gridToWorld(rug.maxGx, rug.minGz, 0, this.proj), dx: Math.round(halfW + 8), dy: sideCenterDy },
-      { world: gridToWorld(rug.minGx, rug.maxGz, 0, this.proj), dx: -Math.round(halfW + 8), dy: sideCenterDy },
-      { world: gridToWorld(rug.maxGx, rug.maxGz, 0, this.proj), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
-      { world: gridToWorld(rug.minGx, rug.maxGz, 0, this.proj), dx: -Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
-      { world: gridToWorld(rug.maxGx, rug.minGz, 0, this.proj), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
+      { world: at(midGx, rug.maxGz), dx: -Math.round(halfW * 0.45), dy: PROJECT_TAG_GAP_PX + 8 },
+      { world: at(rug.maxGx, midGz), dx: Math.round(halfW * 0.45), dy: PROJECT_TAG_GAP_PX + 8 },
+      { world: at(rug.maxGx, midGz), dx: Math.round(halfW + 10), dy: sideCenterDy },
+      { world: at(rug.minGx, midGz), dx: -Math.round(halfW + 10), dy: sideCenterDy },
+      { world: at(rug.maxGx, rug.minGz), dx: Math.round(halfW + 8), dy: sideCenterDy },
+      { world: at(rug.minGx, rug.maxGz), dx: -Math.round(halfW + 8), dy: sideCenterDy },
+      { world: at(rug.maxGx, rug.maxGz), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
+      { world: at(rug.minGx, rug.maxGz), dx: -Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
+      { world: at(rug.maxGx, rug.minGz), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 6 },
       // 3. Outward open-terrace & wall-top aprons for larger cards when inner perimeter is busy.
-      { world: gridToWorld(rug.minGx, midGz, 0, this.proj), dx: -Math.round(halfW * 0.7), dy: aboveDy - 8 },
-      { world: gridToWorld(midGx, rug.minGz, 0, this.proj), dx: Math.round(halfW * 0.7), dy: aboveDy - 8 },
-      { world: gridToWorld(rug.maxGx + 0.6, rug.maxGz + 0.6, 0, this.proj), dy: PROJECT_TAG_GAP_PX },
-      { world: gridToWorld(rug.maxGx + 0.75, midGz, 0, this.proj), dx: Math.round(halfW * 0.9), dy: sideCenterDy },
-      { world: gridToWorld(rug.minGx - 0.75, midGz, 0, this.proj), dx: -Math.round(halfW * 0.9), dy: sideCenterDy },
-      { world: gridToWorld(midGx, rug.maxGz + 0.6, 0, this.proj), dx: -Math.round(halfW * 0.75), dy: PROJECT_TAG_GAP_PX + 8 },
-      { world: gridToWorld(rug.maxGx, midGz, 0, this.proj), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 28 },
-      { world: gridToWorld(rug.maxGx, rug.maxGz, 0, this.proj), dy: PROJECT_TAG_GAP_PX + 32 },
-      { world: gridToWorld(rug.minGx, rug.minGz, 0, this.proj), dy: aboveDy - 24 },
+      { world: at(rug.minGx, midGz), dx: -Math.round(halfW * 0.7), dy: aboveDy - 8 },
+      { world: at(midGx, rug.minGz), dx: Math.round(halfW * 0.7), dy: aboveDy - 8 },
+      { world: at(rug.maxGx + 0.6, rug.maxGz + 0.6), dy: PROJECT_TAG_GAP_PX },
+      { world: at(rug.maxGx + 0.75, midGz), dx: Math.round(halfW * 0.9), dy: sideCenterDy },
+      { world: at(rug.minGx - 0.75, midGz), dx: -Math.round(halfW * 0.9), dy: sideCenterDy },
+      { world: at(midGx, rug.maxGz + 0.6), dx: -Math.round(halfW * 0.75), dy: PROJECT_TAG_GAP_PX + 8 },
+      { world: at(rug.maxGx, midGz), dx: Math.round(halfW * 0.85), dy: PROJECT_TAG_GAP_PX + 28 },
+      { world: at(rug.maxGx, rug.maxGz), dy: PROJECT_TAG_GAP_PX + 32 },
+      { world: at(rug.minGx, rug.minGz), dy: aboveDy - 24 },
     ];
     const minCenterX = halfW + PROJECT_TAG_GUTTER_PX;
     const maxCenterX = Math.max(minCenterX, visibleWidth - halfW - PROJECT_TAG_GUTTER_PX);
@@ -1171,21 +1480,18 @@ export class CampusEngine {
       for (const box of obstacles) {
         if (x1 >= box.x0 && x0 <= box.x1 && y1 >= box.y0 && y0 <= box.y1) return true;
       }
-      // Exact world-space AABB intersection against full rendered character rigs and furniture sprites.
-      const tl = this.camera.screenToWorld(x0, y0);
-      const br = this.camera.screenToWorld(x1, y1);
-      const minX = Math.min(tl.x, br.x);
-      const maxX = Math.max(tl.x, br.x);
-      const minY = Math.min(tl.y, br.y);
-      const maxY = Math.max(tl.y, br.y);
-      return layers.characters.intersectsWorldRect(minX, minY, maxX, maxY) || layers.furniture.intersectsWorldRect(minX, minY, maxX, maxY);
+      // Screen-space overlap against the projected silhouettes of character billboards and 3D furniture.
+      return (
+        layers.characters.intersectsScreenRect(x0, y0, x1, y1, this.project) ||
+        layers.furniture.intersectsScreenRect(x0, y0, x1, y1, this.project)
+      );
     };
-    const resolveCandidate = (candidate: { world: Vec2; dx?: number; dy: number }, clampX: boolean): { x: number; y: number } => {
-      const p = worldToScreen(candidate.world.x, candidate.world.y, cam);
-      const rawX = p.x + (candidate.dx ?? 0);
+    const resolveCandidate = (candidate: { world: GridPoint; dx?: number; dy: number }, clampX: boolean): { x: number; y: number } => {
+      const p = this.camera.project(candidate.world.gx, ROOM_HEIGHTS.decal, candidate.world.gz);
+      const rawX = Math.round(p.x) + (candidate.dx ?? 0);
       return {
         x: clampX ? Math.min(maxCenterX, Math.max(minCenterX, rawX)) : rawX,
-        y: p.y + candidate.dy,
+        y: Math.round(p.y) + candidate.dy,
       };
     };
     const commit = (idx: number, x: number, y: number): void => {
@@ -1234,26 +1540,44 @@ export class CampusEngine {
 
   // ── frame ─────────────────────────────────────────────────────────────────
 
-  private readonly tick = (ticker: Ticker): void => {
+  private readonly tick = (timeMs: number): void => {
+    const last = this.lastFrameMs;
+    this.lastFrameMs = timeMs;
     const layers = this.layers;
-    if (!layers || this.status !== "ready") return;
-    const dt = clampFrameDt(ticker.elapsedMS / 1000);
-    if (this.camera.update(dt, this.reduceMotion)) {
+    const renderer = this.renderer;
+    if (!layers || !renderer || this.status !== "ready") return;
+    const dt = clampFrameDt(last === null ? 1 / 60 : (timeMs - last) / 1000);
+    const cameraMoved = this.camera.update(dt, this.reduceMotion);
+    if (cameraMoved) {
       this.cameraDirty = true;
-      // Clear stale hover whenever wheel, pinch, drag pan, fling, or keyboard pan moves the camera.
+      // Clear stale hover whenever wheel, pinch, drag pan, fling, orbit, or keyboard pan moves the camera.
       this.clearHoverState();
+      // A held character stays under a stationary pointer while the camera moves.
+      if (this.dragScreen && layers.characters.isDragging) {
+        layers.characters.moveDrag(this.dragPointFor(this.dragScreen), 0);
+        this.updateDropPreview(this.dragScreen.x, this.dragScreen.y);
+      }
     }
-    this.camera.apply(layers.world);
+    layers.lighting.update(dt, this.reduceMotion);
     layers.tileMap.update(dt);
     layers.furniture.update(dt);
     layers.ghost.update(dt, this.reduceMotion);
-    layers.characters.update(dt, { reduceMotion: this.reduceMotion, viewWorld: this.camera.viewWorldRect() });
+    layers.characters.update({
+      dt,
+      reduceMotion: this.reduceMotion,
+      project: this.project,
+      viewport: { width: this.camera.viewportWidth, height: this.camera.viewportHeight },
+    });
     layers.fx.update(dt, {
       reduceMotion: this.reduceMotion,
       locate: this.seatLocator,
-      screenToWorld: (x, y) => this.camera.screenToWorld(x, y),
+      screenToWorld: (x, y) => {
+        const g = this.camera.screenToGround(x, y, SCREEN_TETHER_HEIGHT);
+        return { x: g.gx, y: SCREEN_TETHER_HEIGHT, z: g.gz };
+      },
     });
-    layers.lighting.update(dt, this.reduceMotion);
+    // Sprite anchors, hit tests and overlay projection all read world matrices.
+    this.updateWorldMatrices(layers);
     // Revalidate stationary rig hover if a character moved out from under the pointer.
     if (layers.characters.movedLastFrame && this.rigHoverSeatId !== null && this.lastPointer !== null) {
       const hit = this.hitTestScreen(this.lastPointer.x, this.lastPointer.y);
@@ -1267,6 +1591,7 @@ export class CampusEngine {
     this.tickPodHover();
     this.tickSeatHover();
     this.pushOverlayFrame();
+    this.renderPasses(renderer, layers.passes);
 
     this.cameraNotifyTimer += dt;
     if (this.cameraDirty && this.cameraNotifyTimer >= CAMERA_NOTIFY_INTERVAL_S) {
@@ -1283,6 +1608,21 @@ export class CampusEngine {
       for (const listener of this.minimapListeners) listener();
     }
   };
+
+  private updateWorldMatrices(layers: EngineLayers): void {
+    for (const scene of Object.values(layers.passes)) scene.updateMatrixWorld();
+  }
+
+  /** Backdrop → walls → (clear depth) → decals → depth-sorted world (see the module doc). */
+  private renderPasses(renderer: WebGLRenderer, passes: RenderPasses): void {
+    const camera = this.camera.sync();
+    renderer.clear();
+    renderer.render(passes.backdrop, camera);
+    renderer.render(passes.walls, camera);
+    renderer.clearDepth();
+    renderer.render(passes.decals, camera);
+    renderer.render(passes.world, camera);
+  }
 
   /** Write one anchor into the reused frame map (mutating the pooled object in place). */
   private writeAnchor(
@@ -1313,19 +1653,38 @@ export class CampusEngine {
     const layers = this.layers;
     if (!layers) return;
     this.frameStamp += 1;
-    const cam = this.camera.transform;
-    const viewportWidth = cam.viewportWidth;
-    const viewportHeight = cam.viewportHeight;
+    const viewportWidth = this.camera.viewportWidth;
+    const viewportHeight = this.camera.viewportHeight;
     const viewport = { width: viewportWidth, height: viewportHeight };
-    const place = (key: string, world: Vec2 | null, dx: number, dy: number): void => {
-      if (!world) {
+    /** Integer-snapped canvas-local CSS px of a world point (`null` when behind the camera). */
+    const toScreen = (world: Vec3): Vec2 | null => {
+      const p = this.camera.project(world.x, world.y, world.z);
+      return p.inFront ? { x: Math.round(p.x), y: Math.round(p.y) } : null;
+    };
+    const place = (
+      key: string,
+      world: Vec3 | null,
+      dx: number,
+      dy: number,
+      occlude?: { sampleX?: number; sampleY?: number; ownerPlaneDepthSum: number; selfKey: string },
+    ): void => {
+      const p = world ? toScreen(world) : null;
+      if (!p) {
         this.writeAnchor(key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
         return;
       }
-      const p = worldToScreen(world.x, world.y, cam);
       const x = p.x + dx;
       const y = p.y + dy;
-      this.writeAnchor(key, x, y, isPointInViewport({ x, y }, viewport, 48), 0);
+      const inView = isPointInViewport({ x, y }, viewport, 48);
+      if (!inView) {
+        this.writeAnchor(key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+        return;
+      }
+      if (occlude && this.isAnchorOccluded(occlude.sampleX ?? x, occlude.sampleY ?? y, occlude.ownerPlaneDepthSum, occlude.selfKey)) {
+        this.writeAnchor(key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+        return;
+      }
+      this.writeAnchor(key, x, y, true, 0);
     };
     for (const item of this.overlay.getItems()) {
       if (item.kind === "project_tag") {
@@ -1333,25 +1692,63 @@ export class CampusEngine {
         continue;
       }
       if (item.kind === "subagent_badge") {
-        place(item.key, layers.characters.getSubagentAnchor(item.seatId, item.childId)?.headTop ?? null, 0, -2);
+        const subAnchor = layers.characters.getSubagentAnchor(item.seatId, item.childId);
+        const headTop = subAnchor?.headTop ?? null;
+        const p = headTop ? toScreen(headTop) : null;
+        const ownerPlaneDepthSum = subAnchor ? subAnchor.feet.x + subAnchor.feet.z : 0;
+        place(
+          item.key,
+          headTop,
+          0,
+          -2,
+          subAnchor && headTop && p
+            ? { sampleX: p.x, sampleY: p.y - 12, ownerPlaneDepthSum, selfKey: `${item.seatId}/${item.childId}` }
+            : undefined,
+        );
         continue;
       }
       const anchor = layers.characters.getSeatAnchor(item.seatId);
+      const ownerPlaneDepthSum = anchor ? anchor.feet.x + anchor.feet.z : 0;
       switch (item.kind) {
         case "nameplate": {
           if (!item.hovered) {
-            place(item.key, anchor?.feet ?? null, 0, 10);
+            // Keep seated lead nameplates visible whenever their head is unobscured above the desk;
+            // hide only if an opaque foreground object covers the lead's head & upper body.
+            const headTop = anchor?.headTop ?? null;
+            const headScreen = headTop ? toScreen(headTop) : null;
+            const midWorld =
+              anchor && headTop
+                ? {
+                    x: (anchor.feet.x + headTop.x) / 2,
+                    y: (anchor.feet.y + headTop.y) / 2,
+                    z: (anchor.feet.z + headTop.z) / 2,
+                  }
+                : null;
+            const midScreen = midWorld ? toScreen(midWorld) : null;
+            const fullyOccluded =
+              anchor !== null &&
+              headTop !== null &&
+              headScreen !== null &&
+              midWorld !== null &&
+              midScreen !== null &&
+              this.isAnchorOccluded(headScreen.x, headScreen.y + 4, ownerPlaneDepthSum, item.seatId) &&
+              this.isAnchorOccluded(midScreen.x, midScreen.y, ownerPlaneDepthSum, item.seatId);
+            if (fullyOccluded) {
+              this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+            } else {
+              place(item.key, anchor?.feet ?? null, 0, 10);
+            }
             break;
           }
           const world = anchor?.feet ?? null;
           const { rects: obstacles, hasModalScrim } = this.readHudObstacles();
           const visibleWidth = Math.max(0, viewportWidth - this.rightInsetPx);
           const usableWidth = Math.max(0, visibleWidth - NAMEPLATE_GUTTER_PX * 2);
-          if (hasModalScrim || !world || usableWidth < 160) {
+          const p = world ? toScreen(world) : null;
+          if (hasModalScrim || !p || usableWidth < 160) {
             this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
             break;
           }
-          const p = worldToScreen(world.x, world.y, cam);
           const occludedByDrawer = this.rightInsetPx > 0 && p.x > visibleWidth;
           if (occludedByDrawer || !isPointInViewport({ x: p.x, y: p.y }, { width: visibleWidth, height: viewportHeight }, 72)) {
             this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
@@ -1384,7 +1781,7 @@ export class CampusEngine {
             break;
           }
           const belowY = p.y + 10;
-          const headScreenY = anchor ? worldToScreen(anchor.headTop.x, anchor.headTop.y, cam).y : p.y - 64;
+          const headScreenY = (anchor ? toScreen(anchor.headTop)?.y : undefined) ?? p.y - 64;
           const aboveY = headScreenY - 10 - cardH;
           let clampedY = belowY;
           if (belowY + cardH > bottomSafe && aboveY >= topSafe) {
@@ -1399,15 +1796,16 @@ export class CampusEngine {
           const world = anchor?.headTop ?? null;
           const visibleWidth = Math.max(0, viewportWidth - this.rightInsetPx);
           const usableWidth = Math.max(0, visibleWidth - BUBBLE_EDGE_GUTTER_PX * 2);
-          if (!world || usableWidth < 96) {
+          const p = world ? toScreen(world) : null;
+          if (!p || usableWidth < 96) {
             this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
             break;
           }
-          const p = worldToScreen(world.x, world.y, cam);
           const y = p.y - 12;
-          // Suppress bubbles for speakers occluded behind an open right-hand drawer or off-screen.
+          // Suppress bubbles for speakers occluded behind an open right-hand drawer, foreground scene, or off-screen.
           const occludedByDrawer = this.rightInsetPx > 0 && p.x > visibleWidth;
-          const visible = !occludedByDrawer && isPointInViewport({ x: p.x, y }, { width: visibleWidth, height: viewportHeight }, 48);
+          const occludedByScene = anchor !== null && world !== null && this.isAnchorOccluded(p.x, p.y + 4, ownerPlaneDepthSum, item.seatId);
+          const visible = !occludedByDrawer && !occludedByScene && isPointInViewport({ x: p.x, y }, { width: visibleWidth, height: viewportHeight }, 48);
           if (!visible) {
             this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
             break;
@@ -1422,12 +1820,33 @@ export class CampusEngine {
           this.writeAnchor(item.key, clampedX, y, true, 0, Math.round(bubbleMaxW), tailOffsetX);
           break;
         }
-        case "approval_seal":
-          // Dock beside the character's head/shoulder, strictly below the speech bubble (`headTop - 12`).
-          place(item.key, anchor?.headTop ?? null, 38, 34);
+        case "approval_seal": {
+          // Multi-sample lead visibility (head + upper torso) and full 36 px button fitting strictly
+          // inside the usable viewport (respecting right-hand drawer inset).
+          const headTop = anchor?.headTop ?? null;
+          const headScreen = headTop ? toScreen(headTop) : null;
+          if (!anchor || !headTop || !headScreen) {
+            this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
+            break;
+          }
+          const midScreen = toScreen({
+            x: (anchor.feet.x + headTop.x) / 2,
+            y: (anchor.feet.y + headTop.y) / 2,
+            z: (anchor.feet.z + headTop.z) / 2,
+          });
+          const finalPos = resolveApprovalSealAnchor({
+            headScreen,
+            midScreen,
+            viewport,
+            rightInsetPx: this.rightInsetPx,
+            isPointOccluded: (sx, sy) => this.isAnchorOccluded(sx, sy, ownerPlaneDepthSum, item.seatId),
+          });
+          if (finalPos) this.writeAnchor(item.key, finalPos.x, finalPos.y, true, 0);
+          else this.writeAnchor(item.key, HIDDEN_ANCHOR.x, HIDDEN_ANCHOR.y, false, 0);
           break;
+        }
         case "edge_arrow": {
-          const target = anchor ? worldToScreen(anchor.headTop.x, anchor.headTop.y, cam) : null;
+          const target = anchor ? toScreen(anchor.headTop) : null;
           const arrow = target ? computeOffscreenEdgeArrow(target, viewport, { insetRight: this.rightInsetPx }) : null;
           if (arrow) this.writeAnchor(item.key, arrow.x, arrow.y, true, arrow.angleRad);
           else this.writeAnchor(item.key, 0, 0, false, 0);
@@ -1448,26 +1867,55 @@ export class CampusEngine {
 
   private handleResize(): void {
     const host = this.host;
-    const app = this.app;
-    if (!host || !app) return;
+    const renderer = this.renderer;
+    if (!host || !renderer) return;
     const width = Math.max(1, Math.floor(host.clientWidth));
     const height = Math.max(1, Math.floor(host.clientHeight));
     this.hudObstacleCache = null;
-    app.renderer.resize(width, height);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(width, height);
     this.camera.setViewport(width, height);
-    this.layers?.lighting.setViewport(width, height);
     if (!this.sizedOnce && width > 1 && height > 1) {
       this.sizedOnce = true;
       this.camera.resetView(true);
     }
   }
 
+  /** Re-sync WebGL backing pixel ratio whenever the window moves between 1x/2x displays. */
+  private attachDprWatcher(): () => void {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return () => undefined;
+    let currentMql: MediaQueryList | null = null;
+    let active = true;
+    const onChange = (): void => {
+      if (!active || this.destroyed) return;
+      this.handleResize();
+      arm();
+    };
+    const arm = (): void => {
+      currentMql?.removeEventListener("change", onChange);
+      currentMql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      currentMql.addEventListener("change", onChange);
+    };
+    arm();
+    return () => {
+      active = false;
+      currentMql?.removeEventListener("change", onChange);
+      currentMql = null;
+    };
+  }
+
+  /** True when canvas-local CSS point `(sx, sy)` lies inside the live canvas viewport. */
+  private isLocalInsideViewport(sx: number, sy: number): boolean {
+    return sx >= 0 && sy >= 0 && sx <= this.camera.viewportWidth && sy <= this.camera.viewportHeight;
+  }
+
   // ── input ─────────────────────────────────────────────────────────────────
 
   private inputHandlers(): ConstructorParameters<typeof InputRouter>[2] {
     return {
+      isInteractive: () => this.status === "ready",
       hitTest: (sx, sy) => this.hitTestScreen(sx, sy),
-      isBuildPlacing: () => this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
+      isBuildPlacing: () => this.status === "ready" && this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
       reduceMotion: () => this.reduceMotion,
       onPointerDown: () => this.clearHoverState(),
       onHover: (sx, sy, hit) => this.handleHover(sx, sy, hit),
@@ -1476,10 +1924,12 @@ export class CampusEngine {
       onDragMove: (sx, sy, vx) => this.handleDragMove(sx, sy, vx),
       onDragEnd: (sx, sy, cancelled) => this.handleDragEnd(sx, sy, cancelled),
       onBuildMove: (sx, sy) => {
+        if (this.status !== "ready") return;
         this.lastPointer = { x: sx, y: sy };
         this.updateBuildPreview(sx, sy);
       },
       onBuildCommit: (sx, sy) => {
+        if (this.status !== "ready" || !this.isLocalInsideViewport(sx, sy)) return;
         this.updateBuildPreview(sx, sy);
         if (this.buildPreview?.valid) this.callbacks.onBuildPlace?.(this.buildPreview);
       },
@@ -1489,7 +1939,7 @@ export class CampusEngine {
   private handleHover(sx: number, sy: number, hit: CampusHitResult | null): void {
     this.lastPointer = sx < 0 ? null : { x: sx, y: sy };
     const signature = hit ? JSON.stringify(hit) : "";
-    const canvas = this.app?.canvas;
+    const canvas = this.renderer?.domElement;
     if (canvas) {
       const interactive = hit !== null && hit.kind !== "tile";
       canvas.style.cursor = this.build.enabled && this.activeDraft() ? "crosshair" : interactive ? "pointer" : "grab";
@@ -1546,6 +1996,7 @@ export class CampusEngine {
   }
 
   private handleClick(hit: CampusHitResult | null, sx: number, sy: number): void {
+    if (this.status !== "ready") return;
     const cb = this.callbacks;
     if (this.build.enabled) {
       const pickUp = hit?.kind === "object" ? hit.objectId : hit?.kind === "pod_rug" ? this.carpetObjectAt(hit.projectId, sx, sy) : null;
@@ -1586,8 +2037,7 @@ export class CampusEngine {
   private carpetObjectAt(projectId: ProjectId, sx: number, sy: number): ObjectId | null {
     const pack = this.pack;
     if (!pack) return null;
-    const world = this.camera.screenToWorld(sx, sy);
-    const g = worldToGrid(world.x, world.y, this.proj);
+    const g = this.camera.screenToGround(sx, sy);
     const carpet = this.index.objects.find(
       (o) => o.kind === "rug_pod" && o.projectId === projectId && boundsContainTile(rugBounds(o, pack.furniture), g.gx, g.gz),
     );
@@ -1596,7 +2046,7 @@ export class CampusEngine {
 
   private handleDragStart(hit: CampusHitResult, sx: number, sy: number): boolean {
     const layers = this.layers;
-    if (!layers) return false;
+    if (!layers || this.status !== "ready" || this.hasActiveDrag()) return false;
     if (this.build.enabled) {
       if (hit.kind !== "object") return false;
       const obj = this.index.objectsById.get(hit.objectId);
@@ -1610,25 +2060,40 @@ export class CampusEngine {
       return true;
     }
     if (hit.kind !== "seat") return false;
-    if (!layers.characters.beginSeatDrag(hit.seatId, this.dragWorldPoint({ x: sx, y: sy }))) return false;
+    // View-only campuses (e.g. Pocket preview without `onCharacterDrop`) keep touch/pointer drag as pan.
+    if (!this.characterDropEnabled) return false;
+    const local = { x: sx, y: sy };
+    if (!layers.characters.beginSeatDrag(hit.seatId, this.dragPointFor(local))) return false;
+    // Re-aim with this rig's own grab height so the scruff sits under the pointer.
+    layers.characters.moveDrag(this.dragPointFor(local), 0);
     this.clearHoverState();
     this.beginCharacterDrag({ kind: "campus", seatId: hit.seatId });
+    this.dragScreen = local;
+    this.updateDropPreview(sx, sy);
     return true;
   }
 
   private handleDragMove(sx: number, sy: number, vx: number): void {
+    if (this.status !== "ready") return;
     if (this.objectDragId) {
       this.updateBuildPreview(sx, sy);
       return;
     }
-    this.layers?.characters.moveDrag(this.dragWorldPoint({ x: sx, y: sy }), vx);
+    this.dragScreen = { x: sx, y: sy };
+    this.layers?.characters.moveDrag(this.dragPointFor(this.dragScreen), vx);
+    this.updateDropPreview(sx, sy);
   }
 
   private handleDragEnd(sx: number, sy: number, cancelled: boolean): void {
+    const inBounds = this.isLocalInsideViewport(sx, sy);
+    const effectiveCancel = cancelled || !inBounds || this.status !== "ready";
     if (this.objectDragId) {
       this.objectDragId = null;
+      if (!effectiveCancel) {
+        this.updateBuildPreview(sx, sy);
+      }
       const preview = this.buildPreview;
-      if (!cancelled && preview?.valid) this.callbacks.onBuildPlace?.(preview);
+      if (!effectiveCancel && preview?.valid) this.callbacks.onBuildPlace?.(preview);
       else this.callbacks.onBuildCancel?.();
       this.localDraft = null;
       this.layers?.furniture.setMovingObject(this.build.draft?.movingObjectId ?? null);
@@ -1636,18 +2101,30 @@ export class CampusEngine {
       return;
     }
     const source = this.dragSource;
-    const target = cancelled ? ({ kind: "none" } as const) : this.dropTargetAt(sx, sy);
-    this.layers?.characters.endDrag();
+    const layers = this.layers;
+    const draggedSeatId = source?.kind === "campus" ? source.seatId : source?.payload.seatId ?? null;
+    const dropCancelled = effectiveCancel || !this.characterDropEnabled;
+    if (!dropCancelled) {
+      // Re-aim from actual release coordinates + live camera so stale cached frames never commit.
+      layers?.characters.moveDrag(this.dragPointFor({ x: sx, y: sy }), 0);
+    }
+    const freshCompat = !dropCancelled
+      ? this.computeCompatibility(draggedSeatId ? this.index.seatsById.get(draggedSeatId) ?? null : null)
+      : null;
+    const target: CampusDropTarget = dropCancelled ? { kind: "none" } : this.dropTargetAt(sx, sy, freshCompat);
+    const held = layers?.characters.dragPoint ?? null;
+    const release: GridPoint = held ? { gx: held.x, gz: held.z } : this.camera.screenToGround(sx, sy);
+    layers?.characters.endDrag(this.landingFor(target, release, draggedSeatId), this.reduceMotion);
+    this.dragScreen = null;
     this.endCharacterDrag();
-    if (source) this.finishDrop(source, target);
+    if (!dropCancelled && source) this.finishDrop(source, target);
   }
 
   private attachHotkeys(): () => void {
     const onKey = (event: KeyboardEvent): void => {
-      if (!isCanvasHotkeyAllowed(event)) return;
+      if (this.status !== "ready" || !isCanvasHotkeyAllowed(event)) return;
       if (event.key === "Escape") {
-        if (this.externalDragCleanup) this.cancelExternalDrag();
-        else if (this.layers?.characters.isDragging || this.objectDragId) this.input?.cancel();
+        if (this.hasActiveDrag()) this.cancelAllDrags();
         else if (this.build.enabled && this.activeDraft()) {
           this.localDraft = null;
           this.callbacks.onBuildCancel?.();
@@ -1701,43 +2178,110 @@ export class CampusEngine {
     return map;
   }
 
-  private dropTargetAt(sx: number, sy: number): CampusDropTarget {
+  private dropTargetAt(
+    sx: number,
+    sy: number,
+    compatOverride?: ReadonlyMap<ObjectId, boolean> | null,
+  ): CampusDropTarget {
     const layers = this.layers;
-    if (!layers) return { kind: "none" };
-    const world = this.camera.screenToWorld(sx, sy);
-    const hit = layers.furniture.hitTestObject(world.x, world.y);
-    if (hit?.kind === "object" && this.dragCompat?.has(hit.objectId)) {
-      return { kind: "station", objectId: hit.objectId, compatible: this.dragCompat.get(hit.objectId) ?? false };
+    if (!layers || !this.isLocalInsideViewport(sx, sy)) return { kind: "none" };
+    const compat = compatOverride ?? this.dragCompat;
+    // A held character lands straight below itself (its contact shadow); HTML5 drags use the pointer's floor point.
+    const held = layers.characters.dragPoint;
+    const landing: GridPoint = held ? { gx: held.x, gz: held.z } : this.camera.screenToGround(sx, sy);
+    const pointed = layers.furniture.hitTestRay(this.camera.rayAt(sx, sy));
+    if (pointed?.kind === "object" && compat?.has(pointed.objectId)) {
+      return { kind: "station", objectId: pointed.objectId, compatible: compat.get(pointed.objectId) ?? false };
     }
-    const tile = worldToTile(world.x, world.y, this.proj);
-    return this.index.walkable.has(cellKey(tile.gx, tile.gz)) ? { kind: "floor", gx: tile.gx, gz: tile.gz } : { kind: "none" };
+    const gx = Math.floor(landing.gx);
+    const gz = Math.floor(landing.gz);
+    const below = layers.furniture.objectAtCell(gx, gz);
+    if (below !== null && compat?.has(below)) {
+      return { kind: "station", objectId: below, compatible: compat.get(below) ?? false };
+    }
+    // Landing right beside a seat (chairs and standing spots often sit outside the station footprint).
+    const nearSeat = compat ? layers.furniture.nearestSeatWithin(landing, DROP_SEAT_SNAP_TILES, compat) : null;
+    if (nearSeat !== null) {
+      return { kind: "station", objectId: nearSeat, compatible: compat?.get(nearSeat) ?? false };
+    }
+    const pack = this.pack;
+    const blocked = pack ? this.furnitureOccupancy(pack.furniture, null) : null;
+    const cellOccupied = blocked?.has(cellKey(gx, gz)) ?? false;
+    return this.index.walkable.has(cellKey(gx, gz)) && !cellOccupied ? { kind: "floor", gx, gz } : { kind: "none" };
+  }
+
+  /** Ring under the held character previewing where (and how) it will land. */
+  private updateDropPreview(sx: number, sy: number): void {
+    const layers = this.layers;
+    const held = layers?.characters.dragPoint;
+    if (!layers || !held) return;
+    const target = this.dropTargetAt(sx, sy);
+    const shadow = { gx: held.x, gz: held.z };
+    let marker: DropMarker;
+    if (target.kind === "station" && target.compatible) {
+      const seat = layers.furniture.getSeatAnchor(target.objectId);
+      marker = { point: seat?.point ?? shadow, tone: "seat" };
+    } else if (target.kind === "floor") {
+      marker = { point: shadow, tone: "floor" };
+    } else {
+      marker = { point: shadow, tone: "invalid" };
+    }
+    layers.characters.setDropMarker(marker);
+  }
+
+  /** Where a released campus character touches down and whether it lands directly or walks there. */
+  private landingFor(target: CampusDropTarget, release: GridPoint, seatId: SeatId | null): DragLanding {
+    const pack = this.pack;
+    const blocked = pack ? this.furnitureOccupancy(pack.furniture, null) : new Map<string, ObjectId>();
+    const isFree = (gx: number, gz: number): boolean => this.index.walkable.has(cellKey(gx, gz)) && !blocked.has(cellKey(gx, gz));
+    return planDragLanding(target, release, {
+      seatOf: (objectId) => this.layers?.furniture.getSeatAnchor(objectId) ?? null,
+      freeFloor: (point) => nearestFreeFloorPoint(point, this.index.tiles, isFree, this.index.bounds),
+      walkOnDrop: this.walkOnDrop,
+      currentHomePoint: seatId ? this.layers?.characters.getSeatHomePoint(seatId) ?? null : null,
+    });
+  }
+
+  /** Dock / HTML5 drops use the exact same unified landing planner as campus pointer drags. */
+  private applyDropHome(seatId: SeatId, target: CampusDropTarget, release: GridPoint): void {
+    const layers = this.layers;
+    if (!layers || !this.characterDropEnabled) return;
+    const landing = this.landingFor(target, release, seatId);
+    if (!landing.home) return;
+    if (landing.mode === "walk") {
+      layers.characters.setPendingHome(seatId, landing.home.home, landing.home.kind, "walk");
+    } else {
+      layers.characters.placeSeatDirect(seatId, landing.home.home, landing.home.kind);
+    }
   }
 
   private finishDrop(source: CharacterDragSource, target: CampusDropTarget): void {
-    const layers = this.layers;
-    const seatId = source.kind === "campus" ? source.seatId : source.payload.seatId;
-    if (layers && seatId) {
-      if (target.kind === "station" && target.compatible) {
-        const placement = layers.furniture.getSeatAnchor(target.objectId);
-        if (placement) layers.characters.setPendingHome(seatId, { point: placement.point, placement, objectId: target.objectId }, "station");
-      } else if (target.kind === "floor") {
-        layers.characters.setPendingHome(seatId, { point: { gx: target.gx + 0.5, gz: target.gz + 0.5 }, placement: null, objectId: null }, "floor");
-      }
-    }
     this.callbacks.onCharacterDrop?.({ source, target });
   }
 
-  private dragWorldPoint(local: Vec2): Vec2 {
-    return this.camera.screenToWorld(local.x, local.y + DRAG_HANG_OFFSET_PX);
+  /**
+   * Feet position (world) for a held character so its grab point stays under the pointer: the
+   * pointer ray meets the grab height above `DRAG_LIFT_UNITS`, and the feet hang straight below it.
+   */
+  private dragPointFor(local: Vec2): Vec3 {
+    const hang = this.layers?.characters.dragHangHeight || DEFAULT_DRAG_HANG_UNITS;
+    const grabY = DRAG_LIFT_UNITS + hang;
+    const g = this.camera.screenToGround(local.x, local.y, grabY);
+    const b = this.index.bounds;
+    return {
+      x: clamp(g.gx, b.minGx - 1, b.maxGx + 1),
+      y: DRAG_LIFT_UNITS,
+      z: clamp(g.gz, b.minGz - 1, b.maxGz + 1),
+    };
   }
 
   private clientToLocal(clientX: number, clientY: number): Vec2 {
-    const rect = this.app?.canvas.getBoundingClientRect();
+    const rect = this.renderer?.domElement.getBoundingClientRect();
     return rect ? { x: clientX - rect.left, y: clientY - rect.top } : { x: clientX, y: clientY };
   }
 
   private isInsideCanvas(clientX: number, clientY: number): boolean {
-    const rect = this.app?.canvas.getBoundingClientRect();
+    const rect = this.renderer?.domElement.getBoundingClientRect();
     return !!rect && clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
   }
 
@@ -1761,8 +2305,8 @@ export class CampusEngine {
       this.setBuildPreview(null);
       return;
     }
-    const world = this.camera.screenToWorld(sx, sy);
-    const tile = worldToTile(world.x, world.y, this.proj);
+    const ground = this.camera.screenToGround(sx, sy);
+    const tile = { gx: Math.floor(ground.gx), gz: Math.floor(ground.gz) };
     const item = resolveItemSpec(pack.furniture, draft.stationKind, draft.assetId);
     const moving = draft.movingObjectId ? this.index.objectsById.get(draft.movingObjectId) : undefined;
     const draftMetadata: Record<string, unknown> =
@@ -1832,31 +2376,36 @@ export class CampusEngine {
   private setStatus(status: RendererStatus): void {
     if (status === this.status) return;
     this.status = status;
+    if (status !== "ready") {
+      this.camera.clearHeldKeys();
+      this.cancelAllDrags();
+    }
     this.callbacks.onRendererStatusChange?.(status);
   }
 
-  /** Single entry point to `"ready"`: ensures the ticker is running and overlays are positioned (P1 #6). */
+  /** Single entry point to `"ready"`: the frame loop resumes rendering and overlays are positioned (P1 #6). */
   private enterReadyState(): void {
-    const app = this.app;
-    if (this.destroyed || this.contextLost || !app || !this.layers) return;
-    if (!app.ticker.started) app.ticker.start();
+    if (this.destroyed || this.contextLost || !this.renderer || !this.layers) return;
+    this.lastFrameMs = null;
     this.setStatus("ready");
+    this.updateWorldMatrices(this.layers);
     this.pushOverlayFrame();
   }
 
   private attachContextHandlers(canvas: HTMLCanvasElement): () => void {
     const onLost = (event: Event): void => {
       event.preventDefault();
+      if (this.destroyed) return;
       this.contextGen += 1;
       this.contextLost = true;
       this.needsContextRestore = true;
       this.clearHoverState();
       this.input?.cancel();
       this.cancelExternalDrag();
-      this.app?.ticker.stop();
       this.setStatus("context_lost");
     };
     const onRestored = (): void => {
+      if (this.destroyed) return;
       void this.restoreAfterContextLoss(this.contextGen);
     };
     canvas.addEventListener("webglcontextlost", onLost);
@@ -1868,34 +2417,22 @@ export class CampusEngine {
   }
 
   /**
-   * Rebuild after `webglcontextrestored` for loss generation `gen`. If the context is lost again (or
-   * the engine destroyed) while textures reload, this stale restore neither publishes sources nor
-   * restarts the ticker; the newer restore owns recovery.
+   * Resume after `webglcontextrestored` for loss generation `gen`. Three.js re-initialises its GL
+   * state on that event and lazily re-uploads every geometry and texture (their images stay CPU-side)
+   * on the next render; a stale restore (newer loss, or engine destroyed) publishes nothing.
    */
   private async restoreAfterContextLoss(gen: number): Promise<void> {
     if (this.destroyed || gen !== this.contextGen) return;
-    const isCurrent = (): boolean => !this.destroyed && gen === this.contextGen;
     this.setStatus("restoring");
     // Still loading: keep `needsContextRestore = true` so `mount()` finishes recovery once layers exist.
     if (!this.layers) {
       this.contextLost = false;
       return;
     }
-    try {
-      await this.loader.reloadAllAfterContextRestore(isCurrent);
-    } catch (error) {
-      if (isLoaderDestroyedError(error) || !isCurrent()) return;
-      console.warn("[campus] texture restore failed; continuing with available sources", error);
-    }
-    if (!isCurrent()) return;
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    if (this.destroyed || gen !== this.contextGen) return;
     this.contextLost = false;
     this.needsContextRestore = false;
-    const layers = this.layers;
-    if (!layers) return;
-    layers.tileMap.rebuildGraphics();
-    layers.furniture.rebuildGraphics();
-    layers.characters.rebuildGraphics();
-    layers.lighting.rebuildGraphics();
     this.applyScene();
     this.enterReadyState();
   }

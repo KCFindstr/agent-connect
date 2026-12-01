@@ -1,33 +1,64 @@
-/** Lighting mood cards, Reduce Motion, language, and the Web-Audio chimes (mute, volume, test). */
+/**
+ * Guild theme & scene switcher, lighting mood cards, Reduce Motion, language, the Web-Audio chimes
+ * (mute, volume, test) and, in dev builds only, the campus developer toggles.
+ */
 import type { LucideIcon } from "lucide-react";
-import { Bell, Coffee, Flame, Languages, Palette, Sun, Volume2, VolumeX } from "lucide-react";
-import type { CSSProperties, ReactElement } from "react";
-import { useId, useMemo, useState } from "react";
+import { Bell, Building2, Castle, Coffee, Cpu, Flame, FlaskConical, Languages, Layers, Palette, Sun, Volume2, VolumeX } from "lucide-react";
+import type { CSSProperties, KeyboardEvent, ReactElement } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 
 import { MAX_HOVER_TIP_DELAY_MS } from "../../campus/hoverTiming";
 import { useReducedMotion } from "../../hooks";
 import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import { configureChimes, getChimeConfig, playChime } from "../../services";
 import { selectLocale, useGuildStore, useUiStore } from "../../stores";
-import type { LightingMood } from "../../ui";
-import { GuildButton, GuildSelect, GuildSlider, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
+import type { GuildTheme, LightingMood } from "../../ui";
+import { GUILD_THEMES, GuildButton, GuildSelect, GuildSlider, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { SettingsSection } from "./SettingsSection";
 
-const MOOD_PREVIEW: Readonly<Record<LightingMood, { bg: CSSProperties; icon: LucideIcon; badgeClass: string }>> = {
+interface ThemePreviewSpec {
+  bg: CSSProperties;
+  icon: LucideIcon;
+  badgeStyle: CSSProperties;
+  swatches: readonly [string, string, string];
+}
+
+const THEME_PREVIEW: Readonly<Record<GuildTheme, ThemePreviewSpec>> = {
+  modern: {
+    bg: { background: "linear-gradient(150deg, #ffffff 0%, #eaf2ff 55%, #cfe2ff 100%)" },
+    icon: Building2,
+    badgeStyle: { background: "#1e2e49", color: "#60b8ff", border: "1.5px solid #2388ff" },
+    swatches: ["#ffffff", "#2388ff", "#243249"],
+  },
+  fantasy: {
+    bg: { background: "linear-gradient(150deg, #fff9ee 0%, #f5e6c8 55%, #e2b76b 100%)" },
+    icon: Castle,
+    badgeStyle: { background: "#fff9ee", color: "#8b5e3c", border: "1.5px solid #c99342" },
+    swatches: ["#fff4de", "#c99342", "#8b5e3c"],
+  },
+  cyberpunk: {
+    bg: { background: "linear-gradient(150deg, #0b0f20 0%, #161d3a 58%, #28143e 100%)" },
+    icon: Cpu,
+    badgeStyle: { background: "#0e152e", color: "#5cf2ff", border: "1.5px solid #00d8f5", boxShadow: "0 0 12px rgba(0, 216, 245, 0.35)" },
+    swatches: ["#0b0f20", "#00d8f5", "#ff2a85"],
+  },
+};
+
+const MOOD_PREVIEW: Readonly<Record<LightingMood, { bg: CSSProperties; icon: LucideIcon; badgeStyle: CSSProperties }>> = {
   morning: {
-    bg: { background: "linear-gradient(160deg, var(--color-sky-hi), var(--color-parchment-elevated) 70%)" },
+    bg: { background: "linear-gradient(160deg, #7ec4fa 0%, #eaf5ff 75%)" },
     icon: Sun,
-    badgeClass: "bg-parchment-elevated/80 text-amber-deep ring-1 ring-gold/60",
+    badgeStyle: { background: "rgba(255, 255, 255, 0.88)", color: "#b86b04", border: "1.5px solid rgba(201, 147, 66, 0.55)" },
   },
   afternoon: {
-    bg: { background: "linear-gradient(160deg, var(--color-amber-hi), var(--color-gold) 75%)" },
+    bg: { background: "linear-gradient(160deg, #ffd066 0%, #d4963f 78%)" },
     icon: Coffee,
-    badgeClass: "bg-parchment-elevated/80 text-oak-deep ring-1 ring-oak/40",
+    badgeStyle: { background: "rgba(255, 249, 238, 0.9)", color: "#6b4428", border: "1.5px solid rgba(139, 94, 60, 0.45)" },
   },
   "lantern-evening": {
-    bg: { background: "linear-gradient(160deg, var(--color-dusk), var(--color-lavender-deep) 80%)" },
+    bg: { background: "linear-gradient(160deg, #1b1730 0%, #5842a8 82%)" },
     icon: Flame,
-    badgeClass: "bg-oak-deep/55 text-amber-hi ring-1 ring-amber-hi/50",
+    badgeStyle: { background: "rgba(24, 18, 42, 0.72)", color: "#ffd066", border: "1.5px solid rgba(255, 208, 102, 0.55)" },
   },
 };
 
@@ -35,14 +66,18 @@ export function AppearanceAudioTab(): ReactElement {
   const { t, locale } = useI18n();
   const hoverDelayDescId = useId();
   const reducedMotion = useReducedMotion();
+  const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceOverride = useUiStore((state) => state.reduceMotionOverride);
   const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
+  const setGuildTheme = useUiStore((state) => state.setGuildTheme);
   const setLightingMood = useUiStore((state) => state.setLightingMood);
   const setReduceMotionOverride = useUiStore((state) => state.setReduceMotionOverride);
   const setHoverTipDelayMs = useUiStore((state) => state.setHoverTipDelayMs);
   const updateSettings = useGuildStore((state) => state.updateSettings);
   const [chimes, setChimes] = useState(getChimeConfig);
+  const themeRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const moodRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const localeOptions = useMemo(
     () =>
       LOCALE_REGISTRY.map((descriptor) => ({
@@ -61,28 +96,117 @@ export function AppearanceAudioTab(): ReactElement {
 
   const changeChimes = (patch: Parameters<typeof configureChimes>[0]): void => setChimes(configureChimes(patch));
 
+  const onThemeKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % GUILD_THEMES.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (index - 1 + GUILD_THEMES.length) % GUILD_THEMES.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = GUILD_THEMES.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTheme = GUILD_THEMES[nextIndex];
+    if (!nextTheme) return;
+    setGuildTheme(nextTheme);
+    themeRefs.current[nextIndex]?.focus();
+  };
+
+  const onMoodKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % LIGHTING_MOODS.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (index - 1 + LIGHTING_MOODS.length) % LIGHTING_MOODS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = LIGHTING_MOODS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextMood = LIGHTING_MOODS[nextIndex];
+    if (!nextMood) return;
+    setLightingMood(nextMood);
+    moodRefs.current[nextIndex]?.focus();
+  };
+
   return (
     <div className="flex flex-col gap-3">
+      <SettingsSection title={t("settings.theme")} description={t("settings.theme.description")} icon={<Layers size={16} />}>
+        <div role="radiogroup" aria-label={t("settings.theme")} className="grid gap-2 sm:grid-cols-3">
+          {GUILD_THEMES.map((theme, index) => {
+            const selected = theme === guildTheme;
+            const preview = THEME_PREVIEW[theme];
+            const ThemeIcon = preview.icon;
+            return (
+              <button
+                key={theme}
+                ref={(el) => {
+                  themeRefs.current[index] = el;
+                }}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => setGuildTheme(theme)}
+                onKeyDown={(event) => onThemeKeyDown(event, index)}
+                className={cx(
+                  "flex flex-col overflow-hidden rounded-2xl border-[3px] bg-parchment-elevated text-left transition-transform",
+                  selected ? "scale-[1.02] border-sky shadow-md" : "border-gold/40 hover:-translate-y-0.5",
+                )}
+              >
+                <span aria-hidden="true" className="relative grid h-16 place-items-center" style={preview.bg}>
+                  <span className="grid size-10 place-items-center rounded-full shadow-sm" style={preview.badgeStyle}>
+                    <ThemeIcon size={20} strokeWidth={2.3} />
+                  </span>
+                  <span className="absolute right-2 bottom-1.5 flex items-center gap-1">
+                    {preview.swatches.map((hex) => (
+                      <span
+                        key={hex}
+                        className="size-2.5 rounded-full border border-white/70 shadow-xs"
+                        style={{ backgroundColor: hex }}
+                      />
+                    ))}
+                  </span>
+                </span>
+                <span className="flex flex-col gap-0.5 px-2.5 py-2">
+                  <span className="pcr-display text-[13.5px] text-ink">{t(`settings.theme.${theme}`)}</span>
+                  <span className="text-[11.5px] leading-snug text-ink-muted">{t(`settings.theme.${theme}.description`)}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </SettingsSection>
       <SettingsSection title={t("settings.lightingMood")} description={t("settings.lightingMood.description")} icon={<Palette size={16} />}>
         <div role="radiogroup" aria-label={t("settings.lightingMood")} className="grid gap-2 sm:grid-cols-3">
-          {LIGHTING_MOODS.map((mood) => {
+          {LIGHTING_MOODS.map((mood, index) => {
             const selected = mood === lightingMood;
             const preview = MOOD_PREVIEW[mood];
             const MoodIcon = preview.icon;
             return (
               <button
                 key={mood}
+                ref={(el) => {
+                  moodRefs.current[index] = el;
+                }}
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                tabIndex={selected ? 0 : -1}
                 onClick={() => setLightingMood(mood)}
+                onKeyDown={(event) => onMoodKeyDown(event, index)}
                 className={cx(
                   "flex flex-col overflow-hidden rounded-2xl border-[3px] bg-parchment-elevated text-left transition-transform",
                   selected ? "scale-[1.02] border-sky shadow-md" : "border-gold/40 hover:-translate-y-0.5",
                 )}
               >
                 <span aria-hidden="true" className="grid h-16 place-items-center" style={preview.bg}>
-                  <span className={cx("grid size-10 place-items-center rounded-full shadow-sm", preview.badgeClass)}>
+                  <span className="grid size-10 place-items-center rounded-full shadow-sm" style={preview.badgeStyle}>
                     <MoodIcon size={20} strokeWidth={2.3} />
                   </span>
                 </span>
@@ -163,6 +287,25 @@ export function AppearanceAudioTab(): ReactElement {
           {t("settings.audio.test")}
         </GuildButton>
       </SettingsSection>
+      {import.meta.env.DEV ? <DeveloperSection /> : null}
     </div>
+  );
+}
+
+/** Dev-build-only campus switches (compiled out of production bundles via `import.meta.env.DEV`). */
+function DeveloperSection(): ReactElement {
+  const { t } = useI18n();
+  const devWalkOnDrop = useUiStore((state) => state.devWalkOnDrop);
+  const setDevWalkOnDrop = useUiStore((state) => state.setDevWalkOnDrop);
+  return (
+    <SettingsSection title={t("settings.section.developer")} description={t("settings.dev.badge")} icon={<FlaskConical size={16} />}>
+      <GuildToggle
+        tone="lavender"
+        checked={devWalkOnDrop}
+        onChange={setDevWalkOnDrop}
+        label={t("settings.dev.walkOnDrop")}
+        description={t("settings.dev.walkOnDrop.description")}
+      />
+    </SettingsSection>
   );
 }

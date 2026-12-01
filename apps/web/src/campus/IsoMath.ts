@@ -147,8 +147,8 @@ const SECONDARY_SPAN = 2 ** 21;
 
 /**
  * Strict deterministic painter key `(gx + gz [+ depthBias], gz, layerOrder)` packed into one
- * safe integer (usable directly as a Pixi `zIndex`). Supports grid coords in `[-512, 512)` with
- * 1/64-tile precision and 16 layer orders.
+ * safe integer (a stable 2:1 sort key; the 3D campus itself sorts by the GPU depth buffer). Supports
+ * grid coords in `[-512, 512)` with 1/64-tile precision and 16 layer orders.
  */
 export function depthKey(gx: number, gz: number, layerOrder: number, depthBias = 0): number {
   const clampGrid = (v: number): number => Math.min(DEPTH_GRID_OFFSET - 1, Math.max(-DEPTH_GRID_OFFSET, v));

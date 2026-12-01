@@ -338,14 +338,16 @@
   }
 
   /* Prominent hazard treatment for the `full_control` approval mode. */
+  .pcr-badge.pcr-chip-hazard,
   .pcr-chip-hazard {
     background-image: repeating-linear-gradient(
       135deg,
       color-mix(in srgb, var(--color-rose) 16%, var(--color-parchment-elevated)) 0 6px,
       color-mix(in srgb, var(--color-amber) 22%, var(--color-parchment-elevated)) 6px 12px
     );
-    border-color: var(--color-rose-deep);
-    color: var(--color-rose-deep);
+    border-color: #7e1133;
+    color: #7e1133;
+    text-shadow: none;
     box-shadow: 0 0 0 2px rgb(245 166 35 / 0.4);
     animation: pcr-hazard-glow 2.4s ease-in-out infinite;
   }

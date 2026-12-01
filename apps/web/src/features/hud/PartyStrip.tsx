@@ -3,8 +3,8 @@
  * camera and opens the Inspector; dragging past a small threshold hands off to the campus engine.
  */
 import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
-import type { PointerEvent, ReactElement, RefObject } from "react";
-import { useRef } from "react";
+import type { KeyboardEvent, PointerEvent, ReactElement, RefObject } from "react";
+import { useEffect, useRef } from "react";
 
 import type { CampusCanvasHandle } from "../../campus";
 import { useViewport } from "../../hooks";
@@ -29,8 +29,31 @@ function PartyMember({ seat, runtime, canvasRef }: PartyMemberProps): ReactEleme
   const inspectorWidth = useUiStore((state) => state.inspectorWidthPx);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const selectedChildId = useUiStore((state) => state.selectedChildId);
-  const press = useRef<{ x: number; y: number; dragging: boolean } | null>(null);
+  const press = useRef<{ pointerId: number; x: number; y: number; sessionId: number } | null>(null);
+  const suppressClick = useRef(false);
+  const suppressClickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragSession = useRef(0);
   const inset = isDesktop ? inspectorWidth : 0;
+
+  const clearSuppressTimer = (): void => {
+    if (suppressClickTimer.current !== null) {
+      clearTimeout(suppressClickTimer.current);
+      suppressClickTimer.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const onBlur = (): void => {
+      press.current = null;
+      suppressClick.current = false;
+      clearSuppressTimer();
+    };
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      clearSuppressTimer();
+    };
+  }, []);
 
   const inspect = (childId: string | null): void => {
     canvasRef.current?.focusSeat(seat.seatId, inset);
@@ -38,23 +61,63 @@ function PartyMember({ seat, runtime, canvasRef }: PartyMemberProps): ReactEleme
   };
 
   const onPointerDown = (event: PointerEvent<HTMLButtonElement>): void => {
-    press.current = { x: event.clientX, y: event.clientY, dragging: false };
+    if (event.button !== 0 || press.current !== null) return;
+    suppressClick.current = false;
+    clearSuppressTimer();
+    const sessionId = ++dragSession.current;
+    press.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, sessionId };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const onPointerMove = (event: PointerEvent<HTMLButtonElement>): void => {
     const start = press.current;
-    if (!start || start.dragging || (event.buttons & 1) === 0) return;
+    if (!start || start.pointerId !== event.pointerId) return;
+    if (event.pointerType === "mouse" && (event.buttons & 1) === 0) {
+      press.current = null;
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+      return;
+    }
     if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < DRAG_THRESHOLD_PX) return;
-    start.dragging = true;
+    const { sessionId } = start;
+    press.current = null;
+    suppressClick.current = true;
+    clearSuppressTimer();
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
     canvasRef.current?.startExternalDrag(
       { seatId: seat.seatId, presetId: seat.presetId, family: seat.canonicalModelFamily, displayName: seat.displayName },
       event.clientX,
       event.clientY,
+      event.pointerId,
+      () => {
+        if (dragSession.current !== sessionId) return;
+        press.current = null;
+        clearSuppressTimer();
+        // Reset after the current pointerup/click turn so Enter/Space keyboard activation is never swallowed.
+        suppressClickTimer.current = setTimeout(() => {
+          suppressClickTimer.current = null;
+          suppressClick.current = false;
+        }, 0);
+      },
     );
   };
+  const clearPress = (event: PointerEvent<HTMLButtonElement>): void => {
+    if (press.current?.pointerId === event.pointerId) {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+      press.current = null;
+    }
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
+    if (event.key === "Enter" || event.key === " ") {
+      suppressClick.current = false;
+      clearSuppressTimer();
+    }
+  };
   const onClick = (): void => {
-    const wasDrag = press.current?.dragging ?? false;
-    press.current = null;
-    if (!wasDrag) inspect(null);
+    if (suppressClick.current) {
+      suppressClick.current = false;
+      clearSuppressTimer();
+      return;
+    }
+    inspect(null);
   };
 
   const animation = seat.userPaused ? "idle_sleeping" : (runtime?.derivedAnimation ?? null);
@@ -68,6 +131,10 @@ function PartyMember({ seat, runtime, canvasRef }: PartyMemberProps): ReactEleme
           aria-pressed={selectedSeatId === seat.seatId && selectedChildId === null}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
+          onPointerUp={clearPress}
+          onPointerCancel={clearPress}
+          onLostPointerCapture={clearPress}
+          onKeyDown={onKeyDown}
           onClick={onClick}
           className={cx("touch-none rounded-full transition-transform hover:-translate-y-1", selectedSeatId === seat.seatId && "-translate-y-1")}
         >

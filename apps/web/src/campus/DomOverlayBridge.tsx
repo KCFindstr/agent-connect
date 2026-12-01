@@ -1,5 +1,5 @@
 /**
- * Crisp DOM overlay synced to the Pixi camera at 60 fps.
+ * Crisp DOM overlay synced to the 3D campus camera at 60 fps.
  *
  * React renders only when the overlay *item list* changes (`useSyncExternalStore` over the
  * `OverlayChannel`). Per-frame anchors bypass React: the channel's frame sink writes
@@ -41,6 +41,8 @@ export interface DomOverlayActions {
 
 export interface DomOverlayBridgeProps extends DomOverlayActions {
   channel: OverlayChannel;
+  /** True while the WebGL renderer is booting, failed, or recovering from context loss. */
+  disabled?: boolean;
   className?: string;
 }
 
@@ -81,11 +83,21 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
   }
 }
 
-export function DomOverlayBridge({ channel, className, ...actions }: DomOverlayBridgeProps): ReactElement {
+export function DomOverlayBridge({ channel, disabled = false, className, ...actions }: DomOverlayBridgeProps): ReactElement {
   const items = useSyncExternalStore(channel.subscribe, channel.getItems, channel.getItems);
+  const rootRef = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLDivElement>());
   const applied = useRef(new Map<string, string>());
   const refCallbacks = useRef(new Map<string, (el: HTMLDivElement | null) => void>());
+
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    root.inert = disabled;
+    if (disabled && document.activeElement instanceof HTMLElement && root.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+  }, [disabled]);
 
   const refFor = useCallback((key: string) => {
     let callback = refCallbacks.current.get(key);
@@ -120,9 +132,15 @@ export function DomOverlayBridge({ channel, className, ...actions }: DomOverlayB
         else el.style.removeProperty("--overlay-max-w");
         if (!visible || !anchor) {
           el.style.visibility = "hidden";
+          el.style.pointerEvents = "none";
+          el.setAttribute("aria-hidden", "true");
+          el.inert = true;
           continue;
         }
         el.style.visibility = "visible";
+        el.style.pointerEvents = "";
+        el.removeAttribute("aria-hidden");
+        el.inert = false;
         el.style.transform = `translate3d(${anchor.x}px, ${anchor.y}px, 0)`;
         el.style.setProperty("--arrow-angle", `${anchor.angleRad}rad`);
         if (anchor.tailOffsetX !== 0) el.style.setProperty("--bubble-tail-x", `${anchor.tailOffsetX}px`);
@@ -182,7 +200,11 @@ export function DomOverlayBridge({ channel, className, ...actions }: DomOverlayB
   ]);
 
   return (
-    <div className={cx("pointer-events-none absolute inset-0 overflow-hidden", className)}>
+    <div
+      ref={rootRef}
+      aria-hidden={disabled || undefined}
+      className={cx("pointer-events-none absolute inset-0 overflow-hidden", className)}
+    >
       {items.map((item) => (
         <div
           key={item.key}

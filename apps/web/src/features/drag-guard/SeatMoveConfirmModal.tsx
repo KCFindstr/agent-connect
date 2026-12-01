@@ -46,27 +46,49 @@ export function SeatMoveConfirmModal(): ReactElement {
   const { t } = useI18n();
   const request = useUiStore((state) => state.seatMoveRequest);
   const requestSeatMove = useUiStore((state) => state.requestSeatMove);
+  const cancelSeatMove = useUiStore((state) => state.cancelSeatMove);
   const snapshot = useGuildStore((state) => state.snapshot);
   const relocateSeat = useGuildStore((state) => state.relocateSeat);
   const [busy, setBusy] = useState<SeatRelocationStrategy | null>(null);
   const seat = findSeat(snapshot, request?.seatId ?? null);
   const fromPod = findPod(snapshot, seat?.projectId ?? null);
   const toPod = findPod(snapshot, request?.targetProjectId ?? null);
+  const targetStation = snapshot?.objects.find((candidate) => candidate.id === request?.targetObjectId) ?? null;
+  const targetWrongPod = Boolean(request && targetStation && targetStation.projectId !== request.targetProjectId);
+  const targetOccupant =
+    request && seat
+      ? snapshot?.seats.find(
+          (candidate) =>
+            candidate.seatObjectId === request.targetObjectId &&
+            candidate.seatId !== seat.seatId &&
+            candidate.lifecycleState !== "retired",
+        ) ?? null
+      : null;
+  const targetUnavailable = !targetStation || targetWrongPod || targetOccupant !== null;
   const runtime = findRuntime(snapshot, seat?.seatId ?? null);
   const active = seat ? isSeatActive(seat, runtime) : false;
   const familyTaken =
     seat && toPod && !toPod.allowMultipleSeatsPerFamily
       ? seatsInPod(snapshot, toPod.id).some((candidate) => candidate.canonicalModelFamily === seat.canonicalModelFamily)
       : false;
-  const close = (): void => requestSeatMove(null);
+  const close = (): void => {
+    if (busy !== null) return;
+    cancelSeatMove();
+  };
 
   const choose = async (strategy: SeatRelocationStrategy): Promise<void> => {
-    if (!request) return;
+    if (!request || busy !== null || targetUnavailable) return;
+    const origin = request;
     setBusy(strategy);
-    const ok = await relocateSeat({ seatId: request.seatId, targetProjectId: request.targetProjectId, targetObjectId: request.targetObjectId, strategy });
+    const ok = await relocateSeat({ seatId: origin.seatId, targetProjectId: origin.targetProjectId, targetObjectId: origin.targetObjectId, strategy });
     setBusy(null);
-    if (ok) close();
+    // Only dismiss if this exact request is still active (never race a newer confirmation dialog).
+    if (ok && useUiStore.getState().seatMoveRequest === origin) {
+      requestSeatMove(null);
+    }
   };
+
+  const targetNote = targetOccupant ? t("dragGuard.occupied", { name: targetOccupant.displayName }) : null;
 
   return (
     <GuildModal open={request !== null} onClose={close} size="md" title={t("dragGuard.title")} subtitle={t("dragGuard.subtitle")} tone="sky">
@@ -90,6 +112,8 @@ export function SeatMoveConfirmModal(): ReactElement {
             icon={GitFork}
             title={t("dragGuard.fork.title")}
             description={t("dragGuard.fork.description", { from: fromPod.name, to: toPod.name })}
+            note={targetNote}
+            disabled={targetUnavailable}
             busy={busy !== null}
             onChoose={() => void choose("summary_fork")}
           />
@@ -97,12 +121,12 @@ export function SeatMoveConfirmModal(): ReactElement {
             icon={UserPlus}
             title={t("dragGuard.summon.title")}
             description={t("dragGuard.summon.description", { name: seat.displayName, from: fromPod.name, to: toPod.name })}
-            note={familyTaken ? t("dragGuard.summon.familyTaken", { pod: toPod.name }) : null}
-            disabled={familyTaken}
+            note={targetNote ?? (familyTaken ? t("dragGuard.summon.familyTaken", { pod: toPod.name }) : null)}
+            disabled={familyTaken || targetUnavailable}
             busy={busy !== null}
             onChoose={() => void choose("summon_new")}
           />
-          <GuildButton variant="ghost" onClick={close} className="self-end">
+          <GuildButton variant="ghost" disabled={busy !== null} onClick={close} className="self-end">
             {t("common.cancel")}
           </GuildButton>
         </div>

@@ -6,20 +6,30 @@
 import type { StationKind } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
+import type { GuildTheme } from "../../ui";
 import { packAssetUrl } from "../../ui";
 
 export interface BuildCatalogItem {
   /** `furniture.json` item (or tile) id. */
   assetId: string;
   stationKind: StationKind;
-  thumbnail: string;
+  /** Pack-relative path (e.g. `furniture/desk_front.webp`), resolved per active theme. */
+  packPath: string;
   labelKey: TranslationKey;
   /** Guild Coins required before the item unlocks (0 = always available). */
   unlockCoins: number;
 }
 
 function entry(assetId: string, stationKind: StationKind, packPath: string, labelKey: TranslationKey, unlockCoins = 0): BuildCatalogItem {
-  return { assetId, stationKind, thumbnail: packAssetUrl(packPath), labelKey, unlockCoins };
+  return { assetId, stationKind, packPath, labelKey, unlockCoins };
+}
+
+export function catalogThumbnailUrl(item: BuildCatalogItem, theme: GuildTheme): string {
+  return packAssetUrl(item.packPath, theme);
+}
+
+export function catalogFallbackThumbnailUrl(item: BuildCatalogItem): string {
+  return packAssetUrl(item.packPath, "fantasy");
 }
 
 const furniture = (file: string): string => `furniture/${file}.webp`;

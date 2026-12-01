@@ -66,7 +66,7 @@ export const useLocaleStore = create<LocaleStoreState>()((set) => {
   };
 });
 
-/** Non-React accessor bound to the current locale (stores, Pixi scenes, toasts). */
+/** Non-React accessor bound to the current locale (stores, the 3D campus engine, toasts). */
 export const translateCurrent: TranslateFn = (key, params) =>
   translate(useLocaleStore.getState().locale, key, params);
 

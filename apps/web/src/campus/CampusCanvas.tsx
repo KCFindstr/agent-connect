@@ -1,7 +1,7 @@
 /**
- * Thin React bridge for the campus: mounts `CampusEngine` into a div, forwards props as imperative
- * calls, exposes `CampusCanvasHandle`, hosts the DOM overlay and handles HTML5 dock drops.
- * No Pixi object ever enters React state.
+ * Thin React bridge for the 3D campus: mounts `CampusEngine` (Three.js) into a div, forwards props as
+ * imperative calls, exposes `CampusCanvasHandle`, hosts the DOM overlay and handles HTML5 dock drops.
+ * No Three.js object ever enters React state.
  */
 import type { SeatId } from "@acr/shared-types";
 import {
@@ -17,7 +17,7 @@ import {
 
 import { useReducedMotion } from "../hooks";
 import { useI18n } from "../i18n";
-import { cx, useLatestRef } from "../ui";
+import { DEFAULT_GUILD_THEME, cx, useLatestRef } from "../ui";
 import { CampusEngine } from "./CampusEngine";
 import { DomOverlayBridge, type DomOverlayActions } from "./DomOverlayBridge";
 import { CROSSPET_DRAG_MIME, parseExternalDragPayload } from "./dragPayload";
@@ -29,6 +29,7 @@ import type {
   CampusEngineCommand,
   CampusSceneState,
   ExternalDragPayload,
+  GuildTheme,
   LightingMood,
   MentionSpotlightTarget,
   MinimapState,
@@ -40,21 +41,31 @@ export interface CampusCanvasHandle {
   focusSeat: (seatId: SeatId, rightInsetPx?: number) => boolean;
   focusWorldPoint: (wx: number, wy: number, rightInsetPx?: number) => void;
   zoomBy: (steps: number) => void;
+  /** No-op kept for API compatibility: the 2.5D campus uses a fixed 2:1 isometric camera. */
+  rotateCamera: (steps: number) => void;
   resetCamera: () => void;
   launchPaperAirplane: (fromSeatId: SeatId, toSeatId: SeatId) => PaperAirplaneFlight | null;
   triggerCelebration: (seatId: SeatId) => void;
+  restoreSeatHome: (seatId: SeatId) => void;
   saveBookmark: (id: string, label?: string | null) => CameraBookmark | null;
   goToBookmark: (id: string) => boolean;
   getMinimapState: () => MinimapState | null;
   /** Event-driven minimap updates (camera / scene / character moves); returns an unsubscribe. */
   subscribeMinimap: (listener: () => void) => () => void;
   /** Pointer-driven drag from the CrossPet dock (call from the dock item's `pointerdown`). */
-  startExternalDrag: (payload: ExternalDragPayload, clientX: number, clientY: number) => void;
+  startExternalDrag: (
+    payload: ExternalDragPayload,
+    clientX: number,
+    clientY: number,
+    pointerId?: number,
+    onEnd?: () => void,
+  ) => void;
   dispatch: (command: CampusEngineCommand) => void;
 }
 
 export interface CampusCanvasProps {
   sceneState: CampusSceneState;
+  guildTheme?: GuildTheme;
   lightingMood: LightingMood;
   /** Overrides the OS / `<html data-reduce-motion>` preference when provided. */
   reduceMotion?: boolean;
@@ -64,6 +75,8 @@ export interface CampusCanvasProps {
   rightInsetPx?: number;
   /** Mouse hover delay (ms) before opening Character & Project Carpet stats cards. */
   hoverTipDelayMs?: number;
+  /** Dev builds only: play a walk animation from the prior position to the drop target (always false in production). */
+  walkOnDrop?: boolean;
   callbacks?: CampusActionCallbacks;
   className?: string;
   ref?: Ref<CampusCanvasHandle>;
@@ -73,12 +86,14 @@ const BUILD_OFF: BuildModeState = { enabled: false, draft: null };
 
 export function CampusCanvas({
   sceneState,
+  guildTheme = DEFAULT_GUILD_THEME,
   lightingMood,
   reduceMotion,
   buildMode = BUILD_OFF,
   mentionTarget = null,
   rightInsetPx = 0,
   hoverTipDelayMs = DEFAULT_HOVER_TIP_DELAY_MS,
+  walkOnDrop = false,
   callbacks,
   className,
   ref,
@@ -89,8 +104,16 @@ export function CampusCanvas({
   const hostRef = useRef<HTMLDivElement>(null);
   const [engine, setEngine] = useState<CampusEngine | null>(null);
   const [status, setStatus] = useState<RendererStatus>("booting");
+  const characterDropEnabled = Boolean(callbacks?.onCharacterDrop);
   const callbacksRef = useLatestRef(callbacks);
-  const initialRef = useLatestRef({ lightingMood, reduceMotion: effectiveReduceMotion, hoverTipDelayMs });
+  const initialRef = useLatestRef({
+    guildTheme,
+    lightingMood,
+    reduceMotion: effectiveReduceMotion,
+    hoverTipDelayMs,
+    walkOnDrop,
+    characterDropEnabled,
+  });
 
   /** Stable proxy so the engine always reaches the latest parent callbacks. */
   const proxy = useMemo<CampusActionCallbacks>(
@@ -111,42 +134,53 @@ export function CampusCanvas({
       onHoverChange: (hit) => callbacksRef.current?.onHoverChange?.(hit),
       onCameraChange: (view) => callbacksRef.current?.onCameraChange?.(view),
       onAssetsReady: (report) => callbacksRef.current?.onAssetsReady?.(report),
-      onRendererStatusChange: (next) => {
-        setStatus(next);
-        callbacksRef.current?.onRendererStatusChange?.(next);
-      },
     }),
     [callbacksRef],
   );
 
-  // Mount / unmount (StrictMode-safe: the engine tolerates destroy() during async boot).
+  // Mount / unmount (StrictMode-safe: per-mount `disposed` guards all async status writes & mount rejections).
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return undefined;
+    let disposed = false;
+    const reportStatus = (next: RendererStatus): void => {
+      if (disposed) return;
+      setStatus(next);
+      callbacksRef.current?.onRendererStatusChange?.(next);
+    };
+    reportStatus("booting");
     const instance = new CampusEngine({
-      callbacks: proxy,
+      callbacks: { ...proxy, onRendererStatusChange: reportStatus },
+      guildTheme: initialRef.current.guildTheme,
       lightingMood: initialRef.current.lightingMood,
       reduceMotion: initialRef.current.reduceMotion,
       hoverTipDelayMs: initialRef.current.hoverTipDelayMs,
+      walkOnDrop: initialRef.current.walkOnDrop,
+      characterDropEnabled: initialRef.current.characterDropEnabled,
     });
     setEngine(instance);
     instance.mount(host).catch((error: unknown) => {
+      if (disposed) return;
       console.error("[campus] failed to start the Guildhouse canvas", error);
-      setStatus("failed");
+      reportStatus("failed");
     });
     return () => {
+      disposed = true;
       instance.destroy();
       setEngine((current) => (current === instance ? null : current));
     };
-  }, [proxy, initialRef]);
+  }, [proxy, initialRef, callbacksRef]);
 
   useEffect(() => engine?.setSceneState(sceneState), [engine, sceneState]);
+  useEffect(() => engine?.setGuildTheme(guildTheme), [engine, guildTheme]);
   useEffect(() => engine?.setLightingMood(lightingMood), [engine, lightingMood]);
   useEffect(() => engine?.setReduceMotion(effectiveReduceMotion), [engine, effectiveReduceMotion]);
   useEffect(() => engine?.setBuildMode(buildMode), [engine, buildMode]);
   useEffect(() => engine?.setMentionTarget(mentionTarget), [engine, mentionTarget]);
   useEffect(() => engine?.setRightInset(rightInsetPx), [engine, rightInsetPx]);
   useEffect(() => engine?.setHoverTipDelayMs(hoverTipDelayMs), [engine, hoverTipDelayMs]);
+  useEffect(() => engine?.setWalkOnDrop(walkOnDrop), [engine, walkOnDrop]);
+  useEffect(() => engine?.setCharacterDropEnabled(characterDropEnabled), [engine, characterDropEnabled]);
 
   useImperativeHandle(
     ref,
@@ -154,14 +188,19 @@ export function CampusCanvas({
       focusSeat: (seatId, inset) => engine?.focusSeat(seatId, inset) ?? false,
       focusWorldPoint: (wx, wy, inset) => engine?.focusWorldPoint(wx, wy, inset),
       zoomBy: (steps) => engine?.zoomBy(steps),
+      rotateCamera: (steps) => engine?.rotateCamera(steps),
       resetCamera: () => engine?.resetCamera(),
       launchPaperAirplane: (from, to) => engine?.launchPaperAirplane(from, to) ?? null,
       triggerCelebration: (seatId) => engine?.triggerCelebration(seatId),
+      restoreSeatHome: (seatId) => engine?.restoreSeatHome(seatId),
       saveBookmark: (id, label) => engine?.saveBookmark(id, label ?? null) ?? null,
       goToBookmark: (id) => engine?.goToBookmark(id) ?? false,
       getMinimapState: () => engine?.getMinimapState() ?? null,
       subscribeMinimap: (listener) => engine?.subscribeMinimap(listener) ?? (() => undefined),
-      startExternalDrag: (payload, x, y) => engine?.startExternalDrag(payload, x, y),
+      startExternalDrag: (payload, x, y, pointerId, onEnd) => {
+        if (engine) engine.startExternalDrag(payload, x, y, pointerId, onEnd);
+        else onEnd?.();
+      },
       dispatch: (command) => engine?.dispatch(command),
     }),
     [engine],
@@ -211,24 +250,31 @@ export function CampusCanvas({
         ref={hostRef}
         role="application"
         aria-label={t("campus.canvasLabel")}
-        tabIndex={0}
+        tabIndex={status === "ready" ? 0 : -1}
         className="absolute inset-0 outline-none focus-visible:ring-[3px] focus-visible:ring-inset focus-visible:ring-sky"
         onDragOver={(event) => {
-          if (!acceptsDrop(event)) return;
+          if (status !== "ready" || !characterDropEnabled || !acceptsDrop(event)) return;
           event.preventDefault();
           event.dataTransfer.dropEffect = "move";
           engine?.previewExternalDrop(event.clientX, event.clientY);
         }}
         onDragLeave={() => engine?.clearExternalDropPreview()}
         onDrop={(event) => {
-          if (!acceptsDrop(event)) return;
-          const payload = parseExternalDragPayload(event.dataTransfer.getData(CROSSPET_DRAG_MIME));
-          if (!payload) return;
-          event.preventDefault();
-          engine?.dropExternalPayload(payload, event.clientX, event.clientY);
+          if (status !== "ready" || !characterDropEnabled || !acceptsDrop(event)) {
+            engine?.clearExternalDropPreview();
+            return;
+          }
+          try {
+            const payload = parseExternalDragPayload(event.dataTransfer.getData(CROSSPET_DRAG_MIME));
+            if (!payload) return;
+            event.preventDefault();
+            engine?.dropExternalPayload(payload, event.clientX, event.clientY);
+          } finally {
+            engine?.clearExternalDropPreview();
+          }
         }}
       />
-      {engine ? <DomOverlayBridge channel={engine.overlay} {...overlayActions} /> : null}
+      {engine ? <DomOverlayBridge channel={engine.overlay} disabled={status !== "ready"} {...overlayActions} /> : null}
       {status !== "ready" ? <CampusStatusVeil status={status} /> : null}
     </div>
   );
@@ -243,7 +289,7 @@ function CampusStatusVeil({ status }: { status: RendererStatus }): ReactElement 
         ? t("campus.renderer.contextLost")
         : t("campus.loading");
   return (
-    <div className="pointer-events-none absolute inset-0 z-[60] grid place-items-center">
+    <div className="pointer-events-auto absolute inset-0 z-[60] grid place-items-center">
       <div
         role="status"
         className="flex items-center gap-2.5 rounded-full border-2 border-gold bg-parchment-elevated px-4 py-2 font-display text-[13px] font-extrabold text-ink shadow-lg"

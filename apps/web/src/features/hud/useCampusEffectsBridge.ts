@@ -1,9 +1,9 @@
-/** Drains the store's paper-airplane & celebration queues into the PixiJS campus engine. */
+/** Drains the store's paper-airplane, celebration, and cancelled cross-pod drag notices into the 3D campus engine. */
 import type { RefObject } from "react";
 import { useEffect } from "react";
 
 import type { CampusCanvasHandle } from "../../campus";
-import { useGuildStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 
 export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle | null>): void {
   useEffect(() => {
@@ -19,8 +19,17 @@ export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle |
       }
     };
     drain();
-    return useGuildStore.subscribe((state, previous) => {
+    const unsubGuild = useGuildStore.subscribe((state, previous) => {
       if (state.pendingPaperAirplanes !== previous.pendingPaperAirplanes || state.pendingCelebrations !== previous.pendingCelebrations) drain();
     });
+    const unsubUi = useUiStore.subscribe((state, previous) => {
+      if (state.seatMoveCancelled && state.seatMoveCancelled !== previous.seatMoveCancelled) {
+        canvasRef.current?.restoreSeatHome(state.seatMoveCancelled.seatId);
+      }
+    });
+    return () => {
+      unsubGuild();
+      unsubUi();
+    };
   }, [canvasRef]);
 }

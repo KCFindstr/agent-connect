@@ -1,4 +1,4 @@
-/** Build Mode undo / redo: Ctrl/⌘+Z, Ctrl/⌘+Y or Ctrl/⌘+Shift+Z — canvas scope only, never mid-IME. */
+/** Build Mode undo / redo: Ctrl/⌘+Z, Ctrl/⌘+Y or Ctrl/⌘+Shift+Z (canvas scope only, never mid-IME). */
 import { useEffect } from "react";
 
 import { isCanvasHotkeyAllowed } from "../../hooks";

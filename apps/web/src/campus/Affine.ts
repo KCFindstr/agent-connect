@@ -1,10 +1,9 @@
 /**
  * Allocation-free 2D affine matrix with canvas-2D post-multiply semantics, so the PoC's
- * `ctx.translate/rotate/scale` bone chains port verbatim. Layout matches Pixi's `Matrix`:
+ * `ctx.translate/rotate/scale` bone chains port verbatim (y-down rig space):
  *   x' = a·x + c·y + tx,  y' = b·x + d·y + ty
+ * `RigAnimator` lifts the result into a Three.js `Matrix4` on the character's billboard plane.
  */
-import { Matrix } from "pixi.js";
-
 import type { Vec2 } from "./types";
 
 export interface AffineParams {
@@ -76,16 +75,11 @@ export class Affine2D implements AffineParams {
   transformPoint(x: number, y: number): Vec2 {
     return { x: this.a * x + this.c * y + this.tx, y: this.b * x + this.d * y + this.ty };
   }
-
-  /** Write into a reusable Pixi `Matrix` (for `Container.setFromMatrix`). */
-  writeTo(target: Matrix): Matrix {
-    return target.set(this.a, this.b, this.c, this.d, this.tx, this.ty);
-  }
 }
 
 /**
  * Affine map sending three source points onto three destination points
- * (used to drape rug / sunlight textures onto arbitrary iso floor rectangles).
+ * (e.g. to locate texture-space features of iso-drawn pack art).
  */
 export function affineFromTriangles(
   src: readonly [Vec2, Vec2, Vec2],
@@ -112,8 +106,4 @@ export function affineFromTriangles(
   const b = dy1 * i00 + dy2 * i10;
   const d = dy1 * i01 + dy2 * i11;
   return { a, b, c, d, tx: d0.x - (a * s0.x + c * s0.y), ty: d0.y - (b * s0.x + d * s0.y) };
-}
-
-export function toPixiMatrix(m: AffineParams, target: Matrix = new Matrix()): Matrix {
-  return target.set(m.a, m.b, m.c, m.d, m.tx, m.ty);
 }

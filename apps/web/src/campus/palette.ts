@@ -1,5 +1,5 @@
 /**
- * Pixi colour palette resolved from the Phase A PCR design tokens (`index.css @theme`), so the
+ * 3D campus colour palette resolved from the Phase A PCR design tokens (`index.css @theme`), so the
  * canvas and DOM share one source of truth. Literal values are only a fallback for environments
  * where the stylesheet is not mounted yet.
  */
@@ -86,6 +86,14 @@ export function mixColor(a: number, b: number, t: number): number {
     return Math.round(ca + (cb - ca) * k) << shift;
   };
   return ch(16) | ch(8) | ch(0);
+}
+
+/** True when two resolved palettes carry identical 24-bit colour values. */
+export function palettesEqual(a: CampusPalette, b: CampusPalette): boolean {
+  for (const key of Object.keys(TOKENS) as PaletteKey[]) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
 }
 
 /** `#rrggbb` string for canvas-2D / CSS consumers. */

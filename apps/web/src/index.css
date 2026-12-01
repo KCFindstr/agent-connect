@@ -1,5 +1,5 @@
 /*
- * Agent Connect: Re:Code — Sunlit Guildhouse design system entry.
+ * Agent Connect: Re:Code - Guildhouse design system entry.
  *
  * Token layer (`@theme`) lives here; component layers live in `./styles/*`.
  * The default Tailwind palette is intentionally reset so every surface
@@ -19,6 +19,8 @@
 @import "./styles/overlays.css";
 @import "./styles/rewards.css";
 @import "./styles/motion.css";
+@import "./styles/theme-modern.css";
+@import "./styles/theme-cyberpunk.css";
 
 @theme static {
   /* ── Typography ─────────────────────────────────────────────── */
@@ -40,8 +42,8 @@
   --color-gold-deep: #a67228;
 
   --color-ink: #4a3528;
-  --color-ink-soft: #6e523f;
-  --color-ink-muted: #9a7b63;
+  --color-ink-soft: #5c4232;
+  --color-ink-muted: #6d513e;
 
   --color-oak-light: #a6754b;
   --color-oak: #8b5e3c;

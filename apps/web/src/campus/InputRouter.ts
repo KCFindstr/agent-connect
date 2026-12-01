@@ -1,16 +1,18 @@
 /**
- * Pointer gesture state machine for the campus canvas.
+ * Pointer gesture state machine for the 2.5D campus canvas (fixed isometric camera, no orbit).
  *
- * - middle / right drag, Space + drag, or a drag that starts on empty floor → camera pan (+ fling)
+ * - middle drag, right drag, Space + drag, or a drag that starts on empty floor → camera pan (+ fling)
  * - primary press on a character (or an object in Build Mode) past the threshold → entity drag
  * - primary click → select / build commit
- * - two touch pointers → pinch zoom; wheel → quantized zoom at the cursor
+ * - two touch pointers → pinch zoom; wheel → quantized zoom at the cursor, Shift + wheel → sideways pan
  */
 import type { CameraController } from "./CameraController";
 import { DRAG_THRESHOLD_PX } from "./constants";
 import type { CampusHitResult, Vec2 } from "./types";
 
 export interface InputRouterHandlers {
+  /** False while the renderer is booting, context-lost, restoring, or failed (suspends all input). */
+  isInteractive?(): boolean;
   hitTest(sx: number, sy: number): CampusHitResult | null;
   /** Build Mode with an active placement draft (clicks commit, moves preview). */
   isBuildPlacing(): boolean;
@@ -31,7 +33,7 @@ type Gesture =
   | { kind: "pressing"; pointerId: number; start: Vec2; hit: CampusHitResult | null }
   | { kind: "panning"; pointerId: number }
   | { kind: "entity"; pointerId: number }
-  | { kind: "pinching"; startDist: number; startZoom: number };
+  | { kind: "pinching"; startDist: number; startZoom: number; lastMid: Vec2 };
 
 const WHEEL_NOTCH_PX = 40;
 
@@ -55,6 +57,7 @@ export class InputRouter {
     const move = (e: PointerEvent): void => this.onPointerMove(e);
     const up = (e: PointerEvent): void => this.onPointerUp(e, false);
     const cancel = (e: PointerEvent): void => this.onPointerUp(e, true);
+    const lostCapture = (e: PointerEvent): void => this.onLostPointerCapture(e);
     const leave = (): void => {
       if (this.gesture.kind === "idle") this.handlers.onHover(-1, -1, null);
     };
@@ -64,6 +67,7 @@ export class InputRouter {
     element.addEventListener("pointermove", move, opts);
     element.addEventListener("pointerup", up, opts);
     element.addEventListener("pointercancel", cancel, opts);
+    element.addEventListener("lostpointercapture", lostCapture);
     element.addEventListener("pointerleave", leave);
     element.addEventListener("wheel", wheel, opts);
     element.addEventListener("contextmenu", menu);
@@ -72,17 +76,32 @@ export class InputRouter {
       element.removeEventListener("pointermove", move);
       element.removeEventListener("pointerup", up);
       element.removeEventListener("pointercancel", cancel);
+      element.removeEventListener("lostpointercapture", lostCapture);
       element.removeEventListener("pointerleave", leave);
       element.removeEventListener("wheel", wheel);
       element.removeEventListener("contextmenu", menu);
     };
   }
 
-  /** Abort any in-flight gesture (e.g. on Escape or context loss). */
+  /** Abort any in-flight gesture, release tracked pointer captures, and clear queued wheel snap timers. */
   cancel(): void {
-    if (this.gesture.kind === "entity") this.handlers.onDragEnd(this.last.x, this.last.y, true);
+    const prev = this.gesture;
+    const trackedPointers = [...this.pointers.keys()];
     this.gesture = { kind: "idle" };
     this.pointers.clear();
+    if (this.wheelSnapTimer !== null) {
+      clearTimeout(this.wheelSnapTimer);
+      this.wheelSnapTimer = null;
+    }
+    this.wheelAccumulator = 0;
+    for (const pointerId of trackedPointers) {
+      try {
+        this.element.releasePointerCapture?.(pointerId);
+      } catch {
+        // Ignore if capture was already released or unavailable.
+      }
+    }
+    if (prev.kind === "entity") this.handlers.onDragEnd(this.last.x, this.last.y, true);
   }
 
   destroy(): void {
@@ -97,6 +116,7 @@ export class InputRouter {
   }
 
   private onPointerDown(e: PointerEvent): void {
+    if (this.handlers.isInteractive && !this.handlers.isInteractive()) return;
     const p = this.local(e);
     this.pointers.set(e.pointerId, p);
     this.element.setPointerCapture?.(e.pointerId);
@@ -110,7 +130,12 @@ export class InputRouter {
       if (this.gesture.kind === "entity") this.handlers.onDragEnd(p.x, p.y, true);
       const [a, b] = [...this.pointers.values()];
       if (a && b) {
-        this.gesture = { kind: "pinching", startDist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), startZoom: this.camera.currentZoom };
+        this.gesture = {
+          kind: "pinching",
+          startDist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+          startZoom: this.camera.currentZoom,
+          lastMid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+        };
       }
       return;
     }
@@ -125,6 +150,7 @@ export class InputRouter {
   }
 
   private onPointerMove(e: PointerEvent): void {
+    if (this.handlers.isInteractive && !this.handlers.isInteractive()) return;
     const p = this.local(e);
     const now = performance.now();
     const dtMs = Math.max(1, now - this.lastMoveAt);
@@ -147,7 +173,8 @@ export class InputRouter {
         if (!a || !b) break;
         const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
         const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        this.camera.setZoomContinuous(g.startZoom * (dist / g.startDist), mid.x, mid.y);
+        this.camera.pinchZoom(g.startZoom * (dist / g.startDist), g.lastMid.x, g.lastMid.y, mid.x, mid.y);
+        g.lastMid = mid;
         break;
       }
       case "panning":
@@ -179,36 +206,50 @@ export class InputRouter {
     this.lastMoveAt = now;
   }
 
-  private onPointerUp(e: PointerEvent, cancelled: boolean): void {
+  private onLostPointerCapture(e: PointerEvent): void {
+    if (this.gesture.kind === "idle" && !this.pointers.has(e.pointerId)) return;
+    this.onPointerUp(e, true, true);
+  }
+
+  private onPointerUp(e: PointerEvent, cancelled: boolean, fromLostCapture = false): void {
     const p = this.local(e);
+    const interactive = this.handlers.isInteractive ? this.handlers.isInteractive() : true;
+    const effectiveCancel = cancelled || !interactive;
     this.pointers.delete(e.pointerId);
-    this.element.releasePointerCapture?.(e.pointerId);
+    if (!fromLostCapture) {
+      try {
+        this.element.releasePointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore if capture was already released or unavailable.
+      }
+    }
     const g = this.gesture;
     switch (g.kind) {
       case "pinching":
         if (this.pointers.size < 2) {
-          this.camera.snapZoom(p.x, p.y);
+          // Anchor snapZoom on the last two-finger midpoint rather than whichever single finger lifted.
+          if (!effectiveCancel) this.camera.snapZoom(g.lastMid.x, g.lastMid.y);
           this.gesture = { kind: "idle" };
         }
         return;
       case "pressing":
         if (e.pointerId !== g.pointerId) return;
         this.gesture = { kind: "idle" };
-        if (cancelled) return;
+        if (effectiveCancel) return;
         if (this.handlers.isBuildPlacing()) this.handlers.onBuildCommit(p.x, p.y);
         else this.handlers.onClick(g.hit, p.x, p.y);
         return;
       case "panning":
         if (e.pointerId !== g.pointerId) return;
         this.gesture = { kind: "idle" };
-        if (!cancelled && performance.now() - this.lastMoveAt < 80) {
+        if (!effectiveCancel && performance.now() - this.lastMoveAt < 80) {
           this.camera.fling(this.velocity.x, this.velocity.y, this.handlers.reduceMotion());
         }
         return;
       case "entity":
         if (e.pointerId !== g.pointerId) return;
         this.gesture = { kind: "idle" };
-        this.handlers.onDragEnd(p.x, p.y, cancelled);
+        this.handlers.onDragEnd(p.x, p.y, effectiveCancel);
         return;
       case "idle":
         return;
@@ -216,6 +257,7 @@ export class InputRouter {
   }
 
   private onWheel(e: WheelEvent): void {
+    if (this.handlers.isInteractive && !this.handlers.isInteractive()) return;
     e.preventDefault();
     const p = this.local(e);
     if (e.ctrlKey) {
@@ -224,11 +266,18 @@ export class InputRouter {
       if (this.wheelSnapTimer !== null) clearTimeout(this.wheelSnapTimer);
       this.wheelSnapTimer = setTimeout(() => {
         this.wheelSnapTimer = null;
+        if (this.handlers.isInteractive && !this.handlers.isInteractive()) return;
         this.camera.snapZoom(p.x, p.y);
       }, 180);
       return;
     }
     const delta = e.deltaMode === 1 ? e.deltaY * WHEEL_NOTCH_PX : e.deltaY;
+    if (e.shiftKey) {
+      // Shift + wheel pans sideways (browsers may report the shifted wheel on `deltaX`).
+      const sideways = delta !== 0 ? delta : e.deltaMode === 1 ? e.deltaX * WHEEL_NOTCH_PX : e.deltaX;
+      this.camera.panBy(-sideways, 0);
+      return;
+    }
     this.wheelAccumulator += delta;
     if (Math.abs(this.wheelAccumulator) < WHEEL_NOTCH_PX) return;
     const steps = -Math.sign(this.wheelAccumulator);
