@@ -63,7 +63,7 @@ export interface PaperAirplaneRequest {
   toSeatId: SeatId;
 }
 
-export interface BuildHistoryEntry {
+export interface BuildHistoryStep {
   edit: BuildEditRequest;
   undo: BuildUndoEntry;
 }
@@ -91,6 +91,8 @@ export interface RewardInput {
   rating: number | null;
   note: string | null;
 }
+
+export type BuildHistoryEntry = BuildHistoryStep[];
 
 export interface GuildDataState {
   hydration: HydrationState;
@@ -132,7 +134,7 @@ export interface GuildDataState {
   approvalPayloads: Record<ApprovalId, ApprovalFullPayloadView>;
   terminalLeases: Record<SeatId, TerminalHandoffLease>;
   buildHistory: BuildHistoryEntry[];
-  redoStack: BuildEditRequest[];
+  redoStack: BuildEditRequest[][];
   /** Number of in-flight `updateProject` mutations keyed by `${sessionGen}:${confirmedEpoch}:${projectId}` (P1 #1). */
   savingProjectCounts: Readonly<Record<string, number>>;
   /**
@@ -197,10 +199,27 @@ export interface GuildPodActions {
    * Rejects with `UNAVAILABLE_ON_REMOTE` if `repoPath` is supplied when `!capabilities.projectRepoPathEdit`.
    */
   updateProject: (request: UpdateProjectRequest) => Promise<ProjectPod | null>;
+  /** Trust or revoke trust for a project's bound local workspace (host authority only). */
+  setProjectTrust: (projectId: ProjectId, trusted: boolean, expectedRepoPath?: string) => Promise<ProjectPod | null>;
+  /** Suggest local directory paths matching a typed prefix (empty when unsupported). */
+  completeLocalPath: (prefix: string) => Promise<string[]>;
   refreshWhiteboard: (projectId: ProjectId) => Promise<void>;
   postWhiteboardMessage: (projectId: ProjectId, contentMd: string, mentionSeatIds?: SeatId[]) => Promise<boolean>;
   createWhiteboardTask: (projectId: ProjectId, title: string, descriptionMd?: string) => Promise<boolean>;
   transitionWhiteboardTask: (task: WhiteboardTask, status: WhiteboardTaskStatus, claimSeatId?: SeatId | null) => Promise<boolean>;
+}
+
+export interface BuildChunksOutcome {
+  committedChunks: number;
+  stopped: "invalid" | "scope_changed" | "chunk_failed" | null;
+}
+
+export interface PlannedBuildChunksOutcome extends BuildChunksOutcome {
+  totalChunks: number;
+}
+
+export interface RoomExpansionOutcome extends BuildChunksOutcome {
+  committedTiles: number;
 }
 
 export interface GuildBuildActions {
@@ -209,6 +228,12 @@ export interface GuildBuildActions {
   paintFloorTile: (gx: number, gz: number, tileKind: string) => Promise<boolean>;
   /** Apply an atomic, 1-click undoable batch of build edits (room presets & layout JSON import). */
   applyBuildBatch: (label: string, edits: readonly BuildEditRequest[]) => Promise<boolean>;
+  applyBuildChunks: (label: string, chunks: readonly BuildEditRequest[][]) => Promise<BuildChunksOutcome>;
+  /** Plan and execute multi-chunk edits inside the serialized build FIFO against the live snapshot. */
+  applyPlannedBuildChunks: (
+    planForSnapshot: (snapshot: CampusSnapshot) => { label: string; chunks: readonly BuildEditRequest[][] } | null,
+  ) => Promise<PlannedBuildChunksOutcome>;
+  expandRoom: (label: string, chunks: readonly BuildEditRequest[][]) => Promise<RoomExpansionOutcome>;
   /**
    * Found a Project Pod and lay its first anchor (Project Carpet or coding desk) at `preview` (undo
    * re-shelves the pod). Pass `draftId` so retries (even after repositioning) reuse the created pod.

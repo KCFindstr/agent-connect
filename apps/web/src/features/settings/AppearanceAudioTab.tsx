@@ -3,7 +3,7 @@
  * (mute, volume, test) and, in dev builds only, the campus developer toggles.
  */
 import type { LucideIcon } from "lucide-react";
-import { Bell, Building2, Castle, Coffee, Cpu, Flame, FlaskConical, Languages, Layers, Palette, Sun, Volume2, VolumeX } from "lucide-react";
+import { Bell, Building2, Castle, Coffee, Cpu, Flame, FlaskConical, Gauge, Languages, Layers, Leaf, Map, Palette, Sparkles, Sun, Volume2, VolumeX } from "lucide-react";
 import type { CSSProperties, KeyboardEvent, ReactElement } from "react";
 import { useId, useMemo, useRef, useState } from "react";
 
@@ -13,8 +13,8 @@ import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import { configureChimes, getChimeConfig, playChime } from "../../services";
 import { configureAmbient, getAmbientConfig, syncAmbientScene } from "../../services/ambientAudio";
 import { selectLocale, useGuildStore, useUiStore } from "../../stores";
-import type { GuildTheme, LightingMood } from "../../ui";
-import { GUILD_THEMES, GuildButton, GuildSelect, GuildSlider, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
+import type { GraphicsQuality, GuildTheme, LightingMood } from "../../ui";
+import { GRAPHICS_QUALITIES, GUILD_THEMES, GuildButton, GuildSelect, GuildSlider, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { SettingsSection } from "./SettingsSection";
 
 interface ThemePreviewSpec {
@@ -63,6 +63,12 @@ const MOOD_PREVIEW: Readonly<Record<LightingMood, { bg: CSSProperties; icon: Luc
   },
 };
 
+const GRAPHICS_ICON: Readonly<Record<GraphicsQuality, LucideIcon>> = {
+  high: Sparkles,
+  balanced: Gauge,
+  eco: Leaf,
+};
+
 export function AppearanceAudioTab(): ReactElement {
   const { t, locale } = useI18n();
   const hoverDelayDescId = useId();
@@ -70,16 +76,29 @@ export function AppearanceAudioTab(): ReactElement {
   const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceOverride = useUiStore((state) => state.reduceMotionOverride);
+  const graphicsQuality = useUiStore((state) => state.graphicsQuality);
+  const enterToSend = useUiStore((state) => state.enterToSend);
+  const idleWanderingEnabled = useUiStore((state) => state.idleWanderingEnabled);
+  const showSpeechBubbles = useUiStore((state) => state.showSpeechBubbles);
+  const showNameplates = useUiStore((state) => state.showNameplates);
+  const showMinimap = useUiStore((state) => state.showMinimap);
   const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const setGuildTheme = useUiStore((state) => state.setGuildTheme);
   const setLightingMood = useUiStore((state) => state.setLightingMood);
   const setReduceMotionOverride = useUiStore((state) => state.setReduceMotionOverride);
+  const setGraphicsQuality = useUiStore((state) => state.setGraphicsQuality);
+  const setEnterToSend = useUiStore((state) => state.setEnterToSend);
+  const setIdleWanderingEnabled = useUiStore((state) => state.setIdleWanderingEnabled);
+  const setShowSpeechBubbles = useUiStore((state) => state.setShowSpeechBubbles);
+  const setShowNameplates = useUiStore((state) => state.setShowNameplates);
+  const setShowMinimap = useUiStore((state) => state.setShowMinimap);
   const setHoverTipDelayMs = useUiStore((state) => state.setHoverTipDelayMs);
   const updateSettings = useGuildStore((state) => state.updateSettings);
   const [chimes, setChimes] = useState(getChimeConfig);
   const [ambient, setAmbient] = useState(getAmbientConfig);
   const themeRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const moodRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const qualityRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const localeOptions = useMemo(
     () =>
       LOCALE_REGISTRY.map((descriptor) => ({
@@ -141,9 +160,28 @@ export function AppearanceAudioTab(): ReactElement {
     moodRefs.current[nextIndex]?.focus();
   };
 
+  const onQualityKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % GRAPHICS_QUALITIES.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex = (index - 1 + GRAPHICS_QUALITIES.length) % GRAPHICS_QUALITIES.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = GRAPHICS_QUALITIES.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextQuality = GRAPHICS_QUALITIES[nextIndex];
+    if (!nextQuality) return;
+    setGraphicsQuality(nextQuality);
+    qualityRefs.current[nextIndex]?.focus();
+  };
+
   return (
     <div className="flex flex-col gap-3">
-      <SettingsSection title={t("settings.theme")} description={t("settings.theme.description")} icon={<Layers size={16} />}>
+      <SettingsSection title={t("settings.theme")} icon={<Layers size={16} />}>
         <div role="radiogroup" aria-label={t("settings.theme")} className="grid gap-2 sm:grid-cols-3">
           {GUILD_THEMES.map((theme, index) => {
             const selected = theme === guildTheme;
@@ -189,7 +227,7 @@ export function AppearanceAudioTab(): ReactElement {
           })}
         </div>
       </SettingsSection>
-      <SettingsSection title={t("settings.lightingMood")} description={t("settings.lightingMood.description")} icon={<Palette size={16} />}>
+      <SettingsSection title={t("settings.lightingMood")} icon={<Palette size={16} />}>
         <div role="radiogroup" aria-label={t("settings.lightingMood")} className="grid gap-2 sm:grid-cols-3">
           {LIGHTING_MOODS.map((mood, index) => {
             const selected = mood === lightingMood;
@@ -226,7 +264,69 @@ export function AppearanceAudioTab(): ReactElement {
           })}
         </div>
       </SettingsSection>
+      <SettingsSection title={t("settings.graphicsQuality")} description={t("settings.graphicsQuality.description")} icon={<Gauge size={16} />}>
+        <div role="radiogroup" aria-label={t("settings.graphicsQuality")} className="grid gap-2 sm:grid-cols-3">
+          {GRAPHICS_QUALITIES.map((quality, index) => {
+            const selected = quality === graphicsQuality;
+            const QualityIcon = GRAPHICS_ICON[quality];
+            return (
+              <button
+                key={quality}
+                ref={(el) => {
+                  qualityRefs.current[index] = el;
+                }}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => setGraphicsQuality(quality)}
+                onKeyDown={(event) => onQualityKeyDown(event, index)}
+                className={cx(
+                  "flex flex-col gap-1.5 rounded-2xl border-[2.5px] bg-parchment-elevated px-3 py-2.5 text-left transition-transform",
+                  selected ? "scale-[1.01] border-sky shadow-sm" : "border-gold/40 hover:-translate-y-0.5",
+                )}
+              >
+                <span className="flex items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className={cx(
+                      "grid size-7 flex-none place-items-center rounded-full",
+                      selected ? "bg-sky/18 text-sky" : "bg-vellum text-ink-soft",
+                    )}
+                  >
+                    <QualityIcon size={15} strokeWidth={2.3} />
+                  </span>
+                  <span className="pcr-display text-[13.5px] text-ink">{t(`settings.graphicsQuality.${quality}`)}</span>
+                </span>
+                <span className="text-[11.5px] leading-snug text-ink-muted">{t(`settings.graphicsQuality.${quality}.description`)}</span>
+              </button>
+            );
+          })}
+        </div>
+      </SettingsSection>
+      <SettingsSection title={t("settings.section.campusHud")} icon={<Map size={16} />}>
+        <GuildToggle tone="sky" checked={idleWanderingEnabled} onChange={setIdleWanderingEnabled} label={t("settings.idleWandering")} />
+        <GuildToggle tone="sky" checked={showSpeechBubbles} onChange={setShowSpeechBubbles} label={t("settings.speechBubbles")} />
+        <GuildSelect
+          label={t("settings.nameplates")}
+          value={showNameplates}
+          options={[
+            { value: "always", label: t("settings.nameplates.always") },
+            { value: "hover", label: t("settings.nameplates.hover") },
+          ]}
+          onChange={setShowNameplates}
+          className="max-w-xs"
+        />
+        <GuildToggle tone="sky" checked={showMinimap} onChange={setShowMinimap} label={t("settings.minimap")} />
+      </SettingsSection>
       <SettingsSection title={t("settings.section.accessibility")} icon={<Languages size={16} />}>
+        <GuildToggle
+          tone="sky"
+          checked={enterToSend}
+          onChange={setEnterToSend}
+          label={t("settings.enterToSend")}
+          description={t("settings.enterToSend.description")}
+        />
         <GuildToggle
           tone="sky"
           checked={reducedMotion}
@@ -265,7 +365,7 @@ export function AppearanceAudioTab(): ReactElement {
           className="max-w-xs"
         />
       </SettingsSection>
-      <SettingsSection title={t("settings.sound")} description={t("settings.audio.description")} icon={<Bell size={16} />}>
+      <SettingsSection title={t("settings.sound")} icon={<Bell size={16} />}>
         <GuildToggle
           tone="mint"
           checked={!chimes.muted}

@@ -101,12 +101,17 @@ export interface TransportCapabilities {
   commandCompletion: boolean;
   /** Build Mode layout edits. */
   buildEdit: boolean;
+  /** The transport can atomically check an expected ID before undoing its latest edit. */
+  compoundUndo?: boolean;
   /** Pod collaboration mode / multi-seat settings. */
   podSettings: boolean;
   /** Project identity & budget caps through `updateProject` (`update_project` / `POST /projects/:projectId`). */
   projectEdit: boolean;
   /** Re-binding a project's host repository folder (desktop authority only, never Remote Companion: P1-13). */
   projectRepoPathEdit: boolean;
+  /** Changing a project's workspace trust profile (desktop/host authority only). */
+  workspaceTrust: boolean;
+  artifactPreview: boolean;
   /**
    * `full`: the snapshot carries all five runtime axes. `summary`: the transport only sends a scoped
    * summary, so transport / binding / operation are unknown and must render as such.
@@ -279,6 +284,10 @@ export interface DaemonClient {
    * nullable field (`repoPath`, `max*`), mirroring the daemon's `Option<Option<T>>` semantics.
    */
   updateProject(request: UpdateProjectRequest): Promise<ProjectPod>;
+  /** Trust or revoke trust for a project's bound local workspace (desktop/host authority only). */
+  setProjectTrust(projectId: ProjectId, trusted: boolean): Promise<ProjectPod>;
+  /** Suggest local directory paths matching a typed prefix (optional; host transports only). */
+  completeLocalPath?(prefix: string): Promise<string[]>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
   postWhiteboardMessage(args: PostWhiteboardMessageArgs): Promise<WhiteboardPost>;
   createWhiteboardTask(args: CreateWhiteboardTaskArgs): Promise<WhiteboardTask>;
@@ -290,7 +299,7 @@ export interface DaemonClient {
   /** Recent Guildhouse activity timeline entries (newest first). */
   listActivity(options?: ListActivityOptions): Promise<ActivityEntry[]>;
   applyBuildEdit(edit: BuildEditRequest): Promise<BuildUndoEntry>;
-  undoBuildEdit(): Promise<BuildUndoEntry | null>;
+  undoBuildEdit(expectedUndoId?: BuildUndoEntry["undoId"]): Promise<BuildUndoEntry | null>;
   /** Found a Project Pod (sandbox only until the daemon exposes pod creation). */
   createProjectPod(draft: ProjectPodDraft): Promise<ProjectPod>;
   /** Seat a companion at a station or move it across pods (sandbox only for now). */

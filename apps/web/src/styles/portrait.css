@@ -45,6 +45,18 @@
     inset: 2px;
     background: var(--pf-ring-bg);
   }
+  .pcr-portrait-ring[data-usage] {
+    --pf-usage-color: var(--color-mint-hi);
+    --pf-usage-track: color-mix(in srgb, var(--color-vellum) 30%, var(--color-ink));
+    background: conic-gradient(var(--pf-usage-color) 0 var(--pf-usage-fill), var(--pf-usage-track) var(--pf-usage-fill) 100%);
+    mask-image: repeating-conic-gradient(#000 0deg 12.5deg, transparent 13deg 14.5deg, #000 15deg);
+  }
+  .pcr-portrait-ring[data-usage="warm"] {
+    --pf-usage-color: var(--color-gold-hi);
+  }
+  .pcr-portrait-ring[data-usage="alert"] {
+    --pf-usage-color: var(--color-rose-hi);
+  }
   .pcr-portrait-bevel {
     inset: calc(var(--pf-ring) + 1px);
     background: color-mix(in srgb, var(--color-ink) 70%, var(--pf-accent));

@@ -20,6 +20,7 @@ export interface InputRouterHandlers {
   isTileBrushing?(): boolean;
   reduceMotion(): boolean;
   onPointerDown?(): void;
+  onCameraGestureMove?(): void;
   onHover(sx: number, sy: number, hit: CampusHitResult | null): void;
   onClick(hit: CampusHitResult | null, sx: number, sy: number): void;
   /** Return true to take over the gesture as an entity drag. */
@@ -118,12 +119,17 @@ export class InputRouter {
     this.detach();
   }
 
+  hasActiveGesture(): boolean {
+    return this.gesture.kind === "panning" || this.gesture.kind === "pinching";
+  }
+
   private local(e: { clientX: number; clientY: number }): Vec2 {
     const rect = this.element.getBoundingClientRect();
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   }
 
   private onPointerDown(e: PointerEvent): void {
+    if (this.gesture.kind === "pinching") return;
     if (this.gesture.kind === "tile_brush" && e.pointerId !== this.gesture.pointerId) return;
     if (this.handlers.isInteractive && !this.handlers.isInteractive()) return;
     const p = this.local(e);
@@ -183,18 +189,21 @@ export class InputRouter {
         }
         break;
       case "pinching": {
+        if (!this.pointers.has(e.pointerId)) return;
         const [a, b] = [...this.pointers.values()];
         if (!a || !b) break;
         const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
         const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
         this.camera.pinchZoom(g.startZoom * (dist / g.startDist), g.lastMid.x, g.lastMid.y, mid.x, mid.y);
         g.lastMid = mid;
+        this.handlers.onCameraGestureMove?.();
         break;
       }
       case "panning":
-        if (e.pointerId !== g.pointerId) break;
+        if (e.pointerId !== g.pointerId) return;
         this.camera.panBy(dx, dy);
         this.velocity = { x: (dx / dtMs) * 1000, y: (dy / dtMs) * 1000 };
+        this.handlers.onCameraGestureMove?.();
         break;
       case "pressing": {
         if (e.pointerId !== g.pointerId) break;
@@ -207,6 +216,7 @@ export class InputRouter {
         } else {
           this.gesture = { kind: "panning", pointerId: g.pointerId };
           this.camera.panBy(p.x - g.start.x, p.y - g.start.y);
+          this.handlers.onCameraGestureMove?.();
         }
         break;
       }

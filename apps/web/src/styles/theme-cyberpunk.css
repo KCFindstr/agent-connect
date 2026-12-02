@@ -2768,6 +2768,11 @@
     box-shadow: inset 2px 0 0 var(--cy-cyan-hi);
   }
 
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.pcr-target-menu {
+    --cy-cut: 2px;
+    --panel-radius: 2px;
+  }
+
   /* ==========================================================================
    * 22. Inspector tabs: ID plate, diagnostics, full-control hazard gate, subagents, rewards
    * ========================================================================== */
@@ -3016,7 +3021,7 @@
     filter: drop-shadow(0 0 12px rgb(0 240 255 / 0.55)) drop-shadow(0 8px 14px rgb(0 2 10 / 0.6));
   }
   /* Quick Prompt expanded: chamfered command console, top beam + signal tick, unclipped host */
-  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.pointer-events-auto:has(> .pcr-panel-body .pcr-select-wrap):has(textarea) {
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.pcr-quick-prompt {
     --cy-cut: 14px;
     --cy-rim-paint: var(--cy-rim);
     --cy-fill-paint:
@@ -3106,5 +3111,70 @@
     box-shadow:
       0 0 0 1px var(--cy-cyan-hi),
       0 0 20px -6px rgb(0 240 255 / 0.7);
+  }
+
+  /* ==========================================================================
+   * 26. Unified angular geometry across ALL settings / modal / drawer cards & radio options
+   *     Eliminates mixed rounded-2xl pills next to hard-edged tactical cards (e.g. disabled
+   *     TransportModeCard, Graphics Quality cards, ApprovalPolicyCard, callout notes, check badges).
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"],
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"] {
+    border-width: 1px;
+    border-radius: 2px;
+    border-color: rgb(0 240 255 / 0.34);
+    background:
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.08);
+    --tw-ring-shadow: 0 0 #0000;
+    transition:
+      border-color 120ms ease,
+      box-shadow 140ms ease,
+      background-color 120ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"]:hover:not([aria-checked="true"]):not(:disabled),
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"]:hover:not([aria-checked="true"]):not(:disabled) {
+    translate: none;
+    border-color: rgb(0 240 255 / 0.65);
+    box-shadow:
+      inset 0 0 0 1px rgb(0 240 255 / 0.16),
+      0 0 14px -6px rgb(0 240 255 / 0.5);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"][aria-checked="true"],
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"][aria-checked="true"] {
+    scale: none;
+    border-color: var(--cy-cyan-hi);
+    background:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.14)) left 0 top 0 / 54px 2px no-repeat,
+      linear-gradient(90deg, rgb(0 240 255 / 0.14), rgb(0 240 255 / 0.03) 48%, transparent),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    box-shadow:
+      inset 3px 0 0 var(--cy-cyan-hi),
+      0 0 18px -6px rgb(0 240 255 / 0.65);
+  }
+  /* Square tactical check / icon badges inside Cyberpunk radio cards (no mixed circle chips). */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"] span.rounded-full,
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer [role="radiogroup"] > button[role="radio"] span.rounded-full {
+    border-radius: 2px;
+  }
+  /* Consistent angular 2px corners on all remaining modal/drawer cards, notes, artifacts, and diff disclosures. */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal :is(li, article, section, details, div, p)[class*="rounded-2xl"],
+  :root[data-guild-theme="cyberpunk"] .pcr-modal :is(li, article, section, details, div, p)[class*="rounded-xl"],
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer :is(li, article, section, details, div, p)[class*="rounded-2xl"],
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer :is(li, article, section, details, div, p)[class*="rounded-xl"] {
+    border-radius: 2px;
+  }
+  /* Keep project hover dossier card sharp & angular in Cyberpunk too. */
+  :root[data-guild-theme="cyberpunk"] .pcr-project-tag-card {
+    border-radius: 2px;
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.55);
+    box-shadow:
+      inset 0 0 0 1px rgb(0 240 255 / 0.14),
+      0 14px 28px -10px rgb(0 2 10 / 0.92);
   }
 }

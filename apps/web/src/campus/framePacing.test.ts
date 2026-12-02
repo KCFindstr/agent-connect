@@ -1,0 +1,543 @@
+import type { WhiteboardTaskStatus } from "@acr/shared-types";
+
+import { planRoomExpansion, ROOM_EXPAND_CHUNK_LIMIT } from "../features/build-mode/roomExpand";
+import { approvalAllowBlock, type ApprovalGateInput } from "../features/inspector/approvals/approvalGate";
+import { reviewIdentityKey, utf8ByteLength } from "../features/inspector/approvals/remotePolicy";
+import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "../features/inspector/composer/composerKeyPolicy";
+import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
+import { transitionsFor } from "../features/whiteboard/whiteboardMeta";
+import { DemoScheduler } from "../services/demo/scheduler";
+import { createDemoSandboxClient } from "../services/demoSandbox";
+import { loadPersistedUi, parsePersistedUi, UI_PREF_KEYS, useUiStore } from "../stores/uiStore";
+import { applyGraphicsQuality, DEFAULT_GRAPHICS_QUALITY, isGraphicsQuality } from "../ui/lib/theme";
+import { Texture } from "three";
+
+import { CameraController } from "./CameraController";
+import { advanceFrameDeadline, maxPixelRatioFor, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
+import { IDLE_MAX_WAIT_S, IdleLifePlanner, type IdleSeatInput, type IdleWorldContext } from "./idleLife";
+import { InputRouter } from "./InputRouter";
+import { resolveCampusPalette } from "./palette";
+import { PaperAirplaneFx, type FxSeatLocator } from "./PaperAirplaneFx";
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`framePacing.test.ts assertion failed: ${msg}`);
+}
+
+export async function runFramePacingTests(): Promise<{ passed: number }> {
+  let passed = 0;
+
+  // 1. Hidden window always sleeps at 0 FPS across every quality mode.
+  {
+    for (const quality of ["high", "balanced", "eco"] as const) {
+      assert(
+        targetFpsFor({
+          quality,
+          documentHidden: true,
+          windowFocused: true,
+          reduceMotion: false,
+          activeInteraction: true,
+
+        }) === 0,
+        `hidden window must sleep at 0 FPS in ${quality}`,
+      );
+    }
+    passed += 1;
+  }
+
+  // 2. Unfocused window aggressively throttles GPU load even when visible on another monitor.
+  {
+    assert(
+      targetFpsFor({
+        quality: "high",
+        documentHidden: false,
+        windowFocused: false,
+        reduceMotion: false,
+        activeInteraction: false,
+
+      }) === 20,
+      "high unfocused throttles to 20 FPS",
+    );
+    assert(
+      targetFpsFor({
+        quality: "balanced",
+        documentHidden: false,
+        windowFocused: false,
+        reduceMotion: false,
+        activeInteraction: false,
+
+      }) === 15,
+      "balanced unfocused throttles to 15 FPS",
+    );
+    assert(
+      targetFpsFor({
+        quality: "eco",
+        documentHidden: false,
+        windowFocused: false,
+        reduceMotion: false,
+        activeInteraction: false,
+
+      }) === 8,
+      "eco unfocused throttles to 8 FPS",
+    );
+    passed += 1;
+  }
+
+  // 3. Focused pacing: smooth 60 FPS on interaction in balanced/high, 30 FPS idle in balanced, 0 FPS demand-driven under reduceMotion.
+  {
+    assert(
+      targetFpsFor({
+        quality: "balanced",
+        documentHidden: false,
+        windowFocused: true,
+        reduceMotion: false,
+        activeInteraction: true,
+
+      }) === 60,
+      "balanced active interaction runs at 60 FPS",
+    );
+    assert(
+      targetFpsFor({
+        quality: "balanced",
+        documentHidden: false,
+        windowFocused: true,
+        reduceMotion: false,
+        activeInteraction: false,
+
+      }) === 30,
+      "balanced idle steps down to 30 FPS",
+    );
+    assert(
+      targetFpsFor({
+        quality: "eco",
+        documentHidden: false,
+        windowFocused: true,
+        reduceMotion: false,
+        activeInteraction: false,
+
+      }) === 20,
+      "eco idle steps down to 20 FPS",
+    );
+    assert(
+      targetFpsFor({
+        quality: "high",
+        documentHidden: false,
+        windowFocused: true,
+        reduceMotion: true,
+        activeInteraction: false,
+
+      }) === 0,
+      "reduceMotion idle sleeps at 0 FPS (pure demand-driven)",
+    );
+    passed += 1;
+  }
+
+  // 4. DPR caps, strict pacing, and accumulated wall-clock deltas.
+  {
+    assert(maxPixelRatioFor("high", 2.5) === 2, "high caps DPR at 2");
+    assert(maxPixelRatioFor("balanced", 2.0) === 1.5, "balanced caps DPR at 1.5");
+    assert(maxPixelRatioFor("eco", 2.0) === 1, "eco caps DPR at 1");
+    assert(maxPixelRatioFor("balanced", 1.0) === 1, "balanced never upscales 1x display");
+    assert(maxPixelRatioFor("high", Number.NaN) === 1, "non-finite DPR falls back to 1");
+    assert(!shouldRenderFrame(100, 90, 0, false), "demand mode stays idle when clean");
+    assert(shouldRenderFrame(100, 90, 0, true), "dirty wakes demand mode");
+    const deadline = advanceFrameDeadline(100, null, 60);
+    assert(!shouldRenderFrame(115, deadline, 60, true), "dirty camera motion respects the render deadline");
+    assert(shouldRenderFrame(116, deadline, 60, false), "a near deadline snaps to the current rAF");
+    const lowFps = simulationSteps(0.125);
+    assert(lowFps.count === 3 && lowFps.dt <= 0.05 && Math.abs(lowFps.count * lowFps.dt - 0.125) < 1e-9, "8 FPS simulates the full 125 ms");
+    const stalled = simulationSteps(3);
+    assert(stalled.count === 5 && stalled.dt === 0.05 && stalled.elapsed === 0.25, "stalls cap simulation at 250 ms");
+    assert(simulationSteps(-0.1).elapsed === 0, "backwards clock does not run simulation");
+    passed += 1;
+  }
+
+  // 5. Composer Enter-to-send policy covers Enter, Shift+Enter, Ctrl+Enter, Cmd+Enter in both modes.
+  {
+    const enter = { key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false };
+    const shiftEnter = { key: "Enter", shiftKey: true, ctrlKey: false, metaKey: false };
+    const ctrlEnter = { key: "Enter", shiftKey: false, ctrlKey: true, metaKey: false };
+    const cmdEnter = { key: "Enter", shiftKey: false, ctrlKey: false, metaKey: true };
+    const other = { key: "a", shiftKey: false, ctrlKey: true, metaKey: false };
+
+    assert(shouldSendOnKeyDown(enter, true), "Enter sends when enterToSend is true");
+    assert(!shouldSendOnKeyDown(shiftEnter, true), "Shift+Enter inserts newline when enterToSend is true");
+    assert(shouldSendOnKeyDown(ctrlEnter, true), "Ctrl+Enter sends when enterToSend is true");
+    assert(shouldSendOnKeyDown(cmdEnter, true), "Cmd+Enter sends when enterToSend is true");
+
+    assert(!shouldSendOnKeyDown(enter, false), "plain Enter inserts newline when enterToSend is false");
+    assert(!shouldSendOnKeyDown(shiftEnter, false), "Shift+Enter inserts newline when enterToSend is false");
+    assert(shouldSendOnKeyDown(ctrlEnter, false), "Ctrl+Enter sends when enterToSend is false");
+    assert(shouldSendOnKeyDown(cmdEnter, false), "Cmd+Enter sends when enterToSend is false");
+    assert(!shouldAcceptSuggestion(enter, false), "plain Enter inserts newline with suggestions open");
+    assert(shouldAcceptSuggestion(enter, true), "plain Enter can accept suggestions in Enter-to-send mode");
+    assert(shouldAcceptSuggestion({ ...enter, key: "Tab" }, false), "Tab still accepts suggestions");
+    assert(!shouldAcceptSuggestion(ctrlEnter, false) && !shouldAcceptSuggestion(cmdEnter, false), "modified Enter remains a send key");
+    assert(!shouldSendOnKeyDown(other, true) && !shouldSendOnKeyDown(other, false), "non-Enter keys never send");
+    passed += 1;
+  }
+
+  // 6. Persisted UI defaults, validation, and store actions for graphicsQuality & enterToSend.
+  {
+    assert(DEFAULT_GRAPHICS_QUALITY === "balanced", "default graphics quality is balanced");
+    assert(isGraphicsQuality("eco") && !isGraphicsQuality("ultra"), "isGraphicsQuality validates exact union");
+    assert(UI_PREF_KEYS.graphicsQuality === "acr.ui.graphicsQuality", "dedicated graphicsQuality storage key");
+    assert(UI_PREF_KEYS.enterToSend === "acr.ui.enterToSend", "dedicated enterToSend storage key");
+
+    const parsedDefault = parsePersistedUi(null);
+    assert(parsedDefault.graphicsQuality === "balanced", "default persisted graphicsQuality is balanced");
+    assert(parsedDefault.enterToSend === true, "default persisted enterToSend is true");
+
+    const parsedCustom = parsePersistedUi(JSON.stringify({ graphicsQuality: "eco", enterToSend: false }));
+    assert(parsedCustom.graphicsQuality === "eco", "parses eco graphicsQuality");
+    assert(parsedCustom.enterToSend === false, "parses enterToSend=false");
+
+    const parsedInvalid = parsePersistedUi(JSON.stringify({ graphicsQuality: "bogus", enterToSend: "no" }));
+    assert(parsedInvalid.graphicsQuality === "balanced", "invalid graphicsQuality falls back to balanced");
+    assert(parsedInvalid.enterToSend === true, "non-boolean enterToSend falls back to true");
+
+    const prevQuality = useUiStore.getState().graphicsQuality;
+    const prevEnter = useUiStore.getState().enterToSend;
+    useUiStore.getState().setGraphicsQuality("eco");
+    useUiStore.getState().setEnterToSend(false);
+    assert(useUiStore.getState().graphicsQuality === "eco", "store updates graphicsQuality");
+    assert(useUiStore.getState().enterToSend === false, "store updates enterToSend");
+    applyGraphicsQuality("eco");
+    useUiStore.getState().setGraphicsQuality(prevQuality);
+    useUiStore.getState().setEnterToSend(prevEnter);
+    passed += 1;
+  }
+
+  // 7. Only remote commands require acknowledgement and it belongs to the exact command.
+  {
+    for (const [payload, renderedOverflow] of [
+      ["echo narrow", true],
+      ["echo ".repeat(120), false],
+      ["echo \u202Ehidden", false],
+      ["echo unmeasured", null],
+    ] as const) {
+      const declaredByteLength = utf8ByteLength(payload);
+      const reviewKey = reviewIdentityKey("approval|digest|1|2", declaredByteLength, payload);
+      const remote: ApprovalGateInput = {
+        payload, declaredByteLength, reviewKey, renderedOverflow,
+        remote: true, remotePolicy: "low_and_medium_only", riskClass: "low", hasBoundChallenge: true, acknowledgement: null,
+      };
+      const desktop = { ...remote, remote: false, hasBoundChallenge: false };
+      assert(approvalAllowBlock(desktop) === null, "desktop allows without acknowledgement");
+      assert(approvalAllowBlock({ ...desktop, declaredByteLength: declaredByteLength + 1 }) === "byte_length_mismatch", "desktop still verifies byte length");
+      assert(approvalAllowBlock(remote) === "review_required", "remote review requires acknowledgement");
+      const approved = { ...remote, acknowledgement: { key: reviewKey, payload } };
+      assert(approvalAllowBlock(approved) === null, "the exact acknowledged command allows submission");
+      assert(approvalAllowBlock({ ...approved, reviewKey: reviewIdentityKey("approval|digest|1|3", declaredByteLength, payload) }) === "review_required", "the next connection must review again");
+      assert(approvalAllowBlock({ ...approved, acknowledgement: { key: reviewKey, payload: payload.slice(1) } }) === "review_required", "the exact text must also match");
+      assert(approvalAllowBlock({ ...approved, declaredByteLength: declaredByteLength + 1 }) === "byte_length_mismatch", "acknowledgement cannot bypass byte length checks");
+      assert(approvalAllowBlock({ ...approved, hasBoundChallenge: false }) === "remote_view_required", "acknowledgement cannot bypass the challenge");
+      assert(approvalAllowBlock({ ...approved, remotePolicy: "read_and_stop_only" }) === "read_and_stop_only", "acknowledgement cannot bypass policy");
+    }
+    passed += 1;
+  }
+
+  {
+    for (const refreshHz of [60, 120, 144]) {
+      for (const fps of [60, 30, 20, 15, 8]) {
+        let deadline: number | null = null;
+        let frames = 0;
+        const seconds = 20;
+        for (let tick = 0; tick < seconds * refreshHz; tick += 1) {
+          const now = (tick * 1000) / refreshHz + 0.2 * Math.sin(tick);
+          if (!shouldRenderFrame(now, deadline, fps, false)) continue;
+          deadline = advanceFrameDeadline(now, deadline, fps);
+          frames += 1;
+        }
+        assert(Math.abs(frames / seconds - fps) <= 0.05, `${refreshHz} Hz must sustain ${fps} FPS (got ${frames / seconds})`);
+      }
+    }
+    const resumed = advanceFrameDeadline(1010, 20, 60);
+    assert(!shouldRenderFrame(1010, resumed, 60, false), "a stall skips overdue frame deadlines");
+    passed += 1;
+  }
+
+  {
+    const surface = new EventTarget();
+    const element = Object.assign(surface, { getBoundingClientRect: () => ({ left: 0, top: 0 }) });
+    const camera = new CameraController();
+    let wakeups = 0;
+    const router = new InputRouter(element as unknown as HTMLElement, camera, {
+      hitTest: () => null,
+      isBuildPlacing: () => false,
+      reduceMotion: () => true,
+      onCameraGestureMove: () => { wakeups += 1; },
+      onHover: () => undefined,
+      onClick: () => undefined,
+      onDragStart: () => false,
+      onDragMove: () => undefined,
+      onDragEnd: () => undefined,
+      onBuildMove: () => undefined,
+      onBuildCommit: () => undefined,
+    });
+    const pointer = (type: string, pointerId: number, pointerType: string, clientX: number, clientY: number) =>
+      surface.dispatchEvent(Object.assign(new Event(type), { pointerId, pointerType, clientX, clientY, button: 0, buttons: 1 }));
+    const fps = () => targetFpsFor({
+      quality: "balanced", documentHidden: false, windowFocused: true, reduceMotion: true,
+      activeInteraction: camera.hasActiveInput() || router.hasActiveGesture(),
+    });
+    for (const pinch of [false, true]) {
+      const type = pinch ? "touch" : "mouse";
+      pointer("pointerdown", 1, type, 100, 100);
+      if (pinch) pointer("pointerdown", 2, type, 200, 100);
+      const beforeMoves = wakeups;
+      for (let timeMs = 0; timeMs <= 800; timeMs += 100) {
+        pointer("pointermove", 1, type, 110 + timeMs / 10, 105);
+        camera.update(1 / 30, true);
+        assert(fps() === 30, `${type} gesture keeps Reduce Motion awake at ${timeMs} ms`);
+      }
+      assert(wakeups - beforeMoves === 9, `Every accepted ${type} move wakes the engine`);
+      for (let quietMs = 0; quietMs <= 600; quietMs += 100) camera.update(1 / 30, true);
+      assert(!camera.hasActiveInput() && fps() === 30, "A held gesture stays awake after the interaction boost would expire");
+      pointer("pointercancel", 1, type, 190, 105);
+      if (pinch) pointer("pointercancel", 2, type, 200, 100);
+      assert(fps() === 0, "releasing the active gesture restores Reduce Motion sleep");
+    }
+    router.destroy();
+    passed += 1;
+  }
+
+  // 8. Local path autocomplete normalizes Windows slashes, prefers prefixes, and deduplicates.
+  {
+    const hits = buildLocalPathSuggestions(
+      "d:\\proj",
+      ["D:/Project/agent-connect", "D:/Projects/guild-core"],
+      ["D:/Project/agent-connect", "D:/Projects/other"],
+    );
+    assert(hits.length >= 3, "returns normalized prefix hits");
+    assert(hits[0] === "D:/Project/agent-connect", "exact prefix hit ranked first");
+    assert(
+      hits.filter((item) => item.toLowerCase() === "d:/project/agent-connect").length === 1,
+      "deduplicates identical paths across known and live lists",
+    );
+    passed += 1;
+  }
+
+  // 9. Whiteboard quest transitions are strictly human-scoped (agents claim & submit for review).
+  {
+    assert(transitionsFor("todo").length === 0, "humans do not claim todo quests");
+    assert(transitionsFor("in_progress").length === 0, "humans do not submit in-progress quests for review");
+    const reviewActions = transitionsFor("review").map((item) => item.action);
+    assert(reviewActions.includes("approve") && reviewActions.includes("requestChanges"), "humans review submitted quests");
+    assert(transitionsFor("blocked").map((item) => item.action).includes("reopen"), "humans can reopen blocked quests");
+    assert(transitionsFor("done").map((item) => item.action).includes("reopen"), "humans can reopen done quests");
+    passed += 1;
+  }
+
+  {
+    const client = createDemoSandboxClient();
+    const scheduled: Array<() => void> = [];
+    const originalAfter = DemoScheduler.prototype.after;
+    DemoScheduler.prototype.after = (_delayMs, callback) => { scheduled.push(callback); };
+    try {
+      const snapshot = await client.getCampusSnapshot();
+      const projectId = snapshot.seats.find((seat) => seat.lifecycleState === "active")?.projectId;
+      assert(projectId, "Demo has a project with an active agent");
+      const task = await client.createWhiteboardTask({ projectId, title: "Review loop", descriptionMd: "" });
+      assert(task.status === "todo" && task.version === 1 && task.claimedBySeatId === null, "New quest starts unclaimed");
+      const runNext = async () => {
+        const callback = scheduled.shift();
+        assert(callback, "Demo scheduled the agent's next quest action");
+        callback();
+        const board = await client.getWhiteboardSnapshot(projectId);
+        const latest = board.tasks.find(({ taskId }) => taskId === task.taskId);
+        assert(latest, "Quest is readable after the scheduled transition");
+        return latest;
+      };
+      const claim = await runNext();
+      assert(claim.status === "in_progress" && claim.version === 2 && claim.claimedBySeatId, "Agent claims the quest");
+      const review = await runNext();
+      assert(review.status === "review" && review.version === 3, "Agent submits for review");
+      const transition = (expectedVersion: number, status: WhiteboardTaskStatus) =>
+        client.transitionWhiteboardTask({ taskId: task.taskId, expectedVersion, status, claimSeatId: null });
+      const changes = await transition(review.version, "in_progress");
+      assert(changes.status === "in_progress" && changes.version === 4, "Request Changes returns the quest to the agent");
+      const resubmitted = await runNext();
+      assert(resubmitted.status === "review" && resubmitted.version === 5, "Agent resubmits the requested changes");
+      let conflict = false;
+      try {
+        await transition(review.version, "done");
+      } catch (error) {
+        conflict = error instanceof Error && "code" in error && error.code === "CONFLICT";
+      }
+      assert(conflict, "Approving a stale review version still conflicts");
+      const done = await transition(resubmitted.version, "done");
+      assert(done.status === "done" && done.version === 6, "Approval completes the quest");
+      const reopened = await transition(done.version, "todo");
+      assert(reopened.status === "todo" && reopened.version === 7 && reopened.claimedBySeatId === null, "Reopen clears the previous claim");
+      const reclaimed = await runNext();
+      assert(reclaimed.status === "in_progress" && reclaimed.version === 8 && reclaimed.claimedBySeatId, "Agent claims the reopened quest");
+      const reopenedReview = await runNext();
+      assert(reopenedReview.status === "review" && reopenedReview.version === 9, "Reopened quest returns to review");
+    } finally {
+      DemoScheduler.prototype.after = originalAfter;
+      client.dispose();
+    }
+    passed += 1;
+  }
+
+  // 10. Batch room expansion inherits edge floor kinds and splits huge expansions into <=256-edit chunks.
+  {
+    const smallTiles = [];
+    for (let gz = 0; gz < 10; gz += 1) {
+      for (let gx = 0; gx < 12; gx += 1) {
+        smallTiles.push({ gx, gz, tileKind: gz >= 8 ? "stone" : "wood", variant: null });
+      }
+    }
+    const south = planRoomExpansion(smallTiles, "south", 4);
+    assert(south.ok && south.nextWidth === 12 && south.nextHeight === 14, "south +4 grows depth to 14");
+    assert(south.addedCount === 48 && south.chunks.length === 1, "48 tiles fit in 1 batch chunk");
+    const firstSouthEdit = south.chunks[0]?.[0];
+    assert(
+      firstSouthEdit?.kind === "set_tile" && firstSouthEdit.tile.tileKind === "tile_stone",
+      "south expansion inherits southern stone terrace kind",
+    );
+
+    const bigTiles = [];
+    for (let gz = 0; gz < 40; gz += 1) {
+      for (let gx = 0; gx < 40; gx += 1) {
+        bigTiles.push({ gx, gz, tileKind: "wood", variant: null });
+      }
+    }
+    const allBig = planRoomExpansion(bigTiles, "all", 8);
+    // (40+16)^2 - 40^2 = 56^2 - 1600 = 3136 - 1600 = 1536 tiles -> 6 exact chunks of 256!
+    assert(allBig.ok && allBig.nextWidth === 56 && allBig.nextHeight === 56, "all +8 grows 40x40 to 56x56");
+    assert(allBig.addedCount === 1536, `expected 1536 added tiles, got ${allBig.addedCount}`);
+    assert(allBig.chunks.length === 6, `expected 6 chunks of <=${ROOM_EXPAND_CHUNK_LIMIT}, got ${allBig.chunks.length}`);
+    assert(
+      allBig.chunks.every((chunk) => chunk.length > 0 && chunk.length <= ROOM_EXPAND_CHUNK_LIMIT),
+      "every expansion chunk respects the 256-edit batch limit",
+    );
+    passed += 1;
+  }
+
+  {
+    const defaults = parsePersistedUi(null);
+    assert(defaults.idleWanderingEnabled && defaults.showSpeechBubbles && defaults.showMinimap, "campus toggles default on");
+    assert(defaults.showNameplates === "always", "nameplates default to always");
+    const parsed = parsePersistedUi('{"idleWanderingEnabled":false,"showSpeechBubbles":false,"showNameplates":"hover","showMinimap":false}');
+    assert(!parsed.idleWanderingEnabled && !parsed.showSpeechBubbles && !parsed.showMinimap, "legacy JSON parses disabled campus settings");
+    assert(parsed.showNameplates === "hover", "legacy JSON parses hover mode");
+    const invalid = parsePersistedUi('{"idleWanderingEnabled":"false","showSpeechBubbles":0,"showNameplates":true,"showMinimap":null}');
+    assert(invalid.idleWanderingEnabled && invalid.showSpeechBubbles && invalid.showMinimap, "invalid campus toggles fall back to defaults");
+    assert(invalid.showNameplates === "always", "invalid nameplate mode falls back to always");
+
+    const previous = useUiStore.getState();
+    const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const storage = new Map<string, string>();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+      } },
+    });
+    try {
+      previous.setIdleWanderingEnabled(false);
+      previous.setShowSpeechBubbles(false);
+      previous.setShowNameplates("hover");
+      previous.setShowMinimap(false);
+      const live = useUiStore.getState();
+      assert(!live.idleWanderingEnabled && !live.showSpeechBubbles && !live.showMinimap && live.showNameplates === "hover", "actions update campus and HUD state");
+      const loaded = loadPersistedUi();
+      assert(!loaded.idleWanderingEnabled && !loaded.showSpeechBubbles && !loaded.showMinimap && loaded.showNameplates === "hover", "separate localStorage keys round-trip the four settings");
+      assert(storage.size === 4, "each setting owns one storage key");
+    } finally {
+      if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor);
+      else Reflect.deleteProperty(globalThis, "window");
+      useUiStore.setState({
+        idleWanderingEnabled: previous.idleWanderingEnabled,
+        showSpeechBubbles: previous.showSpeechBubbles,
+        showNameplates: previous.showNameplates,
+        showMinimap: previous.showMinimap,
+      });
+    }
+    passed += 1;
+  }
+
+  {
+    const planner = new IdleLifePlanner();
+    const seat: IdleSeatInput = {
+      seatId: "campus-settings-test",
+      autonomyMode: "living",
+      lifecycleState: "active",
+      userPaused: false,
+      derivedAnimation: "ready_hot",
+      hasActiveTurn: false,
+      hasPendingApproval: false,
+      hasManualFloorOverride: false,
+      isDragging: false,
+      pos: { gx: 0.5, gz: 0.5 },
+      homePoint: { gx: 0.5, gz: 0.5 },
+    };
+    const world: IdleWorldContext = {
+      walkable: new Set(["0,0", "1,0", "2,0", "3,0"]),
+      blocked: new Set(),
+      spots: [{
+        objectId: "lounge",
+        assetId: "prop_sofa",
+        tile: { gx: 3, gz: 0 },
+        point: { gx: 3.5, gz: 0.5 },
+        faceDir: { gx: 0, gz: 1 },
+      }],
+    };
+    const steps = Math.ceil(IDLE_MAX_WAIT_S) + 2;
+    for (let step = 0; step < steps; step += 1) {
+      const directive = planner.update(1, [seat], world, { reduceMotion: false, wanderingEnabled: false }).get(seat.seatId);
+      assert(directive?.kind === "none", "disabled wandering leaves a parked seat at home");
+    }
+    let wentOut = false;
+    for (let step = 0; step < steps; step += 1) {
+      const directive = planner.update(1, [seat], world, { reduceMotion: false, wanderingEnabled: true }).get(seat.seatId);
+      if (directive?.kind === "stroll") {
+        wentOut = true;
+        break;
+      }
+    }
+    assert(wentOut, "enabling wandering resumes departure scheduling");
+    const awaySeat = { ...seat, pos: { gx: 2.5, gz: 0.5 } };
+    const returning = planner.update(1, [awaySeat], world, { reduceMotion: false, wanderingEnabled: false }).get(seat.seatId);
+    assert(returning?.kind === "preempt_home" && !returning.snap, "disabling mid-stroll routes the seat back home");
+    passed += 1;
+  }
+
+  // PaperAirplaneFx reports active work during mention fade-in and reduce-motion calm pulses, then idles cleanly.
+  {
+    const tex = new Texture();
+    const fx = new PaperAirplaneFx(resolveCampusPalette(), { glow: tex, dash: tex, sparkle: tex });
+    const locate: FxSeatLocator = {
+      anchor: (seatId) => seatId === "a"
+        ? { feet: { x: 0, y: 0, z: 0 }, headTop: { x: 0, y: 1.5, z: 0 } }
+        : { feet: { x: 4, y: 0, z: 0 }, headTop: { x: 4, y: 1.5, z: 0 } },
+      gridPoint: (seatId) => seatId === "a" ? { gx: 0, gz: 0 } : { gx: 4, gz: 0 },
+    };
+    const ctx = { reduceMotion: true, locate, screenToWorld: () => ({ x: 0, y: 1, z: 0 }) };
+    try {
+      assert(!fx.hasActiveFx(), "idle fx reports no active work");
+      fx.setMentionTarget({ seatId: "a", origin: null });
+      assert(fx.hasActiveFx(), "mention target stays active during fade-in under reduceMotion");
+      fx.update(0.2, ctx);
+      assert(fx.hasActiveFx(), "mention fade-in still active before 0.35s");
+      fx.update(0.2, ctx);
+      assert(!fx.hasActiveFx(), "mention fade-in finishes cleanly after 0.35s");
+      fx.setMentionTarget(null);
+
+      const flight = fx.launch("a", "b", locate);
+      assert(flight !== null && fx.hasActiveFx(), "launched flight keeps reduceMotion loop awake");
+      fx.update(0.8, ctx);
+      assert(fx.hasActiveFx(), "calm pulse remains active mid-envelope");
+      fx.update(0.8, ctx);
+      assert(!fx.hasActiveFx(), "calm pulse completes and clears after 1.4s");
+    } finally {
+      fx.destroy();
+      tex.dispose();
+    }
+    passed += 1;
+  }
+
+  return { passed };
+}

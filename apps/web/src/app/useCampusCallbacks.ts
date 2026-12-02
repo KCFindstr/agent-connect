@@ -7,7 +7,7 @@
 import { useMemo } from "react";
 
 import type { BuildPlacementPreview, CampusActionCallbacks } from "../campus";
-import { nextRot, normalizeRot } from "../campus";
+import { nextRot, normalizeRot } from "../campus/IsoMath";
 import { handleCharacterDrop } from "../features/drag-guard";
 import { isProjectAnchorKind } from "../services";
 import { seatApprovals, useGuildStore, useUiStore } from "../stores";

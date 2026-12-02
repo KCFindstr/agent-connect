@@ -2,12 +2,12 @@
  * Unit tests for true 3D depth ordering in the 2.5D campus, run against all three theme packs'
  * `furniture.json` (Modern Studio, Sunlit Fantasy, Cyberpunk Loft).
  *
- * Every sprite (furniture strip, separate chair, character, subagent) is a vertical camera-facing
+ * Every sprite (furniture strip, chair layer, character, subagent) is a vertical camera-facing
  * plane through one floor point; the tests place them exactly like the layers do
  * (`furnitureSpritePlanes`), then read the real orthographic camera depth of both surfaces at a pixel
  * they share, i.e. what the hardware depth buffer compares:
- * - seated stacking in all 4 orientations: SE/SW `desk < sitter < chair backrest`, NW/NE
- *   `chair < sitter < desk`, clear of the sitter's whole micro-offset part stack,
+ * - seated stacking in all four sitter orientations: SE/SW `backrest < base < sitter < desk`, NW/NE
+ *   `base < sitter < backrest`, clear of the sitter's whole micro-offset part stack,
  * - walkers clearly behind / in front of every station (including both strips of 2x1 desks),
  * - props and subagent mini-chibis at their true floor coordinates (no painter bias),
  * - multi-tile strips seamless and standing on their true footprint tiles,
@@ -165,24 +165,29 @@ export function runDepthOrdering3dTests(): { passed: number } {
           }
           stackChecks += 1;
         }
-        const chairs = layout.planes.filter((p) => p.role === "chair");
-        if (seat.seatedPose) assert(chairs.length > 0, `${label}: chaired station draws its separate chair`);
-        for (const chair of chairs) {
-          const chairS = depthSum(chair.ground);
-          const pixel = overlap(sitter, chair.rect) ?? rectCenter(chair.rect);
-          if (layout.chairDrawOrder === "in_front_of_character") {
-            assert(seat.isBack, `${label}: backrest covers only back-3/4 sitters`);
-            assert(chairS > sitterS + CHARACTER_STACK_S + CLEARANCE, `${label}: chair backrest in front of the whole sitter stack`);
-            assertNearer(camera, chair.ground, seat.point, pixel, `${label}: chair backrest occludes sitter`);
-            for (const strip of fronts) assert(chairS > depthSum(strip.ground), `${label}: desk < sitter < chair backrest`);
-          } else {
-            assert(!seat.isBack, `${label}: front-3/4 sitter leans against a chair behind them`);
-            assert(chairS < sitterS - CLEARANCE, `${label}: chair sorts behind front-3/4 sitter`);
-            assertNearer(camera, seat.point, chair.ground, pixel, `${label}: sitter occludes chair`);
-            for (const strip of fronts) assert(chairS < depthSum(strip.ground), `${label}: chair < sitter < desk`);
-          }
-          stackChecks += 1;
+        if (!seat.seatedPose) continue;
+        // Placement rotates the desk. The sitter faces its opposite compass direction.
+        const sitterRot = (rot + 2) % 4;
+        const facingAway = sitterRot === 2 || sitterRot === 3;
+        const backrest = layout.planes.find((p) => p.role === "chairBackrest");
+        const seatBase = layout.planes.find((p) => p.role === "chairSeatBase");
+        assert(backrest !== undefined && seatBase !== undefined && backrest.file !== seatBase.file, `${label}: separate chair layers`);
+        assert(backrest.rect.x === seatBase.rect.x && backrest.rect.y === seatBase.rect.y
+          && backrest.rect.width === seatBase.rect.width && backrest.rect.height === seatBase.rect.height,
+        `${label}: chair layers share one pixel-aligned rectangle`);
+        assert(seat.isBack === facingAway, `${label}: seat view matches facing rotation ${sitterRot}`);
+        assert(depthSum(seatBase.ground) < sitterS - CLEARANCE, `${label}: seat and wheels sit behind the character`);
+        assertNearer(camera, seat.point, seatBase.ground, overlap(sitter, seatBase.rect) ?? rectCenter(seatBase.rect), `${label}: sitter occludes the chair base`);
+        const backrestS = depthSum(backrest.ground);
+        const pixel = overlap(sitter, backrest.rect) ?? rectCenter(backrest.rect);
+        if (facingAway) {
+          assert(backrestS > sitterS + CHARACTER_STACK_S + CLEARANCE, `${label}: backrest occludes the whole sitter stack`);
+          assertNearer(camera, backrest.ground, seat.point, pixel, `${label}: backrest occludes the sitter`);
+        } else {
+          assert(backrestS < depthSum(seatBase.ground) && backrestS < sitterS - CLEARANCE, `${label}: backrest sits behind the base and sitter`);
+          assertNearer(camera, seat.point, backrest.ground, pixel, `${label}: sitter occludes the backrest`);
         }
+        stackChecks += 2;
       }
     }
   }

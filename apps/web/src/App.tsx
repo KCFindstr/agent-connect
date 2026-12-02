@@ -9,12 +9,11 @@
  * `?design` shows the Phase A design-system preview.
  */
 import type { ReactElement, RefObject } from "react";
-import { useEffect, useMemo, useRef } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef } from "react";
 
-import { GuildPlayground } from "./app/GuildPlayground";
 import { ModalLayer } from "./app/ModalLayer";
-import type { CampusCanvasHandle } from "./campus";
-import { CompanionUnlockGate, PocketCompanionShell } from "./features/companion";
+import type { CampusCanvasHandle } from "./campus/CampusCanvas";
+import { CompanionUnlockGate } from "./features/companion";
 import type { CanvasActions } from "./features/palette";
 import { useCommandPaletteHotkey } from "./features/palette";
 import { isDesktopViewport, useViewport } from "./hooks";
@@ -23,6 +22,9 @@ import { useGuildStore, useUiStore } from "./stores";
 import { GuildToastStack, RewardBurstOverlay } from "./ui";
 
 const SHOW_DESIGN_PREVIEW = new URLSearchParams(window.location.search).has("design");
+const GuildPlayground = lazy(() => import("./app/GuildPlayground").then(({ GuildPlayground }) => ({ default: GuildPlayground })));
+const PocketCompanionShell = lazy(() => import("./features/companion/PocketCompanionShell")
+  .then(({ PocketCompanionShell }) => ({ default: PocketCompanionShell })));
 
 function useCanvasActions(): { canvasRef: RefObject<CampusCanvasHandle | null>; canvas: CanvasActions } {
   const canvasRef = useRef<CampusCanvasHandle>(null);
@@ -64,7 +66,9 @@ function GuildApp(): ReactElement {
 
   return (
     <>
-      {isPhone ? <PocketCompanionShell /> : <GuildPlayground canvasRef={canvasRef} />}
+      <Suspense fallback={null}>
+        {isPhone ? <PocketCompanionShell /> : <GuildPlayground canvasRef={canvasRef} />}
+      </Suspense>
       <ModalLayer canvas={canvas} campus={!isPhone} />
       {lockPreview && transportMode !== "companion" ? <CompanionUnlockGate /> : null}
     </>

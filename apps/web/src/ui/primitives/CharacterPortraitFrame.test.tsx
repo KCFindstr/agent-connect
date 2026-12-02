@@ -89,5 +89,21 @@ export function runCharacterPortraitFrameTests(): { passed: number } {
   assert(!fallbackPlainHtml.includes("pcr-portrait-ring"), "fallback plain portrait must omit ring layer");
   passed += 1;
 
+  for (const [ratio, band, fill] of [
+    [null, "cool", "0%"],
+    [0.64, "cool", "64%"],
+    [0.7, "warm", "70%"],
+    [0.9, "alert", "90%"],
+    [1.2, "alert", "100%"],
+  ] as const) {
+    const usage = renderToStaticMarkup(
+      <CharacterPortraitFrame family="gpt" name="GPT" utilization={{ ratio, label: "Live usage" }} />,
+    );
+    assert(usage.includes('data-usage="' + band + '"'), "usage ring selects the correct load band");
+    assert(usage.includes("--pf-usage-fill:" + fill), "usage ring preserves the filled arc");
+    assert(usage.includes("Live usage"), "usage source is included in the accessible name");
+  }
+  passed += 1;
+
   return { passed };
 }

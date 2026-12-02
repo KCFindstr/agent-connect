@@ -10,7 +10,7 @@ import { assertValidProjectName, assertValidProjectPatch } from "../projectPatch
 import { randomId } from "../requestId";
 import { patchPod } from "../snapshotPatch";
 import type { ProjectPodDraft, SeatRelocationRequest } from "../types";
-import { nowIso } from "./constants";
+import { nowIso, pseudoSha256 } from "./constants";
 import { markProjectFieldUserOwned, syncProjectWorkspaces } from "./world";
 import type { DemoWorld } from "./world";
 
@@ -132,6 +132,47 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
   if (next.name !== existing.name) markProjectFieldUserOwned(world, existing.id, "name");
   const updated: ProjectPod = { ...next, policyRevision: existing.policyRevision + 1 };
   world.snapshot = patchPod(world.snapshot, existing.id, updated);
+  // Changing the bound repository resets trust on all live seats of this pod (fail-closed).
+  if (repoPath !== existing.repoPath) {
+    world.snapshot = {
+      ...world.snapshot,
+      seats: world.snapshot.seats.map((seat) =>
+        seat.projectId === existing.id
+          ? {
+              ...seat,
+              trustProfile: "untrusted",
+              approvalMode: "manual",
+            }
+          : seat,
+      ),
+    };
+  }
+  syncProjectWorkspaces(world);
+  return updated;
+}
+
+/** Trust or revoke trust for a project workspace, updating its pod hash and live seat trust profiles. */
+export function setDemoProjectTrust(world: DemoWorld, projectId: string, trusted: boolean): ProjectPod {
+  const existing = world.snapshot.projects.find((pod) => pod.id === projectId);
+  if (!existing) throw new DaemonClientError("NOT_FOUND", `project \`${projectId}\``);
+  if (trusted && (!existing.repoPath || !existing.repoPath.trim())) {
+    throw invalid("Bind a repository folder before trusting this workspace");
+  }
+  const nextTrustHash = trusted && existing.repoPath ? `trust-${pseudoSha256(existing.repoPath).slice(0, 6)}` : null;
+  const updated: ProjectPod = {
+    ...existing,
+    repoTrustHash: nextTrustHash,
+    policyRevision: existing.policyRevision + 1,
+  };
+  world.snapshot = {
+    ...patchPod(world.snapshot, existing.id, updated),
+    seats: world.snapshot.seats.map((seat) => {
+      if (seat.projectId !== existing.id) return seat;
+      const nextTrust = trusted ? "user_trusted" : "untrusted";
+      const nextApproval = !trusted && seat.approvalMode !== "manual" ? "manual" : seat.approvalMode;
+      return { ...seat, trustProfile: nextTrust, approvalMode: nextApproval };
+    }),
+  };
   syncProjectWorkspaces(world);
   return updated;
 }

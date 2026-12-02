@@ -262,8 +262,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": 16,
-              "y": -50
+              "x": 15,
+              "y": -54
             },
             "farTint": true,
             "deform": {
@@ -398,8 +398,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": -16,
-              "y": -46
+              "x": -21,
+              "y": -52
             },
             "farTint": false,
             "deform": {
@@ -443,10 +443,10 @@
         "zOrder": [
           "tail",
           "armFar",
+          "armNear",
           "legFar",
           "legNear",
           "torso",
-          "armNear",
           "head"
         ],
         "parts": {
@@ -494,8 +494,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": 16,
-              "y": -50
+              "x": -18,
+              "y": -52
             },
             "farTint": true,
             "deform": {
@@ -630,8 +630,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": -16,
-              "y": -46
+              "x": 14,
+              "y": -56
             },
             "farTint": false,
             "deform": {
@@ -909,8 +909,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": 16,
-              "y": -48
+              "x": 14,
+              "y": -54
             },
             "farTint": true,
             "deform": {
@@ -1045,8 +1045,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": -14,
-              "y": -44
+              "x": -18,
+              "y": -52
             },
             "farTint": false,
             "deform": {
@@ -1110,10 +1110,10 @@
       "back": {
         "zOrder": [
           "armFar",
+          "armNear",
           "legFar",
           "legNear",
           "torso",
-          "armNear",
           "head"
         ],
         "parts": {
@@ -1128,8 +1128,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": 16,
-              "y": -48
+              "x": -16,
+              "y": -51
             },
             "farTint": true,
             "deform": {
@@ -1264,8 +1264,8 @@
               "y": 0.1
             },
             "offset": {
-              "x": -14,
-              "y": -44
+              "x": 12,
+              "y": -54
             },
             "farTint": false,
             "deform": {
@@ -1631,7 +1631,7 @@
             },
             "offset": {
               "x": 18,
-              "y": -52
+              "y": -53
             },
             "farTint": true,
             "deform": {
@@ -1766,8 +1766,8 @@
               "y": 0.09
             },
             "offset": {
-              "x": -10,
-              "y": -46
+              "x": -16,
+              "y": -55
             },
             "farTint": false,
             "deform": {
@@ -1809,13 +1809,13 @@
       "back": {
         "zOrder": [
           "tail",
+          "armFar",
+          "armNear",
           "wingFar",
           "wingNear",
-          "armFar",
           "legFar",
           "legNear",
           "torso",
-          "armNear",
           "head"
         ],
         "parts": {
@@ -1929,8 +1929,8 @@
               "y": 0.09
             },
             "offset": {
-              "x": 18,
-              "y": -52
+              "x": -18,
+              "y": -53
             },
             "farTint": true,
             "deform": {
@@ -2065,8 +2065,8 @@
               "y": 0.09
             },
             "offset": {
-              "x": -10,
-              "y": -46
+              "x": 12,
+              "y": -54
             },
             "farTint": false,
             "deform": {

@@ -6,12 +6,9 @@
  * variant, and `allowedChoices` win. Vendor choices are offered only where their normalized choice is
  * in that allowed set (opaque `choiceId`s forwarded verbatim), and membership is re-checked at submit.
  *
- * Gate (P0-03), identical on desktop, tablet, and phone: a long, scrolling, or hidden-character payload
- * must be reviewed to its end and acknowledged; the acknowledgement is bound to the exact reviewed
- * identity (approval, digest, epoch, connGen, byte length, and text). Remote Allow additionally needs
- * the freshly fetched action-bound view and its server challenge, and the `RemoteApprovalPolicy` may
- * keep Allow desktop-only. The click handler re-verifies the gate and takes a synchronous submission
- * lock, so double clicks / Enter spam cannot bypass or duplicate. Deny / Cancel are never gated.
+ * Allow requires the full canonical payload and matching byte length. Remote Allow additionally
+ * requires a bound server challenge, remote policy clearance, and acknowledgement for commands
+ * that need full review. Submission rechecks the gate and locks synchronously.
  */
 import type {
   ApprovalChoice,
@@ -22,7 +19,7 @@ import type {
 } from "@acr/shared-types";
 import { FileDown, Monitor, ShieldAlert, TriangleAlert } from "lucide-react";
 import type { ReactElement } from "react";
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import type { TranslateFn } from "../../../i18n";
 import { useI18n } from "../../../i18n";
@@ -32,9 +29,8 @@ import { GuildBadge, GuildButton, cx, useLatestRef } from "../../../ui";
 import { IsolatedLabel, countHiddenControls } from "../../shared/bidiSafe";
 import { formatCountdown, useNow } from "../../shared/useNow";
 import { BLOCK_MESSAGE, approvalAllowBlock, policyBlockOf } from "./approvalGate";
-import { FullCommandGate } from "./FullCommandGate";
-import type { ReviewAcknowledgement } from "./remotePolicy";
-import { isReviewAcknowledged, lineCount, reviewBindingKey, reviewIdentityKey, utf8ByteLength } from "./remotePolicy";
+import { consoleOverflows, FullCommandGate } from "./FullCommandGate";
+import { lineCount, reviewBindingKey, reviewIdentityKey, utf8ByteLength } from "./remotePolicy";
 
 const RISK_TONE: Readonly<Record<ApprovalRiskClass, JewelTone>> = { low: "mint", medium: "gold", high: "rose" };
 const CHOICE_VARIANT: Readonly<Record<ApprovalChoice, GuildButtonVariant>> = {
@@ -70,12 +66,6 @@ function isAllow(choice: ApprovalChoice): boolean {
   return choice === "allow_once" || choice === "allow_always";
 }
 
-/** Overflow measured for one review identity (stale reports of a previous payload never apply). */
-interface OverflowReading {
-  key: string;
-  overflowing: boolean;
-}
-
 export interface ToolApprovalCardProps {
   approval: ApprovalRecord;
   childName: string | null;
@@ -101,30 +91,36 @@ export function ToolApprovalCard({
   const now = useNow(1000);
   const fetchApprovalPayload = useGuildStore((state) => state.fetchApprovalPayload);
   const decideApproval = useGuildStore((state) => state.decideApproval);
-  const [ack, setAck] = useState<ReviewAcknowledgement | null>(null);
-  const [overflow, setOverflow] = useState<OverflowReading | null>(null);
   const [loading, setLoading] = useState(false);
   const [deciding, setDeciding] = useState<string | null>(null);
   const submittingRef = useRef(false);
+  const consoleRef = useRef<HTMLPreElement>(null);
+  const [acknowledgement, setAcknowledgement] = useState<{ key: string; payload: string } | null>(null);
+  const [overflow, setOverflow] = useState<{ key: string; payload: string; value: boolean | null } | null>(null);
 
-  const payload = view ? view.canonicalPayload : approval.canonicalPayload;
+  const payload = view?.canonicalPayload ?? (remote ? "" : approval.canonicalPayload);
   const declaredBytes = view?.payloadByteLen ?? approval.payloadByteLen;
   const reviewKey = reviewIdentityKey(reviewBindingKey(approval), declaredBytes, payload);
   const actualBytes = payload === "" ? null : utf8ByteLength(payload);
   const byteMismatch = actualBytes !== null && actualBytes !== declaredBytes;
   const riskClass = view?.riskClass ?? approval.riskClass;
-  const allowBlock = approvalAllowBlock({
+  const reportOverflow = useCallback((value: boolean | null) => {
+    setOverflow({ key: reviewKey, payload, value });
+  }, [reviewKey, payload]);
+  const gateInput = {
     payload,
     declaredByteLength: declaredBytes,
-    renderedOverflow: overflow?.key === reviewKey ? overflow.overflowing : null,
-    acknowledged: isReviewAcknowledged(ack, reviewKey, payload),
+    reviewKey,
+    renderedOverflow: overflow?.key === reviewKey && overflow.payload === payload ? overflow.value : null,
+    acknowledgement,
     remote,
     remotePolicy,
     requireStepUpForHighRisk,
     riskClass,
     hasBoundChallenge: Boolean(view?.remoteChallengeToken),
-  });
-  const allowBlockRef = useLatestRef(allowBlock);
+  };
+  const allowBlock = approvalAllowBlock(gateInput);
+  const gateInputRef = useLatestRef(gateInput);
   const allowedRef = useLatestRef(authoritativeAllowedChoices(approval, view));
   const options = decisionOptions(approval, view, t);
   const policyBlock = policyBlockOf(allowBlock);
@@ -140,9 +136,14 @@ export function ToolApprovalCard({
 
   const decide = async (option: DecisionOption): Promise<void> => {
     if (submittingRef.current) return;
-    // Re-verify the gate and the authoritative allowed set at submission time, not just at render time.
+    // Read the live console size, including changes the observer hasn't reported yet.
     if (!allowedRef.current.includes(option.normalizedChoice)) return;
-    if (isAllow(option.normalizedChoice) && allowBlockRef.current !== null) return;
+    const latest = gateInputRef.current;
+    if (latest.reviewKey !== reviewKey || latest.payload !== payload) return;
+    if (isAllow(option.normalizedChoice) && approvalAllowBlock({
+      ...latest,
+      renderedOverflow: latest.remote ? consoleOverflows(consoleRef.current) : null,
+    }) !== null) return;
     submittingRef.current = true;
     setDeciding(option.key);
     try {
@@ -200,26 +201,26 @@ export function ToolApprovalCard({
       ) : null}
       {payload === "" ? null : (
         <FullCommandGate
-          key={reviewKey}
+          key={remote ? `remote:${reviewKey}` : `desktop:${reviewKey}`}
           payload={payload}
           byteLength={declaredBytes}
-          acknowledged={isReviewAcknowledged(ack, reviewKey, payload)}
-          onAcknowledge={() => setAck({ key: reviewKey, text: payload })}
-          onOverflowChange={(overflowing) => setOverflow({ key: reviewKey, overflowing })}
+          review={remote ? {
+            consoleRef,
+            overflow: gateInput.renderedOverflow,
+            acknowledged: acknowledgement?.key === reviewKey && acknowledgement.payload === payload,
+            onOverflowChange: reportOverflow,
+            onAcknowledge: () => setAcknowledgement({ key: reviewKey, payload }),
+          } : undefined}
         />
       )}
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
-        {cwd ? (
-          <>
-            <dt className="font-bold text-ink-muted">{t("approvals.cwd")}</dt>
-            <dd className="min-w-0 font-mono break-all text-ink">
-              <IsolatedLabel text={cwd} reveal="all" />
-            </dd>
-          </>
-        ) : null}
-        <dt className="font-bold text-ink-muted">{t("approvals.digest")}</dt>
-        <dd className="min-w-0 font-mono break-all text-ink">{approval.canonicalActionDigest}</dd>
-      </dl>
+      {cwd ? (
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">
+          <dt className="font-bold text-ink-muted">{t("approvals.cwd")}</dt>
+          <dd className="min-w-0 font-mono break-all text-ink">
+            <IsolatedLabel text={cwd} reveal="all" />
+          </dd>
+        </dl>
+      ) : null}
       {allowBlock !== null && policyBlock === null && !needsFetch ? (
         <p className="text-[12px] font-bold text-rose-deep">{t(BLOCK_MESSAGE[allowBlock])}</p>
       ) : null}

@@ -9,15 +9,21 @@
  */
 import {
   Archive,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Ban,
   Check,
   ChevronDown,
   ChevronRight,
   Download,
+  Expand,
   Focus,
   Gamepad2,
   LayoutGrid,
   LockKeyhole,
+  Maximize2,
   Package,
   Redo2,
   RotateCw,
@@ -31,7 +37,7 @@ import type { LucideIcon } from "lucide-react";
 import type { ChangeEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { nextRot } from "../../campus";
+import { nextRot } from "../../campus/IsoMath";
 import { useI18n } from "../../i18n";
 import { isProjectAnchorKind } from "../../services";
 import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
@@ -55,6 +61,8 @@ import { getDesktopCampusLayoutContext, isDesktopCampusReady } from "./campusRea
 import { facingLabelKey, facingNameKey } from "./projectFounding";
 import type { RoomPresetId } from "./roomPresets";
 import { ROOM_PRESETS, planRoomPreset } from "./roomPresets";
+import type { ExpandDirection, ExpandStep } from "./roomExpand";
+import { EXPAND_STEPS, computeRoomSummary, planRoomExpansion } from "./roomExpand";
 import { useBuildHotkeys } from "./useBuildHotkeys";
 
 /** Gap between the dock's top edge and the floating Layouts popover. */
@@ -195,11 +203,17 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
 
   const [category, setCategory] = useState<BuildCatalogCategory>("all");
   const [layoutsOpen, setLayoutsOpen] = useState(false);
+  const [expandOpen, setExpandOpen] = useState(false);
+  const [expandStep, setExpandStep] = useState<ExpandStep>(4);
   const [busyLayout, setBusyLayout] = useState(false);
   const [layoutsLeftPx, setLayoutsLeftPx] = useState(0);
+  const [expandLeftPx, setExpandLeftPx] = useState(0);
   const layoutsWrapRef = useRef<HTMLDivElement>(null);
   const layoutsTriggerRef = useRef<HTMLButtonElement>(null);
   const layoutsMenuRef = useRef<HTMLDivElement>(null);
+  const expandWrapRef = useRef<HTMLDivElement>(null);
+  const expandTriggerRef = useRef<HTMLButtonElement>(null);
+  const expandMenuRef = useRef<HTMLDivElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
   const campusReadyRef = useRef(campusReady);
   campusReadyRef.current = campusReady;
@@ -222,7 +236,10 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   }, []);
 
   useEffect(() => {
-    if (!canMutate) setLayoutsOpen(false);
+    if (!canMutate) {
+      setLayoutsOpen(false);
+      setExpandOpen(false);
+    }
   }, [canMutate]);
 
   // Anchor the popover above the whole dock: vertical offset is pure CSS (`bottom: calc(100% + gap)`
@@ -271,6 +288,89 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [layoutsOpen]);
+
+  useLayoutEffect(() => {
+    if (!expandOpen) return undefined;
+    const place = (): void => {
+      const menu = expandMenuRef.current;
+      const trigger = expandTriggerRef.current;
+      const host = menu?.offsetParent;
+      if (!menu || !trigger || !(host instanceof HTMLElement)) return;
+      const hostRect = host.getBoundingClientRect();
+      const triggerRect = trigger.getBoundingClientRect();
+      const maxLeft = Math.max(0, hostRect.width - menu.offsetWidth);
+      const desired = triggerRect.left - hostRect.left;
+      setExpandLeftPx(Math.round(Math.min(Math.max(desired, 0), maxLeft)));
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [expandOpen]);
+
+  useEffect(() => {
+    if (!expandOpen) return undefined;
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null;
+      if (target && expandWrapRef.current && !expandWrapRef.current.contains(target)) {
+        setExpandOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setExpandOpen(false);
+        expandTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [expandOpen]);
+
+  const roomSummary = computeRoomSummary(snapshot?.tiles ?? []);
+
+  const expandRoom = async (direction: ExpandDirection): Promise<void> => {
+    if (!canMutate || !guild().snapshot || busyLayout) return;
+    setBusyLayout(true);
+    try {
+      const label = t("build.expand.batchLabel", { step: expandStep });
+      const planned: { value: ReturnType<typeof planRoomExpansion> | null } = { value: null };
+      const result = await guild().applyPlannedBuildChunks((liveSnapshot) => {
+        const nextPlan = planRoomExpansion(liveSnapshot.tiles, direction, expandStep);
+        planned.value = nextPlan;
+        if (!nextPlan.ok) return null;
+        return { label, chunks: nextPlan.chunks };
+      });
+      const plan = planned.value;
+      if (!plan) return;
+      if (!plan.ok) {
+        pushToast({ tone: "warning", title: t(plan.errorKey) });
+        return;
+      }
+      const committedTiles = plan.chunks
+        .slice(0, result.committedChunks)
+        .reduce((sum, chunk) => sum + chunk.length, 0);
+      if (result.stopped) {
+        pushToast({
+          tone: "warning",
+          title: t("build.expand.stopped"),
+          message: t("build.expand.committed", { tiles: committedTiles, chunks: result.committedChunks }),
+        });
+      } else {
+        pushToast({
+          tone: "success",
+          title: t("build.expand.done", { width: plan.nextWidth, height: plan.nextHeight }),
+          message: t("build.expand.added", { count: committedTiles }),
+        });
+      }
+    } finally {
+      setBusyLayout(false);
+    }
+  };
 
   const ui = useUiStore.getState;
   const guild = useGuildStore.getState;
@@ -335,14 +435,22 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   };
 
   const applyPreset = async (presetId: RoomPresetId, title: string): Promise<void> => {
-    const live = guild().snapshot;
-    if (!canMutate || !live || busyLayout) return;
+    if (!canMutate || !guild().snapshot || busyLayout) return;
     setBusyLayout(true);
     setLayoutsOpen(false);
     restoreLayoutsTriggerFocus();
     try {
-      const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
-      const plan = planRoomPreset(presetId, live, title, undefined, manualFloorPoints, furnitureManifest);
+      const planned: { value: ReturnType<typeof planRoomPreset> | null } = { value: null };
+      const result = await guild().applyPlannedBuildChunks((liveSnapshot) => {
+        const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
+        const nextPlan = planRoomPreset(presetId, liveSnapshot, title, undefined, manualFloorPoints, furnitureManifest);
+        planned.value = nextPlan;
+        if (nextPlan.blockedBySeatCollision || nextPlan.exceedsBatchLimit) return null;
+        if (nextPlan.edits.length === 0) return { label: nextPlan.label, chunks: [] };
+        return { label: nextPlan.label, chunks: [nextPlan.edits] };
+      });
+      const plan = planned.value;
+      if (!plan) return;
       if (plan.blockedBySeatCollision) {
         pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t("build.invalidPlacement") });
         return;
@@ -355,8 +463,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         pushToast({ tone: "info", title: t("build.layout.noChanges") });
         return;
       }
-      const ok = await guild().applyBuildBatch(plan.label, plan.edits);
-      if (ok) {
+      if (result.stopped === null && result.committedChunks === result.totalChunks && result.committedChunks > 0) {
         ui().setBuildDraft(null);
         pushToast({
           tone: "success",
@@ -428,31 +535,47 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         return;
       }
       const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
-      const validated = parseLayoutImportText(
-        text,
-        latestSnapshot,
-        t("build.layout.importBatchLabel"),
-        undefined,
-        manualFloorPoints,
-        furnitureManifest,
-      );
-      if (!validated.ok) {
-        pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t(validated.errorKey) });
+      let validationErrorKey: Parameters<typeof t>[0] | null = null;
+      let skippedDecorCount = 0;
+      const result = await guild().applyPlannedBuildChunks((liveSnapshot) => {
+        const validated = parseLayoutImportText(
+          text,
+          liveSnapshot,
+          t("build.layout.importBatchLabel"),
+          undefined,
+          manualFloorPoints,
+          furnitureManifest,
+        );
+        if (!validated.ok) {
+          validationErrorKey = validated.errorKey;
+          return null;
+        }
+        skippedDecorCount = validated.plan.skippedDecorCount;
+        return { label: validated.plan.label, chunks: validated.plan.chunks };
+      });
+      if (fence === null || !fence.isCurrent(originSession) || result.stopped === "scope_changed") return;
+      if (validationErrorKey !== null) {
+        pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t(validationErrorKey) });
         return;
       }
-      if (validated.plan.edits.length === 0) {
+      if (result.totalChunks === 0 && result.stopped === null) {
         pushToast({ tone: "info", title: t("build.layout.noChanges") });
         return;
       }
-      const ok = await guild().applyBuildBatch(validated.plan.label, validated.plan.edits);
-      if (ok) {
+      if (result.stopped) {
+        pushToast({
+          tone: "warning",
+          title: t("build.layout.importFailed"),
+          message: t("build.layout.importPartial", { committed: result.committedChunks, total: result.totalChunks }),
+        });
+      } else {
         ui().setBuildDraft(null);
         pushToast({
           tone: "success",
           title: t("build.layout.imported"),
           message:
-            validated.plan.skippedDecorCount > 0
-              ? t("build.layout.skippedCollision", { count: validated.plan.skippedDecorCount })
+            skippedDecorCount > 0
+              ? t("build.layout.skippedCollision", { count: skippedDecorCount })
               : t("build.layout.undoHint"),
         });
       }
@@ -581,6 +704,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
             className={cx(busyLayout && "cursor-wait opacity-65")}
             onClick={() => {
               if (busyLayout) return;
+              setExpandOpen(false);
               setLayoutsOpen((open) => !open);
             }}
           >
@@ -661,8 +785,99 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
             onChange={(event) => void handleImportFile(event)}
           />
         </div>
+        {/* Batch room expansion popover (anchors above the dock, matching Layouts). */}
+        <div ref={expandWrapRef}>
+          <GuildButton
+            ref={expandTriggerRef}
+            size="sm"
+            variant="ghost"
+            leadingIcon={<Expand />}
+            trailingIcon={<ChevronDown size={13} className={cx("transition-transform duration-200", expandOpen && "rotate-180")} />}
+            disabled={!canMutate || !snapshot}
+            aria-disabled={busyLayout || undefined}
+            aria-haspopup="dialog"
+            aria-expanded={expandOpen}
+            aria-controls={expandOpen ? "build-expand-popover" : undefined}
+            className={cx(busyLayout && "cursor-wait opacity-65")}
+            onClick={() => {
+              if (busyLayout) return;
+              setLayoutsOpen(false);
+              setExpandOpen((open) => !open);
+            }}
+          >
+            {t("build.expand")}
+          </GuildButton>
+          {expandOpen && canMutate && snapshot ? (
+            <div
+              id="build-expand-popover"
+              ref={expandMenuRef}
+              role="dialog"
+              aria-label={t("build.expand.title")}
+              className="pcr-layouts-menu absolute z-50 w-72 max-w-[calc(100vw_-_1.5rem)]"
+              style={{ left: expandLeftPx, bottom: `calc(100% + ${LAYOUTS_MENU_GAP_PX}px)` }}
+            >
+              <div className="pcr-layouts-menu-head">
+                <span className="pcr-layouts-menu-glyph" aria-hidden="true">
+                  <Maximize2 size={13} strokeWidth={2.4} />
+                </span>
+                <span className="pcr-layouts-menu-title">{t("build.expand.title")}</span>
+                <span className="ms-auto font-mono text-[11px] font-bold text-ink-muted">
+                  {t("build.expand.size", { width: roomSummary.width, height: roomSummary.height, count: roomSummary.tileCount })}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 px-1 py-1">
+                <span className="text-[11.5px] font-bold text-ink-muted">{t("build.expand.step")}</span>
+                <div className="flex items-center gap-1" role="group" aria-label={t("build.expand.step")}>
+                  {EXPAND_STEPS.map((step) => (
+                    <GuildButton
+                      key={step}
+                      size="xs"
+                      variant={expandStep === step ? "sky" : "ghost"}
+                      aria-pressed={expandStep === step}
+                      onClick={() => setExpandStep(step)}
+                    >
+                      +{step}
+                    </GuildButton>
+                  ))}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 px-0.5 py-1">
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowUp />} disabled={busyLayout} onClick={() => void expandRoom("north")}>
+                  {t("build.expand.north")}
+                </GuildButton>
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowRight />} disabled={busyLayout} onClick={() => void expandRoom("east")}>
+                  {t("build.expand.east")}
+                </GuildButton>
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} disabled={busyLayout} onClick={() => void expandRoom("west")}>
+                  {t("build.expand.west")}
+                </GuildButton>
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowDown />} disabled={busyLayout} onClick={() => void expandRoom("south")}>
+                  {t("build.expand.south")}
+                </GuildButton>
+              </div>
+              <div className="pcr-layouts-menu-sep" aria-hidden="true" />
+              <div className="pcr-layouts-menu-foot">
+                <GuildButton
+                  size="sm"
+                  variant="gold"
+                  leadingIcon={<Maximize2 />}
+                  loading={busyLayout}
+                  disabled={!canMutate || busyLayout}
+                  onClick={() => void expandRoom("all")}
+                  className="flex-1 justify-center"
+                >
+                  {t("build.expand.all", { step: expandStep })}
+                </GuildButton>
+              </div>
+            </div>
+          ) : null}
+        </div>
         <span className="mx-1 h-6 w-px bg-gold/50" aria-hidden="true" />
-        <GuildToggle size="sm" tone="lavender" checked={creative} disabled={!canMutate} onChange={setCreative} label={<span className="inline-flex items-center gap-1"><Sparkles size={13} aria-hidden="true" />{t("build.creative")}</span>} />
+        <GuildTooltip content={t("build.creativeHint")} side="top">
+          <span>
+            <GuildToggle size="sm" tone="lavender" checked={creative} disabled={!canMutate} onChange={setCreative} label={<span className="inline-flex items-center gap-1"><Sparkles size={13} aria-hidden="true" />{t("build.creative")}</span>} />
+          </span>
+        </GuildTooltip>
         <GuildButton size="sm" variant="wood" leadingIcon={<Archive />} onClick={() => ui().setProjectStorageOpen(true)} className="relative overflow-visible">
           {t("build.storage.title")}
           {orphanCount > 0 ? <CountBubble count={orphanCount} className="absolute -top-1.5 -right-1.5" /> : null}

@@ -244,6 +244,8 @@ export function createTauriClient(): DaemonClient {
     podSettings: true,
     projectEdit: true,
     projectRepoPathEdit: true,
+    workspaceTrust: false,
+  artifactPreview: false,
     runtimeDetail: "full",
   });
 
@@ -279,6 +281,7 @@ export function createTauriClient(): DaemonClient {
       assertValidProjectPatch(request);
       return normalizeDesktopPod(await tauriInvoke("update_project", { request }));
     },
+    setProjectTrust: () => unsupported(TRANSPORT, "Workspace trust"),
     getWhiteboardSnapshot: (projectId) => tauriInvoke("get_whiteboard_snapshot", { projectId }),
     postWhiteboardMessage: (args) => tauriInvoke("post_whiteboard_message", args),
     createWhiteboardTask: (args) => tauriInvoke("create_whiteboard_task", args),

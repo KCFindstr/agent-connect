@@ -127,7 +127,6 @@ export function CareerRewardsLedgerTab(): ReactElement {
             ))}
           </ul>
         )}
-        <p className="mt-2 text-[11px] text-ink-muted">{t("stats.careers.immutable")}</p>
       </GuildPanel>
     </div>
   );

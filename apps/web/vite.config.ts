@@ -5,6 +5,21 @@ import { defineConfig } from "vite";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
+  build: {
+    // The public asset packs are copied to dist/assets without generated bundles.
+    assetsDir: "bundles",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("/three/build/three.core.js")) return "three-core";
+          if (id.includes("/three/build/three.module.js")) return "three-webgl";
+          if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(id)) return "react";
+          if (id.includes("/node_modules/lucide-react/")) return "icons";
+          if (/\/src\/i18n\/(?:en|zh-CN)\./.test(id)) return "translations";
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

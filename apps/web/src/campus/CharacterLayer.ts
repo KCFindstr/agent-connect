@@ -50,6 +50,7 @@ import {
   createNeutralLightSample,
   type CampusHitResult,
   type CharacterLightSample,
+  type GridBounds,
   type GridPoint,
   type RigManifest,
   type Vec3,
@@ -75,6 +76,7 @@ export interface CharacterLayerDeps {
 }
 
 export interface CharacterFrameContext {
+  idleWanderingEnabled?: boolean;
   dt: number;
   reduceMotion: boolean;
   project: (x: number, y: number, z: number) => ScreenPoint;
@@ -520,6 +522,24 @@ export class CharacterLayer {
     return entity && entity.kind === "lead" ? entity.rig : null;
   }
 
+  /** Clip off-screen characters & floor decals to `visibleBounds` (dragged characters always stay visible). */
+  cullToBounds(visibleBounds: GridBounds): { visible: number; total: number } {
+    let visible = 0;
+    for (const entity of this.entities.values()) {
+      const onScreen =
+        entity.dragging ||
+        (entity.pos.gx >= visibleBounds.minGx &&
+          entity.pos.gx <= visibleBounds.maxGx &&
+          entity.pos.gz >= visibleBounds.minGz &&
+          entity.pos.gz <= visibleBounds.maxGz);
+      entity.rig.root.visible = onScreen;
+      entity.shadow.visible = onScreen;
+      entity.rig.floorFx.visible = onScreen;
+      if (onScreen) visible += 1;
+    }
+    return { visible, total: this.entities.size };
+  }
+
   triggerCelebration(seatId: SeatId): void {
     this.entities.get(seatId)?.rig.triggerCelebration();
   }
@@ -739,7 +759,7 @@ export class CharacterLayer {
         this.restoreSeatHome(seatId, pending.mode === "walk");
       }
     }
-    this.tickIdleLife(dt, ctx.reduceMotion);
+    this.tickIdleLife(dt, ctx.reduceMotion, ctx.idleWanderingEnabled ?? true);
     for (const entity of this.entities.values()) {
       if (entity.kind === "subagent") this.updateMiniTarget(entity, ctx.reduceMotion);
       this.updateEntity(entity, ctx);
@@ -784,7 +804,10 @@ export class CharacterLayer {
     const spec = rigs.characters[family] ?? Object.values(rigs.characters)[0];
     if (!spec) throw new Error("rigs manifest has no characters");
     const scale = kind === "subagent" ? rigs.kinematics.scales.subagent : rigs.kinematics.scales.lead;
-    const rig = new RigAnimator(spec, rigs.kinematics, loader, scale, palette, this.ppu, { seed: key });
+    const rig = new RigAnimator(spec, rigs.kinematics, loader, scale, palette, this.ppu, {
+      seed: key,
+      compactArms: kind === "subagent",
+    });
     // Strictly vertical plane facing the fixed camera; the `1 / cos 30°` stretch keeps rig px 1:1.
     rig.root.rotation.y = CAMERA_YAW;
     rig.lean.scale.y = this.ppu / this.elevPpu;
@@ -969,7 +992,7 @@ export class CharacterLayer {
     this.pendingMoved = true;
   }
 
-  private tickIdleLife(dt: number, reduceMotion: boolean): void {
+  private tickIdleLife(dt: number, reduceMotion: boolean, wanderingEnabled: boolean): void {
     const index = this.sceneIndex;
     if (!index) return;
     const inputs: IdleSeatInput[] = [];
@@ -996,6 +1019,7 @@ export class CharacterLayer {
     const directives = this.idlePlanner.update(dt, inputs, this.idleWorld, {
       reduceMotion,
       pausedForBuild: this.idlePausedForBuild,
+      wanderingEnabled,
     });
     for (const [seatId, directive] of directives) {
       const entity = this.entities.get(seatId);

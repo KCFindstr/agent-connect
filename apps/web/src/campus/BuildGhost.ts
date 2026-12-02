@@ -46,8 +46,6 @@ export interface GhostPodSnap {
 }
 
 const GHOST_OPACITY = 0.66;
-/** Intra-band draw order of the ghost art inside `TRANSPARENT_BAND.buildGhost`. */
-const GHOST_ART_ORDER = { chairBehind: 50, front: 51, chairInFront: 52 } as const;
 const CARPET_GHOST_OPACITY = 0.58;
 const TILE_GHOST_OPACITY = 0.78;
 const INVALID_TINT = 0xffb3c8;
@@ -176,12 +174,7 @@ export class BuildGhost {
         ],
         srcUv(plane.src, plane.artWidth, plane.artHeight, plane.mirror),
       );
-      const renderOrder =
-        plane.role === "front"
-          ? GHOST_ART_ORDER.front
-          : layout.chairDrawOrder === "in_front_of_character"
-            ? GHOST_ART_ORDER.chairInFront
-            : GHOST_ART_ORDER.chairBehind;
+      const renderOrder = ground.gx + ground.gz;
       const quad = new SpriteQuad(geometry, plane.file, loader.getTexture(plane.file), {
         color: preview.valid ? 0xffffff : INVALID_TINT,
         name: `ghost:${plane.role}`,

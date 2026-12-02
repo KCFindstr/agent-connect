@@ -4,16 +4,16 @@
  * Escape, or when focus leaves an empty composer — so the canvas stays wide open.
  */
 import type { DispatchTarget } from "@acr/shared-types";
-import { MessageCircle } from "lucide-react";
-import type { ReactElement } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { ChevronDown, MessageCircle } from "lucide-react";
+import type { KeyboardEvent as ReactKeyboardEvent, ReactElement } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { isCanvasHotkeyAllowed } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { useGuildStore, useLiveSeats, useUiStore } from "../../stores";
-import type { GuildSelectOption } from "../../ui";
-import { GuildButton, GuildPanel, GuildSelect } from "../../ui";
+import { useGuildStore, useMentionDirectory, useUiStore } from "../../stores";
+import { GuildButton, GuildPanel } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
+import { TargetSuggestions } from "../shared/TargetSuggestions";
 import { useQuickPromptTemplates } from "./quickPromptTemplates";
 
 type TargetKey = `seat:${string}` | `pod:${string}`;
@@ -27,23 +27,53 @@ export function QuickPromptPill(): ReactElement {
   const expanded = useUiStore((state) => state.quickPromptExpanded);
   const setExpanded = useUiStore((state) => state.setQuickPromptExpanded);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
-  const seats = useLiveSeats();
+  const directory = useMentionDirectory();
   const pods = useGuildStore((state) => state.snapshot?.projects);
   const [targetKey, setTargetKey] = useState<TargetKey | null>(null);
   const starters = useQuickPromptTemplates();
+  const listId = useId();
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [cursor, setCursor] = useState(0);
 
-  const options = useMemo<GuildSelectOption<TargetKey>[]>(
+  const options = useMemo(
     () => [
-      ...seats.map((seat) => ({ value: `seat:${seat.seatId}` as const, label: seat.displayName })),
+      ...directory.map(({ seat, pod }) => ({ key: ("seat:" + seat.seatId) as TargetKey, label: seat.displayName, seat, pod })),
       ...(pods ?? [])
         .filter((pod) => pod.orphanedAt === null)
-        .map((pod) => ({ value: `pod:${pod.id}` as const, label: t("hud.quickPrompt.podTarget", { name: pod.name }) })),
+        .map((pod) => ({ key: ("pod:" + pod.id) as TargetKey, label: pod.name, seat: null, pod })),
     ],
-    [seats, pods, t],
+    [directory, pods],
   );
-  const fallback: TargetKey | null = selectedSeatId ? `seat:${selectedSeatId}` : (options[0]?.value ?? null);
-  const activeKey = targetKey && options.some((option) => option.value === targetKey) ? targetKey : fallback;
+  const activeOption = options.find((option) => option.key === targetKey)
+    ?? options.find((option) => option.seat?.seatId === selectedSeatId)
+    ?? options[0];
+  const activeKey = activeOption?.key ?? null;
   const target = useMemo(() => (activeKey ? toTarget(activeKey) : null), [activeKey]);
+  const activeIndex = Math.max(0, Math.min(cursor, options.length - 1));
+  const toggleMenu = (): void => {
+    if (!menuOpen && activeOption) setCursor(options.indexOf(activeOption));
+    setMenuOpen(!menuOpen);
+  };
+  const pick = (item: (typeof options)[number]): void => {
+    setTargetKey(item.key);
+    setMenuOpen(false);
+  };
+  const onTargetKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!menuOpen) toggleMenu();
+      else setCursor((activeIndex + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length);
+    } else if (menuOpen && event.key === "Enter") {
+      event.preventDefault();
+      const item = options[activeIndex];
+      if (item) pick(item);
+    } else if (menuOpen && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setMenuOpen(false);
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -57,7 +87,16 @@ export function QuickPromptPill(): ReactElement {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [setExpanded]);
 
-  if (!expanded || !target || !activeKey) {
+  useEffect(() => {
+    if (!expanded || !menuOpen) return;
+    const closeOnOutside = (event: PointerEvent): void => {
+      if (event.target instanceof Node && !pickerRef.current?.contains(event.target)) setMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutside, true);
+    return () => document.removeEventListener("pointerdown", closeOnOutside, true);
+  }, [expanded, menuOpen]);
+
+  if (!expanded || !target || !activeOption) {
     return (
       <GuildButton
         variant="ghost"
@@ -72,13 +111,14 @@ export function QuickPromptPill(): ReactElement {
     );
   }
 
+  const targetLabel = activeOption.seat ? activeOption.label : t("hud.quickPrompt.podTarget", { name: activeOption.label });
   return (
     <GuildPanel
       as="div"
       variant="glass"
       padding="sm"
       flourishes={false}
-      className="pointer-events-auto w-[min(560px,calc(100vw_-_1.5rem))] shadow-xl"
+      className="pcr-quick-prompt pointer-events-auto w-[min(560px,calc(100vw_-_1.5rem))] shadow-xl"
       bodyClassName="flex flex-col gap-2"
       onBlur={(event) => {
         const next = event.relatedTarget;
@@ -86,13 +126,35 @@ export function QuickPromptPill(): ReactElement {
         if (!event.currentTarget.contains(next) && !composer?.value.trim()) setExpanded(false);
       }}
     >
-      <GuildSelect<TargetKey>
-        size="sm"
-        aria-label={t("hud.quickPrompt.target")}
-        value={activeKey}
-        options={options}
-        onChange={setTargetKey}
-      />
+      <div ref={pickerRef} className="relative">
+        {menuOpen ? (
+          <TargetSuggestions
+            listId={listId}
+            title={t("hud.quickPrompt.target")}
+            items={options}
+            activeIndex={activeIndex}
+            onHover={(index, item) => { if (item) setCursor(index); }}
+            onPick={pick}
+          />
+        ) : null}
+        <GuildButton
+          type="button"
+          size="sm"
+          variant="ghost"
+          role="combobox"
+          aria-label={t("hud.quickPrompt.target") + " · " + targetLabel}
+          aria-expanded={menuOpen}
+          aria-controls={menuOpen ? listId : undefined}
+          aria-activedescendant={menuOpen ? listId + "-" + activeIndex : undefined}
+          onClick={toggleMenu}
+          onBlur={() => setMenuOpen(false)}
+          onKeyDown={onTargetKeyDown}
+          trailingIcon={<ChevronDown />}
+          className="w-full justify-between"
+        >
+          {targetLabel}
+        </GuildButton>
+      </div>
       <ComposerBar
         key={activeKey}
         target={target}

@@ -15,12 +15,13 @@ export interface OakConsoleProps {
   wrap?: boolean;
   label?: ReactNode;
   className?: string;
+  maxHeightClassName?: string;
   /** The scrolling `<pre>` (overflow measurement). */
   scrollRef?: Ref<HTMLPreElement>;
   onScroll?: UIEventHandler<HTMLPreElement>;
 }
 
-export function OakConsole({ children, wrap = false, label, className, scrollRef, onScroll }: OakConsoleProps): ReactElement {
+export function OakConsole({ children, wrap = false, label, className, maxHeightClassName = "max-h-[50vh]", scrollRef, onScroll }: OakConsoleProps): ReactElement {
   return (
     <div className={cx("overflow-hidden rounded-xl border-2 border-oak bg-oak-deep shadow-md", className)}>
       {label ? (
@@ -31,10 +32,12 @@ export function OakConsole({ children, wrap = false, label, className, scrollRef
       <pre
         ref={scrollRef}
         dir="ltr"
+        tabIndex={scrollRef ? 0 : undefined}
         onScroll={onScroll}
         style={{ unicodeBidi: "isolate" }}
         className={cx(
-          "pcr-scroll max-h-[50vh] overflow-auto px-3 py-2 font-mono text-[12px] leading-[1.6] text-parchment-elevated",
+          "pcr-scroll overflow-auto px-3 py-2 font-mono text-[12px] leading-[1.6] text-parchment-elevated",
+          maxHeightClassName,
           wrap ? "whitespace-pre-wrap break-all" : "whitespace-pre",
         )}
       >

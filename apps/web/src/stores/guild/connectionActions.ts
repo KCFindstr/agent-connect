@@ -124,6 +124,8 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
     commandCatalogsBySeat: {},
     companionDevices: [],
     standingGrants: [],
+    buildHistory: [],
+    redoStack: [],
     savingProjectCounts: {},
   });
 
@@ -233,7 +235,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
             ? {}
             : state.companionPodFields;
       return {
-        ...(epochChanged ? { sessionGen: activeSessionGen } : {}),
+        ...(epochChanged ? { sessionGen: activeSessionGen, buildHistory: [], redoStack: [] } : {}),
         snapshot,
         confirmedEpoch: snapshot.daemonEpoch,
         approvalPayloads,

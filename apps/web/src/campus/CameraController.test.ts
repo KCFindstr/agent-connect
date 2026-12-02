@@ -297,7 +297,8 @@ export function runCameraControllerTests(): { passed: number } {
       if (typeof fn === "function") fn(ev);
     }
   };
-  const detach = keyCam.attachKeyboard(fakeTarget, () => interactive);
+  const wakes: string[] = [];
+  const detach = keyCam.attachKeyboard(fakeTarget, () => interactive, () => wakes.push("input"));
   const g = globalThis as Record<string, unknown>;
   const prevElement = g.Element;
   const prevDocument = g.document;
@@ -310,6 +311,7 @@ export function runCameraControllerTests(): { passed: number } {
     assert(Math.abs(keyCam.viewState.centerX - startCenter) < 1e-9, "keydown ignored while renderer is non-interactive");
     interactive = true;
     fire("keydown", "KeyD", "d");
+    assert(keyCam.hasActiveInput(), "accepted pan key keeps demand-driven rendering awake");
     keyCam.update(0.1, true);
     const afterPan = keyCam.viewState.centerX;
     assert(afterPan > startCenter + 1, "held WASD pans while renderer is interactive");
@@ -320,6 +322,18 @@ export function runCameraControllerTests(): { passed: number } {
     fire("keydown", "KeyD", "d");
     keyCam.update(0.1, true);
     assert(Math.abs(keyCam.viewState.centerX - afterPan) < 1e-9, "subsequent keydown ignored while non-interactive");
+    assert(!keyCam.hasActiveInput(), "cleared keys and settled pose allow the camera to sleep");
+    interactive = true;
+    const zoomBefore = keyCam.currentZoom;
+    fire("keydown", "Equal", "+");
+    assert(keyCam.hasActiveInput(), "keyboard zoom is active until it settles");
+    keyCam.update(0.05, true);
+    assert(keyCam.currentZoom > zoomBefore && !keyCam.hasActiveInput(), "reduced-motion keyboard zoom settles");
+    assert(wakes.length === 2, "only accepted pan and zoom wake the engine");
+    keyCam.fling(200, 0, false);
+    assert(keyCam.hasActiveInput(), "fling keeps ticking");
+    for (let i = 0; i < 100; i += 1) keyCam.update(0.05, false);
+    assert(!keyCam.hasActiveInput(), "settled fling releases demand-driven rendering");
   } finally {
     detach();
     if (prevElement === undefined) delete g.Element;

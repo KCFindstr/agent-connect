@@ -1,0 +1,110 @@
+/** Shared seat and pod picker for composer mentions and Quick Prompt targets. */
+import type { ProjectPod, SeatInstance } from "@acr/shared-types";
+import type { ReactElement } from "react";
+import { useLayoutEffect, useRef } from "react";
+
+import { useI18n } from "../../i18n";
+import { estimateColdWakeTokens, findRuntime, useGuildStore } from "../../stores";
+import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx } from "../../ui";
+import { useFormatters } from "./format";
+
+interface TargetSuggestion {
+  key: string;
+  label: string;
+  seat: SeatInstance | null;
+  pod: ProjectPod | null;
+}
+
+interface TargetSuggestionsProps<T extends TargetSuggestion> {
+  listId: string;
+  title: string;
+  items: readonly T[];
+  activeIndex: number;
+  onHover: (index: number, item: T | null) => void;
+  onPick: (item: T) => void;
+}
+
+export function TargetSuggestions<T extends TargetSuggestion>({
+  listId,
+  title,
+  items,
+  activeIndex,
+  onHover,
+  onPick,
+}: TargetSuggestionsProps<T>): ReactElement {
+  const { t } = useI18n();
+  const { compact } = useFormatters();
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const ledgers = useGuildStore((state) => state.ledgers);
+  const listRef = useRef<HTMLUListElement>(null);
+  const activeKey = items[activeIndex]?.key;
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const active = list?.children.item(activeIndex);
+    if (!list || !active) return;
+    const row = active.getBoundingClientRect();
+    const viewport = list.getBoundingClientRect();
+    if (row.top < viewport.top) list.scrollTop -= viewport.top - row.top;
+    if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
+  }, [activeIndex, activeKey]);
+
+  return (
+    <div className="pcr-target-menu pcr-panel pcr-panel--glass absolute inset-x-0 bottom-full z-10 mb-2 overflow-hidden">
+      <div className="pcr-panel-body border-b-2 border-gold/40 px-3 py-1.5">
+        <span className="pcr-display text-[12px] text-ink-soft">{title}</span>
+      </div>
+      <ul ref={listRef} id={listId} role="listbox" aria-label={title} className="pcr-panel-body pcr-scroll max-h-[min(15rem,calc(100dvh-11rem))] overflow-y-auto p-1">
+        {items.map((item, index) => {
+          const { seat, pod, key, label } = item;
+          const runtime = seat ? findRuntime(snapshot, seat.seatId) : null;
+          const asleep = seat?.userPaused || runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
+          return (
+            <li
+              key={key}
+              id={listId + "-" + index}
+              role="option"
+              aria-selected={index === activeIndex}
+              onMouseEnter={() => onHover(index, item)}
+              onMouseLeave={() => onHover(index, null)}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => onPick(item)}
+              className={cx(
+                "flex cursor-pointer items-center gap-2.5 rounded-xl px-2 py-1.5",
+                index === activeIndex ? "bg-lavender/15" : "hover:bg-vellum",
+              )}
+            >
+              {seat ? (
+                <CharacterPortraitFrame
+                  family={seat.canonicalModelFamily}
+                  name={seat.displayName}
+                  seatRole={seat.seatRole}
+                  animationState={seat.userPaused ? "idle_sleeping" : (runtime?.derivedAnimation ?? null)}
+                  size={34}
+                  showCrown={false}
+                  framed={false}
+                />
+              ) : pod ? <PodShapeGlyph pod={pod} size={34} className="shrink-0" /> : null}
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-mono text-[13px] font-extrabold text-ink">{label}</p>
+                {seat ? (
+                  <p className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-muted">
+                    {pod ? <PodShapeGlyph pod={pod} size={12} className="shrink-0" /> : null}
+                    <span className="truncate">{pod ? pod.name + " · " : ""}{t(seat.seatRole === "lead" ? "seat.role.lead" : "seat.role.worker")}</span>
+                  </p>
+                ) : null}
+              </div>
+              <GuildBadge size="sm" tone={seat ? (asleep ? "lavender" : "mint") : "sky"} variant="outline">
+                {seat
+                  ? asleep
+                    ? t("composer.mentions.coldWake", { tokens: compact(estimateColdWakeTokens(ledgers, seat.seatId, runtime)) })
+                    : t("composer.mentions.awake")
+                  : t("hud.quickPrompt.pod")}
+              </GuildBadge>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}

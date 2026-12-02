@@ -4,7 +4,7 @@ import type { ReactElement, RefObject } from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { BuildModeState, CampusCanvasHandle, RendererStatus } from "../campus";
-import { CampusCanvas } from "../campus";
+import { CampusCanvas } from "../campus/CampusCanvas";
 import { ActivityDrawer } from "../features/activity";
 import { setDesktopCampusStatus } from "../features/build-mode/campusReadiness";
 import { GuildHudOverlay } from "../features/hud";
@@ -67,6 +67,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceMotionOverride = useUiStore((state) => state.reduceMotionOverride);
+  const graphicsQuality = useUiStore((state) => state.graphicsQuality);
   const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const devWalkOnDrop = useUiStore((state) => state.devWalkOnDrop);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
@@ -183,6 +184,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
           guildTheme={guildTheme}
           lightingMood={lightingMood}
           reduceMotion={reduceMotionOverride ?? undefined}
+          graphicsQuality={graphicsQuality}
           buildMode={buildMode}
           mentionTarget={mentionTarget}
           rightInsetPx={rightInset}

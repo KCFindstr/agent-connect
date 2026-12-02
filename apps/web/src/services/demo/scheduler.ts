@@ -12,6 +12,7 @@ import { cloneOut, syncProjectWorkspaces, type DemoWorld } from "./world";
 type Timer = ReturnType<typeof setTimeout>;
 
 export class DemoScheduler {
+  private disposed = false;
   private readonly timersBySeat = new Map<SeatId | "*", Set<Timer>>();
 
   constructor(
@@ -52,6 +53,7 @@ export class DemoScheduler {
   }
 
   after(delayMs: number, task: () => void, seatId: SeatId | "*" = "*"): void {
+    if (this.disposed) return;
     const bucket = this.timersBySeat.get(seatId) ?? new Set<Timer>();
     this.timersBySeat.set(seatId, bucket);
     const timer = setTimeout(() => {
@@ -87,6 +89,7 @@ export class DemoScheduler {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const bucket of this.timersBySeat.values()) bucket.forEach((timer) => clearTimeout(timer));
     this.timersBySeat.clear();
   }

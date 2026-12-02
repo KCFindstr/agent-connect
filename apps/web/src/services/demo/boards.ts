@@ -89,7 +89,29 @@ export function createDemoTask(ctx: SandboxContext, args: CreateWhiteboardTaskAr
     updatedAt: nowIso(),
   };
   emitBoard(ctx, { ...board, tasks: [...board.tasks, task] });
+  scheduleQuestProgress(ctx, task);
   return task;
+}
+
+function scheduleQuestProgress(ctx: SandboxContext, task: WhiteboardTask): void {
+  if (task.status !== "todo" && task.status !== "in_progress") return;
+  const claiming = task.status === "todo";
+  ctx.scheduler.after(claiming ? 2500 : 2000, () => {
+    const current = ctx.world.whiteboards[task.projectId]?.tasks.find(({ taskId }) => taskId === task.taskId);
+    if (current?.status !== task.status || current.version !== task.version) return;
+    const seats = ctx.world.snapshot.seats.filter(
+      (seat) => seat.projectId === task.projectId && seat.lifecycleState === "active",
+    );
+    const seat = seats.find(({ seatId }) => seatId === current.claimedBySeatId) ?? seats[0];
+    if (!seat) return;
+    transitionDemoTask(ctx, {
+      taskId: task.taskId,
+      expectedVersion: current.version,
+      status: claiming ? "in_progress" : "review",
+      claimSeatId: seat.seatId,
+    });
+    ctx.scheduler.emitSnapshot();
+  }, claiming ? undefined : task.claimedBySeatId ?? undefined);
 }
 
 export function transitionDemoTask(ctx: SandboxContext, args: TransitionWhiteboardTaskArgs): WhiteboardTask {
@@ -103,10 +125,11 @@ export function transitionDemoTask(ctx: SandboxContext, args: TransitionWhiteboa
       ...task,
       status: args.status,
       version: task.version + 1,
-      claimedBySeatId: args.claimSeatId ?? task.claimedBySeatId,
+      claimedBySeatId: args.status === "todo" ? null : args.claimSeatId ?? task.claimedBySeatId,
       updatedAt: nowIso(),
     };
     emitBoard(ctx, { ...board, tasks: board.tasks.map((candidate) => (candidate.taskId === task.taskId ? next : candidate)) });
+    scheduleQuestProgress(ctx, next);
     return next;
   }
   throw new DaemonClientError("NOT_FOUND", `Unknown quest ${args.taskId}`);

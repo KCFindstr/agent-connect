@@ -1,8 +1,4 @@
-/**
- * Pure Allow-gate evaluation shared by every approval surface (P0-03). The viewport is deliberately
- * NOT an input: a payload that needs a bound review needs it on the desktop Inspector exactly as on a
- * phone. Deny / Cancel are never gated here: stopping work is always allowed.
- */
+/** Pure Allow-gate evaluation for desktop and remote approval surfaces. */
 import type { ApprovalRiskClass, RemoteApprovalPolicy } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../../i18n";
@@ -37,24 +33,19 @@ export function policyBlockOf(block: ApprovalGateBlock | null): "read_and_stop_o
   return block === "read_and_stop_only" || block === "high_risk" || block === "step_up_required" ? block : null;
 }
 
-/**
- * The full payload must be explicitly reviewed to its end when it is long (characters, lines, or UTF-8
- * bytes), carries hidden characters, or its rendered console scrolls. `renderedOverflow` is `null`
- * until measured, which fails closed.
- */
-export function requiresFullReview(payload: string, renderedOverflow: boolean | null): boolean {
-  return renderedOverflow !== false || isLongPayload(payload) || hasHiddenControls(payload, "all");
-}
-
 export interface ApprovalGateInput extends RemoteAllowInput {
   /** Canonical payload text (`""` until loaded). */
   payload: string;
   /** Daemon-declared `payloadByteLen`. */
   declaredByteLength: number;
-  /** Whether the rendered full payload overflows its console (`null` until measured). */
+  reviewKey: string;
   renderedOverflow: boolean | null;
-  /** The user acknowledged the end of exactly this payload identity. */
-  acknowledged: boolean;
+  acknowledgement: { key: string; payload: string } | null;
+}
+
+/** An unmeasured remote console also requires review until its dimensions are known. */
+export function requiresFullReview(payload: string, renderedOverflow: boolean | null): boolean {
+  return renderedOverflow !== false || isLongPayload(payload) || hasHiddenControls(payload, "all");
 }
 
 export type ApprovalGateBlock = RemoteAllowBlock | "payload_not_loaded" | "byte_length_mismatch" | "review_required";
@@ -65,7 +56,10 @@ export function approvalAllowBlock(input: ApprovalGateInput): ApprovalGateBlock 
   if (remoteBlock) return remoteBlock;
   if (input.payload === "") return "payload_not_loaded";
   if (utf8ByteLength(input.payload) !== input.declaredByteLength) return "byte_length_mismatch";
-  if (requiresFullReview(input.payload, input.renderedOverflow) && !input.acknowledged) return "review_required";
+  if (input.remote && requiresFullReview(input.payload, input.renderedOverflow) &&
+      (input.acknowledgement?.key !== input.reviewKey || input.acknowledgement.payload !== input.payload)) {
+    return "review_required";
+  }
   return null;
 }
 

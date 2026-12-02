@@ -50,6 +50,7 @@ export function GuildHudOverlay({
   const baseRightInset = useCanvasRightInset(isDesktop);
   const rightInset = zenMode ? 0 : baseRightInset;
   const building = useUiStore((state) => state.buildModeEnabled);
+  const showMinimap = useUiStore((state) => state.showMinimap);
   const pendingCount = usePendingApprovals().length;
   const overlayRef = useRef<HTMLDivElement>(null);
   const crestWrapRef = useRef<HTMLDivElement>(null);
@@ -152,8 +153,8 @@ export function GuildHudOverlay({
           <ApprovalAlertSeal canvasRef={canvasRef} />
         </div>
       </div>
-      {building || !campusReady ? null : (
-        <div data-campus-hud-obstacle="true" className="absolute" style={{ left: EDGE_PX, bottom: EDGE_PX + 80 }}>
+      {building || !campusReady || !showMinimap ? null : (
+        <div data-campus-hud-obstacle="true" className="absolute" style={{ right: EDGE_PX, bottom: EDGE_PX + 80 }}>
           <CampusMinimap canvasRef={canvasRef} />
         </div>
       )}

@@ -98,9 +98,11 @@ export function PassphraseCard(): ReactElement {
           <GuildButton type="submit" size="sm" variant="gold" leadingIcon={<KeyRound />} loading={busy} disabled={!valid || !available}>
             {configured ? t("settings.companion.passphrase.change") : t("settings.companion.passphrase.set")}
           </GuildButton>
-          <span className="text-[11.5px] text-ink-muted">
-            {mode === "daemon" ? t("settings.companion.passphrase.argon") : mode === "demo" ? t("settings.companion.passphrase.demoHint") : t("settings.companion.adminPending")}
-          </span>
+          {mode === "daemon" ? null : (
+            <span className="text-[11.5px] text-ink-muted">
+              {mode === "demo" ? t("settings.companion.passphrase.demoHint") : t("settings.companion.adminPending")}
+            </span>
+          )}
         </div>
       </form>
     </SettingsSection>

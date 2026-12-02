@@ -19,11 +19,12 @@ import { seedObjects, seedProjects, seedSeats, seedTiles } from "../../services/
 import type { DemoWorld } from "../../services/demo/world";
 import { FloorWriteTracker, ScopedSerialQueue, fetchPostCommitSnapshot } from "../../stores/guild/buildActions";
 import { createBuildModeSessionFence } from "./BuildModeDock";
+import { projectSetupTrustMatches } from "./ProjectSetupModal";
 import { BUILD_CATALOG, catalogItemsForCategory, isAllowedFloorTileKind } from "./buildCatalog";
 import {
   MAX_IMPORT_BYTES,
   MAX_IMPORT_DECOR,
-  MAX_IMPORT_TILES,
+  MAX_LAYOUT_TILES,
   exportLayoutSnapshot,
   parseLayoutImportText,
   tryExportLayoutSnapshot,
@@ -198,7 +199,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     assert(!badTile.ok && badTile.errorKey === "build.layout.importInvalid", "unknown tileKind rejected");
 
     const oobTile = validateLayoutImport(
-      { schemaVersion: 1, exportedAt: "", tiles: [{ gx: 99, gz: 0, tileKind: "tile_wood" }], decor: [] },
+      { schemaVersion: 1, exportedAt: "", tiles: [{ gx: 513, gz: 0, tileKind: "tile_wood" }], decor: [] },
       snap,
     );
     assert(!oobTile.ok && oobTile.errorKey === "build.layout.importOutOfBounds", "out-of-bounds tile rejected");
@@ -214,7 +215,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       {
         schemaVersion: 1,
         exportedAt: "",
-        tiles: Array.from({ length: MAX_IMPORT_TILES + 1 }, () => ({ gx: 0, gz: 0, tileKind: "tile_wood" })),
+        tiles: Array.from({ length: MAX_LAYOUT_TILES + 1 }, () => ({ gx: 0, gz: 0, tileKind: "tile_wood" })),
         decor: [],
       },
       snap,
@@ -240,7 +241,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       {
         schemaVersion: 1,
         exportedAt: "",
-        tiles: [{ gx: 0, gz: 0, tileKind: "tile_accent" }],
+        tiles: exported.tiles.map((tile) => tile.gx === 0 && tile.gz === 0 ? { ...tile, tileKind: "tile_accent" } : tile),
         decor: [
           { assetId: "prop_plant", gx: 2, gz: 2, rot: 0 },
           { assetId: "prop_arcade", gx: 10, gz: 8, rot: 0 },
@@ -340,10 +341,21 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 8. Build catalog contains all 6 Wave 2 furniture items + 3 floor brushes in exact categories.
+  // 8. Build catalog contains all Wave 2 & Wave 6 furniture items + 3 floor brushes in exact categories.
   {
     const loungeIds = new Set(catalogItemsForCategory("lounge").map((i) => i.assetId));
-    for (const id of ["prop_sofa", "prop_coffee_bar", "prop_arcade", "prop_cat_tree", "prop_trophy_case", "prop_divider"]) {
+    for (const id of [
+      "prop_sofa",
+      "prop_coffee_bar",
+      "prop_arcade",
+      "prop_cat_tree",
+      "prop_trophy_case",
+      "prop_divider",
+      "prop_aquarium",
+      "prop_vinyl_deck",
+      "prop_snack_bar",
+      "prop_bulletin_kiosk",
+    ]) {
       assert(loungeIds.has(id), `lounge category includes ${id}`);
     }
     const floors = catalogItemsForCategory("floors");
@@ -352,7 +364,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       assert(brush.mode === "tile", `${brush.assetId} uses tile mode`);
       assert(brush.packPath === `tiles/${brush.assetId}.webp`, `${brush.assetId} thumbnail points to tiles/${brush.assetId}.webp`);
     }
-    assert(BUILD_CATALOG.length === 19, `catalog has 19 total items, got ${BUILD_CATALOG.length}`);
+    assert(BUILD_CATALOG.length === 23, `catalog has 23 total items, got ${BUILD_CATALOG.length}`);
     assert(isAllowedFloorTileKind("tile_wood"), "tile_wood is an allowed floor tile");
     assert(isAllowedFloorTileKind("tile_stone"), "tile_stone is an allowed floor tile");
     assert(isAllowedFloorTileKind("tile_accent"), "tile_accent is an allowed floor tile");
@@ -448,7 +460,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 11. P1-4: Strict own-key allowlist, prototype pollution rejection, negative coords, and overlapping decor rejection.
+  // 11. P1-4: Strict own-key allowlist, prototype pollution rejection, signed coords, and overlapping decor rejection.
   {
     const snap = makeDemoSnapshot();
 
@@ -494,22 +506,26 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     );
     assert(!labelDecor.ok && labelDecor.errorKey === "build.layout.importInvalid", "free-text label on decor rejected");
 
-    // Negative coordinate rejected even if snapshot contains a negative tile.
+    // Signed coordinates apply when present on the current room grid.
     const negSnap: CampusSnapshot = {
       ...snap,
       tiles: [...snap.tiles, { gx: -1, gz: 0, tileKind: "tile_wood", variant: null }],
     };
     const negTile = validateLayoutImport(
-      { schemaVersion: 1, exportedAt: "", tiles: [{ gx: -1, gz: 0, tileKind: "tile_stone" }], decor: [] },
+      {
+        ...exportLayoutSnapshot(negSnap),
+        tiles: exportLayoutSnapshot(negSnap).tiles.map((tile) => tile.gx === -1 ? { ...tile, tileKind: "tile_stone" } : tile),
+        decor: [],
+      },
       negSnap,
     );
-    assert(!negTile.ok && negTile.errorKey === "build.layout.importInvalid", "negative tile coord rejected");
+    assert(negTile.ok && negTile.plan.appliedTileCount === 1, "negative tile coordinate accepted");
 
     const negDecor = validateLayoutImport(
       { schemaVersion: 1, exportedAt: "", tiles: [], decor: [{ assetId: "prop_plant", gx: -1, gz: 0, rot: 0 }] },
       negSnap,
     );
-    assert(!negDecor.ok && negDecor.errorKey === "build.layout.importInvalid", "negative decor coord rejected");
+    assert(negDecor.ok, "negative decor coordinate accepted");
 
     // Overlapping incoming decor footprints rejected before planning (1x2 sofa at (2,8)+(2,9) overlaps plant at (2,9)).
     const overlapDecor = validateLayoutImport(
@@ -560,14 +576,17 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       bigSnap,
     );
     assert(
-      !overBatch.ok && overBatch.errorKey === "build.layout.importTooLarge",
-      `256 tiles + 1 plant exceeds ${MAX_LAYOUT_BATCH_EDITS}-edit cap and fails explicitly`,
+      overBatch.ok && overBatch.plan.chunks.length === 2 &&
+        overBatch.plan.chunks[0]?.length === MAX_LAYOUT_BATCH_EDITS && overBatch.plan.chunks[1]?.length === 1,
+      "256 tile edits and one decor placement split into two batches",
     );
 
-    // Oversized export (>256 tiles) fails cleanly instead of silently slicing.
+    // Oversized export fails cleanly at the portable layout tile limit.
     const hugeSnap: CampusSnapshot = {
       ...bigSnap,
-      tiles: [...bigTiles, { gx: 16, gz: 0, tileKind: "tile_wood", variant: null }],
+      tiles: Array.from({ length: MAX_LAYOUT_TILES + 1 }, (_, i) => ({
+        gx: (i % 65) - 32, gz: Math.floor(i / 65) - 32, tileKind: "tile_wood", variant: null,
+      })),
     };
     const hugeExport = tryExportLayoutSnapshot(hugeSnap);
     assert(!hugeExport.ok && hugeExport.errorKey === "build.layout.importTooLarge", "oversized export fails explicitly");
@@ -1121,6 +1140,15 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       starterWithRugTiles,
     );
     assert(stoneOverRug.ok && stoneOverRug.plan.appliedTileCount === 16, "painting 16 rug_pod tiles to tile_stone emits 16 set_tile edits");
+    passed += 1;
+  }
+
+  {
+    const retry = { id: "pod", repoPath: "D:/persisted/repo" };
+    assert(projectSetupTrustMatches(retry, retry), "Placement retry can trust the persisted repository");
+    assert(!projectSetupTrustMatches({ ...retry, repoPath: "D:/unsaved/repo" }, retry), "Placement retry cannot trust a different repository");
+    assert(!projectSetupTrustMatches({ ...retry, id: "other-pod" }, retry), "Placement retry cannot trust another pod at the same repository");
+    assert(!projectSetupTrustMatches({ ...retry, repoPath: null }, null), "Trust requires a persisted repository path");
     passed += 1;
   }
 

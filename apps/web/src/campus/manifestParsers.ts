@@ -558,6 +558,7 @@ function furnitureLayer(value: unknown, path: string): FurnitureLayerSpec {
   const height = expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION);
   const decodedStrips = strips(r.verticalStrips, `${path}.verticalStrips`, width, height);
   return {
+    ...(r.seatBaseFile === undefined ? {} : { seatBaseFile: expectString(r.seatBaseFile, `${path}.seatBaseFile`) }),
     file: expectString(r.file, `${path}.file`),
     width,
     height,

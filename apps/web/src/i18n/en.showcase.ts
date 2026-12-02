@@ -82,4 +82,14 @@ export const enShowcase = {
   "build.facingName.1": "south-west",
   "build.facingName.2": "north-west",
   "build.facingName.3": "north-east",
+
+  // ── Workspace trust & local path autocomplete ────────────────
+  "workspace.trust.button": "Trust workspace",
+  "workspace.trust.revoke": "Revoke trust",
+  "workspace.trust.trustedToast": "Workspace trusted",
+  "workspace.trust.untrustedToast": "Workspace trust revoked",
+  "workspace.trust.needsRepo": "Add a repository folder first",
+  "workspace.trust.unavailable": "Workspace trust can only be changed on the desktop app.",
+  "workspace.path.suggestions": "Local folder suggestions",
+  "projectSetup.trustNow": "Trust this workspace",
 } as const;

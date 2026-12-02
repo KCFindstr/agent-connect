@@ -55,7 +55,7 @@ export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle |
 
       // Tactile Build Mode micro-SFX strictly on locally committed build history entries.
       if (state.buildHistory.length > previous.buildHistory.length) {
-        const latest = state.buildHistory[state.buildHistory.length - 1];
+        const latest = state.buildHistory.at(-1)?.[0];
         if (latest) {
           const { edit } = latest;
           if (edit.kind === "move_object") {

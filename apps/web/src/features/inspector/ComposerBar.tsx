@@ -10,6 +10,7 @@ import type { ReactElement, ReactNode } from "react";
 import { useId } from "react";
 
 import { useI18n } from "../../i18n";
+import { useUiStore } from "../../stores";
 import { GuildBadge, GuildButton, cx } from "../../ui";
 import { CommandSuggestions } from "./composer/CommandSuggestions";
 import { CompletionSuggestions } from "./composer/CompletionSuggestions";
@@ -45,6 +46,8 @@ export function ComposerBar({
   className,
 }: ComposerBarProps): ReactElement {
   const { t } = useI18n();
+  const enterToSend = useUiStore((state) => state.enterToSend);
+  const composerHint = t(enterToSend ? "composer.hint" : "composer.hint.ctrlEnter");
   const listId = useId();
   const composer = useComposer({ target, commandSeatId, onSubmitted, onEscape });
   const { suggestions, activeIndex } = composer;
@@ -93,8 +96,8 @@ export function ComposerBar({
               {t("composer.directTo", { name: composer.directTarget.handle })}
             </GuildBadge>
           ) : null}
-          <span title={t("composer.hint")} className="ms-auto min-w-0 truncate ps-1 text-[10.5px] leading-none text-ink-muted">
-            {t("composer.hint")}
+          <span title={composerHint} className="ms-auto min-w-0 truncate ps-1 text-[10.5px] leading-none text-ink-muted">
+            {composerHint}
           </span>
         </div>
       )}

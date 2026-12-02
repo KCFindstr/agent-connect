@@ -4,7 +4,7 @@ import type { ReactElement } from "react";
 import { useMemo, useRef } from "react";
 
 import type { CampusActionCallbacks, CampusCanvasHandle } from "../../campus";
-import { CampusCanvas } from "../../campus";
+import { CampusCanvas } from "../../campus/CampusCanvas";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildButton } from "../../ui";
@@ -17,6 +17,7 @@ export function MobileCampusTab(): ReactElement {
   const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceMotion = useUiStore((state) => state.reduceMotionOverride);
+  const graphicsQuality = useUiStore((state) => state.graphicsQuality);
   const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const devWalkOnDrop = useUiStore((state) => state.devWalkOnDrop);
   const mentionTarget = useGuildStore((state) => state.mentionTarget);
@@ -48,6 +49,7 @@ export function MobileCampusTab(): ReactElement {
           guildTheme={guildTheme}
           lightingMood={lightingMood}
           reduceMotion={reduceMotion ?? undefined}
+          graphicsQuality={graphicsQuality}
           hoverTipDelayMs={hoverTipDelayMs}
           walkOnDrop={import.meta.env.DEV && devWalkOnDrop}
           mentionTarget={mentionTarget}

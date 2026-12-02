@@ -22,16 +22,16 @@
 import type { ObjectId, ProjectId, SeatId, TownTile } from "@acr/shared-types";
 import { NoToneMapping, SRGBColorSpace, Scene, WebGLRenderer } from "three";
 
-import { getEffectiveFloorTileOverride } from "../features/build-mode/campusReadiness";
 import { isCanvasHotkeyAllowed } from "../hooks";
 import { translateCurrent } from "../i18n";
-import { DEFAULT_GUILD_THEME, pushToast } from "../ui";
+import { DEFAULT_GUILD_THEME, DEFAULT_GRAPHICS_QUALITY, pushToast, type GraphicsQuality } from "../ui";
 import { AssetPackLoader, isLoaderDestroyedError, type LoadedAssetPack } from "./AssetPackLoader";
 import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
 import { CameraController, type ScreenPoint } from "./CameraController";
 import { CharacterLayer, type DropMarker } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
 import { nearestFreeFloorPoint, planDragLanding, type DragLanding } from "./dragLanding";
+import { advanceFrameDeadline, maxPixelRatioFor, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer, type PodTablePlacement } from "./FurnitureLayer";
 import {
   buildOccupancy,
@@ -71,7 +71,8 @@ import {
   type SceneIndex,
   type SeatHome,
 } from "./sceneModel";
-import { clamp, clampFrameDt } from "./SpringPhysics";
+import { fitProjectTagBetweenHud } from "./projectTagPlacement";
+import { clamp } from "./SpringPhysics";
 import { TileMapLayer } from "./TileMapLayer";
 import {
   EMPTY_CAMPUS_SELECTION,
@@ -109,6 +110,10 @@ export interface CampusEngineOptions {
   guildTheme?: GuildTheme;
   lightingMood?: LightingMood;
   reduceMotion?: boolean;
+  graphicsQuality?: GraphicsQuality;
+  idleWanderingEnabled?: boolean;
+  showSpeechBubbles?: boolean;
+  showNameplates?: "always" | "hover";
   hoverTipDelayMs?: number;
   /** Dev-only: play a walk animation from the prior position to the drop target (always false in production). */
   walkOnDrop?: boolean;
@@ -216,6 +221,34 @@ export function sampleBrushStrokeSegment(
 /** Max deduplicated tiles accumulated in one atomic floor-brush drag stroke (matches batch cap). */
 const MAX_FLOOR_BRUSH_STROKE_TILES = 256;
 
+/**
+ * Accumulate walkable, deduplicated floor cells for a brush drag stroke WITHOUT short-circuiting
+ * on pre-queue tile kinds (the serialized store FIFO decides true no-ops against live post-queue state).
+ */
+export function accumulateBrushStrokeCells(
+  stroke: Map<string, TownTile>,
+  lineCells: ReadonlyArray<{ gx: number; gz: number }>,
+  walkable: ReadonlySet<string>,
+  tilesByCell: ReadonlySet<string>,
+  assetId: string,
+  maxTiles = MAX_FLOOR_BRUSH_STROKE_TILES,
+): { addedAny: boolean; capBlocked: boolean } {
+  let addedAny = false;
+  let capBlocked = false;
+  for (const cell of lineCells) {
+    const key = cellKey(cell.gx, cell.gz);
+    if (stroke.has(key)) continue;
+    if (!walkable.has(key) || !tilesByCell.has(key)) continue;
+    if (stroke.size >= maxTiles) {
+      capBlocked = true;
+      break;
+    }
+    stroke.set(key, { gx: cell.gx, gz: cell.gz, tileKind: assetId, variant: null });
+    addedAny = true;
+  }
+  return { addedAny, capBlocked };
+}
+
 export class CampusEngine {
   /** DOM overlay feed (items + per-frame anchors). */
   readonly overlay = new OverlayChannel();
@@ -242,6 +275,19 @@ export class CampusEngine {
   private vignetteCleanup: (() => void) | null = null;
   private mood: LightingMood;
   private reduceMotion: boolean;
+  private graphicsQuality: GraphicsQuality;
+  private idleWanderingEnabled: boolean;
+  private showSpeechBubbles: boolean;
+  private showNameplates: "always" | "hover";
+  private documentHidden = typeof document !== "undefined" ? document.hidden : false;
+  private windowFocused = typeof document !== "undefined" && typeof document.hasFocus === "function" ? document.hasFocus() : true;
+  private nextRenderDeadlineMs: number | null = null;
+  private renderTargetFps = 0;
+  private renderDirty = true;
+  private interactionBoostUntilMs = 0;
+  private sceneRevision = 0;
+  private staticPassesDirty = true;
+  private readonly occlusionCache = new Map<string, { occluded: boolean; atMs: number; sceneRev: number }>();
   private build: BuildModeState = { enabled: false, draft: null };
   private localDraft: BuildPlacementDraft | null = null;
   private buildPreview: BuildPlacementPreview | null = null;
@@ -316,6 +362,10 @@ export class CampusEngine {
     this.guildTheme = options.guildTheme ?? DEFAULT_GUILD_THEME;
     this.mood = options.lightingMood ?? "morning";
     this.reduceMotion = options.reduceMotion ?? false;
+    this.graphicsQuality = options.graphicsQuality ?? DEFAULT_GRAPHICS_QUALITY;
+    this.idleWanderingEnabled = options.idleWanderingEnabled ?? true;
+    this.showSpeechBubbles = options.showSpeechBubbles ?? true;
+    this.showNameplates = options.showNameplates ?? "always";
     this.hoverTipDelayMs = clampHoverTipDelayMs(options.hoverTipDelayMs ?? DEFAULT_HOVER_TIP_DELAY_MS);
     this.walkOnDrop = DEV_TOOLS_ENABLED && (options.walkOnDrop ?? false);
     this.characterDropEnabled = options.characterDropEnabled ?? Boolean(options.callbacks?.onCharacterDrop);
@@ -347,12 +397,16 @@ export class CampusEngine {
     this.setStatus("booting");
     let renderer: WebGLRenderer;
     try {
-      renderer = new WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+      renderer = new WebGLRenderer({
+        antialias: this.graphicsQuality !== "eco",
+        alpha: true,
+        powerPreference: "default",
+      });
     } catch (error) {
       if (!this.destroyed) this.setStatus("failed");
       throw error;
     }
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(maxPixelRatioFor(this.graphicsQuality, window.devicePixelRatio || 1));
     renderer.setSize(Math.max(1, host.clientWidth), Math.max(1, host.clientHeight));
     renderer.setClearColor(0x000000, 0);
     // Hand-drawn anime art is authored in sRGB: no tone mapping (never washed out or darkened).
@@ -384,20 +438,45 @@ export class CampusEngine {
 
       this.input = new InputRouter(canvas, this.camera, this.inputHandlers());
       const onWindowBlur = (): void => {
+        this.windowFocused = false;
         this.clearHoverState();
         this.cancelAllDrags();
         this.lastPointer = null;
         this.setBuildPreview(null);
+        this.markRenderDirty(false);
+      };
+      const onWindowFocus = (): void => {
+        this.windowFocused = true;
+        this.nextRenderDeadlineMs = null;
+        this.markRenderDirty(true);
+      };
+      const onVisibilityChange = (): void => {
+        this.documentHidden = typeof document !== "undefined" ? document.hidden : false;
+        if (!this.documentHidden) {
+          this.nextRenderDeadlineMs = null;
+          this.markRenderDirty(true);
+        }
+      };
+      const onCanvasActivity = (): void => {
+        this.markRenderDirty(true);
       };
       const onWindowDragEnd = (): void => this.clearExternalDropPreview();
       window.addEventListener("blur", onWindowBlur);
+      window.addEventListener("focus", onWindowFocus);
       window.addEventListener("dragend", onWindowDragEnd);
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      canvas.addEventListener("pointerdown", onCanvasActivity, { passive: true });
+      canvas.addEventListener("wheel", onCanvasActivity, { passive: true });
       this.cleanups.push(
-        this.camera.attachKeyboard(window, () => this.status === "ready"),
+        this.camera.attachKeyboard(window, () => this.status === "ready", () => this.markRenderDirty(true)),
         this.attachHotkeys(),
         this.attachDprWatcher(),
         () => window.removeEventListener("blur", onWindowBlur),
+        () => window.removeEventListener("focus", onWindowFocus),
         () => window.removeEventListener("dragend", onWindowDragEnd),
+        () => document.removeEventListener("visibilitychange", onVisibilityChange),
+        () => canvas.removeEventListener("pointerdown", onCanvasActivity),
+        () => canvas.removeEventListener("wheel", onCanvasActivity),
       );
       this.resizeObserver = new ResizeObserver(() => this.handleResize());
       this.resizeObserver.observe(host);
@@ -525,6 +604,7 @@ export class CampusEngine {
     if (this.layers && state.snapshot === prev.snapshot && sameSelection) {
       // Ledger or activity-hint-only updates never change tiles, furniture, or rigs.
       this.refreshOverlayItems();
+      this.markRenderDirty();
       return;
     }
     this.applyScene();
@@ -541,18 +621,45 @@ export class CampusEngine {
   setLightingMood(mood: LightingMood): void {
     this.mood = mood;
     this.layers?.lighting.setMood(mood, this.reduceMotion);
-    this.layers?.tileMap.setLightingMood(mood);
+    const moodChanged = this.layers?.tileMap.setLightingMood(mood) ?? false;
+    let rebuiltTheme = false;
     if (this.layers && this.pack) {
       const nextPalette = resolveCampusPalette();
       if (!palettesEqual(this.palette, nextPalette)) {
         this.rebuildThemedLayers(this.pack, nextPalette, () => this.loader.refreshPalette(nextPalette), false);
+        rebuiltTheme = true;
       }
     }
+    if (moodChanged || rebuiltTheme) this.staticPassesDirty = true;
+    this.markRenderDirty(true);
   }
 
   setReduceMotion(reduce: boolean): void {
     this.reduceMotion = reduce;
     this.applyReduceMotion();
+    this.markRenderDirty(true);
+  }
+
+  setGraphicsQuality(quality: GraphicsQuality): void {
+    if (this.graphicsQuality === quality) return;
+    this.graphicsQuality = quality;
+    this.handleResize();
+    this.markRenderDirty(true);
+  }
+
+  setCampusPreferences(idleWanderingEnabled: boolean, showSpeechBubbles: boolean, showNameplates: "always" | "hover"): void {
+    this.idleWanderingEnabled = idleWanderingEnabled;
+    this.showSpeechBubbles = showSpeechBubbles;
+    this.showNameplates = showNameplates;
+    this.refreshOverlayItems();
+    this.markRenderDirty();
+  }
+
+  private markRenderDirty(boostInteraction = false): void {
+    this.renderDirty = true;
+    if (boostInteraction) {
+      this.interactionBoostUntilMs = Math.max(this.interactionBoostUntilMs, CampusEngine.monotonicNowMs() + 450);
+    }
   }
 
   /** Configure mouse hover delay (ms, clamped 0..1000) before Character & Project Carpet stats cards open. */
@@ -586,6 +693,7 @@ export class CampusEngine {
     this.layers?.characters.setIdlePausedForBuild(state.enabled, this.reduceMotion);
     this.layers?.furniture.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
     this.refreshBuildPreview();
+    this.markRenderDirty(true);
   }
 
   /** Clear all canvas & floating-tag hover state (used on camera moves, modal open, drag start, pointerdown, blur). */
@@ -682,6 +790,7 @@ export class CampusEngine {
     if (next !== this.rightInsetPx) {
       this.rightInsetPx = next;
       this.hudObstacleCache = null;
+      this.markRenderDirty(true);
     }
   }
 
@@ -693,13 +802,16 @@ export class CampusEngine {
     layers.fx.setMentionTarget(target);
     if (target && target.seatId !== previous?.seatId && !this.reduceMotion) layers.characters.triggerHop(target.seatId);
     this.refreshOverlayItems();
+    this.markRenderDirty(true);
   }
 
   launchPaperAirplane(fromSeatId: SeatId, toSeatId: SeatId): PaperAirplaneFlight | null {
+    this.markRenderDirty(true);
     return this.layers?.fx.launch(fromSeatId, toSeatId, this.seatLocator) ?? null;
   }
 
   triggerCelebration(seatId: SeatId): void {
+    this.markRenderDirty(true);
     this.layers?.characters.triggerCelebration(seatId);
   }
 
@@ -708,6 +820,7 @@ export class CampusEngine {
     if (!point) return false;
     this.clearHoverState();
     this.camera.focusGridPoint(point.gx, point.gz, rightInsetPx);
+    this.markRenderDirty(true);
     return true;
   }
 
@@ -717,6 +830,7 @@ export class CampusEngine {
     if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(rightInsetPx)) return;
     this.clearHoverState();
     this.camera.focusWorldPoint(wx, wy, rightInsetPx);
+    this.markRenderDirty(true);
   }
 
   /** The 2.5D view is a fixed 2:1 isometric camera: kept as a harmless no-op for existing callers. */
@@ -727,11 +841,13 @@ export class CampusEngine {
   zoomBy(steps: number): void {
     this.clearHoverState();
     this.camera.zoomBy(steps);
+    this.markRenderDirty(true);
   }
 
   resetCamera(): void {
     this.clearHoverState();
     this.camera.resetView(this.reduceMotion);
+    this.markRenderDirty(true);
   }
 
   saveBookmark(id: string, label: string | null = null): CameraBookmark {
@@ -740,7 +856,9 @@ export class CampusEngine {
 
   goToBookmark(id: string): boolean {
     this.clearHoverState();
-    return this.camera.goToBookmark(id);
+    const ok = this.camera.goToBookmark(id);
+    if (ok) this.markRenderDirty(true);
+    return ok;
   }
 
   listBookmarks(): CameraBookmark[] {
@@ -891,6 +1009,12 @@ export class CampusEngine {
   private isAnchorOccluded(sx: number, sy: number, ownerPlaneDepthSum: number, selfKey: string): boolean {
     const layers = this.layers;
     if (!layers) return false;
+    const nowMs = CampusEngine.monotonicNowMs();
+    const cacheKey = `${selfKey}|${Math.round(ownerPlaneDepthSum * 10)}|${Math.round(sx * 0.5)}|${Math.round(sy * 0.5)}`;
+    const cached = this.occlusionCache.get(cacheKey);
+    if (cached && cached.sceneRev === this.sceneRevision && nowMs - cached.atMs < 140) {
+      return cached.occluded;
+    }
     const ray = this.camera.rayAt(sx, sy);
     const denom = ray.ray.direction.x + ray.ray.direction.z;
     if (Math.abs(denom) < 1e-6) return false;
@@ -898,10 +1022,14 @@ export class CampusEngine {
     if (!Number.isFinite(planeDist) || planeDist <= 0) return true;
     const threshold = planeDist - 0.05;
     const furnHit = layers.furniture.hitTestRayWithDepth(ray, { opaqueOnly: true });
-    if (furnHit && furnHit.distance < threshold) return true;
-    const charHit = layers.characters.hitTestRayWithDepth(ray, selfKey, CUTOUT_ALPHA_TEST);
-    if (charHit && charHit.distance < threshold) return true;
-    return false;
+    let occluded = Boolean(furnHit && furnHit.distance < threshold);
+    if (!occluded) {
+      const charHit = layers.characters.hitTestRayWithDepth(ray, selfKey, CUTOUT_ALPHA_TEST);
+      occluded = Boolean(charHit && charHit.distance < threshold);
+    }
+    if (this.occlusionCache.size > 256) this.occlusionCache.clear();
+    this.occlusionCache.set(cacheKey, { occluded, atMs: nowMs, sceneRev: this.sceneRevision });
+    return occluded;
   }
 
   /** True when a non-HTML5 pointer drag (campus seat, dock pointer, build object, or floor brush stroke) owns the drag state. */
@@ -1141,7 +1269,10 @@ export class CampusEngine {
     const palette = this.palette;
     const shadow = this.shadowSpec(furniture);
     const passes: RenderPasses = { backdrop: new Scene(), walls: new Scene(), decals: new Scene(), world: new Scene() };
-    for (const [name, scene] of Object.entries(passes)) scene.name = `campus:${name}`;
+    for (const [name, scene] of Object.entries(passes)) {
+      scene.name = `campus:${name}`;
+      scene.matrixWorldAutoUpdate = false;
+    }
     const tileMap = new TileMapLayer({ loader: this.loader, furniture, palette, proj, theme: this.guildTheme });
     const furnitureLayer = new FurnitureLayer({ loader: this.loader, furniture, proj, artScale, palette, shadow });
     const characters = new CharacterLayer({ loader: this.loader, rigs, proj, palette, shadow });
@@ -1248,7 +1379,10 @@ export class CampusEngine {
     furnitureLayer.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
     if (this.dragCompat) furnitureLayer.setDragCompatibility(this.dragCompat);
     lighting.setGlowPoints(furnitureLayer.glowPoints());
+    this.staticPassesDirty = true;
+    this.applyViewportCulling(this.layers);
     this.refreshBuildPreview();
+    this.markRenderDirty(true);
   }
 
   private readonly seatLocator: FxSeatLocator = {
@@ -1262,14 +1396,19 @@ export class CampusEngine {
     const layers = this.layers;
     const pack = this.pack;
     if (!layers || !pack) return;
+    this.sceneRevision += 1;
+    this.occlusionCache.clear();
+    this.markRenderDirty(false);
     const { furniture } = pack;
     this.index = indexScene(this.scene.snapshot, furniture);
     this.podLayouts = computePodLayouts(this.index, furniture);
     this.podTables = this.podLayouts.flatMap((p) => (p.tableTile ? [{ projectId: p.projectId, tile: p.tableTile }] : []));
 
-    layers.tileMap.setTiles(this.index.tiles, this.index.bounds);
+    const tilesChanged = layers.tileMap.setTiles(this.index.tiles, this.index.bounds);
     layers.furniture.setObjects(this.index.objects, this.podTables);
-    layers.tileMap.setPods(this.podLayouts, (id) => layers.furniture.getObjectCenter(id));
+    this.applyViewportCulling(layers);
+    const podsChanged = layers.tileMap.setPods(this.podLayouts, (id) => layers.furniture.getObjectCenter(id));
+    if (tilesChanged || podsChanged) this.staticPassesDirty = true;
     layers.lighting.setGlowPoints(layers.furniture.glowPoints());
 
     const podById = new Map(this.podLayouts.map((p) => [p.projectId, p]));
@@ -1320,9 +1459,13 @@ export class CampusEngine {
   }
 
   private refreshOverlayItems(): void {
-    this.overlay.setItems(
-      buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId, this.hoveredSeatId),
-    );
+    const selection = this.scene.selection;
+    const items = buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId, this.hoveredSeatId);
+    this.overlay.setItems(items.filter((item) => {
+      if (item.kind === "bubble") return this.showSpeechBubbles;
+      if (item.kind !== "nameplate" || this.showNameplates === "always") return true;
+      return item.hovered || item.seatId === selection.seatId || item.seatId === selection.subagent?.parentSeatId;
+    }));
   }
 
   // ── Character nameplate hover ─────────────────────────────────────────────
@@ -1441,7 +1584,10 @@ export class CampusEngine {
     this.projectTagMeasuredFor = null;
     if (projectId === null) this.lastRugHoverScreen = null;
     this.hudObstacleCache = null;
-    this.layers?.tileMap.setHoveredPod(projectId);
+    if (this.layers?.tileMap.setHoveredPod(projectId)) {
+      this.staticPassesDirty = true;
+      this.markRenderDirty();
+    }
     this.refreshOverlayItems();
   }
 
@@ -1572,17 +1718,13 @@ export class CampusEngine {
       hideTag(maxTagW > 0 ? maxTagW : 0);
       return;
     }
-    // Wait until ResizeObserver reports the real height at this exact width so a widen/narrow never paints over obstacles.
+    // Use measured height once ResizeObserver reports at this width (+/- 4px tolerance); fall back to 156px on first frame so hover never stalls invisible.
     const measuredAtWidth =
       this.projectTagMeasuredFor !== null &&
       this.projectTagMeasuredFor.projectId === projectId &&
-      this.projectTagMeasuredFor.width === maxTagW;
-    if (!measuredAtWidth) {
-      hideTag(maxTagW);
-      return;
-    }
+      Math.abs(this.projectTagMeasuredFor.width - maxTagW) <= 4;
     const tagW = maxTagW;
-    const tagH = this.projectTagSize.height;
+    const tagH = measuredAtWidth && this.projectTagSize.height > 0 ? this.projectTagSize.height : 156;
     const halfW = tagW / 2;
     if (tagH + PROJECT_TAG_GUTTER_PX * 2 > viewport.height) {
       hideTag(maxTagW);
@@ -1628,27 +1770,37 @@ export class CampusEngine {
       sx + halfW <= visibleWidth - PROJECT_TAG_GUTTER_PX &&
       sy >= PROJECT_TAG_GUTTER_PX &&
       sy + tagH <= viewport.height - PROJECT_TAG_GUTTER_PX;
-    const occluded = (sx: number, sy: number): boolean => {
+    const hudOccluded = (sx: number, sy: number): boolean => {
       const x0 = sx - halfW;
       const x1 = sx + halfW;
       const y0 = sy;
       const y1 = sy + tagH;
-      // Exact screen-space AABB check against measured HUD pills, docks, minimap, menus, and open drawers/modals.
       for (const box of obstacles) {
         if (x1 >= box.x0 && x0 <= box.x1 && y1 >= box.y0 && y0 <= box.y1) return true;
       }
+      return false;
+    };
+    const occluded = (sx: number, sy: number): boolean => {
+      if (hudOccluded(sx, sy)) return true;
+      const x0 = sx - halfW;
+      const x1 = sx + halfW;
+      const y0 = sy;
+      const y1 = sy + tagH;
       // Screen-space overlap against the projected silhouettes of character billboards and 3D furniture.
       return (
         layers.characters.intersectsScreenRect(x0, y0, x1, y1, this.project) ||
         layers.furniture.intersectsScreenRect(x0, y0, x1, y1, this.project)
       );
     };
-    const resolveCandidate = (candidate: { world: GridPoint; dx?: number; dy: number }, clampX: boolean): { x: number; y: number } => {
+    const resolveCandidate = (candidate: { world: GridPoint; dx?: number; dy: number }, clampX: boolean, clampY = false): { x: number; y: number } => {
       const p = this.camera.project(candidate.world.gx, ROOM_HEIGHTS.decal, candidate.world.gz);
       const rawX = Math.round(p.x) + (candidate.dx ?? 0);
+      const rawY = Math.round(p.y) + candidate.dy;
+      const minY = PROJECT_TAG_GUTTER_PX;
+      const maxY = Math.max(minY, viewport.height - tagH - PROJECT_TAG_GUTTER_PX);
       return {
         x: clampX ? Math.min(maxCenterX, Math.max(minCenterX, rawX)) : rawX,
-        y: Math.round(p.y) + candidate.dy,
+        y: clampY ? Math.min(maxY, Math.max(minY, rawY)) : rawY,
       };
     };
     const commit = (idx: number, x: number, y: number): void => {
@@ -1658,7 +1810,7 @@ export class CampusEngine {
       this.revalidatePodCorridor();
     };
     // Keep the active candidate sticky for this hovered pod while it stays unobstructed (prevents bob-driven flicker).
-    if (this.hoveredTagCandidateIdx !== null) {
+    if (this.hoveredTagCandidateIdx !== null && this.hoveredTagCandidateIdx < candidates.length * 2) {
       const rawIdx = this.hoveredTagCandidateIdx < candidates.length ? this.hoveredTagCandidateIdx : this.hoveredTagCandidateIdx - candidates.length;
       const clampX = this.hoveredTagCandidateIdx >= candidates.length;
       const chosen = candidates[rawIdx];
@@ -1684,8 +1836,26 @@ export class CampusEngine {
         }
       }
     }
-    // Every candidate collides with foreground sprites or HUD chrome: hide while preserving `maxTagW` (avoids ResizeObserver bounce).
-    hideTag(maxTagW);
+    // Pass 3 (guaranteed HUD-safe fallback): dense rooms always have furniture near carpets, so allow
+    // hovering the card above sprites (just like agent hover cards) while still clearing HUD chrome.
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      const candidate = candidates[idx];
+      if (!candidate) continue;
+      const { x, y } = resolveCandidate(candidate, true, true);
+      if (!hudOccluded(x, y)) {
+        commit(candidates.length * 2 + idx, x, y);
+        return;
+      }
+    }
+    const preferred = resolveCandidate({ world: at(midGx, rug.maxGz), dy: PROJECT_TAG_GAP_PX }, true, true);
+    const fallback = fitProjectTagBetweenHud(
+      preferred,
+      { minCenterX, maxCenterX, halfWidth: halfW },
+      { top: PROJECT_TAG_GUTTER_PX, bottom: viewport.height - PROJECT_TAG_GUTTER_PX, height: tagH },
+      obstacles,
+    );
+    if (fallback) commit(candidates.length * 3, fallback.x, fallback.y);
+    else hideTag(maxTagW);
   }
 
   private applyReduceMotion(): void {
@@ -1698,15 +1868,52 @@ export class CampusEngine {
   // ── frame ─────────────────────────────────────────────────────────────────
 
   private readonly tick = (timeMs: number): void => {
-    const last = this.lastFrameMs;
-    this.lastFrameMs = timeMs;
     const layers = this.layers;
     const renderer = this.renderer;
     if (!layers || !renderer || this.status !== "ready") return;
-    const dt = clampFrameDt(last === null ? 1 / 60 : (timeMs - last) / 1000);
-    const cameraMoved = this.camera.update(dt, this.reduceMotion);
+    if (this.documentHidden) {
+      this.lastFrameMs = null;
+      return;
+    }
+    const nowMonoMs = CampusEngine.monotonicNowMs();
+    const activeInteraction =
+      this.camera.hasActiveInput() ||
+      this.input?.hasActiveGesture() ||
+      this.hasActiveDrag() ||
+      this.build.enabled ||
+      this.podHover.hasWork ||
+      this.seatHover.hasWork ||
+      layers.fx.hasActiveFx() ||
+      nowMonoMs < this.interactionBoostUntilMs;
+    const targetFps = targetFpsFor({
+      quality: this.graphicsQuality,
+      documentHidden: this.documentHidden,
+      windowFocused: this.windowFocused,
+      reduceMotion: this.reduceMotion,
+      activeInteraction,
+    });
+    if (targetFps !== this.renderTargetFps) {
+      this.renderTargetFps = targetFps;
+      this.nextRenderDeadlineMs = null;
+    }
+    if (!shouldRenderFrame(timeMs, this.nextRenderDeadlineMs, targetFps, this.renderDirty)) {
+      if (targetFps === 0) this.lastFrameMs = null;
+      return;
+    }
+    const last = this.lastFrameMs;
+    this.lastFrameMs = timeMs;
+    this.nextRenderDeadlineMs = advanceFrameDeadline(timeMs, this.nextRenderDeadlineMs, targetFps);
+    this.renderDirty = false;
+    const initialDt = 1 / (targetFps || 60);
+    const { elapsed, count, dt } = simulationSteps(last === null ? initialDt : (timeMs - last) / 1000);
+    let cameraMoved = false;
+    for (let step = 0; step < count; step += 1) {
+      if (this.camera.update(dt, this.reduceMotion)) cameraMoved = true;
+    }
+    const visibleBounds = cameraMoved ? this.camera.visibleGridBounds(3.5) : null;
     if (cameraMoved) {
       this.cameraDirty = true;
+      this.occlusionCache.clear();
       // Clear stale hover whenever wheel, pinch, drag pan, fling, orbit, or keyboard pan moves the camera.
       this.clearHoverState();
       // A held character stays under a stationary pointer while the camera moves.
@@ -1715,29 +1922,39 @@ export class CampusEngine {
         this.updateDropPreview(this.dragScreen.x, this.dragScreen.y);
       }
     }
-    layers.lighting.update(dt, this.reduceMotion);
-    layers.tileMap.update(dt);
-    layers.furniture.update(dt);
-    layers.ghost.update(dt, this.reduceMotion);
-    layers.characters.update({
-      dt,
-      reduceMotion: this.reduceMotion,
-      project: this.project,
-      viewport: { width: this.camera.viewportWidth, height: this.camera.viewportHeight },
-      sampleLight: (pos, out) => layers.lighting.sampleCharacterLight(pos, out),
-    });
-    layers.fx.update(dt, {
-      reduceMotion: this.reduceMotion,
-      locate: this.seatLocator,
-      screenToWorld: (x, y) => {
-        const g = this.camera.screenToGround(x, y, SCREEN_TETHER_HEIGHT);
-        return { x: g.gx, y: SCREEN_TETHER_HEIGHT, z: g.gz };
-      },
-    });
-    // Sprite anchors, hit tests and overlay projection all read world matrices.
+    let charactersMoved = false;
+    for (let step = 0; step < count; step += 1) {
+      layers.lighting.update(dt, this.reduceMotion);
+      layers.tileMap.update(dt);
+      layers.furniture.update(dt);
+      layers.ghost.update(dt, this.reduceMotion);
+      layers.characters.update({
+        idleWanderingEnabled: this.idleWanderingEnabled,
+        dt,
+        reduceMotion: this.reduceMotion,
+        project: this.project,
+        viewport: { width: this.camera.viewportWidth, height: this.camera.viewportHeight },
+        sampleLight: (pos, out) => layers.lighting.sampleCharacterLight(pos, out),
+      });
+      layers.fx.update(dt, {
+        reduceMotion: this.reduceMotion,
+        locate: this.seatLocator,
+        screenToWorld: (x, y) => {
+          const g = this.camera.screenToGround(x, y, SCREEN_TETHER_HEIGHT);
+          return { x: g.gx, y: SCREEN_TETHER_HEIGHT, z: g.gz };
+        },
+      });
+      if (layers.characters.movedLastFrame) charactersMoved = true;
+    }
+    if (visibleBounds) {
+      this.applyViewportCulling(layers, visibleBounds);
+    } else if (charactersMoved) {
+      layers.characters.cullToBounds(this.camera.visibleGridBounds(3.5));
+    }
+    // Sprite anchors, hit tests and overlay projection share these world matrices.
     this.updateWorldMatrices(layers);
     // Revalidate stationary rig hover if a character moved out from under the pointer.
-    if (layers.characters.movedLastFrame && this.rigHoverSeatId !== null && this.lastPointer !== null) {
+    if (charactersMoved && this.rigHoverSeatId !== null && this.lastPointer !== null) {
       const hit = this.hitTestScreen(this.lastPointer.x, this.lastPointer.y);
       if (hit?.kind !== "seat" || hit.seatId !== this.rigHoverSeatId) {
         this.hoverSignature = hit ? JSON.stringify(hit) : "";
@@ -1751,15 +1968,15 @@ export class CampusEngine {
     this.pushOverlayFrame();
     this.renderPasses(renderer, layers.passes);
 
-    this.cameraNotifyTimer += dt;
+    this.cameraNotifyTimer += elapsed;
     if (this.cameraDirty && this.cameraNotifyTimer >= CAMERA_NOTIFY_INTERVAL_S) {
       this.cameraDirty = false;
       this.minimapDirty = true;
       this.cameraNotifyTimer = 0;
       this.callbacks.onCameraChange?.(this.camera.viewState);
     }
-    if (layers.characters.movedLastFrame) this.minimapDirty = true;
-    this.minimapTimer += dt;
+    if (charactersMoved) this.minimapDirty = true;
+    this.minimapTimer += elapsed;
     if (this.minimapDirty && this.minimapListeners.size > 0 && this.minimapTimer >= MINIMAP_NOTIFY_INTERVAL_S) {
       this.minimapDirty = false;
       this.minimapTimer = 0;
@@ -1767,8 +1984,20 @@ export class CampusEngine {
     }
   };
 
+  private applyViewportCulling(layers: EngineLayers, visibleBounds = this.camera.visibleGridBounds(3.5)): void {
+    if (layers.tileMap.cullToBounds(visibleBounds)) this.staticPassesDirty = true;
+    layers.furniture.cullToBounds(visibleBounds);
+    layers.characters.cullToBounds(visibleBounds);
+  }
+
   private updateWorldMatrices(layers: EngineLayers): void {
-    for (const scene of Object.values(layers.passes)) scene.updateMatrixWorld();
+    if (this.staticPassesDirty) {
+      layers.passes.backdrop.updateMatrixWorld();
+      layers.passes.walls.updateMatrixWorld();
+      this.staticPassesDirty = false;
+    }
+    layers.passes.decals.updateMatrixWorld();
+    layers.passes.world.updateMatrixWorld();
   }
 
   /** Backdrop → walls → (clear depth) → decals → depth-sorted world (see the module doc). */
@@ -2030,9 +2259,12 @@ export class CampusEngine {
     const width = Math.max(1, Math.floor(host.clientWidth));
     const height = Math.max(1, Math.floor(host.clientHeight));
     this.hudObstacleCache = null;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.occlusionCache.clear();
+    this.markRenderDirty(true);
+    renderer.setPixelRatio(maxPixelRatioFor(this.graphicsQuality, window.devicePixelRatio || 1));
     renderer.setSize(width, height);
     this.camera.setViewport(width, height);
+    if (this.layers) this.applyViewportCulling(this.layers);
     if (!this.sizedOnce && width > 1 && height > 1) {
       this.sizedOnce = true;
       this.camera.resetView(true);
@@ -2077,6 +2309,7 @@ export class CampusEngine {
       isTileBrushing: () => this.status === "ready" && this.build.enabled && this.isTileBrushDraft() && this.objectDragId === null,
       reduceMotion: () => this.reduceMotion,
       onPointerDown: () => this.clearHoverState(),
+      onCameraGestureMove: () => this.markRenderDirty(true),
       onHover: (sx, sy, hit) => this.handleHover(sx, sy, hit),
       onClick: (hit, sx, sy) => this.handleClick(hit, sx, sy),
       onDragStart: (hit, sx, sy) => this.handleDragStart(hit, sx, sy),
@@ -2128,6 +2361,7 @@ export class CampusEngine {
       return;
     }
     this.hoverSignature = signature;
+    this.markRenderDirty(false);
     this.layers?.furniture.setHover(hit);
     if (this.isHoverBlocked()) {
       this.clearPodHover();
@@ -2266,6 +2500,7 @@ export class CampusEngine {
       this.localDraft = null;
       this.layers?.furniture.setMovingObject(this.build.draft?.movingObjectId ?? null);
       this.refreshBuildPreview();
+      this.markRenderDirty(true);
       return;
     }
     const source = this.dragSource;
@@ -2285,6 +2520,7 @@ export class CampusEngine {
     layers?.characters.endDrag(this.landingFor(target, release, draggedSeatId), this.reduceMotion);
     this.dragScreen = null;
     this.endCharacterDrag();
+    this.markRenderDirty(true);
     if (!dropCancelled && source) this.finishDrop(source, target);
   }
 
@@ -2333,6 +2569,7 @@ export class CampusEngine {
     this.dragSource = null;
     this.dragCompat = null;
     this.layers?.furniture.setDragCompatibility(null);
+    this.markRenderDirty(true);
   }
 
   private computeCompatibility(seat: Parameters<typeof isStationCompatible>[3]): Map<ObjectId, boolean> {
@@ -2473,7 +2710,10 @@ export class CampusEngine {
     this.tileBrushCapNotified = false;
     this.tileBrushStroke.clear();
     if (hadStroke) {
-      this.layers?.tileMap.setPreviewTiles(null);
+      if (this.layers?.tileMap.setPreviewTiles(null)) {
+        this.staticPassesDirty = true;
+        this.markRenderDirty();
+      }
     }
     if (hideGhost) {
       this.setBuildPreview(null);
@@ -2563,34 +2803,25 @@ export class CampusEngine {
     // so dragging across a void gap never bridges an unintended walkable chord.
     this.tileBrushLastTile = nextLastTile;
 
-    let addedAny = false;
-    let capBlocked = false;
-    for (const cell of lineCells) {
-      const key = cellKey(cell.gx, cell.gz);
-      if (this.tileBrushStroke.has(key)) continue;
-      if (!this.index.walkable.has(key)) continue;
-      const existing = this.index.tiles.find((tile) => tile.gx === cell.gx && tile.gz === cell.gz);
-      if (!existing) continue;
-      const pendingKind = getEffectiveFloorTileOverride(cell.gx, cell.gz);
-      const effectiveKind = pendingKind ?? existing.tileKind;
-      const effectiveVariant = pendingKind !== null ? null : existing.variant;
-      if (effectiveKind === assetId && effectiveVariant === null) continue;
-      if (this.tileBrushStroke.size >= MAX_FLOOR_BRUSH_STROKE_TILES) {
-        capBlocked = true;
-        if (!this.tileBrushCapNotified) {
-          this.tileBrushCapNotified = true;
-          pushToast({
-            tone: "warning",
-            title: translateCurrent("build.layout.importTooLarge"),
-          });
-        }
-        break;
-      }
-      this.tileBrushStroke.set(key, { gx: cell.gx, gz: cell.gz, tileKind: assetId, variant: null });
-      addedAny = true;
+    const tilesByCell = new Set(this.index.tiles.map((tile) => cellKey(tile.gx, tile.gz)));
+    const { addedAny, capBlocked } = accumulateBrushStrokeCells(
+      this.tileBrushStroke,
+      lineCells,
+      this.index.walkable,
+      tilesByCell,
+      assetId,
+      MAX_FLOOR_BRUSH_STROKE_TILES,
+    );
+    if (capBlocked && !this.tileBrushCapNotified) {
+      this.tileBrushCapNotified = true;
+      pushToast({
+        tone: "warning",
+        title: translateCurrent("build.layout.importTooLarge"),
+      });
     }
-    if (addedAny) {
-      this.layers?.tileMap.setPreviewTiles(this.tileBrushStroke);
+    if (addedAny && this.layers?.tileMap.setPreviewTiles(this.tileBrushStroke)) {
+      this.staticPassesDirty = true;
+      this.markRenderDirty();
     }
     if (capBlocked && preview.valid) {
       const cappedPreview: BuildPlacementPreview = {

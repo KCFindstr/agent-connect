@@ -3,8 +3,8 @@
  * on the floor. Name, repo folder, PCR jewel accent, accessible shape glyph (colour is never the only
  * signal), and the pod's default collaboration mode.
  */
-import type { CollaborationMode } from "@acr/shared-types";
-import { Archive, FolderGit2, Sparkles } from "lucide-react";
+import type { CollaborationMode, ProjectPod } from "@acr/shared-types";
+import { Archive, Sparkles } from "lucide-react";
 import type { ReactElement } from "react";
 import { useRef, useState } from "react";
 
@@ -14,10 +14,12 @@ import { useI18n } from "../../i18n";
 import type { ProjectPodDraft } from "../../services";
 import { isValidProjectName } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
-import { GuildButton, GuildModal, GuildTextField, PodShapeGlyph } from "../../ui";
+import { GuildButton, GuildModal, GuildTextField, GuildToggle, PodShapeGlyph } from "../../ui";
 import { CollaborationModeOptions } from "../shared/CollaborationModeOptions";
+import { recordRecentRepoPath } from "../shared/localPathSuggestions";
 import { AccentSwatchPicker, ShapeGlyphPicker } from "../shared/PodIdentityPickers";
 import { POD_ACCENTS, POD_NAME_MAX_LENGTH, POD_SHAPES, sameAccent } from "../shared/podIdentityPalette";
+import { RepoPathInput } from "../shared/RepoPathInput";
 import { useDesktopCampusReady } from "./campusReadiness";
 
 interface RestoreShelfOptionProps {
@@ -84,19 +86,29 @@ interface ProjectSetupFormProps {
   onClose: () => void;
 }
 
+export function projectSetupTrustMatches(
+  pod: Pick<ProjectPod, "id" | "repoPath">,
+  retryPod: Pick<ProjectPod, "id" | "repoPath"> | null,
+): boolean {
+  return Boolean(pod.repoPath) && (!retryPod || (pod.id === retryPod.id && pod.repoPath === retryPod.repoPath));
+}
+
 function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLock, releaseLock, onClose }: ProjectSetupFormProps): ReactElement {
   const { t } = useI18n();
   const projects = useGuildStore((state) => state.snapshot?.projects);
   const pods = projects ?? [];
   const defaultMode = useGuildStore((state) => state.settings?.defaultCollaborationMode ?? "guild_swarm");
   const foundProjectPod = useGuildStore((state) => state.foundProjectPod);
+  const setProjectTrust = useGuildStore((state) => state.setProjectTrust);
   const abandonPendingFounding = useGuildStore((state) => state.abandonPendingFounding);
   const pendingFoundedPod = useGuildStore((state) => state.pendingFoundedPod);
   const clearProjectFoundingDraft = useUiStore((state) => state.clearProjectFoundingDraft);
   const canFound = useGuildStore((state) => state.capabilities.podCreation && state.capabilities.buildEdit);
+  const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
   const retryPod = pendingFoundedPod?.draftId === draftId ? pendingFoundedPod.pod : null;
   const [name, setName] = useState(() => retryPod?.name ?? "");
   const [repoPath, setRepoPath] = useState(() => retryPod?.repoPath ?? "");
+  const [trustWorkspace, setTrustWorkspace] = useState(false);
   const [accent, setAccent] = useState<string>(() => retryPod?.accentColor ?? (POD_ACCENTS.find((swatch) => !pods.some((pod) => sameAccent(pod.accentColor, swatch.hex)))?.hex ?? POD_ACCENTS[0].hex));
   const [shape, setShape] = useState<string>(() => retryPod?.shapeGlyph ?? (POD_SHAPES.find((kind) => !pods.some((pod) => pod.shapeGlyph === kind)) ?? "circle"));
   const [mode, setMode] = useState<CollaborationMode>(() => retryPod?.collaborationMode ?? defaultMode);
@@ -110,7 +122,8 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
       : name.length > 0 && !isValidProjectName(name)
         ? t("showcase.identity.nameInvalid")
         : null;
-  const draft: ProjectPodDraft = { name: trimmedName || t("projectSetup.namePlaceholder"), repoPath: repoPath.trim() || null, accentColor: accent, shapeGlyph: shape, collaborationMode: mode };
+  const selectedRepoPath = retryPod ? retryPod.repoPath : repoPath.trim() || null;
+  const draft: ProjectPodDraft = { name: trimmedName || t("projectSetup.namePlaceholder"), repoPath: selectedRepoPath, accentColor: accent, shapeGlyph: shape, collaborationMode: mode };
 
   const submit = async (): Promise<void> => {
     setTouched(true);
@@ -118,6 +131,17 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
     setSubmitting(true);
     try {
       const result = await foundProjectPod({ ...draft, name }, preview, draftId);
+      if (result?.pod.repoPath) {
+        recordRecentRepoPath(result.pod.repoPath, useGuildStore.getState().transportMode === "demo");
+      }
+      if (result && trustWorkspace && canTrust) {
+        const pod = retryPod
+          ? useGuildStore.getState().snapshot?.projects.find(({ id }) => id === result.pod.id)
+          : result.pod;
+        if (pod && projectSetupTrustMatches(pod, retryPod)) {
+          await setProjectTrust(pod.id, true, retryPod?.repoPath ?? undefined);
+        }
+      }
       if (result?.placed) {
         clearProjectFoundingDraft();
         useUiStore.getState().setBuildDraft(null);
@@ -147,15 +171,22 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
         </div>
       </div>
       <GuildTextField data-autofocus autoFocus label={t("projectSetup.name")} placeholder={t("projectSetup.namePlaceholder")} value={name} maxLength={POD_NAME_MAX_LENGTH} onValueChange={setName} onBlur={() => setTouched(true)} error={nameError} />
-      <GuildTextField
-        mono
+      <RepoPathInput
         label={t("projectSetup.repo")}
         placeholder={t("projectSetup.repoPlaceholder")}
-        description={t("projectSetup.repoHint")}
-        leadingIcon={<FolderGit2 size={15} />}
-        value={repoPath}
-        onValueChange={setRepoPath}
+        value={retryPod ? retryPod.repoPath ?? "" : repoPath}
+        onChange={setRepoPath}
+        disabled={retryPod !== null || locked}
       />
+      {canTrust && selectedRepoPath ? (
+        <GuildToggle
+          size="sm"
+          tone="mint"
+          checked={trustWorkspace}
+          onChange={setTrustWorkspace}
+          label={t("projectSetup.trustNow")}
+        />
+      ) : null}
       <AccentSwatchPicker value={accent} onChange={setAccent} />
       <ShapeGlyphPicker value={shape} accent={accent} onChange={setShape} />
       <fieldset className="flex flex-col gap-1.5">
@@ -212,7 +243,7 @@ export function ProjectSetupModal(): ReactElement {
   };
 
   return (
-    <GuildModal open={preview !== null} onClose={handleClose} size="md" title={t("projectSetup.title")} subtitle={t("projectSetup.subtitle")} tone="mint">
+    <GuildModal open={preview !== null} onClose={handleClose} size="md" title={t("projectSetup.title")} tone="mint">
       {preview && draftId ? (
         <ProjectSetupForm
           key={draftId}

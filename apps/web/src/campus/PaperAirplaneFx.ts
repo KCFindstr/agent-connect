@@ -160,6 +160,11 @@ export class PaperAirplaneFx {
     return { id: flight.id, fromSeatId, toSeatId, style, distanceTiles, durationS: flight.durationS, elapsedS: 0 };
   }
 
+  /** True while any flight, calm reduce-motion pulse, stardust particle, or mention fade-in is still active. */
+  hasActiveFx(): boolean {
+    return this.flights.length > 0 || this.stardust.length > 0 || (this.mention !== null && this.mentionAge < 0.35);
+  }
+
   update(dt: number, ctx: FxFrameContext): void {
     this.time += dt;
     this.mentionAge += dt;

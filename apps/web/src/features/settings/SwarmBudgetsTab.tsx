@@ -131,7 +131,7 @@ export function SwarmBudgetsTab(): ReactElement {
         />
         <p className="text-[12px] leading-snug text-ink-muted">{t("settings.swarm.debounce.description")}</p>
       </SettingsSection>
-      <SettingsSection title={t("ledgers.podBudget")} description={t("settings.swarm.budgetNote")} icon={<Gauge size={16} />}>
+      <SettingsSection title={t("ledgers.podBudget")} icon={<Gauge size={16} />}>
         {budgets.length === 0 ? (
           <p className="text-[12.5px] text-ink-muted">{t("campus.noPods")}</p>
         ) : (

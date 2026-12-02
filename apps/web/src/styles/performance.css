@@ -1,0 +1,49 @@
+/*
+ * GPU-friendly performance tiers driven by `<html data-graphics-quality="high | balanced | eco">`.
+ *
+ * On Windows Chromium / WebView2, layering large `backdrop-filter: blur(20px)` surfaces on top of a
+ * continuously repainting WebGL canvas triggers full-frame D3D11 backbuffer copies and wide blur
+ * passes every frame, which stalls badly whenever another GPU-heavy process contends for the GPU.
+ *
+ * - `high`: full theme-authored backdrop blur (14-20px).
+ * - `balanced` (default): trims expensive 16-20px glass blurs down to a fast 8px blur (~6x fewer
+ *   fragment taps while keeping the crisp frosted aesthetic).
+ * - `eco` (GPU Saver): disables ALL `backdrop-filter` passes and raises translucent glass backgrounds
+ *   to crisp opaque surfaces so HUD, drawers, modals, and minimap stay legible with zero GPU blur cost.
+ */
+
+:root[data-graphics-quality="balanced"] .pcr-panel--glass,
+:root[data-graphics-quality="balanced"] .pcr-orb,
+:root[data-graphics-quality="balanced"] .pcr-pill-shell,
+:root[data-graphics-quality="balanced"] .pcr-minimap-shell,
+:root[data-graphics-quality="balanced"] .pcr-drawer,
+:root[data-graphics-quality="balanced"] .pcr-modal-card,
+:root[data-graphics-quality="balanced"] .pcr-build-dock {
+  backdrop-filter: blur(8px) saturate(1.15);
+  -webkit-backdrop-filter: blur(8px) saturate(1.15);
+}
+
+:root[data-graphics-quality="eco"] *,
+:root[data-graphics-quality="eco"] *::before,
+:root[data-graphics-quality="eco"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-graphics-quality="eco"] .pcr-panel--glass {
+  --panel-surface: var(--color-parchment-elevated);
+}
+
+:root[data-graphics-quality="eco"][data-guild-theme="modern"] .pcr-panel--glass,
+:root[data-graphics-quality="eco"][data-guild-theme="modern"] .pcr-orb,
+:root[data-graphics-quality="eco"][data-guild-theme="modern"] .pcr-pill-shell,
+:root[data-graphics-quality="eco"][data-guild-theme="modern"] .pcr-minimap-shell {
+  background-color: color-mix(in srgb, var(--color-parchment-elevated) 96%, transparent);
+}
+
+:root[data-graphics-quality="eco"][data-guild-theme="cyberpunk"] .pcr-panel--glass,
+:root[data-graphics-quality="eco"][data-guild-theme="cyberpunk"] .pcr-orb,
+:root[data-graphics-quality="eco"][data-guild-theme="cyberpunk"] .pcr-pill-shell,
+:root[data-graphics-quality="eco"][data-guild-theme="cyberpunk"] .pcr-minimap-shell {
+  background-color: color-mix(in srgb, var(--color-parchment-elevated) 97%, transparent);
+}

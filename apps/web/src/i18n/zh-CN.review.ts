@@ -42,7 +42,7 @@ export const zhCNReview: { readonly [K in keyof typeof enReview]: string } = {
   "stats.context.staleHidden": "已隐藏 {count} 条较早会话的读数",
   "unlock.challenge": "配对挑战码",
   "unlock.previewBadge": "预览",
-  "unlock.previewSubtitle": "演练口袋随行的解锁界面",
+  "unlock.previewSubtitle": "预览口袋伴侣的解锁界面",
   "unlock.resume": "恢复此会话",
   "unlock.sessionExpired": "此会话已过期或被撤销，请重新配对此设备。",
   "build.unavailable": "当前连接无法保存布局修改，请使用桌面应用。",

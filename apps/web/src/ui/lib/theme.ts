@@ -95,3 +95,19 @@ export function applyMotionPreference(preference: MotionPreference): void {
     dataset.reduceMotion = preference === "reduce" ? "true" : "false";
   }
 }
+
+/** GPU budget tier: `high` (60 FPS, 2x DPR, full glass), `balanced` (default), `eco` (low GPU, no blur). */
+export type GraphicsQuality = "high" | "balanced" | "eco";
+
+export const GRAPHICS_QUALITIES: readonly GraphicsQuality[] = ["high", "balanced", "eco"];
+
+export const DEFAULT_GRAPHICS_QUALITY: GraphicsQuality = "balanced";
+
+export function isGraphicsQuality(value: unknown): value is GraphicsQuality {
+  return typeof value === "string" && (GRAPHICS_QUALITIES as readonly string[]).includes(value);
+}
+
+export function applyGraphicsQuality(quality: GraphicsQuality): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.graphicsQuality = quality;
+}

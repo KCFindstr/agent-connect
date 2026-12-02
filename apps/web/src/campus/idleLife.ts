@@ -44,6 +44,10 @@ export const IDLE_LOUNGE_ASSET_IDS: ReadonlySet<string> = new Set([
   "prop_arcade",
   "prop_cat_tree",
   "prop_trophy_case",
+  "prop_aquarium",
+  "prop_vinyl_deck",
+  "prop_snack_bar",
+  "prop_bulletin_kiosk",
   "prop_cafe",
   "prop_plant",
 ]);
@@ -86,6 +90,7 @@ export interface IdleSeatInput {
 export interface IdleUpdateOptions {
   reduceMotion: boolean;
   pausedForBuild?: boolean;
+  wanderingEnabled?: boolean;
 }
 
 export type IdleSeatDirective =
@@ -681,7 +686,8 @@ export class IdleLifePlanner {
   ): Map<SeatId, IdleSeatDirective> {
     const reduceMotion = typeof motionOrOptions === "boolean" ? motionOrOptions : motionOrOptions.reduceMotion;
     const pausedForBuild = typeof motionOrOptions === "boolean" ? false : (motionOrOptions.pausedForBuild ?? false);
-    const globalSuspended = reduceMotion || pausedForBuild;
+    const wanderingDisabled = typeof motionOrOptions !== "boolean" && motionOrOptions.wanderingEnabled === false;
+    const globalSuspended = reduceMotion || pausedForBuild || wanderingDisabled;
 
     const directives = new Map<SeatId, IdleSeatDirective>();
     const aliveIds = new Set<SeatId>();

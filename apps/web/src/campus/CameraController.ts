@@ -164,26 +164,32 @@ export class CameraController {
     this.poseDirty = false;
     const cam = this.camera;
     const elevation = isoElevation(this.proj);
-    const horizontal = CAMERA_DISTANCE * Math.cos(elevation);
+    // One scene unit along screen-right spans `zoom × pxPerUnit` CSS px, along the camera's up axis too.
+    const halfW = this.viewportW / (2 * this.zoom * pxPerUnit(this.proj));
+    const halfH = this.viewportH / (2 * this.zoom * pxPerUnit(this.proj));
+    const b = this.bounds;
+    const roomReach =
+      Math.hypot(b.maxGx - b.minGx, b.maxGz - b.minGz) +
+      Math.hypot(this.tx - (b.minGx + b.maxGx) / 2, this.tz - (b.minGz + b.maxGz) / 2);
+    // Keep normal rooms tightly framed, and cap depth reach to the visible frustum on huge expanded maps
+    // so the camera never clips near tiles or loses 24-bit depth precision.
+    const visibleReach = Math.hypot(halfW * 2, halfH * 2) * 2.2;
+    const reach = Math.min(roomReach, Math.max(48, visibleReach));
+    const camDistance = Math.max(CAMERA_DISTANCE, reach + DEPTH_MARGIN + 8);
+    const horizontal = camDistance * Math.cos(elevation);
     cam.position.set(
       this.tx + horizontal * Math.sin(ISO_AZIMUTH),
-      CAMERA_DISTANCE * Math.sin(elevation),
+      camDistance * Math.sin(elevation),
       this.tz + horizontal * Math.cos(ISO_AZIMUTH),
     );
     cam.up.set(0, 1, 0);
     cam.lookAt(this.tx, 0, this.tz);
-    // One scene unit along screen-right spans `zoom × pxPerUnit` CSS px, along the camera's up axis too.
-    const halfW = this.viewportW / (2 * this.zoom * pxPerUnit(this.proj));
-    const halfH = this.viewportH / (2 * this.zoom * pxPerUnit(this.proj));
     cam.left = -halfW;
     cam.right = halfW;
     cam.top = halfH;
     cam.bottom = -halfH;
-    // Tight depth range around the room keeps the depth buffer precise for micro layer offsets.
-    const b = this.bounds;
-    const reach = Math.hypot(b.maxGx - b.minGx, b.maxGz - b.minGz) + Math.hypot(this.tx - (b.minGx + b.maxGx) / 2, this.tz - (b.minGz + b.maxGz) / 2);
-    cam.near = Math.max(0.1, CAMERA_DISTANCE - reach - DEPTH_MARGIN);
-    cam.far = CAMERA_DISTANCE + reach + DEPTH_MARGIN;
+    cam.near = Math.max(0.1, camDistance - reach - DEPTH_MARGIN);
+    cam.far = camDistance + reach + DEPTH_MARGIN;
     cam.updateProjectionMatrix();
     cam.updateMatrixWorld(true);
     return cam;
@@ -246,6 +252,27 @@ export class CameraController {
     const w = this.viewportW;
     const h = this.viewportH;
     return [this.screenToGround(0, 0), this.screenToGround(w, 0), this.screenToGround(w, h), this.screenToGround(0, h)];
+  }
+
+  /** Axis-aligned grid bounds visible inside the current viewport, padded by `marginTiles` for tall art. */
+  visibleGridBounds(marginTiles = 3): GridBounds {
+    const corners = this.viewportGridCorners();
+    let minGx = Infinity;
+    let maxGx = -Infinity;
+    let minGz = Infinity;
+    let maxGz = -Infinity;
+    for (const corner of corners) {
+      if (corner.gx < minGx) minGx = corner.gx;
+      if (corner.gx > maxGx) maxGx = corner.gx;
+      if (corner.gz < minGz) minGz = corner.gz;
+      if (corner.gz > maxGz) maxGz = corner.gz;
+    }
+    return {
+      minGx: minGx - marginTiles,
+      maxGx: maxGx + marginTiles,
+      minGz: minGz - marginTiles,
+      maxGz: maxGz + marginTiles,
+    };
   }
 
   // ── pan ───────────────────────────────────────────────────────────────────
@@ -404,8 +431,13 @@ export class CameraController {
     this.spaceHeld = false;
   }
 
+  hasActiveInput(): boolean {
+    return this.heldKeys.size > 0 || this.velocity.x !== 0 || this.velocity.z !== 0 ||
+      this.tx !== this.goalX || this.tz !== this.goalZ || this.zoom !== this.targetZoom;
+  }
+
   /** WASD / Arrow panning, `+`/`-` zoom and Space-drag, only while interactive & canvas hotkeys are allowed. */
-  attachKeyboard(target: Window, isInteractive?: () => boolean): () => void {
+  attachKeyboard(target: Window, isInteractive?: () => boolean, onInput?: () => void): () => void {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((isInteractive && !isInteractive()) || !isCanvasHotkeyAllowed(event)) {
         this.clearHeldKeys();
@@ -420,10 +452,15 @@ export class CameraController {
       if (PAN_KEYS[event.code]) {
         this.heldKeys.add(event.code);
         event.preventDefault();
+        onInput?.();
       } else if (event.key === "+" || event.key === "=") {
         this.zoomBy(1);
+        event.preventDefault();
+        onInput?.();
       } else if (event.key === "-" || event.key === "_") {
         this.zoomBy(-1);
+        event.preventDefault();
+        onInput?.();
       }
     };
     const onKeyUp = (event: KeyboardEvent): void => {
@@ -473,6 +510,8 @@ export class CameraController {
       this.goalZ = this.clampZ(this.goalZ + this.velocity.z * dt);
       const decay = Math.exp(-5 * dt);
       this.velocity = { x: this.velocity.x * decay, z: this.velocity.z * decay };
+    } else if (this.velocity.x !== 0 || this.velocity.z !== 0) {
+      this.velocity = { x: 0, z: 0 };
     }
 
     const instant = reduceMotion;

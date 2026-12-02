@@ -1,12 +1,8 @@
 /**
- * Campus public surface. React consumers should only need `CampusCanvas` + types; the engine and
- * pure helpers are exported for HUD integration (minimap, dock) and unit tests.
+ * React bridge and renderer-independent campus helpers. CampusCanvas loads the renderer on demand.
  */
 export { CampusCanvas } from "./CampusCanvas";
 export type { CampusCanvasHandle, CampusCanvasProps } from "./CampusCanvas";
-
-export { CampusEngine } from "./CampusEngine";
-export type { CampusEngineOptions } from "./CampusEngine";
 
 export { DomOverlayBridge } from "./DomOverlayBridge";
 export type { DomOverlayActions, DomOverlayBridgeProps } from "./DomOverlayBridge";
@@ -56,8 +52,6 @@ export {
   shouldFreezeSprings,
 } from "./SpringPhysics";
 
-export { AssetPackLoader } from "./AssetPackLoader";
-export type { LoadedAssetPack } from "./AssetPackLoader";
 export { parseFurnitureManifest, parsePackManifest, parseRigManifest } from "./manifestParsers";
 
 export {
@@ -85,4 +79,5 @@ export type { PodLayout, SceneIndex, SeatHome } from "./sceneModel";
 
 export { buildOverlayItems } from "./overlayProjection";
 
+export { ZOOM_STEPS } from "./constants";
 export * from "./types";

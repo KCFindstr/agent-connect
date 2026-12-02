@@ -46,9 +46,9 @@ export interface DomOverlayBridgeProps extends DomOverlayActions {
   className?: string;
 }
 
-/** Stacking: carpet tag < nameplates < badges < bubbles < seals < edge arrows. */
+/** Stacking: nameplates < badges < bubbles < hovered project dossier & seals < edge arrows. */
 const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
-  project_tag: "z-[5]",
+  project_tag: "z-40",
   nameplate: "z-10",
   subagent_badge: "z-20",
   bubble: "z-30",

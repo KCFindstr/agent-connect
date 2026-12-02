@@ -1,4 +1,4 @@
-/** Quest status visuals (tone + shape + label key) and the legal status transitions per card. */
+/** Quest status visuals (tone + shape + label key) and human-facing review/reopen transitions. */
 import type { WhiteboardTaskStatus } from "@acr/shared-types";
 
 import type { TranslationKey } from "../../i18n";
@@ -20,32 +20,29 @@ export const TASK_STATUS_VISUALS: Readonly<Record<WhiteboardTaskStatus, TaskStat
   done: { tone: "mint", shape: "star", labelKey: "whiteboard.task.done" },
 };
 
-export type TaskAction = "claim" | "review" | "done" | "block" | "reopen";
+/**
+ * Only human-owned transitions appear on the Whiteboard UI:
+ * - Agents claim `todo` quests and submit `in_progress` quests for review.
+ * - Humans review submitted quests (`approve` / `requestChanges`) and reopen `blocked` or `done` quests.
+ */
+export type TaskAction = "approve" | "requestChanges" | "reopen";
 
 export interface TaskTransition {
   action: TaskAction;
   to: WhiteboardTaskStatus;
 }
 
-const TRANSITIONS: Readonly<Record<WhiteboardTaskStatus, readonly TaskTransition[]>> = {
-  todo: [
-    { action: "claim", to: "in_progress" },
-    { action: "block", to: "blocked" },
-  ],
-  in_progress: [
-    { action: "review", to: "review" },
-    { action: "done", to: "done" },
-    { action: "block", to: "blocked" },
-  ],
+const HUMAN_TRANSITIONS: Readonly<Record<WhiteboardTaskStatus, readonly TaskTransition[]>> = {
+  todo: [],
+  in_progress: [],
   review: [
-    { action: "done", to: "done" },
-    { action: "reopen", to: "in_progress" },
-    { action: "block", to: "blocked" },
+    { action: "approve", to: "done" },
+    { action: "requestChanges", to: "in_progress" },
   ],
   blocked: [{ action: "reopen", to: "todo" }],
   done: [{ action: "reopen", to: "todo" }],
 };
 
 export function transitionsFor(status: WhiteboardTaskStatus): readonly TaskTransition[] {
-  return TRANSITIONS[status];
+  return HUMAN_TRANSITIONS[status];
 }

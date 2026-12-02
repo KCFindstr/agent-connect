@@ -36,6 +36,10 @@ export interface PlannedDecorPlacement {
   rot: AxialRotation;
 }
 
+interface PlannedFloorTile extends GridCoord {
+  tileKind: AllowedFloorTileKind;
+}
+
 export interface LayoutDiffPlan {
   label: string;
   edits: BuildEditRequest[];
@@ -234,7 +238,7 @@ function decorSignature(assetId: string, gx: number, gz: number, rot: AxialRotat
 }
 
 /**
- * Build an atomic `BuildEditRequest[]` diff replacing ONLY changed floor tiles and changed `decor`
+ * Build an ordered `BuildEditRequest[]` diff replacing changed floor tiles and `decor`
  * objects while leaving all non-decor stations, Project Carpets, Guild Tables, projects, and seats
  * completely untouched:
  * - Step 1: Match & retain exact unchanged existing decor `(assetId, gx, gz, rot)` FIRST so
@@ -248,14 +252,48 @@ function decorSignature(assetId: string, gx: number, gz: number, rot: AxialRotat
 export function buildSafeLayoutDiff(
   snapshot: CampusSnapshot,
   label: string,
-  desiredTiles: ReadonlyMap<string, AllowedFloorTileKind>,
+  desiredTiles: ReadonlyMap<string, PlannedFloorTile>,
   desiredDecor: readonly PlannedDecorPlacement[],
   makeId: () => string = () => randomId("obj"),
   extraSeatPoints: readonly GridPoint[] = [],
   furniture?: FurnitureManifest | null,
+  importOptions?: { replaceFootprint: boolean; tileLimit: number },
 ): LayoutDiffPlan {
   const activeFurniture = furniture ?? FALLBACK_FURNITURE;
-  const walkable = new Set<string>(snapshot.tiles.map((tile) => cellKey(tile.gx, tile.gz)));
+  const replaceFootprint = importOptions?.replaceFootprint === true;
+  const currentTiles = new Map(snapshot.tiles.map((tile) => [cellKey(tile.gx, tile.gz), tile]));
+  const walkable = replaceFootprint ? desiredTiles : currentTiles;
+  const tileEdits: BuildEditRequest[] = [];
+  const removeTileEdits: BuildEditRequest[] = [];
+  const projectedTiles: CampusSnapshot["tiles"] = [];
+  let removalsForCapacity = 0;
+  for (const [key, tile] of currentTiles) {
+    const wanted = desiredTiles.get(key)?.tileKind;
+    if (replaceFootprint && !wanted) {
+      removeTileEdits.push({ kind: "remove_tile", gx: tile.gx, gz: tile.gz });
+    } else if (wanted && !tileMatchesDesiredFloor(tile, wanted)) {
+      const next = { gx: tile.gx, gz: tile.gz, tileKind: wanted, variant: null };
+      projectedTiles.push(next);
+      tileEdits.push({ kind: "set_tile", tile: next });
+    } else {
+      projectedTiles.push(tile);
+    }
+  }
+  if (importOptions?.replaceFootprint) {
+    let tileCount = currentTiles.size;
+    for (const [key, planned] of desiredTiles) {
+      if (currentTiles.has(key)) continue;
+      // Make room just before each addition so a full room stays within the limit throughout.
+      while (tileCount >= importOptions.tileLimit) {
+        tileEdits.push(removeTileEdits[removalsForCapacity++]!);
+        tileCount -= 1;
+      }
+      const tile = { ...planned, variant: null };
+      projectedTiles.push(tile);
+      tileEdits.push({ kind: "set_tile", tile });
+      tileCount += 1;
+    }
+  }
 
   // Step 1: Match & retain unchanged existing decor BEFORE running protected-cell filters.
   const existingDecorBySig = new Map<string, TownObject[]>();
@@ -294,6 +332,7 @@ export function buildSafeLayoutDiff(
   const baseProtected = collectProtectedStationCells(snapshot, extraSeatPoints, activeFurniture);
   const postRemovalSnapshot: CampusSnapshot = {
     ...snapshot,
+    tiles: projectedTiles,
     objects: [...nonDecorObjects, ...retainedDecorObjects],
   };
   addSceneProtectedCells(baseProtected, postRemovalSnapshot, activeFurniture);
@@ -344,13 +383,6 @@ export function buildSafeLayoutDiff(
 
   // Step 3: Bounded fixpoint validation against the projected post-edit scene (with updated tiles!)
   // so no newly added decor ever covers a shifted Guild Table or unseated companion home.
-  const projectedTiles = snapshot.tiles.map((tile) => {
-    const wanted = desiredTiles.get(cellKey(tile.gx, tile.gz));
-    return wanted && !tileMatchesDesiredFloor(tile, wanted)
-      ? { gx: tile.gx, gz: tile.gz, tileKind: wanted, variant: null }
-      : tile;
-  });
-
   const maxIterations = acceptedAdditions.length + 1;
   for (let iter = 0; iter < maxIterations && acceptedAdditions.length > 0; iter += 1) {
     const projectedSnapshot: CampusSnapshot = {
@@ -388,19 +420,7 @@ export function buildSafeLayoutDiff(
     object: entry.object,
   }));
 
-  const tileEdits: BuildEditRequest[] = [];
-  for (const tile of snapshot.tiles) {
-    const key = cellKey(tile.gx, tile.gz);
-    const wanted = desiredTiles.get(key);
-    if (!wanted) continue;
-    if (tileMatchesDesiredFloor(tile, wanted)) continue;
-    tileEdits.push({
-      kind: "set_tile",
-      tile: { gx: tile.gx, gz: tile.gz, tileKind: wanted, variant: null },
-    });
-  }
-
-  const allEdits: BuildEditRequest[] = [...tileEdits, ...removeDecorEdits, ...placeDecorEdits];
+  const allEdits = [...removeDecorEdits, ...tileEdits, ...removeTileEdits.slice(removalsForCapacity), ...placeDecorEdits];
 
   // Step 4: Validate the FINAL projected scene against ALL decor (retained + added) per anchor identity!
   // Preserve unchanged 0-edit round-trips intact; reject any mutation that shifts ANY companion home
@@ -450,7 +470,7 @@ export function buildSafeLayoutDiff(
     }
   }
 
-  if (allEdits.length > MAX_LAYOUT_BATCH_EDITS) {
+  if (!importOptions && allEdits.length > MAX_LAYOUT_BATCH_EDITS) {
     return {
       label,
       edits: [],
@@ -466,7 +486,7 @@ export function buildSafeLayoutDiff(
   return {
     label,
     edits: allEdits,
-    appliedTileCount: tileEdits.length,
+    appliedTileCount: tileEdits.length + removeTileEdits.length - removalsForCapacity,
     appliedDecorCount: retainedDecorObjects.length + acceptedAdditions.length,
     skippedDecorCount,
     exceedsBatchLimit: false,
@@ -524,9 +544,12 @@ function presetDecorItems(presetId: RoomPresetId, b: RoomBounds): PlannedDecorPl
     case "cozy_studio":
       return [
         { assetId: "prop_sofa", gx: minGx + 2, gz: maxGz - 2, rot: 0 },
+        { assetId: "prop_aquarium", gx: minGx + 1, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_coffee_bar", gx: maxGx - 3, gz: maxGz - 2, rot: 1 },
+        { assetId: "prop_vinyl_deck", gx: maxGx - 1, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_cat_tree", gx: maxGx - 1, gz: minGz + 5, rot: 0 },
         { assetId: "prop_cafe", gx: minGx + 5, gz: maxGz - 2, rot: 0 },
+        { assetId: "prop_bulletin_kiosk", gx: minGx + 7, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_plant", gx: minGx, gz: minGz, rot: 0 },
         { assetId: "prop_plant", gx: minGx + 7, gz: minGz, rot: 0 },
         { assetId: "prop_plant", gx: maxGx - 1, gz: maxGz - 1, rot: 0 },
@@ -538,6 +561,8 @@ function presetDecorItems(presetId: RoomPresetId, b: RoomBounds): PlannedDecorPl
         { assetId: "prop_divider", gx: midGx, gz: minGz + 2, rot: 0 },
         { assetId: "prop_divider", gx: midGx, gz: maxGz - 4, rot: 0 },
         { assetId: "prop_trophy_case", gx: midGx + 1, gz: minGz, rot: 0 },
+        { assetId: "prop_bulletin_kiosk", gx: minGx, gz: maxGz - 3, rot: 0 },
+        { assetId: "prop_aquarium", gx: maxGx - 1, gz: minGz + 3, rot: 0 },
         { assetId: "prop_coffee_bar", gx: minGx + 2, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_sofa", gx: maxGx - 4, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_plant", gx: minGx, gz: minGz, rot: 0 },
@@ -550,8 +575,11 @@ function presetDecorItems(presetId: RoomPresetId, b: RoomBounds): PlannedDecorPl
         { assetId: "prop_arcade", gx: maxGx - 2, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_arcade", gx: maxGx - 1, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_coffee_bar", gx: minGx + 1, gz: maxGz - 2, rot: 0 },
+        { assetId: "prop_snack_bar", gx: minGx + 3, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_sofa", gx: minGx + 4, gz: maxGz - 2, rot: 0 },
+        { assetId: "prop_vinyl_deck", gx: minGx + 6, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_cafe", gx: minGx + 7, gz: maxGz - 2, rot: 0 },
+        { assetId: "prop_bulletin_kiosk", gx: maxGx - 4, gz: maxGz - 2, rot: 0 },
         { assetId: "prop_trophy_case", gx: midGx + 1, gz: minGz, rot: 0 },
         { assetId: "prop_cat_tree", gx: maxGx - 1, gz: minGz + 5, rot: 0 },
         { assetId: "prop_lantern", gx: minGx, gz: minGz, rot: 0 },
@@ -582,9 +610,9 @@ export function planRoomPreset(
       requiredEditCount: 0,
     };
   }
-  const desiredTiles = new Map<string, AllowedFloorTileKind>();
-  for (const tile of snapshot.tiles) {
-    desiredTiles.set(cellKey(tile.gx, tile.gz), presetFloorKind(presetId, tile.gx, tile.gz, bounds));
+  const desiredTiles = new Map<string, PlannedFloorTile>();
+  for (const { gx, gz } of snapshot.tiles) {
+    desiredTiles.set(cellKey(gx, gz), { gx, gz, tileKind: presetFloorKind(presetId, gx, gz, bounds) });
   }
   const desiredDecor = presetDecorItems(presetId, bounds);
   return buildSafeLayoutDiff(snapshot, label, desiredTiles, desiredDecor, makeId, extraSeatPoints, furniture);

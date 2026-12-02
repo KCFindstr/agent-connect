@@ -12,12 +12,9 @@
  *   sharing its seat's tile), the strip is the station edge the sitter faces: it stands
  *   `SEAT_FACE_GAP_TILES` from the seat along the sitter's facing direction (behind a back-3/4 sitter,
  *   in front of a front-3/4 sitter) so the two never z-fight.
- * - The separate chair (`art.back`) stands at the seat, shifted `CHAIR_BACKREST_OFFSET_TILES` along the
- *   camera depth axis: toward the camera when it covers its sitter (`in_front_of_character`, SE/SW)
- *   and away from it when the sitter leans against it (`behind_character`, NW/NE).
- *
- * Resulting stacks, with no painter bias: SE/SW `desk < sitter < chair backrest`, NW/NE
- * `chair < sitter < desk`, and walkers sort against each strip by their real floor position.
+ * - The chair backrest follows the sitter's facing: closer than an NW/NE sitter, farther than an
+ *   SE/SW sitter. The seat and wheels always stand just behind the sitter.
+ * - Walkers sort against each strip by their real floor position.
  */
 import type { GridCoord, StationKind } from "@acr/shared-types";
 
@@ -57,6 +54,7 @@ export function computeArtScale(furniture: FurnitureManifest): number {
 export const SEAT_FACE_GAP_TILES = 0.18;
 /** Chair backrest offset (tiles) from the seat along the camera depth axis. */
 export const CHAIR_BACKREST_OFFSET_TILES = 0.12;
+const CHAIR_SEAT_BASE_OFFSET_TILES = 0.08;
 /** Hard budget for back-wall spans (sparse or distant coordinates never stall the GPU). */
 export const MAX_WALL_SPAN_TILES = 96;
 
@@ -71,7 +69,7 @@ export interface ArtRect {
 /** One drawable 2D art quad and the floor point whose camera-facing plane it stands in. */
 export interface SpritePlane {
   file: string;
-  role: "front" | "chair";
+  role: "front" | "chairBackrest" | "chairSeatBase";
   /** Source rectangle in declared art px. */
   src: ArtRect;
   /** Declared art size (UV normalisation; texture-size independent). */
@@ -233,9 +231,9 @@ export function furnitureSpritePlanes(item: FurnitureItemSpec, at: FurniturePlac
     const base = gridToWorld(seat.point.gx, seat.point.gz, 0, proj);
     const ground = chairGround(seat, chairDrawOrder);
     for (const strip of layerStrips(chair)) {
-      planes.push({
+      const backrest: SpritePlane = {
         file: chair.file,
-        role: "chair",
+        role: "chairBackrest",
         src: { x: strip.x, y: strip.y, width: strip.width, height: strip.height },
         artWidth: chair.width,
         artHeight: chair.height,
@@ -243,7 +241,16 @@ export function furnitureSpritePlanes(item: FurnitureItemSpec, at: FurniturePlac
         mirror: art.mirror,
         ground,
         tile: null,
-      });
+      };
+      planes.push(backrest);
+      if (chair.seatBaseFile) {
+        planes.push({
+          ...backrest,
+          file: chair.seatBaseFile,
+          role: "chairSeatBase",
+          ground: alongCameraDepth(seat.point, -CHAIR_SEAT_BASE_OFFSET_TILES),
+        });
+      }
     }
   }
   return { art, seat, cells, chairDrawOrder, planes };
@@ -316,16 +323,27 @@ export function wallSpecFor(tiles: Readonly<Record<string, TileSpec>>, side: Wal
 }
 
 /**
- * Tile a wall along a back edge exactly like the 2D campus: NE runs along `+gx` at `gz = minGz`
- * (art reads upper-left → lower-right), NW along `+gz` at `gx = minGx` (lower-left → upper-right).
- * Each `span`-tile segment maps its art width onto `span × tileWidthPx / 2` px so segments meet
- * seamlessly; with one strip per tile, odd-length edges end on a single-tile slice.
+ * Tile a wall along a back edge for a specific `[visibleStart, visibleEnd]` span clipped to `bounds`.
+ * Enables infinite room expansion with O(viewport width) wall draw calls and zero span cutoff.
  */
-export function wallSprites(spec: TileSpec, side: WallSide, bounds: GridBounds, proj: IsoProjection): WallSprite[] {
+export function wallSpritesInSpan(
+  spec: TileSpec,
+  side: WallSide,
+  bounds: GridBounds,
+  visibleStart: number,
+  visibleEnd: number,
+  proj: IsoProjection,
+): WallSprite[] {
   const span = Math.max(1, Math.round(Math.max(spec.footprint.w, spec.footprint.h)));
   const [artW, artH] = spec.size;
-  const start = side === "ne" ? bounds.minGx : bounds.minGz;
-  const end = Math.min(side === "ne" ? bounds.maxGx : bounds.maxGz, start + MAX_WALL_SPAN_TILES);
+  const boundStart = side === "ne" ? bounds.minGx : bounds.minGz;
+  const boundEnd = side === "ne" ? bounds.maxGx : bounds.maxGz;
+  const clampedStart = Math.max(boundStart, Math.floor(visibleStart));
+  const clampedEnd = Math.min(boundEnd, Math.ceil(visibleEnd));
+  if (clampedEnd <= clampedStart) return [];
+  // Align to the room's wall-span phase from `boundStart` so scrolling never shifts window seams.
+  const firstSegOffset = Math.floor((clampedStart - boundStart) / span) * span;
+  const start = boundStart + firstSegOffset;
   const scale = (span * proj.tileWidthPx) / 2 / Math.max(1, artW);
   const strips = [...spec.verticalStrips].sort((a, c) => a.x - c.x);
   const sliced = strips.length === span;
@@ -334,12 +352,13 @@ export function wallSprites(spec: TileSpec, side: WallSide, bounds: GridBounds, 
     : [{ stripIndex: 0, x: 0, y: 0, width: artW, height: artH, tileAnchor: { dx: 0, dz: 0 }, depthBias: 0 }];
   const edge = side === "ne" ? bounds.minGz : bounds.minGx;
   const out: WallSprite[] = [];
-  for (let segStart = start; segStart < end; segStart += span) {
+  for (let segStart = start; segStart < clampedEnd; segStart += span) {
     const mid = segStart + span / 2;
     const anchor = side === "ne" ? gridToWorld(mid, bounds.minGz, 0, proj) : gridToWorld(bounds.minGx, mid, 0, proj);
     pieces.forEach((strip, k) => {
       const tileIndex = sliced ? (side === "ne" ? k : span - 1 - k) : 0;
-      if (sliced && segStart + tileIndex >= end) return;
+      const cellCoord = segStart + tileIndex;
+      if (sliced && (cellCoord < clampedStart || cellCoord >= clampedEnd)) return;
       out.push({
         file: spec.file,
         side,
@@ -357,6 +376,16 @@ export function wallSprites(spec: TileSpec, side: WallSide, bounds: GridBounds, 
     });
   }
   return out;
+}
+
+/**
+ * Tile a wall along a back edge exactly like the 2D campus: NE runs along `+gx` at `gz = minGz`
+ * (art reads upper-left → lower-right), NW along `+gz` at `gx = minGx` (lower-left → upper-right).
+ */
+export function wallSprites(spec: TileSpec, side: WallSide, bounds: GridBounds, proj: IsoProjection): WallSprite[] {
+  const start = side === "ne" ? bounds.minGx : bounds.minGz;
+  const end = Math.min(side === "ne" ? bounds.maxGx : bounds.maxGz, start + MAX_WALL_SPAN_TILES);
+  return wallSpritesInSpan(spec, side, bounds, start, end, proj);
 }
 
 /** UV rectangle of a source rect (three.js `flipY`: `v = 1` at the image top), mirror-aware. */

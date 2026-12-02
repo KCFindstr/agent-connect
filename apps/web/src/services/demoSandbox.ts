@@ -13,15 +13,16 @@ import type {
   UpdateProjectRequest,
 } from "@acr/shared-types";
 
+import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import type { Locale, TranslationKey } from "../i18n";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { systemMessage } from "./chatFactory";
 import { queryDemoActivity, recordDemoActivity, type RecordDemoActivityInput } from "./demo/activity";
-import { applyDemoBuildEdit } from "./demo/buildEdits";
 import { awardDemoReward, createDemoTask, demoWhiteboard, postDemoWhiteboard, transitionDemoTask } from "./demo/boards";
+import { applyDemoBuildEdit } from "./demo/buildEdits";
 import { SEAT_CLAUDE, SEAT_GEMINI, SEAT_GPT, nowIso } from "./demo/constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
-import { createDemoPod, relocateDemoSeat, updateDemoProject } from "./demo/podEdits";
+import { createDemoPod, relocateDemoSeat, setDemoProjectTrust, updateDemoProject } from "./demo/podEdits";
 import { admitDemoOperation, completeDemoCommand, decideDemoApproval, invokeDemoCommand } from "./demo/operations";
 import { DemoScheduler } from "./demo/scheduler";
 import { toFullPayloadView } from "./demo/seedApprovals";
@@ -49,9 +50,12 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   liveEvents: true,
   commandCompletion: true,
   buildEdit: true,
+  compoundUndo: true,
   podSettings: true,
   projectEdit: true,
   projectRepoPathEdit: true,
+  workspaceTrust: true,
+  artifactPreview: true,
   runtimeDetail: "full",
 });
 
@@ -383,6 +387,27 @@ export function createDemoSandboxClient(): DaemonClient {
     setPodCollaborationMode: (projectId, collaborationMode) => respond(() => void applyProjectUpdate({ projectId, collaborationMode })),
     setPodAllowMultipleSeats: (projectId, allow) => respond(() => void applyProjectUpdate({ projectId, allowMultipleSeatsPerFamily: allow })),
     updateProject: (request) => respond(() => applyProjectUpdate(request)),
+    setProjectTrust: (projectId, trusted) =>
+      respond(() => {
+        const updated = setDemoProjectTrust(world, projectId, trusted);
+        scheduler.emitSnapshot();
+        return updated;
+      }),
+    completeLocalPath: (prefix) =>
+      respond(() => {
+        const seeded = [
+          ...world.snapshot.projects.map((pod) => pod.repoPath).filter((value): value is string => Boolean(value)),
+          "D:/Project/agent-connect",
+          "D:/Projects/guild-core",
+          "D:/Projects/guild-web",
+          "D:/Guild/agent-connect",
+          "D:/Guild/art-and-research",
+          "D:/Guild/companion-mobile",
+          "C:/Projects/my-app",
+          "~/Projects/agent-connect",
+        ];
+        return buildLocalPathSuggestions(prefix, seeded, [], 6);
+      }),
     getWhiteboardSnapshot: (projectId) => respond(() => demoWhiteboard(ctx, projectId)),
     postWhiteboardMessage: (args) =>
       respond(() => {
@@ -462,14 +487,16 @@ export function createDemoSandboxClient(): DaemonClient {
         });
         return undo;
       }),
-    undoBuildEdit: () =>
+    undoBuildEdit: (expectedUndoId) =>
       respond(() => {
-        const last = world.undoStack.pop() ?? null;
+        const last = world.undoStack.at(-1) ?? null;
+        if (expectedUndoId !== undefined && last?.undoId !== expectedUndoId) return null;
         if (last) {
           const projectId = buildEditProjectId(last.inverse);
           const priorOrphaned = world.undoOrphanedSnapshots.get(last.undoId);
-          world.undoOrphanedSnapshots.delete(last.undoId);
           applyDemoBuildEdit(world, last.inverse, priorOrphaned);
+          world.undoStack.pop();
+          world.undoOrphanedSnapshots.delete(last.undoId);
           scheduler.emitSnapshot();
           const isZh = useLocaleStore.getState().locale === "zh-CN";
           logActivity({

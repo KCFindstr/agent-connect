@@ -499,6 +499,10 @@ function testChoreographyAndLighting(manifest: RigManifest): void {
   assert(visitKindForAsset("prop_coffee_bar") === "sip", "coffee bar visit must map to sip");
   assert(visitKindForAsset("prop_sofa") === "lounge", "sofa visit must map to lounge");
   assert(visitKindForAsset("prop_arcade") === "play", "arcade visit must map to play");
+  assert(visitKindForAsset("prop_aquarium") === "admire", "aquarium visit must map to admire");
+  assert(visitKindForAsset("prop_vinyl_deck") === "play", "vinyl deck visit must map to play");
+  assert(visitKindForAsset("prop_snack_bar") === "sip", "snack bar visit must map to sip");
+  assert(visitKindForAsset("prop_bulletin_kiosk") === "admire", "bulletin kiosk visit must map to admire");
 
   // Phase 1: LightingRig theme x mood grading + dynamic neon/lantern rim lighting.
   const glowTex = makeStubTexture();
@@ -1186,6 +1190,200 @@ function testRimLightContinuity(): void {
   glowTex.dispose();
 }
 
+function testCharacterLayerFallbackReturnIntegration(manifest: RigManifest): void {
+  const palette = resolveCampusPalette();
+  const furniture = createFallbackFurnitureManifest();
+  const layer = new CharacterLayer({
+    loader: makeStubLoader(new Set()) as unknown as AssetPackLoader,
+    rigs: manifest,
+    proj: DEFAULT_ISO,
+    palette,
+    shadow: { color: 0x000000, alpha: 0.2 },
+  });
+  const baseProj = seedProjects("en")[0]!;
+  const baseClaudeSeat = seedSeats("en").find((s) => s.canonicalModelFamily === "claude")!;
+  const seatId = "seat-claude-fallback";
+  const snap: CampusSnapshot = {
+    daemonEpoch: 1,
+    schemaVersion: 1,
+    tiles: [],
+    objects: [],
+    projects: [baseProj],
+    seats: [
+      {
+        ...baseClaudeSeat,
+        seatId,
+        projectId: baseProj.id,
+        seatObjectId: null,
+        autonomyMode: "living",
+      },
+    ],
+    runtimes: [
+      {
+        seatId,
+        transport: "connected",
+        binding: "bound",
+        fence: { daemonEpoch: 1, connGen: 1, harnessSessionId: null },
+        userPaused: false,
+        activeOperation: null,
+        pendingApprovals: [],
+        writerLease: null,
+        authState: { kind: "ok" },
+        subagents: [],
+        derivedAnimation: "ready_hot",
+        updatedAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+    generatedAt: "2026-12-01T00:00:00Z",
+  };
+  const homes = new Map<string, SeatHome>([
+    [
+      seatId,
+      {
+        objectId: null,
+        point: { gx: 4.5, gz: 0.5 },
+        placement: {
+          point: { gx: 4.5, gz: 0.5 },
+          isBack: false,
+          facing: 1,
+          sitOffsetPx: { x: 0, y: 0 },
+          seatedPose: false,
+          crewOrigin: { gx: 4.5, gz: 0.5 },
+          faceDir: { gx: 0, gz: 1 },
+          workStyle: "typing",
+          stationKind: "coding_desk",
+        },
+      },
+    ],
+  ]);
+  const index = indexScene(snap, furniture);
+  const walkable = new Set<string>();
+  for (let gx = 0; gx <= 4; gx += 1) {
+    walkable.add(`${gx},0`);
+    walkable.add(`${gx},1`);
+  }
+  const baseWorld = {
+    walkable,
+    blocked: new Set<string>(["2,0"]),
+    spots: [
+      {
+        objectId: "lounge-left",
+        assetId: "prop_aquarium",
+        tile: { gx: 0, gz: 0 },
+        point: { gx: 0.5, gz: 0.5 },
+        faceDir: { gx: 0, gz: 1 },
+      },
+    ],
+  };
+  const frameCtx = {
+    dt: 1 / 30,
+    reduceMotion: false,
+    project: () => ({ x: 400, y: 300, depth: 0, inFront: true }),
+    viewport: { width: 800, height: 600 },
+  };
+  const at = (gx: number, gz: number): boolean => {
+    const p = layer.getSeatGridPoint(seatId);
+    return p !== null && Math.hypot(p.gx - gx, p.gz - gz) < 0.08;
+  };
+  const tickUntil = (maxFrames: number, done: () => boolean, each?: () => void): void => {
+    for (let i = 0; i < maxFrames && !done(); i += 1) {
+      layer.update(frameCtx);
+      each?.();
+    }
+  };
+
+  // 1. Stroll to the left-side lounge prop via row 1 detour around (2,0).
+  layer.setIdleWorld(baseWorld);
+  layer.sync(index, homes);
+  tickUntil(1800, () => at(0.5, 0.5));
+  assert(at(0.5, 0.5), "CharacterLayer fallback integration: seat must reach left-side stroll spot");
+
+  // 2. Pause for Build Mode while wall (2,0)+(2,1) & home (4,0) block direct return -> completes fallback at (1,0).
+  layer.setIdlePausedForBuild(true);
+  layer.setIdleWorld({ ...baseWorld, blocked: new Set<string>(["2,0", "2,1", "4,0"]) });
+  layer.sync(index, homes);
+  tickUntil(240, () => at(1.5, 0.5));
+  assert(at(1.5, 0.5), "CharacterLayer fallback integration: seat must complete fallback at (1.5, 0.5)");
+  for (let i = 0; i < 10; i += 1) layer.update(frameCtx);
+
+  // 3. Clear (4,0) while wall (2,0)+(2,1) stays closed -> sync() must hand off via markSeatNeedsReturn and hold at (1.5, 0.5).
+  layer.setIdleWorld({ ...baseWorld, blocked: new Set<string>(["2,0", "2,1"]) });
+  layer.sync(index, homes);
+  tickUntil(120, () => false, () => {
+    assert(at(1.5, 0.5), "CharacterLayer fallback integration: seat must hold behind closed wall");
+  });
+
+  // 4. Open (2,1) -> seat must return to home (4.5, 0.5) via row 1 BFS detour, never entering (2,0).
+  layer.setIdleWorld(baseWorld);
+  layer.sync(index, homes);
+  let sawDetour = false;
+  tickUntil(360, () => at(4.5, 0.5), () => {
+    const p = layer.getSeatGridPoint(seatId);
+    assert(p !== null, "CharacterLayer fallback integration: seat grid point must remain defined");
+    assert(!(Math.floor(p.gx) === 2 && Math.floor(p.gz) === 0), "CharacterLayer fallback integration: seat crossed wall (2,0)");
+    if (Math.floor(p.gz) === 1) sawDetour = true;
+  });
+  assert(sawDetour && at(4.5, 0.5), "CharacterLayer fallback integration: seat must return home via row 1 BFS detour");
+
+  layer.destroy();
+}
+
+function testRestrainedWorkAndMiniArms(manifest: RigManifest): void {
+  for (const id of ["gemini", "claude", "gpt"]) {
+    const spec = manifest.characters[id];
+    assert(spec !== undefined, `missing ${id} rig`);
+    for (const back of [false, true]) {
+      for (const facing of [1, -1] as const) {
+        for (const mini of [false, true]) {
+          const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, {
+            idleGestures: false,
+            compactArms: mini,
+          });
+          rig.setView(back);
+          rig.setFacing(facing);
+          rig.update(baseFrame({ reduceMotion: true }));
+          for (let frame = 0; frame < 100; frame += 1) {
+            rig.update(baseFrame(mini
+              ? { mood: frame < 50 ? "ready_hot" : "awaiting_approval" }
+              : { mood: "running_turn", station: { seatedPose: true, workStyle: "typing" } }));
+            if (!mini && frame < 20) continue;
+            rig.setDepthOrder(10);
+            const torso = rig.partPose("torso");
+            const head = rig.partPose("head");
+            const wing = rig.partPose("wingNear");
+            assert(torso !== null && head !== null, `${id}: torso and head available`);
+            for (const name of ["armNear", "armFar"]) {
+              const arm = rig.partPose(name);
+              assert(arm !== null, `${id}: ${name} available`);
+              const swing = arm.ownRotation / DEG;
+              assert(swing >= -29 && swing <= 41, `${id} ${name}: restrained swing (${swing}°)`);
+              if (mini) assert(swing >= 15, `${id} ${name}: mini sleeve points down even during approval`);
+              assert(Math.abs(arm.posed.tx - torso.posed.tx) < 28, `${id} ${name}: shoulder stays attached to torso`);
+              for (const x of [0, arm.spec.width]) {
+                for (const y of [0, arm.spec.height]) {
+                  const point = applyPosed(arm.posed, x - arm.spec.pivot.x * arm.spec.width, y - arm.spec.pivot.y * arm.spec.height);
+                  assert(Math.abs(point.x - torso.posed.tx) < 108, `${id} ${name}: sleeve stays within seated or mini bounds`);
+                }
+              }
+              if (back && (!mini || frame < 50)) {
+                const z = arm.mesh.matrix.elements[14]!;
+                const sort = getTransparentSortKey(arm.mesh.children[0]!);
+                for (const cover of [head, torso, wing]) {
+                  if (!cover) continue;
+                  const coverSort = getTransparentSortKey(cover.mesh.children[0]!);
+                  assert(z < cover.mesh.matrix.elements[14]!, `${id} ${name}: back arm stays behind hair, torso and wings`);
+                  assert(sort !== undefined && coverSort !== undefined && sort.depth < coverSort.depth, `${id} ${name}: transparent edges use the same depth`);
+                }
+              }
+            }
+          }
+          rig.destroy();
+        }
+      }
+    }
+  }
+}
+
 export function runRigAnimatorTests(): { passed: number } {
   const manifest = parseRigManifest(rigsJson);
   testManifestCalibrationAndPersonalities(manifest);
@@ -1200,5 +1398,7 @@ export function runRigAnimatorTests(): { passed: number } {
   testOpenPalmRaiseBesideHead(manifest);
   testLightingCalibrationAllCombos();
   testRimLightContinuity();
-  return { passed: 12 };
+  testCharacterLayerFallbackReturnIntegration(manifest);
+  testRestrainedWorkAndMiniArms(manifest);
+  return { passed: 14 };
 }

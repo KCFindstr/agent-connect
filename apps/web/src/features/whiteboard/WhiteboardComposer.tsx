@@ -10,8 +10,9 @@ import { useId, useMemo, useRef, useState } from "react";
 import { useImeGuard, useRegisterFocusScope } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { MentionDirectoryEntry } from "../../services";
-import { useGuildStore, useMentionDirectory } from "../../stores";
+import { useGuildStore, useMentionDirectory, useUiStore } from "../../stores";
 import { GuildButton, cx } from "../../ui";
+import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "../inspector/composer/composerKeyPolicy";
 import { detectToken, filterMentions, replaceRange } from "../inspector/composer/composerModel";
 import { MentionSuggestions } from "../inspector/composer/MentionSuggestions";
 
@@ -22,6 +23,7 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const directory = useMentionDirectory();
   const postWhiteboardMessage = useGuildStore((state) => state.postWhiteboardMessage);
+  const enterToSend = useUiStore((state) => state.enterToSend);
   const [value, setValue] = useState("");
   const [caret, setCaret] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -84,7 +86,8 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
         return;
       }
       const picked = items[index];
-      if ((event.key === "Enter" || event.key === "Tab") && picked) {
+      const isAccept = shouldAcceptSuggestion(event, enterToSend);
+      if (isAccept && picked) {
         event.preventDefault();
         acceptMention(picked);
         return;
@@ -96,7 +99,7 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
       else textareaRef.current?.blur();
       return;
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (shouldSendOnKeyDown(event, enterToSend)) {
       event.preventDefault();
       void submit();
     }
@@ -150,7 +153,9 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
           <SendHorizontal />
         </GuildButton>
       </div>
-      <p className="px-1 text-[11px] text-ink-muted">{t("whiteboard.composer.hint")}</p>
+      <p className="px-1 text-[11px] text-ink-muted">
+        {t(enterToSend ? "whiteboard.composer.hint" : "whiteboard.composer.hint.ctrlEnter")}
+      </p>
     </div>
   );
 }

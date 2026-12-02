@@ -2,7 +2,7 @@
  * Safe Layout JSON Export & Import: strictly floor tiles + `decor` objects only (schemaVersion 1).
  * Never exports or touches projects, repo paths, seats, stations, whiteboards, quest bells,
  * Project Carpets, or free-text decor metadata. Validation fails closed on malformed, oversized,
- * unknown-key, prototype-key, non-decor, negative-coordinate, overlapping, or out-of-bounds
+ * unknown-key, prototype-key, non-decor, overlapping, or out-of-bounds
  * payloads, and gracefully skips imported decor colliding with protected stations, carpets,
  * Guild Tables, or seats.
  */
@@ -11,16 +11,18 @@ import type { AxialRotation, CampusSnapshot } from "@acr/shared-types";
 import { cellKey } from "../../campus/IsoMath";
 import type { FurnitureManifest, GridPoint } from "../../campus/types";
 import type { TranslationKey } from "../../i18n";
+import type { BuildEditRequest } from "../../services";
 import type { AllowedDecorAssetId, AllowedFloorTileKind } from "./buildCatalog";
 import { DECOR_ASSET_IDS, FLOOR_TILE_KINDS } from "./buildCatalog";
 import type { LayoutDiffPlan, PlannedDecorPlacement } from "./roomPresets";
-import { MAX_LAYOUT_BATCH_EDITS, buildSafeLayoutDiff, decorFootprintCells, normalizeFloorKindForExport } from "./roomPresets";
+import { MAX_LAYOUT_BATCH_EDITS, buildSafeLayoutDiff, collectProtectedStationCells, decorFootprintCells, normalizeFloorKindForExport } from "./roomPresets";
 
 export const LAYOUT_SCHEMA_VERSION = 1 as const;
 /** Aligned with Rust `MAX_LAYOUT_IMPORT_BYTES` (1 MiB). */
 export const MAX_IMPORT_BYTES = 1_048_576;
-export const MAX_IMPORT_TILES = 256;
-export const MAX_IMPORT_DECOR = 64;
+export const MAX_LAYOUT_TILES = 4096;
+export const MAX_IMPORT_DECOR = 256;
+const LAYOUT_COORD_LIMIT = 512;
 const MAX_EXPORTED_AT_LEN = 64;
 
 export interface ExportedLayoutTile {
@@ -57,7 +59,7 @@ export type LayoutExportResult =
 export type LayoutImportValidationResult =
   | {
       ok: true;
-      plan: LayoutDiffPlan;
+      plan: LayoutDiffPlan & { chunks: BuildEditRequest[][] };
       tileCount: number;
       decorCount: number;
     }
@@ -102,8 +104,8 @@ function validateOwnKeys(
   return { ok: true };
 }
 
-function isNonNegativeSafeInt(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+export function isLayoutCoordinate(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && Math.abs(value) <= LAYOUT_COORD_LIMIT;
 }
 
 function isAllowedDecorAssetId(assetId: string): assetId is AllowedDecorAssetId {
@@ -128,18 +130,24 @@ export function tryExportLayoutSnapshot(
   snapshot: CampusSnapshot,
   exportedAt: string = new Date().toISOString(),
 ): LayoutExportResult {
-  if (snapshot.tiles.length > MAX_IMPORT_TILES) {
+  if (snapshot.tiles.length > MAX_LAYOUT_TILES) {
     return {
       ok: false,
       errorKey: "build.layout.importTooLarge",
-      detail: `Room has ${snapshot.tiles.length} floor tiles (export limit ${MAX_IMPORT_TILES})`,
+      detail: `Room has ${snapshot.tiles.length} floor tiles (export limit ${MAX_LAYOUT_TILES})`,
     };
   }
 
+  if (snapshot.tiles.some(({ gx, gz }) => !isLayoutCoordinate(gx) || !isLayoutCoordinate(gz))) {
+    return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: "Room has tiles outside [-512, 512]" };
+  }
   const decor: ExportedLayoutDecor[] = [];
   for (const obj of snapshot.objects) {
     if (obj.kind !== "decor") continue;
     if (!isAllowedDecorAssetId(obj.assetId)) continue;
+    if (!isLayoutCoordinate(obj.gx) || !isLayoutCoordinate(obj.gz)) {
+      return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: "Room has decor outside [-512, 512]" };
+    }
     if (decor.length >= MAX_IMPORT_DECOR) {
       return {
         ok: false,
@@ -191,7 +199,7 @@ export function exportLayoutSnapshot(
   return result.layout;
 }
 
-/** Validate a parsed layout payload strictly against the live room snapshot and compute an atomic batch diff. */
+/** Validate a portable layout and plan ordered atomic batches for the destination. */
 export function validateLayoutImport(
   raw: unknown,
   snapshot: CampusSnapshot,
@@ -229,16 +237,15 @@ export function validateLayoutImport(
   if (!Array.isArray(rawTiles) || !Array.isArray(rawDecor)) {
     return { ok: false, errorKey: "build.layout.importInvalid", detail: "tiles and decor must both be arrays" };
   }
-  if (rawTiles.length > MAX_IMPORT_TILES || rawDecor.length > MAX_IMPORT_DECOR) {
+  if (rawTiles.length > MAX_LAYOUT_TILES || rawDecor.length > MAX_IMPORT_DECOR) {
     return {
       ok: false,
       errorKey: "build.layout.importTooLarge",
-      detail: `Layout exceeds limit (${rawTiles.length}/${MAX_IMPORT_TILES} tiles, ${rawDecor.length}/${MAX_IMPORT_DECOR} decor)`,
+      detail: `Layout exceeds limit (${rawTiles.length}/${MAX_LAYOUT_TILES} tiles, ${rawDecor.length}/${MAX_IMPORT_DECOR} decor)`,
     };
   }
 
-  const walkable = new Set<string>(snapshot.tiles.map((tile) => cellKey(tile.gx, tile.gz)));
-  const desiredTiles = new Map<string, AllowedFloorTileKind>();
+  const desiredTiles = new Map<string, ExportedLayoutTile>();
 
   for (let i = 0; i < rawTiles.length; i += 1) {
     if (!hasOwn(rawTiles, String(i))) {
@@ -258,28 +265,42 @@ export function validateLayoutImport(
     const gx = entry.gx;
     const gz = entry.gz;
     const tileKind = entry.tileKind;
-    if (!isNonNegativeSafeInt(gx) || !isNonNegativeSafeInt(gz)) {
+    if (!isLayoutCoordinate(gx) || !isLayoutCoordinate(gz)) {
       return {
         ok: false,
-        errorKey: "build.layout.importInvalid",
-        detail: `Tile #${i} must have non-negative safe integer coordinates`,
+        errorKey: "build.layout.importOutOfBounds",
+        detail: `Tile #${i} must have integer coordinates within [-512, 512]`,
       };
     }
     if (typeof tileKind !== "string" || !FLOOR_KIND_SET.has(tileKind)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} has unknown tileKind` };
     }
     const key = cellKey(gx, gz);
-    if (!walkable.has(key)) {
-      return {
-        ok: false,
-        errorKey: "build.layout.importOutOfBounds",
-        detail: `Tile (${gx}, ${gz}) is outside the room grid`,
-      };
-    }
     if (desiredTiles.has(key)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Duplicate tile at (${gx}, ${gz})` };
     }
-    desiredTiles.set(key, tileKind as AllowedFloorTileKind);
+    desiredTiles.set(key, { gx, gz, tileKind: tileKind as AllowedFloorTileKind });
+  }
+
+  // An empty tile list is also used by schema v1 decor-only imports.
+  const replaceFootprint = desiredTiles.size > 0;
+  const walkable = replaceFootprint ? desiredTiles : new Set(snapshot.tiles.map(({ gx, gz }) => cellKey(gx, gz)));
+  if (walkable.size > MAX_LAYOUT_TILES) {
+    return { ok: false, errorKey: "build.layout.importTooLarge", detail: `Target footprint exceeds ${MAX_LAYOUT_TILES} tiles` };
+  }
+  if (replaceFootprint) {
+    const protectedCells = collectProtectedStationCells(snapshot, extraSeatPoints, furniture);
+    const removedProtected = snapshot.tiles.find(({ gx, gz }) => {
+      const key = cellKey(gx, gz);
+      return !desiredTiles.has(key) && protectedCells.has(key);
+    });
+    if (removedProtected) {
+      return {
+        ok: false,
+        errorKey: "build.layout.importOutOfBounds",
+        detail: `Target footprint removes protected floor at (${removedProtected.gx}, ${removedProtected.gz})`,
+      };
+    }
   }
 
   const desiredDecor: PlannedDecorPlacement[] = [];
@@ -309,18 +330,18 @@ export function validateLayoutImport(
     if (typeof assetId !== "string" || !isAllowedDecorAssetId(assetId)) {
       return { ok: false, errorKey: "build.layout.importInvalidDecor", detail: `Decor #${i} has disallowed assetId` };
     }
-    if (!isNonNegativeSafeInt(gx) || !isNonNegativeSafeInt(gz)) {
+    if (!isLayoutCoordinate(gx) || !isLayoutCoordinate(gz)) {
       return {
         ok: false,
         errorKey: "build.layout.importInvalid",
-        detail: `Decor #${i} must have non-negative safe integer coordinates`,
+        detail: `Decor #${i} must have integer coordinates within [-512, 512]`,
       };
     }
     if (!isAxialRot(rot)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} has invalid rotation` };
     }
     const cells = decorFootprintCells(assetId, gx, gz, rot, furniture);
-    if (!cells.every((cell) => isNonNegativeSafeInt(cell.gx) && isNonNegativeSafeInt(cell.gz) && walkable.has(cellKey(cell.gx, cell.gz)))) {
+    if (!cells.every((cell) => isLayoutCoordinate(cell.gx) && isLayoutCoordinate(cell.gz) && walkable.has(cellKey(cell.gx, cell.gz)))) {
       return {
         ok: false,
         errorKey: "build.layout.importOutOfBounds",
@@ -343,7 +364,10 @@ export function validateLayoutImport(
     desiredDecor.push({ assetId, gx, gz, rot });
   }
 
-  const plan = buildSafeLayoutDiff(snapshot, batchLabel, desiredTiles, desiredDecor, makeId, extraSeatPoints, furniture);
+  const plan = buildSafeLayoutDiff(snapshot, batchLabel, desiredTiles, desiredDecor, makeId, extraSeatPoints, furniture, {
+    replaceFootprint,
+    tileLimit: MAX_LAYOUT_TILES,
+  });
   if (plan.blockedBySeatCollision) {
     return {
       ok: false,
@@ -351,16 +375,13 @@ export function validateLayoutImport(
       detail: "Layout mutation would move a companion or Guild Table onto existing decor",
     };
   }
-  if (plan.exceedsBatchLimit) {
-    return {
-      ok: false,
-      errorKey: "build.layout.importTooLarge",
-      detail: `Layout requires ${plan.requiredEditCount} edits (limit ${MAX_LAYOUT_BATCH_EDITS})`,
-    };
+  const chunks: BuildEditRequest[][] = [];
+  for (let start = 0; start < plan.edits.length; start += MAX_LAYOUT_BATCH_EDITS) {
+    chunks.push(plan.edits.slice(start, start + MAX_LAYOUT_BATCH_EDITS));
   }
   return {
     ok: true,
-    plan,
+    plan: { ...plan, chunks },
     tileCount: desiredTiles.size,
     decorCount: desiredDecor.length,
   };

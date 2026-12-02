@@ -372,11 +372,15 @@ export type RigVisitKind = "sip" | "lounge" | "play" | "admire";
 const VISIT_BY_ASSET: Readonly<Record<string, RigVisitKind>> = {
   prop_coffee_bar: "sip",
   prop_cafe: "sip",
+  prop_snack_bar: "sip",
   prop_sofa: "lounge",
   prop_arcade: "play",
+  prop_vinyl_deck: "play",
   prop_plant: "admire",
   prop_trophy_case: "admire",
   prop_cat_tree: "admire",
+  prop_aquarium: "admire",
+  prop_bulletin_kiosk: "admire",
 };
 
 export function visitKindForAsset(assetId: string | null): RigVisitKind | null {

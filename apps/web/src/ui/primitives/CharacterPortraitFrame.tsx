@@ -35,6 +35,8 @@ export interface CharacterPortraitFrameProps {
   framed?: boolean;
   /** Tiny crown on lead seats (default on). */
   showCrown?: boolean;
+  /** Live utilization for a circular frame. A null ratio shows the dim track. */
+  utilization?: { ratio: number | null; label: string };
   className?: string;
 }
 
@@ -52,6 +54,7 @@ export function CharacterPortraitFrame({
   size = "md",
   framed = true,
   showCrown = true,
+  utilization,
   className,
 }: CharacterPortraitFrameProps): ReactElement {
   const { t } = useI18n();
@@ -63,11 +66,14 @@ export function CharacterPortraitFrame({
   const label = animationState
     ? t("seat.portraitLabel", { name, state: t(`campus.state.${animationState}`) })
     : name;
+  const usage = framed && shape === "circle" ? utilization : undefined;
+  const reported = usage?.ratio;
+  const ratio = reported != null && Number.isFinite(reported) ? Math.max(0, Math.min(1, reported)) : 0;
 
   return (
     <div
       role="img"
-      aria-label={label}
+      aria-label={usage ? label + " · " + usage.label : label}
       data-state={animationState ?? undefined}
       className={cx(
         "pcr-portrait",
@@ -80,13 +86,17 @@ export function CharacterPortraitFrame({
         "--pf-size": `${px}px`,
         "--pf-ring": `${Math.max(3, Math.round(px * 0.06))}px`,
         "--pf-accent": familyAccentColor(portraitFamily),
+        ...(usage ? { "--pf-usage-fill": String(ratio * 100) + "%" } : {}),
       })}
     >
       {framed || animationState ? <span className="pcr-portrait-halo" /> : null}
       {framed ? (
         <>
           <span className="pcr-portrait-layer pcr-portrait-edge" />
-          <span className="pcr-portrait-layer pcr-portrait-ring" />
+          <span
+            className="pcr-portrait-layer pcr-portrait-ring"
+            data-usage={usage ? (ratio >= 0.9 ? "alert" : ratio >= 0.7 ? "warm" : "cool") : undefined}
+          />
           <span className="pcr-portrait-layer pcr-portrait-bevel" />
         </>
       ) : null}

@@ -561,15 +561,18 @@ export class AssetPackLoader {
       });
     }
     const addLayer = (layer: FurnitureLayerSpec | null): void => {
-      if (!layer || map.has(layer.file)) return;
-      map.set(layer.file, {
-        file: layer.file,
-        width: layer.width,
-        height: layer.height,
-        accent: palette.lavender,
-        pivot: { x: layer.pivot.px, y: layer.pivot.py },
-        defaultPackOnly,
-      });
+      if (!layer) return;
+      for (const file of [layer.file, layer.seatBaseFile]) {
+        if (!file || map.has(file)) continue;
+        map.set(file, {
+          file,
+          width: layer.width,
+          height: layer.height,
+          accent: palette.lavender,
+          pivot: { x: layer.pivot.px, y: layer.pivot.py },
+          defaultPackOnly,
+        });
+      }
     };
     for (const item of Object.values(furniture.items)) {
       addLayer(item.layers.front);

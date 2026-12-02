@@ -410,6 +410,8 @@ export interface TileSpec {
 }
 
 export interface FurnitureLayerSpec {
+  /** Optional companion texture sharing the chair backrest canvas and pivot. */
+  seatBaseFile?: string;
   file: string;
   width: number;
   height: number;

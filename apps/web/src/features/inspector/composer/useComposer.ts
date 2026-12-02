@@ -19,7 +19,8 @@ import type { CompositionHandlers } from "../../../hooks";
 import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention } from "../../../services";
-import { originSeatForTarget, useGuildStore, useMentionDirectory } from "../../../stores";
+import { originSeatForTarget, useGuildStore, useMentionDirectory, useUiStore } from "../../../stores";
+import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
 import type { SelectedCommand } from "./composerModel";
 import {
   argumentSpan,
@@ -99,6 +100,7 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
   const invokeSlashCommand = useGuildStore((state) => state.invokeSlashCommand);
   const completeCommand = useGuildStore((state) => state.completeCommand);
   const setMentionTarget = useGuildStore((state) => state.setMentionTarget);
+  const enterToSend = useUiStore((state) => state.enterToSend);
   const directory = useMentionDirectory();
 
   const activeSelection = selectionStillApplies(value, selected) ? selected : null;
@@ -264,33 +266,44 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
         setActiveIndex((safeIndex + step + items.length) % items.length);
         return;
       }
-      const isAccept = event.key === "Tab" || (event.key === "Enter" && !event.shiftKey);
-      if (isAccept) {
+      const isSendKey = shouldSendOnKeyDown(event, enterToSend);
+      const isAccept = shouldAcceptSuggestion(event, enterToSend);
+      if (isAccept || isSendKey) {
         if (suggestions.kind === "mention") {
-          event.preventDefault();
-          const pick = suggestions.items[safeIndex];
-          if (pick) acceptMention(pick);
-          return;
-        }
-        if (suggestions.kind === "completion") {
+          if (isAccept) {
+            event.preventDefault();
+            const pick = suggestions.items[safeIndex];
+            if (pick) acceptMention(pick);
+            return;
+          }
+        } else if (suggestions.kind === "completion") {
           const pick = suggestions.items[safeIndex];
           const span = argumentSpan(value);
-          // Enter sends once the argument already equals the highlighted completion.
-          if (event.key === "Enter" && (!pick || span?.argText === pick.value)) {
+          // Send when the user presses their configured send key and the argument already matches.
+          if (isSendKey && (!pick || span?.argText === pick.value)) {
             event.preventDefault();
             void send(false);
             return;
           }
-          event.preventDefault();
-          if (pick) acceptCompletion(pick);
-          return;
+          if (isAccept) {
+            event.preventDefault();
+            if (pick) acceptCompletion(pick);
+            return;
+          }
+        } else {
+          const pick = suggestions.items[safeIndex];
+          const exact = !ambiguous && token.kind === "command" && pick && `/${token.query}` === pick.nativeSpelling.toLowerCase();
+          if (isSendKey && exact && invocation?.kind === "match") {
+            event.preventDefault();
+            void send(false);
+            return;
+          }
+          if (isAccept) {
+            event.preventDefault();
+            if (pick) acceptCommand(pick);
+            return;
+          }
         }
-        event.preventDefault();
-        const pick = suggestions.items[safeIndex];
-        const exact = !ambiguous && token.kind === "command" && pick && `/${token.query}` === pick.nativeSpelling.toLowerCase();
-        if (event.key === "Enter" && exact && invocation?.kind === "match") void send(false);
-        else if (pick) acceptCommand(pick);
-        return;
       }
     }
     if (event.key === "Escape") {
@@ -303,7 +316,7 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
       }
       return;
     }
-    if (event.key === "Enter" && !event.shiftKey) {
+    if (shouldSendOnKeyDown(event, enterToSend)) {
       event.preventDefault();
       void send(false);
     }

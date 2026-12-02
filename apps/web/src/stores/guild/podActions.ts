@@ -277,6 +277,62 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       }
     },
 
+    setProjectTrust: async (projectId, trusted, expectedRepoPath) => {
+      const { capabilities, snapshot, confirmedEpoch } = get();
+      if (confirmedEpoch === null || snapshot === null) {
+        reportError(new DaemonClientError("CONFLICT", "Cannot update workspace trust until an active daemon epoch is confirmed"));
+        return null;
+      }
+      if (!capabilities.workspaceTrust) {
+        reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("workspace.trust.unavailable")));
+        return null;
+      }
+      const origin = captureScopeOrigin(get, confirmedEpoch);
+      adjustSaving(origin, projectId, 1);
+      try {
+        return await enqueueProject(origin, projectId, async () => {
+          if (!isScopeOriginActive(get, origin)) return null;
+          try {
+            if (expectedRepoPath !== undefined &&
+                get().snapshot?.projects.find(({ id }) => id === projectId)?.repoPath !== expectedRepoPath) {
+              throw new DaemonClientError("CONFLICT", "Project repository changed before workspace trust was updated");
+            }
+            const pod = await origin.client.setProjectTrust(projectId, trusted);
+            if (!isScopeOriginActive(get, origin)) return null;
+            const latest = get().snapshot;
+            if (latest) {
+              get().setSnapshot(patchPod(latest, pod.id, pod));
+            }
+            void settle(
+              origin.client.getCampusSnapshot().then((fresh) => {
+                if (isScopeOriginActive(get, origin) && origin.client.mode !== "companion") {
+                  get().setSnapshot(fresh);
+                }
+              }),
+              undefined,
+            );
+            return pod;
+          } catch (error) {
+            if (isScopeOriginActive(get, origin)) reportError(error);
+            return null;
+          }
+        });
+      } finally {
+        adjustSaving(origin, projectId, -1);
+      }
+    },
+
+    completeLocalPath: async (prefix) => {
+      const origin = captureScopeOrigin(get);
+      if (!origin.client.completeLocalPath) return [];
+      try {
+        const matches = await origin.client.completeLocalPath(prefix);
+        return isScopeOriginActive(get, origin) ? matches : [];
+      } catch {
+        return [];
+      }
+    },
+
     refreshWhiteboard: async (projectId) => {
       const origin = captureScopeOrigin(get);
       const dispatchGen = nextResourceGen();

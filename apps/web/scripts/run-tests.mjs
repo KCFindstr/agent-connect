@@ -44,6 +44,10 @@ try {
   const presetsRes = await presetsMod.runRoomPresetsTests();
   console.log(`PASS roomPresets.test.ts (${presetsRes.passed} groups)`);
 
+  const expandMod = await server.ssrLoadModule("/src/features/build-mode/roomExpand.test.ts");
+  const expandRes = await expandMod.runRoomExpansionTests();
+  console.log(`PASS roomExpand.test.ts (${expandRes.passed} groups)`);
+
   const idleMod = await server.ssrLoadModule("/src/campus/idleLife.test.ts");
   const idleRes = idleMod.runIdleLifeTests();
   console.log(`PASS idleLife.test.ts (${idleRes.passed} groups)`);
@@ -63,6 +67,14 @@ try {
   const paletteMod = await server.ssrLoadModule("/src/features/palette/paletteItems.test.ts");
   const paletteRes = paletteMod.runPaletteItemsTests();
   console.log(`PASS paletteItems.test.ts (${paletteRes.passed} groups)`);
+
+  const pacingMod = await server.ssrLoadModule("/src/campus/framePacing.test.ts");
+  const pacingRes = await pacingMod.runFramePacingTests();
+  console.log(`PASS framePacing.test.ts (${pacingRes.passed} groups)`);
+
+  const tileMapMod = await server.ssrLoadModule("/src/campus/tileMapLayer.test.ts");
+  const tileMapRes = tileMapMod.runTileMapLayerTests();
+  console.log(`PASS tileMapLayer.test.ts (${tileMapRes.passed} groups)`);
 
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const enKeys = Object.keys(en);

@@ -18,8 +18,9 @@ import {
 import { registerDesktopCampusLayoutProvider } from "../features/build-mode/campusReadiness";
 import { useReducedMotion } from "../hooks";
 import { useI18n } from "../i18n";
-import { DEFAULT_GUILD_THEME, cx, useLatestRef } from "../ui";
-import { CampusEngine } from "./CampusEngine";
+import { useUiStore } from "../stores/uiStore";
+import { DEFAULT_GRAPHICS_QUALITY, DEFAULT_GUILD_THEME, cx, useLatestRef, type GraphicsQuality } from "../ui";
+import type { CampusEngine } from "./CampusEngine";
 import { DomOverlayBridge, type DomOverlayActions } from "./DomOverlayBridge";
 import { CROSSPET_DRAG_MIME, parseExternalDragPayload } from "./dragPayload";
 import { DEFAULT_HOVER_TIP_DELAY_MS } from "./hoverTiming";
@@ -70,6 +71,7 @@ export interface CampusCanvasProps {
   lightingMood: LightingMood;
   /** Overrides the OS / `<html data-reduce-motion>` preference when provided. */
   reduceMotion?: boolean;
+  graphicsQuality?: GraphicsQuality;
   buildMode?: BuildModeState;
   mentionTarget?: MentionSpotlightTarget | null;
   /** Width of the open Inspector drawer covering the canvas (auto-pan & arrow clamp). */
@@ -90,6 +92,7 @@ export function CampusCanvas({
   guildTheme = DEFAULT_GUILD_THEME,
   lightingMood,
   reduceMotion,
+  graphicsQuality = DEFAULT_GRAPHICS_QUALITY,
   buildMode = BUILD_OFF,
   mentionTarget = null,
   rightInsetPx = 0,
@@ -100,6 +103,9 @@ export function CampusCanvas({
   ref,
 }: CampusCanvasProps): ReactElement {
   const { t } = useI18n();
+  const idleWanderingEnabled = useUiStore((state) => state.idleWanderingEnabled);
+  const showSpeechBubbles = useUiStore((state) => state.showSpeechBubbles);
+  const showNameplates = useUiStore((state) => state.showNameplates);
   const systemReduceMotion = useReducedMotion();
   const effectiveReduceMotion = reduceMotion ?? systemReduceMotion;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -111,6 +117,10 @@ export function CampusCanvas({
     guildTheme,
     lightingMood,
     reduceMotion: effectiveReduceMotion,
+    graphicsQuality,
+    idleWanderingEnabled,
+    showSpeechBubbles,
+    showNameplates,
     hoverTipDelayMs,
     walkOnDrop,
     characterDropEnabled,
@@ -149,21 +159,31 @@ export function CampusCanvas({
       setStatus(next);
       callbacksRef.current?.onRendererStatusChange?.(next);
     };
+    let instance: CampusEngine | null = null;
+    let unregisterLayoutProvider: (() => void) | null = null;
     reportStatus("booting");
-    const instance = new CampusEngine({
-      callbacks: { ...proxy, onRendererStatusChange: reportStatus },
-      guildTheme: initialRef.current.guildTheme,
-      lightingMood: initialRef.current.lightingMood,
-      reduceMotion: initialRef.current.reduceMotion,
-      hoverTipDelayMs: initialRef.current.hoverTipDelayMs,
-      walkOnDrop: initialRef.current.walkOnDrop,
-      characterDropEnabled: initialRef.current.characterDropEnabled,
-    });
-    setEngine(instance);
-    const unregisterLayoutProvider = callbacksRef.current?.onBuildPlace
-      ? registerDesktopCampusLayoutProvider(() => instance.getLayoutContext())
-      : null;
-    instance.mount(host).catch((error: unknown) => {
+    void import("./CampusEngine").then(({ CampusEngine }) => {
+      if (disposed) return;
+      const mounted = new CampusEngine({
+        callbacks: { ...proxy, onRendererStatusChange: reportStatus },
+        guildTheme: initialRef.current.guildTheme,
+        lightingMood: initialRef.current.lightingMood,
+        reduceMotion: initialRef.current.reduceMotion,
+        graphicsQuality: initialRef.current.graphicsQuality,
+        idleWanderingEnabled: initialRef.current.idleWanderingEnabled,
+        showSpeechBubbles: initialRef.current.showSpeechBubbles,
+        showNameplates: initialRef.current.showNameplates,
+        hoverTipDelayMs: initialRef.current.hoverTipDelayMs,
+        walkOnDrop: initialRef.current.walkOnDrop,
+        characterDropEnabled: initialRef.current.characterDropEnabled,
+      });
+      instance = mounted;
+      setEngine(mounted);
+      if (callbacksRef.current?.onBuildPlace) {
+        unregisterLayoutProvider = registerDesktopCampusLayoutProvider(() => mounted.getLayoutContext());
+      }
+      return mounted.mount(host);
+    }).catch((error: unknown) => {
       if (disposed) return;
       console.error("[campus] failed to start the Guildhouse canvas", error);
       reportStatus("failed");
@@ -171,7 +191,7 @@ export function CampusCanvas({
     return () => {
       disposed = true;
       unregisterLayoutProvider?.();
-      instance.destroy();
+      instance?.destroy();
       setEngine((current) => (current === instance ? null : current));
     };
   }, [proxy, initialRef, callbacksRef]);
@@ -180,6 +200,10 @@ export function CampusCanvas({
   useEffect(() => engine?.setGuildTheme(guildTheme), [engine, guildTheme]);
   useEffect(() => engine?.setLightingMood(lightingMood), [engine, lightingMood]);
   useEffect(() => engine?.setReduceMotion(effectiveReduceMotion), [engine, effectiveReduceMotion]);
+  useEffect(() => engine?.setGraphicsQuality(graphicsQuality), [engine, graphicsQuality]);
+  useEffect(() => {
+    engine?.setCampusPreferences(idleWanderingEnabled, showSpeechBubbles, showNameplates);
+  }, [engine, idleWanderingEnabled, showSpeechBubbles, showNameplates]);
   useEffect(() => engine?.setBuildMode(buildMode), [engine, buildMode]);
   useEffect(() => engine?.setMentionTarget(mentionTarget), [engine, mentionTarget]);
   useEffect(() => engine?.setRightInset(rightInsetPx), [engine, rightInsetPx]);

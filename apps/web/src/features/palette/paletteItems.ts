@@ -132,14 +132,16 @@ function quickActions({ t, locale, snapshot, canvas }: CatalogContext): PaletteI
     ),
     action("mood", t("cmdk.action.mood", { mood: t(`settings.lightingMood.${nextMood}`) }), t("settings.lightingMood"), SunMoon, () => ui().setLightingMood(nextMood), "lighting theme morning afternoon evening"),
     ...themeItems,
-    action(
-      "minimap",
-      state.minimapOpen ? t("cmdk.action.minimap.hide") : t("cmdk.action.minimap.show"),
-      t("cmdk.action.minimap"),
-      MapIcon,
-      () => ui().toggleMinimap(),
-      "minimap radar map campus 小地图 雷达 地图",
-    ),
+    ...(state.showMinimap ? [
+      action(
+        "minimap",
+        state.minimapOpen ? t("cmdk.action.minimap.hide") : t("cmdk.action.minimap.show"),
+        t("cmdk.action.minimap"),
+        MapIcon,
+        () => ui().toggleMinimap(),
+        "minimap radar map campus 小地图 雷达 地图",
+      ),
+    ] : []),
     action(
       "ambient",
       ambientEnabled ? t("cmdk.action.ambient.off") : t("cmdk.action.ambient.on"),
@@ -238,6 +240,7 @@ export function usePaletteResults(query: string, canvas: CanvasActions): Palette
   const rosterOpen = useUiStore((state) => state.rosterOpen);
   const zenMode = useUiStore((state) => state.zenMode);
   const zenBeforePalette = useUiStore((state) => state.zenBeforePalette);
+  const showMinimap = useUiStore((state) => state.showMinimap);
   const minimapOpen = useUiStore((state) => state.minimapOpen);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const items = useMemo(() => {
@@ -248,9 +251,10 @@ export function usePaletteResults(query: string, canvas: CanvasActions): Palette
     void rosterOpen;
     void zenMode;
     void zenBeforePalette;
+    void showMinimap;
     void minimapOpen;
     void selectedSeatId;
     return buildPaletteCatalog({ t, locale, snapshot, canvas });
-  }, [open, guildTheme, lightingMood, buildModeEnabled, rosterOpen, zenMode, zenBeforePalette, minimapOpen, selectedSeatId, t, locale, snapshot, canvas]);
+  }, [open, guildTheme, lightingMood, buildModeEnabled, rosterOpen, zenMode, zenBeforePalette, showMinimap, minimapOpen, selectedSeatId, t, locale, snapshot, canvas]);
   return useMemo(() => filterPaletteItems(items, query), [items, query]);
 }

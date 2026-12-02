@@ -75,25 +75,42 @@ function task(
   };
 }
 
-function artifact(
-  projectId: ProjectId,
-  title: string,
-  relPath: string,
-  mimeType: string,
-  byteSize: number,
-  pinnedBy: SeatId,
-  agoMs: number,
-): WhiteboardArtifact {
-  const commitSha = pseudoSha256(`${relPath}-commit`).slice(0, 40);
+function artifactIdentity(projectId: ProjectId, relPath: string, mimeType: string, byteSize: number) {
   return {
     artifactId: `art-${pseudoSha256(relPath).slice(0, 12)}`,
     projectId,
-    title,
+    relPath,
+    mimeType,
+    byteSize,
     sha256: pseudoSha256(`${relPath}-${byteSize}`),
+    branch: DEMO_BRANCH,
+    commitSha: pseudoSha256(`${relPath}-commit`).slice(0, 40),
+  };
+}
+
+export const DEMO_ARTIFACTS = {
+  hudLayout: artifactIdentity(POD_CORE, "docs/hud-layout.md", "text/markdown", 8_412),
+  companion: artifactIdentity(POD_CORE, "crates/acr-daemon/src/companion.rs", "text/x-rust", 41_870),
+  crest: artifactIdentity(POD_CORE, "assets/mocks/crest.webp", "image/webp", 182_331),
+  lightingMoods: artifactIdentity(POD_ART, "research/lighting-moods.md", "text/markdown", 5_120),
+};
+
+function artifact(
+  identity: ReturnType<typeof artifactIdentity>,
+  title: string,
+  pinnedBy: SeatId,
+  agoMs: number,
+): WhiteboardArtifact {
+  const { artifactId, projectId, sha256, byteSize, mimeType, branch, commitSha, relPath } = identity;
+  return {
+    artifactId,
+    projectId,
+    title,
+    sha256,
     byteSize,
     mimeType,
-    provenance: { kind: "repository", branch: DEMO_BRANCH, commitSha, relPath },
-    sourceBranch: DEMO_BRANCH,
+    provenance: { kind: "repository", branch, commitSha, relPath },
+    sourceBranch: branch,
     sourceCommitSha: commitSha,
     sourceRelPath: relPath,
     pinnedBySeatId: pinnedBy,
@@ -125,9 +142,9 @@ function coreWhiteboard(locale: Locale): WhiteboardSnapshot {
       task(POD_CORE, 7, t("demo.wb.core.task7.title"), "done", SEAT_GEMINI, t("demo.wb.core.task7.desc")),
     ],
     artifacts: [
-      artifact(POD_CORE, t("demo.wb.core.art1"), "docs/hud-layout.md", "text/markdown", 8_412, SEAT_GEMINI, 50 * MINUTE_MS),
-      artifact(POD_CORE, t("demo.wb.core.art2"), "crates/acr-daemon/src/companion.rs", "text/x-rust", 41_870, SEAT_CLAUDE, 6 * MINUTE_MS),
-      artifact(POD_CORE, t("demo.wb.core.art3"), "assets/mocks/crest.webp", "image/webp", 182_331, SEAT_GEMINI, 2 * DAY_MS),
+      artifact(DEMO_ARTIFACTS.hudLayout, t("demo.wb.core.art1"), SEAT_GEMINI, 50 * MINUTE_MS),
+      artifact(DEMO_ARTIFACTS.companion, t("demo.wb.core.art2"), SEAT_CLAUDE, 6 * MINUTE_MS),
+      artifact(DEMO_ARTIFACTS.crest, t("demo.wb.core.art3"), SEAT_GEMINI, 2 * DAY_MS),
     ],
   };
 }
@@ -146,7 +163,7 @@ function artWhiteboard(locale: Locale): WhiteboardSnapshot {
       task(POD_ART, 2, t("demo.wb.art.task2.title"), "todo", null, t("demo.wb.art.task2.desc")),
     ],
     artifacts: [
-      artifact(POD_ART, t("demo.wb.art.art1"), "research/lighting-moods.md", "text/markdown", 5_120, SEAT_ARCHIVIST, 2 * HOUR_MS),
+      artifact(DEMO_ARTIFACTS.lightingMoods, t("demo.wb.art.art1"), SEAT_ARCHIVIST, 2 * HOUR_MS),
     ],
   };
 }

@@ -14,7 +14,7 @@ import type { PointerEvent, ReactElement, RefObject } from "react";
 import { useEffect, useRef, useState } from "react";
 
 import type { CampusCanvasHandle, GridPoint, MinimapState, MinimapStatusTone } from "../../campus";
-import { gridToWorld } from "../../campus";
+import { gridToWorld } from "../../campus/IsoMath";
 import { useReducedMotion, useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { hudText } from "../../i18n/zh-CN.hud";

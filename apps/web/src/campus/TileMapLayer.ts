@@ -38,7 +38,7 @@ import { boundsContainTile, cellKey, gridToWorld, type IsoProjection } from "./I
 import type { CampusPalette } from "./palette";
 import { mixColor } from "./palette";
 import type { PodLayout } from "./sceneModel";
-import { MAX_WALL_SPAN_TILES, srcUv, wallSpecFor, wallSprites } from "./spritePlanes";
+import { srcUv, wallSpecFor, wallSpritesInSpan } from "./spritePlanes";
 import type { FurnitureManifest, GridBounds, GridPoint, GuildTheme, LightingMood, TileSpec, Vec2, Vec3 } from "./types";
 import {
   artMaterial,
@@ -95,9 +95,11 @@ export const FLOOR_TILE_UV_SHRINK = 0.96;
 
 const CABLE_FLOW_UNITS_PER_S = 0.28;
 const RUG_Y = ROOM_HEIGHTS.decal;
-/** Hard render budgets so sparse or distant room coordinates never stall the GPU (P1 #1 / P2 #1). */
-const MAX_FLOOR_TILES = 4096;
-const MAX_GRID_EDGES = 4096;
+/** Spatial chunk width/depth (tiles) for floor tiles and Build Mode grids; off-screen chunks are culled. */
+export const FLOOR_CHUNK_SIZE = 8;
+/** Quantization window (tiles) for dynamic viewport-clipped back walls so huge rooms never run out of walls or GPU memory. */
+const WALL_WINDOW_STEP = 8;
+const WALL_WINDOW_PADDING = 10;
 const MAX_SUN_SHAFTS = 32;
 /** Slab trim lines (iso px): gold top edge, groove at 45 % depth, ink bottom edge. */
 const SLAB_TOP_LINE_PX = 2.5;
@@ -118,10 +120,23 @@ const FALLBACK_ACCENT_TILE_SPEC: TileSpec = Object.freeze({
 
 interface PodVisual {
   projectId: ProjectId;
+  bounds: GridBounds;
   group: Group;
   glow: MeshBasicMaterial;
   glowMesh: Mesh;
   trimMesh: Mesh;
+}
+
+interface SpatialChunk {
+  group: Group;
+}
+
+function chunkKey(gx: number, gz: number): string {
+  return cellKey(Math.floor(gx / FLOOR_CHUNK_SIZE), Math.floor(gz / FLOOR_CHUNK_SIZE));
+}
+
+function boundsOverlap(a: GridBounds, b: GridBounds): boolean {
+  return a.maxGx >= b.minGx && a.minGx <= b.maxGx && a.maxGz >= b.minGz && a.minGz <= b.maxGz;
 }
 
 /** UVs for a 2:1 iso diamond in an image, ordered (min,min)=top, (max,min)=right, (max,max)=bottom, (min,max)=left. */
@@ -189,17 +204,22 @@ export class TileMapLayer {
   private readonly cableRoot = new Group();
   private readonly gridRoot = new Group();
 
-  private tiles: readonly TownTile[] = [];
+  private readonly tilesByChunk = new Map<string, TownTile[]>();
   private previewTiles: ReadonlyMap<string, TownTile> | null = null;
-  private previewSignature = "";
   private bounds: GridBounds = { minGx: 0, minGz: 0, maxGx: 0, maxGz: 0 };
   private tilesSignature = "";
   private podsSignature = "";
   private pods: readonly PodLayout[] = [];
   private podVisuals: PodVisual[] = [];
+  private readonly floorChunks = new Map<string, SpatialChunk>();
+  private readonly gridChunks = new Map<string, SpatialChunk>();
+  private visibleFloorChunks = new Set<string>();
+  private visibleGridChunks = new Set<string>();
   private cables: DashedTube[] = [];
   private walls: SpriteQuad[] = [];
-  private shafts: Array<{ material: MeshBasicMaterial; phase: number }> = [];
+  private wallWindowKey = "";
+  private lastCullBounds: GridBounds | null = null;
+  private shafts: Array<{ mesh: Mesh; bounds: GridBounds; material: MeshBasicMaterial; phase: number }> = [];
   private hoveredPodId: ProjectId | null = null;
   private mood: LightingMood = "morning";
   private reduceMotion = false;
@@ -208,50 +228,69 @@ export class TileMapLayer {
   constructor(private readonly deps: TileMapLayerDeps) {
     this.floorRoot.name = "campus:floor";
     this.wallRoot.name = "campus:walls";
+    this.tilesRoot.name = "campus:floor-chunks";
+    this.gridRoot.name = "campus:grid-chunks";
     this.floorRoot.add(this.groundRoot, this.tilesRoot, this.podRoot, this.shaftRoot, this.cableRoot, this.gridRoot);
     this.gridRoot.visible = false;
   }
 
-  setTiles(tiles: readonly TownTile[], bounds: GridBounds): void {
+  setTiles(tiles: readonly TownTile[], bounds: GridBounds): boolean {
     const signature = `${bounds.minGx},${bounds.minGz},${bounds.maxGx},${bounds.maxGz}#${tiles.map((t) => `${t.gx},${t.gz},${t.tileKind}`).join("|")}`;
-    if (signature === this.tilesSignature) return;
+    if (signature === this.tilesSignature) return false;
     this.tilesSignature = signature;
-    this.tiles = tiles;
+    this.tilesByChunk.clear();
+    for (const tile of tiles) {
+      const key = chunkKey(tile.gx, tile.gz);
+      const bucket = this.tilesByChunk.get(key);
+      if (bucket) bucket.push(tile);
+      else this.tilesByChunk.set(key, [tile]);
+    }
     this.bounds = bounds;
     this.rebuildGround();
+    return true;
   }
 
   /** Apply an immediate local visual tile override map during an active floor-brush drag stroke. */
-  setPreviewTiles(overrides: ReadonlyMap<string, TownTile> | null): void {
-    const hasOverrides = overrides !== null && overrides.size > 0;
-    const signature = hasOverrides
-      ? Array.from(overrides.values())
-          .map((t) => `${t.gx},${t.gz},${t.tileKind}`)
-          .sort()
-          .join("|")
-      : "";
-    if (signature === this.previewSignature) return;
-    this.previewSignature = signature;
-    this.previewTiles = hasOverrides ? new Map(overrides) : null;
-    this.rebuildFloorTiles();
+  setPreviewTiles(overrides: ReadonlyMap<string, TownTile> | null): boolean {
+    const changed = new Set<string>();
+    for (const [key, oldTile] of this.previewTiles ?? []) {
+      if (overrides?.get(key)?.tileKind !== oldTile.tileKind) changed.add(chunkKey(oldTile.gx, oldTile.gz));
+    }
+    for (const [key, tile] of overrides ?? []) {
+      if (this.previewTiles?.get(key)?.tileKind !== tile.tileKind) changed.add(chunkKey(tile.gx, tile.gz));
+    }
+    if (changed.size === 0) return false;
+    // The engine edits the input map in place during a stroke.
+    this.previewTiles = overrides?.size ? new Map(overrides) : null;
+    for (const key of changed) {
+      const previous = this.floorChunks.get(key);
+      if (previous) disposeObject3D(previous.group);
+      this.floorChunks.delete(key);
+      this.visibleFloorChunks.delete(key);
+      const tiles = this.tilesByChunk.get(key);
+      if (tiles) this.buildFloorChunk(key, tiles);
+    }
+    return true;
   }
 
-  setPods(pods: readonly PodLayout[], deskPoint: (objectId: ObjectId) => GridPoint | null): void {
+  setPods(pods: readonly PodLayout[], deskPoint: (objectId: ObjectId) => GridPoint | null): boolean {
     const cablePaths = pods.flatMap((pod) => this.cablePathsFor(pod, deskPoint));
     const signature = [
       ...pods.map((p) => `${p.projectId}:${p.accentColor}:${p.shapeGlyph}:${p.rug.minGx},${p.rug.minGz},${p.rug.maxGx},${p.rug.maxGz}`),
       ...cablePaths.map((c) => c.points.map((p) => `${p.gx.toFixed(2)},${p.gz.toFixed(2)}`).join(";")),
     ].join("|");
-    if (signature === this.podsSignature) return;
+    if (signature === this.podsSignature) return false;
     this.podsSignature = signature;
     this.pods = pods;
     this.rebuildPods(cablePaths);
+    return true;
   }
 
-  setLightingMood(mood: LightingMood): void {
-    if (mood === this.mood) return;
+  setLightingMood(mood: LightingMood): boolean {
+    if (mood === this.mood) return false;
     this.mood = mood;
     this.buildShafts();
+    return true;
   }
 
   setReduceMotion(reduce: boolean): void {
@@ -271,10 +310,63 @@ export class TileMapLayer {
     return null;
   }
 
-  setHoveredPod(projectId: ProjectId | null): void {
-    if (projectId === this.hoveredPodId) return;
+  setHoveredPod(projectId: ProjectId | null): boolean {
+    if (projectId === this.hoveredPodId) return false;
     this.hoveredPodId = projectId;
-    this.applyPodHover();
+    return this.applyPodHover();
+  }
+
+  /**
+   * Clip floor chunks, Build Mode grid chunks, sun shafts, Project Carpets, and back wall segments
+   * strictly to `visibleBounds` so rendering effort stays O(viewport) at any room size.
+   */
+  cullToBounds(visibleBounds: GridBounds): boolean {
+    this.lastCullBounds = visibleBounds;
+    const minCx = Math.floor(Math.max(visibleBounds.minGx, this.bounds.minGx) / FLOOR_CHUNK_SIZE);
+    const maxCx = Math.min(Math.floor(visibleBounds.maxGx / FLOOR_CHUNK_SIZE), Math.ceil(this.bounds.maxGx / FLOOR_CHUNK_SIZE) - 1);
+    const minCz = Math.floor(Math.max(visibleBounds.minGz, this.bounds.minGz) / FLOOR_CHUNK_SIZE);
+    const maxCz = Math.min(Math.floor(visibleBounds.maxGz / FLOOR_CHUNK_SIZE), Math.ceil(this.bounds.maxGz / FLOOR_CHUNK_SIZE) - 1);
+
+    const floor = new Set<string>();
+    const grid = new Set<string>();
+    for (let cz = minCz; minCx <= maxCx && cz <= maxCz; cz += 1) {
+      for (let cx = minCx; cx <= maxCx; cx += 1) {
+        const key = cellKey(cx, cz);
+        if (this.floorChunks.has(key)) floor.add(key);
+        if (this.gridChunks.has(key)) grid.add(key);
+      }
+    }
+    const floorChanged = this.syncChunks(this.tilesRoot, this.floorChunks, this.visibleFloorChunks, floor);
+    const gridChanged = this.syncChunks(this.gridRoot, this.gridChunks, this.visibleGridChunks, grid);
+    this.visibleFloorChunks = floor;
+    this.visibleGridChunks = grid;
+    for (const shaft of this.shafts) {
+      shaft.mesh.visible = boundsOverlap(shaft.bounds, visibleBounds);
+    }
+    for (const pod of this.podVisuals) {
+      pod.group.visible = boundsOverlap(pod.bounds, visibleBounds);
+    }
+    const wallsChanged = this.syncWallsForBounds(visibleBounds);
+    return floorChanged || gridChanged || wallsChanged;
+  }
+
+  private syncChunks(root: Group, chunks: ReadonlyMap<string, SpatialChunk>, previous: ReadonlySet<string>, next: ReadonlySet<string>): boolean {
+    let changed = false;
+    for (const key of previous) {
+      if (next.has(key)) continue;
+      const chunk = chunks.get(key);
+      if (!chunk) continue;
+      root.remove(chunk.group);
+      changed = true;
+    }
+    for (const key of next) {
+      if (previous.has(key)) continue;
+      const chunk = chunks.get(key);
+      if (!chunk) continue;
+      root.add(chunk.group);
+      changed = true;
+    }
+    return changed;
   }
 
   private get activeTheme(): GuildTheme {
@@ -297,6 +389,7 @@ export class TileMapLayer {
     for (const cable of this.cables) cable.dispose();
     this.cables = [];
     this.clearWalls();
+    this.disposeChunks();
     disposeObject3D(this.floorRoot);
     disposeObject3D(this.wallRoot);
   }
@@ -304,21 +397,23 @@ export class TileMapLayer {
   // ── Ground ────────────────────────────────────────────────────────────────
 
   private rebuildGround(): void {
-    for (const group of [this.groundRoot, this.tilesRoot, this.gridRoot]) this.clearGroup(group);
+    this.clearGroup(this.groundRoot);
+    this.disposeChunks();
     this.clearWalls();
     this.buildSlab();
-    this.buildFloorTiles();
-    const b = this.bounds;
-    if (b.maxGx - b.minGx <= MAX_WALL_SPAN_TILES && b.maxGz - b.minGz <= MAX_WALL_SPAN_TILES) {
-      this.buildWalls();
-    }
-    this.buildShafts();
     this.buildGrid();
+    for (const [key, tiles] of this.tilesByChunk) this.buildFloorChunk(key, tiles);
+    this.buildShafts();
+    if (this.lastCullBounds) this.cullToBounds(this.lastCullBounds);
   }
 
-  private rebuildFloorTiles(): void {
-    this.clearGroup(this.tilesRoot);
-    this.buildFloorTiles();
+  private disposeChunks(): void {
+    for (const chunks of [this.floorChunks, this.gridChunks]) {
+      for (const { group } of chunks.values()) disposeObject3D(group);
+      chunks.clear();
+    }
+    this.visibleFloorChunks.clear();
+    this.visibleGridChunks.clear();
   }
 
   private clearGroup(group: Group): void {
@@ -328,6 +423,7 @@ export class TileMapLayer {
   private clearWalls(): void {
     for (const wall of this.walls) wall.dispose();
     this.walls = [];
+    this.wallWindowKey = "";
   }
 
   /** Iso world px → point on the vertical plane `x = edge` (`"nw"`) or `z = edge` (`"ne"`). */
@@ -388,11 +484,13 @@ export class TileMapLayer {
     return tiles[wanted] ?? tiles.tile_wood ?? Object.values(tiles).find((t) => t.kind === "floor") ?? null;
   }
 
-  private buildFloorTiles(): void {
+  private buildFloorChunk(key: string, tiles: readonly TownTile[]): void {
     const { loader } = this.deps;
-    const batches = new Map<string, { spec: TileSpec; positions: number[]; uvs: number[]; colors: number[] }>();
     const plain = new Color(0xffffff);
-    for (const baseTile of this.tiles.slice(0, MAX_FLOOR_TILES)) {
+    const chunkGroup = new Group();
+    chunkGroup.name = `floor-chunk:${key}`;
+    const batches = new Map<string, { spec: TileSpec; positions: number[]; uvs: number[]; colors: number[] }>();
+    for (const baseTile of tiles) {
       const tile = this.previewTiles?.get(cellKey(baseTile.gx, baseTile.gz)) ?? baseTile;
       const spec = this.floorSpecFor(tile.tileKind);
       if (!spec) continue;
@@ -408,6 +506,7 @@ export class TileMapLayer {
       const uv = diamondUvs(cx, cy, width / 2, width / 4, width, height, FLOOR_TILE_UV_SHRINK);
       pushDiamondQuad(batch, tile.gx, tile.gz, tile.gx + 1, tile.gz + 1, 0, uv, plain);
     }
+    if (batches.size === 0) return;
     for (const batch of batches.values()) {
       const geometry = new BufferGeometry();
       geometry.setAttribute("position", new Float32BufferAttribute(batch.positions, 3));
@@ -422,20 +521,56 @@ export class TileMapLayer {
       });
       const mesh = new Mesh(geometry, material);
       mesh.renderOrder = FLOOR_ORDER.tiles;
-      mesh.name = `floor:${batch.spec.id}`;
+      mesh.name = `floor:${batch.spec.id}:${key}`;
       mesh.raycast = () => undefined;
-      this.tilesRoot.add(mesh);
+      chunkGroup.add(mesh);
     }
+    // A brush preview can replace a floor chunk while its corresponding grid chunk is attached.
+    if (this.visibleGridChunks.has(key)) {
+      this.tilesRoot.add(chunkGroup);
+      this.visibleFloorChunks.add(key);
+    }
+    this.floorChunks.set(key, { group: chunkGroup });
   }
 
-  /** The pack's 2D back-wall art on the real NW / NE wall planes (2-pass alpha sprites). */
-  private buildWalls(): void {
+  /**
+   * Viewport-windowed back-wall art on the real NW / NE wall planes (2-pass alpha sprites).
+   * Quantized to `WALL_WINDOW_STEP` tiles so panning across arbitrarily large rooms never leaks
+   * draw calls and never flickers.
+   */
+  private syncWallsForBounds(visibleBounds: GridBounds): boolean {
+    const b = this.bounds;
+    const hadWalls = this.walls.length > 0;
+    if (b.maxGx <= b.minGx || b.maxGz <= b.minGz) {
+      this.clearWalls();
+      return hadWalls;
+    }
+    const quantizeStart = (value: number, min: number): number =>
+      Math.max(min, Math.floor((value - WALL_WINDOW_PADDING) / WALL_WINDOW_STEP) * WALL_WINDOW_STEP);
+    const quantizeEnd = (value: number, max: number): number =>
+      Math.min(max, Math.ceil((value + WALL_WINDOW_PADDING) / WALL_WINDOW_STEP) * WALL_WINDOW_STEP);
+    const neStart = quantizeStart(visibleBounds.minGx, b.minGx);
+    const neEnd = quantizeEnd(visibleBounds.maxGx, b.maxGx);
+    const nwStart = quantizeStart(visibleBounds.minGz, b.minGz);
+    const nwEnd = quantizeEnd(visibleBounds.maxGz, b.maxGz);
+    // Skip building walls along an edge completely outside the visible viewport margin.
+    const neVisible = visibleBounds.minGz <= b.minGz + WALL_WINDOW_PADDING && neEnd > neStart;
+    const nwVisible = visibleBounds.minGx <= b.minGx + WALL_WINDOW_PADDING && nwEnd > nwStart;
+    const key = `${b.minGx},${b.minGz},${b.maxGx},${b.maxGz}|ne:${neVisible ? `${neStart}..${neEnd}` : "off"}|nw:${nwVisible ? `${nwStart}..${nwEnd}` : "off"}`;
+    if (key === this.wallWindowKey) return false;
+    this.clearWalls();
+    this.wallWindowKey = key;
     const { furniture, loader, proj } = this.deps;
-    for (const side of ["nw", "ne"] as const) {
+    const spans: ReadonlyArray<{ side: "nw" | "ne"; visible: boolean; start: number; end: number }> = [
+      { side: "nw", visible: nwVisible, start: nwStart, end: nwEnd },
+      { side: "ne", visible: neVisible, start: neStart, end: neEnd },
+    ];
+    for (const { side, visible, start, end } of spans) {
+      if (!visible || end <= start) continue;
       const spec = wallSpecFor(furniture.tiles, side);
       if (!spec) continue;
       const texture = loader.getTexture(spec.file);
-      for (const sprite of wallSprites(spec, side, this.bounds, proj)) {
+      for (const sprite of wallSpritesInSpan(spec, side, b, start, end, proj)) {
         const { rect } = sprite;
         const at = (x: number, y: number): Vec3 => wallPointAt(side, sprite.edge, x, y, proj);
         const geometry = quadGeometry(
@@ -448,14 +583,14 @@ export class TileMapLayer {
         this.walls.push(quad);
       }
     }
+    return hadWalls || this.walls.length > 0;
   }
 
-  /** Mood sunlight shafts pouring from the NW windows across the floor (additive). */
+  /** Mood sunlight shafts pouring from the NW windows across the floor (additive, viewport-culled). */
   private buildShafts(): void {
     this.clearGroup(this.shaftRoot);
     this.shafts = [];
     const b = this.bounds;
-    if (b.maxGx - b.minGx > MAX_WALL_SPAN_TILES || b.maxGz - b.minGz > MAX_WALL_SPAN_TILES) return;
     const sun = SUN_BY_THEME[this.activeTheme][this.mood];
     const texture = this.deps.loader.utilityTexture("sunShaft");
     const maxLength = Math.max(1, b.maxGx - b.minGx - 0.5);
@@ -475,45 +610,45 @@ export class TileMapLayer {
       mesh.renderOrder = FLOOR_ORDER.shafts;
       mesh.raycast = () => undefined;
       this.shaftRoot.add(mesh);
-      this.shafts.push({ material, phase: index * 1.7 });
+      this.shafts.push({
+        mesh,
+        bounds: { minGx: b.minGx, maxGx: p3.x, minGz: gz0, maxGz: p2.z },
+        material,
+        phase: index * 1.7,
+      });
       index += 1;
     }
   }
 
-  /** Deduplicated tile grid edges capped at `MAX_GRID_EDGES` so Build Mode stays light on large maps (P2 #1). */
+  /** Spatial-chunked Build Mode grid lines: never truncates on expanded rooms and culls off-screen chunks. */
   private buildGrid(): void {
     const { palette } = this.deps;
-    const seen = new Set<string>();
-    const positions: number[] = [];
-    const y = ROOM_HEIGHTS.decal * 0.5;
-    const emitEdge = (ax: number, az: number, bx: number, bz: number): boolean => {
-      const key = ax < bx || (ax === bx && az < bz) ? `${ax},${az}|${bx},${bz}` : `${bx},${bz}|${ax},${az}`;
-      if (seen.has(key)) return true;
-      if (seen.size >= MAX_GRID_EDGES) return false;
-      seen.add(key);
-      positions.push(ax, y, az, bx, y, bz);
-      return true;
-    };
-    for (const tile of this.tiles) {
-      const { gx, gz } = tile;
-      if (
-        !emitEdge(gx, gz, gx + 1, gz) ||
-        !emitEdge(gx + 1, gz, gx + 1, gz + 1) ||
-        !emitEdge(gx + 1, gz + 1, gx, gz + 1) ||
-        !emitEdge(gx, gz + 1, gx, gz)
-      ) {
-        break;
-      }
+    const occupied = new Set<string>();
+    for (const tiles of this.tilesByChunk.values()) {
+      for (const { gx, gz } of tiles) occupied.add(cellKey(gx, gz));
     }
-    const geometry = new BufferGeometry();
-    geometry.setAttribute("position", new Float32BufferAttribute(positions, 3));
-    const lines = new LineSegments(
-      geometry,
-      new LineBasicMaterial({ color: palette.goldHi, transparent: true, opacity: 0.5, depthTest: false, depthWrite: false, toneMapped: false }),
-    );
-    lines.renderOrder = FLOOR_ORDER.grid;
-    lines.raycast = () => undefined;
-    this.gridRoot.add(lines);
+    const y = ROOM_HEIGHTS.decal * 0.5;
+    for (const [key, tiles] of this.tilesByChunk) {
+      const positions: number[] = [];
+      for (const { gx, gz } of tiles) {
+        // North and west belong to this tile. An adjacent tile owns any shared south or east edge.
+        positions.push(gx, y, gz, gx + 1, y, gz, gx, y, gz, gx, y, gz + 1);
+        if (!occupied.has(cellKey(gx, gz + 1))) positions.push(gx, y, gz + 1, gx + 1, y, gz + 1);
+        if (!occupied.has(cellKey(gx + 1, gz))) positions.push(gx + 1, y, gz, gx + 1, y, gz + 1);
+      }
+      const chunkGroup = new Group();
+      chunkGroup.name = `grid-chunk:${key}`;
+      const geometry = new BufferGeometry();
+      geometry.setAttribute("position", new Float32BufferAttribute(positions, 3));
+      const lines = new LineSegments(
+        geometry,
+        new LineBasicMaterial({ color: palette.goldHi, transparent: true, opacity: 0.5, depthTest: false, depthWrite: false, toneMapped: false }),
+      );
+      lines.renderOrder = FLOOR_ORDER.grid;
+      lines.raycast = () => undefined;
+      chunkGroup.add(lines);
+      this.gridChunks.set(key, { group: chunkGroup });
+    }
   }
 
   // ── Pods ──────────────────────────────────────────────────────────────────
@@ -577,7 +712,7 @@ export class TileMapLayer {
         node.raycast = () => undefined;
       });
       this.podRoot.add(group);
-      this.podVisuals.push({ projectId: pod.projectId, group, glow, glowMesh, trimMesh });
+      this.podVisuals.push({ projectId: pod.projectId, bounds: pod.rug, group, glow, glowMesh, trimMesh });
     });
     for (const path of cablePaths) {
       const cable = new DashedTube({
@@ -642,13 +777,19 @@ export class TileMapLayer {
     return group;
   }
 
-  private applyPodHover(): void {
+  private applyPodHover(): boolean {
+    let changed = false;
     for (const visual of this.podVisuals) {
       const hovered = visual.projectId === this.hoveredPodId;
+      const nextY = hovered ? 0.012 : 0;
+      if (visual.group.position.y !== nextY || visual.trimMesh.visible !== hovered) {
+        changed = true;
+      }
       visual.trimMesh.visible = hovered;
       visual.glowMesh.visible = hovered;
       visual.glow.opacity = hovered ? 0.16 : 0;
-      visual.group.position.y = hovered ? 0.012 : 0;
+      visual.group.position.y = nextY;
     }
+    return changed;
   }
 }

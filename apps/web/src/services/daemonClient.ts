@@ -9,7 +9,6 @@
  */
 import { pinnedCompanionOrigin, probeCompanion } from "./companionBridge";
 import { createCompanionClient } from "./companionClient";
-import { createDemoSandboxClient } from "./demoSandbox";
 import { createTauriClient, isTauriAvailable } from "./tauriBridge";
 import type { DaemonClient, TransportMode } from "./types";
 
@@ -26,8 +25,10 @@ function preferredFromQuery(): TransportMode | undefined {
 
 export async function connectDaemonClient(options: ConnectOptions = {}): Promise<DaemonClient> {
   const prefer = options.prefer ?? preferredFromQuery();
-  if (prefer === "demo") return createDemoSandboxClient();
-  if (prefer !== "companion" && isTauriAvailable()) return createTauriClient();
-  if (pinnedCompanionOrigin() !== null && (await probeCompanion())) return createCompanionClient();
+  if (prefer !== "demo") {
+    if (prefer !== "companion" && isTauriAvailable()) return createTauriClient();
+    if (pinnedCompanionOrigin() !== null && (await probeCompanion())) return createCompanionClient();
+  }
+  const { createDemoSandboxClient } = await import("./demoSandbox");
   return createDemoSandboxClient();
 }

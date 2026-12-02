@@ -7,13 +7,16 @@ import { create } from "zustand";
 
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
-import type { GuildTheme, LightingMood, MotionPreference } from "../ui/lib/theme";
+import type { GraphicsQuality, GuildTheme, LightingMood, MotionPreference } from "../ui/lib/theme";
 import {
+  DEFAULT_GRAPHICS_QUALITY,
   DEFAULT_GUILD_THEME,
   LIGHTING_MOODS,
+  applyGraphicsQuality,
   applyGuildTheme,
   applyLightingMood,
   applyMotionPreference,
+  isGraphicsQuality,
   isGuildTheme,
 } from "../ui/lib/theme";
 import { useActivityStore } from "./activityStore";
@@ -41,6 +44,12 @@ export const UI_PREF_KEYS = {
   guildTheme: "acr.ui.guildTheme",
   lightingMood: "acr.ui.lightingMood",
   reduceMotionOverride: "acr.ui.motion",
+  graphicsQuality: "acr.ui.graphicsQuality",
+  enterToSend: "acr.ui.enterToSend",
+  idleWanderingEnabled: "acr.ui.idleWanderingEnabled",
+  showSpeechBubbles: "acr.ui.showSpeechBubbles",
+  showNameplates: "acr.ui.showNameplates",
+  showMinimap: "acr.ui.showMinimap",
   inspectorWidthPx: "acr.ui.inspectorWidthPx",
   minimapOpen: "acr.ui.minimapOpen",
   hoverTipDelayMs: "acr.ui.hoverTipDelayMs",
@@ -54,6 +63,12 @@ const PREF_KEY_TO_FIELD: Readonly<Record<UiPrefStorageKey, UiPrefField>> = {
   [UI_PREF_KEYS.guildTheme]: "guildTheme",
   [UI_PREF_KEYS.lightingMood]: "lightingMood",
   [UI_PREF_KEYS.reduceMotionOverride]: "reduceMotionOverride",
+  [UI_PREF_KEYS.graphicsQuality]: "graphicsQuality",
+  [UI_PREF_KEYS.enterToSend]: "enterToSend",
+  [UI_PREF_KEYS.idleWanderingEnabled]: "idleWanderingEnabled",
+  [UI_PREF_KEYS.showSpeechBubbles]: "showSpeechBubbles",
+  [UI_PREF_KEYS.showNameplates]: "showNameplates",
+  [UI_PREF_KEYS.showMinimap]: "showMinimap",
   [UI_PREF_KEYS.inspectorWidthPx]: "inspectorWidthPx",
   [UI_PREF_KEYS.minimapOpen]: "minimapOpen",
   [UI_PREF_KEYS.hoverTipDelayMs]: "hoverTipDelayMs",
@@ -70,6 +85,13 @@ export interface PersistedUi {
   guildTheme: GuildTheme;
   lightingMood: LightingMood;
   reduceMotionOverride: boolean | null;
+  graphicsQuality: GraphicsQuality;
+  /** When true, plain Enter sends messages; when false, Enter inserts a newline and Ctrl/Cmd+Enter sends. */
+  enterToSend: boolean;
+  idleWanderingEnabled: boolean;
+  showSpeechBubbles: boolean;
+  showNameplates: "always" | "hover";
+  showMinimap: boolean;
   inspectorWidthPx: number;
   minimapOpen: boolean;
   hoverTipDelayMs: number;
@@ -161,6 +183,12 @@ export interface UiActions {
   setGuildTheme: (theme: GuildTheme) => void;
   setLightingMood: (mood: LightingMood) => void;
   setReduceMotionOverride: (override: boolean | null) => void;
+  setGraphicsQuality: (quality: GraphicsQuality) => void;
+  setEnterToSend: (enabled: boolean) => void;
+  setIdleWanderingEnabled: (value: PersistedUi["idleWanderingEnabled"]) => void;
+  setShowSpeechBubbles: (value: PersistedUi["showSpeechBubbles"]) => void;
+  setShowNameplates: (value: PersistedUi["showNameplates"]) => void;
+  setShowMinimap: (value: PersistedUi["showMinimap"]) => void;
   setHoverTipDelayMs: (ms: number) => void;
   setDevWalkOnDrop: (enabled: boolean) => void;
   setMobileTab: (tab: MobileTab) => void;
@@ -179,6 +207,12 @@ function defaultPersistedUi(): PersistedUi {
     guildTheme: DEFAULT_GUILD_THEME,
     lightingMood: "morning",
     reduceMotionOverride: null,
+    graphicsQuality: DEFAULT_GRAPHICS_QUALITY,
+    enterToSend: true,
+    idleWanderingEnabled: true,
+    showSpeechBubbles: true,
+    showNameplates: "always",
+    showMinimap: true,
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
     minimapOpen: false,
     hoverTipDelayMs: DEFAULT_HOVER_TIP_DELAY_MS,
@@ -198,6 +232,12 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const rawTheme = hasOwn.call(record, "guildTheme") ? record.guildTheme : undefined;
     const rawMood = hasOwn.call(record, "lightingMood") ? record.lightingMood : undefined;
     const rawMotion = hasOwn.call(record, "reduceMotionOverride") ? record.reduceMotionOverride : undefined;
+    const rawGraphics = hasOwn.call(record, "graphicsQuality") ? record.graphicsQuality : undefined;
+    const rawEnterToSend = hasOwn.call(record, "enterToSend") ? record.enterToSend : undefined;
+    const idleWanderingEnabled = hasOwn.call(record, "idleWanderingEnabled") ? record.idleWanderingEnabled : undefined;
+    const showSpeechBubbles = hasOwn.call(record, "showSpeechBubbles") ? record.showSpeechBubbles : undefined;
+    const showNameplates = hasOwn.call(record, "showNameplates") ? record.showNameplates : undefined;
+    const showMinimap = hasOwn.call(record, "showMinimap") ? record.showMinimap : undefined;
     const rawWidth = hasOwn.call(record, "inspectorWidthPx") ? record.inspectorWidthPx : undefined;
     const rawMinimap = hasOwn.call(record, "minimapOpen") ? record.minimapOpen : undefined;
     const rawHover = hasOwn.call(record, "hoverTipDelayMs") ? record.hoverTipDelayMs : undefined;
@@ -206,6 +246,12 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
       guildTheme: isGuildTheme(rawTheme) ? rawTheme : fallback.guildTheme,
       lightingMood: isLightingMood(rawMood) ? rawMood : fallback.lightingMood,
       reduceMotionOverride: typeof rawMotion === "boolean" ? rawMotion : null,
+      graphicsQuality: isGraphicsQuality(rawGraphics) ? rawGraphics : fallback.graphicsQuality,
+      enterToSend: typeof rawEnterToSend === "boolean" ? rawEnterToSend : fallback.enterToSend,
+      idleWanderingEnabled: typeof idleWanderingEnabled === "boolean" ? idleWanderingEnabled : fallback.idleWanderingEnabled,
+      showSpeechBubbles: typeof showSpeechBubbles === "boolean" ? showSpeechBubbles : fallback.showSpeechBubbles,
+      showNameplates: showNameplates === "hover" ? "hover" : fallback.showNameplates,
+      showMinimap: typeof showMinimap === "boolean" ? showMinimap : fallback.showMinimap,
       inspectorWidthPx: typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : fallback.inspectorWidthPx,
       minimapOpen: rawMinimap === true,
       hoverTipDelayMs: typeof rawHover === "number" && Number.isFinite(rawHover) ? clampHoverTipDelayMs(rawHover) : fallback.hoverTipDelayMs,
@@ -248,6 +294,16 @@ function parsePrefKeyValue<F extends UiPrefField>(field: F, raw: string): Persis
       return (isLightingMood(raw) ? raw : defaults.lightingMood) as PersistedUi[F];
     case "reduceMotionOverride":
       return parseMotionOverrideKey(raw) as PersistedUi[F];
+    case "graphicsQuality":
+      return (isGraphicsQuality(raw) ? raw : defaults.graphicsQuality) as PersistedUi[F];
+    case "enterToSend":
+      return (raw !== "false") as PersistedUi[F];
+    case "idleWanderingEnabled":
+    case "showSpeechBubbles":
+    case "showMinimap":
+      return (raw !== "false") as PersistedUi[F];
+    case "showNameplates":
+      return (raw === "hover" ? "hover" : defaults.showNameplates) as PersistedUi[F];
     case "inspectorWidthPx":
       return parseFiniteNumber(raw, defaults.inspectorWidthPx) as PersistedUi[F];
     case "minimapOpen":
@@ -290,6 +346,12 @@ export function loadPersistedUi(): PersistedUi {
     guildTheme: loadPrefFieldWithFallback("guildTheme", legacy),
     lightingMood: loadPrefFieldWithFallback("lightingMood", legacy),
     reduceMotionOverride: loadPrefFieldWithFallback("reduceMotionOverride", legacy),
+    graphicsQuality: loadPrefFieldWithFallback("graphicsQuality", legacy),
+    enterToSend: loadPrefFieldWithFallback("enterToSend", legacy),
+    idleWanderingEnabled: loadPrefFieldWithFallback("idleWanderingEnabled", legacy),
+    showSpeechBubbles: loadPrefFieldWithFallback("showSpeechBubbles", legacy),
+    showNameplates: loadPrefFieldWithFallback("showNameplates", legacy),
+    showMinimap: loadPrefFieldWithFallback("showMinimap", legacy),
     inspectorWidthPx: loadPrefFieldWithFallback("inspectorWidthPx", legacy),
     minimapOpen: loadPrefFieldWithFallback("minimapOpen", legacy),
     hoverTipDelayMs: loadPrefFieldWithFallback("hoverTipDelayMs", legacy),
@@ -308,6 +370,12 @@ const ALL_PREF_FIELDS: readonly UiPrefField[] = [
   "guildTheme",
   "lightingMood",
   "reduceMotionOverride",
+  "graphicsQuality",
+  "enterToSend",
+  "idleWanderingEnabled",
+  "showSpeechBubbles",
+  "showNameplates",
+  "showMinimap",
   "inspectorWidthPx",
   "minimapOpen",
   "hoverTipDelayMs",
@@ -376,6 +444,7 @@ const persisted = loadPersistedUi();
 applyGuildTheme(persisted.guildTheme);
 applyLightingMood(persisted.lightingMood);
 applyMotionPreference(motionPreferenceOf(persisted.reduceMotionOverride));
+applyGraphicsQuality(persisted.graphicsQuality);
 
 export const useUiStore = create<UiStore>()((set) => ({
   ...persisted,
@@ -564,6 +633,30 @@ export const useUiStore = create<UiStore>()((set) => ({
     set({ reduceMotionOverride: override });
     persistExplicitPref("reduceMotionOverride", motionPreferenceOf(override));
   },
+  setGraphicsQuality: (quality) => {
+    set({ graphicsQuality: quality });
+    persistExplicitPref("graphicsQuality", quality);
+  },
+  setEnterToSend: (enabled) => {
+    set({ enterToSend: enabled });
+    persistExplicitPref("enterToSend", enabled ? "true" : "false");
+  },
+  setIdleWanderingEnabled: (value) => {
+    set({ idleWanderingEnabled: value });
+    persistExplicitPref("idleWanderingEnabled", String(value));
+  },
+  setShowSpeechBubbles: (value) => {
+    set({ showSpeechBubbles: value });
+    persistExplicitPref("showSpeechBubbles", String(value));
+  },
+  setShowNameplates: (value) => {
+    set({ showNameplates: value });
+    persistExplicitPref("showNameplates", value);
+  },
+  setShowMinimap: (value) => {
+    set({ showMinimap: value });
+    persistExplicitPref("showMinimap", String(value));
+  },
   setHoverTipDelayMs: (ms) => {
     const clamped = clampHoverTipDelayMs(ms);
     set({ hoverTipDelayMs: clamped });
@@ -585,6 +678,9 @@ useUiStore.subscribe((state, previous) => {
   if (state.lightingMood !== previous.lightingMood) applyLightingMood(state.lightingMood);
   if (state.reduceMotionOverride !== previous.reduceMotionOverride) {
     applyMotionPreference(motionPreferenceOf(state.reduceMotionOverride));
+  }
+  if (state.graphicsQuality !== previous.graphicsQuality) {
+    applyGraphicsQuality(state.graphicsQuality);
   }
 });
 

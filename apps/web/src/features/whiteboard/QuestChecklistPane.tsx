@@ -86,7 +86,7 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
                   ) : (
                     <ul className="flex flex-col gap-2">
                       {lane.map((task) => (
-                        <QuestTaskCard key={task.taskId} task={task} podSeats={podSeats} defaultSeatId={pod.coordinatorSeatId} />
+                        <QuestTaskCard key={task.taskId} task={task} podSeats={podSeats} />
                       ))}
                     </ul>
                   )}

@@ -130,6 +130,8 @@ export interface RigAnimatorOptions {
   seed?: string;
   /** Idle gestures on/off (calibration harness renders without them). */
   idleGestures?: boolean;
+  /** Keep a compact arm silhouette at mini-subagent scale. */
+  compactArms?: boolean;
 }
 
 /** Live pose readout for tests and the calibration harness. */
@@ -363,6 +365,7 @@ export class RigAnimator {
   private readonly gestures: IdleGestureScheduler;
   private readonly expressions: ExpressionStateMachine;
   private readonly gesturesEnabled: boolean;
+  private readonly compactArms: boolean;
   /** Approval raise target (rad): the open-palm art's calibrated `raiseDeg`, else `RAISE_NEAR_DEG`. */
   private readonly raiseNear: number;
   private readonly hasTail: boolean;
@@ -406,6 +409,7 @@ export class RigAnimator {
     this.gestures = new IdleGestureScheduler(`${seed}:gestures`, this.personality);
     this.expressions = new ExpressionStateMachine(`${seed}:eyes`);
     this.gesturesEnabled = options.idleGestures ?? true;
+    this.compactArms = options.compactArms ?? false;
     this.raiseNear = (spec.armVariants.openArmNear?.raiseDeg ?? RAISE_NEAR_DEG) * DEG;
     this.hair = new SecondOrderSpring(kin.springs.hair.freqHz, kin.springs.hair.zeta);
     // Heavier tails (GPT's dragon tail) answer with a lower, smoother spring frequency.
@@ -601,6 +605,7 @@ export class RigAnimator {
   /** Posed affine of a part in the current view (tests / harness; `null` when absent). */
   partPose(name: string): {
     posed: Affine2D;
+    ownRotation: number;
     spec: RigPartSpec;
     deformer: PartDeformer | null;
     mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
@@ -612,6 +617,7 @@ export class RigAnimator {
     return part
       ? {
           posed: part.posed,
+          ownRotation: part.ownRot,
           spec: part.spec,
           deformer: part.usingOpen ? null : part.deformer,
           mesh: part.mesh,
@@ -1055,10 +1061,10 @@ export class RigAnimator {
     const still = 1 - walkW;
     const g = this.gestures;
     const glanceE = g.weight("glance");
-    const stretchE = g.weight("stretch");
+    const stretchE = g.weight("stretch") * (1 - seatW);
     const shiftE = g.weight("weightShift") * (1 - seatW);
     const flickE = g.weight("tailFlick");
-    const yawnE = g.weight("yawn");
+    const yawnE = g.weight("yawn") * (1 - seatW);
     const wingStretchE = g.weight("wingStretch");
     const nodP = g.active === "nod" ? g.progress : -1;
     const side = g.side;
@@ -1290,7 +1296,8 @@ export class RigAnimator {
     let maxX = -Infinity;
     let maxY = -Infinity;
     // Raised-hand drive: the near hand opens past `OPEN_PALM_SWAP`; a prop it holds fades out just before.
-    const openDrive = Math.max(raiseW, celebrateW, stretchE);
+    const gestureArmWeight = Math.max(raiseW, celebrateW, stretchE, yawnE);
+    const openDrive = this.compactArms ? 0 : Math.max(raiseW, celebrateW, stretchE);
     const heldPropFade = 1 - smoothstep(OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP, openDrive);
     for (const part of parts) {
       const { name } = part;
@@ -1329,9 +1336,23 @@ export class RigAnimator {
         m.translate(p.offset.x + sitShift, p.offset.y + leg.liftY).rotate(own).scale(1, leg.sy * sitSy);
         drive.bend = kneeSeat + kneeCrouch + 16 * DEG * (name === "legFar" ? swingFar : swingNear) * walkW;
       } else if (name === "armFar" || name === "armNear") {
-        own = name === "armFar" ? farArmRot : nearArmRot;
+        const far = name === "armFar";
+        const swing = far ? farArmRot : nearArmRot;
+        const elbow = far ? farElbow : nearElbow;
+        // The cutout's hand already points forward. Add a relaxed downward rotation when idle
+        // and keep working hands close to the torso, especially in the back and miniature views.
+        if (this.compactArms) {
+          own = (isBack ? 32 : 24) * DEG + clamp(swing, -8 * DEG, 8 * DEG);
+          drive.bend = clamp(elbow, -8 * DEG, 8 * DEG);
+        } else {
+          const rest = swing + 20 * DEG * still * (1 - workW) * (1 - visitW);
+          const seated = clamp(rest, -28 * DEG, 26 * DEG);
+          const tucked = 30 * DEG + clamp(swing * 0.22, -12 * DEG, 12 * DEG);
+          const restrained = isBack ? tucked : mix(rest, seated, seatW);
+          own = mix(restrained, swing, gestureArmWeight);
+          drive.bend = mix(clamp(elbow, -14 * DEG, 14 * DEG), elbow, gestureArmWeight);
+        }
         m.translate(p.offset.x, p.offset.y).rotate(own);
-        drive.bend = name === "armFar" ? farElbow : nearElbow;
       } else if (name === "tail") {
         own = tailWag;
         m.translate(p.offset.x, p.offset.y).rotate(own);

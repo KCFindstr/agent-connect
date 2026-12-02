@@ -4,12 +4,12 @@
  */
 import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import type { KeyboardEvent, PointerEvent, ReactElement, RefObject } from "react";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 import type { CampusCanvasHandle } from "../../campus";
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { findRuntime, useGuildStore, useLiveSeats, useUiStore } from "../../stores";
+import { findRuntime, liveSessionContextFor, quotaForSeat, useGuildStore, useLiveSeats, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildPanel, GuildTooltip, cssVars, cx } from "../../ui";
 
 const DRAG_THRESHOLD_PX = 6;
@@ -19,11 +19,35 @@ const CHILD_SIZE = 28;
 interface PartyMemberProps {
   seat: SeatInstance;
   runtime: SeatRuntimeSnapshot | null;
+  allSeats: readonly SeatInstance[];
   canvasRef: RefObject<CampusCanvasHandle | null>;
 }
 
-function PartyMember({ seat, runtime, canvasRef }: PartyMemberProps): ReactElement {
-  const { t } = useI18n();
+function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): ReactElement {
+  const { locale, t } = useI18n();
+  const ledgers = useGuildStore((state) => state.ledgers);
+  const context = liveSessionContextFor(ledgers, seat.seatId, runtime);
+  const quotaMatch = quotaForSeat(ledgers, seat, allSeats);
+  const quota = quotaMatch.kind === "matched" ? quotaMatch.record : null;
+  const percent = useMemo(() => new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 6 }), [locale]);
+  const contextUsage = (ratio: number | undefined, fromParent = false): { ratio: number | null; label: string } =>
+    ratio === undefined || !Number.isFinite(ratio)
+      ? { ratio: null, label: t("hud.party.usage.unreported") }
+      : { ratio, label: t(fromParent ? "hud.party.usage.parentContext" : "hud.party.usage.context", { percent: percent.format(ratio) }) };
+  let usage = contextUsage(context?.fillRatio);
+  if (quota?.utilization != null && Number.isFinite(quota.utilization)) {
+    const bucket = quota.limitBucket;
+    const bucketWindow = /^(\d+)(h|d)$/.exec(bucket);
+    const localizedBucket = bucket === "five_hour" || bucket.endsWith(":five_hour")
+      ? t("hud.party.usage.hours", { count: 5 })
+      : bucketWindow
+        ? t(bucketWindow[2] === "h" ? "hud.party.usage.hours" : "hud.party.usage.days", { count: Number(bucketWindow[1]) })
+        : bucket;
+    usage = {
+      ratio: quota.utilization,
+      label: t("hud.party.usage.quota", { percent: percent.format(quota.utilization), bucket: localizedBucket }),
+    };
+  }
   const { isDesktop } = useViewport();
   const openInspector = useUiStore((state) => state.openInspector);
   const inspectorWidth = useUiStore((state) => state.inspectorWidthPx);
@@ -124,10 +148,10 @@ function PartyMember({ seat, runtime, canvasRef }: PartyMemberProps): ReactEleme
   const children = runtime?.subagents ?? [];
   return (
     <li className="flex items-end gap-0.5">
-      <GuildTooltip content={t("hud.party.drag", { name: seat.displayName })} side="top">
+      <GuildTooltip content={t("hud.party.drag", { name: seat.displayName }) + " · " + usage.label} side="top">
         <button
           type="button"
-          aria-label={t("campus.overlay.inspect", { name: seat.displayName })}
+          aria-label={t("campus.overlay.inspect", { name: seat.displayName }) + " · " + usage.label}
           aria-pressed={selectedSeatId === seat.seatId && selectedChildId === null}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -145,29 +169,40 @@ function PartyMember({ seat, runtime, canvasRef }: PartyMemberProps): ReactEleme
             roleMonogram={seat.roleMonogram}
             animationState={animation}
             size={LEAD_SIZE}
+            utilization={usage}
           />
         </button>
       </GuildTooltip>
-      {children.map((child) => (
-        <GuildTooltip key={child.childId} content={t("campus.overlay.subagent", { nickname: child.nickname, role: child.roleLabel })} side="top">
-          <button
-            type="button"
-            aria-label={t("campus.overlay.inspect", { name: child.nickname })}
-            aria-pressed={selectedChildId === child.childId}
-            onClick={() => inspect(child.childId)}
-            className="rounded-full transition-transform hover:-translate-y-0.5"
-          >
-            <CharacterPortraitFrame
-              family={seat.canonicalModelFamily}
-              name={child.nickname}
-              seatRole="worker"
-              animationState={child.pendingApprovalCount > 0 ? "awaiting_approval" : null}
-              size={CHILD_SIZE}
-              showCrown={false}
-            />
-          </button>
-        </GuildTooltip>
-      ))}
+      {children.map((child) => {
+        const childContext = child.nativeThreadId && runtime
+          ? liveSessionContextFor(ledgers, seat.seatId, {
+              ...runtime,
+              fence: { ...runtime.fence, harnessSessionId: child.nativeThreadId },
+            })
+          : null;
+        const childUsage = childContext ? contextUsage(childContext.fillRatio) : contextUsage(context?.fillRatio, true);
+        return (
+          <GuildTooltip key={child.childId} content={t("campus.overlay.subagent", { nickname: child.nickname, role: child.roleLabel }) + " · " + childUsage.label} side="top">
+            <button
+              type="button"
+              aria-label={t("campus.overlay.inspect", { name: child.nickname }) + " · " + childUsage.label}
+              aria-pressed={selectedChildId === child.childId}
+              onClick={() => inspect(child.childId)}
+              className="rounded-full transition-transform hover:-translate-y-0.5"
+            >
+              <CharacterPortraitFrame
+                family={seat.canonicalModelFamily}
+                name={child.nickname}
+                seatRole="worker"
+                animationState={child.pendingApprovalCount > 0 ? "awaiting_approval" : null}
+                size={CHILD_SIZE}
+                utilization={childUsage}
+                showCrown={false}
+              />
+            </button>
+          </GuildTooltip>
+        );
+      })}
     </li>
   );
 }
@@ -189,7 +224,7 @@ export function PartyStrip({ canvasRef }: { canvasRef: RefObject<CampusCanvasHan
     >
       <ul aria-label={t("hud.party")} className="pcr-no-scrollbar flex items-end gap-2.5 overflow-x-auto px-4 pt-3 pb-2">
         {seats.map((seat) => (
-          <PartyMember key={seat.seatId} seat={seat} runtime={findRuntime(snapshot, seat.seatId)} canvasRef={canvasRef} />
+          <PartyMember key={seat.seatId} seat={seat} runtime={findRuntime(snapshot, seat.seatId)} allSeats={seats} canvasRef={canvasRef} />
         ))}
       </ul>
     </GuildPanel>

@@ -106,7 +106,7 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }
       aria-label={t("campus.projectTag.open", { name: item.name })}
       aria-describedby={descriptionId}
       className={cx(
-        "group pointer-events-auto flex w-[min(276px,var(--overlay-max-w,276px))] -translate-x-1/2 flex-col overflow-hidden rounded-2xl",
+        "pcr-project-tag-card group pointer-events-auto flex w-[min(276px,var(--overlay-max-w,276px))] -translate-x-1/2 flex-col overflow-hidden rounded-2xl",
         "border-2 border-gold-deep bg-parchment-elevated text-left text-ink shadow-lg",
         "transition-[border-color,box-shadow] hover:border-oak hover:shadow-xl focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky",
       )}

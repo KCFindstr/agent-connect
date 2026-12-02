@@ -86,8 +86,8 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.chat.archivist.1": "PCR 配色研究笔记已归档上架。我先打个盹，有事 @提及 我就会醒来。💤",
   "demo.chat.testRunner.1": "准备就绪。运行完整工作区命令需要你的批准（会写入日志并清理临时文件）。",
   "demo.chat.exploreScout.1": "已梳理 14 条远程伴侣路由；其中 3 条会修改状态，需要 CSRF 与来源校验。",
-  "demo.chat.podCore.sys1": "幕僚长（Claude）正在统筹 Phase C · 第一波次。",
-  "demo.chat.podCore.author": "Claude · 幕僚长",
+  "demo.chat.podCore.sys1": "项目总管（Claude）正在统筹当前迭代任务。",
+  "demo.chat.podCore.author": "Claude · 项目总管",
   "demo.chat.podCore.1": "分工：**Gemini** → HUD，**GPT** → 验证，我 → 审批。评审完成后由整合者统一合并。",
   "demo.chat.podArt.sys1": "混合隔离：每位伙伴在独立工作树中作业，并以产物形式共享成果。",
 
@@ -193,7 +193,7 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.reply.mentionNeedsMe": "{name} 找我？",
   "demo.reply.mentionDone": "收到，我这边已经处理好了！",
   "demo.reply.planning": "规划中…",
-  "demo.reply.chiefAuthor": "{name} · 幕僚长",
+  "demo.reply.chiefAuthor": "{name} · 项目总管",
   "demo.reply.chiefPlan":
     "目标已收到：「{quoted}」\n\n1. 拆分为公会任务并贴到白板\n2. 按家族分派给空闲伙伴\n3. 由项目整合者统一合并",
 };

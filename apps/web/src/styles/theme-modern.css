@@ -2584,13 +2584,13 @@
     box-shadow: var(--m3-elev-3);
   }
   /* Quick Prompt expanded: extra-large frosted composer sheet */
-  :root[data-guild-theme="modern"] .pcr-panel.pcr-panel--glass.pointer-events-auto:has(> .pcr-panel-body .pcr-select-wrap):has(textarea) {
+  :root[data-guild-theme="modern"] .pcr-panel.pcr-panel--glass.pcr-quick-prompt {
     --panel-radius: 28px;
     border-color: var(--m3-outline-variant);
     background: color-mix(in srgb, var(--m3-surface-container-low) 94%, transparent);
     box-shadow: var(--m3-elev-3);
   }
-  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-panel.pcr-panel--glass.pointer-events-auto:has(> .pcr-panel-body .pcr-select-wrap):has(textarea) {
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-panel.pcr-panel--glass.pcr-quick-prompt {
     background: color-mix(in srgb, var(--m3-surface-container) 95%, transparent);
   }
 

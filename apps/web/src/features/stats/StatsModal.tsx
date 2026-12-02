@@ -71,7 +71,6 @@ export function StatsModal(): ReactElement {
       }
       bodyClassName="flex flex-col gap-3"
     >
-      <p className="text-[12px] text-ink-muted">{t(`stats.ledgerNote.${tab}`)}</p>
       {hasLedgers ? (
         <>
           <GuildTabPanel idBase={idBase} tabId="quotas" active={tab === "quotas"}>

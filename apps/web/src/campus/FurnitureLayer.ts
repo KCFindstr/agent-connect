@@ -25,7 +25,7 @@ import {
   type GlowHue,
   type SpritePlane,
 } from "./spritePlanes";
-import type { CampusHitResult, FurnitureItemSpec, FurnitureLayerSpec, FurnitureManifest, GridPoint, Vec3 } from "./types";
+import type { CampusHitResult, FurnitureItemSpec, FurnitureLayerSpec, FurnitureManifest, GridBounds, GridPoint, Vec3 } from "./types";
 import {
   CUTOUT_ALPHA_TEST,
   disposeObject3D,
@@ -77,6 +77,7 @@ interface PlacedFurniture {
   gz: number;
   rot: number;
   cells: GridCoord[];
+  bounds: GridBounds;
   seat: SeatPlacement | null;
   signature: string;
   /** Sprite quads (world pass). */
@@ -244,7 +245,7 @@ export class FurnitureLayer {
       if (opaqueOnly && !hit.object.visible) continue;
       const owner = this.pickOwners.get(hit.object);
       const entry = owner ? this.placed.get(owner.key) : undefined;
-      if (!owner || !entry || this.isMoving(entry)) continue;
+      if (!owner || !entry || !entry.group.visible || this.isMoving(entry)) continue;
       if (opaqueOnly && entry.opacity < 0.999) continue;
       if (hit.uv && this.deps.loader.alphaAt(owner.file, hit.uv.x, hit.uv.y) < minAlpha) continue;
       return { hit: this.resultOf(entry), distance: hit.distance };
@@ -266,6 +267,7 @@ export class FurnitureLayer {
   /** True when the canvas-local rect overlaps any station sprite's projected silhouette core. */
   intersectsScreenRect(x0: number, y0: number, x1: number, y1: number, project: (x: number, y: number, z: number) => ScreenPoint): boolean {
     for (const entry of this.placed.values()) {
+      if (!entry.group.visible) continue;
       for (const sprite of entry.sprites) {
         const a = project(sprite.topLeft.x, sprite.topLeft.y, sprite.topLeft.z);
         const b = project(sprite.bottomRight.x, sprite.bottomRight.y, sprite.bottomRight.z);
@@ -280,6 +282,23 @@ export class FurnitureLayer {
       }
     }
     return false;
+  }
+
+  /** Hide off-screen furniture sprites & decals outside `visibleBounds` (padded for tall art). */
+  cullToBounds(visibleBounds: GridBounds): { visible: number; total: number } {
+    let visible = 0;
+    for (const entry of this.placed.values()) {
+      const b = entry.bounds;
+      const onScreen =
+        b.maxGx >= visibleBounds.minGx &&
+        b.minGx <= visibleBounds.maxGx &&
+        b.maxGz >= visibleBounds.minGz &&
+        b.minGz <= visibleBounds.maxGz;
+      entry.group.visible = onScreen;
+      entry.decals.visible = onScreen;
+      if (onScreen) visible += 1;
+    }
+    return { visible, total: this.placed.size };
   }
 
   update(dt: number): void {
@@ -331,9 +350,11 @@ export class FurnitureLayer {
       group.add(quad.root);
       sprites.push({ quad, plane: { ...plane, ground: resolvedGround }, topLeft: tl, bottomRight: br });
     });
+    const footprintBounds = boundsOfCells(layout.cells) ?? { minGx: desc.gx, maxGx: desc.gx + 1, minGz: desc.gz, maxGz: desc.gz + 1 };
     const entry: PlacedFurniture = {
       ...desc,
       cells: layout.cells,
+      bounds: footprintBounds,
       seat: layout.seat,
       group,
       decals,

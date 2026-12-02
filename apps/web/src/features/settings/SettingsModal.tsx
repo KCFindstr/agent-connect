@@ -34,7 +34,6 @@ export function SettingsModal(): ReactElement {
       size="xl"
       fixedHeight
       title={t("settings.title")}
-      subtitle={t("settings.subtitle")}
       emblem={<GuildAssetIcon name="shield" size={30} />}
       tone="sky"
       subHeader={

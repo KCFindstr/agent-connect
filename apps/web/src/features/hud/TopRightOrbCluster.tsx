@@ -63,6 +63,7 @@ export function TopRightOrbCluster({
   const { locale, t } = useI18n();
   const projectShowcaseOpen = useUiStore((state) => state.projectShowcaseOpen);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
+  const showMinimap = useUiStore((state) => state.showMinimap);
   const minimapOpen = useUiStore((state) => state.minimapOpen);
   const zenMode = useUiStore((state) => state.zenMode);
   const ui = useUiStore.getState;
@@ -108,7 +109,7 @@ export function TopRightOrbCluster({
         <HudOrbButton label={t("hud.roster")} icon={Users} onClick={() => ui().setRosterOpen(true)} />
       </div>
       <div role="group" aria-label={hudText(locale, "hud.rail.canvas")} className="pcr-hud-rail-group pointer-events-auto">
-        <HudOrbButton label={t("hud.minimap")} icon={MapIcon} pressed={minimapOpen} onClick={() => ui().toggleMinimap()} />
+        {showMinimap ? <HudOrbButton label={t("hud.minimap")} icon={MapIcon} pressed={minimapOpen} onClick={() => ui().toggleMinimap()} /> : null}
         <HudOrbButton
           label={zenMode ? hudText(locale, "hud.zen.exit") : hudText(locale, "hud.zen.enter")}
           icon={zenMode ? Eye : EyeOff}

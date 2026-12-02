@@ -74,7 +74,7 @@ export function ProjectBudgetsSection({ pod, metrics }: { pod: ProjectPod; metri
   };
 
   return (
-    <ShowcaseSection title={t("showcase.budgets.title")} icon={<Gauge size={16} />} description={t("showcase.budgets.description")}>
+    <ShowcaseSection title={t("showcase.budgets.title")} icon={<Gauge size={16} />}>
       <form className="flex flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void save())}>
         <fieldset disabled={!editable || busy} className="flex min-w-0 flex-col gap-3">
           {CAP_FIELDS.map((field) => {

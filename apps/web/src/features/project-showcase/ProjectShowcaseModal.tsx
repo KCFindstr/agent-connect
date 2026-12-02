@@ -124,7 +124,6 @@ export default function ProjectShowcaseModal({ navigator }: ProjectShowcaseModal
       onClose={closeProjectShowcase}
       size="xl"
       title={t("hud.projects")}
-      subtitle={t("showcase.subtitle")}
       emblem={<GuildAssetIcon name="shield" size={30} />}
       bodyClassName="flex flex-col gap-4"
     >

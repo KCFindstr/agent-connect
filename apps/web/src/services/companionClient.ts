@@ -110,6 +110,8 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   projectEdit: true,
   // The host repository folder is desktop authority only (P1-13).
   projectRepoPathEdit: false,
+  workspaceTrust: false,
+  artifactPreview: false,
   runtimeDetail: "summary",
 });
 
@@ -640,6 +642,7 @@ export function createCompanionClient(): DaemonClient {
     setPodAllowMultipleSeats: (projectId, allow) =>
       updateProject({ projectId, allowMultipleSeatsPerFamily: allow }).then(() => undefined),
     updateProject,
+    setProjectTrust: () => unsupported(TRANSPORT, "Workspace trust"),
     getWhiteboardSnapshot: (projectId) => send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot),
     postWhiteboardMessage: ({ projectId, ...body }) =>
       send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPost),

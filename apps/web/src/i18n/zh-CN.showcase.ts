@@ -59,7 +59,7 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
 
   // ── 快捷操作与小队整合官 ─────────────────────────────────────
   "showcase.actions.title": "快捷操作",
-  "showcase.actions.projectTalkHint": "向幕僚长下达简报",
+  "showcase.actions.projectTalkHint": "向项目总管下达目标",
   "showcase.queue.count": "{count} 个待合并",
   "showcase.queue.conflicts": "{count} 个冲突",
   "showcase.queue.conflictOne": "1 个冲突",
@@ -81,4 +81,14 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "build.facingName.1": "西南",
   "build.facingName.2": "西北",
   "build.facingName.3": "东北",
+
+  // ── 工作区信任与本地路径补全 ─────────────────────────────────
+  "workspace.trust.button": "信任工作区",
+  "workspace.trust.revoke": "取消信任",
+  "workspace.trust.trustedToast": "已信任该工作区",
+  "workspace.trust.untrustedToast": "已取消该工作区信任",
+  "workspace.trust.needsRepo": "请先填写仓库文件夹",
+  "workspace.trust.unavailable": "工作区信任仅可在桌面端修改。",
+  "workspace.path.suggestions": "本地路径建议",
+  "projectSetup.trustNow": "同时信任此工作区",
 };

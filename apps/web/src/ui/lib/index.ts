@@ -31,16 +31,20 @@ export { REWARD_SNACK_VISUALS } from "./rewardMeta";
 export type { RewardSnackVisual } from "./rewardMeta";
 
 export {
+  DEFAULT_GRAPHICS_QUALITY,
   DEFAULT_GUILD_THEME,
+  GRAPHICS_QUALITIES,
   GUILD_THEMES,
   LIGHTING_MOODS,
+  applyGraphicsQuality,
   applyGuildTheme,
   applyLightingMood,
   applyMotionPreference,
+  isGraphicsQuality,
   isGuildTheme,
   packIdForTheme,
 } from "./theme";
-export type { GuildTheme, LightingMood, MotionPreference, ThemePackId } from "./theme";
+export type { GraphicsQuality, GuildTheme, LightingMood, MotionPreference, ThemePackId } from "./theme";
 
 export { useImageFallback } from "./useImageFallback";
 export type { ImageFallbackState } from "./useImageFallback";
