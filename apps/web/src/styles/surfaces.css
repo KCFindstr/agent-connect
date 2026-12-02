@@ -94,10 +94,18 @@
 
   /* Smooth horizontal oak bar without fixed-64px seams (vertical plank seams live on the grid cells). */
   .pcr-wood-bar {
-    background: var(--pcr-wood-grain-horizontal);
+    background:
+      repeating-linear-gradient(
+        180deg,
+        rgb(255 236 200 / 0.06) 0 1px,
+        transparent 1px 5px,
+        rgb(74 53 40 / 0.08) 5px 6px,
+        transparent 6px 11px
+      ),
+      linear-gradient(180deg, #835635 0%, #754b2d 58%, #5e3b22 100%);
     color: var(--color-parchment-elevated);
     border-color: var(--color-gold-deep);
-    text-shadow: 0 1px 0 rgb(74 53 40 / 0.7);
+    text-shadow: 0 1px 0 rgb(44 26 14 / 0.85);
   }
 
   .pcr-panel-header {
@@ -134,6 +142,129 @@
     position: relative;
     z-index: 1;
     min-height: 0;
+  }
+
+  /* ── Campus Minimap: theme-adaptive palette tokens (repaints instantly on theme / mood switch) ──
+   * Sunlit Fantasy default: warm parchment floor, chestnut-oak rim, brass reticle with oak corner ticks.
+   * Graphical contrast: oak rim vs floor ~4.5:1, brass frame vs floor ~3.4:1 (>= 3:1 for UI graphics). */
+  .pcr-panel.pcr-minimap {
+    --minimap-well: rgb(255 249 238 / 0.55);
+    --minimap-well-ring: rgb(166 114 40 / 0.22);
+    --minimap-floor: color-mix(in srgb, var(--color-vellum) 88%, var(--color-parchment-elevated));
+    --minimap-floor-edge: var(--color-oak);
+    --minimap-grid: #7c562f;
+    --minimap-object-stroke: var(--color-parchment-elevated);
+    --minimap-reticle: #855312;
+    --minimap-reticle-fill: rgb(245 166 35 / 0.1);
+    --minimap-reticle-tick: var(--color-oak-deep);
+    --minimap-reticle-glow: rgb(245 166 35 / 0.55);
+    --minimap-label: var(--color-ink-muted);
+    box-shadow:
+      0 0 0 1px rgb(166 114 40 / 0.3),
+      inset 0 1px 0 rgb(255 255 255 / 0.85),
+      0 3px 0 rgb(166 114 40 / 0.24),
+      0 16px 30px -14px var(--pcr-panel-shadow);
+  }
+  .pcr-minimap-svg {
+    border-radius: calc(var(--panel-radius) - 7px);
+    background: var(--minimap-well);
+    box-shadow: inset 0 0 0 1px var(--minimap-well-ring);
+  }
+  .pcr-minimap-floor {
+    fill: var(--minimap-floor);
+    stroke: var(--minimap-floor-edge);
+  }
+  .pcr-minimap-grid {
+    stroke: var(--minimap-grid);
+    stroke-width: 0.55;
+    pointer-events: none;
+  }
+  .pcr-minimap-object {
+    stroke: var(--minimap-object-stroke);
+    stroke-opacity: 0.6;
+  }
+  .pcr-minimap-reticle {
+    filter: drop-shadow(0 0 2.5px var(--minimap-reticle-glow));
+    pointer-events: none;
+  }
+  .pcr-minimap-reticle-frame {
+    fill: var(--minimap-reticle-fill);
+    stroke: var(--minimap-reticle);
+  }
+  .pcr-minimap-reticle-ticks {
+    stroke: var(--minimap-reticle-tick);
+  }
+  .pcr-minimap-label {
+    position: absolute;
+    top: 8px;
+    left: 11px;
+    z-index: 2;
+    color: var(--minimap-label);
+    font-family: var(--font-display);
+    font-size: 9.5px;
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    pointer-events: none;
+  }
+  .pcr-minimap-close {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    z-index: 2;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--color-gold) 70%, transparent);
+    background: color-mix(in srgb, var(--color-parchment-elevated) 92%, transparent);
+    color: var(--color-ink-soft);
+    cursor: pointer;
+    opacity: 0;
+    transform: scale(0.88);
+    transition:
+      opacity 140ms ease,
+      transform 160ms var(--ease-pcr-out),
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease;
+  }
+  .pcr-minimap:hover .pcr-minimap-close,
+  .pcr-minimap:focus-within .pcr-minimap-close {
+    opacity: 1;
+    transform: none;
+  }
+  .pcr-minimap-close:hover {
+    border-color: var(--color-gold-deep);
+    background: color-mix(in srgb, var(--color-amber-hi) 26%, var(--color-parchment-elevated));
+    color: var(--color-ink);
+  }
+  .pcr-minimap-close:focus-visible,
+  .pcr-minimap-close:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+  @media (hover: none) {
+    .pcr-minimap-close {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  /* ── Pocket Companion seat cards ─────────────────────────────── */
+  .pcr-pocket-seat-card {
+    position: relative;
+    border-radius: 1rem;
+    border: 2px solid color-mix(in srgb, var(--color-gold) 50%, transparent);
+    background:
+      radial-gradient(120% 70% at 0% 0%, rgb(255 255 255 / 0.55) 0%, transparent 50%),
+      var(--color-parchment-elevated);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.8),
+      0 2px 0 rgb(166 114 40 / 0.14);
   }
 
   /* ── Corner flourishes ──────────────────────────────────────── */

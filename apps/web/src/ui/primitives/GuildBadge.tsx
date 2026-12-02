@@ -170,7 +170,7 @@ export function PodShapeGlyph({
   className,
 }: PodShapeGlyphProps): ReactElement {
   return (
-    <span className={cx("inline-flex min-w-0 items-center gap-1.5", className)}>
+    <span className={cx("inline-flex max-w-full min-w-0 items-center gap-1.5", className)}>
       <ShapeGlyph
         shape={parseShapeGlyph(pod.shapeGlyph) ?? "circle"}
         size={size}
@@ -178,7 +178,7 @@ export function PodShapeGlyph({
         monogram={monogramOf(pod.name)}
         title={showName ? undefined : pod.name}
       />
-      {showName ? <span className="pcr-pod-name pcr-display truncate py-[1px] text-[13px] leading-[1.25]">{pod.name}</span> : null}
+      {showName ? <span className="pcr-pod-name pcr-display truncate text-[13px] leading-[1.2]">{pod.name}</span> : null}
     </span>
   );
 }

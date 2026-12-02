@@ -199,7 +199,7 @@ function QuestionField({
                   onClick={() => onToggle(option.id)}
                   onKeyDown={onRadioKeyDown(index)}
                   className={cx(
-                    "flex items-start gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/50",
+                    "flex items-start gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pcr-focus-ring)]",
                     checked ? "border-sky bg-sky/10" : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
                   )}
                 >
@@ -236,7 +236,7 @@ function QuestionField({
                 }}
                 className={cx(
                   "flex items-center gap-2 rounded-xl border-2 px-2.5 py-1.5 transition-colors",
-                  "focus-within:border-sky focus-within:ring-[3px] focus-within:ring-sky/45",
+                  "focus-within:border-[var(--pcr-focus-ring)] focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--pcr-focus-ring)]",
                   !disabled && "cursor-pointer",
                   freeformEnabled
                     ? "border-sky bg-sky/10"
@@ -253,7 +253,7 @@ function QuestionField({
                     handleToggleFreeform(event.detail !== 0);
                   }}
                   className={cx(
-                    "grid size-4 flex-none place-items-center rounded-md border-2 border-sky-deep focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/70",
+                    "grid size-4 flex-none place-items-center rounded-md border-2 border-sky-deep focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pcr-focus-ring)]",
                     freeformEnabled && "bg-sky text-white",
                   )}
                 >
@@ -291,7 +291,7 @@ function QuestionField({
                 onClick={(event) => handleToggleFreeform(event.detail !== 0)}
                 onKeyDown={onRadioKeyDown(question.options.length)}
                 className={cx(
-                  "flex items-center gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky/50",
+                  "flex items-center gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pcr-focus-ring)]",
                   freeformEnabled ? "border-sky bg-sky/10" : "border-gold/40 bg-parchment-elevated hover:bg-vellum",
                 )}
               >

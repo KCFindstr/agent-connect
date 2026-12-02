@@ -6,6 +6,13 @@
  *   --tone-on                        : label colour drawn on the tone
  *   --tone-outline                   : cel outline behind --tone-on text
  */
+@layer base {
+  :root {
+    /* High-contrast sapphire focus ring for Sunlit Fantasy (>= 4.2:1 on every parchment/vellum mood). */
+    --pcr-focus-ring: #125eb0;
+  }
+}
+
 @layer components {
   .pcr-tone-gold {
     --tone-hi: var(--color-amber-hi);
@@ -14,33 +21,35 @@
     --tone-on: #fffdf5;
     --tone-outline: #8f5205;
   }
+  /* Sunlit Fantasy jewel tones tuned for WCAG AA (>= 4.5:1) contrast under white labels;
+   * Modern Studio and Cyberpunk define their own scoped `.pcr-tone-*` overrides. */
   .pcr-tone-sky {
-    --tone-hi: var(--color-sky-hi);
-    --tone: var(--color-sky);
-    --tone-deep: var(--color-sky-deep);
+    --tone-hi: #1467bd;
+    --tone: #0f57a8;
+    --tone-deep: #0b468c;
     --tone-on: #ffffff;
-    --tone-outline: #1d5c96;
+    --tone-outline: #083063;
   }
   .pcr-tone-rose {
-    --tone-hi: var(--color-rose-hi);
-    --tone: var(--color-rose);
-    --tone-deep: var(--color-rose-deep);
+    --tone-hi: #b51d52;
+    --tone: #9e1545;
+    --tone-deep: #850f38;
     --tone-on: #ffffff;
-    --tone-outline: #962f56;
+    --tone-outline: #5e0826;
   }
   .pcr-tone-mint {
-    --tone-hi: var(--color-mint-hi);
-    --tone: var(--color-mint);
-    --tone-deep: var(--color-mint-deep);
+    --tone-hi: #14784c;
+    --tone: #0f643e;
+    --tone-deep: #0a4f30;
     --tone-on: #ffffff;
-    --tone-outline: #1a6a45;
+    --tone-outline: #063822;
   }
   .pcr-tone-lavender {
-    --tone-hi: var(--color-lavender-hi);
-    --tone: var(--color-lavender);
-    --tone-deep: var(--color-lavender-deep);
+    --tone-hi: #5e44cc;
+    --tone: #4e35ba;
+    --tone-deep: #3e27a0;
     --tone-on: #ffffff;
-    --tone-outline: #45339c;
+    --tone-outline: #2b1875;
   }
   .pcr-tone-wood {
     --tone-hi: var(--color-oak-light);

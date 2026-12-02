@@ -27,7 +27,7 @@ export function MentionSuggestions({ listId, items, activeIndex, onHover, onPick
       <div className="pcr-panel-body border-b-2 border-gold/40 px-3 py-1.5">
         <span className="pcr-display text-[12px] text-ink-soft">{t("composer.mentions.title")}</span>
       </div>
-      <ul id={listId} role="listbox" aria-label={t("composer.mentions.title")} className="pcr-panel-body p-1">
+      <ul id={listId} role="listbox" aria-label={t("composer.mentions.title")} className="pcr-panel-body pcr-scroll max-h-[min(15rem,calc(100dvh-11rem))] overflow-y-auto p-1">
         {items.map((entry, index) => {
           const runtime = findRuntime(snapshot, entry.seat.seatId);
           const asleep = runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";

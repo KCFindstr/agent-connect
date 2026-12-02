@@ -53,6 +53,12 @@
     background: linear-gradient(180deg, rgb(255 255 255 / 0.78), rgb(255 255 255 / 0.08));
     pointer-events: none;
   }
+  .pcr-btn.pcr-tone-sky::before,
+  .pcr-btn.pcr-tone-rose::before,
+  .pcr-btn.pcr-tone-mint::before,
+  .pcr-btn.pcr-tone-lavender::before {
+    background: linear-gradient(180deg, rgb(255 255 255 / 0.2), rgb(255 255 255 / 0.02));
+  }
   .pcr-btn:hover:not(:disabled) {
     --btn-lip-now: calc(var(--btn-lip) + 2px);
     transform: translateY(-2px);
@@ -63,9 +69,10 @@
     transform: translateY(calc(var(--btn-lip) - 1px)) scale(1.03, 0.94);
     filter: brightness(0.98);
   }
-  .pcr-btn:focus-visible {
-    outline: 3px solid var(--color-sky);
-    outline-offset: 3px;
+  .pcr-btn:focus-visible,
+  .pcr-btn:focus-visible:hover {
+    outline: 2.5px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
   }
   .pcr-btn:disabled {
     cursor: not-allowed;
@@ -198,8 +205,9 @@
   .pcr-hud-btn:active:not(:disabled) {
     transform: none;
   }
-  .pcr-hud-btn:focus-visible {
-    outline: 2.5px solid var(--color-sky);
+  .pcr-hud-btn:focus-visible,
+  .pcr-hud-btn:focus-visible:hover {
+    outline: 2.5px solid var(--pcr-focus-ring);
     outline-offset: 2px;
   }
   .pcr-hud-btn[aria-pressed="true"],
@@ -247,6 +255,89 @@
     }
   }
 
+  /* ── HUD toolbar rail: 3 orb clusters (Guild Views · Canvas Controls · System) ──
+   * Each cluster is a self-contained capsule and its own wrap unit. No cluster clips overflow, so
+   * count bubbles and the portaled Language menu stay crisp. Sunlit Fantasy default: warm parchment
+   * capsule with a carved chestnut trim, brass hairline rim, and a golden active glow. */
+  /* Shared top-edge bar height (crest pill + rail clusters). Fantasy's taller crest shield sets 45px;
+   * Modern Studio / Cyberpunk Loft override to 42px in their theme files. */
+  :root {
+    --pcr-hud-bar-h: 45px;
+  }
+  .pcr-hud-rail {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .pcr-hud-rail-group {
+    position: relative;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 2px;
+    min-height: var(--pcr-hud-bar-h);
+    padding: 2px;
+    border-radius: 999px;
+    border: 1px solid var(--color-gold);
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 0.55) 0%, transparent 58%),
+      color-mix(in srgb, var(--color-parchment-elevated) 90%, transparent);
+    backdrop-filter: blur(10px) saturate(1.15);
+    -webkit-backdrop-filter: blur(10px) saturate(1.15);
+    box-shadow:
+      inset 0 0 0 1px rgb(139 94 60 / 0.16),
+      inset 0 1px 0 rgb(255 255 255 / 0.8),
+      0 2px 0 rgb(166 114 40 / 0.22),
+      0 10px 20px -12px var(--pcr-panel-shadow);
+  }
+  .pcr-hud-rail-group .pcr-hud-btn {
+    border-color: transparent;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+  }
+  .pcr-hud-rail-group .pcr-hud-btn:hover:not(:disabled):not([aria-pressed="true"]):not([aria-expanded="true"]) {
+    transform: none;
+    border-color: color-mix(in srgb, var(--color-gold) 65%, transparent);
+    background: color-mix(in srgb, var(--color-amber-hi) 22%, var(--color-parchment-elevated));
+    color: var(--color-ink);
+  }
+  .pcr-hud-rail-group .pcr-hud-btn[aria-pressed="true"],
+  .pcr-hud-rail-group .pcr-hud-btn[aria-expanded="true"] {
+    transform: none;
+    border-color: var(--color-gold-deep);
+    background: radial-gradient(circle at 50% 30%, #fff3cf 0%, var(--color-amber-hi) 80%);
+    color: #3d281a;
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.7),
+      0 0 0 2px rgb(255 208 102 / 0.32),
+      0 0 12px -2px rgb(245 166 35 / 0.6);
+  }
+  .pcr-hud-rail-group .pcr-hud-btn:focus-visible {
+    outline-offset: 1px;
+  }
+  .pcr-hud-rail-group .pcr-hud-btn-badge,
+  .pcr-hud-rail-group .pcr-hud-btn-dot {
+    z-index: 1;
+  }
+  @media (width < 64rem) {
+    :root {
+      --pcr-hud-bar-h: 43px;
+    }
+    .pcr-hud-rail {
+      gap: 4px;
+    }
+  }
+
+  /* Crest pill shares the rail's bar height so the whole top HUD edge reads as one aligned strip. */
+  .pcr-panel.pcr-hud-crest {
+    min-height: var(--pcr-hud-bar-h);
+    justify-content: center;
+  }
+
   /* ── GuildBadge & mode chips ────────────────────────────────── */
   .pcr-badge {
     display: inline-flex;
@@ -290,6 +381,12 @@
     color: color-mix(in srgb, var(--tone-deep) 68%, var(--color-ink));
     text-shadow: none;
   }
+  .pcr-badge--soft.pcr-tone-mint {
+    background: color-mix(in srgb, var(--color-mint) 17%, var(--color-parchment-elevated));
+    border-color: color-mix(in srgb, var(--color-mint-deep) 55%, var(--color-parchment-elevated));
+    color: #1d5c39;
+    text-shadow: none;
+  }
   .pcr-badge--soft.pcr-tone-gold {
     background: color-mix(in srgb, var(--color-amber-hi) 42%, var(--color-parchment-elevated));
     border-color: var(--color-gold);
@@ -317,6 +414,11 @@
     color: #3d281a;
     text-shadow: none;
   }
+  .pcr-badge--outline.pcr-tone-neutral {
+    border-color: #7b5230;
+    color: var(--color-ink);
+    text-shadow: none;
+  }
 
   .pcr-count-bubble {
     display: inline-grid;
@@ -326,14 +428,14 @@
     padding-inline: 4px;
     border-radius: 999px;
     border: 1.5px solid var(--color-parchment-elevated);
-    background: linear-gradient(180deg, var(--color-rose-hi), var(--color-rose) 60%, var(--color-rose-deep));
+    background: linear-gradient(180deg, #b51d52, #9e1545 60%, #860f39);
     color: #ffffff;
     font-family: var(--font-display);
     font-size: 10.5px;
     font-weight: 800;
     line-height: 1;
     font-variant-numeric: tabular-nums;
-    text-shadow: 0 1px 0 #962f56;
+    text-shadow: 0 1px 0 #5e0826;
     box-shadow: 0 1px 0 rgb(74 53 40 / 0.35);
   }
 
@@ -355,6 +457,236 @@
     flex: none;
     margin-left: -4px;
     filter: drop-shadow(0 1px 0 rgb(74 53 40 / 0.35));
+  }
+
+  /* Icon-only gold buttons (Pocket pod-header Projects folder, Whiteboard send): crisp chestnut
+   * glyph on the gold jewel (6.8:1 on #f5a623) instead of washed-out white. Modern / Cyberpunk keep
+   * their own `.pcr-tone-gold` ink via higher-specificity theme scopes. */
+  .pcr-btn--icon.pcr-tone-gold {
+    --tone-on: #3d281a;
+    --tone-outline: rgb(255 240 200 / 0.55);
+  }
+
+  /* Soft-disabled actions (Pocket seat cards): flat, hatched, and clearly off while the label stays
+   * legible (#573d2c on hatched vellum >= 6.1:1 in every Fantasy mood) instead of fading below AA. */
+  .pcr-btn.pcr-btn--soft-disabled:disabled:not([aria-busy="true"]) {
+    color: #573d2c;
+    text-shadow: none;
+    background:
+      repeating-linear-gradient(135deg, rgb(166 114 40 / 0.08) 0 5px, transparent 5px 10px),
+      linear-gradient(180deg, var(--color-parchment-elevated), var(--color-vellum));
+    border-color: color-mix(in srgb, var(--color-gold) 62%, transparent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.7);
+    opacity: 1;
+    filter: none;
+    transform: none;
+  }
+  .pcr-btn.pcr-btn--soft-disabled:disabled:not([aria-busy="true"])::before {
+    display: none;
+  }
+  .pcr-btn.pcr-btn--soft-disabled:disabled:not([aria-busy="true"]) .pcr-btn-icon > svg {
+    filter: none;
+    opacity: 0.8;
+  }
+
+  /* ── Filter chips (Activity Drawer categories) ──────────────── */
+  .pcr-filter-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .pcr-filter-chip {
+    display: inline-flex;
+    flex: 1 1 auto;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding-inline: 10px;
+    border-radius: 999px;
+    border: 1.5px solid color-mix(in srgb, var(--color-gold) 55%, transparent);
+    background: var(--color-parchment-elevated);
+    color: var(--color-ink-soft);
+    font-family: var(--font-display);
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: 0 1px 0 rgb(166 114 40 / 0.18);
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      box-shadow 140ms ease,
+      transform 140ms var(--ease-pcr-out);
+  }
+  .pcr-filter-chip > svg {
+    flex: none;
+    opacity: 0.8;
+  }
+  .pcr-filter-chip:hover:not([aria-pressed="true"]) {
+    border-color: var(--color-gold);
+    background: color-mix(in srgb, var(--color-amber-hi) 18%, var(--color-parchment-elevated));
+    color: var(--color-ink);
+    transform: translateY(-1px);
+  }
+  .pcr-filter-chip[aria-pressed="true"] {
+    border-color: var(--color-gold-deep);
+    background: linear-gradient(
+      180deg,
+      var(--color-amber-hi),
+      color-mix(in srgb, var(--color-amber) 62%, var(--color-amber-hi))
+    );
+    color: #3d281a;
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.6),
+      0 1px 0 rgb(166 114 40 / 0.45),
+      0 0 0 2px rgb(255 208 102 / 0.28);
+  }
+  .pcr-filter-chip[aria-pressed="true"] > svg {
+    opacity: 1;
+  }
+  .pcr-filter-chip:focus-visible,
+  .pcr-filter-chip:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* ── Build catalog thumbnail tiles: tactile jewel tiles with a ring-lit selected state ── */
+  .pcr-catalog-tile {
+    border-radius: 16px;
+    border: 2px solid color-mix(in srgb, var(--color-gold) 50%, transparent);
+    background:
+      radial-gradient(120% 90% at 50% 0%, rgb(255 255 255 / 0.65) 0%, transparent 60%),
+      var(--color-parchment-elevated);
+    box-shadow:
+      inset 0 -2px 0 rgb(166 114 40 / 0.12),
+      0 2px 0 rgb(166 114 40 / 0.18);
+    transition:
+      transform 160ms var(--ease-pcr-out),
+      border-color 140ms ease,
+      box-shadow 160ms ease,
+      background-color 140ms ease;
+  }
+  .pcr-catalog-tile:hover:not(:disabled):not([aria-pressed="true"]) {
+    transform: translateY(-2px);
+    border-color: var(--color-gold);
+    box-shadow:
+      inset 0 -2px 0 rgb(166 114 40 / 0.12),
+      0 3px 0 rgb(166 114 40 / 0.22),
+      0 7px 12px -8px var(--pcr-panel-shadow);
+  }
+  .pcr-catalog-tile[aria-pressed="true"] {
+    transform: translateY(-1px);
+    border-color: var(--color-gold-deep);
+    background:
+      radial-gradient(110% 90% at 50% 0%, rgb(255 255 255 / 0.7) 0%, transparent 60%),
+      color-mix(in srgb, var(--color-amber-hi) 26%, var(--color-parchment-elevated));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.8),
+      0 0 0 3px rgb(255 208 102 / 0.55),
+      0 0 10px -3px rgb(245 166 35 / 0.7);
+  }
+  .pcr-catalog-tile:focus-visible,
+  .pcr-catalog-tile:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* ── Keycap (shortcut hints on HUD pills) ───────────────────── */
+  .pcr-keycap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 18px;
+    padding-inline: 5px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--color-gold) 75%, transparent);
+    border-bottom-width: 2px;
+    background: var(--color-vellum);
+    color: var(--color-ink-soft);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  /* ── Zen restore pill: floating parchment capsule, gold rim, keycap hints ── */
+  .pcr-zen-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 34px;
+    padding-inline: 4px 7px;
+    border-radius: 999px;
+    border: 1.5px solid var(--color-gold);
+    background: color-mix(in srgb, var(--color-parchment-elevated) 94%, transparent);
+    backdrop-filter: blur(12px) saturate(1.2);
+    -webkit-backdrop-filter: blur(12px) saturate(1.2);
+    color: var(--color-ink);
+    font-size: 12.5px;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.75),
+      0 2px 0 rgb(166 114 40 / 0.22),
+      0 10px 22px -12px var(--pcr-panel-shadow);
+    transition:
+      transform 160ms var(--ease-pcr-out),
+      border-color 140ms ease,
+      box-shadow 160ms ease,
+      color 140ms ease;
+  }
+  .pcr-zen-pill-icon {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--color-amber-hi) 38%, var(--color-parchment-elevated));
+    color: #3d281a;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-gold) 65%, transparent);
+  }
+  .pcr-zen-pill-keys {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .pcr-zen-pill:hover {
+    transform: translateY(-1px);
+    border-color: var(--color-gold-deep);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.75),
+      0 0 0 3px rgb(255 208 102 / 0.3),
+      0 12px 24px -12px var(--pcr-panel-shadow);
+  }
+  .pcr-zen-pill:active {
+    transform: none;
+  }
+  .pcr-zen-pill:focus-visible,
+  .pcr-zen-pill:focus-visible:hover {
+    outline: 2.5px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.75),
+      0 0 0 2px #fff8eb,
+      0 0 0 5px var(--pcr-focus-ring),
+      0 12px 24px -12px var(--pcr-panel-shadow);
+  }
+  /* Dual-ring evening focus halo: high-contrast cream outer ring (>= 10.9:1 on #4B3340) + sapphire inner ring. */
+  :root[data-lighting-mood="lantern-evening"] .pcr-zen-pill:focus-visible,
+  :root[data-lighting-mood="lantern-evening"] .pcr-zen-pill:focus-visible:hover {
+    outline: 2.5px solid #fff8eb;
+    outline-offset: 2px;
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.75),
+      0 0 0 2px var(--pcr-focus-ring),
+      0 0 0 5px #fff8eb,
+      0 12px 24px -12px var(--pcr-panel-shadow);
   }
 
   /* ── GuildTabs ──────────────────────────────────────────────── */
@@ -431,8 +763,8 @@
     opacity: 0.45;
   }
   .pcr-tab:focus-visible {
-    outline: 3px solid var(--color-sky);
-    outline-offset: 1px;
+    outline: 2.5px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
   }
 
   .pcr-tabs--ribbon {
@@ -571,8 +903,10 @@
     cursor: not-allowed;
   }
   .pcr-slider:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
     box-shadow:
-      0 0 0 3px color-mix(in srgb, var(--color-sky) 45%, transparent),
+      0 0 0 3px color-mix(in srgb, var(--pcr-focus-ring) 35%, transparent),
       inset 0 1.5px 3px rgb(74 53 40 / 0.2);
   }
   .pcr-slider::-webkit-slider-runnable-track {

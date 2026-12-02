@@ -42,16 +42,21 @@ export function PocketTabBar({ panelId }: { panelId: string }): ReactElement {
                   "relative flex h-full min-h-[64px] w-full min-w-0 flex-col items-center justify-center gap-1 rounded-none px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] text-[10.5px] font-extrabold leading-tight transition-colors focus-visible:outline-offset-[-3px] sm:text-[11px]",
                   selected
                     ? "bg-parchment-elevated text-ink shadow-[inset_0_2px_0_var(--color-gold-hi)] [text-shadow:none]"
-                    : "text-parchment-elevated/92 hover:bg-oak-light/25",
+                    : "text-parchment-elevated hover:bg-oak-light/25",
                 )}
               >
-                <span className="inline-flex items-center justify-center gap-0.5">
-                  <Icon size={20} strokeWidth={selected ? 2.6 : 2.1} aria-hidden="true" />
-                  {id === "approvals" && pending > 0 ? (
-                    <span aria-hidden="true">
-                      <CountBubble count={pending} />
-                    </span>
-                  ) : null}
+                <span className="inline-flex items-center justify-center">
+                  <span className="relative inline-flex h-5 w-5 items-center justify-center">
+                    <Icon size={20} strokeWidth={selected ? 2.6 : 2.1} aria-hidden="true" />
+                    {id === "approvals" && pending > 0 ? (
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute -top-1.5 left-[calc(100%-4px)]"
+                      >
+                        <CountBubble count={pending} />
+                      </span>
+                    ) : null}
+                  </span>
                 </span>
                 <span className="max-w-full truncate">{t(`mobile.tab.${id}`)}</span>
               </button>

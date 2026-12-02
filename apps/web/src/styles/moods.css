@@ -43,9 +43,9 @@
     --pcr-on-backdrop: #fbe9cc;
   }
 
-  /* Simplified Chinese: route CJK glyphs to Noto Sans SC before the JP-shaped M PLUS kanji. */
+  /* Simplified Chinese: keep system-ui ahead of CJK fallbacks so Latin headers center cleanly while CJK uses Noto Sans SC. */
   :root:lang(zh) {
-    --font-sans: "Nunito", "Noto Sans SC", "M PLUS Rounded 1c", system-ui, sans-serif;
-    --font-display: "Nunito", "Noto Sans SC", "M PLUS Rounded 1c", system-ui, sans-serif;
+    --font-sans: "Nunito", system-ui, "Noto Sans SC", "M PLUS Rounded 1c", "Microsoft YaHei", sans-serif;
+    --font-display: "Nunito", system-ui, "Noto Sans SC", "M PLUS Rounded 1c", "Microsoft YaHei", sans-serif;
   }
 }

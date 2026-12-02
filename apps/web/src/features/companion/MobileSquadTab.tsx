@@ -1,7 +1,8 @@
 /**
  * Touch-first squad: Pod cards (with a Project Showcase shortcut) → seat cards (portrait + live halo,
  * Approve / Chat / Wake / Interrupt) → subagent chips. Controls follow `capabilities`; on a
- * summary-only transport the runtime state is shown as unknown instead of being guessed.
+ * summary-only transport the runtime state is shown as unknown instead of being guessed. Disabled
+ * seat actions share one theme-crafted `pcr-btn--soft-disabled` treatment (legible, flat, clearly off).
  */
 import type { ProjectPod, SeatInstance } from "@acr/shared-types";
 import { AlarmClock, BellRing, FolderKanban, MessagesSquare, OctagonX, ScrollText } from "lucide-react";
@@ -32,7 +33,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
       : t("pocket.runtimeUnknown");
 
   return (
-    <li className="flex flex-col gap-2 rounded-2xl border-2 border-gold/50 bg-parchment-elevated p-3">
+    <li className="pcr-pocket-seat-card flex flex-col gap-2 p-3">
       <div className="flex items-center gap-3">
         <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} roleMonogram={seat.roleMonogram} animationState={runtime?.derivedAnimation ?? null} size="sm" />
         <div className="min-w-0 flex-1">
@@ -52,12 +53,12 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
           disabled={approvals.length === 0}
           aria-label={approvals.length > 0 ? t("pocket.approveCount", { count: approvals.length }) : t("pocket.approve")}
           onClick={() => goToPocketTab("approvals")}
-          className="relative overflow-visible"
+          className="pcr-btn--soft-disabled relative overflow-visible"
         >
           {t("pocket.approve")}
           {approvals.length > 0 ? <CountBubble count={approvals.length} className="absolute -top-1.5 -right-1" /> : null}
         </GuildButton>
-        <GuildButton size="md" variant="sky" leadingIcon={<MessagesSquare />} onClick={() => goToPocketTab("chat", { kind: "seat", seatId: seat.seatId })}>
+        <GuildButton size="md" variant="sky" leadingIcon={<MessagesSquare />} onClick={() => goToPocketTab("chat", { kind: "seat", seatId: seat.seatId })} className="pcr-btn--soft-disabled">
           {t("pocket.chat")}
         </GuildButton>
         <GuildButton
@@ -67,6 +68,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
           disabled={!capabilities.seatLifecycle || !asleep}
           title={capabilities.seatLifecycle ? undefined : t("inspector.controls.unsupported")}
           onClick={() => void setSeatAwake(seat.seatId, true)}
+          className="pcr-btn--soft-disabled"
         >
           {t("inspector.wake")}
         </GuildButton>
@@ -77,6 +79,7 @@ function SeatCard({ seat }: { seat: SeatInstance }): ReactElement {
           disabled={!canInterrupt(runtime, capabilities.interruptTurn, capabilities.runtimeDetail)}
           title={capabilities.interruptTurn ? undefined : t("inspector.controls.unsupported")}
           onClick={() => void interruptSeat(seat.seatId)}
+          className="pcr-btn--soft-disabled"
         >
           {t("pocket.interrupt")}
         </GuildButton>

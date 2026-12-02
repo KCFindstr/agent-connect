@@ -1,1188 +1,1504 @@
 /*
- * Cyberpunk Anime HUD skin (`:root[data-guild-theme="cyberpunk"]`).
+ * Cyberpunk Loft skin (`:root[data-guild-theme="cyberpunk"]`): Netrunner / Orbital Tactical HUD.
  *
- * Inspired by high-craft anime netrunner HUDs (Arknights / Cyberpunk: Edgerunners /
- * Zenless Zone Zero): deep obsidian-indigo glass, electric cyber-cyan & Neo-Tokyo
- * magenta rails, sharp angular geometry, segmented scanner portraits, and WCAG AA+
- * contrast across every surface and all three lighting moods.
+ * Void-obsidian glass, 45-degree chamfered geometry, holographic cyan telemetry, hyper-magenta
+ * alerts, tactical amber, neural violet, and bio-mint signals. Layout geometry, hit targets,
+ * ARIA, and keyboard behaviour are untouched.
  *
- * Layout geometry, spacing, heights, and hit targets remain identical to the base UI.
+ * Chamfer engine (zero clipping):
+ *   Hosts never receive `clip-path`, so overhanging count bubbles, the Layouts popover, the
+ *   Language menu, and outer `:focus-visible` outlines can never be sliced. Each host becomes an
+ *   isolated stacking context with a transparent box and two clipped pseudo layers beneath its
+ *   content:
+ *     ::before  luminous rim  (covers the border box, 45-degree polygon)
+ *     ::after   glass fill    (inset exactly 1px; diagonal cut reduced by 2 - sqrt(2) = 0.59px so
+ *                              the diagonal rim is as razor-thin as the straight edges)
+ *   Per-host knobs: --cy-bw (host border width), --cy-cut, --cy-tl / --cy-tr / --cy-br / --cy-bl,
+ *   --cy-rim-paint, --cy-fill-paint.
+ *
+ * Contrast (WCAG 2.1, script-verified for all three moods): ink / soft / muted >= 4.5:1 on every
+ * obsidian surface; tone labels >= 4.5:1 on their wash at rest and hover (solid rose included);
+ * wood badges, disabled Pocket actions, and hazard stripes >= 4.5:1; cyan focus rings >= 3:1.
  */
 
 /* ============================================================================
- * 1. Root tokens, dark color scheme, and 3 lighting moods
+ * 1. Root tokens: signal palette, obsidian surfaces, three atmospheric moods
  * ============================================================================ */
 @layer base {
   :root[data-guild-theme="cyberpunk"] {
     color-scheme: dark;
 
-    /* Core surfaces: obsidian-indigo elevated, midnight slate base, cyber-deck steel */
-    --color-parchment-elevated: #11162b;
-    --color-parchment: #0b0f20;
-    --color-vellum: #18203b;
+    /* Signal palette */
+    --cy-cyan: #00f0ff;
+    --cy-cyan-hi: #38f6ff;
+    --cy-magenta: #ff2a85;
+    --cy-magenta-hi: #ff4d9e;
+    --cy-amber: #ffb800;
+    --cy-amber-hi: #ffc933;
+    --cy-violet: #9d4edd;
+    --cy-violet-hi: #b678ff;
+    --cy-mint: #00e896;
+    --cy-mint-hi: #38f5b0;
+    --cy-void: #060913;
+    --cy-terminal: #050810;
 
-    /* Electric cyber-cyan structural accents & borders */
-    --color-gold-hi: #5cf2ff;
-    --color-gold: #00d8f5;
-    --color-gold-deep: #008fa8;
+    /* Atmosphere: blueprint micro-grid, whisper scanlines, mood tint */
+    --cy-grid: rgb(0 240 255 / 0.035);
+    --cy-scan: rgb(160 240 255 / 0.02);
+    --cy-tint: rgb(0 240 255 / 0.07);
+    --cy-glass: rgb(9 15 30 / 0.92);
+    --cy-signal-2: var(--cy-magenta);
+    --cy-rim: linear-gradient(
+      135deg,
+      var(--cy-cyan-hi) 0%,
+      rgb(0 240 255 / 0.6) 24%,
+      rgb(0 240 255 / 0.26) 58%,
+      rgb(255 42 133 / 0.62) 100%
+    );
+    --cy-rim-soft: linear-gradient(
+      135deg,
+      rgb(56 246 255 / 0.62) 0%,
+      rgb(0 240 255 / 0.22) 55%,
+      rgb(255 42 133 / 0.36) 100%
+    );
 
-    /* High-contrast cool ink on dark surfaces */
-    --color-ink: #eff6ff;
-    --color-ink-soft: #b5c7e6;
-    --color-ink-muted: #7e97bf;
+    /* Obsidian surfaces (cyber-cyan orbital daylight glass) */
+    --color-parchment-elevated: #0f182e;
+    --color-parchment: #0a1020;
+    --color-vellum: #152240;
 
-    /* Armored dark violet-graphite chrome ("oak" tokens) */
-    --color-oak-light: #262e52;
-    --color-oak: #191f3b;
-    --color-oak-deep: #0e1226;
+    /* Holographic cyan structure */
+    --color-gold-hi: #38f6ff;
+    --color-gold: #00c8dc;
+    --color-gold-deep: #00a3b8;
 
-    /* Signature neon jewel tones */
-    --color-sky-hi: #5cf2ff;
-    --color-sky: #00d8f5;
-    --color-sky-deep: #0086a8;
+    /* Cool high-contrast ink */
+    --color-ink: #e8f4ff;
+    --color-ink-soft: #afc6e2;
+    --color-ink-muted: #8da7c8;
 
-    --color-rose-hi: #ff6bb5;
-    --color-rose: #ff2a85;
-    --color-rose-deep: #b8115b;
+    /* Steel chrome / terminals */
+    --color-oak-light: #22304f;
+    --color-oak: #162038;
+    --color-oak-deep: #070c18;
 
-    --color-mint-hi: #5cffb0;
-    --color-mint: #00e58a;
-    --color-mint-deep: #00995c;
+    --color-sky-hi: #7af8ff;
+    --color-sky: #00f0ff;
+    --color-sky-deep: #00a8c2;
 
-    --color-amber-hi: #ffe066;
+    --color-rose-hi: #ff7ab6;
+    --color-rose: #e0186f;
+    --color-rose-deep: #c0105c;
+
+    --color-mint-hi: #6bffc6;
+    --color-mint: #00e896;
+    --color-mint-deep: #00a86b;
+
+    --color-amber-hi: #ffd966;
     --color-amber: #ffb800;
-    --color-amber-deep: #b87a00;
+    --color-amber-deep: #c28a00;
 
-    --color-lavender-hi: #c49bff;
-    --color-lavender: #9d5cff;
-    --color-lavender-deep: #6429cc;
+    --color-lavender-hi: #c9a2ff;
+    --color-lavender: #9d4edd;
+    --color-lavender-deep: #6b2bb0;
 
-    /* Model-family neon accents */
-    --color-family-gemini: #b388ff;
+    --color-family-gemini: #b678ff;
     --color-family-claude: #ff8a4c;
-    --color-family-gpt: #4dd0ff;
+    --color-family-gpt: #38f6ff;
 
     --color-dusk: #04060e;
 
-    /* Sharp tactical geometry */
-    --radius-pcr: 8px;
-    --radius-pcr-sm: 6px;
+    --radius-pcr: 4px;
+    --radius-pcr-sm: 3px;
 
-    /* Luminous cyan / obsidian depth shadows */
-    --shadow-xs:
-      0 1px 3px rgb(2 6 18 / 0.7),
-      0 0 0 1px rgb(0 216 245 / 0.16);
-    --shadow-sm:
-      0 3px 10px -2px rgb(2 6 18 / 0.78),
-      0 0 12px -4px rgb(0 216 245 / 0.26);
-    --shadow-md:
-      0 8px 22px -6px rgb(2 6 18 / 0.85),
-      0 0 18px -6px rgb(0 216 245 / 0.3);
-    --shadow-lg:
-      0 14px 34px -10px rgb(2 6 18 / 0.9),
-      0 0 24px -8px rgb(0 216 245 / 0.36);
-    --shadow-xl:
-      0 22px 50px -14px rgb(2 6 18 / 0.94),
-      0 0 32px -10px rgb(0 216 245 / 0.42);
-    --shadow-2xl:
-      0 30px 68px -16px rgb(2 6 18 / 0.97),
-      0 0 44px -12px rgb(0 216 245 / 0.48);
+    --shadow-xs: 0 1px 3px rgb(0 2 10 / 0.7);
+    --shadow-sm: 0 3px 10px -2px rgb(0 2 10 / 0.78);
+    --shadow-md: 0 8px 22px -6px rgb(0 2 10 / 0.85);
+    --shadow-lg: 0 14px 34px -12px rgb(0 2 10 / 0.9);
+    --shadow-xl: 0 22px 48px -16px rgb(0 2 10 / 0.92);
+    --shadow-2xl: 0 30px 68px -18px rgb(0 2 10 / 0.95);
 
-    /* Internal cyberpunk HUD atmosphere tokens */
-    --cyber-obsidian-ink: #070b18;
-    --cyber-grid-line: rgb(0 216 245 / 0.048);
-    --cyber-panel-glass: rgb(14 20 42 / 0.8);
-    --cyber-border-glow: rgb(0 216 245 / 0.34);
-    --cyber-rail-glow: rgb(92 242 255 / 0.58);
-    --cyber-header-stripe: rgb(0 216 245 / 0.055);
-    --cyber-terminal-bg: #070b18;
-
-    /* Brushed dark gunmetal & cyber-hazard conduit textures (replaces wood) */
-    --pcr-wood-grain-horizontal:
-      repeating-linear-gradient(
-        180deg,
-        rgb(92 242 255 / 0.045) 0 1px,
-        transparent 1px 4px
-      ),
-      linear-gradient(
-        180deg,
-        var(--color-oak-light) 0%,
-        var(--color-oak) 52%,
-        var(--color-oak-deep) 100%
-      );
+    --pcr-wood-grain-horizontal: linear-gradient(180deg, #0d1630 0%, #08101f 100%);
     --pcr-wood-texture:
-      repeating-linear-gradient(
-        135deg,
-        var(--cyber-header-stripe) 0 5px,
-        transparent 5px 11px
-      ),
-      repeating-linear-gradient(
-        180deg,
-        rgb(255 255 255 / 0.025) 0 1px,
-        transparent 1px 4px
-      ),
-      linear-gradient(
-        180deg,
-        var(--color-oak-light) 0%,
-        var(--color-oak) 56%,
-        var(--color-oak-deep) 100%
-      );
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, var(--color-oak-light) 0%, var(--color-oak) 60%, var(--color-oak-deep) 100%);
 
-    /* Default lighting mood: holographic cyber-dawn (morning) */
-    --pcr-sun-glow: rgb(92 242 255 / 0.24);
-    --pcr-sun-glow-2: rgb(157 92 255 / 0.16);
-    --pcr-backdrop-base: #101932;
-    --pcr-backdrop-deep: #0a1024;
-    --pcr-vignette-color: rgb(4 8 20 / 0.56);
-    --pcr-panel-shadow: rgb(2 6 18 / 0.82);
-    --pcr-scrim: rgb(5 9 22 / 0.74);
-    --pcr-on-backdrop: #eff6ff;
+    --pcr-sun-glow: rgb(0 240 255 / 0.2);
+    --pcr-sun-glow-2: rgb(157 78 221 / 0.16);
+    --pcr-backdrop-base: #0c1630;
+    --pcr-backdrop-deep: #070d1c;
+    --pcr-vignette-color: rgb(2 4 12 / 0.56);
+    --pcr-panel-shadow: rgb(0 2 10 / 0.85);
+    --pcr-scrim: rgb(3 6 16 / 0.74);
+    --pcr-on-backdrop: #e8f4ff;
+
+    --pcr-focus-ring: #38f6ff;
+
+    /* Fill paints (scanline, blueprint grid, mood tint, obsidian base) */
+    --cy-fill-sheet:
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 24px 24px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 24px 24px,
+      radial-gradient(110% 60% at 0% 0%, var(--cy-tint) 0%, transparent 62%),
+      var(--color-parchment);
+    --cy-fill-card:
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      radial-gradient(120% 70% at 0% 0%, var(--cy-tint) 0%, transparent 58%),
+      var(--color-parchment-elevated);
+    --cy-fill-glass:
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--cy-glass);
   }
 
-  /* Mood 1: Holographic Cyber-Dawn (Morning) */
+  /* Mood 1: cyber-cyan orbital daylight glass (default) */
   :root[data-guild-theme="cyberpunk"][data-lighting-mood="morning"] {
     color-scheme: dark;
-    --color-parchment-elevated: #11162b;
-    --color-parchment: #0b0f20;
-    --color-vellum: #18203b;
-    --color-oak-light: #262e52;
-    --color-oak: #191f3b;
-    --color-oak-deep: #0e1226;
-    --pcr-sun-glow: rgb(92 242 255 / 0.25);
-    --pcr-sun-glow-2: rgb(157 92 255 / 0.16);
-    --pcr-backdrop-base: #101932;
-    --pcr-backdrop-deep: #0a1024;
-    --pcr-vignette-color: rgb(4 8 20 / 0.56);
-    --pcr-panel-shadow: rgb(2 6 18 / 0.82);
-    --pcr-scrim: rgb(5 9 22 / 0.74);
-    --pcr-on-backdrop: #eff6ff;
-    --cyber-grid-line: rgb(92 242 255 / 0.052);
-    --cyber-panel-glass: rgb(14 21 44 / 0.8);
-    --cyber-border-glow: rgb(92 242 255 / 0.36);
-    --cyber-rail-glow: rgb(92 242 255 / 0.62);
-    --cyber-header-stripe: rgb(92 242 255 / 0.055);
   }
 
-  /* Mood 2: Synthwave Dusk Amber-Magenta (Afternoon) */
+  /* Mood 2: dusk neon, amber-cyan atmospheric shift */
   :root[data-guild-theme="cyberpunk"][data-lighting-mood="afternoon"] {
     color-scheme: dark;
-    --color-parchment-elevated: #1a132c;
-    --color-parchment: #120c22;
-    --color-vellum: #241a3d;
-    --color-oak-light: #352656;
-    --color-oak: #24193f;
-    --color-oak-deep: #150e28;
-    --pcr-sun-glow: rgb(255 184 0 / 0.24);
-    --pcr-sun-glow-2: rgb(255 42 133 / 0.24);
-    --pcr-backdrop-base: #1c1229;
-    --pcr-backdrop-deep: #110a1d;
-    --pcr-vignette-color: rgb(14 5 24 / 0.6);
-    --pcr-panel-shadow: rgb(10 4 20 / 0.86);
-    --pcr-scrim: rgb(14 6 26 / 0.76);
-    --pcr-on-backdrop: #fff2fa;
-    --cyber-grid-line: rgb(255 42 133 / 0.055);
-    --cyber-panel-glass: rgb(25 16 44 / 0.8);
-    --cyber-border-glow: rgb(255 42 133 / 0.36);
-    --cyber-rail-glow: rgb(255 184 0 / 0.56);
-    --cyber-header-stripe: rgb(255 184 0 / 0.06);
-    --cyber-terminal-bg: #0c081a;
+    --cy-grid: rgb(255 184 0 / 0.032);
+    --cy-scan: rgb(255 220 160 / 0.018);
+    --cy-tint: rgb(255 184 0 / 0.07);
+    --cy-glass: rgb(18 13 34 / 0.92);
+    --cy-signal-2: var(--cy-amber);
+    --cy-rim: linear-gradient(
+      135deg,
+      var(--cy-cyan-hi) 0%,
+      rgb(0 240 255 / 0.56) 26%,
+      rgb(255 184 0 / 0.3) 60%,
+      rgb(255 184 0 / 0.72) 100%
+    );
+    --cy-rim-soft: linear-gradient(
+      135deg,
+      rgb(56 246 255 / 0.55) 0%,
+      rgb(255 184 0 / 0.22) 55%,
+      rgb(255 184 0 / 0.42) 100%
+    );
+
+    --color-parchment-elevated: #161229;
+    --color-parchment: #0f0b1e;
+    --color-vellum: #221a3c;
+    --color-oak-light: #2e2450;
+    --color-oak: #1d1736;
+    --color-oak-deep: #0a0716;
+
+    --pcr-wood-grain-horizontal: linear-gradient(180deg, #171230 0%, #0e0a1d 100%);
+    --pcr-sun-glow: rgb(255 184 0 / 0.2);
+    --pcr-sun-glow-2: rgb(255 42 133 / 0.2);
+    --pcr-backdrop-base: #1a1230;
+    --pcr-backdrop-deep: #0e0a1c;
+    --pcr-vignette-color: rgb(10 4 20 / 0.58);
+    --pcr-panel-shadow: rgb(6 2 14 / 0.86);
+    --pcr-scrim: rgb(10 5 22 / 0.76);
+    --pcr-on-backdrop: #fff3e6;
   }
 
-  /* Mood 3: Neo-Tokyo Midnight Rain-Neon (Lantern Evening) */
+  /* Mood 3: deep void-black netrunner midnight */
   :root[data-guild-theme="cyberpunk"][data-lighting-mood="lantern-evening"] {
     color-scheme: dark;
-    --color-parchment-elevated: #0d1226;
-    --color-parchment: #070a18;
-    --color-vellum: #131b36;
-    --color-oak-light: #1e284c;
-    --color-oak: #131a34;
-    --color-oak-deep: #080c1c;
-    --pcr-sun-glow: rgb(0 216 245 / 0.3);
-    --pcr-sun-glow-2: rgb(255 42 133 / 0.28);
-    --pcr-backdrop-base: #070a16;
-    --pcr-backdrop-deep: #04060e;
-    --pcr-vignette-color: rgb(2 3 10 / 0.74);
-    --pcr-panel-shadow: rgb(0 0 6 / 0.92);
-    --pcr-scrim: rgb(2 4 12 / 0.82);
-    --pcr-on-backdrop: #eff6ff;
-    --cyber-grid-line: rgb(0 216 245 / 0.065);
-    --cyber-panel-glass: rgb(9 13 28 / 0.84);
-    --cyber-border-glow: rgb(0 216 245 / 0.46);
-    --cyber-rail-glow: rgb(92 242 255 / 0.76);
-    --cyber-header-stripe: rgb(0 216 245 / 0.068);
-    --cyber-terminal-bg: #040712;
+    --cy-grid: rgb(0 240 255 / 0.04);
+    --cy-scan: rgb(160 240 255 / 0.02);
+    --cy-tint: rgb(0 240 255 / 0.06);
+    --cy-glass: rgb(6 9 19 / 0.93);
+
+    --color-parchment-elevated: #0a0f1c;
+    --color-parchment: #060913;
+    --color-vellum: #101a30;
+    --color-oak-light: #1a2440;
+    --color-oak: #10172b;
+    --color-oak-deep: #03060d;
+
+    --pcr-wood-grain-horizontal: linear-gradient(180deg, #0a1124 0%, #050913 100%);
+    --pcr-sun-glow: rgb(0 240 255 / 0.15);
+    --pcr-sun-glow-2: rgb(255 42 133 / 0.15);
+    --pcr-backdrop-base: #05070e;
+    --pcr-backdrop-deep: #020308;
+    --pcr-vignette-color: rgb(0 0 4 / 0.72);
+    --pcr-panel-shadow: rgb(0 0 4 / 0.92);
+    --pcr-scrim: rgb(1 2 8 / 0.82);
+    --pcr-on-backdrop: #e8f4ff;
   }
 
-  /* Document chrome, selection, focus rings, scrollbars */
   :root[data-guild-theme="cyberpunk"] {
-    scrollbar-color: var(--color-gold) #0a0e1e;
+    scrollbar-color: var(--color-gold) var(--cy-void);
   }
-
   :root[data-guild-theme="cyberpunk"] body {
     background-image:
-      linear-gradient(90deg, var(--cyber-grid-line) 1px, transparent 1px),
-      linear-gradient(180deg, var(--cyber-grid-line) 1px, transparent 1px),
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 4px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px),
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px),
       radial-gradient(110% 75% at 14% -10%, var(--pcr-sun-glow) 0%, transparent 56%),
       radial-gradient(95% 70% at 96% 4%, var(--pcr-sun-glow-2) 0%, transparent 58%),
       linear-gradient(180deg, var(--pcr-backdrop-base) 0%, var(--pcr-backdrop-deep) 100%);
     background-size:
-      36px 36px,
-      36px 36px,
+      100% 100%,
+      32px 32px,
+      32px 32px,
       100% 100%,
       100% 100%,
       100% 100%;
   }
-
   :root[data-guild-theme="cyberpunk"] ::selection {
-    background: rgb(0 216 245 / 0.34);
+    background: rgb(0 240 255 / 0.32);
     color: #ffffff;
   }
-
   :root[data-guild-theme="cyberpunk"] :focus-visible {
-    outline: 2.5px solid var(--color-gold-hi);
+    outline: 2px solid var(--pcr-focus-ring);
     outline-offset: 2px;
   }
 }
 
 /* ============================================================================
- * 2. Component skinning (tones, surfaces, ribbon, controls, gauge, portrait,
- *    overlays, rewards)
+ * 2. Tone scopes: neon core + holographic wash paints
+ *
+ *   --tone-hi / --tone / --tone-deep : rim, beam, and deep signal stops
+ *   --tone-on                        : label drawn on the tone wash
+ *   --tone-ink                       : tone-coloured label on obsidian
+ *   --tone-wash / --tone-wash-2      : rest wash (top / bottom)
+ *   --tone-wash-h / --tone-wash-h2   : hover wash (top / bottom)
  * ============================================================================ */
 @layer components {
-  /* ── Cyber Scrollbars ─────────────────────────────────────────── */
-  :root[data-guild-theme="cyberpunk"] .pcr-scroll {
-    scrollbar-color: rgb(0 216 245 / 0.65) transparent;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-scroll::-webkit-scrollbar-track {
-    background: rgb(7 11 24 / 0.72);
-    border-radius: 4px;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-scroll::-webkit-scrollbar-thumb {
-    background: linear-gradient(180deg, var(--color-gold-hi), var(--color-gold-deep));
-    border: 2px solid #090e20;
-    border-radius: 4px;
-    box-shadow: 0 0 8px rgb(0 216 245 / 0.45);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-scroll::-webkit-scrollbar-thumb:hover {
-    background: linear-gradient(180deg, #8af6ff, var(--color-gold));
-  }
-
-  /* ── Neon Jewel Tone Scopes ───────────────────────────────────── */
-  :root[data-guild-theme="cyberpunk"] .pcr-tone-gold {
-    --tone-hi: #ffe680;
-    --tone: #ffb800;
-    --tone-deep: #b87a00;
-    --tone-on: #070b18;
-    --tone-outline: rgb(255 230 128 / 0.35);
-  }
   :root[data-guild-theme="cyberpunk"] .pcr-tone-sky {
-    --tone-hi: #7cf5ff;
-    --tone: #00d8f5;
-    --tone-deep: #0086a8;
-    --tone-on: #060b16;
-    --tone-outline: rgb(124 245 255 / 0.35);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-tone-rose {
-    --tone-hi: #ff6bb5;
-    --tone: #e81b76;
-    --tone-deep: #9e0c4d;
-    --tone-on: #fff7fc;
-    --tone-outline: rgb(52 4 26 / 0.72);
+    --tone-hi: #7af8ff;
+    --tone: #00f0ff;
+    --tone-deep: #00a8c2;
+    --tone-on: #e6fdff;
+    --tone-outline: transparent;
+    --tone-ink: #5cf6ff;
+    --tone-wash: #083f4d;
+    --tone-wash-2: #062c3a;
+    --tone-wash-h: #0b5466;
+    --tone-wash-h2: #083b4b;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-tone-mint {
-    --tone-hi: #7affbe;
-    --tone: #00e58a;
-    --tone-deep: #00995c;
-    --tone-on: #05130d;
-    --tone-outline: rgb(122 255 190 / 0.32);
+    --tone-hi: #6bffc6;
+    --tone: #00e896;
+    --tone-deep: #00a86b;
+    --tone-on: #e3fff3;
+    --tone-outline: transparent;
+    --tone-ink: #4cf5b4;
+    --tone-wash: #083f33;
+    --tone-wash-2: #062b25;
+    --tone-wash-h: #0b5443;
+    --tone-wash-h2: #083a30;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tone-gold {
+    --tone-hi: #ffd966;
+    --tone: #ffb800;
+    --tone-deep: #c28a00;
+    --tone-on: #fff4d6;
+    --tone-outline: transparent;
+    --tone-ink: #ffcc4d;
+    --tone-wash: #4a3a08;
+    --tone-wash-2: #33280a;
+    --tone-wash-h: #5e4a0a;
+    --tone-wash-h2: #413309;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tone-rose {
+    --tone-hi: #ff7ab6;
+    --tone: #ff2a85;
+    --tone-deep: #c0105c;
+    --tone-on: #ffffff;
+    --tone-outline: transparent;
+    --tone-ink: #ff8dc0;
+    --tone-wash: #7a1a4f;
+    --tone-wash-2: #5a123b;
+    --tone-wash-h: #921f5e;
+    --tone-wash-h2: #6b1546;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-tone-lavender {
-    --tone-hi: #c49bff;
-    --tone: #853eff;
-    --tone-deep: #531eb3;
-    --tone-on: #f8f4ff;
-    --tone-outline: rgb(26 8 64 / 0.74);
+    --tone-hi: #c9a2ff;
+    --tone: #9d4edd;
+    --tone-deep: #6b2bb0;
+    --tone-on: #f6eeff;
+    --tone-outline: transparent;
+    --tone-ink: #c9a2ff;
+    --tone-wash: #3d2366;
+    --tone-wash-2: #2b1a4b;
+    --tone-wash-h: #4c2b7f;
+    --tone-wash-h2: #36205d;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-tone-wood {
-    --tone-hi: #2d3763;
-    --tone: #1b2242;
-    --tone-deep: #10152c;
-    --tone-on: #eff6ff;
-    --tone-outline: rgb(0 216 245 / 0.25);
+    --tone-hi: #8fa8cc;
+    --tone: #3a4c70;
+    --tone-deep: #1e2a45;
+    --tone-on: #e8f4ff;
+    --tone-outline: transparent;
+    --tone-ink: #c5d5ee;
+    --tone-wash: #1b2742;
+    --tone-wash-2: #131c31;
+    --tone-wash-h: #22304f;
+    --tone-wash-h2: #18233b;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-tone-neutral {
-    --tone-hi: #1d2647;
-    --tone: #141b34;
-    --tone-deep: #008fa8;
-    --tone-on: #eff6ff;
+    --tone-hi: #5c7aa6;
+    --tone: #2a3a5c;
+    --tone-deep: #00a3b8;
+    --tone-on: #e8f4ff;
     --tone-outline: transparent;
+    --tone-ink: #afc6e2;
+    --tone-wash: #121c35;
+    --tone-wash-2: #0d1529;
+    --tone-wash-h: #0f3346;
+    --tone-wash-h2: #0b2536;
   }
 
-  /* Replace 9-layer cartoon cel stroke with razor-sharp cyber text clarity */
   :root[data-guild-theme="cyberpunk"] .pcr-text-outline {
     color: var(--tone-on);
-    text-shadow: 0 1px 1px var(--tone-outline);
-  }
-
-  /* ── Angular Cyber-HUD Panels & Conduit Headers ───────────────── */
-  :root[data-guild-theme="cyberpunk"] .pcr-panel {
-    border-color: color-mix(in srgb, var(--color-gold) 58%, #1d2b52);
-    color: var(--color-ink);
-    background:
-      linear-gradient(90deg, var(--cyber-grid-line) 1px, transparent 1px) 0 0 / 24px 24px,
-      linear-gradient(180deg, var(--cyber-grid-line) 1px, transparent 1px) 0 0 / 24px 24px,
-      radial-gradient(120% 80% at 0% 0%, rgb(0 216 245 / 0.11) 0%, transparent 48%),
-      radial-gradient(100% 75% at 100% 0%, rgb(255 42 133 / 0.08) 0%, transparent 52%),
-      var(--panel-surface);
-    box-shadow:
-      0 0 0 1px rgb(0 216 245 / 0.18),
-      inset 0 1px 0 rgb(92 242 255 / 0.26),
-      inset 0 -1px 0 rgb(0 216 245 / 0.12),
-      0 0 22px -10px var(--cyber-border-glow),
-      0 18px 38px -14px var(--pcr-panel-shadow);
-  }
-
-  /* Replace gold filigree inner line with crisp tactical inner HUD hairline */
-  :root[data-guild-theme="cyberpunk"] .pcr-panel::after {
-    inset: 4px;
-    border-radius: calc(var(--panel-radius) - 4px);
-    border: 1px solid rgb(0 216 245 / 0.14);
-    box-shadow: inset 0 1px 0 rgb(92 242 255 / 0.1);
-  }
-
-  :root[data-guild-theme="cyberpunk"] .pcr-panel--vellum {
-    --panel-surface: var(--color-vellum);
-    border-color: color-mix(in srgb, var(--color-gold) 42%, #24325c);
-  }
-
-  :root[data-guild-theme="cyberpunk"] .pcr-panel--glass {
-    --panel-surface: var(--cyber-panel-glass);
-    border-color: rgb(0 216 245 / 0.56);
-    backdrop-filter: blur(16px) saturate(1.45);
-    -webkit-backdrop-filter: blur(16px) saturate(1.45);
-    box-shadow:
-      0 0 0 1px rgb(92 242 255 / 0.22),
-      inset 0 1px 0 rgb(92 242 255 / 0.34),
-      0 0 24px -8px var(--cyber-border-glow),
-      0 14px 32px -12px var(--pcr-panel-shadow);
-  }
-
-  :root[data-guild-theme="cyberpunk"] .pcr-panel--wood {
-    background: var(--pcr-wood-texture);
-    color: var(--color-ink);
-    border-color: color-mix(in srgb, var(--color-gold) 65%, #1d2b52);
-    text-shadow: 0 0 8px rgb(0 216 245 / 0.26);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-panel--wood::after {
-    border-color: rgb(92 242 255 / 0.2);
-    box-shadow: inset 0 1px 0 rgb(92 242 255 / 0.14);
-  }
-
-  :root[data-guild-theme="cyberpunk"] .pcr-wood-bar {
-    background: var(--pcr-wood-grain-horizontal);
-    color: var(--color-ink);
-    border-color: color-mix(in srgb, var(--color-gold) 72%, #1d2b52);
     text-shadow: none;
   }
 
-  :root[data-guild-theme="cyberpunk"] .pcr-panel-header {
-    border-bottom: 2px solid var(--color-gold);
-    color: var(--color-ink);
-    letter-spacing: 0.04em;
-    text-shadow: 0 0 10px rgb(0 216 245 / 0.32);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.28),
-      inset 0 -1px 0 rgb(0 216 245 / 0.35),
-      0 2px 14px -4px var(--cyber-rail-glow);
+  /* ==========================================================================
+   * 3. Chamfer engine (see header). Hosts: transparent isolated box, pseudo rim + fill.
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] :is(
+      .pcr-panel,
+      .pcr-btn,
+      .pcr-hud-btn,
+      .pcr-hud-rail-group,
+      .pcr-ribbon-emblem,
+      .pcr-badge,
+      .pcr-tab,
+      .pcr-filter-chip,
+      .pcr-catalog-tile,
+      .pcr-toggle,
+      .pcr-select-wrap,
+      .pcr-menu,
+      .pcr-tooltip,
+      .pcr-toast,
+      .pcr-layouts-menu,
+      .pcr-layouts-item-icon,
+      .pcr-zen-pill,
+      .pcr-minimap-close,
+      .pcr-pocket-seat-card
+    ) {
+    --cy-bw: 1px;
+    --cy-cut: 8px;
+    --cy-tl: var(--cy-cut);
+    --cy-br: var(--cy-cut);
+    --cy-tr: 0px;
+    --cy-bl: 0px;
+    --cy-rim-paint: var(--cy-rim-soft);
+    --cy-fill-paint: var(--cy-fill-card);
+    isolation: isolate;
+    border-color: transparent;
+    border-radius: 0;
+    background: transparent;
+    text-shadow: none;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-panel-header .pcr-pod-name {
-    color: var(--color-ink);
+  :root[data-guild-theme="cyberpunk"] :is(
+      .pcr-panel,
+      .pcr-btn,
+      .pcr-hud-btn,
+      .pcr-hud-rail-group,
+      .pcr-ribbon-emblem,
+      .pcr-badge,
+      .pcr-tab,
+      .pcr-filter-chip,
+      .pcr-catalog-tile,
+      .pcr-toggle,
+      .pcr-select-wrap,
+      .pcr-menu,
+      .pcr-tooltip,
+      .pcr-toast,
+      .pcr-layouts-menu,
+      .pcr-layouts-item-icon,
+      .pcr-zen-pill,
+      .pcr-minimap-close,
+      .pcr-pocket-seat-card
+    )::before {
+    content: "";
+    display: block;
+    position: absolute;
+    z-index: -1;
+    inset: calc(var(--cy-bw) * -1);
+    width: auto;
+    height: auto;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    opacity: 1;
+    filter: none;
+    transform: none;
+    background: var(--cy-rim-paint);
+    box-shadow: none;
+    clip-path: polygon(
+      var(--cy-tl) 0,
+      calc(100% - var(--cy-tr)) 0,
+      100% var(--cy-tr),
+      100% calc(100% - var(--cy-br)),
+      calc(100% - var(--cy-br)) 100%,
+      var(--cy-bl) 100%,
+      0 calc(100% - var(--cy-bl)),
+      0 var(--cy-tl)
+    );
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] :is(
+      .pcr-panel,
+      .pcr-btn,
+      .pcr-hud-btn,
+      .pcr-hud-rail-group,
+      .pcr-ribbon-emblem,
+      .pcr-badge,
+      .pcr-tab,
+      .pcr-filter-chip,
+      .pcr-catalog-tile,
+      .pcr-toggle,
+      .pcr-select-wrap,
+      .pcr-menu,
+      .pcr-tooltip,
+      .pcr-toast,
+      .pcr-layouts-menu,
+      .pcr-layouts-item-icon,
+      .pcr-zen-pill,
+      .pcr-minimap-close,
+      .pcr-pocket-seat-card
+    )::after {
+    --cy-i-tl: max(0px, calc(var(--cy-tl) - 0.59px));
+    --cy-i-tr: max(0px, calc(var(--cy-tr) - 0.59px));
+    --cy-i-br: max(0px, calc(var(--cy-br) - 0.59px));
+    --cy-i-bl: max(0px, calc(var(--cy-bl) - 0.59px));
+    content: "";
+    display: block;
+    position: absolute;
+    z-index: -1;
+    inset: calc(1px - var(--cy-bw));
+    width: auto;
+    height: auto;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    opacity: 1;
+    filter: none;
+    transform: none;
+    background: var(--cy-fill-paint);
+    box-shadow: none;
+    clip-path: polygon(
+      var(--cy-i-tl) 0,
+      calc(100% - var(--cy-i-tr)) 0,
+      100% var(--cy-i-tr),
+      100% calc(100% - var(--cy-i-br)),
+      calc(100% - var(--cy-i-br)) 100%,
+      var(--cy-i-bl) 100%,
+      0 calc(100% - var(--cy-i-bl)),
+      0 var(--cy-i-tl)
+    );
+    pointer-events: none;
   }
 
-  /* Transform Victorian corner SVG flourishes into razor-sharp neon L-bracket reticles */
+  /* ==========================================================================
+   * 4. Panels, sheets, headers, reticles
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-scroll {
+    scrollbar-color: rgb(0 240 255 / 0.55) transparent;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-scroll::-webkit-scrollbar-track {
+    border-radius: 0;
+    background: rgb(5 8 16 / 0.7);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-scroll::-webkit-scrollbar-thumb {
+    border: 2px solid var(--cy-void);
+    border-radius: 0;
+    background: linear-gradient(180deg, var(--cy-cyan-hi), #008aa0);
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-panel {
+    --cy-bw: 2px;
+    --cy-cut: 12px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint: var(--cy-fill-card);
+    color: var(--color-ink);
+    box-shadow: 0 16px 34px -18px rgb(0 2 10 / 0.85);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--vellum {
+    --cy-cut: 10px;
+    --cy-rim-paint: var(--cy-rim-soft);
+    --cy-fill-paint:
+      linear-gradient(var(--cy-cyan), var(--cy-cyan)) 14px 0 / 34px 2px no-repeat,
+      var(--cy-fill-card);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--glass {
+    --cy-cut: 10px;
+    --cy-fill-paint: var(--cy-fill-glass);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--glass::after {
+    backdrop-filter: blur(14px) saturate(1.35);
+    -webkit-backdrop-filter: blur(14px) saturate(1.35);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--wood {
+    --cy-fill-paint: var(--pcr-wood-texture);
+    color: var(--color-ink);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-wood-bar {
+    background: var(--pcr-wood-grain-horizontal);
+    color: var(--color-ink);
+    border-color: rgb(0 240 255 / 0.6);
+    text-shadow: none;
+  }
+
+  /* Modal: 16px tactical cut, sheet fill, optical reticle brackets on the open corners */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal {
+    --cy-cut: 16px;
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.15)) 18px 0 / 38% 2px no-repeat,
+      var(--cy-fill-sheet);
+    box-shadow: 0 30px 70px -24px rgb(0 0 6 / 0.9);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer--right,
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer--bottom {
+    --cy-cut: 16px;
+    --cy-fill-paint: var(--cy-fill-sheet);
+    box-shadow: 0 0 46px -18px rgb(0 0 6 / 0.9);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer--right {
+    --cy-tl: 16px;
+    --cy-bl: 16px;
+    --cy-tr: 0px;
+    --cy-br: 0px;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer--bottom {
+    --cy-tl: 16px;
+    --cy-tr: 16px;
+    --cy-br: 0px;
+    --cy-bl: 0px;
+  }
+  /* Short viewports scroll the modal host itself: fall back to a flat sheet so layers never drift */
+  @media (max-height: 520px) {
+    :root[data-guild-theme="cyberpunk"] .pcr-modal--fixed-height {
+      border-color: rgb(0 240 255 / 0.55);
+      background: var(--color-parchment);
+    }
+    :root[data-guild-theme="cyberpunk"] .pcr-modal--fixed-height::before,
+    :root[data-guild-theme="cyberpunk"] .pcr-modal--fixed-height::after {
+      display: none;
+    }
+  }
+
   :root[data-guild-theme="cyberpunk"] .pcr-corner {
+    display: none;
     width: 18px;
     height: 18px;
-    border-top: 2px solid var(--color-gold-hi);
-    border-left: 2px solid var(--color-gold-hi);
-    border-top-left-radius: 3px;
-    background: linear-gradient(135deg, rgb(92 242 255 / 0.28) 0 4px, transparent 4px);
-    color: var(--color-gold-hi);
-    filter: drop-shadow(0 0 5px rgb(0 216 245 / 0.85));
+    color: transparent;
+    border: 0 solid var(--cy-cyan-hi);
+    transform: none;
+    filter: drop-shadow(0 0 4px rgb(0 240 255 / 0.75));
   }
   :root[data-guild-theme="cyberpunk"] .pcr-corner > * {
     display: none;
   }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal > .pcr-corner--tr {
+    display: block;
+    top: -7px;
+    right: -7px;
+    border-top-width: 2px;
+    border-right-width: 2px;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal > .pcr-corner--bl {
+    display: block;
+    bottom: -7px;
+    left: -7px;
+    border-bottom-width: 2px;
+    border-left-width: 2px;
+    border-color: var(--cy-signal-2);
+    filter: drop-shadow(0 0 4px color-mix(in srgb, var(--cy-signal-2) 75%, transparent));
+  }
 
-  /* ── Holographic Tactical Ribbon Header ───────────────────────── */
-  :root[data-guild-theme="cyberpunk"] .pcr-ribbon {
-    border-radius: 6px;
-    border: 1.5px solid color-mix(in srgb, var(--tone) 72%, #24335e);
+  /* Panel headers: obsidian telemetry band on a decorative pseudo-layer so live children & focus rings never clip */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel-header {
+    isolation: isolate;
+    overflow: visible;
+    border-radius: 0;
+    border-bottom: 1px solid rgb(0 240 255 / 0.42);
+    background: transparent;
+    color: var(--color-ink);
+    letter-spacing: 0.04em;
+    text-shadow: none;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel-header::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
     background:
-      repeating-linear-gradient(
-        135deg,
-        color-mix(in srgb, var(--tone) 7%, transparent) 0 6px,
-        transparent 6px 12px
-      ),
-      linear-gradient(
-        90deg,
-        color-mix(in srgb, var(--tone) 22%, #0e1429) 0%,
-        #151d38 48%,
-        color-mix(in srgb, var(--tone) 16%, #0e1429) 100%
-      );
-    padding: 0.45rem 2.4rem;
-    box-shadow:
-      inset 0 2px 0 color-mix(in srgb, var(--tone-hi) 85%, transparent),
-      inset 0 -1px 0 color-mix(in srgb, var(--tone) 45%, transparent),
-      0 0 18px -6px color-mix(in srgb, var(--tone) 62%, transparent),
-      0 6px 16px -8px rgb(2 6 18 / 0.85);
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, rgb(0 240 255 / 0.12) 0%, transparent 62%),
+      var(--color-oak);
+    clip-path: polygon(
+      max(0px, calc(var(--cy-tl) - 2.59px)) 0,
+      calc(100% - max(0px, calc(var(--cy-tr) - 2.59px))) 0,
+      100% max(0px, calc(var(--cy-tr) - 2.59px)),
+      100% 100%,
+      0 100%,
+      0 max(0px, calc(var(--cy-tl) - 2.59px))
+    );
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel-header::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    bottom: -1px;
+    width: 64px;
+    height: 2px;
+    background: linear-gradient(90deg, var(--cy-cyan-hi), var(--cy-signal-2));
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel-header .pcr-pod-name {
+    color: var(--color-ink);
+  }
+  /* Narrow phones (Pocket squad cards): reclaim header width so pod titles never kiss or slide under
+   * the mode badge, and cap the glyph + name row at the heading width so any overflow ellipsizes
+   * inside `.pcr-pod-name` instead of slicing the last glyph at the heading's `overflow: hidden`. */
+  @media (width < 30rem) {
+    :root[data-guild-theme="cyberpunk"] .pcr-panel-header {
+      gap: 0.5rem;
+      padding-inline: 0.75rem;
+    }
+    :root[data-guild-theme="cyberpunk"] .pcr-panel-header :is(h1, h2, h3, h4, h5, h6) > :has(> .pcr-pod-name) {
+      max-width: 100%;
+    }
+    :root[data-guild-theme="cyberpunk"] .pcr-panel-header .pcr-badge {
+      padding-inline: 6px;
+      letter-spacing: 0.02em;
+    }
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer--right .pcr-panel-header,
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer--bottom .pcr-panel-header {
+    border-radius: 0;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-sheet-grabber {
+    width: 44px;
+    height: 3px;
+    border-radius: 0;
+    background: var(--cy-cyan-hi);
+    box-shadow: 0 0 8px rgb(0 240 255 / 0.7);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal-footer {
+    border-top: 1px solid rgb(0 240 255 / 0.3);
+    border-radius: 0;
+    background: transparent;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize {
+    border: 1px solid var(--cy-cyan-hi);
+    border-radius: 0;
+    background: linear-gradient(180deg, #006f80, #00a8c2 50%, #006f80);
+    box-shadow: 0 0 10px rgb(0 240 255 / 0.55);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize::before {
+    background: repeating-linear-gradient(180deg, var(--cy-void) 0 3px, transparent 3px 6px);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+  }
+
+  /* ==========================================================================
+   * 5. Dialog header (`.pcr-ribbon`): left laser bar, signal rail, uppercase telemetry subtitle
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-ribbon-band,
+  :root[data-guild-theme="cyberpunk"] .pcr-ribbon-tail {
+    display: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-ribbon {
+    padding: 0.45rem 0.85rem 0.6rem 1.05rem;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--tone) 13%, transparent) 0%, transparent 72%);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-ribbon::before {
     content: "";
     position: absolute;
-    z-index: 0;
-    top: 4px;
-    bottom: 4px;
-    left: 4px;
+    z-index: -1;
+    top: 6px;
+    bottom: 9px;
+    left: 0;
     width: 3px;
-    border-radius: 2px;
     background: var(--tone-hi);
-    box-shadow: 0 0 10px var(--tone);
+    box-shadow:
+      0 0 10px var(--tone),
+      0 0 2px var(--tone-hi);
     pointer-events: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-ribbon::after {
     content: "";
     position: absolute;
-    z-index: 0;
-    left: 14px;
-    right: 14px;
-    bottom: -1.5px;
-    height: 2px;
+    z-index: -1;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1px;
     background: linear-gradient(
       90deg,
-      transparent 0%,
-      var(--tone-hi) 24%,
-      var(--color-rose) 76%,
+      var(--tone-hi) 0%,
+      color-mix(in srgb, var(--tone) 55%, transparent) 32%,
+      color-mix(in srgb, var(--cy-signal-2) 60%, transparent) 72%,
       transparent 100%
     );
-    box-shadow: 0 0 10px color-mix(in srgb, var(--tone) 75%, transparent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--tone) 50%, transparent);
     pointer-events: none;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-ribbon-band,
-  :root[data-guild-theme="cyberpunk"] .pcr-ribbon-tail {
-    display: none;
-  }
   :root[data-guild-theme="cyberpunk"] .pcr-ribbon-emblem {
+    --cy-bw: 2px;
+    --cy-cut: 9px;
+    --cy-rim-paint: linear-gradient(135deg, var(--tone-hi), color-mix(in srgb, var(--tone) 45%, transparent));
+    --cy-fill-paint:
+      radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--tone) 26%, transparent) 0%, transparent 72%),
+      var(--cy-void);
     position: relative;
-    z-index: 1;
-    border-radius: 8px;
-    color: var(--tone-hi);
-    background: radial-gradient(
-      circle at 35% 30%,
-      color-mix(in srgb, var(--tone) 32%, #1d274c) 0%,
-      #0c1226 78%
-    );
-    border: 1.5px solid var(--tone-hi);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.25),
-      0 0 14px -3px color-mix(in srgb, var(--tone) 75%, transparent);
+    margin-left: 0;
+    color: var(--tone-ink);
+    box-shadow: none;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-ribbon-title {
-    position: relative;
-    z-index: 1;
-    color: #eff6ff;
-    letter-spacing: 0.04em;
-    text-shadow: 0 0 12px color-mix(in srgb, var(--tone) 55%, transparent);
+  :root[data-guild-theme="cyberpunk"] .pcr-ribbon-title,
+  :root[data-guild-theme="cyberpunk"] .pcr-ribbon-title.pcr-text-outline {
+    padding: 0;
+    color: var(--color-ink);
+    letter-spacing: 0.03em;
+    text-shadow: 0 0 16px color-mix(in srgb, var(--tone) 38%, transparent);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-ribbon-subtitle {
-    position: relative;
-    z-index: 1;
-    color: var(--tone-hi);
+    margin-top: 2px;
+    padding-bottom: 0;
+    color: var(--tone-ink);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
     text-shadow: none;
-    opacity: 0.94;
+    opacity: 1;
+  }
+  :root[data-guild-theme="cyberpunk"]:lang(zh) .pcr-ribbon-subtitle {
+    letter-spacing: 0.02em;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-ribbon-actions {
-    position: relative;
-    z-index: 1;
+    margin-right: 0;
   }
 
-  /* ── Tactile Cyber Buttons ────────────────────────────────────── */
+  /* ==========================================================================
+   * 6. Tactical chamfered buttons
+   * ========================================================================== */
   :root[data-guild-theme="cyberpunk"] .pcr-btn {
-    --btn-lip: 2px;
-    border-radius: 6px;
-    border: 1.5px solid color-mix(in srgb, var(--tone-hi) 82%, transparent);
-    background: linear-gradient(
-      180deg,
-      var(--tone-hi) 0%,
-      var(--tone) 62%,
-      color-mix(in srgb, var(--tone) 78%, var(--tone-deep)) 100%
+    --cy-bw: 2px;
+    --cy-cut: 7px;
+    --cy-rim-paint: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--tone-hi) 88%, transparent),
+      color-mix(in srgb, var(--tone) 42%, transparent)
     );
+    --cy-fill-paint:
+      linear-gradient(90deg, transparent 8%, color-mix(in srgb, var(--tone-hi) 55%, transparent) 50%, transparent 92%) top / 100% 1px no-repeat,
+      repeating-linear-gradient(180deg, rgb(255 255 255 / 0.028) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, var(--tone-wash) 0%, var(--tone-wash-2) 100%);
     color: var(--tone-on);
-    letter-spacing: 0.03em;
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.42),
-      0 var(--btn-lip-now) 0 color-mix(in srgb, var(--tone-deep) 88%, #040712),
-      0 0 14px -4px color-mix(in srgb, var(--tone) 68%, transparent),
-      0 6px 14px -6px rgb(2 6 18 / 0.8);
-  }
-  /* Darker neon-saturated fills for white-ink buttons (rose & lavender) for WCAG AA+ */
-  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-tone-rose,
-  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-tone-lavender {
-    background: linear-gradient(
-      180deg,
-      var(--tone) 0%,
-      color-mix(in srgb, var(--tone) 45%, var(--tone-deep)) 58%,
-      var(--tone-deep) 100%
-    );
-    border-color: color-mix(in srgb, var(--tone-hi) 78%, transparent);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-tone-wood {
-    background: var(--pcr-wood-grain-horizontal);
-    border-color: rgb(0 216 245 / 0.52);
-    color: var(--color-ink);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.25),
-      0 var(--btn-lip-now) 0 #070b18,
-      0 0 12px -4px rgb(0 216 245 / 0.35);
-  }
-  /* Crisp 1px top holographic highlight line instead of glossy candy bubble */
-  :root[data-guild-theme="cyberpunk"] .pcr-btn::before {
-    inset: 1px 6px auto;
-    height: 2px;
-    border-radius: 2px;
-    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.72), transparent);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn:hover:not(:disabled) {
-    filter: brightness(1.08) saturate(1.12);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.55),
-      0 var(--btn-lip-now) 0 color-mix(in srgb, var(--tone-deep) 88%, #040712),
-      0 0 20px -2px color-mix(in srgb, var(--tone) 85%, transparent),
-      0 8px 18px -6px rgb(2 6 18 / 0.85);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn:focus-visible {
-    outline: 2.5px solid var(--color-gold-hi);
-    outline-offset: 3px;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn:disabled {
-    opacity: 0.48;
-    filter: saturate(0.35);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-tone-gold:disabled:not([aria-busy="true"]) {
-    color: var(--color-ink-muted);
-    text-shadow: none;
-    background: linear-gradient(180deg, #19213f, #11162b);
-    border-color: rgb(0 216 245 / 0.24);
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.08);
-    opacity: 0.72;
-    filter: none;
+    letter-spacing: 0.04em;
+    box-shadow: none;
+    transition:
+      color 140ms ease,
+      filter 160ms ease;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-btn--xs {
-    --btn-lip: 1.5px;
+    --cy-cut: 5px;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-btn--sm {
-    --btn-lip: 2px;
+    --cy-cut: 6px;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-btn--lg {
-    --btn-lip: 3px;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn--ghost {
-    border-color: rgb(0 216 245 / 0.52);
-    color: var(--color-ink-soft);
-    text-shadow: none;
-    background: rgb(16 22 44 / 0.82);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.18),
-      0 var(--btn-lip-now) 0 rgb(4 8 22 / 0.85),
-      0 0 10px -5px rgb(0 216 245 / 0.32);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn--ghost::before {
-    opacity: 0.35;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-btn--ghost:hover:not(:disabled) {
-    color: #ffffff;
-    border-color: var(--color-gold-hi);
-    background: rgb(0 216 245 / 0.16);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.38),
-      0 var(--btn-lip-now) 0 rgb(0 143 168 / 0.6),
-      0 0 16px -3px rgb(0 216 245 / 0.65);
+    --cy-cut: 9px;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-btn-icon > svg {
     filter: none;
   }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn:hover:not(:disabled) {
+    --cy-rim-paint: linear-gradient(135deg, var(--tone-hi), color-mix(in srgb, var(--tone) 78%, transparent));
+    --cy-fill-paint:
+      linear-gradient(90deg, transparent 4%, var(--tone-hi) 50%, transparent 96%) top / 100% 1px no-repeat,
+      repeating-linear-gradient(180deg, rgb(255 255 255 / 0.03) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, var(--tone-wash-h) 0%, var(--tone-wash-h2) 100%);
+    transform: none;
+    filter: drop-shadow(0 0 6px color-mix(in srgb, var(--tone) 55%, transparent));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn:active:not(:disabled) {
+    --cy-fill-paint: linear-gradient(180deg, var(--tone-wash-2) 0%, var(--tone-wash) 100%);
+    transform: none;
+    filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tone) 45%, transparent));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-btn:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 3px;
+  }
 
-  /* ── HUD Toolbar Triggers ─────────────────────────────────────── */
+  /* Ghost: obsidian glass, cyan hairline, soft ink */
+  :root[data-guild-theme="cyberpunk"] .pcr-btn--ghost {
+    --cy-rim-paint: linear-gradient(135deg, rgb(56 246 255 / 0.62), rgb(0 240 255 / 0.2));
+    --cy-fill-paint:
+      repeating-linear-gradient(180deg, rgb(255 255 255 / 0.022) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, #111b33 0%, #0b1326 100%);
+    color: var(--color-ink-soft);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn--ghost:hover:not(:disabled) {
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.5));
+    --cy-fill-paint:
+      linear-gradient(90deg, transparent 4%, var(--cy-cyan-hi) 50%, transparent 96%) top / 100% 1px no-repeat,
+      linear-gradient(180deg, #0f3346 0%, #0b2536 100%);
+    color: #ffffff;
+    filter: drop-shadow(0 0 6px rgb(0 240 255 / 0.45));
+  }
+
+  /* Disabled (all, incl. Pocket soft-disabled): hatched, colourless, label >= 4.5:1 */
+  :root[data-guild-theme="cyberpunk"] .pcr-btn:disabled:not([aria-busy="true"]),
+  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-tone-gold:disabled:not([aria-busy="true"]),
+  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-btn--soft-disabled:disabled:not([aria-busy="true"]) {
+    --cy-rim-paint: rgb(141 167 200 / 0.42);
+    --cy-fill-paint:
+      repeating-linear-gradient(135deg, rgb(141 167 200 / 0.08) 0 5px, transparent 5px 10px),
+      #111a2f;
+    border-color: transparent;
+    background: transparent;
+    color: #a3b6d1;
+    text-shadow: none;
+    box-shadow: none;
+    opacity: 1;
+    filter: none;
+    transform: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-btn--soft-disabled:disabled:not([aria-busy="true"])::before {
+    display: block;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn:disabled:not([aria-busy="true"]) .pcr-btn-icon > svg {
+    filter: none;
+    opacity: 0.6;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn[aria-busy="true"] {
+    opacity: 0.9;
+    filter: none;
+  }
+
+  /* ==========================================================================
+   * 7. HUD: chamfered obsidian rails, crest, beacon orbs
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] {
+    --pcr-hud-bar-h: 42px;
+  }
+  @media (width < 64rem) {
+    :root[data-guild-theme="cyberpunk"] {
+      --pcr-hud-bar-h: 40px;
+    }
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group {
+    --cy-bw: 1px;
+    --cy-cut: 10px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      repeating-linear-gradient(90deg, rgb(0 240 255 / 0.32) 0 1px, transparent 1px 4px) right 12px bottom 1px / 17px 2px no-repeat,
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, rgb(16 25 50 / 0.94) 0%, rgb(7 11 24 / 0.95) 100%);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+    filter: drop-shadow(0 0 7px rgb(0 240 255 / 0.24)) drop-shadow(0 8px 14px rgb(0 2 10 / 0.6));
+  }
+
   :root[data-guild-theme="cyberpunk"] .pcr-hud-btn {
-    border-radius: 8px;
-    border: 1.5px solid rgb(0 216 245 / 0.52);
-    background: rgb(11 16 36 / 0.86);
-    backdrop-filter: blur(12px) saturate(1.4);
-    -webkit-backdrop-filter: blur(12px) saturate(1.4);
-    color: #c4daff;
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.24),
-      0 0 14px -6px rgb(0 216 245 / 0.42),
-      0 6px 16px -8px rgb(2 6 18 / 0.88);
+    --cy-bw: 1.5px;
+    --cy-cut: 6px;
+    --cy-rim-paint: linear-gradient(135deg, rgb(56 246 255 / 0.7), rgb(0 240 255 / 0.25));
+    --cy-fill-paint: var(--cy-fill-glass);
+    color: #c6dbf5;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-hud-btn:hover:not(:disabled) {
-    border-color: var(--color-gold-hi);
-    background: rgb(0 216 245 / 0.16);
-    color: var(--color-gold-hi);
-    box-shadow:
-      inset 0 0 12px rgb(0 216 245 / 0.22),
-      0 0 18px -3px rgb(0 216 245 / 0.78),
-      0 8px 18px -8px rgb(2 6 18 / 0.9);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-hud-btn:focus-visible {
-    outline: 2.5px solid var(--color-gold-hi);
-    outline-offset: 2px;
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.45));
+    --cy-fill-paint: linear-gradient(180deg, #0f3346, #0b2536);
+    border-color: transparent;
+    background: transparent;
+    color: var(--cy-cyan-hi);
+    transform: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-hud-btn[aria-pressed="true"],
   :root[data-guild-theme="cyberpunk"] .pcr-hud-btn[aria-expanded="true"] {
-    border-color: var(--color-gold-hi);
-    background: linear-gradient(180deg, rgb(0 216 245 / 0.34), rgb(0 134 168 / 0.44));
+    --cy-rim-paint: linear-gradient(135deg, #e9feff, var(--cy-cyan));
+    --cy-fill-paint:
+      linear-gradient(#e9feff, #e9feff) center bottom 3px / 14px 2px no-repeat,
+      radial-gradient(80% 70% at 50% 100%, rgb(0 240 255 / 0.4), transparent 75%),
+      linear-gradient(180deg, #0e3a4b, #082736);
+    border-color: transparent;
+    background: transparent;
     color: #ffffff;
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.65),
-      0 0 20px -3px rgb(0 216 245 / 0.88);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-btn:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-btn:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* Orbs inside a rail: invisible until hovered / engaged */
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group .pcr-hud-btn {
+    --cy-rim-paint: transparent;
+    --cy-fill-paint: transparent;
+    border-color: transparent;
+    background: transparent;
+    color: #c6dbf5;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group .pcr-hud-btn:hover:not(:disabled):not([aria-pressed="true"]):not([aria-expanded="true"]) {
+    --cy-rim-paint: linear-gradient(135deg, rgb(56 246 255 / 0.7), rgb(0 240 255 / 0.18));
+    --cy-fill-paint: linear-gradient(180deg, rgb(0 240 255 / 0.16), rgb(0 240 255 / 0.06));
+    border-color: transparent;
+    background: transparent;
+    color: var(--cy-cyan-hi);
+    box-shadow: none;
+    transform: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group .pcr-hud-btn[aria-pressed="true"],
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group .pcr-hud-btn[aria-expanded="true"] {
+    --cy-rim-paint: linear-gradient(135deg, #e9feff, rgb(0 240 255 / 0.55));
+    --cy-fill-paint:
+      linear-gradient(#e9feff, #e9feff) center bottom 3px / 14px 2px no-repeat,
+      radial-gradient(80% 70% at 50% 100%, rgb(0 240 255 / 0.42), transparent 75%),
+      linear-gradient(180deg, #0e3a4b, #082736);
+    border-color: transparent;
+    background: transparent;
+    color: #ffffff;
+    box-shadow: none;
+    transform: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group .pcr-hud-btn[aria-pressed="true"] > svg,
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group .pcr-hud-btn[aria-expanded="true"] > svg {
+    filter: drop-shadow(0 0 4px rgb(0 240 255 / 0.85));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-hud-rail-group .pcr-hud-btn:focus-visible {
+    outline-offset: 1px;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-hud-btn-dot {
-    background: var(--color-mint);
+    border-radius: 0;
+    background: var(--cy-mint-hi);
     box-shadow:
-      0 0 0 1.5px #0b0f20,
-      0 0 8px var(--color-mint);
+      0 0 0 1.5px var(--cy-void),
+      0 0 7px var(--cy-mint);
   }
 
-  /* ── Badges, Count Bubbles & Hazard Chip ──────────────────────── */
-  :root[data-guild-theme="cyberpunk"] .pcr-badge {
-    border-radius: 5px;
-    letter-spacing: 0.03em;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft {
-    background: color-mix(in srgb, var(--tone) 16%, #0f162e);
-    border-color: color-mix(in srgb, var(--tone) 54%, transparent);
-    color: var(--tone-hi);
-    text-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft.pcr-tone-gold {
-    background: color-mix(in srgb, var(--color-amber) 17%, #0f162e);
-    border-color: color-mix(in srgb, var(--color-amber) 62%, transparent);
-    color: var(--color-amber-hi);
-    text-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft.pcr-tone-neutral {
-    background: #17203c;
-    border-color: rgb(126 151 191 / 0.45);
-    color: var(--color-ink);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft.pcr-tone-wood {
-    background: color-mix(in srgb, var(--color-oak-light) 42%, #0f162e);
-    border-color: rgb(148 184 238 / 0.48);
-    color: #e4eeff;
-    text-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--solid {
-    background: linear-gradient(180deg, var(--tone-hi), var(--tone) 68%, var(--tone-deep));
-    border-color: color-mix(in srgb, var(--tone-hi) 80%, transparent);
-    color: var(--tone-on);
-    text-shadow: none;
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.38),
-      0 0 10px -3px color-mix(in srgb, var(--tone) 65%, transparent);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--solid.pcr-tone-rose {
-    background: linear-gradient(180deg, #c71262, #8c0a44);
-    color: var(--tone-on);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--solid.pcr-tone-lavender {
-    background: linear-gradient(180deg, var(--tone), var(--tone-deep));
-    color: var(--tone-on);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--solid.pcr-tone-gold {
-    color: var(--cyber-obsidian-ink);
-    text-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline {
-    background: rgb(9 14 30 / 0.65);
-    border-color: color-mix(in srgb, var(--tone) 76%, transparent);
-    color: var(--tone-hi);
-    text-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline.pcr-tone-gold {
-    color: var(--color-amber-hi);
-    border-color: color-mix(in srgb, var(--color-amber) 76%, transparent);
-    text-shadow: none;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline.pcr-tone-neutral {
-    color: var(--color-ink-soft);
-    border-color: rgb(126 151 191 / 0.55);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline.pcr-tone-wood {
-    background: rgb(9 14 30 / 0.72);
-    border-color: rgb(148 184 238 / 0.56);
-    color: #e4eeff;
-    text-shadow: none;
-  }
-
-  :root[data-guild-theme="cyberpunk"] .pcr-count-bubble {
-    border-color: #0b0f20;
-    background: linear-gradient(180deg, #bd105c, #8f0844);
-    color: #ffffff;
-    text-shadow: none;
-    box-shadow: 0 0 10px rgb(189 16 92 / 0.72);
-  }
-
-  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-badge--solid.pcr-tone-rose.pcr-chip-hazard,
-  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-chip-hazard,
-  :root[data-guild-theme="cyberpunk"] .pcr-chip-hazard {
-    background:
-      repeating-linear-gradient(
-        135deg,
-        #3b0d24 0 6px,
-        #34200c 6px 12px
-      );
-    border-color: var(--color-rose);
-    color: #ffe8f2;
-    text-shadow: none;
-    box-shadow:
-      0 0 0 1.5px rgb(255 42 133 / 0.55),
-      0 0 14px rgb(255 42 133 / 0.45);
+  /* Crest: overflow-hidden host, so its border becomes padding and the layers sit inside */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-hud-crest {
+    --cy-bw: 0px;
+    --cy-cut: 10px;
+    --cy-rim-paint: var(--cy-rim);
+    border-width: 0;
+    padding: 2px;
+    filter: drop-shadow(0 0 7px rgb(0 240 255 / 0.22));
   }
   :root[data-guild-theme="cyberpunk"] .pcr-crest {
-    filter: drop-shadow(0 0 6px rgb(255 42 133 / 0.7));
+    filter: drop-shadow(0 0 5px rgb(255 42 133 / 0.6));
   }
 
-  /* ── Cyber Tabs ───────────────────────────────────────────────── */
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs {
-    border-radius: 8px;
-    background: #080c1c;
-    box-shadow:
-      inset 0 2px 5px rgb(0 0 0 / 0.65),
-      inset 0 0 0 1.5px rgb(0 216 245 / 0.34),
-      0 1px 0 rgb(92 242 255 / 0.12);
+  /* ==========================================================================
+   * 8. Badges, count bubbles, hazard chip
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-badge {
+    --cy-bw: 1.5px;
+    --cy-cut: 5px;
+    --cy-rim-paint: color-mix(in srgb, var(--tone) 58%, transparent);
+    --cy-fill-paint: linear-gradient(180deg, var(--tone-wash) 0%, var(--tone-wash-2) 100%);
+    position: relative;
+    color: var(--tone-ink);
+    letter-spacing: 0.04em;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-tab {
-    border-radius: 6px;
-    color: var(--color-ink-soft);
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--sm {
+    --cy-cut: 4px;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-tab:hover:not([aria-selected="true"]):not(:disabled) {
-    background: rgb(0 216 245 / 0.12);
-    color: var(--color-ink);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-tab[aria-selected="true"] {
-    color: var(--tone-on);
-    background: linear-gradient(180deg, var(--tone-hi), var(--tone) 65%, var(--tone-deep));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.45),
-      0 0 14px -3px color-mix(in srgb, var(--tone) 72%, transparent);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs.pcr-tone-rose .pcr-tab[aria-selected="true"],
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs.pcr-tone-lavender .pcr-tab[aria-selected="true"] {
-    background: linear-gradient(180deg, var(--tone), var(--tone-deep));
-    color: var(--tone-on);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs.pcr-tone-gold .pcr-tab[aria-selected="true"],
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs.pcr-tone-gold .pcr-tab[aria-selected="true"] .pcr-pod-name {
-    color: var(--cyber-obsidian-ink);
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft.pcr-tone-mint,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft.pcr-tone-gold {
+    color: var(--tone-ink);
     text-shadow: none;
   }
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft.pcr-tone-wood,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--soft.pcr-tone-neutral {
+    --cy-rim-paint: rgb(143 168 204 / 0.5);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--solid,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--solid.pcr-tone-gold {
+    --cy-rim-paint: linear-gradient(135deg, var(--tone-hi), color-mix(in srgb, var(--tone) 60%, transparent));
+    --cy-fill-paint: linear-gradient(180deg, var(--tone-wash-h) 0%, var(--tone-wash) 100%);
+    color: var(--tone-on);
+    text-shadow: none;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline.pcr-tone-gold {
+    --cy-rim-paint: color-mix(in srgb, var(--tone) 72%, transparent);
+    --cy-fill-paint: rgb(7 11 24 / 0.82);
+    color: var(--tone-ink);
+    text-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline.pcr-tone-wood,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge--outline.pcr-tone-neutral {
+    --cy-rim-paint: rgb(143 168 204 / 0.6);
+  }
+  :root[data-guild-theme="cyberpunk"] button.pcr-badge:hover:not(:disabled) {
+    --cy-rim-paint: var(--tone-hi);
+    filter: drop-shadow(0 0 5px color-mix(in srgb, var(--tone) 50%, transparent));
+  }
+  :root[data-guild-theme="cyberpunk"] button.pcr-badge:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-count-bubble,
+  :root[data-guild-theme="cyberpunk"] .pcr-tabs--dense .pcr-count-bubble {
+    border: 1.5px solid var(--cy-void);
+    border-radius: 3px;
+    background: #c0105c;
+    color: #ffffff;
+    font-variant-numeric: tabular-nums;
+    text-shadow: none;
+    box-shadow: 0 0 8px rgb(255 42 133 / 0.7);
+  }
+
+  /* Full Control hazard: wins over solid rose badge, ink >= 4.5:1 on both stripes */
+  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-badge.pcr-chip-hazard,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-badge--solid.pcr-tone-rose.pcr-chip-hazard,
+  :root[data-guild-theme="cyberpunk"] .pcr-badge.pcr-badge--solid.pcr-text-outline.pcr-chip-hazard {
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-magenta-hi), var(--cy-amber));
+    --cy-fill-paint: repeating-linear-gradient(135deg, #3d0e25 0 6px, #3a2a06 6px 12px);
+    border-color: transparent;
+    background: transparent;
+    color: #ffe3f0;
+    text-shadow: none;
+    box-shadow: none;
+    animation: none;
+    filter: drop-shadow(0 0 6px rgb(255 42 133 / 0.5));
+  }
+
+  /* ==========================================================================
+   * 9. Tabs: angular segments with a glowing laser beacon
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-tabs {
+    border-radius: 0;
+    background: rgb(5 8 18 / 0.82);
+    box-shadow:
+      inset 0 0 0 1px rgb(0 240 255 / 0.26),
+      inset 0 1px 0 rgb(0 240 255 / 0.12);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tab {
+    --cy-bw: 0px;
+    --cy-cut: 6px;
+    --cy-rim-paint: transparent;
+    --cy-fill-paint: transparent;
+    color: var(--color-ink-soft);
+    letter-spacing: 0.03em;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tab:hover:not([aria-selected="true"]):not(:disabled) {
+    --cy-fill-paint: linear-gradient(180deg, rgb(0 240 255 / 0.12), rgb(0 240 255 / 0.04));
+    background: transparent;
+    color: var(--color-ink);
+    transform: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tab[aria-selected="true"],
+  :root[data-guild-theme="cyberpunk"] .pcr-tab[aria-selected="true"].pcr-text-outline,
+  :root[data-guild-theme="cyberpunk"] .pcr-tabs.pcr-tone-gold .pcr-tab[aria-selected="true"] {
+    --cy-rim-paint: linear-gradient(135deg, var(--tone-hi), color-mix(in srgb, var(--tone) 38%, transparent));
+    --cy-fill-paint:
+      linear-gradient(var(--tone-hi), var(--tone-hi)) center bottom / 100% 2px no-repeat,
+      linear-gradient(0deg, color-mix(in srgb, var(--tone) 34%, transparent), transparent 9px) bottom / 100% 9px no-repeat,
+      linear-gradient(180deg, var(--tone-wash) 0%, var(--tone-wash-2) 100%);
+    background: transparent;
+    color: var(--tone-on);
+    text-shadow: none;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tab[aria-selected="true"] .pcr-pod-name,
+  :root[data-guild-theme="cyberpunk"] .pcr-tabs.pcr-tone-gold .pcr-tab[aria-selected="true"] .pcr-pod-name {
+    color: inherit;
+  }
   :root[data-guild-theme="cyberpunk"] .pcr-tab:focus-visible {
-    outline: 2.5px solid var(--color-gold-hi);
+    z-index: 1;
+    outline: 2px solid var(--pcr-focus-ring);
     outline-offset: 1px;
   }
 
+  /* Ribbon tabs: folder-cut segments on a laser baseline */
   :root[data-guild-theme="cyberpunk"] .pcr-tabs--ribbon {
     border-radius: 0;
+    border-bottom: 1px solid rgb(0 240 255 / 0.45);
     background: transparent;
-    border-bottom: 2px solid rgb(0 216 245 / 0.5);
-    box-shadow: 0 2px 12px -4px rgb(0 216 245 / 0.35);
+    box-shadow: 0 6px 10px -8px rgb(0 240 255 / 0.4);
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs--ribbon .pcr-tab {
-    border-radius: 6px 6px 0 0;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs--ribbon .pcr-tab[aria-selected="true"] {
-    box-shadow:
-      inset 0 2px 0 rgb(255 255 255 / 0.45),
-      inset 0 0 0 1px color-mix(in srgb, var(--tone-hi) 85%, transparent),
-      0 -2px 14px -4px color-mix(in srgb, var(--tone) 70%, transparent);
-  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tabs--ribbon .pcr-tab,
   :root[data-guild-theme="cyberpunk"] .pcr-tabs--wrap .pcr-tab,
   :root[data-guild-theme="cyberpunk"] .pcr-tabs--ribbon.pcr-tabs--dense .pcr-tab {
-    border-radius: 6px 6px 0 0;
+    --cy-br: 0px;
+    --cy-tr: 0px;
+    border-radius: 0;
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-tabs--dense .pcr-count-bubble {
-    background: #bd105c;
-    color: #ffffff;
-    border-color: #0b0f20;
-    text-shadow: none;
+  :root[data-guild-theme="cyberpunk"] .pcr-tabs--ribbon .pcr-tab[aria-selected="true"] {
+    box-shadow: none;
   }
 
-  /* ── Cyber-Switch Toggles ─────────────────────────────────────── */
+  /* ==========================================================================
+   * 10. Controls: faceted switch, telemetry slider, select, inputs, tooltip, gauge, keycap
+   * ========================================================================== */
   :root[data-guild-theme="cyberpunk"] .pcr-toggle {
-    border-radius: 6px;
-    border: 2px solid rgb(0 216 245 / 0.44);
-    background: #080c1c;
-    box-shadow:
-      inset 0 2px 5px rgb(0 0 0 / 0.65),
-      0 0 8px -4px rgb(0 216 245 / 0.3);
+    --cy-bw: 2px;
+    --cy-cut: 6px;
+    --cy-rim-paint: rgb(0 240 255 / 0.45);
+    --cy-fill-paint:
+      repeating-linear-gradient(90deg, rgb(143 168 204 / 0.1) 0 1px, transparent 1px 4px),
+      #060b18;
+    box-shadow: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-toggle[aria-checked="true"] {
-    border-color: var(--tone-hi);
-    background: linear-gradient(90deg, var(--tone-deep), var(--tone) 65%, var(--tone-hi));
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.35),
-      0 0 14px -2px color-mix(in srgb, var(--tone) 78%, transparent);
+    --cy-rim-paint: linear-gradient(135deg, var(--tone-hi), var(--tone));
+    --cy-fill-paint:
+      radial-gradient(60% 90% at 30% 50%, color-mix(in srgb, var(--tone) 40%, transparent), transparent 80%),
+      linear-gradient(90deg, var(--tone-wash-2), var(--tone-wash-h));
+    border-color: transparent;
+    background: transparent;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-toggle-knob {
-    border-radius: 4px;
-    border: 1.5px solid rgb(92 242 255 / 0.55);
-    background: linear-gradient(180deg, #324070, #1a2344);
-    box-shadow:
-      inset 0 1px 0 rgb(255 255 255 / 0.25),
-      0 2px 4px rgb(0 0 0 / 0.55);
+    border: 0;
+    border-radius: 0;
+    background: linear-gradient(180deg, #6b84aa, #3a4c70);
+    box-shadow: none;
+    clip-path: polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-toggle[aria-checked="true"] .pcr-toggle-knob {
-    border-color: #ffffff;
-    background: linear-gradient(180deg, #ffffff, color-mix(in srgb, var(--tone-hi) 65%, #ffffff));
-    box-shadow:
-      0 0 10px color-mix(in srgb, var(--tone-hi) 85%, transparent),
-      0 2px 4px rgb(0 0 0 / 0.55);
+    background: linear-gradient(180deg, #ffffff, var(--tone-hi));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-toggle:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 3px;
   }
 
-  /* ── Neon Energy Sliders ──────────────────────────────────────── */
   :root[data-guild-theme="cyberpunk"] .pcr-slider {
-    border-radius: 4px;
-    border: 1.5px solid rgb(0 216 245 / 0.42);
-    background: linear-gradient(
-      to right,
-      var(--tone) 0%,
-      var(--tone-hi) var(--slider-pct, 0%),
-      #080c1c var(--slider-pct, 0%),
-      #080c1c 100%
-    );
-    box-shadow:
-      inset 0 1.5px 4px rgb(0 0 0 / 0.7),
-      0 0 10px -4px color-mix(in srgb, var(--tone) 45%, transparent);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-slider:focus-visible {
-    box-shadow:
-      0 0 0 3px rgb(92 242 255 / 0.42),
-      inset 0 1.5px 4px rgb(0 0 0 / 0.7);
+    border: 1px solid rgb(0 240 255 / 0.4);
+    border-radius: 0;
+    background:
+      repeating-linear-gradient(90deg, rgb(232 244 255 / 0.14) 0 1px, transparent 1px 10%),
+      linear-gradient(
+        to right,
+        var(--tone-deep) 0%,
+        var(--tone) var(--slider-pct, 0%),
+        #060b18 var(--slider-pct, 0%),
+        #060b18 100%
+      );
+    box-shadow: 0 0 10px -4px color-mix(in srgb, var(--tone) 55%, transparent);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-slider::-webkit-slider-runnable-track {
-    border-radius: 4px;
+    border-radius: 0;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-slider::-webkit-slider-thumb {
-    border-radius: 4px;
-    border: 2px solid #0b0f20;
-    background: linear-gradient(180deg, #ffffff, var(--tone-hi) 45%, var(--tone));
-    box-shadow:
-      0 0 0 1px var(--tone-hi),
-      0 0 12px color-mix(in srgb, var(--tone) 85%, transparent);
+    width: 18px;
+    height: 18px;
+    margin-top: -5px;
+    border: 0;
+    border-radius: 0;
+    background: linear-gradient(135deg, #ffffff 0%, var(--tone-hi) 45%, var(--tone) 100%);
+    box-shadow: none;
+    clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-slider:hover:not(:disabled)::-webkit-slider-thumb {
+    transform: scale(1.12);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-slider::-moz-range-track {
-    border-radius: 4px;
+    border-radius: 0;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-slider::-moz-range-progress {
-    border-radius: 4px;
-    background: linear-gradient(90deg, var(--tone-deep), var(--tone-hi));
+    border-radius: 0;
+    background: linear-gradient(90deg, var(--tone-deep), var(--tone));
   }
   :root[data-guild-theme="cyberpunk"] .pcr-slider::-moz-range-thumb {
-    border-radius: 4px;
-    border: 2px solid #0b0f20;
-    background: linear-gradient(180deg, #ffffff, var(--tone-hi) 45%, var(--tone));
-    box-shadow:
-      0 0 0 1px var(--tone-hi),
-      0 0 12px color-mix(in srgb, var(--tone) 85%, transparent);
+    width: 18px;
+    height: 18px;
+    border: 0;
+    border-radius: 0;
+    background: linear-gradient(135deg, #ffffff 0%, var(--tone-hi) 45%, var(--tone) 100%);
+    box-shadow: none;
+    clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-slider:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 5px;
+    box-shadow: 0 0 10px -4px color-mix(in srgb, var(--tone) 55%, transparent);
   }
 
-  /* ── Cyber Selects ────────────────────────────────────────────── */
-  :root[data-guild-theme="cyberpunk"] .pcr-select {
-    border-radius: 8px;
-    border-color: rgb(0 216 245 / 0.56);
-    background: linear-gradient(180deg, #131b36, #0b1024);
-    color: var(--color-ink);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.2),
-      0 2px 10px -4px rgb(2 6 18 / 0.85);
+  /* Select: the wrap carries the chamfered frame so the native control and its outline stay whole */
+  :root[data-guild-theme="cyberpunk"] .pcr-select-wrap {
+    --cy-bw: 0px;
+    --cy-cut: 7px;
+    --cy-rim-paint: linear-gradient(135deg, rgb(56 246 255 / 0.7), rgb(0 240 255 / 0.25));
+    --cy-fill-paint:
+      repeating-linear-gradient(180deg, rgb(255 255 255 / 0.02) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, #0f1830, #08101f);
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-select--sm {
-    border-radius: 6px;
+  :root[data-guild-theme="cyberpunk"] .pcr-select-wrap:has(.pcr-select:hover:not(:disabled)),
+  :root[data-guild-theme="cyberpunk"] .pcr-select-wrap:has(.pcr-select:focus-visible) {
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.55));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-select {
+    border-color: transparent;
+    border-radius: 0;
+    background: transparent;
+    color: var(--color-ink);
+    box-shadow: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-select:hover:not(:disabled) {
-    border-color: var(--color-gold-hi);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.32),
-      0 0 12px -4px rgb(0 216 245 / 0.55);
+    border-color: transparent;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-select option {
-    background: #0e1429;
+    background: #0b1326;
     color: var(--color-ink);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-select-chevron {
-    border-radius: 5px;
-    border: 1.5px solid rgb(92 242 255 / 0.65);
-    background: linear-gradient(180deg, #1f2b52, #101730);
-    color: var(--color-gold-hi);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.25),
-      0 0 8px -2px rgb(0 216 245 / 0.45);
+    border: 0;
+    border-radius: 0;
+    background: rgb(0 240 255 / 0.14);
+    color: var(--cy-cyan-hi);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.45);
+    clip-path: polygon(4px 0, 100% 0, 100% calc(100% - 4px), calc(100% - 4px) 100%, 0 100%, 0 4px);
   }
 
-  /* ── Cyber Tooltips ───────────────────────────────────────────── */
   :root[data-guild-theme="cyberpunk"] .pcr-tooltip {
-    border-radius: 6px;
-    border: 1.5px solid var(--color-gold);
-    background: rgb(11 16 34 / 0.96);
+    --cy-bw: 1.5px;
+    --cy-cut: 6px;
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.35));
+    --cy-fill-paint: linear-gradient(180deg, #0d1630, #08101f);
     color: var(--color-ink);
-    box-shadow:
-      0 0 18px -4px rgb(0 216 245 / 0.48),
-      0 10px 24px -8px rgb(2 6 18 / 0.92);
+    box-shadow: 0 10px 24px -10px rgb(0 2 10 / 0.9);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-tooltip-arrow {
+    border-color: rgb(0 240 255 / 0.6);
+    background: #0b1428;
   }
 
-  /* ── Neon Laser Gauges ────────────────────────────────────────── */
   :root[data-guild-theme="cyberpunk"] .pcr-gauge-track {
-    border-radius: 4px;
-    border-color: rgb(0 216 245 / 0.44);
-    background: linear-gradient(180deg, #060916 0%, #0d1328 100%);
-    box-shadow:
-      inset 0 2px 4px rgb(0 0 0 / 0.72),
-      0 0 10px -5px rgb(0 216 245 / 0.35);
+    border: 1px solid rgb(0 240 255 / 0.4);
+    border-radius: 0;
+    background:
+      repeating-linear-gradient(90deg, rgb(232 244 255 / 0.06) 0 1px, transparent 1px 8px),
+      #050a16;
+    box-shadow: inset 0 0 8px rgb(0 0 0 / 0.7);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-gauge-fill {
-    border-radius: 2px;
-    background: linear-gradient(90deg, var(--tone-deep) 0%, var(--tone) 72%, var(--tone-hi) 100%);
+    border-radius: 0;
+    background: linear-gradient(90deg, var(--tone-deep) 0%, var(--tone) 78%, var(--tone-hi) 100%);
     box-shadow:
-      0 0 12px color-mix(in srgb, var(--tone) 75%, transparent),
-      inset -2px 0 6px rgb(255 255 255 / 0.75);
+      0 0 10px color-mix(in srgb, var(--tone) 65%, transparent),
+      inset -2px 0 0 #ffffff;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-gauge-fill::after {
     top: 1px;
-    left: 2px;
-    right: 2px;
-    height: 2px;
-    border-radius: 2px;
-    background: linear-gradient(90deg, rgb(255 255 255 / 0.25), rgb(255 255 255 / 0.85));
+    left: 0;
+    right: 0;
+    height: 1px;
+    border-radius: 0;
+    background: rgb(255 255 255 / 0.55);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-gauge-tick {
-    background: rgb(4 7 18 / 0.86);
-    box-shadow: 1px 0 0 rgb(92 242 255 / 0.28);
+    background: rgb(5 8 16 / 0.9);
+    box-shadow: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-gauge--unknown .pcr-gauge-track {
-    background: repeating-linear-gradient(
-      135deg,
-      #0a0f22 0 6px,
-      #172140 6px 12px
-    );
+    background: repeating-linear-gradient(135deg, #0a1124 0 6px, #152240 6px 12px);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-gauge-value,
+  :root[data-guild-theme="cyberpunk"] .pcr-tabular {
+    font-variant-numeric: tabular-nums slashed-zero;
   }
 
-  /* ── Segmented Cyber-Scanner Portraits ────────────────────────── */
+  :root[data-guild-theme="cyberpunk"] .pcr-keycap {
+    border: 1px solid rgb(0 240 255 / 0.5);
+    border-radius: 0;
+    background: rgb(0 240 255 / 0.1);
+    color: var(--cy-cyan-hi);
+    letter-spacing: 0.04em;
+    clip-path: polygon(3px 0, 100% 0, 100% calc(100% - 3px), calc(100% - 3px) 100%, 0 100%, 0 3px);
+  }
+
+  /* ==========================================================================
+   * 11. Scanner portraits with optical reticle brackets
+   * ========================================================================== */
   :root[data-guild-theme="cyberpunk"] .pcr-portrait {
     --pf-ring-bg:
-      repeating-conic-gradient(
-        from 0deg,
-        rgb(7 11 24 / 0.72) 0deg 2.5deg,
-        transparent 2.5deg 18deg
-      ),
-      conic-gradient(
-        from 210deg,
-        #5cf2ff,
-        #00d8f5,
-        #9d5cff,
-        #ff2a85,
-        #00d8f5,
-        #5cf2ff
-      );
+      repeating-conic-gradient(from 0deg, rgb(5 8 16 / 0.75) 0deg 2.5deg, transparent 2.5deg 18deg),
+      conic-gradient(from 210deg, #38f6ff, #00f0ff, #9d4edd, #ff2a85, #00f0ff, #38f6ff);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait--worker {
     --pf-ring-bg:
-      repeating-conic-gradient(
-        from 0deg,
-        rgb(7 11 24 / 0.72) 0deg 2.5deg,
-        transparent 2.5deg 18deg
-      ),
-      conic-gradient(
-        from 210deg,
-        #96f7ff,
-        #00d8f5,
-        #006d91,
-        #5cf2ff,
-        #00b8d9,
-        #96f7ff
-      );
+      repeating-conic-gradient(from 0deg, rgb(5 8 16 / 0.75) 0deg 2.5deg, transparent 2.5deg 18deg),
+      conic-gradient(from 210deg, #9af9ff, #00f0ff, #006d80, #38f6ff, #00b8d0, #9af9ff);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-portrait:not(.pcr-portrait--plain)::before {
+    --rt: max(5px, calc(var(--pf-size) * 0.18));
+    content: "";
+    position: absolute;
+    inset: -4px;
+    background:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right top / var(--rt) 1.5px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right top / 1.5px var(--rt) no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left bottom / var(--rt) 1.5px no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left bottom / 1.5px var(--rt) no-repeat;
+    opacity: 0.85;
+    pointer-events: none;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-edge {
-    background: #070b18;
-    box-shadow: 0 0 12px -2px rgb(0 216 245 / 0.52);
+    background: var(--cy-void);
+    box-shadow: 0 0 12px -2px rgb(0 240 255 / 0.5);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-bevel {
-    background: #0a0f22;
+    background: #08101f;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-well {
     background: radial-gradient(
       circle at 50% 34%,
-      color-mix(in srgb, var(--pf-accent) 26%, #192447) 0%,
-      #0e152d 62%,
-      #070b18 100%
+      color-mix(in srgb, var(--pf-accent) 26%, #17244a) 0%,
+      #0d1530 62%,
+      var(--cy-void) 100%
     );
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-portrait--plain.pcr-portrait--hex .pcr-portrait-well {
-    box-shadow: inset 0 0 0 1.5px rgb(0 216 245 / 0.45);
-  }
+  :root[data-guild-theme="cyberpunk"] .pcr-portrait--plain.pcr-portrait--hex .pcr-portrait-well,
   :root[data-guild-theme="cyberpunk"] .pcr-portrait--plain.pcr-portrait--circle .pcr-portrait-well::after {
-    box-shadow: inset 0 0 0 1.5px rgb(0 216 245 / 0.45);
+    box-shadow: inset 0 0 0 1.5px rgb(0 240 255 / 0.45);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-fallback {
-    color: #eff6ff;
-    text-shadow: 0 0 12px color-mix(in srgb, var(--pf-accent) 85%, #00d8f5);
+    color: var(--color-ink);
+    text-shadow: 0 0 12px color-mix(in srgb, var(--pf-accent) 85%, var(--cy-cyan));
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait[data-state="idle_sleeping"] {
-    --pf-halo: #9d5cff;
+    --pf-halo: var(--cy-violet);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait[data-state="idle_sleeping"] .pcr-portrait-img {
     filter: saturate(0.68) brightness(0.86);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-monogram {
-    border-color: #0b0f20;
+    border: 1.5px solid var(--cy-void);
+    border-radius: 3px;
+    background: linear-gradient(180deg, var(--tone-wash-h), var(--tone-wash));
     color: var(--tone-on);
     text-shadow: none;
     box-shadow:
-      0 0 10px -2px color-mix(in srgb, var(--tone) 75%, transparent),
-      0 2px 4px rgb(0 0 0 / 0.65);
+      inset 0 0 0 1px color-mix(in srgb, var(--tone-hi) 70%, transparent),
+      0 0 8px -2px color-mix(in srgb, var(--tone) 75%, transparent);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-crown {
-    filter: drop-shadow(0 0 6px rgb(255 184 0 / 0.72));
+    filter: drop-shadow(0 0 6px rgb(255 184 0 / 0.7));
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-bubble {
-    border-color: #0b0f20;
-    box-shadow: 0 0 10px rgb(0 0 0 / 0.65);
+    border: 1.5px solid var(--cy-void);
+    border-radius: 3px;
+    box-shadow: 0 0 10px rgb(0 0 0 / 0.6);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-bubble--alert {
-    background: linear-gradient(180deg, #bd105c, #8f0844);
+    background: #c0105c;
     color: #ffffff;
     text-shadow: none;
-    box-shadow: 0 0 12px rgb(189 16 92 / 0.85);
+    box-shadow: 0 0 10px rgb(255 42 133 / 0.8);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-portrait-bubble--sleep {
-    background: #11162b;
-    border-color: var(--color-lavender);
-    color: var(--color-lavender-hi);
-    box-shadow: 0 0 10px rgb(157 92 255 / 0.55);
+    background: #1a1236;
+    border-color: var(--cy-violet);
+    color: var(--cy-violet-hi);
+    box-shadow: 0 0 10px rgb(157 78 221 / 0.55);
   }
 
-  /* ── Overlays: Scrim, Modal, Drawer, Menu, Toast ──────────────── */
+  /* ==========================================================================
+   * 12. Overlays: scrim, terminal menus, toasts, holographic reward burst
+   * ========================================================================== */
   :root[data-guild-theme="cyberpunk"] .pcr-scrim {
     background:
-      radial-gradient(110% 80% at 50% 0%, rgb(0 216 245 / 0.14) 0%, transparent 56%),
-      radial-gradient(90% 65% at 88% 100%, rgb(255 42 133 / 0.12) 0%, transparent 56%),
+      repeating-linear-gradient(180deg, rgb(0 240 255 / 0.025) 0 1px, transparent 1px 4px),
+      radial-gradient(110% 80% at 50% 0%, rgb(0 240 255 / 0.12) 0%, transparent 56%),
+      radial-gradient(90% 65% at 88% 100%, color-mix(in srgb, var(--cy-signal-2) 12%, transparent) 0%, transparent 56%),
       var(--pcr-scrim);
-    backdrop-filter: blur(6px) saturate(1.25);
-    -webkit-backdrop-filter: blur(6px) saturate(1.25);
+    backdrop-filter: blur(5px) saturate(1.2);
+    -webkit-backdrop-filter: blur(5px) saturate(1.2);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-scrim--light {
-    background: color-mix(in srgb, var(--pcr-scrim) 52%, transparent);
+    background: color-mix(in srgb, var(--pcr-scrim) 50%, transparent);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
 
-  :root[data-guild-theme="cyberpunk"] .pcr-modal-footer {
-    border-top: 1.5px solid rgb(0 216 245 / 0.32);
-    background: rgb(8 12 26 / 0.86);
-  }
-
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer--right,
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer--bottom {
-    --panel-radius: 10px;
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize {
-    border-radius: 4px;
-    border-color: var(--color-gold-hi);
-    background: linear-gradient(180deg, var(--color-gold-deep), var(--color-gold), var(--color-gold-deep));
-    box-shadow: 0 0 12px rgb(0 216 245 / 0.58);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize::before {
-    background: repeating-linear-gradient(
-      180deg,
-      #070b18 0 3px,
-      transparent 3px 6px
-    );
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize:focus-visible {
-    outline: 2.5px solid var(--color-gold-hi);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-sheet-grabber {
-    background: var(--color-gold);
-    box-shadow: 0 0 10px rgb(0 216 245 / 0.72);
-  }
-
   :root[data-guild-theme="cyberpunk"] .pcr-menu {
-    border-radius: 8px;
-    border: 1.5px solid rgb(0 216 245 / 0.65);
-    background: rgb(11 16 34 / 0.96);
-    backdrop-filter: blur(14px) saturate(1.4);
-    -webkit-backdrop-filter: blur(14px) saturate(1.4);
+    --cy-bw: 1.5px;
+    --cy-cut: 10px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi), transparent) 12px 0 / 46% 1.5px no-repeat,
+      var(--cy-fill-glass);
     color: var(--color-ink);
-    box-shadow:
-      0 0 24px -6px rgb(0 216 245 / 0.42),
-      0 18px 38px -12px rgb(2 6 18 / 0.94);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: 0 18px 38px -16px rgb(0 2 10 / 0.95);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-menu::after {
+    backdrop-filter: blur(14px) saturate(1.35);
+    -webkit-backdrop-filter: blur(14px) saturate(1.35);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-title,
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-menu-title {
+    color: var(--cy-cyan-hi);
+    font-family: var(--font-mono);
+    letter-spacing: 0.14em;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-menu-item {
-    border-radius: 6px;
+    border-radius: 0;
     color: var(--color-ink-soft);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-menu-item:hover,
   :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible {
-    background: rgb(0 216 245 / 0.14);
+    background: linear-gradient(90deg, rgb(0 240 255 / 0.18), rgb(0 240 255 / 0.04));
     color: #ffffff;
+    box-shadow: inset 2px 0 0 var(--cy-cyan-hi);
   }
-  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible {
-    box-shadow: inset 0 0 0 1.5px var(--color-gold-hi);
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: -2px;
   }
   :root[data-guild-theme="cyberpunk"] .pcr-menu-item[aria-checked="true"] {
-    background: rgb(0 216 245 / 0.22);
-    color: var(--color-gold-hi);
-    box-shadow: inset 2px 0 0 var(--color-gold-hi);
+    background: linear-gradient(90deg, rgb(0 240 255 / 0.24), rgb(0 240 255 / 0.06));
+    color: var(--cy-cyan-hi);
+    box-shadow: inset 3px 0 0 var(--cy-cyan-hi);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-menu-code {
-    border-radius: 4px;
-    border-color: rgb(0 216 245 / 0.45);
-    background: rgb(0 216 245 / 0.08);
-    color: var(--color-gold-hi);
+    border-color: rgb(0 240 255 / 0.5);
+    border-radius: 0;
+    background: rgb(0 240 255 / 0.08);
+    color: var(--cy-cyan-hi);
+    font-family: var(--font-mono);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-menu-check {
-    color: var(--color-gold-hi);
+    color: var(--cy-cyan-hi);
   }
 
+  /* Toast: overflow-hidden host, so its border becomes padding (content position unchanged) */
   :root[data-guild-theme="cyberpunk"] .pcr-toast {
-    border-radius: 8px;
-    border: 1.5px solid color-mix(in srgb, var(--tone) 68%, #1e2c54);
-    background: linear-gradient(180deg, #131b36, #0b1024);
-    box-shadow:
-      0 0 22px -6px color-mix(in srgb, var(--tone) 52%, transparent),
-      inset 0 1px 0 rgb(92 242 255 / 0.2),
-      0 14px 30px -10px rgb(2 6 18 / 0.92);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-toast::before {
-    width: 4px;
-    background: linear-gradient(180deg, var(--tone-hi), var(--tone));
-    box-shadow: 0 0 12px color-mix(in srgb, var(--tone) 82%, transparent);
+    --cy-bw: 0px;
+    --cy-cut: 10px;
+    --cy-rim-paint: linear-gradient(135deg, var(--tone-hi), color-mix(in srgb, var(--tone) 30%, transparent));
+    --cy-fill-paint:
+      linear-gradient(var(--tone-hi), var(--tone)) left 1px top 10px / 3px calc(100% - 20px) no-repeat,
+      var(--cy-fill-glass);
+    border-width: 0;
+    padding: 12px 12px 15px 18px;
+    box-shadow: 0 14px 30px -12px rgb(0 2 10 / 0.92);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-toast-jewel {
-    border-radius: 7px;
-    border: 1.5px solid var(--tone-hi);
-    background: radial-gradient(
-      circle at 35% 30%,
-      var(--tone-hi),
-      var(--tone) 60%,
-      var(--tone-deep)
-    );
+    border: 0;
+    border-radius: 0;
+    background: linear-gradient(180deg, var(--tone-wash-h), var(--tone-wash));
     color: var(--tone-on);
-    box-shadow: 0 0 14px -2px color-mix(in srgb, var(--tone) 72%, transparent);
-  }
-  :root[data-guild-theme="cyberpunk"] .pcr-toast.pcr-tone-rose .pcr-toast-jewel {
-    background: linear-gradient(180deg, var(--tone), var(--tone-deep));
-    color: #ffffff;
+    box-shadow: inset 0 0 0 1.5px var(--tone-hi);
+    clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-toast-timer {
     left: 4px;
@@ -1190,88 +1506,378 @@
     box-shadow: 0 0 8px color-mix(in srgb, var(--tone) 75%, transparent);
   }
 
-  /* ── Holographic Reward Burst ─────────────────────────────────── */
   :root[data-guild-theme="cyberpunk"] .pcr-burst-rays {
     background: repeating-conic-gradient(
       from 0deg,
-      color-mix(in srgb, var(--tone-hi) 68%, transparent) 0deg 6deg,
-      transparent 6deg 20deg
+      color-mix(in srgb, var(--tone-hi) 66%, transparent) 0deg 5deg,
+      transparent 5deg 20deg
     );
   }
   :root[data-guild-theme="cyberpunk"] .pcr-burst-glow {
     background: radial-gradient(
       circle,
-      rgb(92 242 255 / 0.85) 0%,
+      rgb(56 246 255 / 0.85) 0%,
       color-mix(in srgb, var(--tone) 55%, transparent) 42%,
       transparent 70%
     );
   }
   :root[data-guild-theme="cyberpunk"] .pcr-burst-icon {
-    filter:
-      drop-shadow(0 6px 12px rgb(2 6 18 / 0.75))
-      drop-shadow(0 0 22px rgb(0 216 245 / 0.9));
+    filter: drop-shadow(0 6px 12px rgb(0 2 10 / 0.75)) drop-shadow(0 0 22px rgb(0 240 255 / 0.85));
   }
   :root[data-guild-theme="cyberpunk"] .pcr-burst-label {
-    color: #eff6ff;
+    color: var(--color-ink);
+    letter-spacing: 0.06em;
     text-shadow:
-      0 0 18px color-mix(in srgb, var(--tone) 88%, transparent),
-      0 2px 6px rgb(2 6 18 / 0.9);
+      0 0 18px color-mix(in srgb, var(--tone) 85%, transparent),
+      0 2px 6px rgb(0 2 10 / 0.9);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-burst-recipient {
-    border-radius: 6px;
-    border-color: var(--color-gold);
-    background: #0e1429;
-    color: var(--color-gold-hi);
-    box-shadow: 0 0 16px -3px rgb(0 216 245 / 0.65);
+    border-color: var(--cy-cyan);
+    border-radius: 0;
+    background: #0b1326;
+    color: var(--cy-cyan-hi);
+    box-shadow: 0 0 16px -3px rgb(0 240 255 / 0.65);
+    clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
   }
   :root[data-guild-theme="cyberpunk"] .pcr-sparkle {
-    background: radial-gradient(
-      circle,
-      #ffffff 0 22%,
-      var(--color-gold-hi) 48%,
-      var(--color-rose) 82%
-    );
+    background: radial-gradient(circle, #ffffff 0 22%, var(--cy-cyan-hi) 48%, var(--cy-magenta) 82%);
+  }
+
+  /* ==========================================================================
+   * 13. Build Mode: cyber-deck dock, holographic reticle tiles, ROOM PRESETS terminal
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel[role="toolbar"] {
+    --cy-cut: 14px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.2)) 16px 0 / 34% 2px no-repeat,
+      linear-gradient(90deg, var(--cy-signal-2), transparent) right 16px bottom 0 / 18% 2px no-repeat,
+      var(--cy-fill-glass);
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-catalog-tile {
+    --cy-bw: 2px;
+    --cy-cut: 8px;
+    --cy-rim-paint: linear-gradient(135deg, rgb(56 246 255 / 0.55), rgb(0 240 255 / 0.15));
+    --cy-fill-paint:
+      radial-gradient(90% 70% at 50% 0%, rgb(0 240 255 / 0.1) 0%, transparent 65%),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 8px 8px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 8px 8px,
+      linear-gradient(180deg, #111b35, #0a1124);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-catalog-tile:hover:not(:disabled):not([aria-pressed="true"]) {
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.35));
+    border-color: transparent;
+    box-shadow: none;
+    transform: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-catalog-tile[aria-pressed="true"] {
+    --cy-rim-paint: linear-gradient(135deg, #e9feff, var(--cy-cyan));
+    --cy-fill-paint:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 4px top 4px / 9px 1.5px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 4px top 4px / 1.5px 9px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) left 4px bottom 4px / 9px 1.5px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) left 4px bottom 4px / 1.5px 9px no-repeat,
+      radial-gradient(85% 85% at 50% 50%, rgb(0 240 255 / 0.3) 0%, transparent 72%),
+      repeating-linear-gradient(180deg, rgb(0 240 255 / 0.06) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, #0d2a40, #081a2c);
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
+    transform: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-catalog-tile:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-catalog-tile:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-menu {
+    --cy-bw: 2px;
+    --cy-cut: 12px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.1)) 14px 0 / 52% 2px no-repeat,
+      var(--cy-fill-glass);
+    color: var(--color-ink);
+    box-shadow: 0 22px 44px -16px rgb(0 2 10 / 0.95);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-menu::after {
+    backdrop-filter: blur(14px) saturate(1.35);
+    -webkit-backdrop-filter: blur(14px) saturate(1.35);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-menu-glyph {
+    border-color: rgb(0 240 255 / 0.55);
+    border-radius: 0;
+    background: rgb(0 240 255 / 0.12);
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-item {
+    border-color: transparent;
+    border-radius: 0;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-item:hover:not(:disabled):not(:focus-visible) {
+    border-color: transparent;
+    background: linear-gradient(90deg, rgb(0 240 255 / 0.14), rgb(0 240 255 / 0.02));
+    box-shadow: inset 2px 0 0 var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-item:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-item:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+    border-color: transparent;
+    background: rgb(0 240 255 / 0.1);
+    box-shadow: inset 2px 0 0 var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-item-icon {
+    --cy-bw: 1.5px;
+    --cy-cut: 7px;
+    --cy-rim-paint: linear-gradient(135deg, var(--tone-hi), color-mix(in srgb, var(--tone) 35%, transparent));
+    --cy-fill-paint: linear-gradient(180deg, var(--tone-wash), var(--tone-wash-2));
+    position: relative;
+    color: var(--tone-ink);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-item-chevron {
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-layouts-menu-sep {
+    background: linear-gradient(90deg, rgb(0 240 255 / 0.6), rgb(0 240 255 / 0.12) 70%, transparent);
+  }
+
+  /* ==========================================================================
+   * 14. Activity filter chips: angular segments with a laser beacon
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip {
+    --cy-bw: 1.5px;
+    --cy-cut: 6px;
+    --cy-rim-paint: rgb(0 240 255 / 0.34);
+    --cy-fill-paint: linear-gradient(180deg, #0e1730, #0a1124);
+    position: relative;
+    color: var(--color-ink-soft);
+    letter-spacing: 0.03em;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip:hover:not([aria-pressed="true"]) {
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.35));
+    --cy-fill-paint: linear-gradient(180deg, #0f3346, #0b2536);
+    border-color: transparent;
+    background: transparent;
+    color: #ffffff;
+    transform: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip[aria-pressed="true"] {
+    --cy-rim-paint: linear-gradient(135deg, #e9feff, var(--cy-cyan));
+    --cy-fill-paint:
+      linear-gradient(#e9feff, #e9feff) center bottom / 100% 2px no-repeat,
+      linear-gradient(0deg, rgb(0 240 255 / 0.34), transparent 9px) bottom / 100% 9px no-repeat,
+      linear-gradient(180deg, #0d4556, #08303e);
+    border-color: transparent;
+    background: transparent;
+    color: #e6fdff;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-filter-chip:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* ==========================================================================
+   * 15. Minimap: orbital radar module (reticles, coordinate ticks, viewport lock frame)
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-minimap {
+    --cy-cut: 12px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 5px top 5px / 12px 1.5px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 5px top 5px / 1.5px 12px no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left 5px bottom 5px / 12px 1.5px no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left 5px bottom 5px / 1.5px 12px no-repeat,
+      repeating-linear-gradient(90deg, rgb(0 240 255 / 0.45) 0 1px, transparent 1px 8px) left 22px bottom 3px / 46% 3px no-repeat,
+      var(--cy-fill-glass);
+    --minimap-well: rgb(3 6 14 / 0.75);
+    --minimap-well-ring: rgb(0 240 255 / 0.24);
+    --minimap-floor: #0b1430;
+    --minimap-floor-edge: rgb(0 240 255 / 0.75);
+    --minimap-grid: rgb(0 240 255 / 0.44);
+    --minimap-object-stroke: var(--cy-void);
+    --minimap-reticle: var(--cy-cyan-hi);
+    --minimap-reticle-fill: rgb(0 240 255 / 0.08);
+    --minimap-reticle-tick: #e9feff;
+    --minimap-reticle-glow: rgb(0 240 255 / 0.9);
+    --minimap-label: var(--cy-cyan-hi);
+    box-shadow: 0 14px 30px -14px rgb(0 2 10 / 0.9);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-minimap-svg {
+    border-radius: 0;
+    background:
+      radial-gradient(circle at 50% 50%, rgb(0 240 255 / 0.06) 0%, transparent 70%),
+      var(--minimap-well);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-minimap-floor {
+    filter: drop-shadow(0 0 3px rgb(0 240 255 / 0.45));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-minimap-label {
+    font-family: var(--font-mono);
+    letter-spacing: 0.16em;
+    text-shadow: 0 0 6px rgb(0 240 255 / 0.55);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-minimap-close {
+    --cy-bw: 1px;
+    --cy-cut: 5px;
+    --cy-rim-paint: rgb(0 240 255 / 0.55);
+    --cy-fill-paint: rgb(6 10 22 / 0.94);
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-minimap-close:hover {
+    --cy-rim-paint: var(--cy-cyan-hi);
+    --cy-fill-paint: linear-gradient(180deg, #0f3346, #0b2536);
+    border-color: transparent;
+    background: transparent;
+    color: #ffffff;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-minimap-close:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-minimap-close:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* ==========================================================================
+   * 16. Zen restore visor: winged chamfers, telemetry dot, monospace key caps
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-zen-pill {
+    --cy-bw: 1.5px;
+    --cy-cut: 9px;
+    --cy-tr: 9px;
+    --cy-bl: 9px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, transparent 12%, rgb(0 240 255 / 0.6) 50%, transparent 88%) top / 100% 1px no-repeat,
+      var(--cy-fill-glass);
+    position: relative;
+    color: var(--color-ink);
+    letter-spacing: 0.06em;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+    filter: drop-shadow(0 0 7px rgb(0 240 255 / 0.25));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-zen-pill:hover {
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.6));
+    border-color: transparent;
+    color: var(--cy-cyan-hi);
+    transform: none;
+    box-shadow: none;
+    filter: drop-shadow(0 0 9px rgb(0 240 255 / 0.5));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-zen-pill:focus-visible,
+  :root[data-guild-theme="cyberpunk"] .pcr-zen-pill:focus-visible:hover,
+  :root[data-guild-theme="cyberpunk"][data-lighting-mood="lantern-evening"] .pcr-zen-pill:focus-visible,
+  :root[data-guild-theme="cyberpunk"][data-lighting-mood="lantern-evening"] .pcr-zen-pill:focus-visible:hover {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 3px;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-zen-pill-icon {
+    position: relative;
+    border-radius: 0;
+    background: rgb(0 240 255 / 0.14);
+    color: var(--cy-cyan-hi);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.5);
+    clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-zen-pill-icon::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 4px;
+    height: 4px;
+    background: var(--cy-mint-hi);
+    box-shadow: 0 0 4px var(--cy-mint);
+    animation: pcr-cy-blink 1.6s steps(2, jump-none) infinite;
+    pointer-events: none;
+  }
+
+  /* ==========================================================================
+   * 17. Pocket Netrunner deck: chamfered squad cards with live status rails
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-pocket-seat-card {
+    --cy-bw: 2px;
+    --cy-cut: 12px;
+    --cy-status: var(--cy-cyan);
+    --cy-rim-paint: var(--cy-rim-soft);
+    --cy-fill-paint:
+      linear-gradient(var(--cy-status), var(--cy-status)) left 0 top 18px / 3px 44px no-repeat,
+      linear-gradient(90deg, color-mix(in srgb, var(--cy-status) 20%, transparent), transparent) left 0 top 12px / 26px 56px no-repeat,
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, #121c38 0%, #0c1328 100%);
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-pocket-seat-card:has(.pcr-portrait[data-state="awaiting_approval"]) {
+    --cy-status: var(--cy-magenta-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-pocket-seat-card:has(.pcr-portrait[data-state="ready_hot"]) {
+    --cy-status: var(--cy-mint-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-pocket-seat-card:has(.pcr-portrait[data-state="idle_sleeping"]) {
+    --cy-status: var(--cy-violet-hi);
   }
 }
 
-/* Customizable <select> popover dark cyber surface */
+@keyframes pcr-cy-blink {
+  0%,
+  60% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.25;
+  }
+}
+
+/* Customizable <select> picker: sharp cyan-framed terminal list (unclipped for scrollbar & focus) */
 @supports (appearance: base-select) {
   @layer components {
     :root[data-guild-theme="cyberpunk"] .pcr-select::picker(select) {
-      border-radius: 8px;
-      border: 1.5px solid rgb(0 216 245 / 0.65);
-      background: #0e1429;
+      border: 1.5px solid rgb(0 240 255 / 0.6);
+      border-radius: 0;
+      background:
+        linear-gradient(135deg, rgb(0 240 255 / 0.14) 0 10px, transparent 10px),
+        linear-gradient(315deg, rgb(0 240 255 / 0.14) 0 10px, transparent 10px),
+        #0b1326;
       box-shadow:
-        0 0 22px -6px rgb(0 216 245 / 0.45),
-        0 18px 36px -12px rgb(2 6 18 / 0.94);
+        inset 0 0 0 1px rgb(0 240 255 / 0.18),
+        0 18px 36px -12px rgb(0 2 10 / 0.94);
     }
     :root[data-guild-theme="cyberpunk"] .pcr-select option {
-      border-radius: 5px;
+      border-radius: 0;
       color: var(--color-ink);
     }
     :root[data-guild-theme="cyberpunk"] .pcr-select option:hover,
     :root[data-guild-theme="cyberpunk"] .pcr-select option:focus-visible {
-      background: rgb(0 216 245 / 0.14);
+      background: rgb(0 240 255 / 0.14);
     }
     :root[data-guild-theme="cyberpunk"] .pcr-select option:checked {
-      background: rgb(0 216 245 / 0.24);
-      color: var(--color-gold-hi);
+      background: rgb(0 240 255 / 0.22);
+      color: var(--cy-cyan-hi);
+      box-shadow: inset 2px 0 0 var(--cy-cyan-hi);
     }
     :root[data-guild-theme="cyberpunk"] .pcr-select option::checkmark {
-      color: var(--color-gold-hi);
+      color: var(--cy-cyan-hi);
     }
   }
 }
 
 /* ============================================================================
- * 3. Dark-theme utility contrast & surface integration
- *    Lives in `@layer utilities` so scoped rules cleanly override plain utility
- *    classes on light-first components (OakConsole, DiffBlock, MarkdownLite,
- *    PocketTabBar, OverlayNameplate, OverlaySubagentBadge, GuildTextField, etc.)
- *    without `!important` and without changing any TSX markup.
+ * 18. Utility-layer integration (dark-surface contrast, terminals, inputs, Pocket bars)
+ *     Scoped selectors outrank single-class utilities without `!important` or TSX changes.
  * ============================================================================ */
 @layer utilities {
-  /* Light-on-dark tokens: every `text-parchment-elevated*` sits on dark wood/console chrome */
+  /* Light-on-dark tokens: every `text-parchment-elevated*` sits on dark chrome */
   :root[data-guild-theme="cyberpunk"] .text-parchment-elevated {
     color: var(--color-ink);
   }
@@ -1282,14 +1888,14 @@
     color: var(--color-ink-soft);
   }
 
-  /* High-contrast obsidian ink on bright electric-cyan pills (selected nameplate, subagent badge, checkmarks) */
+  /* Obsidian ink on bright cyan pills (selected nameplate, subagent badge, checkmarks) */
   :root[data-guild-theme="cyberpunk"] .bg-gold-hi,
   :root[data-guild-theme="cyberpunk"] .bg-gold-hi.text-ink,
   :root[data-guild-theme="cyberpunk"] .bg-sky.text-white {
-    color: var(--cyber-obsidian-ink);
+    color: var(--cy-void);
   }
 
-  /* Boost `-deep` and `oak` text/icon utilities so alerts, mentions, and icons exceed WCAG AA+ on dark panels */
+  /* Luminous `-deep` / oak text on obsidian */
   :root[data-guild-theme="cyberpunk"] .text-rose-deep {
     color: var(--color-rose-hi);
   }
@@ -1313,53 +1919,1192 @@
     color: var(--color-gold-hi);
   }
 
-  /* Terminal / OakConsole / DiffBlock / Markdown code blocks */
+  /* Terminals / consoles / diffs */
   :root[data-guild-theme="cyberpunk"] .bg-oak-deep {
-    background-color: var(--cyber-terminal-bg);
+    background-color: var(--cy-terminal);
   }
   :root[data-guild-theme="cyberpunk"] .border-oak {
-    border-color: rgb(0 216 245 / 0.44);
+    border-color: rgb(0 240 255 / 0.42);
   }
   :root[data-guild-theme="cyberpunk"] .hover\:border-oak:hover {
-    border-color: var(--color-gold-hi);
+    border-color: var(--cy-cyan-hi);
   }
 
-  /* Crisp cyber terminal inputs & textareas */
+  /* Text fields: square terminal wells with a cyan focus beam */
   :root[data-guild-theme="cyberpunk"] input.bg-parchment-elevated,
   :root[data-guild-theme="cyberpunk"] textarea.bg-parchment-elevated {
-    background-color: #090e20;
-    border-color: rgb(0 216 245 / 0.5);
+    border-color: rgb(0 240 255 / 0.48);
+    border-radius: 2px;
+    background-color: #070d1c;
     color: var(--color-ink);
-    box-shadow: inset 0 2px 5px rgb(0 0 0 / 0.55);
+    box-shadow: inset 0 2px 6px rgb(0 0 0 / 0.55);
   }
   :root[data-guild-theme="cyberpunk"] input.bg-parchment-elevated:focus-visible,
   :root[data-guild-theme="cyberpunk"] textarea.bg-parchment-elevated:focus-visible {
-    border-color: var(--color-gold-hi);
+    border-color: var(--cy-cyan-hi);
     box-shadow:
-      inset 0 2px 5px rgb(0 0 0 / 0.55),
-      0 0 14px -3px rgb(0 216 245 / 0.55);
+      inset 0 2px 6px rgb(0 0 0 / 0.55),
+      0 0 14px -3px rgb(0 240 255 / 0.6);
+    --tw-ring-color: rgb(0 240 255 / 0.3);
   }
 
-  /* PocketTabBar: armored cyber dock with luminous neon cyan top rail & active glow */
+  /* Floating glass HUD: angular silhouettes keep square utility radii and dark ambient shadows */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.rounded-full {
+    border-radius: 0;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--glass.shadow-lg,
+  :root[data-guild-theme="cyberpunk"] .pcr-panel--glass.shadow-xl {
+    box-shadow: 0 16px 32px -16px rgb(0 2 10 / 0.85);
+  }
+
+  /* Pocket deck bars are full-bleed: no chamfer layers, luminous rails instead */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.rounded-none::before {
+    display: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.rounded-none::after {
+    display: none;
+  }
+
+  /* Pocket top bar: obsidian glass deck, luminous cyan bottom rail, magenta telemetry accent */
+  :root[data-guild-theme="cyberpunk"] header.pcr-panel.pcr-panel--glass.rounded-none {
+    border-bottom-color: rgb(0 240 255 / 0.62);
+    background:
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, rgb(0 240 255 / 0.1) 0%, transparent 55%),
+      var(--cy-glass);
+    backdrop-filter: blur(14px) saturate(1.3);
+    -webkit-backdrop-filter: blur(14px) saturate(1.3);
+    box-shadow: 0 6px 18px -10px rgb(0 240 255 / 0.5);
+  }
+  :root[data-guild-theme="cyberpunk"] header.pcr-panel.pcr-panel--glass.rounded-none::after {
+    content: "";
+    display: block;
+    position: absolute;
+    z-index: 2;
+    inset: auto auto -2px 14px;
+    width: 88px;
+    height: 3px;
+    border: 0;
+    background: linear-gradient(90deg, var(--cy-signal-2), var(--cy-magenta-hi));
+    box-shadow: none;
+    clip-path: polygon(3px 0, 100% 0, calc(100% - 3px) 100%, 0 100%);
+    pointer-events: none;
+  }
+
+  /* Pocket nav: holographic deck, top rail, glowing beacon on the active tab (flush 5-tab grid) */
   :root[data-guild-theme="cyberpunk"] nav.pcr-wood-bar {
-    border-top-color: var(--color-gold);
-    box-shadow:
-      inset 0 1px 0 rgb(92 242 255 / 0.45),
-      0 -4px 22px -6px rgb(0 216 245 / 0.42);
+    border-top-color: rgb(0 240 255 / 0.7);
+    background:
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      var(--pcr-wood-grain-horizontal);
+    box-shadow: 0 -6px 18px -10px rgb(0 240 255 / 0.55);
   }
   :root[data-guild-theme="cyberpunk"] nav.pcr-wood-bar li {
-    border-inline-start-color: rgb(0 216 245 / 0.16);
+    border-inline-start-color: rgb(0 240 255 / 0.14);
   }
   :root[data-guild-theme="cyberpunk"] nav.pcr-wood-bar button[aria-current="page"] {
-    background: linear-gradient(180deg, rgb(0 216 245 / 0.24) 0%, rgb(15 22 46 / 0.96) 72%);
-    color: var(--color-gold-hi);
+    background: linear-gradient(180deg, rgb(0 240 255 / 0.2) 0%, rgb(0 240 255 / 0.04) 70%, transparent 100%);
+    color: var(--cy-cyan-hi);
+    box-shadow: none;
+    text-shadow: 0 0 10px rgb(0 240 255 / 0.55);
+  }
+  :root[data-guild-theme="cyberpunk"] nav.pcr-wood-bar button[aria-current="page"]::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: 38px;
+    height: 3px;
+    translate: -50% 0;
+    background: #e9feff;
     box-shadow:
-      inset 0 2px 0 var(--color-gold-hi),
-      inset 0 8px 16px -8px rgb(0 216 245 / 0.55);
-    text-shadow: 0 0 10px rgb(0 216 245 / 0.6);
+      0 0 8px 1px rgb(0 240 255 / 0.9),
+      0 0 18px 2px rgb(0 240 255 / 0.45);
+    pointer-events: none;
   }
   :root[data-guild-theme="cyberpunk"] nav.pcr-wood-bar button:not([aria-current="page"]):hover {
-    background-color: rgb(0 216 245 / 0.1);
+    background-color: rgb(0 240 255 / 0.1);
     color: var(--color-ink);
+  }
+
+  /* ==========================================================================
+   * 19. Secondary Modals & Overlays: Stats, Whiteboard, Project Showcase, Command Palette
+   *     Futuristic Netrunner Tactical HUD (non-clipping chamfers, blueprint grids, laser rails).
+   * ========================================================================== */
+
+  /* Shared modal obsidian dossier cards: angular 2px frames, blueprint micro-grid, zero clipping */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal :is(li, div, button, header).border-2.border-gold\/40,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal :is(li, div, button, header).border-2.border-gold\/50,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal :is(li, div, button, header).border-2.border-gold\/60,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal :is(li, div, button, header).border-2.border-amber {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.34);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.12)) left 0 top 0 / 42px 2px no-repeat,
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.08);
+  }
+
+  /* Stats / Treasury Modal: chamfered telemetry KPI tiles, glowing readouts, tabular tables */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal .grid.lg\:grid-cols-5 > div,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal ol > li.rounded-3xl {
+    --cy-bw: 1px;
+    --cy-cut: 10px;
+    --cy-tl: var(--cy-cut);
+    --cy-br: var(--cy-cut);
+    --cy-tr: 0px;
+    --cy-bl: 0px;
+    --cy-rim-paint: var(--cy-rim-soft);
+    --cy-fill-paint:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan)) left 0 top 12px / 3px calc(100% - 24px) no-repeat,
+      linear-gradient(90deg, rgb(0 240 255 / 0.12), transparent) left 0 top 0 / 48% 100% no-repeat,
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 12px 12px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 12px 12px,
+      var(--color-parchment-elevated);
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+    border-color: transparent;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal .grid.lg\:grid-cols-5 > div::before,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal ol > li.rounded-3xl::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: calc(var(--cy-bw) * -1);
+    background: var(--cy-rim-paint);
+    clip-path: polygon(
+      var(--cy-tl) 0,
+      calc(100% - var(--cy-tr)) 0,
+      100% var(--cy-tr),
+      100% calc(100% - var(--cy-br)),
+      calc(100% - var(--cy-br)) 100%,
+      var(--cy-bl) 100%,
+      0 calc(100% - var(--cy-bl)),
+      0 var(--cy-tl)
+    );
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal .grid.lg\:grid-cols-5 > div::after,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal ol > li.rounded-3xl::after {
+    --cy-i-tl: max(0px, calc(var(--cy-tl) - 0.59px));
+    --cy-i-tr: max(0px, calc(var(--cy-tr) - 0.59px));
+    --cy-i-br: max(0px, calc(var(--cy-br) - 0.59px));
+    --cy-i-bl: max(0px, calc(var(--cy-bl) - 0.59px));
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: calc(1px - var(--cy-bw));
+    background: var(--cy-fill-paint);
+    clip-path: polygon(
+      var(--cy-i-tl) 0,
+      calc(100% - var(--cy-i-tr)) 0,
+      100% var(--cy-i-tr),
+      100% calc(100% - var(--cy-i-br)),
+      calc(100% - var(--cy-i-br)) 100%,
+      var(--cy-i-bl) 100%,
+      0 calc(100% - var(--cy-i-bl)),
+      0 var(--cy-i-tl)
+    );
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal .grid.lg\:grid-cols-5 > div {
+    padding: 0.7rem 0.9rem 0.7rem 1rem;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal .grid.lg\:grid-cols-5 > div:hover {
+    --cy-rim-paint: var(--cy-rim);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal .grid.lg\:grid-cols-5 > div .pcr-display {
+    color: var(--cy-cyan-hi);
+    text-shadow: 0 0 12px rgb(0 240 255 / 0.35);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal ol > li.rounded-3xl.border-amber {
+    --cy-rim-paint: linear-gradient(135deg, var(--cy-amber-hi), var(--cy-cyan-hi) 60%, var(--cy-signal-2));
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-amber-hi), transparent) 12px 0 / 54% 2px no-repeat,
+      radial-gradient(110% 70% at 50% 0%, rgb(255 184 0 / 0.14) 0%, transparent 64%),
+      var(--cy-fill-card);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal table thead {
+    border-bottom-width: 1px;
+    border-bottom-color: rgb(0 240 255 / 0.42);
+    background-color: var(--color-parchment);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal table thead th {
+    color: var(--cy-cyan-hi);
+    font-family: var(--font-mono);
+    letter-spacing: 0.08em;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal table tbody tr {
+    border-bottom-color: rgb(0 240 255 / 0.16);
+    transition: background-color 120ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal table tbody tr:hover {
+    background-color: rgb(0 240 255 / 0.09);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal table th,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal table td {
+    font-variant-numeric: tabular-nums slashed-zero;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal li.border-b.border-gold\/25 {
+    border-bottom-color: rgb(0 240 255 / 0.16);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="img"] svg path[stroke="var(--color-sky-deep)"] {
+    stroke: var(--cy-cyan-hi);
+    filter: drop-shadow(0 0 4px rgb(0 240 255 / 0.65));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="img"] span.border-gold\/70 {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.65);
+    border-radius: 2px;
+    background-color: #081226;
+    color: var(--color-ink);
+    box-shadow: 0 8px 20px -8px rgb(0 2 10 / 0.9), 0 0 10px -4px rgb(0 240 255 / 0.45);
+  }
+
+  /* Whiteboard / Guild Quest Board: tactical mission-intel terminal, dual signal bars, dossier cards */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal .grid.grid-cols-3 > .pcr-panel--vellum {
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi) 0%, var(--cy-cyan) 62%, var(--cy-signal-2) 100%) 14px 0 / 72px 2px no-repeat,
+      var(--cy-fill-card);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal li[class*="border-s-"].border-2 {
+    overflow: visible;
+    border-width: 1px;
+    border-inline-start-width: 3px;
+    border-radius: 2px;
+    border-color: rgb(0 240 255 / 0.34);
+    border-inline-start-color: var(--tone-hi, var(--cy-cyan-hi));
+    background:
+      linear-gradient(90deg, color-mix(in srgb, var(--tone, var(--cy-cyan)) 12%, transparent), transparent) left 0 top 0 / 34% 100% no-repeat,
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    box-shadow: none;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal li.border-s-oak-light.border-2 {
+    border-inline-start-color: rgb(56 246 255 / 0.72);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal li[class*="border-s-"].border-2:hover {
+    border-color: rgb(0 240 255 / 0.58);
+    box-shadow: 0 0 14px -6px rgb(0 240 255 / 0.45);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal li.border-dashed.border-lavender\/60 {
+    border-width: 1px;
+    border-radius: 2px;
+    border-color: rgb(182 120 255 / 0.56);
+    background:
+      linear-gradient(90deg, rgb(157 78 221 / 0.16), rgb(157 78 221 / 0.04) 60%, transparent),
+      var(--color-parchment-elevated);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal div.border-2.border-lavender\/60 {
+    border-width: 1px;
+    border-radius: 2px;
+    border-color: rgb(182 120 255 / 0.6);
+    background:
+      linear-gradient(90deg, rgb(157 78 221 / 0.2), rgb(157 78 221 / 0.06)),
+      var(--color-parchment-elevated);
+    box-shadow: inset 3px 0 0 var(--cy-violet-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="note"].border-amber\/70 {
+    border-width: 1px;
+    border-radius: 2px;
+    border-color: rgb(255 184 0 / 0.68);
+    background:
+      linear-gradient(90deg, rgb(255 184 0 / 0.18), rgb(255 184 0 / 0.05) 68%, transparent),
+      var(--color-parchment-elevated);
+    box-shadow: inset 3px 0 0 var(--cy-amber-hi);
+  }
+
+  /* Project Showcase Modal: Netrunner mission-briefing dossier hero with optical corner reticles */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] header.border-2.border-gold\/60.bg-parchment-elevated {
+    --cy-bw: 1.5px;
+    --cy-cut: 14px;
+    --cy-tl: var(--cy-cut);
+    --cy-br: var(--cy-cut);
+    --cy-tr: 0px;
+    --cy-bl: 0px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi) 0%, var(--cy-cyan) 44%, var(--cy-signal-2) 100%) 18px 0 / 42% 2px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 6px top 6px / 14px 1.5px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 6px top 6px / 1.5px 14px no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left 6px bottom 6px / 14px 1.5px no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left 6px bottom 6px / 1.5px 14px no-repeat,
+      linear-gradient(125deg, rgb(0 240 255 / 0.12) 0%, transparent 38%, rgb(255 42 133 / 0.08) 76%, transparent 100%),
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+    border-color: transparent;
+    border-radius: 0;
+    padding: 1rem 1.15rem;
+    background: transparent;
+    box-shadow: 0 12px 28px -18px rgb(0 2 10 / 0.92);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] header.border-2.border-gold\/60.bg-parchment-elevated::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: calc(var(--cy-bw) * -1);
+    background: var(--cy-rim-paint);
+    clip-path: polygon(
+      var(--cy-tl) 0,
+      calc(100% - var(--cy-tr)) 0,
+      100% var(--cy-tr),
+      100% calc(100% - var(--cy-br)),
+      calc(100% - var(--cy-br)) 100%,
+      var(--cy-bl) 100%,
+      0 calc(100% - var(--cy-bl)),
+      0 var(--cy-tl)
+    );
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] header.border-2.border-gold\/60.bg-parchment-elevated::after {
+    --cy-i-tl: max(0px, calc(var(--cy-tl) - 0.59px));
+    --cy-i-tr: max(0px, calc(var(--cy-tr) - 0.59px));
+    --cy-i-br: max(0px, calc(var(--cy-br) - 0.59px));
+    --cy-i-bl: max(0px, calc(var(--cy-bl) - 0.59px));
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: calc(1px - var(--cy-bw));
+    background: var(--cy-fill-paint);
+    clip-path: polygon(
+      var(--cy-i-tl) 0,
+      calc(100% - var(--cy-i-tr)) 0,
+      100% var(--cy-i-tr),
+      100% calc(100% - var(--cy-i-br)),
+      calc(100% - var(--cy-i-br)) 100%,
+      var(--cy-i-bl) 100%,
+      0 calc(100% - var(--cy-i-bl)),
+      0 var(--cy-i-tl)
+    );
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] section[aria-label] > .grid > button {
+    transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] section[aria-label] > .grid > button:hover {
+    transform: none;
+    border-color: var(--cy-cyan-hi);
+    box-shadow: inset 3px 0 0 var(--cy-cyan-hi), 0 0 16px -6px rgb(0 240 255 / 0.52);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] section[aria-label] span.size-10.rounded-full {
+    border-radius: 0;
+    background: linear-gradient(180deg, var(--tone-wash), var(--tone-wash-2));
+    color: var(--tone-ink);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone-hi) 58%, transparent);
+    clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] ul > li > button.group {
+    transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="tabpanel"] ul > li > button.group:hover {
+    border-color: var(--cy-cyan-hi);
+    background-color: var(--color-vellum);
+    box-shadow: inset 3px 0 0 var(--cy-cyan-hi), 0 0 14px -6px rgb(0 240 255 / 0.45);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="note"].border-dashed.border-oak\/50,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal div.border-dashed.border-gold\/60 {
+    border-width: 1px;
+    border-radius: 2px;
+    border-color: rgb(0 240 255 / 0.45);
+    background-color: var(--color-parchment-elevated);
+  }
+
+  /* Command Palette (Ctrl+K): Netrunner command terminal, cyan laser rail, chamfered icon boxes */
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-modal {
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi) 0%, var(--cy-cyan) 42%, var(--cy-signal-2) 100%) 18px 0 / 52% 2px no-repeat,
+      var(--cy-fill-sheet);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-group-label,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="group"] > p[role="presentation"] {
+    padding-inline: 0.6rem;
+    padding-top: 0.55rem;
+    padding-bottom: 0.25rem;
+    color: var(--cy-cyan-hi);
+    font-family: var(--font-mono);
+    letter-spacing: 0.14em;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-option,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"] {
+    overflow: visible;
+    border-width: 1px;
+    border-color: transparent;
+    border-radius: 2px;
+    padding: 0.45rem 0.65rem;
+    transition: background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-option:not([aria-selected="true"]):hover,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"]:not([aria-selected="true"]):hover {
+    border-color: rgb(0 240 255 / 0.28);
+    background: linear-gradient(90deg, rgb(0 240 255 / 0.11), rgb(0 240 255 / 0.02));
+    box-shadow: inset 2px 0 0 rgb(0 240 255 / 0.6);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-option[aria-selected="true"],
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"][aria-selected="true"] {
+    border-color: rgb(0 240 255 / 0.72);
+    background: linear-gradient(
+      90deg,
+      rgb(0 240 255 / 0.2) 0%,
+      rgb(0 240 255 / 0.08) 68%,
+      rgb(255 42 133 / 0.08) 100%
+    );
+    box-shadow:
+      inset 3px 0 0 var(--cy-cyan-hi),
+      0 0 16px -6px rgb(0 240 255 / 0.55);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-option[aria-selected="true"] .text-ink,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"][aria-selected="true"] .text-ink {
+    color: #f2faff;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-option[aria-selected="true"] .text-ink-muted,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"][aria-selected="true"] .text-ink-muted {
+    color: #bcd7f4;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-option[aria-selected="true"] > svg.text-ink-muted,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"][aria-selected="true"] > svg.text-ink-muted {
+    color: var(--cy-cyan-hi);
+    filter: drop-shadow(0 0 6px rgb(0 240 255 / 0.7));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-action-icon,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"] > span.rounded-full.border-gold\/60 {
+    border-width: 0;
+    border-radius: 0;
+    background: linear-gradient(180deg, #10203e, #081226);
+    color: var(--cy-cyan-hi);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.52);
+    clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-option[aria-selected="true"] .pcr-palette-action-icon,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] [role="option"][aria-selected="true"] > span.rounded-full.border-gold\/60 {
+    background: linear-gradient(180deg, #0d4556, #08303e);
+    color: #e9feff;
+    box-shadow: inset 0 0 0 1px var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-palette-footer,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="listbox"] + p.border-t {
+    border-top-color: rgb(0 240 255 / 0.28);
+    padding-top: 0.6rem;
+    color: var(--color-ink-soft);
+    font-family: var(--font-mono);
+  }
+}
+
+/* ============================================================================
+ * 20-25. Wave 5C: Drawers, Sheets & Dark Mood polish (`@layer utilities`)
+ *
+ * Inspector, Project Talk, Guild Roster, Quick Prompt, Project Setup / Storage, Companion Lock,
+ * Activity, Seat Move, and Settings re-skinned as Netrunner tactical HUD dossiers. Zero clipping:
+ * every card / gate / option host stays `overflow: visible` with no `clip-path` (speaker rails,
+ * hazard strips, and laser ticks are background layers or inset shadows), and the only new chamfered
+ * host (Project Talk banner) uses the dual-pseudo engine. Option rails are painted as background
+ * layers so Tailwind focus rings (`--tw-ring-shadow`) on question options keep composing.
+ * ============================================================================ */
+@layer utilities {
+  /* ==========================================================================
+   * 20. Drawer & sheet chrome: terminal dock, dossier cards, tactical notes
+   * ========================================================================== */
+
+  /* Composer / goal dock: cyan laser seam + fading telemetry tint. The tint is fully transparent at the
+   * bottom so the drawer's chamfered bottom-left corner is never painted over. */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer > .pcr-modal-footer {
+    border-top-color: rgb(0 240 255 / 0.42);
+    background:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.18) 34%, transparent 62%) left top / 100% 1px no-repeat,
+      linear-gradient(180deg, rgb(0 240 255 / 0.08) 0%, transparent 72%);
+  }
+
+  /* Drawer dossier cards (artifacts, storage, diagnostics, pty rows, roster rows, subagents) */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer :is(li, details, section, article).border-2:is(
+      .border-gold\/40,
+      .border-gold\/45,
+      .border-gold\/50,
+      .border-gold\/60,
+      .border-gold\/70,
+      .border-oak\/50
+    ) {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.3);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.12)) left 0 top 0 / 42px 2px no-repeat,
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    --tw-shadow: 0 0 #0000;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer :is(div, dl).border-t:is(.border-gold\/25, .border-gold\/30),
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer dl.border-t-2.border-gold\/30 {
+    border-top: 1px dashed rgb(0 240 255 / 0.24);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer dl.divide-y > :not(:last-child) {
+    border-bottom-color: rgb(0 240 255 / 0.14);
+  }
+
+  /* Tactical notes inside any dialog / drawer / sheet: square frame, signal wash, inset speaker rail */
+  :root[data-guild-theme="cyberpunk"] [role="dialog"] :is(p, div, form).border-2:is(.bg-sky\/8, .bg-sky\/10):not(fieldset *) {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.42);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(0 240 255 / 0.14), rgb(0 240 255 / 0.03) 70%),
+      var(--color-parchment-elevated);
+    box-shadow: inset 3px 0 0 var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="dialog"] :is(p, div, section).border-2:is(.bg-rose\/5, .bg-rose\/8, .bg-rose\/10) {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(255 42 133 / 0.5);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(255 42 133 / 0.14), rgb(255 42 133 / 0.03) 70%),
+      var(--color-parchment-elevated);
+    box-shadow: inset 3px 0 0 var(--cy-magenta-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="dialog"] :is(p, div).border-2:is(.bg-mint\/8, .bg-mint\/10) {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(0 232 150 / 0.48);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(0 232 150 / 0.14), rgb(0 232 150 / 0.03) 70%),
+      var(--color-parchment-elevated);
+    box-shadow: inset 3px 0 0 var(--cy-mint-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="dialog"] :is(p, div).border-2.bg-lavender\/10,
+  :root[data-guild-theme="cyberpunk"] [role="dialog"] p.rounded-xl.border-2.border-dashed.border-lavender\/60 {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(182 120 255 / 0.5);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(157 78 221 / 0.16), rgb(157 78 221 / 0.04) 70%),
+      var(--color-parchment-elevated);
+    box-shadow: inset 3px 0 0 var(--cy-violet-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="dialog"] :is(p, div).bg-vellum\/60:not(.border-2),
+  :root[data-guild-theme="cyberpunk"] [role="dialog"] p.border.border-gold\/55.bg-vellum\/60 {
+    border-color: rgb(0 240 255 / 0.26);
+    border-radius: 2px;
+    background-color: rgb(0 240 255 / 0.05);
+  }
+
+  /* ==========================================================================
+   * 21. Seat Inspector: dossier chat blocks, tool & diff cards, consoles, gates, composer
+   * ========================================================================== */
+
+  /* Agent block: obsidian dossier with a cyan speaker rail */
+  :root[data-guild-theme="cyberpunk"] [role="log"] .rounded-2xl.border-2.border-gold\/50.bg-parchment-elevated {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.24);
+    border-inline-start: 2px solid var(--cy-cyan-hi);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(0 240 255 / 0.1), transparent 46%),
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      var(--color-parchment-elevated);
+    box-shadow: -6px 0 14px -10px rgb(0 240 255 / 0.9);
+  }
+  /* Guild Master block: magenta speaker rail on the speaker side */
+  :root[data-guild-theme="cyberpunk"] [role="log"] .rounded-2xl.border-2.border-sky\/60.bg-sky\/10 {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(255 42 133 / 0.3);
+    border-inline-end: 2px solid var(--cy-magenta-hi);
+    border-radius: 2px;
+    background:
+      linear-gradient(270deg, rgb(255 42 133 / 0.14), transparent 52%),
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      var(--color-parchment-elevated);
+    box-shadow: 6px 0 14px -10px rgb(255 42 133 / 0.9);
+  }
+  /* System line: violet telemetry strip */
+  :root[data-guild-theme="cyberpunk"] [role="log"] > .rounded-full.bg-vellum {
+    border-inline: 2px solid rgb(182 120 255 / 0.7);
+    border-radius: 0;
+    background: linear-gradient(90deg, rgb(157 78 221 / 0.16), rgb(157 78 221 / 0.06) 50%, rgb(157 78 221 / 0.16));
+    color: var(--color-ink-soft);
+    font-family: var(--font-mono);
+    letter-spacing: 0.02em;
+  }
+
+  /* Tool call & diff: dossier card with a scanning header row */
+  :root[data-guild-theme="cyberpunk"] [role="log"] > .rounded-xl.border-2.border-gold\/60.bg-parchment-elevated {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.3);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.12)) left 0 top 0 / 42px 2px no-repeat,
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    --tw-shadow: 0 0 #0000;
+  }
+  :root[data-guild-theme="cyberpunk"] [role="log"] > .rounded-xl.border-2.border-gold\/60 > button[aria-expanded] {
+    transition: background-color 120ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] [role="log"] > .rounded-xl.border-2.border-gold\/60 > button[aria-expanded]:hover {
+    background-color: rgb(0 240 255 / 0.08);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="log"] > .rounded-xl.border-2.border-gold\/60 > button[aria-expanded="true"] {
+    border-bottom: 1px dashed rgb(0 240 255 / 0.24);
+  }
+
+  /* Inter-agent exchange: violet speaker rail */
+  :root[data-guild-theme="cyberpunk"] [role="log"] > .rounded-xl.border-2.border-lavender\/60.bg-lavender\/10 {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(182 120 255 / 0.4);
+    border-inline-start: 2px solid var(--cy-violet-hi);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(157 78 221 / 0.18), rgb(157 78 221 / 0.04) 60%),
+      var(--color-parchment-elevated);
+    box-shadow: -6px 0 14px -10px rgb(182 120 255 / 0.9);
+  }
+  /* Slash-command result: tone signal rail */
+  :root[data-guild-theme="cyberpunk"] [role="log"] > .rounded-xl.border-2.border-\[var\(--tone\)\].bg-parchment-elevated {
+    overflow: visible;
+    border-width: 1px;
+    border-color: color-mix(in srgb, var(--tone) 36%, transparent);
+    border-inline-start: 2px solid var(--tone-hi);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, color-mix(in srgb, var(--tone) 12%, transparent), transparent 55%),
+      var(--color-parchment-elevated);
+  }
+
+  /* Consoles & diffs: square terminal frames with a monospace telemetry label band */
+  :root[data-guild-theme="cyberpunk"] div.overflow-hidden.rounded-xl.border-2.border-oak.bg-oak-deep,
+  :root[data-guild-theme="cyberpunk"] pre.rounded-xl.border-2.border-oak.bg-oak-deep {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.4);
+    border-radius: 2px;
+    box-shadow:
+      inset 0 0 0 1px rgb(0 240 255 / 0.05),
+      0 0 18px -10px rgb(0 240 255 / 0.6);
+  }
+  :root[data-guild-theme="cyberpunk"] div.border-oak.bg-oak-deep > .pcr-wood-grain {
+    border-bottom: 1px solid rgb(0 240 255 / 0.3);
+    background:
+      linear-gradient(90deg, var(--cy-cyan-hi), transparent) left 0 bottom 0 / 48px 1px no-repeat,
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, rgb(0 240 255 / 0.12), transparent 70%),
+      var(--color-oak);
+    color: var(--cy-cyan-hi);
+    font-family: var(--font-mono);
+    letter-spacing: 0.14em;
+  }
+
+  /* Pending-requests banner: magenta / amber hazard telemetry strip */
+  :root[data-guild-theme="cyberpunk"] section[aria-labelledby] > h3.rounded-full.bg-linear-to-r {
+    border-inline-start: 3px solid var(--cy-magenta-hi);
+    border-radius: 0;
+    background-color: rgb(5 8 18 / 0.6);
+    background-image:
+      repeating-linear-gradient(135deg, rgb(255 184 0 / 0.16) 0 6px, transparent 6px 12px),
+      linear-gradient(90deg, rgb(255 42 133 / 0.22), rgb(255 184 0 / 0.08) 70%, transparent);
+    color: var(--color-ink);
+    font-family: var(--font-mono);
+    letter-spacing: 0.04em;
+  }
+
+  /* Approval & question gates: square tactical frame, signal rail, hazard tick strip, zero clipping */
+  :root[data-guild-theme="cyberpunk"] article.rounded-2xl.border-2.bg-parchment-elevated:is(.border-gold\/70, .border-sky\/70, .border-rose) {
+    --cy-gate: var(--cy-cyan-hi);
+    --cy-gate-rgb: 0 240 255;
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(var(--cy-gate-rgb) / 0.42);
+    border-inline-start: 3px solid var(--cy-gate);
+    border-radius: 2px;
+    background:
+      repeating-linear-gradient(135deg, rgb(var(--cy-gate-rgb) / 0.62) 0 5px, transparent 5px 10px) right 0 top 0 / 72px 3px no-repeat,
+      linear-gradient(90deg, rgb(var(--cy-gate-rgb) / 0.1), transparent 44%),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    box-shadow: 0 0 20px -12px rgb(var(--cy-gate-rgb) / 0.7);
+  }
+  :root[data-guild-theme="cyberpunk"] article.rounded-2xl.border-2.bg-parchment-elevated.border-gold\/70 {
+    --cy-gate: var(--cy-amber-hi);
+    --cy-gate-rgb: 255 184 0;
+  }
+  :root[data-guild-theme="cyberpunk"] article.rounded-2xl.border-2.bg-parchment-elevated.border-rose {
+    --cy-gate: var(--cy-magenta-hi);
+    --cy-gate-rgb: 255 42 133;
+    box-shadow:
+      0 0 0 1px rgb(255 42 133 / 0.32),
+      0 0 26px -8px rgb(255 42 133 / 0.75);
+  }
+  :root[data-guild-theme="cyberpunk"] article.border-2 p[role="alert"].border-2.border-rose {
+    border-width: 1px;
+    border-color: rgb(255 42 133 / 0.6);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(255 42 133 / 0.18), rgb(255 42 133 / 0.05) 70%),
+      rgb(5 8 18 / 0.5);
+    box-shadow: inset 3px 0 0 var(--cy-magenta-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] article.border-2 p[role="alert"].border-2.border-amber {
+    border-width: 1px;
+    border-color: rgb(255 184 0 / 0.6);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, rgb(255 184 0 / 0.16), rgb(255 184 0 / 0.04) 70%),
+      rgb(5 8 18 / 0.5);
+    box-shadow: inset 3px 0 0 var(--cy-amber-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] article.border-2 p[role="note"].border-2.border-dashed.border-sky\/60 {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.45);
+    border-radius: 2px;
+    background-color: rgb(0 240 255 / 0.05);
+  }
+  /* Question options: square telemetry rows; selection = cyan lock rail painted as a background layer */
+  :root[data-guild-theme="cyberpunk"] article fieldset :is(button[role="radio"], button[role="checkbox"], div).rounded-xl.border-2 {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.3);
+    border-radius: 2px;
+    background: #0b1326;
+    transition:
+      border-color 120ms ease,
+      background-color 120ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] article fieldset :is(button[role="radio"], button[role="checkbox"], div).rounded-xl.border-2:not(.border-sky):hover {
+    border-color: rgb(0 240 255 / 0.62);
+    background:
+      linear-gradient(90deg, rgb(0 240 255 / 0.1), rgb(0 240 255 / 0.02)),
+      #0b1326;
+  }
+  :root[data-guild-theme="cyberpunk"] article fieldset :is(button[role="radio"], button[role="checkbox"], div).rounded-xl.border-2.border-sky,
+  :root[data-guild-theme="cyberpunk"] article fieldset div.rounded-xl.border-2:focus-within {
+    border-color: var(--cy-cyan-hi);
+    background:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) left 0 top 0 / 3px 100% no-repeat,
+      linear-gradient(90deg, rgb(0 240 255 / 0.16), rgb(0 240 255 / 0.03) 70%),
+      #0b1326;
+  }
+  :root[data-guild-theme="cyberpunk"] input.bg-parchment-elevated.border-sky {
+    border-color: var(--cy-cyan-hi);
+  }
+
+  /* Composer: crisp 1px terminal well (focus beam from Section 18) */
+  :root[data-guild-theme="cyberpunk"] textarea[aria-autocomplete="list"].bg-parchment-elevated {
+    border-width: 1px;
+  }
+  /* Quick-prompt starters: glowing angular template chips (outline focus ring stays unclipped) */
+  :root[data-guild-theme="cyberpunk"] [role="group"] > button.rounded-full.border-\[1\.5px\].border-gold\/60 {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.45);
+    border-radius: 2px;
+    background:
+      linear-gradient(180deg, rgb(0 240 255 / 0.12), rgb(0 240 255 / 0.03)),
+      rgb(7 12 26 / 0.9);
+    color: #bfe9ff;
+    font-family: var(--font-mono);
+    letter-spacing: 0.02em;
+    box-shadow: 0 0 10px -6px rgb(0 240 255 / 0.8);
+    transition:
+      border-color 120ms ease,
+      box-shadow 140ms ease,
+      color 120ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] [role="group"] > button.rounded-full.border-\[1\.5px\].border-gold\/60:hover:not(:disabled) {
+    border-color: var(--cy-cyan-hi);
+    background:
+      linear-gradient(180deg, rgb(0 240 255 / 0.22), rgb(0 240 255 / 0.06)),
+      rgb(7 12 26 / 0.9);
+    color: #ffffff;
+    box-shadow: 0 0 14px -4px rgb(0 240 255 / 0.75);
+  }
+
+  /* Slash / mention / completion popovers: chamfered terminal menu, unclipped host, cyan cursor rail */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.absolute.bottom-full {
+    --cy-cut: 10px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi), transparent) 12px 0 / 46% 1.5px no-repeat,
+      var(--cy-fill-glass);
+    overflow: visible;
+    box-shadow: 0 18px 38px -16px rgb(0 2 10 / 0.95);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.absolute.bottom-full > .pcr-panel-body.border-b-2 {
+    border-bottom: 1px solid rgb(0 240 255 / 0.3);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.absolute.bottom-full > .pcr-panel-body.border-b-2 > .pcr-display {
+    color: var(--cy-cyan-hi);
+    font-family: var(--font-mono);
+    letter-spacing: 0.12em;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.absolute.bottom-full [role="option"] {
+    border-radius: 0;
+    transition: background-color 120ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.absolute.bottom-full [role="option"]:not([aria-selected="true"]):hover {
+    background: rgb(0 240 255 / 0.08);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.absolute.bottom-full [role="option"][aria-selected="true"] {
+    background: linear-gradient(90deg, rgb(0 240 255 / 0.18), rgb(0 240 255 / 0.04));
+    box-shadow: inset 2px 0 0 var(--cy-cyan-hi);
+  }
+
+  /* ==========================================================================
+   * 22. Inspector tabs: ID plate, diagnostics, full-control hazard gate, subagents, rewards
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer section.rounded-2xl.bg-vellum\/60 {
+    overflow: visible;
+    border: 1px solid rgb(0 240 255 / 0.3);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, var(--cy-cyan-hi), var(--cy-signal-2)) left 0 top 0 / 64px 2px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 5px top 5px / 10px 1.5px no-repeat,
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) right 5px top 5px / 1.5px 10px no-repeat,
+      linear-gradient(125deg, rgb(0 240 255 / 0.1), transparent 46%),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      var(--color-parchment-elevated);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer section.rounded-2xl.border-2.border-gold\/50.bg-parchment-elevated\/70 > button:hover {
+    background-color: rgb(0 240 255 / 0.08);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="alertdialog"].rounded-2xl.border-2.border-rose.bg-rose\/10 {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(255 42 133 / 0.62);
+    border-radius: 2px;
+    background:
+      repeating-linear-gradient(135deg, rgb(255 42 133 / 0.75) 0 6px, rgb(255 184 0 / 0.75) 6px 12px) left 0 top 0 / 100% 3px no-repeat,
+      linear-gradient(180deg, rgb(255 42 133 / 0.16), rgb(255 42 133 / 0.04) 70%),
+      var(--color-parchment-elevated);
+    box-shadow:
+      0 0 0 1px rgb(255 42 133 / 0.18),
+      0 0 26px -10px rgb(255 42 133 / 0.8);
+  }
+  /* Subagent party rows: selected row = cyan lock rail + glow */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer li.rounded-2xl.border-2.shadow-xs.border-sky {
+    overflow: visible;
+    border-width: 1px;
+    border-color: var(--cy-cyan-hi);
+    border-radius: 2px;
+    background:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) left 0 top 0 / 3px 100% no-repeat,
+      linear-gradient(90deg, rgb(0 240 255 / 0.14), transparent 60%),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 16px 16px,
+      var(--color-parchment-elevated);
+    box-shadow: 0 0 18px -8px rgb(0 240 255 / 0.7);
+  }
+  /* Reward snacks: square cells, tone-wash lock on selection, no scale jump */
+  :root[data-guild-theme="cyberpunk"] [role="radiogroup"].grid-cols-4 > button[role="radio"].rounded-2xl.border-2 {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.28);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 10px 10px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 10px 10px,
+      #0b1326;
+    color: var(--color-ink-soft);
+    transition:
+      border-color 120ms ease,
+      box-shadow 140ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] [role="radiogroup"].grid-cols-4 > button[role="radio"].rounded-2xl.border-2:not([aria-checked="true"]):hover {
+    border-color: rgb(0 240 255 / 0.6);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="radiogroup"].grid-cols-4 > button[role="radio"][aria-checked="true"].rounded-2xl.border-2 {
+    scale: none;
+    border-color: var(--tone-hi);
+    background:
+      linear-gradient(var(--tone-hi), var(--tone-hi)) center bottom / 100% 2px no-repeat,
+      radial-gradient(80% 70% at 50% 100%, color-mix(in srgb, var(--tone) 30%, transparent), transparent 75%),
+      linear-gradient(180deg, var(--tone-wash), var(--tone-wash-2));
+    color: var(--color-ink);
+    box-shadow: 0 0 16px -6px color-mix(in srgb, var(--tone) 70%, transparent);
+  }
+
+  /* ==========================================================================
+   * 23. Project Talk: mission-channel banner, collaboration-mode lock cards, merge queue
+   * ========================================================================== */
+
+  /* Mission-channel banner: dual-pseudo chamfered host (unclipped), cyan / signal rail, micro-grid */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer > .pcr-panel-body > div.flex.flex-col.gap-2:has(> dl) {
+    --cy-bw: 1.5px;
+    --cy-cut: 12px;
+    --cy-tl: var(--cy-cut);
+    --cy-br: var(--cy-cut);
+    --cy-tr: 0px;
+    --cy-bl: 0px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi) 0%, var(--cy-cyan) 42%, var(--cy-signal-2) 100%) 16px 0 / 46% 2px no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left 6px bottom 6px / 12px 1.5px no-repeat,
+      linear-gradient(var(--cy-signal-2), var(--cy-signal-2)) left 6px bottom 6px / 1.5px 12px no-repeat,
+      linear-gradient(125deg, rgb(0 240 255 / 0.12) 0%, transparent 40%, color-mix(in srgb, var(--cy-signal-2) 9%, transparent) 78%, transparent 100%),
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      var(--color-parchment-elevated);
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+    padding: 0.8rem 0.9rem 0.75rem;
+    border: 1.5px solid transparent;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer > .pcr-panel-body > div.flex.flex-col.gap-2:has(> dl)::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: calc(var(--cy-bw) * -1);
+    background: var(--cy-rim-paint);
+    clip-path: polygon(
+      var(--cy-tl) 0,
+      calc(100% - var(--cy-tr)) 0,
+      100% var(--cy-tr),
+      100% calc(100% - var(--cy-br)),
+      calc(100% - var(--cy-br)) 100%,
+      var(--cy-bl) 100%,
+      0 calc(100% - var(--cy-bl)),
+      0 var(--cy-tl)
+    );
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer > .pcr-panel-body > div.flex.flex-col.gap-2:has(> dl)::after {
+    --cy-i-tl: max(0px, calc(var(--cy-tl) - 0.59px));
+    --cy-i-tr: max(0px, calc(var(--cy-tr) - 0.59px));
+    --cy-i-br: max(0px, calc(var(--cy-br) - 0.59px));
+    --cy-i-bl: max(0px, calc(var(--cy-bl) - 0.59px));
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: calc(1px - var(--cy-bw));
+    background: var(--cy-fill-paint);
+    clip-path: polygon(
+      var(--cy-i-tl) 0,
+      calc(100% - var(--cy-i-tr)) 0,
+      100% var(--cy-i-tr),
+      100% calc(100% - var(--cy-i-br)),
+      calc(100% - var(--cy-i-br)) 100%,
+      var(--cy-i-bl) 100%,
+      0 calc(100% - var(--cy-i-bl)),
+      0 var(--cy-i-tl)
+    );
+    pointer-events: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer > .pcr-panel-body > div.flex.flex-col.gap-2:has(> dl) > dl {
+    padding-top: 0.45rem;
+    border-top: 1px dashed rgb(0 240 255 / 0.22);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer > .pcr-panel-body > div.flex.flex-col.gap-2:has(> dl) .pcr-display {
+    text-shadow: 0 0 14px rgb(0 240 255 / 0.35);
+  }
+
+  /* Collaboration-mode radio cards (Project Talk + Project Setup): cyan laser lock rail on the active mode */
+  :root[data-guild-theme="cyberpunk"] [role="radiogroup"].flex-col > button[role="radio"].rounded-2xl.border-2 {
+    overflow: visible;
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.3);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      #0b1326;
+    box-shadow: none;
+    transition:
+      border-color 120ms ease,
+      box-shadow 140ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] [role="radiogroup"].flex-col > button[role="radio"].rounded-2xl.border-2:hover:not(:disabled):not([aria-checked="true"]) {
+    border-color: rgb(0 240 255 / 0.62);
+    background:
+      linear-gradient(90deg, rgb(0 240 255 / 0.08), transparent 70%),
+      #0b1326;
+  }
+  :root[data-guild-theme="cyberpunk"] [role="radiogroup"].flex-col > button[role="radio"][aria-checked="true"].rounded-2xl.border-2 {
+    border-color: var(--cy-cyan-hi);
+    background:
+      linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi)) left 0 top 0 / 3px 100% no-repeat,
+      linear-gradient(90deg, rgb(0 240 255 / 0.16), rgb(0 240 255 / 0.03) 70%),
+      #0b1326;
+    box-shadow: 0 0 16px -6px rgb(0 240 255 / 0.6);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer section[aria-label] div.flex-col.border-t.border-gold\/30 {
+    border-top: 1px dashed rgb(0 240 255 / 0.24);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer div.rounded-xl.border.border-gold\/40.bg-vellum\/60 {
+    border-color: rgb(0 240 255 / 0.26);
+    border-radius: 2px;
+    background-color: rgb(0 240 255 / 0.05);
+  }
+
+  /* ==========================================================================
+   * 24. Guild Roster, Quick Prompt, Storage, Activity, Companion Lock, Setup, Seat Move
+   * ========================================================================== */
+
+  /* Roster: telemetry pod headers, angular rows with a left cyan hover rail, luminous model slugs */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer section[aria-labelledby]:has(> header > h3) > header {
+    padding-bottom: 0.4rem;
+    border-bottom: 1px solid rgb(0 240 255 / 0.2);
+    background: linear-gradient(90deg, var(--cy-cyan-hi), var(--cy-signal-2)) left 0 bottom 0 / 56px 2px no-repeat;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer section[aria-labelledby]:has(> header > h3) > ul > li.border-2 {
+    transition:
+      border-color 120ms ease,
+      box-shadow 140ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer section[aria-labelledby]:has(> header > h3) > ul > li.border-2:is(:hover, :focus-within) {
+    border-color: rgb(0 240 255 / 0.62);
+    box-shadow:
+      inset 3px 0 0 var(--cy-cyan-hi),
+      0 0 16px -8px rgb(0 240 255 / 0.6);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer section[aria-labelledby]:has(> header > h3) > ul > li.border-2 p.truncate > span.font-mono {
+    color: var(--color-sky-hi);
+    letter-spacing: 0.03em;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer ul.border-s-2.border-dashed.border-gold\/50 {
+    border-inline-start: 1px dashed rgb(0 240 255 / 0.4);
+  }
+
+  /* Quick Prompt collapsed: chamfered obsidian command bar with a cyan border beam */
+  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-btn--ghost[aria-keyshortcuts="/"] {
+    --cy-cut: 8px;
+    --cy-rim-paint: linear-gradient(
+      90deg,
+      var(--cy-cyan-hi) 0%,
+      rgb(0 240 255 / 0.4) 48%,
+      color-mix(in srgb, var(--cy-signal-2) 75%, transparent) 100%
+    );
+    --cy-fill-paint:
+      linear-gradient(90deg, transparent 6%, var(--cy-cyan-hi) 50%, transparent 94%) bottom / 100% 1px no-repeat,
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 3px),
+      linear-gradient(180deg, rgb(14 24 50 / 0.96), rgb(7 11 24 / 0.97));
+    color: var(--color-ink);
+    font-family: var(--font-mono);
+    letter-spacing: 0.06em;
+    box-shadow: none;
+    filter: drop-shadow(0 0 8px rgb(0 240 255 / 0.3)) drop-shadow(0 8px 14px rgb(0 2 10 / 0.6));
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-btn--ghost[aria-keyshortcuts="/"] .pcr-btn-icon {
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-btn.pcr-btn--ghost[aria-keyshortcuts="/"]:hover:not(:disabled) {
+    --cy-rim-paint: linear-gradient(90deg, #e9feff 0%, var(--cy-cyan-hi) 50%, var(--cy-signal-2) 100%);
+    --cy-fill-paint:
+      linear-gradient(90deg, transparent 2%, #e9feff 50%, transparent 98%) bottom / 100% 1px no-repeat,
+      linear-gradient(180deg, #0f3346 0%, #0b2536 100%);
+    color: #ffffff;
+    filter: drop-shadow(0 0 12px rgb(0 240 255 / 0.55)) drop-shadow(0 8px 14px rgb(0 2 10 / 0.6));
+  }
+  /* Quick Prompt expanded: chamfered command console, top beam + signal tick, unclipped host */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.pcr-panel--glass.pointer-events-auto:has(> .pcr-panel-body .pcr-select-wrap):has(textarea) {
+    --cy-cut: 14px;
+    --cy-rim-paint: var(--cy-rim);
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.15)) 16px 0 / 40% 2px no-repeat,
+      linear-gradient(90deg, var(--cy-signal-2), transparent) right 16px bottom 0 / 22% 2px no-repeat,
+      var(--cy-fill-glass);
+    overflow: visible;
+  }
+
+  /* Activity: rim lights up on hover */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer ol > li > article.pcr-panel--vellum:hover {
+    --cy-rim-paint: var(--cy-rim);
+  }
+
+  /* Companion Lock: blueprint backdrop + chamfered access console */
+  :root[data-guild-theme="cyberpunk"] [role="dialog"].pcr-sunlit.fixed {
+    background:
+      repeating-linear-gradient(180deg, var(--cy-scan) 0 1px, transparent 1px 4px),
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 32px 32px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 32px 32px,
+      radial-gradient(110% 75% at 14% -10%, var(--pcr-sun-glow) 0%, transparent 56%),
+      radial-gradient(95% 70% at 96% 4%, var(--pcr-sun-glow-2) 0%, transparent 58%),
+      linear-gradient(180deg, var(--pcr-backdrop-base) 0%, var(--pcr-backdrop-deep) 100%);
+  }
+  :root[data-guild-theme="cyberpunk"] [role="dialog"].pcr-sunlit.fixed > .pcr-panel {
+    --cy-cut: 16px;
+    --cy-fill-paint:
+      linear-gradient(90deg, var(--cy-cyan-hi), rgb(0 240 255 / 0.15)) 18px 0 / 42% 2px no-repeat,
+      linear-gradient(90deg, var(--cy-signal-2), transparent) right 18px bottom 0 / 24% 2px no-repeat,
+      var(--cy-fill-sheet);
+    box-shadow: 0 30px 70px -24px rgb(0 0 6 / 0.9);
+  }
+
+  /* Project Setup: dashed restore shelf as a blueprint well */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal section.border-2.border-dashed.border-oak\/50 {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.42);
+    border-radius: 2px;
+    background:
+      linear-gradient(90deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      linear-gradient(180deg, var(--cy-grid) 1px, transparent 1px) 0 0 / 14px 14px,
+      var(--color-parchment-elevated);
+  }
+
+  /* Seat Move options: cyan lock rail on hover / focus (no translate jump), chamfered decorative icon well */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal button.border-2:is(.border-gold\/40, .border-gold\/60):not(:disabled):hover,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal button.border-2.border-gold\/60:focus-visible {
+    translate: none;
+    border-color: var(--cy-cyan-hi);
+    box-shadow:
+      inset 3px 0 0 var(--cy-cyan-hi),
+      0 0 16px -6px rgb(0 240 255 / 0.55);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal button span.size-10.rounded-full.bg-sky\/15 {
+    border-radius: 0;
+    background: linear-gradient(180deg, #0f3346, #0b2536);
+    color: var(--cy-cyan-hi);
+    box-shadow: inset 0 0 0 1px rgb(0 240 255 / 0.55);
+    clip-path: polygon(7px 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%, 0 7px);
+  }
+
+  /* ==========================================================================
+   * 25. Settings theme / mood selector cards: square frames, cyan lock beam on the active card
+   * ========================================================================== */
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"].border-\[3px\] {
+    border-width: 1px;
+    border-color: rgb(0 240 255 / 0.3);
+    border-radius: 2px;
+    background-color: var(--color-parchment-elevated);
+    box-shadow: none;
+    transition:
+      border-color 120ms ease,
+      box-shadow 140ms ease;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"].border-\[3px\]:hover {
+    translate: none;
+    border-color: rgb(0 240 255 / 0.65);
+    box-shadow: 0 0 14px -6px rgb(0 240 255 / 0.5);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal [role="radiogroup"] > button[role="radio"][aria-checked="true"].border-\[3px\] {
+    scale: none;
+    border-color: var(--cy-cyan-hi);
+    background-image: linear-gradient(var(--cy-cyan-hi), var(--cy-cyan-hi));
+    background-position: bottom;
+    background-size: 100% 2px;
+    background-repeat: no-repeat;
+    box-shadow:
+      0 0 0 1px var(--cy-cyan-hi),
+      0 0 20px -6px rgb(0 240 255 / 0.7);
   }
 }

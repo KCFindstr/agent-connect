@@ -77,7 +77,7 @@ export function CommandSuggestions({
           {t("composer.sendPlain")}
         </GuildButton>
       </div>
-      <ul id={listId} role="listbox" aria-label={t("composer.commands.title")} className="pcr-panel-body pcr-scroll max-h-72 overflow-y-auto p-1">
+      <ul id={listId} role="listbox" aria-label={t("composer.commands.title")} className="pcr-panel-body pcr-scroll max-h-[min(18rem,calc(100dvh-11rem))] overflow-y-auto p-1">
         {catalog === null ? <li className="px-3 py-2 text-[13px] text-ink-muted">{t("composer.commands.loading")}</li> : null}
         {catalog !== null && items.length === 0 ? (
           <li className="px-3 py-2 text-[13px] text-ink-muted">{t("composer.commands.empty")}</li>

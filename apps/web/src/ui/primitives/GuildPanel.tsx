@@ -64,7 +64,9 @@ export function GuildPanel({
               {headerIcon}
             </span>
           ) : null}
-          <Heading className="min-w-0 flex-1 truncate text-[15px]">{title}</Heading>
+          <Heading className="flex min-w-0 flex-1 items-center text-[15px] leading-snug">
+            {typeof title === "string" ? <span className="min-w-0 truncate">{title}</span> : title}
+          </Heading>
           {headerActions ? <div className="flex flex-none items-center gap-2">{headerActions}</div> : null}
         </header>
       ) : null}
