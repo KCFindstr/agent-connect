@@ -1614,8 +1614,22 @@ impl SqliteStore {
         CampusLayoutExport,
         Vec<crate::artifact_fs::ProtectedExportTarget>,
     )> {
-        let (mut conn, pinned, mut protected, _opened_main) =
-            super::connect_read_only_pinned(path).await?;
+        // Layout export accepts directory aliases. The DB leaf is still pinned no-follow.
+        let file_name = path.file_name().ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "database path must name a file",
+            )
+        })?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let parent = parent.canonicalize().map_err(|err| {
+            CoreError::Storage(format!("resolving layout export database directory: {err}"))
+        })?;
+        let (mut conn, pinned, mut protected) =
+            super::connect_read_only_pinned(path, &parent.join(file_name)).await?;
         let mut tx = conn
             .begin()
             .await
@@ -1624,31 +1638,7 @@ impl SqliteStore {
         tx.commit()
             .await
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        let post_vfs_id = super::sqlite_main_vfs_file_identity(&mut conn).await?;
-        if post_vfs_id != pinned.file_id {
-            return Err(CoreError::rejected(
-                RejectionCode::Conflict,
-                "SQLite database VFS handle changed during read-only layout export",
-            ));
-        }
-        let post_main = super::read_sqlite_main_file_path(&mut conn).await?;
-        let post_parent = post_main
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let post_parent_id =
-            crate::artifact_fs::file_identity_of_path(post_parent).map_err(|err| {
-                CoreError::Storage(format!(
-                    "failed verifying SQLite parent identity after export `{}`: {err}",
-                    post_parent.display()
-                ))
-            })?;
-        if post_parent_id != Some(pinned.parent_id) {
-            return Err(CoreError::rejected(
-                RejectionCode::Conflict,
-                "SQLite parent directory no longer matches pinned handle after export",
-            ));
-        }
+        pinned.verify_path()?;
         super::refresh_protected_sidecar_identities(&pinned, &mut protected)?;
         drop(conn);
         drop(pinned);

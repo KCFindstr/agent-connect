@@ -1365,6 +1365,15 @@ fn open_dir_no_follow_walk(
 
 #[cfg(windows)]
 fn open_dir_no_follow_walk(dir: &Path, share_delete: bool) -> CoreResult<fs::File> {
+    walk_windows_directories(dir, share_delete, false).map(|(parent, _)| parent)
+}
+
+#[cfg(windows)]
+fn walk_windows_directories(
+    dir: &Path,
+    share_delete: bool,
+    pin_ancestors: bool,
+) -> CoreResult<(fs::File, Vec<fs::File>)> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
@@ -1448,7 +1457,7 @@ fn open_dir_no_follow_walk(dir: &Path, share_delete: bool) -> CoreResult<fs::Fil
         root_path.push(".");
     }
 
-    let root_share = if segments.is_empty() && !share_delete {
+    let root_share = if pin_ancestors || (segments.is_empty() && !share_delete) {
         FILE_SHARE_READ | FILE_SHARE_WRITE
     } else {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
@@ -1487,6 +1496,7 @@ fn open_dir_no_follow_walk(dir: &Path, share_delete: bool) -> CoreResult<fs::Fil
         ));
     }
 
+    let mut ancestors = Vec::new();
     let last_idx = segments.len().saturating_sub(1);
     for (idx, seg) in segments.iter().enumerate() {
         let is_last = idx == last_idx;
@@ -1515,7 +1525,7 @@ fn open_dir_no_follow_walk(dir: &Path, share_delete: bool) -> CoreResult<fs::Fil
             information: 0,
         };
         let mut raw_handle: *mut c_void = std::ptr::null_mut();
-        let share_access = if is_last && !share_delete {
+        let share_access = if pin_ancestors || (is_last && !share_delete) {
             FILE_SHARE_RW
         } else {
             FILE_SHARE_ALL
@@ -1577,10 +1587,13 @@ fn open_dir_no_follow_walk(dir: &Path, share_delete: bool) -> CoreResult<fs::Fil
                 ),
             ));
         }
-        current_dir = opened;
+        let previous = std::mem::replace(&mut current_dir, opened);
+        if pin_ancestors {
+            ancestors.push(previous);
+        }
     }
 
-    Ok(current_dir)
+    Ok((current_dir, ancestors))
 }
 
 /// Pinned root directory handle validating every relative pack/asset open strictly relative
@@ -2569,7 +2582,7 @@ pub fn file_link_count(path: &Path) -> std::io::Result<u64> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     #[cfg(windows)]
     volume: u32,
@@ -2880,28 +2893,46 @@ fn validate_single_child_filename(child_name: &std::ffi::OsStr) -> CoreResult<()
 }
 
 #[cfg(windows)]
-fn inspect_child_regular_file_identity_no_follow(
-    parent_dir: &fs::File,
-    child_name: &std::ffi::OsStr,
-) -> CoreResult<Option<FileIdentity>> {
-    validate_single_child_filename(child_name)?;
-    inspect_child_regular_file_identity_no_follow_os(parent_dir, child_name)
-}
+type DbParentHandle = fs::File;
 
 #[cfg(unix)]
-fn inspect_child_regular_file_identity_no_follow(
-    parent_fd: &std::os::unix::io::OwnedFd,
+type DbParentHandle = std::os::unix::io::OwnedFd;
+
+#[cfg(windows)]
+fn open_db_child(
+    parent_dir: &fs::File,
     child_name: &std::ffi::OsStr,
-) -> CoreResult<Option<FileIdentity>> {
-    validate_single_child_filename(child_name)?;
-    inspect_child_regular_file_identity_no_follow_os(parent_fd, child_name)
+    read_data: bool,
+    create: bool,
+    share_delete: bool,
+) -> CoreResult<Option<fs::File>> {
+    open_windows_child(
+        parent_dir,
+        child_name,
+        if read_data { 1 } else { 0 },
+        if share_delete { 7 } else { 3 },
+        if create { 3 } else { 1 },
+        0,
+        std::ptr::null_mut(),
+    )
+    .map_err(|err| {
+        CoreError::Storage(format!(
+            "failed opening child `{}` relative to pinned parent: {err}",
+            child_name.to_string_lossy()
+        ))
+    })
 }
 
 #[cfg(windows)]
-fn inspect_child_regular_file_identity_no_follow_os(
+fn open_windows_child(
     parent_dir: &fs::File,
     child_name: &std::ffi::OsStr,
-) -> CoreResult<Option<FileIdentity>> {
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    security_descriptor: *mut std::ffi::c_void,
+) -> std::io::Result<Option<fs::File>> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -2944,9 +2975,7 @@ fn inspect_child_regular_file_identity_no_follow_os(
     }
 
     const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
-    const FILE_OPEN: u32 = 1;
     const FILE_READ_ATTRS_SYNC: u32 = 0x0010_0080;
-    const FILE_SHARE_ALL: u32 = 0x0000_0007;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
     const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
@@ -2954,10 +2983,7 @@ fn inspect_child_regular_file_identity_no_follow_os(
 
     let mut utf16: Vec<u16> = child_name.encode_wide().collect();
     let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
-        CoreError::rejected(
-            RejectionCode::InvalidInput,
-            "child filename exceeds NT UNICODE_STRING length",
-        )
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "child filename too long")
     })?;
     let mut uni = UnicodeString {
         length: byte_len,
@@ -2969,7 +2995,7 @@ fn inspect_child_regular_file_identity_no_follow_os(
         root_directory: parent_dir.as_raw_handle() as *mut c_void,
         object_name: &mut uni,
         attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: std::ptr::null_mut(),
+        security_descriptor,
         security_quality_of_service: std::ptr::null_mut(),
     };
     let mut iosb = IoStatusBlock {
@@ -2980,14 +3006,14 @@ fn inspect_child_regular_file_identity_no_follow_os(
     let status = unsafe {
         NtCreateFile(
             &mut raw_handle,
-            FILE_READ_ATTRS_SYNC,
+            FILE_READ_ATTRS_SYNC | access,
             &mut obj_attr,
             &mut iosb,
             std::ptr::null(),
             0,
-            FILE_SHARE_ALL,
-            FILE_OPEN,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
+            share,
+            disposition,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT | options,
             std::ptr::null_mut(),
             0,
         )
@@ -2996,304 +3022,797 @@ fn inspect_child_regular_file_identity_no_follow_os(
         return Ok(None);
     }
     if status < 0 || raw_handle.is_null() {
-        return Err(CoreError::Storage(format!(
-            "failed probing child `{}` relative to pinned parent (NTSTATUS=0x{:08x})",
-            child_name.to_string_lossy(),
-            status as u32
-        )));
-    }
-    let child_file = fs::File::from(unsafe { OwnedHandle::from_raw_handle(raw_handle as _) });
-    let meta = child_file.metadata().map_err(|e| {
-        CoreError::Storage(format!(
-            "failed stating child `{}` relative to pinned parent: {e}",
-            child_name.to_string_lossy()
-        ))
-    })?;
-    if is_symlink_or_reparse(&meta) || !is_regular_disk_file(&child_file, &meta) {
-        return Err(CoreError::rejected(
-            RejectionCode::Conflict,
-            format!(
-                "child entry `{}` under pinned parent is a symlink/reparse point or non-regular file",
-                child_name.to_string_lossy()
-            ),
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlNtStatusToDosError(status: i32) -> u32;
+        }
+        return Err(std::io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
         ));
     }
-    let id = file_identity_from_handle(&child_file).map_err(|e| {
-        CoreError::Storage(format!(
-            "failed reading identity of child `{}` relative to pinned parent: {e}",
-            child_name.to_string_lossy()
-        ))
-    })?;
-    Ok(Some(id))
+    Ok(Some(fs::File::from(unsafe {
+        OwnedHandle::from_raw_handle(raw_handle as _)
+    })))
 }
 
 #[cfg(unix)]
-fn inspect_child_regular_file_identity_no_follow_os(
-    parent_fd: &std::os::unix::io::OwnedFd,
-    child_name: &std::ffi::OsStr,
-) -> CoreResult<Option<FileIdentity>> {
-    use std::ffi::CString;
+fn open_db_child(
+    parent: &DbParentHandle,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> CoreResult<Option<fs::File>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
 
-    let c_name = CString::new(child_name.as_bytes()).map_err(|_| {
+    let name_c = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
         CoreError::rejected(RejectionCode::InvalidInput, "child filename contains NUL")
     })?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
-            parent_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name_c.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0o600 as libc::mode_t,
         )
     };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        return Err(CoreError::Storage(format!(
-            "failed fstatat on child `{}` relative to pinned parent: {err}",
-            child_name.to_string_lossy()
-        )));
+    if fd >= 0 {
+        return Ok(Some(unsafe { fs::File::from_raw_fd(fd) }));
     }
-    let mode_type = st.st_mode & libc::S_IFMT;
-    if mode_type == libc::S_IFLNK || mode_type != libc::S_IFREG {
-        return Err(CoreError::rejected(
-            RejectionCode::Conflict,
+    let err = std::io::Error::last_os_error();
+    match err.kind() {
+        std::io::ErrorKind::NotFound => Ok(None),
+        std::io::ErrorKind::AlreadyExists if flags & libc::O_EXCL != 0 => Ok(None),
+        _ => Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
             format!(
-                "child entry `{}` under pinned parent is a symlink or non-regular file",
-                child_name.to_string_lossy()
+                "failed opening child `{}` without following links: {err}",
+                name.to_string_lossy()
+            ),
+        )),
+    }
+}
+
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    feature = "sqlite"
+))]
+pub(crate) fn checked_db_file(
+    file: &fs::File,
+    name: &std::ffi::OsStr,
+) -> CoreResult<(FileIdentity, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        checked_db_handle(file.as_raw_handle() as isize, name)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        checked_db_handle(file.as_raw_fd() as isize, name)
+    }
+}
+
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    feature = "sqlite"
+))]
+pub(crate) fn checked_db_handle(
+    raw: isize,
+    name: &std::ffi::OsStr,
+) -> CoreResult<(FileIdentity, u64)> {
+    let stat_error = || {
+        CoreError::Storage(format!(
+            "failed stating opened SQLite file `{}`: {}",
+            name.to_string_lossy(),
+            std::io::Error::last_os_error()
+        ))
+    };
+    #[cfg(windows)]
+    let (regular, id, links, bytes) = {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(raw as _, &mut info) } == 0 {
+            return Err(stat_error());
+        }
+        let regular = unsafe { GetFileType(raw as _) } == FILE_TYPE_DISK
+            && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                == 0;
+        let id = FileIdentity {
+            volume: info.dwVolumeSerialNumber,
+            index_high: info.nFileIndexHigh,
+            index_low: info.nFileIndexLow,
+        };
+        let bytes = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        (regular, id, u64::from(info.nNumberOfLinks), bytes)
+    };
+    #[cfg(unix)]
+    let (regular, id, links, bytes) = {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(raw as libc::c_int, &mut st) } != 0 {
+            return Err(stat_error());
+        }
+        let id = FileIdentity {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        };
+        (
+            st.st_mode & libc::S_IFMT == libc::S_IFREG,
+            id,
+            st.st_nlink as u64,
+            st.st_size as u64,
+        )
+    };
+    if !regular || links != 1 {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!(
+                "SQLite entry `{}` must be a regular non-symlink/non-reparse file with exactly one hard link (found {links})",
+                name.to_string_lossy()
             ),
         ));
     }
-    Ok(Some(FileIdentity {
-        dev: st.st_dev as u64,
-        ino: st.st_ino as u64,
-    }))
+    Ok((id, bytes))
 }
 
-/// Pins a SQLite database file and its parent directory in the OS kernel during read-only open
-/// (on Windows, omitting `FILE_SHARE_DELETE` prevents concurrent directory/file rename or swap
-/// while SQLite opens the path; on Unix, pins the parent directory and uses `fstatat(AT_SYMLINK_NOFOLLOW)`
-/// without opening an extra DB fd so POSIX `fcntl` SQLite locks are never dropped).
+fn inspect_db_child(
+    parent: &DbParentHandle,
+    name: &std::ffi::OsStr,
+) -> CoreResult<Option<(FileIdentity, u64)>> {
+    validate_single_child_filename(name)?;
+    #[cfg(windows)]
+    let opened = open_db_child(parent, name, false, false, true)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // O_PATH handles can be closed without releasing SQLite's process-associated POSIX locks.
+    let opened = open_db_child(parent, name, libc::O_PATH)?;
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
+    return opened.map(|file| checked_db_file(&file, name)).transpose();
+
+    // On Unix without O_PATH, closing a separate descriptor for the DB or SHM could
+    // release SQLite's process-associated locks. Check those entries with fstatat.
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let c_name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            return if err.kind() == std::io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(CoreError::Storage(format!(
+                    "failed stating SQLite child `{}`: {err}",
+                    name.to_string_lossy()
+                )))
+            };
+        }
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_nlink != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!("SQLite file `{}` must be a regular non-symlink file with exactly one hard link", name.to_string_lossy()),
+            ));
+        }
+        Ok(Some((
+            FileIdentity {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            },
+            st.st_size as u64,
+        )))
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn db_child_changed(name: &std::ffi::OsStr) -> CoreError {
+    CoreError::rejected(
+        RejectionCode::Conflict,
+        format!(
+            "SQLite entry `{}` changed after pinning",
+            name.to_string_lossy()
+        ),
+    )
+}
+
+/// Pins a SQLite database parent through a no-follow component walk. On Windows, every
+/// ancestor and the DB entry are held without delete sharing for the lifetime of the pin.
 pub struct PinnedDbSource {
+    parent_handle: DbParentHandle,
     #[cfg(windows)]
-    parent_handle: fs::File,
+    _ancestors: Vec<fs::File>,
     #[cfg(windows)]
-    _file_handle: fs::File,
-    #[cfg(unix)]
-    parent_fd: std::os::unix::io::OwnedFd,
+    _file: fs::File,
+    #[cfg(feature = "sqlite")]
+    _snapshot_directory: Option<std::sync::Arc<PrivateSqliteDirectory>>,
+    #[cfg(feature = "sqlite")]
+    pub(crate) path: PathBuf,
     pub parent_id: FileIdentity,
     pub file_id: FileIdentity,
     pub file_name: std::ffi::OsString,
 }
 
+#[cfg(all(feature = "sqlite", unix))]
+pub(crate) use crate::sqlite::unix_files::DirectSqliteFile;
+#[cfg(all(feature = "sqlite", windows))]
+pub(crate) type DirectSqliteFile = fs::File;
+
 impl PinnedDbSource {
-    /// Inspects a direct child filename (e.g. `<db>-wal`, `<db>-shm`, `<db>-journal`) strictly
-    /// relative to the pinned parent directory handle/fd with zero absolute pathname resolution.
     pub fn child_file_identity_no_follow(
         &self,
-        child_name: &std::ffi::OsStr,
+        name: &std::ffi::OsStr,
     ) -> CoreResult<Option<FileIdentity>> {
-        #[cfg(windows)]
-        {
-            inspect_child_regular_file_identity_no_follow(&self.parent_handle, child_name)
-        }
-        #[cfg(unix)]
-        {
-            inspect_child_regular_file_identity_no_follow(&self.parent_fd, child_name)
-        }
+        inspect_db_child(&self.parent_handle, name).map(|metadata| metadata.map(|(id, _)| id))
     }
 
-    pub fn pin(canonical_db: &Path) -> CoreResult<Self> {
-        let parent = canonical_db
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let parent_handle = open_dir_no_follow_walk(parent, false)?;
-        let file_name = canonical_db.file_name().ok_or_else(|| {
-            CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "database path must name a file",
-            )
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn child_file_sample(
+        &self,
+        name: &std::ffi::OsStr,
+    ) -> CoreResult<Option<(FileIdentity, u64)>> {
+        inspect_db_child(&self.parent_handle, name)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn open_data_sidecar(
+        &self,
+        name: &std::ffi::OsStr,
+    ) -> CoreResult<Option<DirectSqliteFile>> {
+        self.open_verified_child(name, false, false, true)
+    }
+
+    /// Checks file read access using the same descriptor guard as diagnostics.
+    #[cfg(feature = "sqlite")]
+    pub fn check_database_readable(&self) -> CoreResult<()> {
+        self.open_database_for_read().map(drop)
+    }
+
+    /// Opens the DB for actual data access and verifies it against the original pin.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn open_database_for_read(&self) -> CoreResult<DirectSqliteFile> {
+        self.open_verified_child(&self.file_name, false, false, true)?
+            .ok_or_else(|| CoreError::NotFound(format!("database `{}`", self.path.display())))
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn open_lease_file(
+        &self,
+        name: &std::ffi::OsStr,
+        create: bool,
+    ) -> CoreResult<DirectSqliteFile> {
+        self.open_verified_child(name, true, create, false)?
+            .ok_or_else(|| {
+                CoreError::NotFound(format!("writer lease file `{}`", name.to_string_lossy()))
+            })
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn open_verified_child(
+        &self,
+        name: &std::ffi::OsStr,
+        write: bool,
+        create: bool,
+        share_delete: bool,
+    ) -> CoreResult<Option<DirectSqliteFile>> {
+        let before = self.child_file_identity_no_follow(name)?;
+        #[cfg(windows)]
+        let opened = open_windows_child(
+            &self.parent_handle,
+            name,
+            if write { 0xc000_0000 } else { 0x8000_0000 },
+            if share_delete { 7 } else { 3 },
+            if create && before.is_none() { 2 } else { 1 },
+            0x40, // FILE_NON_DIRECTORY_FILE
+            std::ptr::null_mut(),
+        )
+        .map_err(|err| {
+            CoreError::Storage(format!(
+                "opening verified child `{}`: {err}",
+                name.to_string_lossy()
+            ))
         })?;
+        #[cfg(unix)]
+        let opened = {
+            let _ = share_delete;
+            DirectSqliteFile::open(name, before, || {
+                let access = if write { libc::O_RDWR } else { libc::O_RDONLY };
+                let flags = access
+                    | if create && before.is_none() {
+                        libc::O_CREAT | libc::O_EXCL
+                    } else {
+                        0
+                    };
+                open_db_child(&self.parent_handle, name, flags)
+            })?
+        };
+        if let Some(ref file) = opened {
+            self.verify_open_child(file, name, before)?;
+        } else if before.is_some() {
+            return Err(db_child_changed(name));
+        }
+        Ok(opened)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn verify_open_child(
+        &self,
+        file: &fs::File,
+        name: &std::ffi::OsStr,
+        expected: Option<FileIdentity>,
+    ) -> CoreResult<FileIdentity> {
+        let (id, _) = checked_db_file(file, name)?;
+        self.verify_child_id(name, id, expected)?;
+        Ok(id)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn verify_child_id(
+        &self,
+        name: &std::ffi::OsStr,
+        id: FileIdentity,
+        expected: Option<FileIdentity>,
+    ) -> CoreResult<()> {
+        if expected.is_some_and(|expected| expected != id)
+            || (name == self.file_name && self.file_id != id)
+            || self.child_file_identity_no_follow(name)? != Some(id)
+        {
+            return Err(db_child_changed(name));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn try_clone(&self) -> CoreResult<Self> {
+        (|| -> std::io::Result<Self> {
+            Ok(Self {
+                parent_handle: self.parent_handle.try_clone()?,
+                #[cfg(windows)]
+                _ancestors: self
+                    ._ancestors
+                    .iter()
+                    .map(fs::File::try_clone)
+                    .collect::<Result<_, _>>()?,
+                #[cfg(windows)]
+                _file: self._file.try_clone()?,
+                _snapshot_directory: self._snapshot_directory.clone(),
+                path: self.path.clone(),
+                parent_id: self.parent_id,
+                file_id: self.file_id,
+                file_name: self.file_name.clone(),
+            })
+        })()
+        .map_err(|err| CoreError::Storage(format!("duplicating pinned database handles: {err}")))
+    }
+
+    #[cfg(all(feature = "sqlite", unix))]
+    pub(crate) fn parent_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        self.parent_handle.as_raw_fd()
+    }
+
+    #[cfg(all(feature = "sqlite", windows))]
+    pub(crate) fn open_windows_vfs_child(
+        &self,
+        name: &std::ffi::OsStr,
+        access: u32,
+        share: u32,
+        disposition: u32,
+    ) -> std::io::Result<Option<fs::File>> {
+        open_windows_child(
+            &self.parent_handle,
+            name,
+            access,
+            share,
+            disposition,
+            0x40,
+            std::ptr::null_mut(),
+        )
+    }
+
+    pub fn pin(db: &Path) -> CoreResult<Self> {
+        Self::open(db, false)
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn pin_or_create(db: &Path) -> CoreResult<Self> {
+        Self::open(db, true)
+    }
+
+    fn open(db: &Path, create: bool) -> CoreResult<Self> {
+        let file_name = db
+            .file_name()
+            .ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "database path must name a file",
+                )
+            })?
+            .to_os_string();
+        validate_single_child_filename(&file_name)?;
+        let absolute = if db.is_absolute() {
+            db.to_path_buf()
+        } else {
+            if db.has_root() || matches!(db.components().next(), Some(Component::Prefix(_))) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "database path uses an ambiguous drive or root",
+                ));
+            }
+            std::env::current_dir()
+                .map_err(|err| {
+                    CoreError::Storage(format!("failed finding current directory: {err}"))
+                })?
+                .join(db)
+        };
+        let parent = absolute.parent().expect("absolute DB path with a filename");
+        let missing = || CoreError::NotFound(format!("database `{}`", db.display()));
 
         #[cfg(windows)]
         {
-            use std::ffi::c_void;
-            use std::os::windows::ffi::OsStrExt;
-            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-
-            #[repr(C)]
-            struct UnicodeString {
-                length: u16,
-                maximum_length: u16,
-                buffer: *mut u16,
-            }
-            #[repr(C)]
-            struct ObjectAttributes {
-                length: u32,
-                root_directory: *mut c_void,
-                object_name: *mut UnicodeString,
-                attributes: u32,
-                security_descriptor: *mut c_void,
-                security_quality_of_service: *mut c_void,
-            }
-            #[repr(C)]
-            struct IoStatusBlock {
-                status_or_pointer: usize,
-                information: usize,
-            }
-            #[link(name = "ntdll")]
-            extern "system" {
-                fn NtCreateFile(
-                    file_handle: *mut *mut c_void,
-                    desired_access: u32,
-                    object_attributes: *mut ObjectAttributes,
-                    io_status_block: *mut IoStatusBlock,
-                    allocation_size: *const i64,
-                    file_attributes: u32,
-                    share_access: u32,
-                    create_disposition: u32,
-                    create_options: u32,
-                    ea_buffer: *mut c_void,
-                    ea_length: u32,
-                ) -> i32;
-            }
-
-            const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
-            const FILE_OPEN: u32 = 1;
-            const FILE_READ_ATTRS_SYNC: u32 = 0x0010_0080;
-            // Omit FILE_SHARE_DELETE so the DB file cannot be renamed/unlinked while pinned.
-            const FILE_SHARE_RW: u32 = 0x0000_0003;
-            const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
-            const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
-            const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
-
-            let mut utf16: Vec<u16> = file_name.encode_wide().collect();
-            let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
-                CoreError::rejected(RejectionCode::InvalidInput, "database filename too long")
+            let (parent_handle, ancestors) = walk_windows_directories(parent, false, true)?;
+            let file = open_db_child(&parent_handle, &file_name, false, create, false)?
+                .ok_or_else(missing)?;
+            let (file_id, _) = checked_db_file(&file, &file_name)?;
+            let parent_id = file_identity_from_handle(&parent_handle).map_err(|err| {
+                CoreError::Storage(format!("failed reading pinned DB parent identity: {err}"))
             })?;
-            let mut uni = UnicodeString {
-                length: byte_len,
-                maximum_length: byte_len,
-                buffer: utf16.as_mut_ptr(),
-            };
-            let mut obj_attr = ObjectAttributes {
-                length: std::mem::size_of::<ObjectAttributes>() as u32,
-                root_directory: parent_handle.as_raw_handle() as *mut c_void,
-                object_name: &mut uni,
-                attributes: OBJ_CASE_INSENSITIVE,
-                security_descriptor: std::ptr::null_mut(),
-                security_quality_of_service: std::ptr::null_mut(),
-            };
-            let mut iosb = IoStatusBlock {
-                status_or_pointer: 0,
-                information: 0,
-            };
-            let mut raw_handle: *mut c_void = std::ptr::null_mut();
-            let status = unsafe {
-                NtCreateFile(
-                    &mut raw_handle,
-                    FILE_READ_ATTRS_SYNC,
-                    &mut obj_attr,
-                    &mut iosb,
-                    std::ptr::null(),
-                    0,
-                    FILE_SHARE_RW,
-                    FILE_OPEN,
-                    FILE_NON_DIRECTORY_FILE
-                        | FILE_SYNCHRONOUS_IO_NONALERT
-                        | FILE_OPEN_REPARSE_POINT_NT,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if status < 0 || raw_handle.is_null() {
-                return Err(CoreError::Storage(format!(
-                    "failed pinning source database `{}` (NTSTATUS=0x{:08x})",
-                    canonical_db.display(),
-                    status as u32
-                )));
+            #[cfg(feature = "sqlite")]
+            let path = final_path_for_handle(&file)?;
+            #[cfg(feature = "sqlite")]
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| CoreError::Storage("pinned DB handle has no filename".into()))?
+                .to_os_string();
+            Ok(Self {
+                parent_handle,
+                _ancestors: ancestors,
+                _file: file,
+                #[cfg(feature = "sqlite")]
+                _snapshot_directory: None,
+                #[cfg(feature = "sqlite")]
+                path,
+                parent_id,
+                file_id,
+                file_name,
+            })
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let parent_handle = open_dir_no_follow_walk(parent, false)?;
+            if create && inspect_db_child(&parent_handle, &file_name)?.is_none() {
+                // Create only a fresh inode and retire its descriptor under the active-file
+                // registry lock so a concurrent same-process pager cannot open and acquire
+                // POSIX locks on the new inode before `close()` completes.
+                #[cfg(feature = "sqlite")]
+                crate::sqlite::unix_files::create_closed_under_registry(|| {
+                    open_db_child(
+                        &parent_handle,
+                        &file_name,
+                        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    )
+                })?;
+                #[cfg(not(feature = "sqlite"))]
+                open_db_child(
+                    &parent_handle,
+                    &file_name,
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                )?;
             }
-            let file_handle =
-                fs::File::from(unsafe { OwnedHandle::from_raw_handle(raw_handle as _) });
-            let meta = file_handle.metadata().map_err(|e| {
-                CoreError::Storage(format!("failed stating pinned database file: {e}"))
-            })?;
-            if !is_regular_disk_file(&file_handle, &meta) {
-                return Err(CoreError::rejected(
-                    RejectionCode::InvalidInput,
-                    "source database is not a regular non-reparse file",
-                ));
-            }
-            let parent_id = file_identity_from_handle(&parent_handle).map_err(|e| {
-                CoreError::Storage(format!("failed reading pinned DB parent identity: {e}"))
-            })?;
-            let file_id = file_identity_from_handle(&file_handle).map_err(|e| {
-                CoreError::Storage(format!("failed reading pinned DB file identity: {e}"))
+            let (file_id, _) = inspect_db_child(&parent_handle, &file_name)?.ok_or_else(missing)?;
+            let parent_id = file_identity_from_fd(parent_handle.as_raw_fd()).map_err(|err| {
+                CoreError::Storage(format!("failed reading pinned DB parent identity: {err}"))
             })?;
             Ok(Self {
                 parent_handle,
-                _file_handle: file_handle,
+                #[cfg(feature = "sqlite")]
+                _snapshot_directory: None,
+                #[cfg(feature = "sqlite")]
+                path: absolute,
                 parent_id,
                 file_id,
-                file_name: file_name.to_os_string(),
+                file_name,
             })
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn verify_path(&self) -> CoreResult<()> {
+        let parent = self.path.parent().expect("pinned DB has a parent");
+        let current = open_dir_no_follow_walk(parent, true)?;
+        #[cfg(windows)]
+        let id = file_identity_from_handle(&current);
+        #[cfg(unix)]
+        let id = {
+            use std::os::fd::AsRawFd;
+            file_identity_from_fd(current.as_raw_fd())
+        };
+        let id = id.map_err(|err| {
+            CoreError::Storage(format!("failed checking DB parent identity: {err}"))
+        })?;
+        if id != self.parent_id
+            || self.child_file_identity_no_follow(&self.file_name)? != Some(self.file_id)
+            || inspect_db_child(&current, &self.file_name)?.map(|(id, _)| id) != Some(self.file_id)
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "database or its parent changed after pinning",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) struct PrivateSqliteDirectory {
+    path: PathBuf,
+    #[cfg(unix)]
+    name: String,
+    #[cfg(unix)]
+    parent: DbParentHandle,
+    handle: DbParentHandle,
+    id: FileIdentity,
+}
+
+#[cfg(feature = "sqlite")]
+impl PrivateSqliteDirectory {
+    pub(crate) fn create() -> CoreResult<Self> {
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .map_err(private_dir_error)?;
+        let parent = open_dir_no_follow_walk(&temp, false)?;
+        let name = format!("acr-doctor-{}", uuid::Uuid::new_v4());
+        #[cfg(unix)]
+        let (handle, id) = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(parent.as_raw_fd(), &mut stat) } != 0 {
+                return Err(private_dir_error(std::io::Error::last_os_error()));
+            }
+            let uid = unsafe { libc::geteuid() };
+            let owner_only = stat.st_uid == uid && stat.st_mode & 0o077 == 0;
+            let trusted_sticky =
+                (stat.st_uid == 0 || stat.st_uid == uid) && stat.st_mode & libc::S_ISVTX != 0;
+            if !owner_only && !trusted_sticky {
+                return Err(CoreError::Storage(
+                    "SQLite snapshot temp parent must be owner-only or trusted and sticky".into(),
+                ));
+            }
+            let name_c = std::ffi::CString::new(name.as_str()).unwrap();
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), name_c.as_ptr(), 0o700) } != 0 {
+                return Err(private_dir_error(std::io::Error::last_os_error()));
+            }
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(private_dir_error(std::io::Error::last_os_error()));
+            }
+            let handle = unsafe { DbParentHandle::from_raw_fd(fd) };
+            if unsafe { libc::fstat(fd, &mut stat) } != 0
+                || stat.st_uid != uid
+                || stat.st_mode & 0o777 != 0o700
+            {
+                return Err(CoreError::Storage(
+                    "SQLite snapshot directory must be owned by the current user with mode 0700"
+                        .into(),
+                ));
+            }
+            let id = file_identity_from_fd(fd).map_err(private_dir_error)?;
+            (handle, id)
+        };
+
+        #[cfg(windows)]
+        let (handle, id) = {
+            use windows_sys::Win32::Foundation::LocalFree;
+            use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+            let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)".encode_utf16().chain([0]).collect();
+            let mut descriptor = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(private_dir_error(std::io::Error::last_os_error()));
+            }
+            // FILE_CREATE and FILE_DIRECTORY_FILE. Creation and pinning are atomic.
+            // Hold DELETE on this exact directory without sharing delete access.
+            let opened =
+                open_windows_child(&parent, name.as_ref(), 0x0001_0027, 3, 2, 1, descriptor);
+            unsafe { LocalFree(descriptor.cast()) };
+            let handle = opened.map_err(private_dir_error)?.ok_or_else(|| {
+                CoreError::Storage("private SQLite snapshot directory was not created".into())
+            })?;
+            let meta = handle.metadata().map_err(private_dir_error)?;
+            if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+                return Err(CoreError::Storage(
+                    "private SQLite snapshot handle is not a regular directory".into(),
+                ));
+            }
+            let id = file_identity_from_handle(&handle).map_err(private_dir_error)?;
+            (handle, id)
+        };
+
+        Ok(Self {
+            path: temp.join(&name),
+            #[cfg(unix)]
+            name,
+            #[cfg(unix)]
+            parent,
+            handle,
+            id,
+        })
+    }
+
+    pub(crate) fn create_file(&self, name: &str) -> CoreResult<fs::File> {
+        validate_single_child_filename(name.as_ref())?;
+        let handle = &self.handle;
+        #[cfg(unix)]
+        let file = open_db_child(
+            handle,
+            name.as_ref(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+        )?;
+        #[cfg(windows)]
+        let file = open_windows_child(
+            handle,
+            name.as_ref(),
+            0xc000_0000,
+            7,
+            2,
+            0x40,
+            std::ptr::null_mut(),
+        )
+        .map_err(private_dir_error)?;
+        let file = file
+            .ok_or_else(|| CoreError::Storage(format!("failed creating snapshot file `{name}`")))?;
+        checked_db_file(&file, name.as_ref())?;
+        Ok(file)
+    }
+
+    pub(crate) fn pin_snapshot(
+        self: std::sync::Arc<Self>,
+        expected: FileIdentity,
+    ) -> CoreResult<PinnedDbSource> {
+        let file_name = std::ffi::OsString::from("diagnostics.sqlite");
+        let parent_handle = self.handle.try_clone().map_err(private_dir_error)?;
+        #[cfg(windows)]
+        let file = open_db_child(&parent_handle, &file_name, false, false, false)?
+            .ok_or_else(|| CoreError::NotFound("private SQLite snapshot".into()))?;
+        #[cfg(windows)]
+        let actual = Some(checked_db_file(&file, &file_name)?.0);
+        #[cfg(unix)]
+        let actual = inspect_db_child(&parent_handle, &file_name)?.map(|(id, _)| id);
+        if actual != Some(expected) {
+            return Err(CoreError::Storage(
+                "private SQLite snapshot changed before open".into(),
+            ));
+        }
+        let path = self.path.join(&file_name);
+        let parent_id = self.id;
+        Ok(PinnedDbSource {
+            parent_handle,
+            #[cfg(windows)]
+            _ancestors: Vec::new(),
+            #[cfg(windows)]
+            _file: file,
+            _snapshot_directory: Some(self),
+            path,
+            parent_id,
+            file_id: expected,
+            file_name,
+        })
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn private_dir_error(err: std::io::Error) -> CoreError {
+    CoreError::Storage(format!("private SQLite snapshot directory: {err}"))
+}
+
+#[cfg(feature = "sqlite")]
+impl Drop for PrivateSqliteDirectory {
+    fn drop(&mut self) {
+        let handle = &self.handle;
+        for name in [
+            "diagnostics.sqlite",
+            "diagnostics.sqlite-wal",
+            "diagnostics.sqlite-shm",
+            "diagnostics.sqlite-journal",
+        ] {
+            let Ok(Some((id, _))) = inspect_db_child(handle, name.as_ref()) else {
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let _ = id;
+                let name = std::ffi::CString::new(name).unwrap();
+                unsafe { libc::unlinkat(handle.as_raw_fd(), name.as_ptr(), 0) };
+            }
+            #[cfg(windows)]
+            {
+                if let Ok(Some(file)) = open_windows_child(
+                    handle,
+                    name.as_ref(),
+                    0x0001_0000,
+                    7,
+                    1,
+                    0x40,
+                    std::ptr::null_mut(),
+                ) {
+                    if checked_db_file(&file, name.as_ref()).is_ok_and(|(current, _)| current == id)
+                    {
+                        dispose_windows_file(&file);
+                    }
+                }
+            }
         }
 
         #[cfg(unix)]
         {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-            use std::os::unix::io::AsRawFd;
-
-            let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
-                CoreError::rejected(
-                    RejectionCode::InvalidInput,
-                    "database filename contains NUL",
-                )
-            })?;
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
+            use std::os::fd::AsRawFd;
+            let name = std::ffi::CString::new(self.name.as_str()).unwrap();
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe {
                 libc::fstatat(
-                    parent_handle.as_raw_fd(),
-                    c_name.as_ptr(),
-                    &mut st,
+                    self.parent.as_raw_fd(),
+                    name.as_ptr(),
+                    &mut stat,
                     libc::AT_SYMLINK_NOFOLLOW,
                 )
-            };
-            if rc != 0 {
-                return Err(CoreError::Storage(format!(
-                    "failed stating source database `{}` without following links: {}",
-                    canonical_db.display(),
-                    std::io::Error::last_os_error()
-                )));
+            } == 0
+                && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+                && (stat.st_dev as u64, stat.st_ino as u64) == (self.id.dev, self.id.ino)
+            {
+                unsafe {
+                    libc::unlinkat(self.parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR)
+                };
             }
-            let mode_type = st.st_mode & libc::S_IFMT;
-            if mode_type == libc::S_IFLNK || mode_type != libc::S_IFREG {
-                return Err(CoreError::rejected(
-                    RejectionCode::InvalidInput,
-                    "source database is not a regular non-symlink file",
-                ));
-            }
-            let parent_id = file_identity_from_fd(parent_handle.as_raw_fd()).map_err(|e| {
-                CoreError::Storage(format!("failed reading pinned DB parent identity: {e}"))
-            })?;
-            let file_id = FileIdentity {
-                dev: st.st_dev as u64,
-                ino: st.st_ino as u64,
-            };
-            Ok(Self {
-                parent_fd: parent_handle,
-                parent_id,
-                file_id,
-                file_name: file_name.to_os_string(),
-            })
         }
+        #[cfg(windows)]
+        dispose_windows_file(handle);
     }
+}
+
+#[cfg(all(feature = "sqlite", windows))]
+fn dispose_windows_file(file: &fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileDispositionInfo,
+            std::ptr::addr_of!(info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
 }
 
 /// Returns `true` iff two existing filesystem paths refer to the exact same underlying file or
@@ -3706,10 +4225,9 @@ pub fn write_layout_export_atomic_safe(
                 ),
             ));
         }
-        let current_entry_id = inspect_child_regular_file_identity_no_follow(
-            &pinned_parent,
-            std::ffi::OsStr::new(effective_leaf),
-        )?;
+        let current_entry_id =
+            inspect_db_child(&pinned_parent, std::ffi::OsStr::new(effective_leaf))?
+                .map(|(id, _)| id);
         if current_entry_id != Some(locked_id) {
             return Err(CoreError::rejected(
                 RejectionCode::Conflict,

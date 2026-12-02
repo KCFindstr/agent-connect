@@ -4,11 +4,14 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use acr_core::artifact_fs::{read_regular_file_bounded, write_layout_export_atomic_safe};
+use acr_core::artifact_fs::{
+    read_regular_file_bounded, write_layout_export_atomic_safe, PinnedDbSource,
+};
 use acr_core::error::{CoreError, RejectionCode};
 use acr_core::settings::{CampusLayoutExport, MAX_LAYOUT_IMPORT_BYTES};
 use acr_core::sqlite::{
-    diagnostics::DatabaseDiagnostics, resolve_existing_canonical_db_path, SqliteStore,
+    diagnostics::{DatabaseDiagnostics, WalCheckpointReport},
+    resolve_existing_canonical_db_path, SqliteStore,
 };
 use acr_daemon::companion::serve_dev_http;
 use acr_daemon::ipc::{LocalUserMessage, LAYOUT_IMPORT_QUERY};
@@ -101,18 +104,17 @@ pub async fn handle_layout(action: LayoutAction) -> Result<(), Box<dyn std::erro
         LayoutAction::Import { file, db } => {
             let layout = read_layout_import_file(&file)?;
             let raw_db = db.unwrap_or_else(|| config.database_path.clone());
-            // Ensure the target DB exists and is not a dangling symlink before locking or IPC.
-            let db = resolve_existing_canonical_db_path(&raw_db)?;
-            let undo_id = match SqliteStore::open_for_maintenance(&db).await {
+            let undo_id = match SqliteStore::open_for_maintenance(&raw_db).await {
                 Ok(store) => {
                     let result = store.import_campus_layout(&layout).await;
                     store.close().await;
                     result?.undo_id
                 }
                 Err(CoreError::Rejected {
-                    code: RejectionCode::Conflict,
+                    code: RejectionCode::WriterLeaseHeld,
                     ..
                 }) => {
+                    let db = resolve_existing_canonical_db_path(&raw_db)?;
                     let args = Map::from_iter([
                         ("databasePath".to_owned(), serde_json::to_value(&db)?),
                         ("layout".to_owned(), serde_json::to_value(&layout)?),
@@ -149,48 +151,79 @@ struct DoctorReport {
     database_readable: bool,
     database: Option<DatabaseDiagnostics>,
     database_error: Option<String>,
+    checkpoint: Option<WalCheckpointReport>,
+    checkpoint_error: Option<String>,
     tools: std::collections::BTreeMap<&'static str, Option<PathBuf>>,
 }
 
 pub async fn handle_doctor(
     json: bool,
+    checkpoint: bool,
     data_dir: Option<PathBuf>,
     db: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = DaemonConfig::default();
     let data_dir = data_dir.unwrap_or(config.data_dir);
     let database_path = db.unwrap_or_else(|| data_dir.join("guild.sqlite"));
-    let (database_exists, database_readable, database, database_error) =
-        match std::fs::symlink_metadata(&database_path) {
-            Ok(_) => match resolve_existing_canonical_db_path(&database_path) {
-                Ok(canonical_db) => match std::fs::File::open(&canonical_db) {
-                    Ok(_) => match SqliteStore::inspect_database(&canonical_db).await {
-                        Ok(diagnostics) => (true, true, Some(diagnostics), None),
-                        Err(err) => (true, true, None, Some(err.to_string())),
-                    },
-                    Err(err) => (
-                        true,
-                        false,
-                        None,
-                        Some(format!(
-                            "failed opening database `{}`: {err}",
-                            canonical_db.display()
-                        )),
-                    ),
+    let mut checkpoint_report = None;
+    let mut checkpoint_error = None;
+    let (database_exists, database_readable, database, database_error) = match PinnedDbSource::pin(
+        &database_path,
+    ) {
+        Ok(pinned) => {
+            if checkpoint {
+                match SqliteStore::checkpoint_pinned_database(&pinned).await {
+                    Ok(result) => {
+                        let busy = (result.report.busy != 0)
+                            .then_some("WAL checkpoint incomplete because SQLite is busy");
+                        checkpoint_error = match (busy, result.post_error) {
+                            (Some(busy), Some(err)) => Some(format!("{busy}. {err}")),
+                            (None, Some(err)) => Some(err.to_string()),
+                            (Some(busy), None) => Some(busy.to_owned()),
+                            (None, None) => None,
+                        };
+                        checkpoint_report = Some(result.report);
+                    }
+                    Err(err) => checkpoint_error = Some(err.to_string()),
+                }
+            }
+            match pinned.check_database_readable() {
+                Ok(()) => match SqliteStore::inspect_pinned_database(&pinned).await {
+                    Ok(diagnostics) => {
+                        let error = (diagnostics.quick_check.as_slice() != ["ok"]).then(|| {
+                            format!(
+                                "SQLite quick_check failed: {}",
+                                diagnostics.quick_check.join(", ")
+                            )
+                        });
+                        (true, true, Some(diagnostics), error)
+                    }
+                    Err(err) => (true, true, None, Some(err.to_string())),
                 },
-                Err(err) => (false, false, None, Some(err.to_string())),
+                Err(err) => (true, false, None, Some(err.to_string())),
+            }
+        }
+        Err(
+            CoreError::NotFound(_)
+            | CoreError::Rejected {
+                code: RejectionCode::NotFound,
+                ..
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, false, None, None),
-            Err(err) => (
-                false,
-                false,
-                None,
-                Some(format!(
-                    "failed inspecting database path `{}`: {err}",
-                    database_path.display()
-                )),
-            ),
-        };
+        ) => {
+            checkpoint_error = checkpoint.then(|| {
+                    format!(
+                        "--checkpoint requires an existing SQLite database. Database `{}` does not exist",
+                        database_path.display()
+                    )
+                });
+            (false, false, None, None)
+        }
+        Err(err) => {
+            let error = err.to_string();
+            checkpoint_error = checkpoint.then(|| error.clone());
+            (true, false, None, Some(error))
+        }
+    };
     let report = DoctorReport {
         data_dir_exists: data_dir.is_dir(),
         data_dir_readable: std::fs::read_dir(&data_dir).is_ok(),
@@ -201,27 +234,19 @@ pub async fn handle_doctor(
         database_readable,
         database,
         database_error,
+        checkpoint: checkpoint_report,
+        checkpoint_error,
         tools: ["claude", "codex", "gemini", "git"]
             .into_iter()
             .map(|name| (name, find_on_path(name)))
             .collect(),
     };
-    let db_health_error = if let Some(ref err) = report.database_error {
-        Some(format!("SQLite inspection failed: {err}"))
-    } else if report.database_exists && !report.database_readable {
-        Some("SQLite database exists but is not readable".to_owned())
-    } else if let Some(ref db) = report.database {
-        if db.quick_check.as_slice() != ["ok"] {
-            Some(format!(
-                "SQLite quick_check failed: {}",
-                db.quick_check.join(", ")
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let failure = report.checkpoint_error.clone().or_else(|| {
+        report
+            .database_error
+            .as_ref()
+            .map(|err| format!("SQLite inspection failed: {err}"))
+    });
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -243,6 +268,19 @@ pub async fn handle_doctor(
             println!("SQLite journal mode {}", database.journal_mode);
             println!("Quick check {}", database.quick_check.join(", "));
             println!(
+                "File sizes in bytes (DB {}, WAL {}, SHM {})",
+                database.db_file_bytes,
+                show_optional(database.wal_file_bytes),
+                show_optional(database.shm_file_bytes)
+            );
+            println!(
+                "SQLite pages {} ({} bytes each), freelist pages {} ({} estimated free bytes)",
+                database.page_count,
+                database.page_size,
+                database.freelist_count,
+                database.estimated_free_bytes
+            );
+            println!(
                 "Schema version {}, daemon epoch {}",
                 show_optional(database.schema_version),
                 show_optional(database.daemon_epoch)
@@ -250,6 +288,20 @@ pub async fn handle_doctor(
             for (table, count) in database.counts {
                 println!("  {table} {}", show_optional(count));
             }
+        }
+        if let Some(checkpoint) = report.checkpoint {
+            println!(
+                "WAL checkpoint (busy {}, log frames {}, checkpointed frames {})",
+                checkpoint.busy, checkpoint.log_frames, checkpoint.checkpointed_frames
+            );
+            println!(
+                "WAL bytes before {}, after {}",
+                show_optional(checkpoint.wal_bytes_before),
+                show_optional(checkpoint.wal_bytes_after)
+            );
+        }
+        if let Some(error) = report.checkpoint_error {
+            println!("WAL checkpoint failed ({error})");
         }
         if let Some(error) = report.database_error {
             println!("SQLite inspection failed ({error})");
@@ -264,7 +316,7 @@ pub async fn handle_doctor(
             );
         }
     }
-    if let Some(err) = db_health_error {
+    if let Some(err) = failure {
         return Err(CoreError::Storage(err).into());
     }
     Ok(())

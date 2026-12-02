@@ -8,20 +8,25 @@ pub mod diagnostics;
 pub mod ledgers;
 pub mod operations;
 pub mod seats;
+#[cfg(unix)]
+pub(crate) mod unix_files;
+mod vfs;
 pub mod whiteboard;
 pub mod world;
 
 pub use seats::{OsReapMechanism, SeatWorkspaceLookup, VerifiedProcessTreeDeath};
 
-use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Executor, Row, SqlitePool};
+use sqlx::{Connection, Executor, Row, SqliteConnection, SqlitePool};
 
+use crate::artifact_fs::{
+    checked_db_file, checked_db_handle, DirectSqliteFile, FileIdentity, PinnedDbSource,
+};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{DaemonEpoch, MAX_SAFE_JS_INT};
 use crate::settings::StarterCampusSeed;
@@ -33,195 +38,41 @@ fn append_db_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-pub(crate) async fn read_sqlite_main_file_path(
-    conn: &mut sqlx::SqliteConnection,
-) -> CoreResult<PathBuf> {
-    let rows = sqlx::query("PRAGMA database_list")
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|err| CoreError::Storage(format!("PRAGMA database_list failed: {err}")))?;
-    for row in rows {
-        let name: String = row
-            .try_get("name")
-            .map_err(|err| CoreError::Storage(err.to_string()))?;
-        if name == "main" {
-            let file: String = row
-                .try_get("file")
-                .map_err(|err| CoreError::Storage(err.to_string()))?;
-            if file.is_empty() {
-                return Err(CoreError::Storage(
-                    "SQLite main database has empty backing path".into(),
-                ));
-            }
-            return Ok(PathBuf::from(file));
-        }
-    }
-    Err(CoreError::Storage(
-        "SQLite PRAGMA database_list missing main database".into(),
-    ))
-}
+#[derive(Clone, Copy)]
+struct SqliteFileHandle(isize);
 
-async fn try_sqlite_main_vfs_file_identity(
-    conn: &mut sqlx::SqliteConnection,
-) -> CoreResult<Option<crate::artifact_fs::FileIdentity>> {
-    let mut locked = conn
-        .lock_handle()
-        .await
-        .map_err(|err| CoreError::Storage(format!("failed locking SQLite raw handle: {err}")))?;
-    let db_ptr = locked.as_raw_handle().as_ptr().cast::<std::ffi::c_void>();
-
-    extern "C" {
-        fn sqlite3_file_control(
-            db: *mut std::ffi::c_void,
-            z_db_name: *const std::ffi::c_char,
-            op: std::ffi::c_int,
-            p_arg: *mut std::ffi::c_void,
-        ) -> std::ffi::c_int;
-        #[cfg(unix)]
-        fn sqlite3_free(ptr: *mut std::ffi::c_void);
-    }
-    const SQLITE_OK: std::ffi::c_int = 0;
-    const SQLITE_NOTFOUND: std::ffi::c_int = 12;
-
-    #[cfg(windows)]
-    {
-        const SQLITE_FCNTL_WIN32_GET_HANDLE: std::ffi::c_int = 29;
-        let mut raw_handle: *mut std::ffi::c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_file_control(
-                db_ptr,
-                c"main".as_ptr(),
-                SQLITE_FCNTL_WIN32_GET_HANDLE,
-                (&mut raw_handle as *mut *mut std::ffi::c_void).cast(),
-            )
-        };
-        if rc == SQLITE_NOTFOUND || (rc == SQLITE_OK && raw_handle.is_null()) {
-            return Ok(None);
-        }
-        if rc != SQLITE_OK {
-            return Err(CoreError::Storage(format!(
-                "sqlite3_file_control(WIN32_GET_HANDLE) failed (rc={rc})"
-            )));
-        }
-        crate::artifact_fs::file_identity_from_raw_handle(raw_handle)
-            .map(Some)
-            .map_err(|err| {
-                CoreError::Storage(format!(
-                    "failed reading SQLite main VFS handle identity: {err}"
-                ))
-            })
-    }
-
-    #[cfg(unix)]
-    {
-        const SQLITE_FCNTL_FILE_POINTER: std::ffi::c_int = 7;
-        const SQLITE_FCNTL_VFSNAME: std::ffi::c_int = 12;
-
-        let mut vfs_name_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
-        let rc_vfs = unsafe {
-            sqlite3_file_control(
-                db_ptr,
-                c"main".as_ptr(),
-                SQLITE_FCNTL_VFSNAME,
-                (&mut vfs_name_ptr as *mut *mut std::ffi::c_char).cast(),
-            )
-        };
-        if rc_vfs == SQLITE_NOTFOUND {
-            return Ok(None);
-        }
-        if rc_vfs != SQLITE_OK || vfs_name_ptr.is_null() {
-            return Err(CoreError::Storage(format!(
-                "sqlite3_file_control(VFSNAME) failed (rc={rc_vfs})"
-            )));
-        }
-        let vfs_name = unsafe {
-            let s = std::ffi::CStr::from_ptr(vfs_name_ptr)
-                .to_string_lossy()
-                .into_owned();
-            sqlite3_free(vfs_name_ptr.cast());
-            s
-        };
-        let is_builtin_unix_vfs = matches!(
-            vfs_name.as_str(),
-            "unix" | "unix-dotfile" | "unix-excl" | "unix-none" | "unix-namedsem"
-        );
-        if !is_builtin_unix_vfs {
-            return Err(CoreError::Storage(format!(
-                "refusing unrecognized SQLite VFS `{vfs_name}` during main handle identity check"
-            )));
-        }
-
-        // Exact prefix layout of SQLite's built-in `struct unixFile` (`sqlite3.c`):
-        //   const sqlite3_io_methods *pMethod;
-        //   sqlite3_vfs *pVfs;
-        //   unixInodeInfo *pInode;
-        //   int h;
-        #[repr(C)]
-        struct SqliteUnixFilePrefix {
-            p_method: *const std::ffi::c_void,
-            p_vfs: *const std::ffi::c_void,
-            p_inode: *const std::ffi::c_void,
-            h: libc::c_int,
-        }
-        let mut file_ptr: *mut SqliteUnixFilePrefix = std::ptr::null_mut();
-        let rc_fp = unsafe {
-            sqlite3_file_control(
-                db_ptr,
-                c"main".as_ptr(),
-                SQLITE_FCNTL_FILE_POINTER,
-                (&mut file_ptr as *mut *mut SqliteUnixFilePrefix).cast(),
-            )
-        };
-        if rc_fp == SQLITE_NOTFOUND || (rc_fp == SQLITE_OK && file_ptr.is_null()) {
-            return Ok(None);
-        }
-        if rc_fp != SQLITE_OK {
-            return Err(CoreError::Storage(format!(
-                "sqlite3_file_control(FILE_POINTER) failed (rc={rc_fp})"
-            )));
-        }
-        let fd = unsafe { (*file_ptr).h };
-        if fd < 0 {
-            return Ok(None);
-        }
-        crate::artifact_fs::file_identity_from_raw_fd(fd)
-            .map(Some)
-            .map_err(|err| {
-                CoreError::Storage(format!("failed reading SQLite main VFS fd identity: {err}"))
-            })
+impl SqliteFileHandle {
+    fn metadata(self, name: &std::ffi::OsStr) -> CoreResult<(FileIdentity, u64)> {
+        checked_db_handle(self.0, name)
     }
 }
 
-/// Reads the OS `FileIdentity` directly from SQLite's own open `main` VFS file handle/fd via
-/// `sqlite3_file_control` BEFORE issuing any pager queries (only falling back to a read-only
-/// `PRAGMA schema_version` probe if SQLite has not lazily opened the backing file yet).
-pub(crate) async fn sqlite_main_vfs_file_identity(
-    conn: &mut sqlx::SqliteConnection,
-) -> CoreResult<crate::artifact_fs::FileIdentity> {
-    if let Some(id) = try_sqlite_main_vfs_file_identity(conn).await? {
-        return Ok(id);
+const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+fn sidecar_name(pinned: &PinnedDbSource, suffix: &str) -> std::ffi::OsString {
+    let mut name = pinned.file_name.clone();
+    name.push(suffix);
+    name
+}
+
+fn sqlite_sidecar_identities(pinned: &PinnedDbSource) -> CoreResult<[Option<FileIdentity>; 3]> {
+    let mut identities = [None; 3];
+    for (identity, suffix) in identities.iter_mut().zip(SQLITE_SIDECAR_SUFFIXES) {
+        *identity = pinned.child_file_identity_no_follow(&sidecar_name(pinned, suffix))?;
     }
-    // Backing file was not lazily opened yet: trigger a strictly read-only schema probe and re-check.
-    let _: i64 = sqlx::query_scalar("PRAGMA schema_version")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|err| CoreError::Storage(format!("PRAGMA schema_version failed: {err}")))?;
-    try_sqlite_main_vfs_file_identity(conn)
-        .await?
-        .ok_or_else(|| {
-            CoreError::Storage(
-                "SQLite main VFS handle unavailable after read-only pager initialization".into(),
-            )
-        })
+    Ok(identities)
+}
+
+fn verify_sqlite_sidecars(pinned: &PinnedDbSource) -> CoreResult<()> {
+    sqlite_sidecar_identities(pinned).map(|_| ())
 }
 
 pub(crate) fn refresh_protected_sidecar_identities(
-    pinned: &crate::artifact_fs::PinnedDbSource,
+    pinned: &PinnedDbSource,
     protected: &mut Vec<crate::artifact_fs::ProtectedExportTarget>,
 ) -> CoreResult<()> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut name = pinned.file_name.clone();
-        name.push(suffix);
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        let name = sidecar_name(pinned, suffix);
         if let Some(id) = pinned.child_file_identity_no_follow(&name)? {
             protected.push(crate::artifact_fs::ProtectedExportTarget {
                 parent_id: Some(pinned.parent_id),
@@ -235,23 +86,19 @@ pub(crate) fn refresh_protected_sidecar_identities(
 
 pub(crate) async fn connect_read_only_pinned(
     path: &Path,
+    canonical: &Path,
 ) -> CoreResult<(
     sqlx::SqliteConnection,
-    crate::artifact_fs::PinnedDbSource,
+    PinnedDbSource,
     Vec<crate::artifact_fs::ProtectedExportTarget>,
-    PathBuf,
 )> {
-    use sqlx::Connection;
-
-    let canonical = resolve_existing_canonical_db_path(path)?;
-    // Pin DB file + parent directory BEFORE SQLite opens the path so the DB/directory cannot be
-    // swapped mid-open on Windows and VFS handle identity is strictly verified post-open on all OSes.
-    let pinned = crate::artifact_fs::PinnedDbSource::pin(&canonical)?;
+    let pinned = PinnedDbSource::pin(canonical)?;
+    verify_sqlite_sidecars(&pinned)?;
     let mut protected_paths = vec![
-        canonical.clone(),
-        append_db_suffix(&canonical, "-wal"),
-        append_db_suffix(&canonical, "-shm"),
-        append_db_suffix(&canonical, "-journal"),
+        canonical.to_path_buf(),
+        append_db_suffix(canonical, "-wal"),
+        append_db_suffix(canonical, "-shm"),
+        append_db_suffix(canonical, "-journal"),
         canonical.with_extension("lock"),
     ];
     if path != canonical {
@@ -269,7 +116,7 @@ pub(crate) async fn connect_read_only_pinned(
             file_name: canon_name.to_os_string(),
             file_id: Some(pinned.file_id),
         });
-        for suffix in ["-wal", "-shm", "-journal"] {
+        for suffix in SQLITE_SIDECAR_SUFFIXES {
             let mut s = std::ffi::OsString::from(canon_name);
             s.push(suffix);
             protected.push(crate::artifact_fs::ProtectedExportTarget {
@@ -287,166 +134,196 @@ pub(crate) async fn connect_read_only_pinned(
         }
     }
 
-    let mut conn = sqlx::SqliteConnection::connect_with(
-        &SqliteConnectOptions::new()
-            .filename(&canonical)
-            .read_only(true),
+    let guard = vfs::GuardedVfs::register(&pinned, vfs::VfsMode::Reader, None)?;
+    let conn = open_guarded_connection(&guard, true, false).await?;
+    refresh_protected_sidecar_identities(&pinned, &mut protected)?;
+    Ok((conn, pinned, protected))
+}
+
+/// Returns the verified path for IPC database identity matching.
+pub fn resolve_existing_canonical_db_path(database_path: &Path) -> CoreResult<PathBuf> {
+    PinnedDbSource::pin(database_path).map(|pinned| pinned.path)
+}
+
+// SQLite's own locks use the pending byte at 0x40000000 and its neighbors on Windows.
+// The writer lease uses a byte beyond SQLite's maximum possible database size.
+#[cfg(windows)]
+fn set_writer_lock(handle: SqliteFileHandle, lock: bool) -> std::io::Result<()> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            handle: isize,
+            flags: u32,
+            reserved: u32,
+            low: u32,
+            high: u32,
+            range: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            handle: isize,
+            reserved: u32,
+            low: u32,
+            high: u32,
+            range: *mut Overlapped,
+        ) -> i32;
+    }
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: isize,
+    }
+    let mut range = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: u32::MAX,
+        offset_high: 0x3fff_ffff,
+        event: 0,
+    };
+    let result = unsafe {
+        if lock {
+            LockFileEx(handle.0, 0x3, 0, 1, 0, &mut range)
+        } else {
+            UnlockFileEx(handle.0, 0, 1, 0, &mut range)
+        }
+    };
+    if result == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn set_writer_lock(handle: SqliteFileHandle, lock: bool) -> std::io::Result<()> {
+    let op = if lock {
+        libc::LOCK_EX | libc::LOCK_NB
+    } else {
+        libc::LOCK_UN
+    };
+    if unsafe { libc::flock(handle.0 as libc::c_int, op) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn writer_lock_conflict(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    return err.raw_os_error() == Some(33); // ERROR_LOCK_VIOLATION
+    #[cfg(unix)]
+    return err.kind() == std::io::ErrorKind::WouldBlock;
+}
+
+struct DiskWriterLease {
+    db: DirectSqliteFile,
+    _legacy: DirectSqliteFile,
+}
+
+impl DiskWriterLease {
+    fn acquire(source: &PinnedDbSource) -> CoreResult<Self> {
+        let legacy_path = source.path.with_extension("lock");
+        let legacy_name = legacy_path.file_name().expect("legacy lock has a filename");
+        if crate::artifact_fs::os_filenames_equivalent(legacy_name, &source.file_name) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "SQLite database and legacy lock must have distinct names",
+            ));
+        }
+
+        let lease_error = |path: &Path, err: std::io::Error, held| {
+            let message = format!(
+                "failed acquiring exclusive writer lease on `{}`: {err}",
+                path.display()
+            );
+            if held {
+                CoreError::rejected(RejectionCode::WriterLeaseHeld, message)
+            } else {
+                CoreError::Storage(message)
+            }
+        };
+        // Use the same whole-file lock API as legacy versions. Take it first so
+        // an old writer holding it prevents even opening a competing DB descriptor.
+        let legacy = source.open_lease_file(legacy_name, true)?;
+        legacy.try_lock().map_err(|err| {
+            let held = matches!(err, std::fs::TryLockError::WouldBlock);
+            lease_error(&legacy_path, err.into(), held)
+        })?;
+        let db = source.open_lease_file(&source.file_name, false)?;
+        let handle = SqliteFileHandle::from_file(&db);
+        set_writer_lock(handle, true).map_err(|err| {
+            let held = writer_lock_conflict(&err);
+            lease_error(&source.path, err, held)
+        })?;
+        let legacy_id = checked_db_file(&legacy, legacy_name)?.0;
+        if source.child_file_identity_no_follow(legacy_name)? != Some(legacy_id) {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "legacy writer lease changed after lock",
+            ));
+        }
+        source.verify_path()?;
+        Ok(Self {
+            db,
+            _legacy: legacy,
+        })
+    }
+}
+
+impl Drop for DiskWriterLease {
+    fn drop(&mut self) {
+        let _ = set_writer_lock(SqliteFileHandle::from_file(&self.db), false);
+    }
+}
+
+struct PinnedWriter {
+    source: PinnedDbSource,
+    lease: Arc<DiskWriterLease>,
+}
+
+impl PinnedWriter {
+    fn acquire(source: PinnedDbSource) -> CoreResult<Self> {
+        let lease = DiskWriterLease::acquire(&source)?;
+        Ok(Self {
+            source,
+            lease: Arc::new(lease),
+        })
+    }
+}
+
+async fn open_guarded_connection(
+    guard: &vfs::GuardedVfs,
+    read_only: bool,
+    immutable: bool,
+) -> CoreResult<SqliteConnection> {
+    SqliteConnection::connect_with(
+        &guard
+            .options()
+            .read_only(read_only)
+            .immutable(immutable)
+            .foreign_keys(false)
+            .busy_timeout(std::time::Duration::from_millis(500)),
     )
     .await
-    .map_err(|err| CoreError::Storage(format!("failed opening SQLite read-only: {err}")))?;
-
-    // Verify the ACTUAL OS handle/fd opened by SQLite's `main` VFS pager matches `pinned.file_id`
-    // (closes any pathname swap between `PinnedDbSource::pin` and SQLite's open without re-statting paths).
-    let vfs_file_id = sqlite_main_vfs_file_identity(&mut conn).await?;
-    if vfs_file_id != pinned.file_id {
-        return Err(CoreError::rejected(
-            RejectionCode::Conflict,
-            "SQLite main VFS handle identity does not match pinned source database",
-        ));
-    }
-    let opened_main = read_sqlite_main_file_path(&mut conn).await?;
-    let opened_parent = opened_main
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let opened_parent_id =
-        crate::artifact_fs::file_identity_of_path(opened_parent).map_err(|err| {
-            CoreError::Storage(format!(
-                "failed verifying opened SQLite parent identity `{}`: {err}",
-                opened_parent.display()
-            ))
-        })?;
-    if opened_parent_id != Some(pinned.parent_id) {
-        return Err(CoreError::rejected(
-            RejectionCode::Conflict,
-            "SQLite parent directory changed while opening read-only connection",
-        ));
-    }
-    refresh_protected_sidecar_identities(&pinned, &mut protected)?;
-    Ok((conn, pinned, protected, opened_main))
+    .map_err(|err| CoreError::Storage(format!("failed opening pinned SQLite database: {err}")))
 }
 
-pub(crate) async fn connect_read_only(path: &Path) -> CoreResult<sqlx::SqliteConnection> {
-    let (conn, _pinned, _protected, _opened_main) = connect_read_only_pinned(path).await?;
-    Ok(conn)
-}
-
-/// Resolves an EXISTING SQLite database path to its canonical on-disk path (failing closed on
-/// missing files, dangling symlinks, loops, permission errors, or directories) WITHOUT creating
-/// any parent directories. Used by read-only `export`, `doctor`, and IPC DB-identity matching.
-pub fn resolve_existing_canonical_db_path(database_path: &Path) -> CoreResult<PathBuf> {
-    std::fs::symlink_metadata(database_path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            CoreError::NotFound(format!("database `{}`", database_path.display()))
-        } else {
-            CoreError::rejected(
-                RejectionCode::InvalidInput,
-                format!(
-                    "failed inspecting database path `{}`: {err}",
-                    database_path.display()
-                ),
-            )
-        }
-    })?;
-    let canonical = database_path.canonicalize().map_err(|err| {
-        CoreError::rejected(
-            RejectionCode::InvalidInput,
-            format!(
-                "refusing dangling or unresolvable database path `{}`: {err}",
-                database_path.display()
-            ),
-        )
-    })?;
-    let meta = std::fs::metadata(&canonical).map_err(|err| {
-        CoreError::Storage(format!(
-            "failed stating canonical database `{}`: {err}",
-            canonical.display()
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(CoreError::rejected(
-            RejectionCode::InvalidInput,
-            format!(
-                "database path `{}` is not a regular file",
-                canonical.display()
-            ),
-        ));
-    }
-    Ok(canonical)
-}
-
-/// Resolves a writer SQLite database path to its canonical on-disk identity so daemon startup
-/// and offline CLI maintenance ALWAYS derive the exact same `.lock` path and SQLite target path.
-/// Fails closed on dangling symlinks, lookup/permission/loop errors, directories, and multiply
-/// hard-linked database files (`nlink > 1`) that could split writer locks or WAL sidecars.
-pub fn resolve_canonical_db_path(database_path: &Path) -> CoreResult<PathBuf> {
-    match std::fs::symlink_metadata(database_path) {
-        Ok(_) => {
-            let canonical = resolve_existing_canonical_db_path(database_path)?;
-            let links = crate::artifact_fs::file_link_count(&canonical).map_err(|err| {
-                CoreError::Storage(format!(
-                    "failed checking link count for database `{}`: {err}",
-                    canonical.display()
-                ))
-            })?;
-            if links > 1 {
-                return Err(CoreError::rejected(
-                    RejectionCode::InvalidInput,
-                    format!(
-                        "refusing to open multiply hard-linked SQLite database `{}` (link count {links})",
-                        canonical.display()
-                    ),
-                ));
-            }
-            Ok(canonical)
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let file_name = database_path.file_name().ok_or_else(|| {
-                CoreError::rejected(
-                    RejectionCode::InvalidInput,
-                    "database path must name a file",
-                )
-            })?;
-            let parent = database_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            std::fs::create_dir_all(parent).map_err(|e| {
-                CoreError::Storage(format!("failed to create database directory: {e}"))
-            })?;
-            let canonical_parent = parent.canonicalize().map_err(|e| {
-                CoreError::Storage(format!("failed to canonicalize database directory: {e}"))
-            })?;
-            Ok(canonical_parent.join(file_name))
-        }
-        Err(err) => Err(CoreError::rejected(
-            RejectionCode::InvalidInput,
-            format!(
-                "failed inspecting database path `{}`: {err}",
-                database_path.display()
-            ),
-        )),
-    }
-}
-
-/// Derives the canonical singleton `.lock` file path for `database_path`.
-pub fn resolve_db_lock_path(database_path: &Path) -> CoreResult<PathBuf> {
-    Ok(resolve_canonical_db_path(database_path)?.with_extension("lock"))
-}
+type DiskPoolPin = Arc<Mutex<Option<Arc<vfs::GuardedVfs>>>>;
 
 /// Single-writer SQLite WAL repository owning all durable Guild state.
-/// Holds an exclusive OS file lock (`<db>.lock`) for on-disk databases so two daemon
+/// Holds an exclusive OS writer lease on the verified database file so two daemon
 /// processes can never concurrently open the same DB or advance `daemon_epoch` (B1).
 #[derive(Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    disk_pin: Option<DiskPoolPin>,
     daemon_epoch: DaemonEpoch,
     canonical_database_path: Option<PathBuf>,
     database_file_identity: Option<crate::artifact_fs::FileIdentity>,
     /// Single-permit store-wide gate bounding detached deadline-aware startup writes to <= 1
     /// queued transaction across concurrent seat drains (R16 P2 #2).
     startup_write_gate: Arc<tokio::sync::Semaphore>,
-    _singleton_lock: Arc<Option<File>>,
 }
 
 impl SqliteStore {
@@ -472,61 +349,39 @@ impl SqliteStore {
         in_memory: bool,
         run_daemon_startup: bool,
     ) -> CoreResult<Self> {
-        let (canonical_db, singleton_lock) = if !in_memory {
-            if !run_daemon_startup {
-                // Offline maintenance requires an existing database and must never create a new one.
-                let _ = resolve_existing_canonical_db_path(database_path)?;
-            }
-            let canonical_db = resolve_canonical_db_path(database_path)?;
-            let lock_path = canonical_db.with_extension("lock");
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)
-                .map_err(|e| CoreError::Storage(format!("failed opening singleton lock: {e}")))?;
-            file.try_lock().map_err(|e| {
-                CoreError::rejected(
-                    RejectionCode::Conflict,
-                    format!(
-                        "another acr-daemon instance already holds exclusive lock `{}`: {e}",
-                        lock_path.display()
-                    ),
-                )
-            })?;
-            (Some(canonical_db), Some(file))
-        } else {
-            (None, None)
-        };
-
-        let pre_open_file_id = if let Some(ref cdb) = canonical_db {
-            match std::fs::symlink_metadata(cdb) {
-                Ok(_) => Some(crate::artifact_fs::file_identity_no_follow(cdb)?),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    return Err(CoreError::Storage(format!(
-                        "failed inspecting database identity before open: {e}"
-                    )));
-                }
-            }
-        } else {
+        let lease = if in_memory {
             None
+        } else {
+            let pinned = if run_daemon_startup {
+                match PinnedDbSource::pin_or_create(database_path) {
+                    Err(CoreError::Rejected {
+                        code: RejectionCode::NotFound,
+                        ..
+                    }) => {
+                        let parent = database_path.parent().unwrap_or_else(|| Path::new("."));
+                        crate::artifact_fs::reject_symlink_or_reparse_ancestors(parent)?;
+                        std::fs::create_dir_all(parent).map_err(|err| {
+                            CoreError::Storage(format!("failed creating database directory: {err}"))
+                        })?;
+                        PinnedDbSource::pin_or_create(database_path)?
+                    }
+                    result => result?,
+                }
+            } else {
+                PinnedDbSource::pin(database_path)?
+            };
+            Some(Arc::new(PinnedWriter::acquire(pinned)?))
         };
+        let canonical_db = lease.as_ref().map(|lease| lease.source.path.clone());
+        let database_file_identity = lease.as_ref().map(|lease| lease.source.file_id);
 
-        let expected_db_id =
-            Arc::new(std::sync::OnceLock::<crate::artifact_fs::FileIdentity>::new());
-        if let Some(id) = pre_open_file_id {
-            let _ = expected_db_id.set(id);
-        }
-
-        let pool = if in_memory {
+        let (pool, disk_pin) = if in_memory {
             let connect_options = SqliteConnectOptions::from_str("sqlite::memory:")
                 .map_err(|e| CoreError::Storage(e.to_string()))?
                 .foreign_keys(true);
             // Disable `test_before_acquire` on single-connection in-memory pools so SQLx's 30s
             // acquire timeout can never discard the sole in-memory database mid-ping (R16 P2 #3).
-            SqlitePoolOptions::new()
+            let pool = SqlitePoolOptions::new()
                 .max_connections(1)
                 .test_before_acquire(false)
                 .after_connect(|conn, _meta| {
@@ -538,22 +393,14 @@ impl SqliteStore {
                 })
                 .connect_with(connect_options)
                 .await
-                .map_err(|e| CoreError::Storage(format!("failed to open SQLite database: {e}")))?
+                .map_err(|e| CoreError::Storage(format!("failed to open SQLite database: {e}")))?;
+            (pool, None)
         } else {
-            let open_path = canonical_db.as_deref().unwrap_or(database_path);
-            open_verified_disk_pool(open_path, run_daemon_startup, Arc::clone(&expected_db_id))
-                .await?
-        };
-
-        let database_file_identity = if !in_memory {
-            let bound = expected_db_id.get().copied().ok_or_else(|| {
-                CoreError::Storage(
-                    "SQLite main VFS handle identity was not bound during connection open".into(),
-                )
-            })?;
-            Some(bound)
-        } else {
-            None
+            let lease = lease.expect("on-disk store has an acquired writer lease");
+            let (pool, pin) =
+                open_verified_disk_pool(canonical_db.as_deref().expect("pinned DB path"), lease)
+                    .await?;
+            (pool, Some(pin))
         };
 
         // Check existing schema version BEFORE applying any DDL (B1, P0-02).
@@ -575,7 +422,7 @@ impl SqliteStore {
                 "v{current_ver}.pre-migration-{}.bak.sqlite",
                 Utc::now().timestamp_millis()
             ));
-            vacuum_into(&pool, &backup_path).await?;
+            vacuum_into(&pool, &backup_path, true).await?;
         }
 
         // Apply only migrations newer than `current_ver`. Each migration's DDL AND its
@@ -620,11 +467,11 @@ impl SqliteStore {
 
         let store = Self {
             pool,
+            disk_pin,
             daemon_epoch,
             canonical_database_path: canonical_db,
             database_file_identity,
             startup_write_gate: Arc::new(tokio::sync::Semaphore::new(1)),
-            _singleton_lock: Arc::new(singleton_lock),
         };
         if run_daemon_startup {
             // Crash recovery: expire stale prior-epoch approvals and move in-flight ops to Indeterminate.
@@ -660,7 +507,7 @@ impl SqliteStore {
                 CoreError::Storage(format!("failed to create backup directory: {e}"))
             })?;
         }
-        vacuum_into(&self.pool, destination).await
+        vacuum_into(&self.pool, destination, self.disk_pin.is_some()).await
     }
 
     /// Seeds the welcoming sunlit starter Guildhouse campus on a brand-new empty DB.
@@ -800,6 +647,9 @@ impl SqliteStore {
 
     pub async fn close(&self) {
         self.pool.close().await;
+        if let Some(pin) = &self.disk_pin {
+            pin.lock().unwrap_or_else(|err| err.into_inner()).take();
+        }
     }
 }
 
@@ -1049,7 +899,18 @@ async fn verify_topology_integrity_tx(
     Ok(())
 }
 
-async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> CoreResult<()> {
+async fn vacuum_into(pool: &SqlitePool, dest: &Path, guarded: bool) -> CoreResult<()> {
+    let backup = if guarded {
+        let pinned = PinnedDbSource::pin_or_create(dest)?;
+        Some(vfs::GuardedVfs::register(
+            &pinned,
+            vfs::VfsMode::Writer,
+            None,
+        )?)
+    } else {
+        None
+    };
+    let dest = backup.as_ref().map_or(dest, |guard| guard.path());
     let dest_str = dest.to_str().ok_or_else(|| {
         CoreError::rejected(
             RejectionCode::InvalidInput,
@@ -1144,52 +1005,34 @@ async fn read_existing_daemon_epoch(pool: &SqlitePool) -> CoreResult<DaemonEpoch
     Ok(epoch)
 }
 
-pub(crate) async fn open_verified_disk_pool(
+async fn open_verified_disk_pool(
     open_path: &Path,
-    create_if_missing: bool,
-    expected_db_id: Arc<std::sync::OnceLock<crate::artifact_fs::FileIdentity>>,
-) -> CoreResult<SqlitePool> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // Do NOT set `journal_mode(Wal)` or `synchronous(...)` on `SqliteConnectOptions` so SQLx
-    // NEVER executes write-capable PRAGMAs before `after_connect` verifies SQLite's actual main
-    // VFS handle identity. Start strictly in `query_only = ON`!
-    let connect_options = SqliteConnectOptions::new()
-        .filename(open_path)
-        .create_if_missing(create_if_missing)
-        .foreign_keys(true)
-        .pragma("query_only", "ON");
-
-    // Single serialized writer connection with per-connection VFS handle-identity verification
-    // BEFORE enabling writes/WAL (P1-10, R6/R7 P1-1): applies to BOTH initial open AND any
-    // future pool reconnect so a substituted DELETE-mode DB is rejected without modifying a byte!
-    let expected_for_hook = Arc::clone(&expected_db_id);
-    let mismatch_flag = Arc::new(AtomicBool::new(false));
-    let mismatch_flag_hook = Arc::clone(&mismatch_flag);
-    let mismatch_notify = Arc::new(tokio::sync::Notify::new());
-    let mismatch_notify_hook = Arc::clone(&mismatch_notify);
+    writer: Arc<PinnedWriter>,
+) -> CoreResult<(SqlitePool, DiskPoolPin)> {
+    if open_path != writer.source.path {
+        return Err(CoreError::rejected(
+            RejectionCode::Conflict,
+            "SQLite open path does not match the pinned database",
+        ));
+    }
+    let guard = vfs::GuardedVfs::register(
+        &writer.source,
+        vfs::VfsMode::Writer,
+        Some(Arc::clone(&writer.lease)),
+    )?;
+    let connect_options = guard.options().foreign_keys(false);
+    let pin = Arc::new(Mutex::new(Some(guard)));
+    let pool_pin = Arc::clone(&pin);
 
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .test_before_acquire(true)
         .after_connect(move |conn, _meta| {
-            let expected = Arc::clone(&expected_for_hook);
-            let flag = Arc::clone(&mismatch_flag_hook);
-            let notify = Arc::clone(&mismatch_notify_hook);
+            let pool_pin = Arc::clone(&pool_pin);
             Box::pin(async move {
-                conn.execute("PRAGMA query_only = ON;").await?;
-                let actual_id = sqlite_main_vfs_file_identity(conn)
-                    .await
-                    .map_err(|err| sqlx::Error::Protocol(err.to_string()))?;
-                let bound_id = *expected.get_or_init(|| actual_id);
-                if actual_id != bound_id {
-                    flag.store(true, Ordering::SeqCst);
-                    notify.notify_one();
-                    return Err(sqlx::Error::Protocol(
-                        "SQLite database VFS handle identity changed across open/reconnect".into(),
-                    ));
-                }
-                conn.execute("PRAGMA query_only = OFF;").await?;
+                // Keep the path registered even when callers retain only the pool.
+                // Each native pager also holds its own pin until xClose.
+                let _pool_pin = pool_pin;
                 let mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL;")
                     .fetch_one(&mut *conn)
                     .await?;
@@ -1207,38 +1050,79 @@ pub(crate) async fn open_verified_disk_pool(
                 Ok(())
             })
         })
-        .connect_lazy_with(connect_options);
-
-    // Eagerly acquire the initial connection and abort immediately on VFS mismatch instead of
-    // letting SQLx's pool retry loop stall until `acquire_timeout` (30s).
-    let init_res = tokio::select! {
-        biased;
-        _ = mismatch_notify.notified() => {
-            pool.close().await;
-            return Err(CoreError::rejected(
-                RejectionCode::Conflict,
-                "SQLite database VFS handle identity changed across open/reconnect",
-            ));
-        }
-        conn_res = pool.acquire() => conn_res,
-    };
-    if mismatch_flag.load(Ordering::SeqCst) {
-        pool.close().await;
-        return Err(CoreError::rejected(
-            RejectionCode::Conflict,
-            "SQLite database VFS handle identity changed across open/reconnect",
-        ));
-    }
-    let conn =
-        init_res.map_err(|e| CoreError::Storage(format!("failed to open SQLite database: {e}")))?;
-    drop(conn);
-    Ok(pool)
+        .connect_with(connect_options)
+        .await
+        .map_err(|err| CoreError::Storage(format!("failed to open SQLite database: {err}")))?;
+    Ok((pool, pin))
 }
 
 #[cfg(test)]
 mod vfs_guard_tests {
     use super::*;
     use sqlx::Connection;
+
+    #[tokio::test]
+    async fn rejects_links_installed_after_vfs_registration() {
+        let dir = std::env::temp_dir().join(format!("acr-vfs-late-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        let options = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true);
+        let mut fixture = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::raw_sql("PRAGMA journal_mode = WAL; CREATE TABLE probe (value INTEGER);")
+            .execute(&mut fixture)
+            .await
+            .unwrap();
+        fixture.close().await.unwrap();
+
+        let target = dir.join("untouched");
+        std::fs::write(&target, b"unrelated bytes").unwrap();
+        let pinned = PinnedDbSource::pin(&db).unwrap();
+        let guard = vfs::GuardedVfs::register(&pinned, vfs::VfsMode::Reader, None).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let path = append_db_suffix(&db, suffix);
+            std::fs::hard_link(&target, &path).unwrap();
+            // Foreign-key setup performs no pager access. A schema read reaches
+            // the guarded WAL xOpen or xShmMap after registration has finished.
+            let result = SqliteConnection::connect_with(&guard.options().foreign_keys(false)).await;
+            if let Ok(mut conn) = result {
+                let schema = sqlx::query("PRAGMA schema_version")
+                    .fetch_one(&mut conn)
+                    .await;
+                conn.close().await.unwrap();
+                assert!(schema.is_err(), "VFS accepted a late link at {suffix}");
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"unrelated bytes");
+            std::fs::remove_file(path).unwrap();
+        }
+        drop(guard);
+        drop(pinned);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_independent_db_file_lease_blocks_the_dual_lease() {
+        let dir = std::env::temp_dir().join(format!("acr-db-lease-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        let held = std::fs::File::create_new(&db).unwrap();
+        set_writer_lock(SqliteFileHandle::from_file(&held), true).unwrap();
+        let pinned = PinnedDbSource::pin(&db).unwrap();
+        let err = DiskWriterLease::acquire(&pinned)
+            .err()
+            .expect("DB lease held");
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::WriterLeaseHeld);
+        // A failed second lock must release the first one.
+        let legacy = pinned
+            .open_lease_file("guild.lock".as_ref(), false)
+            .unwrap();
+        legacy.try_lock().unwrap();
+        drop(legacy);
+        drop(pinned);
+        drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn substituted_delete_mode_db_rejected_by_after_connect_stays_strictly_delete_mode() {
@@ -1268,15 +1152,15 @@ mod vfs_guard_tests {
             drop(conn);
         }
 
-        let original_id = crate::artifact_fs::file_identity_no_follow(&original_path).unwrap();
-        let expected = Arc::new(std::sync::OnceLock::new());
-        expected.set(original_id).unwrap();
+        let pinned = PinnedDbSource::pin(&original_path).unwrap();
+        let lease = Arc::new(PinnedWriter::acquire(pinned).unwrap());
 
         // Attempting to open `substituted_path` when expecting `original_id` MUST fail with
         // Conflict BEFORE any `PRAGMA journal_mode = WAL` runs!
-        let err = open_verified_disk_pool(&substituted_path, false, expected)
+        let err = open_verified_disk_pool(&substituted_path, lease)
             .await
-            .unwrap_err();
+            .err()
+            .expect("substituted database rejected");
         assert_eq!(err.to_wire_rejection().code, RejectionCode::Conflict);
 
         // Confirm `substituted_path` is STILL strictly in DELETE mode and no `-wal`/`-shm` appeared!

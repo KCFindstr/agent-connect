@@ -20,6 +20,9 @@ enum TopCommand {
     Doctor {
         #[arg(long)]
         json: bool,
+        /// Checkpoint and truncate the SQLite WAL with the daemon stopped.
+        #[arg(long)]
+        checkpoint: bool,
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
         #[arg(long)]
@@ -71,9 +74,12 @@ enum McpAction {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
-        TopCommand::Doctor { json, data_dir, db } => {
-            cli_commands::handle_doctor(json, data_dir, db).await?
-        }
+        TopCommand::Doctor {
+            json,
+            checkpoint,
+            data_dir,
+            db,
+        } => cli_commands::handle_doctor(json, checkpoint, data_dir, db).await?,
         TopCommand::Layout { action } => cli_commands::handle_layout(action).await?,
         TopCommand::Mcp {
             action: McpAction::Serve { seat_id },
