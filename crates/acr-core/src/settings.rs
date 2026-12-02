@@ -7,7 +7,8 @@ use crate::domain::{
     AgentPreset, ApprovalMode, AutonomyMode, CollaborationMode, HarnessKind, ProjectPod,
     SeatInstance, SeatLifecycleState, SeatRole, StationKind, TownObject, TownTile, TrustProfile,
 };
-use crate::ids::{ObjectId, ProjectId};
+use crate::error::{CoreError, CoreResult, RejectionCode};
+use crate::ids::{validate_single_component_id, ObjectId, ProjectId};
 use crate::policy::RemoteApprovalPolicy;
 
 fn default_guild_locale() -> String {
@@ -81,6 +82,10 @@ impl Default for GuildSettings {
     rename_all_fields = "camelCase"
 )]
 pub enum BuildEditRequest {
+    Batch {
+        label: String,
+        edits: Vec<BuildEditRequest>,
+    },
     PlaceObject {
         object: TownObject,
     },
@@ -128,7 +133,191 @@ pub struct BuildUndoEntry {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Welcoming sunlit PCR-inspired Guildhouse starter layout seeded on first launch.
+pub const CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION: u32 = 1;
+pub const ALLOWED_LAYOUT_TILE_KINDS: &[&str] =
+    &["tile_wood", "tile_stone", "tile_accent", "rug_pod"];
+pub const LAYOUT_COORD_MIN: i32 = -32;
+pub const LAYOUT_COORD_MAX: i32 = 64;
+pub const MAX_LAYOUT_TILES: usize = 4_096;
+pub const MAX_LAYOUT_DECOR: usize = 256;
+/// Hard byte cap enforced before deserializing campus layout JSON across CLI, daemon IPC, and web.
+/// Sized at 1 MiB so the maximum valid 4,096-tile + 256-decor pretty-printed export round-trips cleanly.
+pub const MAX_LAYOUT_IMPORT_BYTES: usize = 1_048_576;
+
+pub fn validate_layout_coord(gx: i32, gz: i32) -> CoreResult<()> {
+    let bounds = LAYOUT_COORD_MIN..=LAYOUT_COORD_MAX;
+    if !bounds.contains(&gx) || !bounds.contains(&gz) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!(
+                "layout coordinates ({gx}, {gz}) out of bounds ({LAYOUT_COORD_MIN}..={LAYOUT_COORD_MAX})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_layout_tile_kind(tile_kind: &str) -> CoreResult<()> {
+    if !ALLOWED_LAYOUT_TILE_KINDS.contains(&tile_kind) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("unsupported tile kind `{tile_kind}`"),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that the compact JSON encoding of `value` does not exceed `max_bytes` without
+/// allocating a full serialized buffer.
+pub fn ensure_serializable_within_bytes<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+) -> CoreResult<()> {
+    struct BoundedCounter {
+        count: usize,
+        limit: usize,
+    }
+    impl std::io::Write for BoundedCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.count = self.count.saturating_add(buf.len());
+            if self.count > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "json payload exceeds byte ceiling",
+                ));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = BoundedCounter {
+        count: 0,
+        limit: max_bytes,
+    };
+    serde_json::to_writer(&mut counter, value).map_err(|_| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("layout payload exceeds maximum allowed size of {max_bytes} bytes"),
+        )
+    })
+}
+
+/// Checks that the compact JSON encoding of `value` does not exceed `max_bytes` without
+/// allocating a full serialized buffer.
+pub fn ensure_json_value_within_bytes(value: &Value, max_bytes: usize) -> CoreResult<()> {
+    ensure_serializable_within_bytes(value, max_bytes)
+}
+
+/// Worst-case serialized RFC 3339 UTC timestamp width (`9999-12-31T23:59:59.999999999Z`, 30 chars)
+/// used when budgeting layout export size so sub-second timestamp variation between Build Mode
+/// commit and subsequent export can NEVER cause an accepted campus to exceed `MAX_LAYOUT_IMPORT_BYTES`.
+fn max_width_exported_at() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339("9999-12-31T23:59:59.999999999Z")
+        .expect("valid RFC 3339 timestamp")
+        .to_utc()
+}
+
+/// Checks that `layout` fits within `MAX_LAYOUT_IMPORT_BYTES` (reserving 1 byte for the trailing
+/// newline AND budgeting for worst-case RFC 3339 `exportedAt` width).
+pub fn ensure_layout_within_export_budget(layout: &CampusLayoutExport) -> CoreResult<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BudgetShadow<'a> {
+        schema_version: u32,
+        exported_at: chrono::DateTime<chrono::Utc>,
+        tiles: &'a [TownTile],
+        decor: &'a [TownObject],
+    }
+
+    let shadow = BudgetShadow {
+        schema_version: layout.schema_version,
+        exported_at: max_width_exported_at(),
+        tiles: &layout.tiles,
+        decor: &layout.decor,
+    };
+    ensure_serializable_within_bytes(&shadow, MAX_LAYOUT_IMPORT_BYTES.saturating_sub(1))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampusLayoutExport {
+    pub schema_version: u32,
+    pub exported_at: chrono::DateTime<chrono::Utc>,
+    pub tiles: Vec<TownTile>,
+    pub decor: Vec<TownObject>,
+}
+
+impl CampusLayoutExport {
+    pub fn validate(&self) -> CoreResult<()> {
+        let invalid = |message| CoreError::rejected(RejectionCode::InvalidInput, message);
+        if self.schema_version != CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION {
+            return Err(invalid("unsupported campus layout schema version"));
+        }
+        if self.tiles.len() > MAX_LAYOUT_TILES || self.decor.len() > MAX_LAYOUT_DECOR {
+            return Err(invalid(
+                "layout must contain at most 4096 tiles and 256 decor objects",
+            ));
+        }
+        let in_bounds = |gx, gz| {
+            let bounds = LAYOUT_COORD_MIN..=LAYOUT_COORD_MAX;
+            bounds.contains(&gx) && bounds.contains(&gz)
+        };
+        let mut coords = std::collections::HashSet::new();
+        for tile in &self.tiles {
+            if !ALLOWED_LAYOUT_TILE_KINDS.contains(&tile.tile_kind.as_str())
+                || !in_bounds(tile.gx, tile.gz)
+                || !coords.insert((tile.gx, tile.gz))
+            {
+                return Err(invalid("invalid tile kind, coordinates, or duplicate tile"));
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        for obj in &self.decor {
+            if obj.kind != StationKind::Decor
+                || obj.project_id.is_some()
+                || !in_bounds(obj.gx, obj.gz)
+                || obj.rot > 3
+                || !ids.insert(&obj.id)
+            {
+                return Err(invalid(
+                    "invalid decor kind, binding, position, rotation, or duplicate ID",
+                ));
+            }
+            validate_single_component_id("decor.id", &obj.id)?;
+            validate_single_component_id("decor.assetId", &obj.asset_id)?;
+        }
+        ensure_layout_within_export_budget(self)?;
+        Ok(())
+    }
+
+    /// Serializes this layout to UTF-8 JSON with a trailing newline guaranteed to stay within
+    /// `MAX_LAYOUT_IMPORT_BYTES`: emits pretty JSON when it fits, falling back to compact JSON
+    /// when pretty JSON would exceed the import cap so every valid campus round-trips cleanly.
+    pub fn to_bounded_json_bytes(&self) -> CoreResult<Vec<u8>> {
+        self.validate()?;
+        let mut pretty = serde_json::to_vec_pretty(self)?;
+        pretty.push(b'\n');
+        if pretty.len() <= MAX_LAYOUT_IMPORT_BYTES {
+            return Ok(pretty);
+        }
+        let mut compact = serde_json::to_vec(self)?;
+        compact.push(b'\n');
+        if compact.len() <= MAX_LAYOUT_IMPORT_BYTES {
+            return Ok(compact);
+        }
+        Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!(
+                "layout export exceeds maximum allowed size of {MAX_LAYOUT_IMPORT_BYTES} bytes"
+            ),
+        ))
+    }
+}
+
+/// Welcoming sunlit cozy storybook Guildhouse starter layout seeded on first launch.
 pub struct StarterCampusSeed {
     pub tiles: Vec<TownTile>,
     pub projects: Vec<ProjectPod>,

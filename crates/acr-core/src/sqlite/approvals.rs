@@ -387,6 +387,26 @@ impl SqliteStore {
         require_step_up_for_high_risk: bool,
         browser_session_id: Option<&str>,
     ) -> CoreResult<ApprovalRecord> {
+        self.decide_pending_approval_with_status(
+            principal,
+            request,
+            remote_policy,
+            require_step_up_for_high_risk,
+            browser_session_id,
+        )
+        .await
+        .map(|(approval, _)| approval)
+    }
+
+    /// Returns whether this call recorded a new decision or replayed an existing one.
+    pub async fn decide_pending_approval_with_status(
+        &self,
+        principal: &Principal,
+        request: &ApprovalDecisionRequest,
+        remote_policy: RemoteApprovalPolicy,
+        require_step_up_for_high_risk: bool,
+        browser_session_id: Option<&str>,
+    ) -> CoreResult<(ApprovalRecord, bool)> {
         if request.daemon_epoch != self.daemon_epoch {
             return Err(CoreError::rejected(
                 RejectionCode::StaleConnGen,
@@ -452,7 +472,7 @@ impl SqliteStore {
                 tx.commit()
                     .await
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
-                return row_to_approval(updated_row);
+                return Ok((row_to_approval(updated_row)?, false));
             }
             return Err(CoreError::rejected(
                 RejectionCode::IdempotencyConflict,
@@ -911,7 +931,7 @@ impl SqliteStore {
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        row_to_approval(updated_row)
+        Ok((row_to_approval(updated_row)?, true))
     }
 
     /// Atomically claims single-flight driver delivery ownership BEFORE calling `send_fenced`,

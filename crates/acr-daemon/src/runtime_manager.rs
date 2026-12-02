@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 use std::sync::Arc;
 
+use acr_core::activity::ActivityKind;
 use acr_core::commands::{CommandCatalog, PromptInputEnvelope};
 use acr_core::domain::{AutonomyMode, CollaborationMode, HarnessKind, SubagentSummary};
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
@@ -27,7 +28,7 @@ use acr_core::sqlite::{
 };
 use acr_drivers::protocol::{
     DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, FencedDriverEvent, ResumeBinding,
-    TurnOutcome,
+    SubagentEvent, TurnOutcome,
 };
 use acr_drivers::{
     AgentDriver, DriverEventChannels, DriverRegistry, DriverSession, FakeDriver,
@@ -39,6 +40,7 @@ use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+use crate::activity::record_and_broadcast_activity;
 use crate::events::DaemonEvent;
 use crate::ipc::LocalIpcAuthStore;
 
@@ -794,7 +796,7 @@ impl RuntimeManager {
                 reason,
                 termination_proof,
             }) => {
-                // R8 P1 #4: A child process WAS spawned before failure — NEVER fabricate
+                // R8 P1 #4: A child process WAS spawned before failure - NEVER fabricate
                 // `PreSpawnNoProcess`! Only release a workspace lease with a verified OS reap
                 // proof carrying a real `process_tree_id`; otherwise keep the lease AND op
                 // fenced as `Indeterminate` so no second writer can enter while the tree may live!
@@ -1155,6 +1157,16 @@ impl RuntimeManager {
                         };
                         if self.store.record_pending_approval(&record).await.is_ok() {
                             self.refresh_seat_pending_approvals(&seat.seat_id).await;
+                            record_and_broadcast_activity(
+                                &self.store,
+                                &self.events_tx,
+                                ActivityKind::ApprovalRequested,
+                                Some(&seat.project_id),
+                                Some(&seat.seat_id),
+                                "Approval requested",
+                                Some(app_id.clone()),
+                            )
+                            .await;
                             let _ = self.events_tx.send(DaemonEvent::ApprovalRequested {
                                 approval_id: app_id,
                                 seat_id: seat.seat_id.clone(),
@@ -1175,6 +1187,16 @@ impl RuntimeManager {
                                 self.refresh_seat_pending_approvals(&seat.seat_id).await;
                                 // Publish each stored application `approval_id` (not native ID, P0-04).
                                 for app_id in resolved_ids {
+                                    record_and_broadcast_activity(
+                                        &self.store,
+                                        &self.events_tx,
+                                        ActivityKind::ApprovalResolved,
+                                        Some(&seat.project_id),
+                                        Some(&seat.seat_id),
+                                        "Approval resolved by harness",
+                                        Some(app_id.clone()),
+                                    )
+                                    .await;
                                     let _ = self.events_tx.send(DaemonEvent::ApprovalResolved {
                                         approval_id: app_id,
                                         seat_id: seat.seat_id.clone(),
@@ -1232,6 +1254,16 @@ impl RuntimeManager {
                         };
                         if self.store.record_pending_approval(&record).await.is_ok() {
                             self.refresh_seat_pending_approvals(&seat.seat_id).await;
+                            record_and_broadcast_activity(
+                                &self.store,
+                                &self.events_tx,
+                                ActivityKind::ApprovalRequested,
+                                Some(&seat.project_id),
+                                Some(&seat.seat_id),
+                                "Approval requested",
+                                Some(app_id.clone()),
+                            )
+                            .await;
                             let _ = self.events_tx.send(DaemonEvent::ApprovalRequested {
                                 approval_id: app_id,
                                 seat_id: seat.seat_id.clone(),
@@ -1273,6 +1305,16 @@ impl RuntimeManager {
                                 .await
                             {
                                 current_state = OperationState::Accepted;
+                                record_and_broadcast_activity(
+                                    &self.store,
+                                    &self.events_tx,
+                                    ActivityKind::TurnStarted,
+                                    Some(&seat.project_id),
+                                    Some(&seat.seat_id),
+                                    "Turn started",
+                                    Some(op.op_id.clone()),
+                                )
+                                .await;
                                 let pending = self
                                     .store
                                     .list_pending_approvals(Some(&seat.seat_id))
@@ -1314,6 +1356,16 @@ impl RuntimeManager {
                                 .await
                             {
                                 current_state = OperationState::Accepted;
+                                record_and_broadcast_activity(
+                                    &self.store,
+                                    &self.events_tx,
+                                    ActivityKind::TurnStarted,
+                                    Some(&seat.project_id),
+                                    Some(&seat.seat_id),
+                                    "Turn started",
+                                    Some(op.op_id.clone()),
+                                )
+                                .await;
                                 let pending = self
                                     .store
                                     .list_pending_approvals(Some(&seat.seat_id))
@@ -1353,6 +1405,28 @@ impl RuntimeManager {
                         }
                         final_target_state = Some(target);
                         break;
+                    }
+                    DriverEvent::Subagent { event } => {
+                        let (kind, title) = match event {
+                            SubagentEvent::Spawned { .. } => {
+                                (ActivityKind::SubagentSpawned, "Subagent spawned")
+                            }
+                            SubagentEvent::Completed { .. } => {
+                                (ActivityKind::SubagentFinished, "Subagent finished")
+                            }
+                            SubagentEvent::Updated { .. } => continue,
+                        };
+                        // Never persist external harness-supplied child_id/task_id into activity_log.
+                        record_and_broadcast_activity(
+                            &self.store,
+                            &self.events_tx,
+                            kind,
+                            Some(&seat.project_id),
+                            Some(&seat.seat_id),
+                            title,
+                            None,
+                        )
+                        .await;
                     }
                     DriverEvent::UsageReported { mut sample } => {
                         // Enforce owning seat_id fence before persisting usage into Ledger 2 (#4).
@@ -1745,7 +1819,7 @@ impl RuntimeManager {
                 reap_verified_dead = true;
             }
             if leased_worktree && term_proof.verified_dead {
-                // Require non-empty OS process_tree_id AND matching connection/fence — NEVER fabricate one (P0-03).
+                // Require non-empty OS process_tree_id AND matching connection/fence - NEVER fabricate one (P0-03).
                 let fence_ok = term_proof.connection_id == fence.connection_id
                     && term_proof
                         .fence
@@ -1815,6 +1889,16 @@ impl RuntimeManager {
                     .is_ok()
                 {
                     current_state = OperationState::Accepted;
+                    record_and_broadcast_activity(
+                        &self.store,
+                        &self.events_tx,
+                        ActivityKind::TurnStarted,
+                        None,
+                        Some(seat_id),
+                        "Turn started",
+                        Some(op_id.to_owned()),
+                    )
+                    .await;
                 }
             }
             if let Err(err) = self
@@ -1835,6 +1919,17 @@ impl RuntimeManager {
                     .store
                     .mark_operation_indeterminate_recovery(&op_id.to_string())
                     .await;
+            } else if current_state == OperationState::Accepted && target.is_terminal() {
+                record_and_broadcast_activity(
+                    &self.store,
+                    &self.events_tx,
+                    ActivityKind::TurnCompleted,
+                    None,
+                    Some(seat_id),
+                    "Turn finished",
+                    Some(format!("{op_id}: {target:?}")),
+                )
+                .await;
             }
         }
 

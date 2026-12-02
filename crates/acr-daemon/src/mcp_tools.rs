@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use acr_core::activity::ActivityKind;
 use acr_core::artifact_fs::{
     content_addressed_blob_path, read_contained_workspace_artifact, MAX_PINNED_ARTIFACT_BYTES,
 };
@@ -27,6 +28,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
+use crate::activity::record_and_broadcast_activity;
 use crate::events::DaemonEvent;
 
 /// Outcome of invoking an `acr_world` MCP tool (always includes human/model text + structured JSON).
@@ -589,6 +591,16 @@ impl WorldToolHandler {
                     project_id: target_seat.project_id.clone(),
                 });
 
+                record_and_broadcast_activity(
+                    &self.store,
+                    &self.events_tx,
+                    ActivityKind::WhiteboardUpdated,
+                    Some(&target_seat.project_id),
+                    Some(&target_seat.seat_id),
+                    "Agent message delivered",
+                    None,
+                )
+                .await;
                 Ok(McpToolOutcome::ok(json!({
                     "delivered": true,
                     "deliveryPostId": delivery_post.post_id,
@@ -673,6 +685,16 @@ impl WorldToolHandler {
                         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                             project_id: project.id.clone(),
                         });
+                        record_and_broadcast_activity(
+                            &self.store,
+                            &self.events_tx,
+                            ActivityKind::WhiteboardUpdated,
+                            Some(&project.id),
+                            Some(&seat.seat_id),
+                            "Whiteboard message posted",
+                            None,
+                        )
+                        .await;
                         Ok(McpToolOutcome::ok(serde_json::to_value(post)?))
                     }
                     "board_claim_task" => {
@@ -701,6 +723,16 @@ impl WorldToolHandler {
                                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                                     project_id: project.id.clone(),
                                 });
+                                record_and_broadcast_activity(
+                                    &self.store,
+                                    &self.events_tx,
+                                    ActivityKind::WhiteboardUpdated,
+                                    Some(&project.id),
+                                    Some(&seat.seat_id),
+                                    "Whiteboard task updated",
+                                    None,
+                                )
+                                .await;
                                 Ok(McpToolOutcome::ok(serde_json::to_value(task)?))
                             }
                             Err(acr_core::error::CoreError::Rejected { code, .. })
@@ -762,6 +794,16 @@ impl WorldToolHandler {
                                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                                     project_id: project.id.clone(),
                                 });
+                                record_and_broadcast_activity(
+                                    &self.store,
+                                    &self.events_tx,
+                                    ActivityKind::WhiteboardUpdated,
+                                    Some(&project.id),
+                                    Some(&seat.seat_id),
+                                    "Whiteboard task updated",
+                                    None,
+                                )
+                                .await;
                                 Ok(McpToolOutcome::ok(serde_json::to_value(task)?))
                             }
                             Err(acr_core::error::CoreError::Rejected { code, .. })
@@ -930,6 +972,16 @@ impl WorldToolHandler {
                         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                             project_id: project.id.clone(),
                         });
+                        record_and_broadcast_activity(
+                            &self.store,
+                            &self.events_tx,
+                            ActivityKind::WhiteboardUpdated,
+                            Some(&project.id),
+                            Some(&seat.seat_id),
+                            "Whiteboard artifact pinned",
+                            None,
+                        )
+                        .await;
                         Ok(McpToolOutcome::ok(serde_json::to_value(art)?))
                     }
                     _ => Ok(McpToolOutcome::denied("unknown_tool", "call_tools_list")),

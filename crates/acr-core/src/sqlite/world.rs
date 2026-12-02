@@ -1,21 +1,25 @@
 //! World topology, Project Pods, safe Project Storage orphaning & Build Mode edits (§7.1).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::Utc;
 use serde_json::{Map, Value};
-use sqlx::Row;
+use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::domain::{
     CollaborationMode, ProjectPod, ProjectRugBounds, ProjectWorkspaceSummary, SeatInstance,
     StationKind, TownObject, TownTile, UpdateProjectRequest,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::{ProjectId, MAX_SAFE_JS_INT};
+use crate::ids::{validate_single_component_id, ObjectId, ProjectId, SeatId, MAX_SAFE_JS_INT};
 use crate::policy::Principal;
 use crate::runtime::{ApprovalDecisionState, ApprovalRiskClass, SeatRuntimeSnapshot};
-use crate::settings::{BuildEditRequest, BuildUndoEntry};
+use crate::settings::{
+    ensure_layout_within_export_budget, validate_layout_coord, validate_layout_tile_kind,
+    BuildEditRequest, BuildUndoEntry, CampusLayoutExport, CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+    MAX_LAYOUT_DECOR, MAX_LAYOUT_TILES,
+};
 use crate::store::{
     CampusSnapshot, CompanionCampusSnapshot, CompanionPendingApprovalSummary,
     CompanionProjectSummary, SCHEMA_VERSION,
@@ -24,6 +28,8 @@ use crate::store::{
 use super::causal::start_of_utc_day_ms;
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
+const MAX_BUILD_BATCH_EDITS: usize = 256;
+const MAX_BUILD_BATCH_LABEL_CHARS: usize = 120;
 const MAX_SPEND_USD_PER_DAY: f64 = 1_000_000.0;
 const MAX_GIT_META_READ_BYTES: u64 = 4096;
 
@@ -35,6 +41,20 @@ fn validate_axial_rot(rot: u8) -> CoreResult<()> {
         ));
     }
     Ok(())
+}
+
+fn build_edit_can_grow_layout(edit: &BuildEditRequest) -> bool {
+    match edit {
+        BuildEditRequest::SetTile { .. } | BuildEditRequest::MoveObject { .. } => true,
+        BuildEditRequest::PlaceObject { object } => {
+            object.kind == StationKind::Decor && object.project_id.is_none()
+        }
+        BuildEditRequest::Batch { edits, .. } => edits.iter().any(build_edit_can_grow_layout),
+        BuildEditRequest::RemoveObject { .. }
+        | BuildEditRequest::RemoveTile { .. }
+        | BuildEditRequest::RestoreOrphanedProject { .. }
+        | BuildEditRequest::UnassignDeskProject { .. } => false,
+    }
 }
 
 fn decode_stored_rot(rot_i64: i64) -> CoreResult<u8> {
@@ -778,6 +798,80 @@ async fn list_objects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<To
     rows.iter().map(row_to_town_object).collect()
 }
 
+async fn read_layout_snapshot_tx(conn: &mut SqliteConnection) -> CoreResult<CampusLayoutExport> {
+    let tiles = list_tiles_tx(conn).await?;
+    let rows = sqlx::query(
+        "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json FROM town_objects
+         WHERE kind = 'decor' AND project_id IS NULL ORDER BY id",
+    )
+    .fetch_all(conn)
+    .await
+    .map_err(|err| CoreError::Storage(err.to_string()))?;
+    Ok(CampusLayoutExport {
+        schema_version: CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+        exported_at: Utc::now(),
+        tiles,
+        decor: rows
+            .iter()
+            .map(row_to_town_object)
+            .collect::<CoreResult<_>>()?,
+    })
+}
+
+async fn export_layout_tx(conn: &mut SqliteConnection) -> CoreResult<CampusLayoutExport> {
+    let layout = read_layout_snapshot_tx(conn).await?;
+    layout.validate()?;
+    Ok(layout)
+}
+
+fn layout_diff(before: CampusLayoutExport, after: &CampusLayoutExport) -> Vec<BuildEditRequest> {
+    let old_tiles: HashMap<_, _> = before
+        .tiles
+        .iter()
+        .map(|tile| ((tile.gx, tile.gz), tile))
+        .collect();
+    let new_tiles: HashSet<_> = after.tiles.iter().map(|tile| (tile.gx, tile.gz)).collect();
+    let old_decor: HashMap<_, _> = before
+        .decor
+        .iter()
+        .map(|obj| (obj.id.as_str(), obj))
+        .collect();
+    let new_decor: HashMap<_, _> = after
+        .decor
+        .iter()
+        .map(|obj| (obj.id.as_str(), obj))
+        .collect();
+    let mut edits = Vec::new();
+    for tile in &before.tiles {
+        if !new_tiles.contains(&(tile.gx, tile.gz)) {
+            edits.push(BuildEditRequest::RemoveTile {
+                gx: tile.gx,
+                gz: tile.gz,
+            });
+        }
+    }
+    for tile in &after.tiles {
+        if old_tiles.get(&(tile.gx, tile.gz)).copied() != Some(tile) {
+            edits.push(BuildEditRequest::SetTile { tile: tile.clone() });
+        }
+    }
+    for obj in &before.decor {
+        if new_decor.get(obj.id.as_str()).copied() != Some(obj) {
+            edits.push(BuildEditRequest::RemoveObject {
+                object_id: obj.id.clone(),
+            });
+        }
+    }
+    for obj in &after.decor {
+        if old_decor.get(obj.id.as_str()).copied() != Some(obj) {
+            edits.push(BuildEditRequest::PlaceObject {
+                object: obj.clone(),
+            });
+        }
+    }
+    edits
+}
+
 /// Loads scope-filtered `ProjectRugBounds` strictly from `town_objects` where `kind = 'rug_pod'`
 /// and `project_id IN (project_ids)`, preserving the exact `ORDER BY id ASC` + `extract_rug_bounds`
 /// rule used by `assemble_project_workspace_summaries` (P2 #9). Never queries out-of-scope projects
@@ -1022,14 +1116,30 @@ async fn assemble_project_workspace_summaries(
 }
 
 /// Private internal SQLite undo envelope stored in `build_undo_log.inverse_request_json` (#5).
-/// Captures exact prior `orphaned_at` timestamps for every project affected by a forward edit so
-/// undo restores exact pre-edit state without exposing `orphaned_at` mutation on public IPC.
+/// Captures exact prior `orphaned_at` timestamps, `seat_instances.seat_object_id` bindings, and
+/// `projects.whiteboard_object_id` bindings for every entity affected by a forward edit or batch
+/// so undo restores exact pre-edit state without exposing internal mutations on public IPC.
+#[derive(Debug, Clone, Default)]
+struct BuildUndoSnapshot {
+    prior_orphaned_at: Vec<(ProjectId, Option<String>)>,
+    prior_seat_object_ids: Vec<(SeatId, Option<ObjectId>)>,
+    prior_whiteboard_object_ids: Vec<(ProjectId, Option<ObjectId>)>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
 enum StoredBuildUndoPayload {
     WithSnapshot {
         inverse: BuildEditRequest,
         prior_orphaned_at: Vec<(ProjectId, Option<String>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prior_seat_object_ids: Vec<(SeatId, Option<ObjectId>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prior_whiteboard_object_ids: Vec<(ProjectId, Option<ObjectId>)>,
+    },
+    // Imports can exceed the client batch cap or be a no-op.
+    LayoutImport {
+        layout_inverse: BuildEditRequest,
     },
     Legacy(BuildEditRequest),
 }
@@ -1485,22 +1595,175 @@ impl SqliteStore {
         list_objects_tx(&mut conn).await
     }
 
+    pub async fn export_campus_layout(&self) -> CoreResult<CampusLayoutExport> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let layout = export_layout_tx(&mut tx).await?;
+        tx.commit()
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        Ok(layout)
+    }
+
+    pub async fn export_campus_layout_read_only_with_protected(
+        path: &Path,
+    ) -> CoreResult<(
+        CampusLayoutExport,
+        Vec<crate::artifact_fs::ProtectedExportTarget>,
+    )> {
+        let (mut conn, pinned, mut protected, _opened_main) =
+            super::connect_read_only_pinned(path).await?;
+        let mut tx = conn
+            .begin()
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let layout = export_layout_tx(&mut tx).await?;
+        tx.commit()
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let post_vfs_id = super::sqlite_main_vfs_file_identity(&mut conn).await?;
+        if post_vfs_id != pinned.file_id {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "SQLite database VFS handle changed during read-only layout export",
+            ));
+        }
+        let post_main = super::read_sqlite_main_file_path(&mut conn).await?;
+        let post_parent = post_main
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let post_parent_id =
+            crate::artifact_fs::file_identity_of_path(post_parent).map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed verifying SQLite parent identity after export `{}`: {err}",
+                    post_parent.display()
+                ))
+            })?;
+        if post_parent_id != Some(pinned.parent_id) {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "SQLite parent directory no longer matches pinned handle after export",
+            ));
+        }
+        super::refresh_protected_sidecar_identities(&pinned, &mut protected)?;
+        drop(conn);
+        drop(pinned);
+        Ok((layout, protected))
+    }
+
+    pub async fn export_campus_layout_read_only(path: &Path) -> CoreResult<CampusLayoutExport> {
+        let (layout, _) = Self::export_campus_layout_read_only_with_protected(path).await?;
+        Ok(layout)
+    }
+
+    pub async fn import_campus_layout(
+        &self,
+        export: &CampusLayoutExport,
+    ) -> CoreResult<BuildUndoEntry> {
+        export.validate()?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        let ids =
+            serde_json::to_string(&export.decor.iter().map(|obj| &obj.id).collect::<Vec<_>>())?;
+        let collision: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM town_objects WHERE (kind != 'decor' OR project_id IS NOT NULL)
+             AND id IN (SELECT value FROM json_each(?)) LIMIT 1",
+        )
+        .bind(ids)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| CoreError::Storage(err.to_string()))?;
+        if let Some(id) = collision {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                format!("layout decor ID conflicts with existing object '{id}'"),
+            ));
+        }
+
+        // Read raw existing tiles/decor without validating legacy rows so a valid import can
+        // cleanly replace an invalid legacy out-of-bounds snapshot (P1-8).
+        let edits = layout_diff(read_layout_snapshot_tx(&mut tx).await?, export);
+        let now = Utc::now();
+        let (inverses, snapshot) =
+            Self::apply_build_edits_tx(&mut tx, edits, now, false, None).await?;
+        let inverse = BuildEditRequest::Batch {
+            label: "Undo campus layout import".into(),
+            edits: inverses,
+        };
+        let stored = match &inverse {
+            BuildEditRequest::Batch { edits, .. }
+                if (1..=MAX_BUILD_BATCH_EDITS).contains(&edits.len()) =>
+            {
+                StoredBuildUndoPayload::WithSnapshot {
+                    inverse: inverse.clone(),
+                    prior_orphaned_at: snapshot.prior_orphaned_at,
+                    prior_seat_object_ids: snapshot.prior_seat_object_ids,
+                    prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
+                }
+            }
+            _ => StoredBuildUndoPayload::LayoutImport {
+                layout_inverse: inverse.clone(),
+            },
+        };
+        let entry = Self::persist_build_undo_tx(
+            &mut tx,
+            "Import campus layout".into(),
+            inverse,
+            stored,
+            now,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        Ok(entry)
+    }
+
     /// Applies a Build-Mode edit and durably persists its undo entry in ONE atomic SQLite
     /// transaction (§7.1, P1-18). Removing a Coding Desk or Project Carpet NEVER deletes its
     /// Project; if zero anchors remain, the project is safely orphaned onto Project Storage.
     pub async fn apply_build_edit(&self, edit: BuildEditRequest) -> CoreResult<BuildUndoEntry> {
+        let may_grow_layout = build_edit_can_grow_layout(&edit);
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let now = Utc::now();
-        let (description, inverse, prior_orphaned_at) =
-            Self::apply_build_edit_tx(&mut *tx, edit, now).await?;
+        let (description, inverse, snapshot) =
+            Self::apply_build_edit_tx(&mut *tx, edit, now, false, None).await?;
+        if may_grow_layout {
+            let layout_snapshot = read_layout_snapshot_tx(&mut tx).await?;
+            ensure_layout_within_export_budget(&layout_snapshot)?;
+        }
         let stored_payload = StoredBuildUndoPayload::WithSnapshot {
             inverse: inverse.clone(),
-            prior_orphaned_at,
+            prior_orphaned_at: snapshot.prior_orphaned_at,
+            prior_seat_object_ids: snapshot.prior_seat_object_ids,
+            prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
         };
+        let entry =
+            Self::persist_build_undo_tx(&mut tx, description, inverse, stored_payload, now).await?;
+        tx.commit()
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        Ok(entry)
+    }
+
+    async fn persist_build_undo_tx(
+        tx: &mut SqliteConnection,
+        description: String,
+        inverse: BuildEditRequest,
+        stored_payload: StoredBuildUndoPayload,
+        now: chrono::DateTime<Utc>,
+    ) -> CoreResult<BuildUndoEntry> {
         let inverse_json = serde_json::to_string(&stored_payload)?;
         let res = sqlx::query(
             "INSERT INTO build_undo_log (description, inverse_request_json, created_at, created_at_ms)
@@ -1514,9 +1777,6 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(format!("failed persisting build_undo_log entry: {e}")))?;
         let row_id = res.last_insert_rowid();
-        tx.commit()
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         Ok(BuildUndoEntry {
             undo_id: format!("undo-{row_id}"),
@@ -1557,28 +1817,177 @@ impl SqliteStore {
         let created_raw: String = row
             .try_get("created_at")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let (inverse, prior_orphaned_at) =
-            match serde_json::from_str::<StoredBuildUndoPayload>(&inv_raw)? {
-                StoredBuildUndoPayload::WithSnapshot {
+        let stored = serde_json::from_str::<StoredBuildUndoPayload>(&inv_raw)?;
+        let now = Utc::now();
+        // Capture full pre-undo seat and whiteboard bindings across all rows so ANY binding
+        // mutated during undo replay OR post-replay restoration monotonically bumps `policy_revision`.
+        let pre_undo_seats: HashMap<SeatId, (ProjectId, Option<ObjectId>)> =
+            sqlx::query("SELECT seat_id, project_id, seat_object_id FROM seat_instances")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .into_iter()
+                .map(|r| {
+                    let sid: String = r.get("seat_id");
+                    let pid: String = r.get("project_id");
+                    let oid: Option<String> = r.get("seat_object_id");
+                    (sid, (pid, oid))
+                })
+                .collect();
+        let pre_undo_whiteboards: HashMap<ProjectId, Option<ObjectId>> =
+            sqlx::query("SELECT id, whiteboard_object_id FROM projects")
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                .into_iter()
+                .map(|r| {
+                    let pid: String = r.get("id");
+                    let wb: Option<String> = r.get("whiteboard_object_id");
+                    (pid, wb)
+                })
+                .collect();
+        let mut policy_bump_projects = std::collections::BTreeSet::<ProjectId>::new();
+        let (inverse, snapshot) = match stored {
+            StoredBuildUndoPayload::WithSnapshot {
+                inverse,
+                prior_orphaned_at,
+                prior_seat_object_ids,
+                prior_whiteboard_object_ids,
+            } => {
+                Self::apply_build_edit_tx(
+                    &mut tx,
+                    inverse.clone(),
+                    now,
+                    true,
+                    Some(&mut policy_bump_projects),
+                )
+                .await?;
+                (
                     inverse,
-                    prior_orphaned_at,
-                } => (inverse, Some(prior_orphaned_at)),
-                StoredBuildUndoPayload::Legacy(inverse) => (inverse, None),
-            };
+                    BuildUndoSnapshot {
+                        prior_orphaned_at,
+                        prior_seat_object_ids,
+                        prior_whiteboard_object_ids,
+                    },
+                )
+            }
+            StoredBuildUndoPayload::Legacy(inverse) => {
+                Self::apply_build_edit_tx(
+                    &mut tx,
+                    inverse.clone(),
+                    now,
+                    true,
+                    Some(&mut policy_bump_projects),
+                )
+                .await?;
+                (inverse, BuildUndoSnapshot::default())
+            }
+            StoredBuildUndoPayload::LayoutImport { layout_inverse } => {
+                let BuildEditRequest::Batch { edits, .. } = &layout_inverse else {
+                    return Err(CoreError::Storage(
+                        "layout undo payload must be a batch".into(),
+                    ));
+                };
+                Self::apply_build_edits_tx(
+                    &mut tx,
+                    edits.clone(),
+                    now,
+                    true,
+                    Some(&mut policy_bump_projects),
+                )
+                .await?;
+                (layout_inverse, BuildUndoSnapshot::default())
+            }
+        };
         let created_at = chrono::DateTime::parse_from_rfc3339(&created_raw)
             .map(|dt| dt.to_utc())
             .unwrap_or_else(|_| Utc::now());
 
-        let _ = Self::apply_build_edit_tx(&mut *tx, inverse.clone(), Utc::now()).await?;
-        if let Some(snapshots) = prior_orphaned_at {
-            for (pid, saved_orph) in snapshots {
-                sqlx::query("UPDATE projects SET orphaned_at = ? WHERE id = ?")
-                    .bind(&saved_orph)
-                    .bind(&pid)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+        for (pid, saved_orph) in snapshot.prior_orphaned_at {
+            sqlx::query("UPDATE projects SET orphaned_at = ? WHERE id = ?")
+                .bind(&saved_orph)
+                .bind(&pid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+        for (seat_id, saved_seat_obj_id) in snapshot.prior_seat_object_ids {
+            let res = sqlx::query(
+                "UPDATE seat_instances
+                 SET seat_object_id = ?
+                 WHERE seat_id = ? AND seat_object_id IS NOT ?",
+            )
+            .bind(&saved_seat_obj_id)
+            .bind(&seat_id)
+            .bind(&saved_seat_obj_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if res.rows_affected() > 0 {
+                if let Some(pid) = sqlx::query_scalar::<_, String>(
+                    "SELECT project_id FROM seat_instances WHERE seat_id = ?",
+                )
+                .bind(&seat_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?
+                {
+                    policy_bump_projects.insert(pid);
+                }
             }
+        }
+        for (pid, saved_whiteboard_obj_id) in snapshot.prior_whiteboard_object_ids {
+            let res = sqlx::query(
+                "UPDATE projects
+                 SET whiteboard_object_id = ?
+                 WHERE id = ? AND whiteboard_object_id IS NOT ?",
+            )
+            .bind(&saved_whiteboard_obj_id)
+            .bind(&pid)
+            .bind(&saved_whiteboard_obj_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if res.rows_affected() > 0 {
+                policy_bump_projects.insert(pid);
+            }
+        }
+
+        for r in sqlx::query("SELECT seat_id, project_id, seat_object_id FROM seat_instances")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        {
+            let sid: String = r.get("seat_id");
+            let pid: String = r.get("project_id");
+            let oid: Option<String> = r.get("seat_object_id");
+            if pre_undo_seats
+                .get(&sid)
+                .is_none_or(|(prev_pid, prev_oid)| prev_pid != &pid || prev_oid != &oid)
+            {
+                policy_bump_projects.insert(pid);
+            }
+        }
+        for r in sqlx::query("SELECT id, whiteboard_object_id FROM projects")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+        {
+            let pid: String = r.get("id");
+            let wb: Option<String> = r.get("whiteboard_object_id");
+            if pre_undo_whiteboards
+                .get(&pid)
+                .is_none_or(|prev_wb| prev_wb != &wb)
+            {
+                policy_bump_projects.insert(pid);
+            }
+        }
+        for pid in policy_bump_projects {
+            sqlx::query("UPDATE projects SET policy_revision = policy_revision + 1 WHERE id = ?")
+                .bind(&pid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
         sqlx::query("DELETE FROM build_undo_log WHERE id = ?")
             .bind(id)
@@ -1599,23 +2008,165 @@ impl SqliteStore {
         }))
     }
 
+    async fn apply_build_edits_tx(
+        tx: &mut SqliteConnection,
+        edits: Vec<BuildEditRequest>,
+        now: chrono::DateTime<Utc>,
+        is_undo_replay: bool,
+        mut touched_binding_projects: Option<&mut std::collections::BTreeSet<ProjectId>>,
+    ) -> CoreResult<(Vec<BuildEditRequest>, BuildUndoSnapshot)> {
+        let mut inverses = Vec::with_capacity(edits.len());
+        let mut combined = BuildUndoSnapshot::default();
+        let mut seen_projects_orphaned = HashSet::new();
+        let mut seen_seats = HashSet::new();
+        let mut seen_projects_whiteboard = HashSet::new();
+        for edit in edits {
+            let (_, inverse, snap) = Self::apply_single_build_edit_tx(
+                tx,
+                edit,
+                now,
+                is_undo_replay,
+                touched_binding_projects.as_deref_mut(),
+            )
+            .await?;
+            inverses.push(inverse);
+            combined.prior_orphaned_at.extend(
+                snap.prior_orphaned_at
+                    .into_iter()
+                    .filter(|(project, _)| seen_projects_orphaned.insert(project.clone())),
+            );
+            combined.prior_seat_object_ids.extend(
+                snap.prior_seat_object_ids
+                    .into_iter()
+                    .filter(|(seat, _)| seen_seats.insert(seat.clone())),
+            );
+            combined.prior_whiteboard_object_ids.extend(
+                snap.prior_whiteboard_object_ids
+                    .into_iter()
+                    .filter(|(project, _)| seen_projects_whiteboard.insert(project.clone())),
+            );
+        }
+        inverses.reverse();
+        Ok((inverses, combined))
+    }
+
     async fn apply_build_edit_tx(
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut SqliteConnection,
         edit: BuildEditRequest,
         now: chrono::DateTime<Utc>,
-    ) -> CoreResult<(String, BuildEditRequest, Vec<(ProjectId, Option<String>)>)> {
-        let mut prior_orphaned_at: Vec<(ProjectId, Option<String>)> = Vec::new();
+        is_undo_replay: bool,
+        touched_binding_projects: Option<&mut std::collections::BTreeSet<ProjectId>>,
+    ) -> CoreResult<(String, BuildEditRequest, BuildUndoSnapshot)> {
+        let BuildEditRequest::Batch { label, edits } = edit else {
+            return Self::apply_single_build_edit_tx(
+                tx,
+                edit,
+                now,
+                is_undo_replay,
+                touched_binding_projects,
+            )
+            .await;
+        };
+        let trimmed_label = label.trim();
+        if trimmed_label.is_empty()
+            || trimmed_label.chars().count() > MAX_BUILD_BATCH_LABEL_CHARS
+            || label.chars().any(is_forbidden_line_or_control_char)
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "batch label must be 1..=120 single-line non-control characters",
+            ));
+        }
+        if !(1..=MAX_BUILD_BATCH_EDITS).contains(&edits.len())
+            || edits
+                .iter()
+                .any(|edit| matches!(edit, BuildEditRequest::Batch { .. }))
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "batch must contain 1..=256 non-batch edits",
+            ));
+        }
+
+        let (inverses, snapshot) =
+            Self::apply_build_edits_tx(tx, edits, now, is_undo_replay, touched_binding_projects)
+                .await?;
+        let inverse_label = "Undo "
+            .chars()
+            .chain(trimmed_label.chars())
+            .take(MAX_BUILD_BATCH_LABEL_CHARS)
+            .collect();
+        Ok((
+            trimmed_label.to_owned(),
+            BuildEditRequest::Batch {
+                label: inverse_label,
+                edits: inverses,
+            },
+            snapshot,
+        ))
+    }
+
+    async fn apply_single_build_edit_tx(
+        tx: &mut SqliteConnection,
+        edit: BuildEditRequest,
+        now: chrono::DateTime<Utc>,
+        is_undo_replay: bool,
+        mut touched_binding_projects: Option<&mut std::collections::BTreeSet<ProjectId>>,
+    ) -> CoreResult<(String, BuildEditRequest, BuildUndoSnapshot)> {
+        let mut snapshot = BuildUndoSnapshot::default();
         let (description, inverse) = match edit {
+            BuildEditRequest::Batch { .. } => {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "nested build batches are forbidden",
+                ));
+            }
             BuildEditRequest::PlaceObject { object } => {
                 validate_axial_rot(object.rot)?;
+                if !is_undo_replay {
+                    validate_layout_coord(object.gx, object.gz)?;
+                    if object.kind == StationKind::Decor && object.project_id.is_none() {
+                        validate_single_component_id("decor.id", &object.id)?;
+                        validate_single_component_id("decor.assetId", &object.asset_id)?;
+                        let decor_count: i64 = sqlx::query_scalar(
+                            "SELECT COUNT(*) FROM town_objects WHERE kind = 'decor' AND project_id IS NULL",
+                        )
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        if decor_count >= MAX_LAYOUT_DECOR as i64 {
+                            return Err(CoreError::rejected(
+                                RejectionCode::InvalidInput,
+                                format!(
+                                    "campus cannot exceed {MAX_LAYOUT_DECOR} unbound decor objects"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 if let Some(ref pid) = object.project_id {
                     ensure_project_exists_tx(tx, pid).await?;
                 }
                 let is_anchor =
                     matches!(object.kind, StationKind::CodingDesk | StationKind::RugPod);
                 if is_anchor {
-                    prior_orphaned_at =
+                    snapshot.prior_orphaned_at =
                         capture_prior_orphaned_at_tx(tx, &[object.project_id.as_deref()]).await?;
+                }
+                if object.kind == StationKind::GuildWhiteboard && !is_undo_replay {
+                    if let Some(pid) = &object.project_id {
+                        let prev_wb: Option<String> = sqlx::query_scalar(
+                            "SELECT whiteboard_object_id FROM projects WHERE id = ?",
+                        )
+                        .bind(pid)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?
+                        .flatten();
+                        snapshot
+                            .prior_whiteboard_object_ids
+                            .push((pid.clone(), prev_wb));
+                    }
                 }
                 let meta_json = serde_json::to_string(&object.metadata)?;
                 let kind_str = enum_str(&object.kind)?;
@@ -1635,7 +2186,9 @@ impl SqliteStore {
                 .await
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-                if object.kind == StationKind::GuildWhiteboard {
+                // During Undo replay, do NOT implicitly auto-select a re-placed whiteboard onto
+                // `projects.whiteboard_object_id`; post-replay restoration sets exact prior bindings.
+                if object.kind == StationKind::GuildWhiteboard && !is_undo_replay {
                     if let Some(pid) = &object.project_id {
                         sqlx::query(
                             "UPDATE projects SET whiteboard_object_id = ?, policy_revision = policy_revision + 1 WHERE id = ?",
@@ -1667,6 +2220,9 @@ impl SqliteStore {
                 clear_project_id,
             } => {
                 validate_axial_rot(rot)?;
+                if !is_undo_replay {
+                    validate_layout_coord(gx, gz)?;
+                }
                 if project_id.is_some() && clear_project_id {
                     return Err(CoreError::rejected(
                         RejectionCode::InvalidInput,
@@ -1677,7 +2233,7 @@ impl SqliteStore {
                     ensure_project_exists_tx(tx, pid).await?;
                 }
                 let prev = sqlx::query(
-                    "SELECT kind, gx, gz, rot, project_id FROM town_objects WHERE id = ?",
+                    "SELECT kind, asset_id, gx, gz, rot, project_id FROM town_objects WHERE id = ?",
                 )
                 .bind(&object_id)
                 .fetch_optional(&mut *tx)
@@ -1685,12 +2241,12 @@ impl SqliteStore {
                 .map_err(|e| CoreError::Storage(e.to_string()))?
                 .ok_or_else(|| CoreError::NotFound(format!("town_object `{object_id}`")))?;
                 let kind_str: String = prev.get("kind");
+                let asset_id: String = prev.get("asset_id");
                 let prev_gx: i32 = prev.get("gx");
                 let prev_gz: i32 = prev.get("gz");
                 let prev_rot_u8 = decode_row_rot(&prev, &object_id)?;
                 let prev_project_id: Option<String> = prev.get("project_id");
 
-                let project_changed = clear_project_id || project_id.is_some();
                 let next_project_id = if clear_project_id {
                     None
                 } else if project_id.is_some() {
@@ -1698,14 +2254,118 @@ impl SqliteStore {
                 } else {
                     prev_project_id.clone()
                 };
+                // Only treat as a project reassignment when ownership ACTUALLY changes;
+                // moving an occupied desk while supplying its existing projectId preserves bindings.
+                let project_changed = next_project_id != prev_project_id;
+
+                if !is_undo_replay
+                    && kind_str == "decor"
+                    && prev_project_id.is_some()
+                    && next_project_id.is_none()
+                {
+                    validate_single_component_id("decor.id", &object_id)?;
+                    validate_single_component_id("decor.assetId", &asset_id)?;
+                    let decor_count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM town_objects WHERE kind = 'decor' AND project_id IS NULL",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    if decor_count >= MAX_LAYOUT_DECOR as i64 {
+                        return Err(CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            format!(
+                                "campus cannot exceed {MAX_LAYOUT_DECOR} unbound decor objects"
+                            ),
+                        ));
+                    }
+                }
 
                 let is_anchor = kind_str == "rug_pod" || kind_str == "coding_desk";
                 if is_anchor && project_changed {
-                    prior_orphaned_at = capture_prior_orphaned_at_tx(
+                    snapshot.prior_orphaned_at = capture_prior_orphaned_at_tx(
                         tx,
                         &[prev_project_id.as_deref(), next_project_id.as_deref()],
                     )
                     .await?;
+                }
+                if kind_str == "guild_whiteboard" && project_changed {
+                    if !is_undo_replay {
+                        for pid in [prev_project_id.as_deref(), next_project_id.as_deref()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            let prev_wb: Option<String> = sqlx::query_scalar(
+                                "SELECT whiteboard_object_id FROM projects WHERE id = ?",
+                            )
+                            .bind(pid)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?
+                            .flatten();
+                            snapshot
+                                .prior_whiteboard_object_ids
+                                .push((pid.to_owned(), prev_wb));
+                        }
+                    } else {
+                        // Detach any conflicting project whiteboard pointer before moving project_id
+                        // during Undo replay so topology triggers never block valid batch inverses.
+                        let cleared_projects: Vec<String> = sqlx::query_scalar(
+                            "SELECT id FROM projects WHERE whiteboard_object_id = ?",
+                        )
+                        .bind(&object_id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        if !cleared_projects.is_empty() {
+                            if let Some(touched) = touched_binding_projects.as_deref_mut() {
+                                touched.extend(cleared_projects);
+                            }
+                            sqlx::query(
+                                "UPDATE projects SET whiteboard_object_id = NULL WHERE whiteboard_object_id = ?",
+                            )
+                            .bind(&object_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        }
+                    }
+                }
+                if project_changed {
+                    if !is_undo_replay {
+                        let bound_seats: Vec<String> = sqlx::query_scalar(
+                            "SELECT seat_id FROM seat_instances WHERE seat_object_id = ? ORDER BY seat_id",
+                        )
+                        .bind(&object_id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        for sid in bound_seats {
+                            snapshot
+                                .prior_seat_object_ids
+                                .push((sid, Some(object_id.clone())));
+                        }
+                    } else {
+                        let affected_projects: Vec<String> = sqlx::query_scalar(
+                            "SELECT DISTINCT project_id FROM seat_instances WHERE seat_object_id = ?",
+                        )
+                        .bind(&object_id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        if !affected_projects.is_empty() {
+                            if let Some(touched) = touched_binding_projects.as_deref_mut() {
+                                touched.extend(affected_projects);
+                            }
+                            sqlx::query(
+                                "UPDATE seat_instances SET seat_object_id = NULL WHERE seat_object_id = ?",
+                            )
+                            .bind(&object_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        }
+                    }
                 }
 
                 sqlx::query(
@@ -1776,22 +2436,80 @@ impl SqliteStore {
                     metadata: serde_json::from_str(&meta_raw)?,
                 };
 
+                let bound_seat_rows = sqlx::query(
+                    "SELECT seat_id, project_id FROM seat_instances WHERE seat_object_id = ? ORDER BY seat_id",
+                )
+                .bind(&object_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let mut seat_detach_projects = std::collections::BTreeSet::<ProjectId>::new();
+                for srow in &bound_seat_rows {
+                    let seat_id: String = srow.get("seat_id");
+                    let seat_proj: String = srow.get("project_id");
+                    snapshot
+                        .prior_seat_object_ids
+                        .push((seat_id, Some(object_id.clone())));
+                    seat_detach_projects.insert(seat_proj);
+                }
+
                 let is_anchor = matches!(kind, StationKind::CodingDesk | StationKind::RugPod);
                 if is_anchor {
-                    prior_orphaned_at =
+                    snapshot.prior_orphaned_at =
                         capture_prior_orphaned_at_tx(tx, &[project_id.as_deref()]).await?;
                 }
 
                 if kind == StationKind::GuildWhiteboard {
+                    let bound_projects: Vec<String> = sqlx::query_scalar(
+                        "SELECT id FROM projects WHERE whiteboard_object_id = ? ORDER BY id",
+                    )
+                    .bind(&object_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    for pid in &bound_projects {
+                        snapshot
+                            .prior_whiteboard_object_ids
+                            .push((pid.clone(), Some(object_id.clone())));
+                    }
+                    // Also capture the owning project's active whiteboard even if this removed
+                    // whiteboard is currently inactive (so Undo never overwrites the active one!).
                     if let Some(pid) = &project_id {
-                        sqlx::query(
-                            "UPDATE projects SET whiteboard_object_id = NULL, policy_revision = policy_revision + 1 WHERE id = ? AND whiteboard_object_id = ?",
-                        )
-                        .bind(pid)
-                        .bind(&object_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        if !bound_projects.iter().any(|p| p == pid) {
+                            let active_wb: Option<String> = sqlx::query_scalar(
+                                "SELECT whiteboard_object_id FROM projects WHERE id = ?",
+                            )
+                            .bind(pid)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?
+                            .flatten();
+                            snapshot
+                                .prior_whiteboard_object_ids
+                                .push((pid.clone(), active_wb));
+                        }
+                    }
+                    if !bound_projects.is_empty() {
+                        if is_undo_replay {
+                            if let Some(touched) = touched_binding_projects.as_deref_mut() {
+                                touched.extend(bound_projects.iter().cloned());
+                            }
+                            sqlx::query(
+                                "UPDATE projects SET whiteboard_object_id = NULL WHERE whiteboard_object_id = ?",
+                            )
+                            .bind(&object_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        } else {
+                            sqlx::query(
+                                "UPDATE projects SET whiteboard_object_id = NULL, policy_revision = policy_revision + 1 WHERE whiteboard_object_id = ?",
+                            )
+                            .bind(&object_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| CoreError::Storage(e.to_string()))?;
+                        }
                     }
                 }
 
@@ -1800,6 +2518,23 @@ impl SqliteStore {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                // Advance policy_revision on affected projects when removing an occupied desk detaches seats.
+                if is_undo_replay {
+                    if let Some(touched) = touched_binding_projects.as_deref_mut() {
+                        touched.extend(seat_detach_projects);
+                    }
+                } else {
+                    for pid in seat_detach_projects {
+                        sqlx::query(
+                            "UPDATE projects SET policy_revision = policy_revision + 1 WHERE id = ?",
+                        )
+                        .bind(&pid)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    }
+                }
 
                 if is_anchor {
                     reconcile_project_anchors_tx(tx, &[project_id.as_deref()], now).await?;
@@ -1811,6 +2546,10 @@ impl SqliteStore {
                 )
             }
             BuildEditRequest::SetTile { tile } => {
+                if !is_undo_replay {
+                    validate_layout_coord(tile.gx, tile.gz)?;
+                    validate_layout_tile_kind(&tile.tile_kind)?;
+                }
                 let prev = sqlx::query(
                     "SELECT tile_kind, variant FROM town_tiles WHERE gx = ? AND gz = ?",
                 )
@@ -1819,6 +2558,19 @@ impl SqliteStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+                if !is_undo_replay && prev.is_none() {
+                    let tile_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM town_tiles")
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    if tile_count >= MAX_LAYOUT_TILES as i64 {
+                        return Err(CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            format!("campus cannot exceed {MAX_LAYOUT_TILES} floor tiles"),
+                        ));
+                    }
+                }
 
                 let inverse = match prev {
                     Some(r) => BuildEditRequest::SetTile {
@@ -1903,12 +2655,13 @@ impl SqliteStore {
                     ));
                 }
                 let prev_proj: Option<String> = desk.get("project_id");
-                prior_orphaned_at = capture_prior_orphaned_at_tx(
+                snapshot.prior_orphaned_at = capture_prior_orphaned_at_tx(
                     tx,
                     &[prev_proj.as_deref(), Some(project_id.as_str())],
                 )
                 .await?;
-                let was_orphaned = prior_orphaned_at
+                let was_orphaned = snapshot
+                    .prior_orphaned_at
                     .iter()
                     .find(|(pid, _)| pid == &project_id)
                     .and_then(|(_, ts)| ts.as_ref())
@@ -1960,7 +2713,7 @@ impl SqliteStore {
                 }
                 let current_proj: Option<String> = desk.get("project_id");
                 // Derive affected projects strictly from actual old/new bindings (R3 P1 #5).
-                prior_orphaned_at = capture_prior_orphaned_at_tx(
+                snapshot.prior_orphaned_at = capture_prior_orphaned_at_tx(
                     tx,
                     &[current_proj.as_deref(), previous_project_id.as_deref()],
                 )
@@ -1992,7 +2745,7 @@ impl SqliteStore {
             }
         };
 
-        Ok((description, inverse, prior_orphaned_at))
+        Ok((description, inverse, snapshot))
     }
 
     pub async fn load_campus_snapshot(

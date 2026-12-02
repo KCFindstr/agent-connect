@@ -1,15 +1,21 @@
-//! Local user CLI subcommands (`acr world`, `acr board`, `acr stats`, `acr daemon`).
+//! Local user CLI queries, diagnostics, layout transfer, and daemon startup.
 //! Connects over authenticated `LocalUser` private IPC (`local-user.token`, P0-5, P2-4).
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use acr_core::artifact_fs::{read_regular_file_bounded, write_layout_export_atomic_safe};
 use acr_core::error::{CoreError, RejectionCode};
+use acr_core::settings::{CampusLayoutExport, MAX_LAYOUT_IMPORT_BYTES};
+use acr_core::sqlite::{
+    diagnostics::DatabaseDiagnostics, resolve_existing_canonical_db_path, SqliteStore,
+};
 use acr_daemon::companion::serve_dev_http;
-use acr_daemon::ipc::LocalUserMessage;
+use acr_daemon::ipc::{LocalUserMessage, LAYOUT_IMPORT_QUERY};
 use acr_daemon::ipc_transport::connect_local_user_client_verified;
 use acr_daemon::{DaemonConfig, DaemonHandle};
 use clap::Subcommand;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -45,6 +51,261 @@ pub enum DaemonAction {
         #[arg(long)]
         assets_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LayoutAction {
+    /// Export a JSON snapshot of floor tiles and unbound decor.
+    Export {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Atomically replace the campus floor tiles and unbound decor from JSON.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+fn read_layout_import_file(path: &Path) -> Result<CampusLayoutExport, CoreError> {
+    let bytes = read_regular_file_bounded(path, MAX_LAYOUT_IMPORT_BYTES)?;
+    let layout: CampusLayoutExport = serde_json::from_slice(&bytes).map_err(|err| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("invalid layout JSON: {err}"),
+        )
+    })?;
+    layout.validate()?;
+    Ok(layout)
+}
+
+pub async fn handle_layout(action: LayoutAction) -> Result<(), Box<dyn std::error::Error>> {
+    let config = DaemonConfig::default();
+    match action {
+        LayoutAction::Export { out, db } => {
+            let raw_db = db.unwrap_or(config.database_path);
+            // Pin source DB + parent directory across SQLite open & export and bind protected
+            // identities to the exact SQLite DB file opened (zero swap window between capture & open).
+            let (layout, protected) =
+                SqliteStore::export_campus_layout_read_only_with_protected(&raw_db).await?;
+            let bytes = layout.to_bounded_json_bytes()?;
+            if let Some(out) = out {
+                write_layout_export_atomic_safe(&out, &protected, &bytes)?;
+            } else {
+                print!("{}", String::from_utf8_lossy(&bytes));
+            }
+        }
+        LayoutAction::Import { file, db } => {
+            let layout = read_layout_import_file(&file)?;
+            let raw_db = db.unwrap_or_else(|| config.database_path.clone());
+            // Ensure the target DB exists and is not a dangling symlink before locking or IPC.
+            let db = resolve_existing_canonical_db_path(&raw_db)?;
+            let undo_id = match SqliteStore::open_for_maintenance(&db).await {
+                Ok(store) => {
+                    let result = store.import_campus_layout(&layout).await;
+                    store.close().await;
+                    result?.undo_id
+                }
+                Err(CoreError::Rejected {
+                    code: RejectionCode::Conflict,
+                    ..
+                }) => {
+                    let args = Map::from_iter([
+                        ("databasePath".to_owned(), serde_json::to_value(&db)?),
+                        ("layout".to_owned(), serde_json::to_value(&layout)?),
+                    ]);
+                    let receipt = query_daemon_as_local_user(LAYOUT_IMPORT_QUERY, args).await?;
+                    receipt
+                        .get("undoId")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            CoreError::rejected(
+                                RejectionCode::ServiceUnavailable,
+                                "missing undo ID in daemon layout import response",
+                            )
+                        })?
+                        .to_owned()
+                }
+                Err(err) => return Err(err.into()),
+            };
+            println!("Imported campus layout. Undo ID {undo_id}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DoctorReport {
+    data_dir: PathBuf,
+    data_dir_exists: bool,
+    data_dir_readable: bool,
+    data_dir_writable: bool,
+    database_path: PathBuf,
+    database_exists: bool,
+    database_readable: bool,
+    database: Option<DatabaseDiagnostics>,
+    database_error: Option<String>,
+    tools: std::collections::BTreeMap<&'static str, Option<PathBuf>>,
+}
+
+pub async fn handle_doctor(
+    json: bool,
+    data_dir: Option<PathBuf>,
+    db: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = DaemonConfig::default();
+    let data_dir = data_dir.unwrap_or(config.data_dir);
+    let database_path = db.unwrap_or_else(|| data_dir.join("guild.sqlite"));
+    let (database_exists, database_readable, database, database_error) =
+        match std::fs::symlink_metadata(&database_path) {
+            Ok(_) => match resolve_existing_canonical_db_path(&database_path) {
+                Ok(canonical_db) => match std::fs::File::open(&canonical_db) {
+                    Ok(_) => match SqliteStore::inspect_database(&canonical_db).await {
+                        Ok(diagnostics) => (true, true, Some(diagnostics), None),
+                        Err(err) => (true, true, None, Some(err.to_string())),
+                    },
+                    Err(err) => (
+                        true,
+                        false,
+                        None,
+                        Some(format!(
+                            "failed opening database `{}`: {err}",
+                            canonical_db.display()
+                        )),
+                    ),
+                },
+                Err(err) => (false, false, None, Some(err.to_string())),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, false, None, None),
+            Err(err) => (
+                false,
+                false,
+                None,
+                Some(format!(
+                    "failed inspecting database path `{}`: {err}",
+                    database_path.display()
+                )),
+            ),
+        };
+    let report = DoctorReport {
+        data_dir_exists: data_dir.is_dir(),
+        data_dir_readable: std::fs::read_dir(&data_dir).is_ok(),
+        data_dir_writable: probe_dir_write(&data_dir),
+        data_dir,
+        database_path,
+        database_exists,
+        database_readable,
+        database,
+        database_error,
+        tools: ["claude", "codex", "gemini", "git"]
+            .into_iter()
+            .map(|name| (name, find_on_path(name)))
+            .collect(),
+    };
+    let db_health_error = if let Some(ref err) = report.database_error {
+        Some(format!("SQLite inspection failed: {err}"))
+    } else if report.database_exists && !report.database_readable {
+        Some("SQLite database exists but is not readable".to_owned())
+    } else if let Some(ref db) = report.database {
+        if db.quick_check.as_slice() != ["ok"] {
+            Some(format!(
+                "SQLite quick_check failed: {}",
+                db.quick_check.join(", ")
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Data directory {} (exists {}, readable {}, writable {})",
+            report.data_dir.display(),
+            report.data_dir_exists,
+            report.data_dir_readable,
+            report.data_dir_writable
+        );
+        println!(
+            "Database {} (exists {}, readable {})",
+            report.database_path.display(),
+            report.database_exists,
+            report.database_readable
+        );
+        if let Some(database) = report.database {
+            println!("SQLite journal mode {}", database.journal_mode);
+            println!("Quick check {}", database.quick_check.join(", "));
+            println!(
+                "Schema version {}, daemon epoch {}",
+                show_optional(database.schema_version),
+                show_optional(database.daemon_epoch)
+            );
+            for (table, count) in database.counts {
+                println!("  {table} {}", show_optional(count));
+            }
+        }
+        if let Some(error) = report.database_error {
+            println!("SQLite inspection failed ({error})");
+        }
+        for (tool, found) in report.tools {
+            println!(
+                "{tool} {}",
+                found.as_deref().map_or_else(
+                    || "missing from PATH".to_owned(),
+                    |path| path.display().to_string()
+                )
+            );
+        }
+    }
+    if let Some(err) = db_health_error {
+        return Err(CoreError::Storage(err).into());
+    }
+    Ok(())
+}
+
+fn show_optional<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+}
+
+fn probe_dir_write(dir: &Path) -> bool {
+    let probe = dir.join(format!(".acr-doctor-{}", Uuid::new_v4()));
+    let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    else {
+        return false;
+    };
+    drop(file);
+    std::fs::remove_file(probe).is_ok()
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
+    std::env::split_paths(&path).find_map(|dir| {
+        #[cfg(windows)]
+        return extensions
+            .split(';')
+            .filter(|ext| ext.starts_with('.'))
+            .map(|ext| dir.join(format!("{name}{ext}")))
+            .find(|path| path.is_file());
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let candidate = dir.join(name);
+            let metadata = candidate.metadata().ok()?;
+            (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+        }
+    })
 }
 
 pub async fn handle_world(action: WorldAction) -> Result<(), Box<dyn std::error::Error>> {
@@ -121,7 +382,7 @@ async fn query_daemon_as_local_user(
         )
     })?;
 
-    // Fail closed if `run/daemon.pid` is missing, unreadable, or invalid — NEVER transmit
+    // Fail closed if `run/daemon.pid` is missing, unreadable, or invalid - NEVER transmit
     // local-user credentials without a verified expected daemon server PID (P0-08).
     let pid_path = config.data_dir.join("run").join("daemon.pid");
     let expected_pid = std::fs::read_to_string(&pid_path)

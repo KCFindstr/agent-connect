@@ -1270,3 +1270,2942 @@ fn open_file_no_follow_walk(path: &Path) -> CoreResult<fs::File> {
         format!("path `{}` must name a file", path.display()),
     ))
 }
+
+#[cfg(unix)]
+fn open_dir_no_follow_walk(
+    dir: &Path,
+    _share_delete: bool,
+) -> CoreResult<std::os::unix::io::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut segments: Vec<CString> = Vec::new();
+    let mut is_abs = false;
+    for comp in dir.components() {
+        match comp {
+            Component::RootDir => is_abs = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    format!(
+                        "parent traversal `..` disallowed in no-follow directory walk `{}`",
+                        dir.display()
+                    ),
+                ));
+            }
+            Component::Normal(seg) => {
+                let c = CString::new(seg.as_bytes()).map_err(|_| {
+                    CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "directory path component contains NUL byte",
+                    )
+                })?;
+                segments.push(c);
+            }
+            Component::Prefix(_) => {}
+        }
+    }
+
+    let root_c = CString::new(if is_abs { "/" } else { "." })
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(CoreError::rejected(
+            RejectionCode::NotFound,
+            format!(
+                "failed opening base directory for `{}`: {err}",
+                dir.display()
+            ),
+        ));
+    }
+    let mut current_dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    for c_seg in &segments {
+        let next_fd = unsafe {
+            libc::openat(
+                current_dir.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Err(CoreError::rejected(
+                    RejectionCode::NotFound,
+                    format!("directory `{}` not found", dir.display()),
+                ));
+            }
+            if raw == Some(libc::ELOOP) || raw == Some(libc::ENOTDIR) {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!(
+                        "blocked symlink/non-directory component in `{}`",
+                        dir.display()
+                    ),
+                ));
+            }
+            return Err(CoreError::Storage(format!(
+                "failed opening directory `{}` without following links: {err}",
+                dir.display()
+            )));
+        }
+        current_dir = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+    Ok(current_dir)
+}
+
+#[cfg(windows)]
+fn open_dir_no_follow_walk(dir: &Path, share_delete: bool) -> CoreResult<fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+    #[repr(C)]
+    struct IoStatusBlock {
+        status_or_pointer: usize,
+        information: usize,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut *mut c_void,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut c_void,
+            ea_length: u32,
+        ) -> i32;
+    }
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_OPEN: u32 = 1;
+    const FILE_DIR_READ_TRAVERSE: u32 = 0x0010_00A1; // FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    const FILE_SHARE_RW: u32 = 0x0000_0003; // READ | WRITE
+    const FILE_SHARE_ALL: u32 = 0x0000_0007; // READ | WRITE | DELETE
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+    const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
+    const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -1_073_741_766;
+    const STATUS_NOT_A_DIRECTORY: i32 = -1_073_741_565;
+
+    let _ = normalize_windows_verbatim_prefix(dir)?;
+
+    let mut root_path = PathBuf::new();
+    let mut segments: Vec<std::ffi::OsString> = Vec::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => root_path.push(p.as_os_str()),
+            Component::RootDir => root_path.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    format!(
+                        "parent traversal `..` disallowed in no-follow directory walk `{}`",
+                        dir.display()
+                    ),
+                ));
+            }
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
+        }
+    }
+    if root_path.as_os_str().is_empty() {
+        root_path.push(".");
+    }
+
+    let root_share = if segments.is_empty() && !share_delete {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    };
+    let mut current_dir = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(root_share)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&root_path)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CoreError::rejected(
+                    RejectionCode::NotFound,
+                    format!("directory `{}` not found", dir.display()),
+                )
+            } else {
+                CoreError::Storage(format!(
+                    "failed opening base directory `{}` for no-follow walk: {err}",
+                    root_path.display()
+                ))
+            }
+        })?;
+    let root_meta = current_dir.metadata().map_err(|err| {
+        CoreError::Storage(format!(
+            "failed stating base directory `{}`: {err}",
+            root_path.display()
+        ))
+    })?;
+    if !root_meta.is_dir() || is_symlink_or_reparse(&root_meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            format!(
+                "base directory `{}` is not a regular non-reparse directory",
+                root_path.display()
+            ),
+        ));
+    }
+
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx == last_idx;
+        let mut utf16: Vec<u16> = seg.encode_wide().collect();
+        let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "directory component exceeds NT UNICODE_STRING length",
+            )
+        })?;
+        let mut uni = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: utf16.as_mut_ptr(),
+        };
+        let mut obj_attr = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: current_dir.as_raw_handle() as *mut c_void,
+            object_name: &mut uni,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let mut raw_handle: *mut c_void = std::ptr::null_mut();
+        let share_access = if is_last && !share_delete {
+            FILE_SHARE_RW
+        } else {
+            FILE_SHARE_ALL
+        };
+        let status = unsafe {
+            NtCreateFile(
+                &mut raw_handle,
+                FILE_DIR_READ_TRAVERSE,
+                &mut obj_attr,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                share_access,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status < 0 || raw_handle.is_null() {
+            if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND {
+                return Err(CoreError::rejected(
+                    RejectionCode::NotFound,
+                    format!("directory `{}` not found", dir.display()),
+                ));
+            }
+            if status == STATUS_NOT_A_DIRECTORY {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!(
+                        "component `{}` in `{}` is not a directory",
+                        seg.to_string_lossy(),
+                        dir.display()
+                    ),
+                ));
+            }
+            return Err(CoreError::Storage(format!(
+                "NtCreateFile failed opening directory component `{}` in `{}` (NTSTATUS=0x{:08x})",
+                seg.to_string_lossy(),
+                dir.display(),
+                status as u32
+            )));
+        }
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle as _) };
+        let opened = fs::File::from(owned);
+        let meta = opened.metadata().map_err(|err| {
+            CoreError::Storage(format!(
+                "failed inspecting directory handle `{}`: {err}",
+                seg.to_string_lossy()
+            ))
+        })?;
+        if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!(
+                    "blocked symlink/reparse or non-directory component `{}` in `{}`",
+                    seg.to_string_lossy(),
+                    dir.display()
+                ),
+            ));
+        }
+        current_dir = opened;
+    }
+
+    Ok(current_dir)
+}
+
+/// Pinned root directory handle validating every relative pack/asset open strictly relative
+/// to the kernel object opened at mount time (zero per-request root re-canonicalization or
+/// intermediate pathname TOCTOU on both Windows and Unix).
+pub struct PinnedContainmentRoot {
+    #[cfg(windows)]
+    root_handle: fs::File,
+    #[cfg(unix)]
+    root_fd: std::os::unix::io::OwnedFd,
+}
+
+impl PinnedContainmentRoot {
+    /// Opens and pins a validated regular non-symlink/non-reparse root directory once at mount time,
+    /// walking all ancestor components without following symlinks or reparse points.
+    pub fn open(root_dir: &Path) -> CoreResult<Self> {
+        #[cfg(windows)]
+        {
+            let root_handle = open_dir_no_follow_walk(root_dir, true)?;
+            Ok(Self { root_handle })
+        }
+
+        #[cfg(unix)]
+        {
+            let root_fd = open_dir_no_follow_walk(root_dir, true)?;
+            Ok(Self { root_fd })
+        }
+    }
+
+    /// Opens a direct child directory strictly relative to this pinned handle without following
+    /// symlinks or reparse points, returning a new pinned root handle for that child.
+    pub fn open_child_dir(&self, child_name: &str) -> CoreResult<Self> {
+        let single = [child_name.to_owned()];
+        validate_clean_relative_segments(&single)?;
+
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+            #[repr(C)]
+            struct UnicodeString {
+                length: u16,
+                maximum_length: u16,
+                buffer: *mut u16,
+            }
+            #[repr(C)]
+            struct ObjectAttributes {
+                length: u32,
+                root_directory: *mut c_void,
+                object_name: *mut UnicodeString,
+                attributes: u32,
+                security_descriptor: *mut c_void,
+                security_quality_of_service: *mut c_void,
+            }
+            #[repr(C)]
+            struct IoStatusBlock {
+                status_or_pointer: usize,
+                information: usize,
+            }
+            #[link(name = "ntdll")]
+            extern "system" {
+                fn NtCreateFile(
+                    file_handle: *mut *mut c_void,
+                    desired_access: u32,
+                    object_attributes: *mut ObjectAttributes,
+                    io_status_block: *mut IoStatusBlock,
+                    allocation_size: *const i64,
+                    file_attributes: u32,
+                    share_access: u32,
+                    create_disposition: u32,
+                    create_options: u32,
+                    ea_buffer: *mut c_void,
+                    ea_length: u32,
+                ) -> i32;
+            }
+
+            const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+            const FILE_OPEN: u32 = 0x0000_0001;
+            const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+            const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+            const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+            const FILE_DIR_READ_TRAVERSE: u32 = 0x0010_00A1;
+            const FILE_SHARE_ALL: u32 = 0x0000_0007;
+            const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
+            const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -1_073_741_766;
+
+            let mut utf16: Vec<u16> = std::ffi::OsStr::new(child_name).encode_wide().collect();
+            let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "child name exceeds NT UNICODE_STRING length",
+                )
+            })?;
+            let mut uni = UnicodeString {
+                length: byte_len,
+                maximum_length: byte_len,
+                buffer: utf16.as_mut_ptr(),
+            };
+            let mut obj_attr = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: self.root_handle.as_raw_handle() as *mut c_void,
+                object_name: &mut uni,
+                attributes: OBJ_CASE_INSENSITIVE,
+                security_descriptor: std::ptr::null_mut(),
+                security_quality_of_service: std::ptr::null_mut(),
+            };
+            let mut iosb = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            let mut raw_handle: *mut c_void = std::ptr::null_mut();
+            let status = unsafe {
+                NtCreateFile(
+                    &mut raw_handle,
+                    FILE_DIR_READ_TRAVERSE,
+                    &mut obj_attr,
+                    &mut iosb,
+                    std::ptr::null(),
+                    0,
+                    FILE_SHARE_ALL,
+                    FILE_OPEN,
+                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status < 0 || raw_handle.is_null() {
+                let code = if status == STATUS_OBJECT_NAME_NOT_FOUND
+                    || status == STATUS_OBJECT_PATH_NOT_FOUND
+                {
+                    RejectionCode::NotFound
+                } else {
+                    RejectionCode::Forbidden
+                };
+                return Err(CoreError::rejected(
+                    code,
+                    format!("child pack directory `{child_name}` rejected"),
+                ));
+            }
+            let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle as _) };
+            let opened = fs::File::from(owned);
+            let meta = opened.metadata().map_err(|e| {
+                CoreError::Storage(format!("failed stating child pack dir `{child_name}`: {e}"))
+            })?;
+            if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!("child pack directory `{child_name}` is a symlink/reparse point"),
+                ));
+            }
+            Ok(Self {
+                root_handle: opened,
+            })
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+            let c_seg = CString::new(child_name.as_bytes()).map_err(|_| {
+                CoreError::rejected(RejectionCode::InvalidInput, "child name contains NUL byte")
+            })?;
+            let next_fd = unsafe {
+                libc::openat(
+                    self.root_fd.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                let code = if err.kind() == std::io::ErrorKind::NotFound {
+                    RejectionCode::NotFound
+                } else {
+                    RejectionCode::Forbidden
+                };
+                return Err(CoreError::rejected(
+                    code,
+                    format!("child pack directory `{child_name}` rejected: {err}"),
+                ));
+            }
+            Ok(Self {
+                root_fd: unsafe { OwnedFd::from_raw_fd(next_fd) },
+            })
+        }
+    }
+
+    /// Returns `Ok(true)` if ANY direct child entry named `child_name` exists inside this pinned
+    /// directory (including symlinks/junctions/files), `Ok(false)` only when absent, failing closed
+    /// on unexpected OS errors.
+    pub fn has_any_child_entry(&self, child_name: &str) -> CoreResult<bool> {
+        let single = [child_name.to_owned()];
+        validate_clean_relative_segments(&single)?;
+
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+            #[repr(C)]
+            struct UnicodeString {
+                length: u16,
+                maximum_length: u16,
+                buffer: *mut u16,
+            }
+            #[repr(C)]
+            struct ObjectAttributes {
+                length: u32,
+                root_directory: *mut c_void,
+                object_name: *mut UnicodeString,
+                attributes: u32,
+                security_descriptor: *mut c_void,
+                security_quality_of_service: *mut c_void,
+            }
+            #[repr(C)]
+            struct IoStatusBlock {
+                status_or_pointer: usize,
+                information: usize,
+            }
+            #[link(name = "ntdll")]
+            extern "system" {
+                fn NtCreateFile(
+                    file_handle: *mut *mut c_void,
+                    desired_access: u32,
+                    object_attributes: *mut ObjectAttributes,
+                    io_status_block: *mut IoStatusBlock,
+                    allocation_size: *const i64,
+                    file_attributes: u32,
+                    share_access: u32,
+                    create_disposition: u32,
+                    create_options: u32,
+                    ea_buffer: *mut c_void,
+                    ea_length: u32,
+                ) -> i32;
+            }
+
+            const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+            const FILE_OPEN: u32 = 0x0000_0001;
+            const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+            const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+            const FILE_READ_ATTRS_SYNC: u32 = 0x0010_0080;
+            const FILE_SHARE_ALL: u32 = 0x0000_0007;
+            const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
+            const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -1_073_741_766;
+
+            let mut utf16: Vec<u16> = std::ffi::OsStr::new(child_name).encode_wide().collect();
+            let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "child name exceeds NT UNICODE_STRING length",
+                )
+            })?;
+            let mut uni = UnicodeString {
+                length: byte_len,
+                maximum_length: byte_len,
+                buffer: utf16.as_mut_ptr(),
+            };
+            let mut obj_attr = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: self.root_handle.as_raw_handle() as *mut c_void,
+                object_name: &mut uni,
+                attributes: OBJ_CASE_INSENSITIVE,
+                security_descriptor: std::ptr::null_mut(),
+                security_quality_of_service: std::ptr::null_mut(),
+            };
+            let mut iosb = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            let mut raw_handle: *mut c_void = std::ptr::null_mut();
+            let status = unsafe {
+                NtCreateFile(
+                    &mut raw_handle,
+                    FILE_READ_ATTRS_SYNC,
+                    &mut obj_attr,
+                    &mut iosb,
+                    std::ptr::null(),
+                    0,
+                    FILE_SHARE_ALL,
+                    FILE_OPEN,
+                    FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status >= 0 && !raw_handle.is_null() {
+                let _owned = unsafe { OwnedHandle::from_raw_handle(raw_handle as _) };
+                return Ok(true);
+            }
+            if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND {
+                return Ok(false);
+            }
+            Err(CoreError::Storage(format!(
+                "failed probing child `{child_name}` (NTSTATUS=0x{:08x})",
+                status as u32
+            )))
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::AsRawFd;
+
+            let c_seg = CString::new(child_name.as_bytes()).map_err(|_| {
+                CoreError::rejected(RejectionCode::InvalidInput, "child name contains NUL byte")
+            })?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    self.root_fd.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(false);
+            }
+            Err(CoreError::Storage(format!(
+                "failed probing child `{child_name}`: {err}"
+            )))
+        }
+    }
+
+    /// Returns `true` iff a direct regular non-symlink file `child_name` can be opened strictly
+    /// relative to this pinned root handle.
+    pub fn has_regular_file(&self, child_name: &str) -> bool {
+        self.open_contained_regular_file(&[child_name.to_owned()])
+            .is_ok()
+    }
+
+    /// Scans direct child entries strictly through this pinned directory handle (never re-opening
+    /// by pathname) and returns `Ok(true)` if ANY entry (directory, file, symlink, or junction)
+    /// has a name whose ASCII-lowercased form starts with `prefix_ascii_lower`.
+    pub fn has_any_child_with_prefix(&self, prefix_ascii_lower: &str) -> CoreResult<bool> {
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::io::AsRawHandle;
+
+            #[repr(C)]
+            struct IoStatusBlock {
+                status_or_pointer: usize,
+                information: usize,
+            }
+            #[repr(C)]
+            struct FileNamesInfoHeader {
+                next_entry_offset: u32,
+                file_index: u32,
+                file_name_length: u32,
+                first_wchar: u16,
+            }
+            #[link(name = "ntdll")]
+            extern "system" {
+                fn NtQueryDirectoryFile(
+                    file_handle: *mut c_void,
+                    event: *mut c_void,
+                    apc_routine: *mut c_void,
+                    apc_context: *mut c_void,
+                    io_status_block: *mut IoStatusBlock,
+                    file_information: *mut c_void,
+                    length: u32,
+                    file_information_class: u32,
+                    return_single_entry: u8,
+                    file_name: *mut c_void,
+                    restart_scan: u8,
+                ) -> i32;
+            }
+
+            const FILE_NAMES_INFORMATION: u32 = 12;
+            const STATUS_NO_MORE_FILES: i32 = -2_147_483_642; // 0x80000006
+            const STATUS_NO_SUCH_FILE: i32 = -1_073_741_809; // 0xC000000F
+
+            let name_offset = std::mem::offset_of!(FileNamesInfoHeader, first_wchar);
+            let mut aligned_buf = vec![0usize; 2048];
+            let buf_bytes = aligned_buf.len() * std::mem::size_of::<usize>();
+            let mut restart = 1u8;
+            loop {
+                let mut iosb = IoStatusBlock {
+                    status_or_pointer: 0,
+                    information: 0,
+                };
+                let status = unsafe {
+                    NtQueryDirectoryFile(
+                        self.root_handle.as_raw_handle() as *mut c_void,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut iosb,
+                        aligned_buf.as_mut_ptr().cast::<c_void>(),
+                        buf_bytes as u32,
+                        FILE_NAMES_INFORMATION,
+                        0,
+                        std::ptr::null_mut(),
+                        restart,
+                    )
+                };
+                restart = 0;
+                if status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE {
+                    return Ok(false);
+                }
+                if status < 0 {
+                    return Err(CoreError::Storage(format!(
+                        "NtQueryDirectoryFile failed scanning pinned root (NTSTATUS=0x{:08x})",
+                        status as u32
+                    )));
+                }
+                let bytes_read = iosb.information.min(buf_bytes);
+                if bytes_read < name_offset {
+                    return Ok(false);
+                }
+                let base_ptr = aligned_buf.as_ptr().cast::<u8>();
+                let mut offset = 0usize;
+                while offset + name_offset <= bytes_read {
+                    let hdr = unsafe { &*(base_ptr.add(offset).cast::<FileNamesInfoHeader>()) };
+                    let name_len = hdr.file_name_length as usize;
+                    if offset + name_offset + name_len <= bytes_read && name_len % 2 == 0 {
+                        let wchar_count = name_len / 2;
+                        let mut wide = Vec::with_capacity(wchar_count);
+                        let name_ptr = unsafe { base_ptr.add(offset + name_offset) };
+                        for i in 0..wchar_count {
+                            let lo = unsafe { *name_ptr.add(i * 2) };
+                            let hi = unsafe { *name_ptr.add(i * 2 + 1) };
+                            wide.push(u16::from_le_bytes([lo, hi]));
+                        }
+                        let entry_name = String::from_utf16_lossy(&wide);
+                        if entry_name != "."
+                            && entry_name != ".."
+                            && entry_name
+                                .to_ascii_lowercase()
+                                .starts_with(prefix_ascii_lower)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    if hdr.next_entry_offset == 0 {
+                        break;
+                    }
+                    offset = offset.saturating_add(hdr.next_entry_offset as usize);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CStr;
+            use std::os::unix::io::AsRawFd;
+
+            let dup_fd = unsafe { libc::fcntl(self.root_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                return Err(CoreError::Storage(format!(
+                    "fcntl(F_DUPFD_CLOEXEC) failed scanning pinned root: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+            if dir_ptr.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                return Err(CoreError::Storage(format!(
+                    "fdopendir failed scanning pinned root: {err}"
+                )));
+            }
+            let prefix_bytes = prefix_ascii_lower.as_bytes();
+            let mut found = false;
+            let mut read_err: Option<std::io::Error> = None;
+            loop {
+                // Clear errno immediately before each `readdir` call so EOF (`errno == 0`) is
+                // strictly distinguished from `readdir` errors (e.g. `EIO`), failing closed across
+                // all supported Unix libc targets!
+                unsafe {
+                    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+                    {
+                        *libc::__errno_location() = 0;
+                    }
+                    #[cfg(any(
+                        target_os = "android",
+                        target_os = "netbsd",
+                        target_os = "openbsd",
+                        target_os = "cygwin"
+                    ))]
+                    {
+                        *libc::__errno() = 0;
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+                    {
+                        *libc::__error() = 0;
+                    }
+                    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+                    {
+                        *libc::___errno() = 0;
+                    }
+                }
+                let ent = unsafe { libc::readdir(dir_ptr) };
+                if ent.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) != 0 {
+                        read_err = Some(err);
+                    }
+                    break;
+                }
+                let name_bytes = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+                if name_bytes == b"." || name_bytes == b".." {
+                    continue;
+                }
+                if name_bytes.len() >= prefix_bytes.len()
+                    && name_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            unsafe {
+                libc::closedir(dir_ptr);
+            }
+            if let Some(err) = read_err {
+                return Err(CoreError::Storage(format!(
+                    "readdir failed scanning pinned root: {err}"
+                )));
+            }
+            Ok(found)
+        }
+    }
+
+    /// Opens a regular non-reparse file strictly relative to the pinned root kernel handle,
+    /// walking component-by-component with zero root re-canonicalization.
+    pub fn open_contained_regular_file(
+        &self,
+        clean_segments: &[String],
+    ) -> CoreResult<(fs::File, fs::Metadata)> {
+        validate_clean_relative_segments(clean_segments)?;
+
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+            #[repr(C)]
+            struct UnicodeString {
+                length: u16,
+                maximum_length: u16,
+                buffer: *mut u16,
+            }
+            #[repr(C)]
+            struct ObjectAttributes {
+                length: u32,
+                root_directory: *mut c_void,
+                object_name: *mut UnicodeString,
+                attributes: u32,
+                security_descriptor: *mut c_void,
+                security_quality_of_service: *mut c_void,
+            }
+            #[repr(C)]
+            struct IoStatusBlock {
+                status_or_pointer: usize,
+                information: usize,
+            }
+            #[link(name = "ntdll")]
+            extern "system" {
+                fn NtCreateFile(
+                    file_handle: *mut *mut c_void,
+                    desired_access: u32,
+                    object_attributes: *mut ObjectAttributes,
+                    io_status_block: *mut IoStatusBlock,
+                    allocation_size: *const i64,
+                    file_attributes: u32,
+                    share_access: u32,
+                    create_disposition: u32,
+                    create_options: u32,
+                    ea_buffer: *mut c_void,
+                    ea_length: u32,
+                ) -> i32;
+            }
+
+            const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+            const FILE_OPEN: u32 = 0x0000_0001;
+            const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+            const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+            const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+            const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+            const FILE_READ_DATA_AND_ATTRS: u32 = 0x0012_0089;
+            const FILE_SHARE_ALL: u32 = 0x0000_0007;
+            const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
+            const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -1_073_741_766;
+            const STATUS_FILE_IS_A_DIRECTORY: i32 = -1_073_741_638;
+            const STATUS_NOT_A_DIRECTORY: i32 = -1_073_741_565;
+
+            let mut owned_dir: Option<fs::File> = None;
+            let last_idx = clean_segments.len() - 1;
+            for (idx, seg) in clean_segments.iter().enumerate() {
+                let is_last = idx == last_idx;
+                let parent_raw = match owned_dir.as_ref() {
+                    Some(dir) => dir.as_raw_handle() as *mut c_void,
+                    None => self.root_handle.as_raw_handle() as *mut c_void,
+                };
+                let mut utf16: Vec<u16> = std::ffi::OsStr::new(seg).encode_wide().collect();
+                let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+                    CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "path component exceeds NT UNICODE_STRING length",
+                    )
+                })?;
+                let mut uni = UnicodeString {
+                    length: byte_len,
+                    maximum_length: byte_len,
+                    buffer: utf16.as_mut_ptr(),
+                };
+                let mut obj_attr = ObjectAttributes {
+                    length: std::mem::size_of::<ObjectAttributes>() as u32,
+                    root_directory: parent_raw,
+                    object_name: &mut uni,
+                    attributes: OBJ_CASE_INSENSITIVE,
+                    security_descriptor: std::ptr::null_mut(),
+                    security_quality_of_service: std::ptr::null_mut(),
+                };
+                let mut iosb = IoStatusBlock {
+                    status_or_pointer: 0,
+                    information: 0,
+                };
+                let mut raw_handle: *mut c_void = std::ptr::null_mut();
+                let create_options = if is_last {
+                    FILE_NON_DIRECTORY_FILE
+                        | FILE_SYNCHRONOUS_IO_NONALERT
+                        | FILE_OPEN_REPARSE_POINT_NT
+                } else {
+                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT
+                };
+                let status = unsafe {
+                    NtCreateFile(
+                        &mut raw_handle,
+                        FILE_READ_DATA_AND_ATTRS,
+                        &mut obj_attr,
+                        &mut iosb,
+                        std::ptr::null(),
+                        0,
+                        FILE_SHARE_ALL,
+                        FILE_OPEN,
+                        create_options,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if status < 0 || raw_handle.is_null() {
+                    if status == STATUS_OBJECT_NAME_NOT_FOUND
+                        || status == STATUS_OBJECT_PATH_NOT_FOUND
+                    {
+                        return Err(CoreError::rejected(
+                            RejectionCode::NotFound,
+                            format!("asset component `{seg}` not found"),
+                        ));
+                    }
+                    if status == STATUS_FILE_IS_A_DIRECTORY || status == STATUS_NOT_A_DIRECTORY {
+                        return Err(CoreError::rejected(
+                            RejectionCode::Forbidden,
+                            format!("blocked non-regular component `{seg}`"),
+                        ));
+                    }
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!(
+                            "blocked component `{seg}` (NTSTATUS=0x{:08x})",
+                            status as u32
+                        ),
+                    ));
+                }
+                let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle as _) };
+                let opened = fs::File::from(owned);
+                let meta = opened.metadata().map_err(|e| {
+                    CoreError::Storage(format!("failed stating opened component `{seg}`: {e}"))
+                })?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!("blocked symlink/reparse point escape at `{seg}`"),
+                    ));
+                }
+                if is_last {
+                    if !is_regular_disk_file(&opened, &meta) {
+                        return Err(CoreError::rejected(
+                            RejectionCode::Forbidden,
+                            "opened asset handle is not a regular disk file",
+                        ));
+                    }
+                    return Ok((opened, meta));
+                }
+                if !meta.is_dir() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!("ancestor component `{seg}` is not a directory"),
+                    ));
+                }
+                owned_dir = Some(opened);
+            }
+            Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "relative file path must not be empty",
+            ))
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+            let mut owned_dir: Option<OwnedFd> = None;
+            let last_idx = clean_segments.len() - 1;
+            for (idx, seg) in clean_segments.iter().enumerate() {
+                let c_seg = CString::new(seg.as_bytes()).map_err(|_| {
+                    CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "asset segment contains NUL byte",
+                    )
+                })?;
+                let is_last = idx == last_idx;
+                let parent_fd = match owned_dir.as_ref() {
+                    Some(fd) => fd.as_raw_fd(),
+                    None => self.root_fd.as_raw_fd(),
+                };
+                let flags = if is_last {
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+                } else {
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                };
+                let next_fd = unsafe { libc::openat(parent_fd, c_seg.as_ptr(), flags) };
+                if next_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    let raw = err.raw_os_error();
+                    if raw == Some(libc::ELOOP) || raw == Some(libc::ENOTDIR) {
+                        return Err(CoreError::rejected(
+                            RejectionCode::Forbidden,
+                            format!("blocked symlink/non-directory escape at `{seg}`"),
+                        ));
+                    }
+                    return Err(CoreError::rejected(
+                        RejectionCode::NotFound,
+                        format!("asset component `{seg}` not found: {err}"),
+                    ));
+                }
+                let owned = unsafe { OwnedFd::from_raw_fd(next_fd) };
+                if is_last {
+                    let file = fs::File::from(owned);
+                    let meta = file.metadata().map_err(|e| {
+                        CoreError::Storage(format!("failed stating opened file handle: {e}"))
+                    })?;
+                    if !is_regular_disk_file(&file, &meta) {
+                        return Err(CoreError::rejected(
+                            RejectionCode::Forbidden,
+                            "opened asset handle is not a regular disk file",
+                        ));
+                    }
+                    return Ok((file, meta));
+                }
+                owned_dir = Some(owned);
+            }
+            Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "relative file path must not be empty",
+            ))
+        }
+    }
+}
+
+fn validate_clean_relative_segments(clean_segments: &[String]) -> CoreResult<()> {
+    if clean_segments.is_empty() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "relative file path must not be empty",
+        ));
+    }
+    for seg in clean_segments {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || seg.contains('\0')
+            || seg.contains(':')
+            || seg.chars().any(char::is_control)
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "invalid or disallowed path segment",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Opens a regular, non-symlink/non-reparse file strictly contained within `root_dir`,
+/// validating every relative segment at open time using a pinned root handle.
+pub fn open_contained_regular_file_checked(
+    root_dir: &Path,
+    clean_segments: &[String],
+) -> CoreResult<(fs::File, fs::Metadata)> {
+    if !root_dir.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "pack root directory must be an absolute path",
+        ));
+    }
+    let pinned = PinnedContainmentRoot::open(root_dir)?;
+    pinned.open_contained_regular_file(clean_segments)
+}
+
+/// Returns `true` iff the opened handle is a regular non-reparse disk file (rejects directories,
+/// symlinks, reparse points, FIFOs, named pipes, consoles, and character devices).
+pub fn is_regular_disk_file(file: &fs::File, meta: &fs::Metadata) -> bool {
+    if !meta.is_file() || is_symlink_or_reparse(meta) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK};
+        let kind = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
+        if kind != FILE_TYPE_DISK {
+            return false;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+    }
+    true
+}
+
+/// Opens `path` component-by-component without following symlinks or reparse points in ANY
+/// ancestor directory or the final leaf (non-blocking on Unix so FIFOs cannot stall), confirms
+/// the opened handle is a regular non-reparse disk file, and reads at most `max_bytes` directly
+/// from that handle.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> CoreResult<Vec<u8>> {
+    let file = open_file_no_follow_walk(path)?;
+    let meta = file.metadata().map_err(|err| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("failed inspecting file `{}`: {err}", path.display()),
+        )
+    })?;
+    if !is_regular_disk_file(&file, &meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "source path must be a regular non-symlink file",
+        ));
+    }
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(cap).read_to_end(&mut bytes).map_err(|err| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("failed reading file `{}`: {err}", path.display()),
+        )
+    })?;
+    if bytes.len() > max_bytes {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Conservative full Unicode 16.0.0 NFD-normalized + case-folded filename comparison used on
+/// non-Windows platforms (protecting case-insensitive and NFD/NFC-normalizing Unix volumes such
+/// as APFS / HFS+ against absent sidecar clobbers including multi-diacritic Latin Extended
+/// Additional names like NFC `ấ.sqlite-journal` vs NFD `a\u{0302}\u{0301}.sqlite-journal`).
+pub fn unicode_filenames_case_equivalent(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let na = crate::unicode_nfd::normalize_nfd(a);
+    let nb = crate::unicode_nfd::normalize_nfd(b);
+    if na == nb {
+        return true;
+    }
+    let la = crate::unicode_nfd::normalize_nfd(&na.to_lowercase());
+    let lb = crate::unicode_nfd::normalize_nfd(&nb.to_lowercase());
+    if la == lb {
+        return true;
+    }
+    let ua = crate::unicode_nfd::normalize_nfd(&na.to_uppercase());
+    let ub = crate::unicode_nfd::normalize_nfd(&nb.to_uppercase());
+    ua == ub
+}
+
+/// Compares two single filename components using OS-native filename equivalence rules:
+/// - On Windows, trims trailing `.` and `' '` from raw UTF-16 code units and uses native
+///   `CompareStringOrdinal(..., bIgnoreCase = TRUE)` so non-ASCII NTFS case folding
+///   (e.g. `Ä.sqlite-journal` vs `ä.sqlite-journal.`) matches identically to the OS.
+/// - On Unix, compares exact raw OS byte sequences plus conservative Unicode simple case folding
+///   for valid UTF-8 names so case-insensitive Unix filesystems (APFS/HFS+) also block absent
+///   case-variant SQLite sidecars.
+pub fn os_filenames_equivalent(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CompareStringOrdinal(
+                lp_string1: *const u16,
+                cch_count1: i32,
+                lp_string2: *const u16,
+                cch_count2: i32,
+                b_ignore_case: i32,
+            ) -> i32;
+        }
+        const CSTR_EQUAL: i32 = 2;
+
+        fn trim_win_trailing(u: &[u16]) -> &[u16] {
+            let mut end = u.len();
+            while end > 0 && matches!(u[end - 1], 0x002E | 0x0020) {
+                end -= 1;
+            }
+            &u[..end]
+        }
+
+        let a_wide: Vec<u16> = a.encode_wide().collect();
+        let b_wide: Vec<u16> = b.encode_wide().collect();
+        let a_trimmed = trim_win_trailing(&a_wide);
+        let b_trimmed = trim_win_trailing(&b_wide);
+        let (Ok(len_a), Ok(len_b)) = (
+            i32::try_from(a_trimmed.len()),
+            i32::try_from(b_trimmed.len()),
+        ) else {
+            return false;
+        };
+        unsafe {
+            CompareStringOrdinal(a_trimmed.as_ptr(), len_a, b_trimmed.as_ptr(), len_b, 1)
+                == CSTR_EQUAL
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if a == b {
+            return true;
+        }
+        match (a.to_str(), b.to_str()) {
+            (Some(sa), Some(sb)) => unicode_filenames_case_equivalent(sa, sb),
+            _ => false,
+        }
+    }
+}
+
+/// Returns the hard-link count (`nlink` on Unix, `nNumberOfLinks` on Windows) for an existing file.
+pub fn file_link_count(path: &Path) -> std::io::Result<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(u64::from(info.nNumberOfLinks))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(path)?.nlink())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    index_high: u32,
+    #[cfg(windows)]
+    index_low: u32,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+/// Pre-captured OS identity snapshot of a protected database or sidecar path (parent directory
+/// identity, basename, and existing file identity if present). Capturing this ONCE when resolving
+/// the SQLite source prevents directory-rename TOCTOU between pinning the destination parent and
+/// checking protected targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedExportTarget {
+    pub parent_id: Option<FileIdentity>,
+    pub file_name: std::ffi::OsString,
+    pub file_id: Option<FileIdentity>,
+}
+
+/// Captures OS parent-directory and file identities for every protected database/sidecar path
+/// upfront so `write_layout_export_atomic_safe` never re-resolves protected paths by pathname.
+pub fn capture_protected_export_targets(
+    paths: &[PathBuf],
+) -> CoreResult<Vec<ProtectedExportTarget>> {
+    let mut out = Vec::with_capacity(paths.len());
+    for prot in paths {
+        let Some(file_name) = prot.file_name() else {
+            continue;
+        };
+        let parent = prot
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_id = file_identity_of_path(parent).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed capturing protected parent directory identity for `{}`: {err}",
+                prot.display()
+            ))
+        })?;
+        let file_id = file_identity_of_path(prot).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed capturing protected file identity for `{}`: {err}",
+                prot.display()
+            ))
+        })?;
+        out.push(ProtectedExportTarget {
+            parent_id,
+            file_name: file_name.to_os_string(),
+            file_id,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity_from_raw_handle(
+    raw_handle: *mut std::ffi::c_void,
+) -> std::io::Result<FileIdentity> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    if raw_handle.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "null OS handle",
+        ));
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(raw_handle as HANDLE, &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileIdentity {
+        volume: info.dwVolumeSerialNumber,
+        index_high: info.nFileIndexHigh,
+        index_low: info.nFileIndexLow,
+    })
+}
+
+#[cfg(windows)]
+fn file_identity_from_handle(file: &fs::File) -> std::io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    file_identity_from_raw_handle(file.as_raw_handle() as *mut std::ffi::c_void)
+}
+
+fn file_identity_and_link_count_from_file(file: &fs::File) -> std::io::Result<(FileIdentity, u64)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((
+            FileIdentity {
+                volume: info.dwVolumeSerialNumber,
+                index_high: info.nFileIndexHigh,
+                index_low: info.nFileIndexLow,
+            },
+            u64::from(info.nNumberOfLinks),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((
+            FileIdentity {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            },
+            st.st_nlink as u64,
+        ))
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn file_identity_from_raw_fd(
+    fd: std::os::unix::io::RawFd,
+) -> std::io::Result<FileIdentity> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileIdentity {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    })
+}
+
+#[cfg(unix)]
+fn file_identity_from_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<FileIdentity> {
+    file_identity_from_raw_fd(fd)
+}
+
+pub fn file_identity_of_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let file = match fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        file_identity_from_handle(&file).map(Some)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(path) {
+            Ok(meta) => Ok(Some(FileIdentity {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Inspects `path` via component-by-component no-follow walk (rejecting symlinks/reparse points)
+/// and returns its OS `FileIdentity` WITHOUT opening an extra Unix fd on the target file itself
+/// (so closing a probe fd can NEVER release POSIX `fcntl` advisory locks held by SQLite).
+pub fn file_identity_no_follow(path: &Path) -> CoreResult<FileIdentity> {
+    #[cfg(windows)]
+    {
+        let file = open_file_no_follow_walk(path)?;
+        file_identity_from_handle(&file).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed reading OS file identity for `{}`: {err}",
+                path.display()
+            ))
+        })
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+
+        let file_name = path.file_name().ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!("path `{}` must name a file", path.display()),
+            )
+        })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_fd = open_dir_no_follow_walk(parent, true)?;
+        let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
+            CoreError::rejected(RejectionCode::InvalidInput, "filename contains NUL byte")
+        })?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Err(CoreError::rejected(
+                    RejectionCode::NotFound,
+                    format!("file `{}` not found", path.display()),
+                ));
+            }
+            return Err(CoreError::Storage(format!(
+                "failed stating `{}` without following links: {err}",
+                path.display()
+            )));
+        }
+        let mode_type = st.st_mode & libc::S_IFMT;
+        if mode_type == libc::S_IFLNK {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!("blocked symlink at `{}`", path.display()),
+            ));
+        }
+        if mode_type != libc::S_IFREG {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!("path `{}` is not a regular file", path.display()),
+            ));
+        }
+        Ok(FileIdentity {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        })
+    }
+}
+
+/// Validates that `child_name` is strictly a single normal OS filename component (never empty,
+/// never `.` / `..`, never containing NUL, `/`, `\`, or Windows drive/ADS `:`, and decomposing to
+/// exactly one `Component::Normal` matching `child_name` verbatim).
+fn validate_single_child_filename(child_name: &std::ffi::OsStr) -> CoreResult<()> {
+    if child_name.is_empty() || child_name == "." || child_name == ".." {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "child filename must be a single non-empty normal component",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if child_name
+            .encode_wide()
+            .any(|u| u == 0 || u == b'/' as u16 || u == b'\\' as u16 || u == b':' as u16)
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "child filename contains disallowed separator, NUL, or colon",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = child_name.as_bytes();
+        if bytes.iter().any(|&b| b == 0 || b == b'/' || b == b'\\')
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "child filename contains disallowed path separator, NUL, or drive prefix",
+            ));
+        }
+    }
+    let mut comps = Path::new(child_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(seg)), None) if seg == child_name => Ok(()),
+        _ => Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "child filename must be a single normal path component",
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn inspect_child_regular_file_identity_no_follow(
+    parent_dir: &fs::File,
+    child_name: &std::ffi::OsStr,
+) -> CoreResult<Option<FileIdentity>> {
+    validate_single_child_filename(child_name)?;
+    inspect_child_regular_file_identity_no_follow_os(parent_dir, child_name)
+}
+
+#[cfg(unix)]
+fn inspect_child_regular_file_identity_no_follow(
+    parent_fd: &std::os::unix::io::OwnedFd,
+    child_name: &std::ffi::OsStr,
+) -> CoreResult<Option<FileIdentity>> {
+    validate_single_child_filename(child_name)?;
+    inspect_child_regular_file_identity_no_follow_os(parent_fd, child_name)
+}
+
+#[cfg(windows)]
+fn inspect_child_regular_file_identity_no_follow_os(
+    parent_dir: &fs::File,
+    child_name: &std::ffi::OsStr,
+) -> CoreResult<Option<FileIdentity>> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: *mut c_void,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+    #[repr(C)]
+    struct IoStatusBlock {
+        status_or_pointer: usize,
+        information: usize,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut *mut c_void,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut c_void,
+            ea_length: u32,
+        ) -> i32;
+    }
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_OPEN: u32 = 1;
+    const FILE_READ_ATTRS_SYNC: u32 = 0x0010_0080;
+    const FILE_SHARE_ALL: u32 = 0x0000_0007;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+    const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
+    const STATUS_OBJECT_PATH_NOT_FOUND: i32 = -1_073_741_766;
+
+    let mut utf16: Vec<u16> = child_name.encode_wide().collect();
+    let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "child filename exceeds NT UNICODE_STRING length",
+        )
+    })?;
+    let mut uni = UnicodeString {
+        length: byte_len,
+        maximum_length: byte_len,
+        buffer: utf16.as_mut_ptr(),
+    };
+    let mut obj_attr = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent_dir.as_raw_handle() as *mut c_void,
+        object_name: &mut uni,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let mut raw_handle: *mut c_void = std::ptr::null_mut();
+    let status = unsafe {
+        NtCreateFile(
+            &mut raw_handle,
+            FILE_READ_ATTRS_SYNC,
+            &mut obj_attr,
+            &mut iosb,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_ALL,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+    if status < 0 || raw_handle.is_null() {
+        return Err(CoreError::Storage(format!(
+            "failed probing child `{}` relative to pinned parent (NTSTATUS=0x{:08x})",
+            child_name.to_string_lossy(),
+            status as u32
+        )));
+    }
+    let child_file = fs::File::from(unsafe { OwnedHandle::from_raw_handle(raw_handle as _) });
+    let meta = child_file.metadata().map_err(|e| {
+        CoreError::Storage(format!(
+            "failed stating child `{}` relative to pinned parent: {e}",
+            child_name.to_string_lossy()
+        ))
+    })?;
+    if is_symlink_or_reparse(&meta) || !is_regular_disk_file(&child_file, &meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::Conflict,
+            format!(
+                "child entry `{}` under pinned parent is a symlink/reparse point or non-regular file",
+                child_name.to_string_lossy()
+            ),
+        ));
+    }
+    let id = file_identity_from_handle(&child_file).map_err(|e| {
+        CoreError::Storage(format!(
+            "failed reading identity of child `{}` relative to pinned parent: {e}",
+            child_name.to_string_lossy()
+        ))
+    })?;
+    Ok(Some(id))
+}
+
+#[cfg(unix)]
+fn inspect_child_regular_file_identity_no_follow_os(
+    parent_fd: &std::os::unix::io::OwnedFd,
+    child_name: &std::ffi::OsStr,
+) -> CoreResult<Option<FileIdentity>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    let c_name = CString::new(child_name.as_bytes()).map_err(|_| {
+        CoreError::rejected(RejectionCode::InvalidInput, "child filename contains NUL")
+    })?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            parent_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(CoreError::Storage(format!(
+            "failed fstatat on child `{}` relative to pinned parent: {err}",
+            child_name.to_string_lossy()
+        )));
+    }
+    let mode_type = st.st_mode & libc::S_IFMT;
+    if mode_type == libc::S_IFLNK || mode_type != libc::S_IFREG {
+        return Err(CoreError::rejected(
+            RejectionCode::Conflict,
+            format!(
+                "child entry `{}` under pinned parent is a symlink or non-regular file",
+                child_name.to_string_lossy()
+            ),
+        ));
+    }
+    Ok(Some(FileIdentity {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    }))
+}
+
+/// Pins a SQLite database file and its parent directory in the OS kernel during read-only open
+/// (on Windows, omitting `FILE_SHARE_DELETE` prevents concurrent directory/file rename or swap
+/// while SQLite opens the path; on Unix, pins the parent directory and uses `fstatat(AT_SYMLINK_NOFOLLOW)`
+/// without opening an extra DB fd so POSIX `fcntl` SQLite locks are never dropped).
+pub struct PinnedDbSource {
+    #[cfg(windows)]
+    parent_handle: fs::File,
+    #[cfg(windows)]
+    _file_handle: fs::File,
+    #[cfg(unix)]
+    parent_fd: std::os::unix::io::OwnedFd,
+    pub parent_id: FileIdentity,
+    pub file_id: FileIdentity,
+    pub file_name: std::ffi::OsString,
+}
+
+impl PinnedDbSource {
+    /// Inspects a direct child filename (e.g. `<db>-wal`, `<db>-shm`, `<db>-journal`) strictly
+    /// relative to the pinned parent directory handle/fd with zero absolute pathname resolution.
+    pub fn child_file_identity_no_follow(
+        &self,
+        child_name: &std::ffi::OsStr,
+    ) -> CoreResult<Option<FileIdentity>> {
+        #[cfg(windows)]
+        {
+            inspect_child_regular_file_identity_no_follow(&self.parent_handle, child_name)
+        }
+        #[cfg(unix)]
+        {
+            inspect_child_regular_file_identity_no_follow(&self.parent_fd, child_name)
+        }
+    }
+
+    pub fn pin(canonical_db: &Path) -> CoreResult<Self> {
+        let parent = canonical_db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_handle = open_dir_no_follow_walk(parent, false)?;
+        let file_name = canonical_db.file_name().ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "database path must name a file",
+            )
+        })?;
+
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+            #[repr(C)]
+            struct UnicodeString {
+                length: u16,
+                maximum_length: u16,
+                buffer: *mut u16,
+            }
+            #[repr(C)]
+            struct ObjectAttributes {
+                length: u32,
+                root_directory: *mut c_void,
+                object_name: *mut UnicodeString,
+                attributes: u32,
+                security_descriptor: *mut c_void,
+                security_quality_of_service: *mut c_void,
+            }
+            #[repr(C)]
+            struct IoStatusBlock {
+                status_or_pointer: usize,
+                information: usize,
+            }
+            #[link(name = "ntdll")]
+            extern "system" {
+                fn NtCreateFile(
+                    file_handle: *mut *mut c_void,
+                    desired_access: u32,
+                    object_attributes: *mut ObjectAttributes,
+                    io_status_block: *mut IoStatusBlock,
+                    allocation_size: *const i64,
+                    file_attributes: u32,
+                    share_access: u32,
+                    create_disposition: u32,
+                    create_options: u32,
+                    ea_buffer: *mut c_void,
+                    ea_length: u32,
+                ) -> i32;
+            }
+
+            const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+            const FILE_OPEN: u32 = 1;
+            const FILE_READ_ATTRS_SYNC: u32 = 0x0010_0080;
+            // Omit FILE_SHARE_DELETE so the DB file cannot be renamed/unlinked while pinned.
+            const FILE_SHARE_RW: u32 = 0x0000_0003;
+            const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+            const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+            const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+
+            let mut utf16: Vec<u16> = file_name.encode_wide().collect();
+            let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+                CoreError::rejected(RejectionCode::InvalidInput, "database filename too long")
+            })?;
+            let mut uni = UnicodeString {
+                length: byte_len,
+                maximum_length: byte_len,
+                buffer: utf16.as_mut_ptr(),
+            };
+            let mut obj_attr = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: parent_handle.as_raw_handle() as *mut c_void,
+                object_name: &mut uni,
+                attributes: OBJ_CASE_INSENSITIVE,
+                security_descriptor: std::ptr::null_mut(),
+                security_quality_of_service: std::ptr::null_mut(),
+            };
+            let mut iosb = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            let mut raw_handle: *mut c_void = std::ptr::null_mut();
+            let status = unsafe {
+                NtCreateFile(
+                    &mut raw_handle,
+                    FILE_READ_ATTRS_SYNC,
+                    &mut obj_attr,
+                    &mut iosb,
+                    std::ptr::null(),
+                    0,
+                    FILE_SHARE_RW,
+                    FILE_OPEN,
+                    FILE_NON_DIRECTORY_FILE
+                        | FILE_SYNCHRONOUS_IO_NONALERT
+                        | FILE_OPEN_REPARSE_POINT_NT,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status < 0 || raw_handle.is_null() {
+                return Err(CoreError::Storage(format!(
+                    "failed pinning source database `{}` (NTSTATUS=0x{:08x})",
+                    canonical_db.display(),
+                    status as u32
+                )));
+            }
+            let file_handle =
+                fs::File::from(unsafe { OwnedHandle::from_raw_handle(raw_handle as _) });
+            let meta = file_handle.metadata().map_err(|e| {
+                CoreError::Storage(format!("failed stating pinned database file: {e}"))
+            })?;
+            if !is_regular_disk_file(&file_handle, &meta) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "source database is not a regular non-reparse file",
+                ));
+            }
+            let parent_id = file_identity_from_handle(&parent_handle).map_err(|e| {
+                CoreError::Storage(format!("failed reading pinned DB parent identity: {e}"))
+            })?;
+            let file_id = file_identity_from_handle(&file_handle).map_err(|e| {
+                CoreError::Storage(format!("failed reading pinned DB file identity: {e}"))
+            })?;
+            Ok(Self {
+                parent_handle,
+                _file_handle: file_handle,
+                parent_id,
+                file_id,
+                file_name: file_name.to_os_string(),
+            })
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::AsRawFd;
+
+            let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "database filename contains NUL",
+                )
+            })?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(
+                    parent_handle.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(CoreError::Storage(format!(
+                    "failed stating source database `{}` without following links: {}",
+                    canonical_db.display(),
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let mode_type = st.st_mode & libc::S_IFMT;
+            if mode_type == libc::S_IFLNK || mode_type != libc::S_IFREG {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "source database is not a regular non-symlink file",
+                ));
+            }
+            let parent_id = file_identity_from_fd(parent_handle.as_raw_fd()).map_err(|e| {
+                CoreError::Storage(format!("failed reading pinned DB parent identity: {e}"))
+            })?;
+            let file_id = FileIdentity {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            };
+            Ok(Self {
+                parent_fd: parent_handle,
+                parent_id,
+                file_id,
+                file_name: file_name.to_os_string(),
+            })
+        }
+    }
+}
+
+/// Returns `true` iff two existing filesystem paths refer to the exact same underlying file or
+/// directory (same volume + file index on Windows; same device + inode on Unix), detecting hardlinks.
+pub fn same_file_identity(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let Some(id_a) = file_identity_of_path(a)? else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    };
+    let Some(id_b) = file_identity_of_path(b)? else {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    };
+    Ok(id_a == id_b)
+}
+
+/// Atomically publishes `bytes` to `dest` by walking all parent ancestors without following
+/// symlinks/reparse points to obtain a single pinned parent directory handle/fd, and performing
+/// EVERY parent-identity check, leaf inspection, temp-file creation, and atomic replacement
+/// strictly through that SAME pinned parent handle against pre-captured `protected_targets`
+/// (zero pathname re-resolution of either the destination OR the protected DB/sidecar paths).
+pub fn write_layout_export_atomic_safe(
+    dest: &Path,
+    protected_targets: &[ProtectedExportTarget],
+    bytes: &[u8],
+) -> CoreResult<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let raw_file_name = dest.file_name().ok_or_else(|| {
+        CoreError::rejected(RejectionCode::InvalidInput, "output path must name a file")
+    })?;
+    let dest_name_str = raw_file_name
+        .to_str()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "output filename must be valid non-empty UTF-8",
+            )
+        })?;
+    let effective_leaf = {
+        #[cfg(windows)]
+        {
+            dest_name_str.trim_end_matches(['.', ' '])
+        }
+        #[cfg(not(windows))]
+        {
+            dest_name_str
+        }
+    };
+    if effective_leaf.is_empty()
+        || effective_leaf == "."
+        || effective_leaf == ".."
+        || effective_leaf.contains('/')
+        || effective_leaf.contains('\\')
+        || effective_leaf.contains('\0')
+        || effective_leaf.contains(':')
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "output filename is invalid",
+        ));
+    }
+
+    let raw_parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Walk every ancestor without following symlinks/reparse points to obtain ONE pinned parent handle.
+    let pinned_parent = open_dir_no_follow_walk(raw_parent, false).map_err(|err| match err {
+        CoreError::Rejected { .. } => CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!(
+                "refusing to write layout export through symlink, reparse point, or unavailable parent `{}`: {err}",
+                raw_parent.display()
+            ),
+        ),
+        other => other,
+    })?;
+
+    #[cfg(windows)]
+    let pinned_parent_id = file_identity_from_handle(&pinned_parent).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed reading pinned parent directory identity: {err}"
+        ))
+    })?;
+    #[cfg(unix)]
+    let pinned_parent_id = {
+        use std::os::unix::io::AsRawFd;
+        file_identity_from_fd(pinned_parent.as_raw_fd()).map_err(|err| {
+            CoreError::Storage(format!(
+                "failed reading pinned parent directory identity: {err}"
+            ))
+        })?
+    };
+
+    // 1. Reserve EVERY protected target by (pinned parent handle identity + OS-native filename
+    //    equivalence) EVEN WHEN ABSENT OR AFTER ITS DIRECTORY WAS RENAMED (zero pathname re-lookup!).
+    for target in protected_targets {
+        if target.parent_id == Some(pinned_parent_id)
+            && os_filenames_equivalent(raw_file_name, &target.file_name)
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "layout output would overwrite the database or one of its SQLite sidecar files",
+            ));
+        }
+    }
+
+    // 2. If the destination already exists, open it directly relative to `pinned_parent` without
+    //    following symlinks/reparse points and WITHOUT truncating (`FILE_OPEN` / no `O_TRUNC`).
+    //    Verify it is a regular non-reparse file AND that its handle identity does not alias any
+    //    protected DB/sidecar target, then overwrite directly through that SAME verified handle
+    //    (`set_len(0)` + `write_all` + `sync_all`). This completely eliminates any check-to-replace
+    //    race window on existing destinations.
+    #[cfg(windows)]
+    let existing_verified_handle: Option<fs::File> = {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+        #[repr(C)]
+        struct ObjectAttributes {
+            length: u32,
+            root_directory: *mut c_void,
+            object_name: *mut UnicodeString,
+            attributes: u32,
+            security_descriptor: *mut c_void,
+            security_quality_of_service: *mut c_void,
+        }
+        #[repr(C)]
+        struct IoStatusBlock {
+            status_or_pointer: usize,
+            information: usize,
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtCreateFile(
+                file_handle: *mut *mut c_void,
+                desired_access: u32,
+                object_attributes: *mut ObjectAttributes,
+                io_status_block: *mut IoStatusBlock,
+                allocation_size: *const i64,
+                file_attributes: u32,
+                share_access: u32,
+                create_disposition: u32,
+                create_options: u32,
+                ea_buffer: *mut c_void,
+                ea_length: u32,
+            ) -> i32;
+        }
+
+        const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+        const FILE_OPEN: u32 = 1;
+        // FILE_WRITE_DATA (0x2) | FILE_APPEND_DATA (0x4) | FILE_READ_ATTRIBUTES (0x80)
+        // | FILE_WRITE_ATTRIBUTES (0x100) | SYNCHRONIZE (0x100000)
+        const EXISTING_WRITE_ACCESS: u32 = 0x0010_0186;
+        // Omit FILE_SHARE_DELETE so the destination cannot be unlinked/renamed while verified,
+        // while keeping FILE_SHARE_READ | FILE_SHARE_WRITE so an open hardlinked DB still opens
+        // for identity verification (without modifying any bytes) and trips the alias check cleanly.
+        const FILE_SHARE_RW: u32 = 0x0000_0003;
+        const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+        const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+        const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -1_073_741_772;
+        const STATUS_FILE_IS_A_DIRECTORY: i32 = -1_073_741_638;
+
+        let mut utf16: Vec<u16> = std::ffi::OsStr::new(effective_leaf).encode_wide().collect();
+        let byte_len = u16::try_from(utf16.len().saturating_mul(2)).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "output filename exceeds NT UNICODE_STRING length",
+            )
+        })?;
+        let mut uni = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: utf16.as_mut_ptr(),
+        };
+        let mut obj_attr = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: pinned_parent.as_raw_handle() as *mut c_void,
+            object_name: &mut uni,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let mut raw_handle: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            NtCreateFile(
+                &mut raw_handle,
+                EXISTING_WRITE_ACCESS,
+                &mut obj_attr,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                FILE_SHARE_RW,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == STATUS_OBJECT_NAME_NOT_FOUND {
+            None
+        } else if status == STATUS_FILE_IS_A_DIRECTORY {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "output destination exists and is not a regular file",
+            ));
+        } else if status < 0 || raw_handle.is_null() {
+            return Err(CoreError::Storage(format!(
+                "failed inspecting output destination `{effective_leaf}` via pinned parent (NTSTATUS=0x{:08x})",
+                status as u32
+            )));
+        } else {
+            let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle as _) };
+            let leaf_file = fs::File::from(owned);
+            let meta = leaf_file.metadata().map_err(|err| {
+                CoreError::Storage(format!("failed stating existing output destination: {err}"))
+            })?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "refusing to overwrite symlink or reparse point destination",
+                ));
+            }
+            if !is_regular_disk_file(&leaf_file, &meta) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "output destination exists and is not a regular file",
+                ));
+            }
+            let (leaf_id, link_count) = file_identity_and_link_count_from_file(&leaf_file)
+                .map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed reading existing output destination identity: {err}"
+                    ))
+                })?;
+            for target in protected_targets {
+                if target.file_id == Some(leaf_id) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "layout output aliases the database or one of its SQLite sidecar files",
+                    ));
+                }
+            }
+            if link_count != 1 {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    format!(
+                        "refusing to overwrite unlinked or multiply hard-linked destination file (link count {link_count})"
+                    ),
+                ));
+            }
+            Some(leaf_file)
+        }
+    };
+
+    #[cfg(unix)]
+    let existing_verified_handle: Option<fs::File> = {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let c_dest = CString::new(effective_leaf.as_bytes()).map_err(|_| {
+            CoreError::rejected(RejectionCode::InvalidInput, "invalid output filename")
+        })?;
+        // Open WITHOUT `O_CREAT` and WITHOUT `O_TRUNC` so no bytes are modified until AFTER
+        // file type, symlink, protected-target identity, and link-count checks pass on this exact fd.
+        let fd = unsafe {
+            libc::openat(
+                pinned_parent.as_raw_fd(),
+                c_dest.as_ptr(),
+                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                None
+            } else if raw == Some(libc::ELOOP) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "refusing to overwrite symlink or reparse point destination",
+                ));
+            } else if raw == Some(libc::EISDIR) || raw == Some(libc::ENXIO) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "output destination exists and is not a regular file",
+                ));
+            } else {
+                return Err(CoreError::Storage(format!(
+                    "failed inspecting output destination `{effective_leaf}` via pinned parent: {err}"
+                )));
+            }
+        } else {
+            let leaf_file = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+            let meta = leaf_file.metadata().map_err(|err| {
+                CoreError::Storage(format!("failed stating existing output destination: {err}"))
+            })?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "refusing to overwrite symlink or reparse point destination",
+                ));
+            }
+            if !is_regular_disk_file(&leaf_file, &meta) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "output destination exists and is not a regular file",
+                ));
+            }
+            let (leaf_id, link_count) = file_identity_and_link_count_from_file(&leaf_file)
+                .map_err(|err| {
+                    CoreError::Storage(format!(
+                        "failed reading existing output destination identity: {err}"
+                    ))
+                })?;
+            for target in protected_targets {
+                if target.file_id == Some(leaf_id) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "layout output aliases the database or one of its SQLite sidecar files",
+                    ));
+                }
+            }
+            if link_count != 1 {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    format!(
+                        "refusing to overwrite unlinked or multiply hard-linked destination file (link count {link_count})"
+                    ),
+                ));
+            }
+            Some(leaf_file)
+        }
+    };
+
+    if let Some(verified_file) = existing_verified_handle {
+        struct LockedFileGuard(fs::File);
+        impl Drop for LockedFileGuard {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
+
+        // Serialize concurrent exports targeting the same existing file (`LockFileEx` exclusive on
+        // Windows; `flock(LOCK_EX)` on Unix), re-check link count == 1 under the lock, AND verify
+        // the current directory entry under `pinned_parent` still resolves to this exact handle
+        // before truncating (prevents clobbering a hard-linked WAL OR writing a detached inode).
+        // When the test-only contention hook is installed, probe `try_lock()` first so the test
+        // observes real OS lock contention (`WouldBlock`) strictly AFTER pre-lock checks pass.
+        if let Some(hook) = BEFORE_EXISTING_EXPORT_LOCK_HOOK.with(|slot| slot.borrow_mut().take()) {
+            match verified_file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    hook();
+                    verified_file.lock().map_err(|err| {
+                        CoreError::Storage(format!(
+                            "failed acquiring exclusive lock on output destination `{effective_leaf}`: {err}"
+                        ))
+                    })?;
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(CoreError::Storage(format!(
+                        "failed probing exclusive lock on output destination `{effective_leaf}`: {err}"
+                    )));
+                }
+            }
+        } else {
+            verified_file.lock().map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed acquiring exclusive lock on output destination `{effective_leaf}`: {err}"
+                ))
+            })?;
+        }
+        let mut locked = LockedFileGuard(verified_file);
+        let (locked_id, locked_links) =
+            file_identity_and_link_count_from_file(&locked.0).map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed re-verifying locked output destination identity: {err}"
+                ))
+            })?;
+        for target in protected_targets {
+            if target.file_id == Some(locked_id) {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "layout output aliases the database or one of its SQLite sidecar files",
+                ));
+            }
+        }
+        if locked_links != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                format!(
+                    "refusing to overwrite unlinked or multiply hard-linked destination file after acquiring exclusive lock (link count {locked_links})"
+                ),
+            ));
+        }
+        let current_entry_id = inspect_child_regular_file_identity_no_follow(
+            &pinned_parent,
+            std::ffi::OsStr::new(effective_leaf),
+        )?;
+        if current_entry_id != Some(locked_id) {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                format!(
+                    "output destination `{effective_leaf}` changed or was unlinked while waiting for exclusive lock"
+                ),
+            ));
+        }
+
+        locked
+            .0
+            .set_len(0)
+            .and_then(|()| locked.0.write_all(bytes))
+            .and_then(|()| locked.0.sync_all())
+            .map_err(|err| {
+                CoreError::Storage(format!(
+                    "failed writing verified existing output destination `{effective_leaf}`: {err}"
+                ))
+            })?;
+        drop(locked);
+        drop(pinned_parent);
+        return Ok(());
+    }
+
+    // 3. Destination was observed absent: create short unique sibling temp file independent of
+    //    destination basename (never overflows 255-byte NAME_MAX even on 255-char destination
+    //    filenames), sync, and commit strictly with NO-REPLACE through `pinned_parent` so any
+    //    concurrently appearing file or DB at `effective_leaf` fails closed with `Conflict`.
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".acr-exp-{}-{:08x}-{seq}.tmp",
+        std::process::id(),
+        (nanos & 0xffff_ffff) as u32
+    );
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+        #[repr(C)]
+        struct ObjectAttributes {
+            length: u32,
+            root_directory: *mut c_void,
+            object_name: *mut UnicodeString,
+            attributes: u32,
+            security_descriptor: *mut c_void,
+            security_quality_of_service: *mut c_void,
+        }
+        #[repr(C)]
+        struct IoStatusBlock {
+            status_or_pointer: usize,
+            information: usize,
+        }
+        #[repr(C)]
+        struct FileRenameInfoPrefix {
+            replace_if_exists: u8,
+            root_directory: *mut c_void,
+            file_name_length: u32,
+            first_wchar: u16,
+        }
+        #[repr(C)]
+        struct FileDispositionInfo {
+            delete_file: u8,
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn NtCreateFile(
+                file_handle: *mut *mut c_void,
+                desired_access: u32,
+                object_attributes: *mut ObjectAttributes,
+                io_status_block: *mut IoStatusBlock,
+                allocation_size: *const i64,
+                file_attributes: u32,
+                share_access: u32,
+                create_disposition: u32,
+                create_options: u32,
+                ea_buffer: *mut c_void,
+                ea_length: u32,
+            ) -> i32;
+            fn NtSetInformationFile(
+                file_handle: *mut c_void,
+                io_status_block: *mut IoStatusBlock,
+                file_information: *const c_void,
+                length: u32,
+                file_information_class: u32,
+            ) -> i32;
+        }
+
+        const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+        const FILE_CREATE: u32 = 2;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+        // FILE_WRITE_DATA (0x2) | FILE_APPEND_DATA (0x4) | FILE_READ_ATTRIBUTES (0x80)
+        // | FILE_WRITE_ATTRIBUTES (0x100) | DELETE (0x10000) | SYNCHRONIZE (0x100000)
+        const TEMP_DESIRED_ACCESS: u32 = 0x0011_0186;
+        const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+        const FILE_OPEN_REPARSE_POINT_NT: u32 = 0x0020_0000;
+        const FILE_RENAME_INFORMATION: u32 = 10;
+        const FILE_DISPOSITION_INFORMATION: u32 = 13;
+
+        let mark_delete_on_close = |handle: &fs::File| {
+            let mut iosb = IoStatusBlock {
+                status_or_pointer: 0,
+                information: 0,
+            };
+            let disp = FileDispositionInfo { delete_file: 1 };
+            unsafe {
+                let _ = NtSetInformationFile(
+                    handle.as_raw_handle() as *mut c_void,
+                    &mut iosb,
+                    (&disp as *const FileDispositionInfo).cast::<c_void>(),
+                    std::mem::size_of::<FileDispositionInfo>() as u32,
+                    FILE_DISPOSITION_INFORMATION,
+                );
+            }
+        };
+
+        let mut tmp_utf16: Vec<u16> = std::ffi::OsStr::new(&tmp_name).encode_wide().collect();
+        let tmp_byte_len = u16::try_from(tmp_utf16.len().saturating_mul(2)).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "temp filename exceeds NT UNICODE_STRING length",
+            )
+        })?;
+        let mut uni = UnicodeString {
+            length: tmp_byte_len,
+            maximum_length: tmp_byte_len,
+            buffer: tmp_utf16.as_mut_ptr(),
+        };
+        let mut obj_attr = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: pinned_parent.as_raw_handle() as *mut c_void,
+            object_name: &mut uni,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let mut raw_tmp: *mut c_void = std::ptr::null_mut();
+        let create_status = unsafe {
+            NtCreateFile(
+                &mut raw_tmp,
+                TEMP_DESIRED_ACCESS,
+                &mut obj_attr,
+                &mut iosb,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT_NT,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if create_status < 0 || raw_tmp.is_null() {
+            return Err(CoreError::Storage(format!(
+                "failed creating atomic temp file via pinned parent (NTSTATUS=0x{:08x})",
+                create_status as u32
+            )));
+        }
+        let owned_tmp = unsafe { OwnedHandle::from_raw_handle(raw_tmp as _) };
+        let mut tmp_file = fs::File::from(owned_tmp);
+        if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+            mark_delete_on_close(&tmp_file);
+            return Err(CoreError::Storage(format!(
+                "failed writing atomic temp file: {e}"
+            )));
+        }
+
+        let leaf_utf16: Vec<u16> = std::ffi::OsStr::new(effective_leaf).encode_wide().collect();
+        let file_name_bytes = leaf_utf16.len().saturating_mul(2);
+        let file_name_bytes_u32 = u32::try_from(file_name_bytes).map_err(|_| {
+            mark_delete_on_close(&tmp_file);
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "output filename exceeds FILE_RENAME_INFORMATION length",
+            )
+        })?;
+        const STATUS_OBJECT_NAME_COLLISION: i32 = -1_073_741_771; // 0xC0000035
+
+        let name_offset = std::mem::offset_of!(FileRenameInfoPrefix, first_wchar);
+        let info_len =
+            (name_offset + file_name_bytes).max(std::mem::size_of::<FileRenameInfoPrefix>());
+        let word_size = std::mem::size_of::<usize>();
+        let mut aligned_buf = vec![0usize; info_len.div_ceil(word_size)];
+        let buf_ptr = aligned_buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let prefix = buf_ptr.cast::<FileRenameInfoPrefix>();
+            // Strict no-replace (`ReplaceIfExists = FALSE`) so a concurrently appearing DB/file
+            // can NEVER be clobbered!
+            (*prefix).replace_if_exists = 0;
+            (*prefix).root_directory = pinned_parent.as_raw_handle() as *mut c_void;
+            (*prefix).file_name_length = file_name_bytes_u32;
+            std::ptr::copy_nonoverlapping(
+                leaf_utf16.as_ptr().cast::<u8>(),
+                buf_ptr.add(name_offset),
+                file_name_bytes,
+            );
+        }
+        let mut rename_iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let rename_status = unsafe {
+            NtSetInformationFile(
+                tmp_file.as_raw_handle() as *mut c_void,
+                &mut rename_iosb,
+                buf_ptr.cast::<c_void>(),
+                info_len as u32,
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        if rename_status < 0 {
+            mark_delete_on_close(&tmp_file);
+            drop(tmp_file);
+            drop(pinned_parent);
+            if rename_status == STATUS_OBJECT_NAME_COLLISION {
+                return Err(CoreError::rejected(
+                    RejectionCode::Conflict,
+                    format!(
+                        "output destination `{effective_leaf}` appeared concurrently during export"
+                    ),
+                ));
+            }
+            return Err(CoreError::Storage(format!(
+                "NtSetInformationFile(FileRenameInformation) failed committing `{effective_leaf}` (NTSTATUS=0x{:08x})",
+                rename_status as u32
+            )));
+        }
+        drop(tmp_file);
+        drop(pinned_parent);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let c_staging = CString::new(tmp_name.as_bytes()).map_err(|_| {
+            CoreError::rejected(RejectionCode::InvalidInput, "invalid staging dir name")
+        })?;
+        let c_payload = c"payload";
+        let c_dest = CString::new(effective_leaf.as_bytes()).map_err(|_| {
+            CoreError::rejected(RejectionCode::InvalidInput, "invalid output filename")
+        })?;
+
+        // Stage inside a private 0700 pinned subdirectory of `pinned_parent`, keep `tmp_file` open
+        // across inode verification and atomic no-replace `linkat`, then unlink & rmdir cleanly so
+        // no sibling swap can substitute the staged file between write and publication.
+        let mk_rc = unsafe { libc::mkdirat(pinned_parent.as_raw_fd(), c_staging.as_ptr(), 0o700) };
+        if mk_rc != 0 {
+            return Err(CoreError::Storage(format!(
+                "mkdirat private staging dir failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let stage_dir_raw = unsafe {
+            libc::openat(
+                pinned_parent.as_raw_fd(),
+                c_staging.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let unlink_checked = |dir_fd: std::os::unix::io::RawFd,
+                              name: *const libc::c_char,
+                              flags: libc::c_int,
+                              label: &str|
+         -> Result<(), String> {
+            let rc = unsafe { libc::unlinkat(dir_fd, name, flags) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("failed cleaning up {label} after export: {err}"));
+                }
+            }
+            Ok(())
+        };
+
+        let cleanup_unix_staging = |parent_fd: std::os::unix::io::RawFd,
+                                    staging_dir_fd: Option<OwnedFd>,
+                                    unlink_payload: bool|
+         -> Vec<String> {
+            let mut errs = Vec::new();
+            if let Some(dir_fd) = staging_dir_fd {
+                if unlink_payload {
+                    if let Err(msg) =
+                        unlink_checked(dir_fd.as_raw_fd(), c_payload.as_ptr(), 0, "staged payload")
+                    {
+                        errs.push(msg);
+                    }
+                }
+                drop(dir_fd);
+            }
+            if let Err(msg) = unlink_checked(
+                parent_fd,
+                c_staging.as_ptr(),
+                libc::AT_REMOVEDIR,
+                "staging dir",
+            ) {
+                errs.push(msg);
+            }
+            errs
+        };
+
+        let attach_cleanup_errors = |primary: CoreError, cleanup_errs: Vec<String>| -> CoreError {
+            if cleanup_errs.is_empty() {
+                return primary;
+            }
+            let suffix = format!(" (cleanup failed: {})", cleanup_errs.join("; "));
+            match primary {
+                CoreError::Rejected { code, message } => CoreError::Rejected {
+                    code,
+                    message: format!("{message}{suffix}"),
+                },
+                CoreError::Storage(message) => CoreError::Storage(format!("{message}{suffix}")),
+                other => CoreError::Storage(format!("{other}{suffix}")),
+            }
+        };
+
+        if stage_dir_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            let cleanup_errs = cleanup_unix_staging(pinned_parent.as_raw_fd(), None, false);
+            return Err(attach_cleanup_errors(
+                CoreError::Storage(format!("openat private staging dir failed: {err}")),
+                cleanup_errs,
+            ));
+        }
+        let staging_dir_fd = unsafe { OwnedFd::from_raw_fd(stage_dir_raw) };
+
+        // Verify ownership (`st_uid == geteuid()`) and strict owner-only privacy (`0700`, zero
+        // group/other bits) on the opened staging fd BEFORE creating `"payload"`, failing closed
+        // if a concurrent actor substituted a non-private directory between `mkdirat` and `openat`.
+        let mut st_stage: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(staging_dir_fd.as_raw_fd(), &mut st_stage) } != 0 {
+            let err = std::io::Error::last_os_error();
+            let cleanup_errs =
+                cleanup_unix_staging(pinned_parent.as_raw_fd(), Some(staging_dir_fd), false);
+            return Err(attach_cleanup_errors(
+                CoreError::Storage(format!("fstat private staging dir failed: {err}")),
+                cleanup_errs,
+            ));
+        }
+        let is_dir = (st_stage.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let owned_by_euid = st_stage.st_uid == unsafe { libc::geteuid() };
+        let stage_is_private_owned_dir = is_dir && owned_by_euid && (st_stage.st_mode & 0o077) == 0;
+        if !stage_is_private_owned_dir {
+            let primary = CoreError::rejected(
+                RejectionCode::Conflict,
+                "refusing substituted or non-private staging directory during export",
+            );
+            if is_dir && owned_by_euid {
+                let cleanup_errs =
+                    cleanup_unix_staging(pinned_parent.as_raw_fd(), Some(staging_dir_fd), false);
+                return Err(attach_cleanup_errors(primary, cleanup_errs));
+            }
+            drop(staging_dir_fd);
+            return Err(primary);
+        }
+
+        let tmp_fd = unsafe {
+            libc::openat(
+                staging_dir_fd.as_raw_fd(),
+                c_payload.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if tmp_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            let cleanup_errs =
+                cleanup_unix_staging(pinned_parent.as_raw_fd(), Some(staging_dir_fd), false);
+            return Err(attach_cleanup_errors(
+                CoreError::Storage(format!("openat staged payload failed: {err}")),
+                cleanup_errs,
+            ));
+        }
+        let mut tmp_file = fs::File::from(unsafe { OwnedFd::from_raw_fd(tmp_fd) });
+        if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let cleanup_errs =
+                cleanup_unix_staging(pinned_parent.as_raw_fd(), Some(staging_dir_fd), true);
+            return Err(attach_cleanup_errors(
+                CoreError::Storage(format!("failed writing atomic staged payload: {e}")),
+                cleanup_errs,
+            ));
+        }
+
+        // Verify the open `tmp_file` fd still matches the `payload` entry inside `staging_dir_fd`
+        // right before publishing with atomic no-replace `linkat` (keeping `tmp_file` open!).
+        let fd_id = match file_identity_from_raw_fd(tmp_file.as_raw_fd()) {
+            Ok(id) => id,
+            Err(err) => {
+                drop(tmp_file);
+                let cleanup_errs =
+                    cleanup_unix_staging(pinned_parent.as_raw_fd(), Some(staging_dir_fd), true);
+                return Err(attach_cleanup_errors(
+                    CoreError::Storage(format!("failed stating open staged payload fd: {err}")),
+                    cleanup_errs,
+                ));
+            }
+        };
+        let mut st_entry: libc::stat = unsafe { std::mem::zeroed() };
+        let stat_rc = unsafe {
+            libc::fstatat(
+                staging_dir_fd.as_raw_fd(),
+                c_payload.as_ptr(),
+                &mut st_entry,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        let staged_matches = stat_rc == 0
+            && (st_entry.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && FileIdentity {
+                dev: st_entry.st_dev as u64,
+                ino: st_entry.st_ino as u64,
+            } == fd_id;
+        if !staged_matches {
+            drop(tmp_file);
+            let cleanup_errs =
+                cleanup_unix_staging(pinned_parent.as_raw_fd(), Some(staging_dir_fd), true);
+            return Err(attach_cleanup_errors(
+                CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "staged export payload changed concurrently before publication",
+                ),
+                cleanup_errs,
+            ));
+        }
+
+        let link_rc = unsafe {
+            libc::linkat(
+                staging_dir_fd.as_raw_fd(),
+                c_payload.as_ptr(),
+                pinned_parent.as_raw_fd(),
+                c_dest.as_ptr(),
+                0,
+            )
+        };
+        let link_err = if link_rc != 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        drop(tmp_file);
+        let cleanup_errs =
+            cleanup_unix_staging(pinned_parent.as_raw_fd(), Some(staging_dir_fd), true);
+        if let Some(err) = link_err {
+            let primary = if err.kind() == std::io::ErrorKind::AlreadyExists {
+                CoreError::rejected(
+                    RejectionCode::Conflict,
+                    format!(
+                        "output destination `{effective_leaf}` appeared concurrently during export"
+                    ),
+                )
+            } else {
+                CoreError::Storage(format!(
+                    "linkat failed publishing `{effective_leaf}`: {err}"
+                ))
+            };
+            return Err(attach_cleanup_errors(primary, cleanup_errs));
+        }
+        if !cleanup_errs.is_empty() {
+            return Err(CoreError::Storage(format!(
+                "export published but staging cleanup failed: {}",
+                cleanup_errs.join("; ")
+            )));
+        }
+        drop(pinned_parent);
+    }
+
+    Ok(())
+}
+
+thread_local! {
+    static BEFORE_EXISTING_EXPORT_LOCK_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[doc(hidden)]
+pub fn set_before_existing_export_lock_hook_for_test(hook: impl FnOnce() + 'static) {
+    BEFORE_EXISTING_EXPORT_LOCK_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}

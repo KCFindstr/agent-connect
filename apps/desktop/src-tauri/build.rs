@@ -27,6 +27,7 @@ fn main() {
             "set_companion_passphrase",
             "create_pairing_challenge",
             "interrupt_turn",
+            "list_activity",
             "open_preview_webview",
             "close_preview_webview",
         ]),

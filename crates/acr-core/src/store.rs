@@ -26,7 +26,7 @@ use crate::whiteboard::{
 };
 
 /// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3, P0-02).
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// Embedded initial SQLite WAL migration DDL (v1).
 pub const MIGRATION_0001_INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
@@ -49,6 +49,8 @@ pub const MIGRATION_0004_COORD_DELETE_AND_COUNTERS_SQL: &str =
 /// Embedded v5 migration adding `rug_pod` Project Carpet station kind & optional per-project budget caps.
 pub const MIGRATION_0005_PROJECT_CARPETS_AND_BUDGETS_SQL: &str =
     include_str!("../migrations/0005_project_carpets_and_budgets.sql");
+
+const MIGRATION_0006_ACTIVITY_LOG_SQL: &str = include_str!("../migrations/0006_activity_log.sql");
 
 /// Migration descriptor for WAL-aware pre-migration backup + sequential upgrades.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,11 @@ pub const MIGRATIONS: &[SchemaMigration] = &[
         version: 5,
         name: "0005_project_carpets_and_budgets",
         sql: MIGRATION_0005_PROJECT_CARPETS_AND_BUDGETS_SQL,
+    },
+    SchemaMigration {
+        version: 6,
+        name: "0006_activity_log",
+        sql: MIGRATION_0006_ACTIVITY_LOG_SQL,
     },
 ];
 

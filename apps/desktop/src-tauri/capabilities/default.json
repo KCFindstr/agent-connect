@@ -32,6 +32,7 @@
     "allow-set-companion-passphrase",
     "allow-create-pairing-challenge",
     "allow-interrupt-turn",
+    "allow-list-activity",
     "allow-open-preview-webview",
     "allow-close-preview-webview"
   ]

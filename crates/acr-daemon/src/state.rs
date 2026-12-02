@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use acr_core::activity::{ActivityEntry, ActivityKind};
 use acr_core::command_registry::{builtin_guild_commands, complete_entries_utf16, PtyLeaseManager};
 use acr_core::commands::{
     CommandCatalog, CommandExecClass, CommandInvokeRequest, CommandInvokeResponse,
@@ -21,7 +22,7 @@ use acr_core::policy::{
     OperationAdmissionRequest, Principal,
 };
 use acr_core::runtime::{ApprovalDeliveryState, SeatRuntimeSnapshot};
-use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
+use acr_core::settings::{BuildEditRequest, BuildUndoEntry, CampusLayoutExport, GuildSettings};
 use acr_core::sqlite::SqliteStore;
 use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot};
 use acr_core::whiteboard::{
@@ -33,6 +34,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use uuid::Uuid;
 
+use crate::activity::record_and_broadcast_activity;
 use crate::auth::DefaultCompanionAuthService;
 use crate::companion::DeviceWsRegistry;
 use crate::config::{DaemonConfig, DaemonConfigSummary};
@@ -239,7 +241,7 @@ impl DaemonHandle {
         let router = LocalIpcRouter {
             auth: self.ipc_auth.clone(),
             tools: self.tools.clone(),
-            store: self.store.clone(),
+            daemon: self.clone(),
         };
         spawn_local_ipc_listener(
             self.config.ipc_endpoint.clone(),
@@ -305,7 +307,7 @@ impl DaemonHandle {
     }
 
     /// Unified durable, per-principal idempotent operation admission behind Desktop & Companion.
-    /// SQLite IS the sole authoritative dispatch queue — no duplicated undrained in-memory queue (P0-01).
+    /// SQLite IS the sole authoritative dispatch queue - no duplicated undrained in-memory queue (P0-01).
     /// Also enforces command-registry policy if `RegistryCommand` enters via direct admission (P1-04).
     pub async fn admit_operation(
         &self,
@@ -438,6 +440,59 @@ impl DaemonHandle {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
         }
         Ok(snap)
+    }
+
+    pub async fn list_activity(
+        &self,
+        principal: &Principal,
+        limit: Option<u32>,
+        project_id: Option<&str>,
+    ) -> CoreResult<Vec<ActivityEntry>> {
+        self.list_activity_paginated(principal, limit, None, project_id)
+            .await
+    }
+
+    pub async fn list_activity_paginated(
+        &self,
+        principal: &Principal,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        project_id: Option<&str>,
+    ) -> CoreResult<Vec<ActivityEntry>> {
+        let (projects, seats) = extract_resource_scopes(principal);
+        if let Some(pid) = project_id {
+            if let Some(ref allowed_projects) = projects {
+                if !allowed_projects.iter().any(|p| p == pid) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!("Companion device grant does not include project `{pid}`"),
+                    ));
+                }
+            }
+            if let Some(ref allowed_seats) = seats {
+                let all_seats = self.store.list_seats().await?;
+                let owns_allowed_seat = all_seats.iter().any(|s| {
+                    s.project_id == pid && allowed_seats.iter().any(|id| id == &s.seat_id)
+                });
+                if !owns_allowed_seat {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!(
+                            "seat-scoped Companion device grant does not cover project `{pid}`"
+                        ),
+                    ));
+                }
+            }
+        }
+        self.store
+            .list_activity_scoped_with_offset(
+                limit.unwrap_or(50),
+                offset.unwrap_or(0),
+                project_id,
+                projects.as_deref(),
+                seats.as_deref(),
+            )
+            .await
     }
 
     /// Resource-scoped Companion snapshot respecting `project:<id>` / `seat:<id>` device scopes (P0-07).
@@ -657,9 +712,9 @@ impl DaemonHandle {
         let settings = self.store.load_guild_settings().await?;
         let policy = settings.remote_approval_policy;
         let require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
-        let resolved = self
+        let (resolved, newly_decided) = self
             .store
-            .decide_pending_approval_with_session_and_step_up(
+            .decide_pending_approval_with_status(
                 principal,
                 &request,
                 policy,
@@ -667,6 +722,18 @@ impl DaemonHandle {
                 browser_session_id,
             )
             .await?;
+        if newly_decided {
+            record_and_broadcast_activity(
+                &self.store,
+                &self.events_tx,
+                ActivityKind::ApprovalResolved,
+                None,
+                Some(&resolved.seat_id),
+                "Approval decision recorded",
+                Some(resolved.approval_id.clone()),
+            )
+            .await;
+        }
         // Attempt single-flight fenced handoff to live DriverSession; ONLY marks
         // `dispatched_to_driver` and emits `ApprovalResolved` after `send_fenced` succeeds (P0-04).
         let delivered = self
@@ -931,7 +998,59 @@ impl DaemonHandle {
         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
             project_id: project_id.clone(),
         });
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::WhiteboardUpdated,
+            Some(project_id),
+            None,
+            "Whiteboard message posted",
+            None,
+        )
+        .await;
         Ok(post)
+    }
+
+    pub async fn create_whiteboard_task(
+        &self,
+        project_id: &ProjectId,
+        title: &str,
+        description_md: &str,
+    ) -> CoreResult<WhiteboardTask> {
+        self.create_whiteboard_task_authorized(
+            &Principal::Desktop,
+            project_id,
+            title,
+            description_md,
+        )
+        .await
+    }
+
+    pub async fn create_whiteboard_task_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        title: &str,
+        description_md: &str,
+    ) -> CoreResult<WhiteboardTask> {
+        let task = self
+            .store
+            .create_whiteboard_task_authorized(principal, project_id, title, description_md)
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+            project_id: project_id.clone(),
+        });
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::WhiteboardUpdated,
+            Some(project_id),
+            None,
+            "Created whiteboard task",
+            None,
+        )
+        .await;
+        Ok(task)
     }
 
     pub async fn transition_whiteboard_task(
@@ -956,6 +1075,17 @@ impl DaemonHandle {
         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
             project_id: task.project_id.clone(),
         });
+        let status_label = enum_label(&task.status);
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::WhiteboardUpdated,
+            Some(&task.project_id),
+            claim_seat_id.map(String::as_str),
+            "Whiteboard task updated",
+            Some(format!("Updated whiteboard task status: {status_label}")),
+        )
+        .await;
         Ok(task)
     }
 
@@ -1008,6 +1138,17 @@ impl DaemonHandle {
         let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
             ledger: "rewards".to_string(),
         });
+        let snack_label = enum_label(&event.snack_type);
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::RewardGranted,
+            Some(&seat.project_id),
+            Some(&event.seat_id),
+            "Reward granted",
+            Some(format!("Granted reward: {snack_label} (+{})", event.amount)),
+        )
+        .await;
         Ok(event)
     }
 
@@ -1022,13 +1163,23 @@ impl DaemonHandle {
 
     pub async fn apply_build_edit(&self, edit: BuildEditRequest) -> CoreResult<BuildUndoEntry> {
         let _guard = self.undo_stack.lock().await;
+        let activity_summary = summarize_build_edit_safe(&edit);
         // Edit + durable `build_undo_log` insert commit atomically in ONE SQLite tx (P1-18).
         let entry = self.store.apply_build_edit(edit).await?;
-        drop(_guard);
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "build_edit_applied".to_string(),
         });
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::BuildEdited,
+            None,
+            None,
+            "Build edit applied",
+            Some(activity_summary),
+        )
+        .await;
         Ok(entry)
     }
 
@@ -1036,13 +1187,50 @@ impl DaemonHandle {
         let _guard = self.undo_stack.lock().await;
         // Inverse edit + `build_undo_log` consumption commit atomically in ONE SQLite tx (P1-18).
         let entry = self.store.undo_last_build_edit().await?;
-        drop(_guard);
-        if entry.is_some() {
+        if let Some(ref entry) = entry {
             let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
                 daemon_epoch: self.daemon_epoch(),
                 reason: "build_edit_undone".to_string(),
             });
+            let undo_summary = summarize_build_undo_safe(&entry.inverse);
+            record_and_broadcast_activity(
+                &self.store,
+                &self.events_tx,
+                ActivityKind::BuildEdited,
+                None,
+                None,
+                "Build edit undone",
+                Some(undo_summary),
+            )
+            .await;
         }
+        Ok(entry)
+    }
+
+    pub async fn undo_build_edit(&self) -> CoreResult<Option<BuildUndoEntry>> {
+        self.undo_last_build_edit().await
+    }
+
+    pub async fn import_campus_layout(
+        &self,
+        layout: &CampusLayoutExport,
+    ) -> CoreResult<BuildUndoEntry> {
+        let _guard = self.undo_stack.lock().await;
+        let entry = self.store.import_campus_layout(layout).await?;
+        let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+            daemon_epoch: self.daemon_epoch(),
+            reason: "layout_imported".to_string(),
+        });
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::BuildEdited,
+            None,
+            None,
+            "Campus layout imported",
+            None,
+        )
+        .await;
         Ok(entry)
     }
 
@@ -1175,6 +1363,47 @@ impl DaemonHandle {
         self.store.close().await;
         let _ = self.shutdown_done_tx.send(true);
         Ok(())
+    }
+}
+
+fn enum_label<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn summarize_build_edit_safe(edit: &BuildEditRequest) -> String {
+    match edit {
+        BuildEditRequest::Batch { edits, .. } => {
+            format!("Applied batch layout update ({} edits)", edits.len())
+        }
+        BuildEditRequest::PlaceObject { object } => {
+            format!("Placed {} object", enum_label(&object.kind))
+        }
+        BuildEditRequest::MoveObject { .. } => "Moved campus object".to_string(),
+        BuildEditRequest::RemoveObject { .. } => "Removed campus object".to_string(),
+        BuildEditRequest::SetTile { tile } => {
+            format!("Painted floor tile ({}, {})", tile.gx, tile.gz)
+        }
+        BuildEditRequest::RemoveTile { gx, gz } => {
+            format!("Removed floor tile ({gx}, {gz})")
+        }
+        BuildEditRequest::RestoreOrphanedProject { .. } => {
+            "Restored orphaned project anchor".to_string()
+        }
+        BuildEditRequest::UnassignDeskProject { .. } => {
+            "Unassigned desk project anchor".to_string()
+        }
+    }
+}
+
+fn summarize_build_undo_safe(inverse: &BuildEditRequest) -> String {
+    match inverse {
+        BuildEditRequest::Batch { edits, .. } => {
+            format!("Reverted batch layout update ({} edits)", edits.len())
+        }
+        _ => "Reverted campus build edit".to_string(),
     }
 }
 

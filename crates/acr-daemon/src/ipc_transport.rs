@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::RedactedSecret;
-use acr_core::sqlite::SqliteStore;
+use acr_core::settings::CampusLayoutExport;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
@@ -13,16 +13,18 @@ use tokio::sync::broadcast;
 use crate::config::IpcEndpoint;
 use crate::ipc::{
     AuthenticatedPeer, LocalIpcAuthStore, LocalIpcHandshake, LocalIpcHandshakeWire,
-    LocalUserMessage, SeatMcpMessage, IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES,
+    LocalUserMessage, SeatMcpMessage, IPC_PROTOCOL_VERSION, LAYOUT_EXPORT_QUERY,
+    LAYOUT_IMPORT_QUERY, MAX_IPC_FRAME_BYTES,
 };
 use crate::mcp_tools::WorldToolHandler;
+use crate::state::DaemonHandle;
 
 /// Shared services available to authenticated local IPC connections.
 #[derive(Clone)]
 pub struct LocalIpcRouter {
     pub auth: Arc<LocalIpcAuthStore>,
     pub tools: Arc<WorldToolHandler>,
-    pub store: SqliteStore,
+    pub daemon: DaemonHandle,
 }
 
 impl LocalIpcRouter {
@@ -116,7 +118,8 @@ impl LocalIpcRouter {
                         // Call-time live fence + policy_revision check (P0-08): verify seat is active,
                         // session is open, and project policy_revision has not regressed.
                         let outcome = if let Err(fence_err) = self
-                            .store
+                            .daemon
+                            .store()
                             .verify_seat_mcp_fence_with_policy(
                                 &session.seat_id,
                                 &session.connection_id,
@@ -171,6 +174,21 @@ impl LocalIpcRouter {
                         None => break,
                     }
                 };
+                // Enforce duplicate-key rejection and exact raw UTF-8 byte cap on `layout.import`
+                // BEFORE `serde_json::Value` deserialization so duplicate keys or whitespace-padded
+                // payloads can never defeat the import byte ceiling (P1-4).
+                if let Err((req_id, err)) = validate_raw_local_user_frame(&line) {
+                    let reply = LocalUserMessage::CliResponse {
+                        request_id: req_id.unwrap_or_default(),
+                        ok: false,
+                        payload: serde_json::to_value(err.to_wire_rejection())
+                            .unwrap_or(Value::Null),
+                    };
+                    if write_json_line(&mut write_half, &reply).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let msg: LocalUserMessage = match serde_json::from_str(&line) {
                     Ok(m) => m,
                     Err(_) => break,
@@ -192,6 +210,45 @@ impl LocalIpcRouter {
         }
     }
 
+    async fn import_layout(&self, args: &Map<String, Value>) -> CoreResult<Value> {
+        // Identify the caller's target DB by OS file identity (volume/dev + file index/ino) via
+        // no-follow open rather than pathname alone so replacing a DB file beneath a retained
+        // `.lock` can never redirect IPC layout import onto the wrong active SQLite connection!
+        let requested_id = args
+            .get("databasePath")
+            .and_then(Value::as_str)
+            .and_then(|path| {
+                acr_core::artifact_fs::file_identity_no_follow(std::path::Path::new(path)).ok()
+            });
+        let daemon_db_id = self.daemon.store().database_file_identity();
+        if self.daemon.config().in_memory_db
+            || requested_id.is_none()
+            || daemon_db_id.is_none()
+            || requested_id != daemon_db_id
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "requested database does not match the running daemon",
+            ));
+        }
+        let raw_layout = args.get("layout").ok_or_else(|| {
+            CoreError::rejected(RejectionCode::InvalidInput, "missing layout payload")
+        })?;
+        acr_core::settings::ensure_json_value_within_bytes(
+            raw_layout,
+            acr_core::settings::MAX_LAYOUT_IMPORT_BYTES,
+        )?;
+        let layout: CampusLayoutExport =
+            serde_json::from_value(raw_layout.clone()).map_err(|err| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    format!("invalid layout: {err}"),
+                )
+            })?;
+        let entry = self.daemon.import_campus_layout(&layout).await?;
+        Ok(json!({ "undoId": entry.undo_id, "description": entry.description }))
+    }
+
     async fn handle_local_user_query(
         &self,
         request_id: String,
@@ -200,7 +257,7 @@ impl LocalIpcRouter {
     ) -> LocalUserMessage {
         let res: CoreResult<Value> = match command {
             "world.status" => {
-                let snap = self.store.load_campus_snapshot(Vec::new()).await;
+                let snap = self.daemon.store().load_campus_snapshot(Vec::new()).await;
                 snap.map(|s| {
                     json!({
                         "daemonEpoch": s.daemon_epoch,
@@ -216,7 +273,8 @@ impl LocalIpcRouter {
                     .and_then(Value::as_str)
                     .unwrap_or("proj-starter-guild")
                     .to_string();
-                self.store
+                self.daemon
+                    .store()
                     .list_whiteboard_posts_for_ui(
                         &project_id,
                         Some(acr_core::whiteboard::WhiteboardChannel::Guild),
@@ -228,13 +286,20 @@ impl LocalIpcRouter {
                     })
             }
             "stats.summary" => {
-                let careers = self.store.list_model_careers().await;
-                let quotas = self.store.list_account_quotas().await;
+                let careers = self.daemon.store().list_model_careers().await;
+                let quotas = self.daemon.store().list_account_quotas().await;
                 match (careers, quotas) {
                     (Ok(c), Ok(q)) => Ok(json!({ "modelCareers": c, "accountQuotas": q })),
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             }
+            LAYOUT_EXPORT_QUERY => self
+                .daemon
+                .store()
+                .export_campus_layout()
+                .await
+                .and_then(|layout| serde_json::to_value(layout).map_err(Into::into)),
+            LAYOUT_IMPORT_QUERY => self.import_layout(args).await,
             other => Err(CoreError::rejected(
                 RejectionCode::NotFound,
                 format!("unknown CLI query `{other}`"),
@@ -253,6 +318,288 @@ impl LocalIpcRouter {
                 payload: serde_json::to_value(err.to_wire_rejection()).unwrap_or(Value::Null),
             },
         }
+    }
+}
+
+/// Validates a raw LocalUser JSON frame WITHOUT allocating a `serde_json::Value` DOM:
+/// 1. Rejects duplicate object keys at the top level and inside `args` (preventing a small
+///    dummy `args` / `args.layout` key from hiding a later >1 MiB value retained by `serde_json`).
+/// 2. For `cli_query` frames targeting `layout.import`, enforces `MAX_LAYOUT_IMPORT_BYTES` on the
+///    exact raw UTF-8 byte slice of the sole `args.layout` value before deserialization.
+fn validate_raw_local_user_frame(raw: &str) -> Result<(), (Option<String>, CoreError)> {
+    use std::collections::HashSet;
+
+    fn skip_ws(b: &[u8], mut i: usize) -> usize {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    }
+    fn scan_string(b: &[u8], start: usize) -> Option<usize> {
+        if b.get(start) != Some(&b'"') {
+            return None;
+        }
+        let mut i = start + 1;
+        while i < b.len() {
+            match b[i] {
+                b'\\' => i = i.checked_add(2)?,
+                b'"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        None
+    }
+    fn scan_value(b: &[u8], start: usize) -> Option<usize> {
+        let i = skip_ws(b, start);
+        match *b.get(i)? {
+            b'"' => scan_string(b, i),
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut pos = i;
+                while pos < b.len() {
+                    match b[pos] {
+                        b'"' => pos = scan_string(b, pos)?,
+                        b'{' | b'[' => {
+                            depth += 1;
+                            pos += 1;
+                        }
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            pos += 1;
+                            if depth == 0 {
+                                return Some(pos);
+                            }
+                        }
+                        _ => pos += 1,
+                    }
+                }
+                None
+            }
+            _ => {
+                let mut pos = i;
+                while pos < b.len()
+                    && !matches!(b[pos], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    pos += 1;
+                }
+                (pos > i).then_some(pos)
+            }
+        }
+    }
+    enum ObjectScan<'a> {
+        Valid(Vec<(String, &'a str)>),
+        DuplicateKey {
+            key: String,
+            partial: Vec<(String, &'a str)>,
+        },
+        Malformed,
+    }
+    fn scan_object_fields_no_dups<'a>(raw: &'a str) -> ObjectScan<'a> {
+        let b = raw.as_bytes();
+        let mut i = skip_ws(b, 0);
+        if b.get(i) != Some(&b'{') {
+            return ObjectScan::Malformed;
+        }
+        i = skip_ws(b, i + 1);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if b.get(i) == Some(&b'}') {
+            return if skip_ws(b, i + 1) == b.len() {
+                ObjectScan::Valid(out)
+            } else {
+                ObjectScan::Malformed
+            };
+        }
+        loop {
+            let Some(key_end) = scan_string(b, i) else {
+                return ObjectScan::Malformed;
+            };
+            let Ok(key) = serde_json::from_str::<String>(&raw[i..key_end]) else {
+                return ObjectScan::Malformed;
+            };
+            i = skip_ws(b, key_end);
+            if b.get(i) != Some(&b':') {
+                return ObjectScan::Malformed;
+            }
+            let val_start = skip_ws(b, i + 1);
+            let Some(val_end) = scan_value(b, val_start) else {
+                return ObjectScan::Malformed;
+            };
+            if !seen.insert(key.clone()) {
+                return ObjectScan::DuplicateKey { key, partial: out };
+            }
+            out.push((key, &raw[val_start..val_end]));
+            i = skip_ws(b, val_end);
+            match b.get(i) {
+                Some(b',') => i = skip_ws(b, i + 1),
+                Some(b'}') => {
+                    return if skip_ws(b, i + 1) == b.len() {
+                        ObjectScan::Valid(out)
+                    } else {
+                        ObjectScan::Malformed
+                    };
+                }
+                _ => return ObjectScan::Malformed,
+            }
+        }
+    }
+
+    enum RecursiveScanError {
+        DuplicateKey(String),
+        MaxDepthExceeded,
+        Malformed,
+    }
+    const MAX_JSON_SCAN_DEPTH: usize = 128;
+    fn scan_value_no_dups(
+        raw: &str,
+        start: usize,
+        depth: usize,
+    ) -> Result<usize, RecursiveScanError> {
+        if depth > MAX_JSON_SCAN_DEPTH {
+            return Err(RecursiveScanError::MaxDepthExceeded);
+        }
+        let b = raw.as_bytes();
+        let mut i = skip_ws(b, start);
+        match *b.get(i).ok_or(RecursiveScanError::Malformed)? {
+            b'"' => scan_string(b, i).ok_or(RecursiveScanError::Malformed),
+            b'{' => {
+                i = skip_ws(b, i + 1);
+                if b.get(i) == Some(&b'}') {
+                    return Ok(i + 1);
+                }
+                let mut seen = HashSet::new();
+                loop {
+                    let key_end = scan_string(b, i).ok_or(RecursiveScanError::Malformed)?;
+                    let key: String = serde_json::from_str(&raw[i..key_end])
+                        .map_err(|_| RecursiveScanError::Malformed)?;
+                    if !seen.insert(key.clone()) {
+                        return Err(RecursiveScanError::DuplicateKey(key));
+                    }
+                    i = skip_ws(b, key_end);
+                    if b.get(i) != Some(&b':') {
+                        return Err(RecursiveScanError::Malformed);
+                    }
+                    i = scan_value_no_dups(raw, i + 1, depth + 1)?;
+                    i = skip_ws(b, i);
+                    match b.get(i) {
+                        Some(b',') => i = skip_ws(b, i + 1),
+                        Some(b'}') => return Ok(i + 1),
+                        _ => return Err(RecursiveScanError::Malformed),
+                    }
+                }
+            }
+            b'[' => {
+                i = skip_ws(b, i + 1);
+                if b.get(i) == Some(&b']') {
+                    return Ok(i + 1);
+                }
+                loop {
+                    i = scan_value_no_dups(raw, i, depth + 1)?;
+                    i = skip_ws(b, i);
+                    match b.get(i) {
+                        Some(b',') => i = skip_ws(b, i + 1),
+                        Some(b']') => return Ok(i + 1),
+                        _ => return Err(RecursiveScanError::Malformed),
+                    }
+                }
+            }
+            _ => {
+                let mut pos = i;
+                while pos < b.len()
+                    && !matches!(b[pos], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    pos += 1;
+                }
+                if pos > i {
+                    Ok(pos)
+                } else {
+                    Err(RecursiveScanError::Malformed)
+                }
+            }
+        }
+    }
+
+    let top_fields = match scan_object_fields_no_dups(raw) {
+        ObjectScan::Valid(fields) => fields,
+        ObjectScan::DuplicateKey { key, partial } => {
+            let req_id = partial
+                .iter()
+                .find(|(k, _)| k == "requestId")
+                .and_then(|(_, v)| serde_json::from_str::<String>(v).ok());
+            return Err((
+                req_id,
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    format!("duplicate JSON object key `{key}` in IPC frame"),
+                ),
+            ));
+        }
+        ObjectScan::Malformed => return Ok(()),
+    };
+
+    let mut kind: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut request_id: Option<String> = None;
+    let mut args_raw: Option<&str> = None;
+    for (k, v) in top_fields {
+        match k.as_str() {
+            "kind" => kind = serde_json::from_str(v).ok(),
+            "command" => command = serde_json::from_str(v).ok(),
+            "requestId" => request_id = serde_json::from_str(v).ok(),
+            "args" => args_raw = Some(v),
+            _ => {}
+        }
+    }
+    if kind.as_deref() == Some("cli_query") && command.as_deref() == Some(LAYOUT_IMPORT_QUERY) {
+        if let Some(args_slice) = args_raw {
+            let args_fields = match scan_object_fields_no_dups(args_slice) {
+                ObjectScan::Valid(fields) => fields,
+                ObjectScan::DuplicateKey { key, .. } => {
+                    return Err((
+                        request_id,
+                        CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            format!("duplicate JSON object key `{key}` in layout.import args"),
+                        ),
+                    ));
+                }
+                ObjectScan::Malformed => return Ok(()),
+            };
+            for (k, v) in args_fields {
+                if k == "layout" && v.len() > acr_core::settings::MAX_LAYOUT_IMPORT_BYTES {
+                    return Err((
+                        request_id,
+                        CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            format!(
+                                "layout import exceeds maximum allowed size of {} bytes",
+                                acr_core::settings::MAX_LAYOUT_IMPORT_BYTES
+                            ),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Recursively reject duplicate keys in ANY nested object (including inside `args.layout`
+    // such as duplicate `schemaVersion` keys) BEFORE `serde_json::Value` deserialization.
+    match scan_value_no_dups(raw, 0, 0) {
+        Ok(_) | Err(RecursiveScanError::Malformed) => Ok(()),
+        Err(RecursiveScanError::DuplicateKey(key)) => Err((
+            request_id,
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!("duplicate nested JSON object key `{key}` in IPC frame"),
+            ),
+        )),
+        Err(RecursiveScanError::MaxDepthExceeded) => Err((
+            request_id,
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "IPC JSON frame exceeds maximum nesting depth",
+            ),
+        )),
     }
 }
 
@@ -410,6 +757,31 @@ impl LocalIpcClientStream {
             .map_err(|_| {
                 CoreError::rejected(RejectionCode::ServiceUnavailable, "IPC write timed out")
             })?
+    }
+
+    pub async fn write_raw_line_for_test(
+        &mut self,
+        line: &str,
+        timeout: std::time::Duration,
+    ) -> CoreResult<()> {
+        tokio::time::timeout(timeout, async {
+            self.writer
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| CoreError::Storage(format!("IPC raw write failed: {e}")))?;
+            self.writer
+                .write_all(b"\n")
+                .await
+                .map_err(|e| CoreError::Storage(format!("IPC newline write failed: {e}")))?;
+            self.writer
+                .flush()
+                .await
+                .map_err(|e| CoreError::Storage(format!("IPC flush failed: {e}")))
+        })
+        .await
+        .map_err(|_| {
+            CoreError::rejected(RejectionCode::ServiceUnavailable, "IPC raw write timed out")
+        })?
     }
 
     pub async fn read_line(&mut self) -> CoreResult<String> {
@@ -573,7 +945,7 @@ mod windows_pipe {
     use super::LocalIpcRouter;
 
     /// Creates a Windows Named Pipe instance with:
-    /// - Explicit current-user-SID DACL (`D:P(A;;GRGW;;;<USER_SID>)`) — strips WRITE_DAC/WRITE_OWNER/DELETE
+    /// - Explicit current-user-SID DACL (`D:P(A;;GRGW;;;<USER_SID>)`) - strips WRITE_DAC/WRITE_OWNER/DELETE
     /// - `PIPE_REJECT_REMOTE_CLIENTS`
     /// - `FILE_FLAG_FIRST_PIPE_INSTANCE` when `first_instance == true` (blocks squatting, G8)
     pub fn create_hardened_pipe_instance(
@@ -738,7 +1110,7 @@ mod windows_pipe {
                         Err(_) => break,
                     };
                     server = next;
-                    // Never fall back to PID 0 — drop immediately if OS peer lookup fails (P0-08).
+                    // Never fall back to PID 0 - drop immediately if OS peer lookup fails (P0-08).
                     let Some(pid) = peer_pid.filter(|&p| p > 0) else {
                         drop(connected);
                         continue;

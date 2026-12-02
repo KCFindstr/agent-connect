@@ -16,6 +16,20 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum TopCommand {
+    /// Inspect local data, database health, and CLI availability.
+    Doctor {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        db: Option<std::path::PathBuf>,
+    },
+    /// Export or import campus floor tiles and unbound decor.
+    Layout {
+        #[command(subcommand)]
+        action: cli_commands::LayoutAction,
+    },
     /// Model Context Protocol stdio bridge to the local Rust daemon.
     Mcp {
         #[command(subcommand)]
@@ -57,6 +71,10 @@ enum McpAction {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
+        TopCommand::Doctor { json, data_dir, db } => {
+            cli_commands::handle_doctor(json, data_dir, db).await?
+        }
+        TopCommand::Layout { action } => cli_commands::handle_layout(action).await?,
         TopCommand::Mcp {
             action: McpAction::Serve { seat_id },
         } => mcp_shim::run_stdio_mcp_shim(seat_id).await?,

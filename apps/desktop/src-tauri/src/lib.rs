@@ -71,6 +71,7 @@ pub fn run() {
             ipc_commands::set_companion_passphrase,
             ipc_commands::create_pairing_challenge,
             ipc_commands::interrupt_turn,
+            ipc_commands::list_activity,
             preview::open_preview_webview,
             preview::close_preview_webview,
         ])

@@ -3,6 +3,7 @@
 //! Can be embedded directly inside the Tauri v2 desktop shell OR launched
 //! standalone via `acr-daemon` for headless/testing workflows.
 
+mod activity;
 pub mod auth;
 pub mod companion;
 pub mod config;

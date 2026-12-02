@@ -1,3 +1,4 @@
+import type { ActivityEntry } from "./activity";
 import type { DebouncePolicy } from "./causal";
 import type {
   CommandCatalog,
@@ -205,6 +206,7 @@ export interface CompanionHealthResponse {
 
 /** Live daemon event union emitted on Tauri `acr://event` and Companion `/api/v1/ws` (P1-02). */
 export type DaemonEvent =
+  | { kind: "activity_logged"; entry: ActivityEntry; daemonEpoch?: DaemonEpoch }
   | { kind: "campus_updated"; daemonEpoch: DaemonEpoch; reason: string }
   | {
       kind: "seat_runtime_updated";
@@ -263,8 +265,16 @@ export interface GuildSettings {
   defaultCausalWakeBudget: number;
 }
 
+export interface CampusLayoutExport {
+  schemaVersion: number;
+  exportedAt: IsoTimestamp;
+  tiles: TownTile[];
+  decor: TownObject[];
+}
+
 /** Build-Mode layout edit union mirroring `acr_core::settings::BuildEditRequest`. */
 export type BuildEditRequest =
+  | { kind: "batch"; label: string; edits: BuildEditRequest[] }
   | { kind: "place_object"; object: TownObject }
   | {
       kind: "move_object";
@@ -339,7 +349,7 @@ export type CompanionWsEvent =
   | { kind: "snapshot_refresh" }
   | { kind: "heartbeat" };
 
-/** Typed registry of all 22 Tauri desktop IPC commands for client wrappers (P1-02). */
+/** Typed registry of Tauri desktop IPC commands for client wrappers (P1-02). */
 export interface TauriIpcContract {
   get_campus_snapshot: {
     args: Record<string, never>;
@@ -471,10 +481,15 @@ export interface TauriIpcContract {
     args: InterruptTurnPayload;
     result: InterruptTurnResponse;
   };
+  list_activity: {
+    args: { limit?: number; projectId?: ProjectId };
+    result: ActivityEntry[];
+  };
 }
 
-/** Typed Companion HTTP API endpoint map covering all 17 JSON routes (FE-P0-07, P1-02, P2-2). */
+/** Typed Companion HTTP API endpoint map for authenticated and public Companion routes (FE-P0-07, P1-02, P2-2). */
 export interface CompanionHttpContract {
+  "GET /api/v1/activity": { response: ActivityEntry[] };
   "GET /api/v1/health": {
     response: CompanionHealthResponse;
   };

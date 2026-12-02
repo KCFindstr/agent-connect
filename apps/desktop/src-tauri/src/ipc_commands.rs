@@ -1,3 +1,4 @@
+use acr_core::activity::ActivityEntry;
 use acr_core::commands::{
     CommandCatalog, CommandInvokeRequest, CommandInvokeResponse, CompletionCandidate,
     PromptInputEnvelope,
@@ -239,7 +240,6 @@ pub async fn create_whiteboard_task(
     description_md: String,
 ) -> Result<WhiteboardTask, CoreRejection> {
     daemon
-        .store()
         .create_whiteboard_task(&project_id, &title, &description_md)
         .await
         .map_err(|e| e.to_wire_rejection())
@@ -384,4 +384,16 @@ pub async fn interrupt_turn(
         .await
         .map_err(|e| e.to_wire_rejection())?;
     Ok(InterruptTurnResponse { interrupted })
+}
+
+#[tauri::command]
+pub async fn list_activity(
+    daemon: State<'_, DaemonHandle>,
+    limit: Option<u32>,
+    project_id: Option<ProjectId>,
+) -> Result<Vec<ActivityEntry>, CoreRejection> {
+    daemon
+        .list_activity(&Principal::Desktop, limit, project_id.as_deref())
+        .await
+        .map_err(|e| e.to_wire_rejection())
 }

@@ -22,6 +22,9 @@ use crate::mcp_tools::frozen_tool_schema_hash;
 /// Current framed Local IPC wire version.
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
 
+pub const LAYOUT_EXPORT_QUERY: &str = "layout.export";
+pub const LAYOUT_IMPORT_QUERY: &str = "layout.import";
+
 /// Hard frame ceiling protecting daemon memory against oversized local IPC frames (P1-16).
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -275,7 +278,7 @@ impl LocalIpcAuthStore {
                         ));
                     }
                 }
-                // All checks passed — atomically consume the nonce ONCE.
+                // All checks passed - atomically consume the nonce ONCE.
                 let pending = guard.remove(nonce_key).ok_or_else(|| {
                     CoreError::rejected(
                         RejectionCode::Unauthorized,

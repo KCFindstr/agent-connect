@@ -13445,6 +13445,11 @@ async fn companion_spa_security_headers_and_csp() {
     std::fs::write(web_assets.join("app.wasm"), wasm_stub).unwrap();
     std::fs::write(pack_assets.join("preview.html"), pack_html).unwrap();
     std::fs::write(pack_assets.join("sprite.webp"), webp_stub).unwrap();
+    std::fs::write(
+        pack_assets.join("manifest.json"),
+        r#"{"packId":"pack-default"}"#,
+    )
+    .unwrap();
 
     // Reject CSP-injecting, wildcard-port, out-of-range-port, legacy numeric IPv4, malformed-IPv6,
     // or non-HTTPS origins fail-closed BOTH in `companion_spa_csp_for_origin` AND `build_companion_router`.
@@ -13783,21 +13788,29 @@ async fn companion_spa_security_headers_and_csp() {
         assert_document_headers(reval.headers(), &format!("304 {uri}"));
     }
 
-    // 3. Static JS, CSS, WASM & WebP assets retain MIME + body with nosniff + no-referrer on
-    //    BOTH 200 and 304 and MUST NOT receive HTML document headers.
-    let mut asset_cases: Vec<(&str, &str, &[u8])> = vec![
-        ("/assets/app.js", "javascript", js_body.as_bytes()),
-        ("/assets/app.css", "text/css", css_body.as_bytes()),
-        ("/assets/app.wasm", "application/wasm", wasm_stub.as_slice()),
+    // 3. Static JS, CSS, WASM web assets retain MIME + body with nosniff + no-referrer on
+    //    BOTH 200 and 304 and MUST NOT receive HTML document headers; static pack assets
+    //    (`/assets/pack-default/sprite.webp`) emit ALL 4 pack security headers (CSP, X-Frame-Options,
+    //    nosniff, no-referrer) on BOTH 200 and 304 without document Cache-Control.
+    let mut asset_cases: Vec<(&str, &str, &[u8], bool)> = vec![
+        ("/assets/app.js", "javascript", js_body.as_bytes(), false),
+        ("/assets/app.css", "text/css", css_body.as_bytes(), false),
+        (
+            "/assets/app.wasm",
+            "application/wasm",
+            wasm_stub.as_slice(),
+            false,
+        ),
         (
             "/assets/pack-default/sprite.webp",
             "image/webp",
             webp_stub.as_slice(),
+            true,
         ),
     ];
     #[cfg(windows)]
-    asset_cases.push(("/assets%5capp.js", "javascript", js_body.as_bytes()));
-    for (asset_uri, expected_mime_substr, expected_bytes) in asset_cases {
+    asset_cases.push(("/assets%5capp.js", "javascript", js_body.as_bytes(), false));
+    for (asset_uri, expected_mime_substr, expected_bytes, is_pack_asset) in asset_cases {
         let asset_resp = router
             .clone()
             .oneshot(
@@ -13834,11 +13847,28 @@ async fn companion_spa_security_headers_and_csp() {
                 .and_then(|v| v.to_str().ok()),
             Some("no-referrer")
         );
-        assert!(asset_resp
-            .headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .is_none());
-        assert!(asset_resp.headers().get(header::X_FRAME_OPTIONS).is_none());
+        if is_pack_asset {
+            assert_eq!(
+                asset_resp
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_csp.as_str())
+            );
+            assert_eq!(
+                asset_resp
+                    .headers()
+                    .get(header::X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+        } else {
+            assert!(asset_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .is_none());
+            assert!(asset_resp.headers().get(header::X_FRAME_OPTIONS).is_none());
+        }
         assert!(asset_resp.headers().get(header::CACHE_CONTROL).is_none());
         let asset_last_modified = asset_resp
             .headers()
@@ -13882,17 +13912,36 @@ async fn companion_spa_security_headers_and_csp() {
                 .and_then(|v| v.to_str().ok()),
             Some("no-referrer")
         );
-        assert!(
-            asset_reval
-                .headers()
-                .get(header::CONTENT_SECURITY_POLICY)
-                .is_none(),
-            "304 for static asset {asset_uri} must not attach document CSP"
-        );
-        assert!(
-            asset_reval.headers().get(header::X_FRAME_OPTIONS).is_none(),
-            "304 for static asset {asset_uri} must not attach X-Frame-Options"
-        );
+        if is_pack_asset {
+            assert_eq!(
+                asset_reval
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_csp.as_str()),
+                "304 for pack asset {asset_uri} must attach CSP"
+            );
+            assert_eq!(
+                asset_reval
+                    .headers()
+                    .get(header::X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY"),
+                "304 for pack asset {asset_uri} must attach X-Frame-Options"
+            );
+        } else {
+            assert!(
+                asset_reval
+                    .headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .is_none(),
+                "304 for static asset {asset_uri} must not attach document CSP"
+            );
+            assert!(
+                asset_reval.headers().get(header::X_FRAME_OPTIONS).is_none(),
+                "304 for static asset {asset_uri} must not attach X-Frame-Options"
+            );
+        }
         assert!(
             asset_reval.headers().get(header::CACHE_CONTROL).is_none(),
             "304 for static asset {asset_uri} must not attach document Cache-Control"
@@ -14015,4 +14064,3172 @@ async fn companion_spa_security_headers_and_csp() {
 
     daemon.graceful_shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn batch_tile(gx: i32, gz: i32) -> acr_core::domain::TownTile {
+    acr_core::domain::TownTile {
+        gx,
+        gz,
+        tile_kind: "tile_accent".into(),
+        variant: Some("pattern".into()),
+    }
+}
+
+async fn test_project(store: &SqliteStore, id: &str) -> acr_core::domain::ProjectPod {
+    let mut project = store
+        .get_project(&"proj-starter-guild".into())
+        .await
+        .unwrap();
+    project.id = id.into();
+    project.name = "Additional test project".into();
+    project.coordinator_seat_id = None;
+    project.whiteboard_object_id = None;
+    store.create_project(&project).await.unwrap();
+    sqlx::query("UPDATE projects SET orphaned_at = ? WHERE id = ?")
+        .bind((Utc::now() - Duration::days(2)).to_rfc3339())
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.get_project(&project.id).await.unwrap()
+}
+
+fn batch_desk(project_id: String) -> TownObject {
+    TownObject {
+        id: "obj-batch-desk".into(),
+        kind: StationKind::CodingDesk,
+        asset_id: "coding_desk".into(),
+        gx: 12,
+        gz: 13,
+        rot: 1,
+        project_id: Some(project_id),
+        metadata: Map::new(),
+    }
+}
+
+async fn count_build_undo(store: &SqliteStore) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM build_undo_log")
+        .fetch_one(store.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn build_batch_single_undo_restores_tiles_objects_and_first_orphan_timestamp() {
+    let daemon = seeded_test_daemon().await;
+    let store = daemon.store();
+    let project = test_project(store, "project-batch").await;
+    let prior_tiles = store.list_tiles().await.unwrap();
+    let prior_objects = store.list_objects().await.unwrap();
+    let label = "\u{1f33f}".repeat(120);
+    let entry = daemon
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: format!(" {label}  "),
+            edits: vec![
+                BuildEditRequest::SetTile {
+                    tile: batch_tile(0, 0),
+                },
+                BuildEditRequest::PlaceObject {
+                    object: batch_desk(project.id.clone()),
+                },
+                BuildEditRequest::MoveObject {
+                    object_id: "obj-batch-desk".into(),
+                    gx: 14,
+                    gz: 15,
+                    rot: 2,
+                    project_id: None,
+                    clear_project_id: true,
+                },
+                BuildEditRequest::RestoreOrphanedProject {
+                    project_id: project.id.clone(),
+                    desk_object_id: "obj-batch-desk".into(),
+                },
+                BuildEditRequest::SetTile {
+                    tile: batch_tile(11, 11),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(entry.description, label);
+    assert_eq!(count_build_undo(store).await, 1);
+    assert!(store
+        .get_project(&project.id)
+        .await
+        .unwrap()
+        .orphaned_at
+        .is_none());
+    assert_ne!(store.list_tiles().await.unwrap(), prior_tiles);
+    assert_ne!(store.list_objects().await.unwrap(), prior_objects);
+    let BuildEditRequest::Batch { label, edits } = &entry.inverse else {
+        panic!("missing batch inverse")
+    };
+    assert_eq!(label.chars().count(), 120);
+    assert!(label.starts_with("Undo "));
+    assert_eq!(edits.len(), 5);
+    assert!(matches!(
+        edits[0],
+        BuildEditRequest::RemoveTile { gx: 11, gz: 11 }
+    ));
+
+    let (router, token) =
+        build_dev_http_router_with_token(daemon.clone(), "127.0.0.1:41731".parse().unwrap())
+            .unwrap();
+    let undo = |token: &str| {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/build/undo")
+            .header(header::HOST, "127.0.0.1:41731")
+            .header(header::ORIGIN, "http://localhost:1420")
+            .header("x-acr-dev-token", token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(undo("wrong"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = router
+        .clone()
+        .oneshot(undo(token.expose_secret()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let undone: acr_core::settings::BuildUndoEntry = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(undone, entry);
+    let response = router.oneshot(undo(token.expose_secret())).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), 128)
+            .await
+            .unwrap(),
+        "null"
+    );
+
+    assert_eq!(store.list_tiles().await.unwrap(), prior_tiles);
+    assert_eq!(store.list_objects().await.unwrap(), prior_objects);
+    assert_eq!(
+        store.get_project(&project.id).await.unwrap().orphaned_at,
+        project.orphaned_at
+    );
+    assert_eq!(count_build_undo(store).await, 0);
+}
+
+#[tokio::test]
+async fn build_batch_four_edits_roll_back_when_third_fails() {
+    let daemon = seeded_test_daemon().await;
+    let store = daemon.store();
+    let project = test_project(store, "project-rollback").await;
+    let before = store.load_campus_snapshot(Vec::new()).await.unwrap();
+    let failed = daemon
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: "Rollback test".into(),
+            edits: vec![
+                BuildEditRequest::SetTile {
+                    tile: batch_tile(0, 0),
+                },
+                BuildEditRequest::PlaceObject {
+                    object: batch_desk(project.id.clone()),
+                },
+                BuildEditRequest::RemoveObject {
+                    object_id: "missing-object".into(),
+                },
+                BuildEditRequest::SetTile {
+                    tile: batch_tile(1, 1),
+                },
+            ],
+        })
+        .await;
+    assert_eq!(
+        failed.unwrap_err().to_wire_rejection().code,
+        RejectionCode::NotFound
+    );
+    let after = store.load_campus_snapshot(Vec::new()).await.unwrap();
+    assert_eq!(before.tiles, after.tiles);
+    assert_eq!(before.objects, after.objects);
+    assert_eq!(
+        store.get_project(&project.id).await.unwrap().orphaned_at,
+        project.orphaned_at
+    );
+    assert_eq!(count_build_undo(store).await, 0);
+    assert!(store
+        .list_activity(50, None, None)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn build_batch_validates_count_nesting_and_single_line_label() {
+    let daemon = seeded_test_daemon().await;
+    let store = daemon.store();
+    let tile = BuildEditRequest::SetTile {
+        tile: batch_tile(0, 0),
+    };
+    for (label, edits) in [
+        ("empty edits".to_owned(), vec![]),
+        ("oversized".to_owned(), vec![tile.clone(); 257]),
+        (
+            "nested".to_owned(),
+            vec![BuildEditRequest::Batch {
+                label: "inner".into(),
+                edits: vec![tile.clone()],
+            }],
+        ),
+        ("".to_owned(), vec![tile.clone()]),
+        ("   ".to_owned(), vec![tile.clone()]),
+        ("x".repeat(121), vec![tile.clone()]),
+        ("line\n".to_owned(), vec![tile.clone()]),
+        ("control\u{0000}character".to_owned(), vec![tile.clone()]),
+        ("separator\u{2028}character".to_owned(), vec![tile]),
+    ] {
+        let error = store
+            .apply_build_edit(BuildEditRequest::Batch { label, edits })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_wire_rejection().code, RejectionCode::InvalidInput);
+    }
+    assert_eq!(count_build_undo(store).await, 0);
+}
+
+#[tokio::test]
+async fn companion_and_dev_serve_allowed_packs_from_root_and_legacy_directory() {
+    let dir = unique_temp_dir("multi-pack");
+    let root = dir.join("packs");
+    let web = dir.join("web");
+    let packs = ["pack-default", "pack-modern", "pack-cyberpunk"];
+    for pack in packs.into_iter().chain(["pack-private"]) {
+        let path = root.join(pack);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("index.html"), format!("<title>{pack}</title>")).unwrap();
+        std::fs::write(
+            path.join("manifest.json"),
+            format!(r#"{{"packId":"{pack}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            path.join("icon.svg"),
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><title>{pack}</title></svg>"#),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(web.join("assets/pack-private")).unwrap();
+    std::fs::create_dir_all(web.join("assets/other-pack")).unwrap();
+    std::fs::write(web.join("index.html"), "SPA index").unwrap();
+    std::fs::write(web.join("assets/pack-private/index.html"), "private pack").unwrap();
+    std::fs::write(web.join("assets/other-pack/secret.txt"), "top secret").unwrap();
+    std::fs::write(web.join("assets/index-abc123.js"), "console.log('ok');").unwrap();
+
+    // Create an outside secret dir and a junction/symlink escape INSIDE an allowed pack.
+    let outside = dir.join("outside-secret");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "escaped secret").unwrap();
+    let escape_link = root.join("pack-default").join("escape");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &escape_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed for escape test");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+    }
+
+    let origin = "https://packs.guild.example.test";
+    for (assets, expected_packs, blocked_siblings) in [
+        (root.clone(), packs.as_slice(), [].as_slice()),
+        (
+            root.join("pack-default"),
+            ["pack-default"].as_slice(),
+            ["pack-modern", "pack-cyberpunk"].as_slice(),
+        ),
+    ] {
+        let mut config = DaemonConfig::for_testing();
+        config.data_dir = dir.clone();
+        config.static_assets_dir = Some(assets);
+        config.static_web_dir = Some(web.clone());
+        config.companion.transport_mode = CompanionTransportMode::LanHttps;
+        config.companion.allowed_origin = Some(origin.into());
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let router = build_companion_router(
+            daemon.clone(),
+            daemon.companion_auth().clone(),
+            daemon.ws_registry().clone(),
+        )
+        .unwrap();
+        let dev =
+            build_dev_http_router(daemon.clone(), "127.0.0.1:41731".parse().unwrap()).unwrap();
+        let csp = acr_daemon::companion::companion_spa_csp_for_origin(origin).unwrap();
+        for &pack in blocked_siblings {
+            // P1-3: Legacy single-pack mode MUST isolate strictly to the pinned root and NEVER
+            // traverse to parent() to mount sibling packs.
+            for r in [&router, &dev] {
+                let sib_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/assets/{pack}/"))
+                            .header(header::HOST, "127.0.0.1:41731")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    sib_resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "legacy single-pack mode must not mount sibling `{pack}`"
+                );
+            }
+        }
+        for &pack in expected_packs {
+            let uri = format!("/assets/{pack}/");
+            let mut modified = None;
+            let mut etag = None;
+            for expected in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
+                let mut req = Request::builder().uri(&uri);
+                if let Some(modified) = modified.as_ref() {
+                    req = req.header(header::IF_MODIFIED_SINCE, modified);
+                }
+                let resp = router
+                    .clone()
+                    .oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), expected, "{uri}");
+                assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY");
+                assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+                assert_eq!(resp.headers()[header::CONTENT_SECURITY_POLICY], csp);
+                if expected == StatusCode::OK {
+                    modified = Some(resp.headers()[header::LAST_MODIFIED].clone());
+                    etag = Some(resp.headers()[header::ETAG].clone());
+                    assert_eq!(
+                        axum::body::to_bytes(resp.into_body(), 1024).await.unwrap(),
+                        format!("<title>{pack}</title>")
+                    );
+                }
+            }
+            // Verify consistent ETag / If-None-Match (strong + weak + mismatch) revalidation.
+            let strong_etag = etag.unwrap();
+            let weak_etag = format!("W/{}", strong_etag.to_str().unwrap());
+            for inm in [strong_etag.to_str().unwrap(), weak_etag.as_str()] {
+                let resp = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(&uri)
+                            .header(header::IF_NONE_MATCH, inm)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "{uri} inm={inm}");
+                assert_eq!(resp.headers()[header::ETAG], strong_etag);
+                assert_eq!(resp.headers()[header::CONTENT_SECURITY_POLICY], csp);
+                assert_eq!(resp.headers()[header::X_FRAME_OPTIONS], "DENY");
+            }
+            let mismatch_resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                        .header(header::IF_MODIFIED_SINCE, modified.as_ref().unwrap())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                mismatch_resp.status(),
+                StatusCode::OK,
+                "mismatched If-None-Match must override If-Modified-Since"
+            );
+            // P2-1: Multi-header If-None-Match (second header matches ETag -> 304).
+            let multi_inm_resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::IF_NONE_MATCH, "\"first-mismatch\"")
+                        .header(header::IF_NONE_MATCH, strong_etag.clone())
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(multi_inm_resp.status(), StatusCode::NOT_MODIFIED);
+
+            // P1-3: Non-HTML pack assets (`manifest.json` & `icon.svg`) MUST emit ALL 4 security
+            // headers (CSP, X-Frame-Options: DENY, nosniff, no-referrer) on BOTH 200 and 304
+            // across BOTH Companion AND Dev HTTP routers!
+            for non_html_name in ["manifest.json", "icon.svg"] {
+                let asset_uri = format!("/assets/{pack}/{non_html_name}");
+                let comp_200 = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(&asset_uri)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(comp_200.status(), StatusCode::OK, "companion {asset_uri}");
+                assert_eq!(comp_200.headers()[header::CONTENT_SECURITY_POLICY], csp);
+                assert_eq!(comp_200.headers()[header::X_FRAME_OPTIONS], "DENY");
+                assert_eq!(
+                    comp_200.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                    "nosniff"
+                );
+                assert_eq!(comp_200.headers()[header::REFERRER_POLICY], "no-referrer");
+                let comp_etag = comp_200.headers()[header::ETAG].clone();
+                // P2-1: If-None-Match header containing obs-text alongside the matching ASCII ETag -> 304!
+                let mut obs_inm = b"\"obs-\x80\", ".to_vec();
+                obs_inm.extend_from_slice(comp_etag.as_bytes());
+                let comp_304 = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(&asset_uri)
+                            .header(
+                                header::IF_NONE_MATCH,
+                                axum::http::HeaderValue::from_bytes(&obs_inm).unwrap(),
+                            )
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    comp_304.status(),
+                    StatusCode::NOT_MODIFIED,
+                    "companion 304 obs-text If-None-Match {asset_uri}"
+                );
+                assert_eq!(comp_304.headers()[header::CONTENT_SECURITY_POLICY], csp);
+                assert_eq!(comp_304.headers()[header::X_FRAME_OPTIONS], "DENY");
+                assert_eq!(
+                    comp_304.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                    "nosniff"
+                );
+                assert_eq!(comp_304.headers()[header::REFERRER_POLICY], "no-referrer");
+
+                let local_200 = dev
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(&asset_uri)
+                            .header(header::HOST, "127.0.0.1:41731")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(local_200.status(), StatusCode::OK, "dev {asset_uri}");
+                assert!(local_200
+                    .headers()
+                    .contains_key(header::CONTENT_SECURITY_POLICY));
+                assert_eq!(local_200.headers()[header::X_FRAME_OPTIONS], "DENY");
+                assert_eq!(
+                    local_200.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                    "nosniff"
+                );
+                assert_eq!(local_200.headers()[header::REFERRER_POLICY], "no-referrer");
+                let local_etag = local_200.headers()[header::ETAG].clone();
+                let local_304 = dev
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(&asset_uri)
+                            .header(header::HOST, "127.0.0.1:41731")
+                            .header(header::IF_NONE_MATCH, local_etag)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    local_304.status(),
+                    StatusCode::NOT_MODIFIED,
+                    "dev 304 {asset_uri}"
+                );
+                assert!(local_304
+                    .headers()
+                    .contains_key(header::CONTENT_SECURITY_POLICY));
+                assert_eq!(local_304.headers()[header::X_FRAME_OPTIONS], "DENY");
+                assert_eq!(
+                    local_304.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                    "nosniff"
+                );
+                assert_eq!(local_304.headers()[header::REFERRER_POLICY], "no-referrer");
+            }
+
+            let local = dev
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::HOST, "127.0.0.1:41731")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(local.status(), StatusCode::OK, "{uri}");
+            assert_eq!(local.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(local.headers()[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(local.headers()[header::X_FRAME_OPTIONS], "DENY");
+            assert!(local
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY));
+            let local_doc_etag = local.headers()[header::ETAG].clone();
+            assert_eq!(
+                axum::body::to_bytes(local.into_body(), 1024).await.unwrap(),
+                format!("<title>{pack}</title>")
+            );
+            let local_doc_304 = dev
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header(header::HOST, "127.0.0.1:41731")
+                        .header(header::IF_NONE_MATCH, local_doc_etag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(local_doc_304.status(), StatusCode::NOT_MODIFIED, "{uri}");
+            assert_eq!(
+                local_doc_304.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
+            );
+            assert_eq!(
+                local_doc_304.headers()[header::REFERRER_POLICY],
+                "no-referrer"
+            );
+            assert_eq!(local_doc_304.headers()[header::X_FRAME_OPTIONS], "DENY");
+            assert!(local_doc_304
+                .headers()
+                .contains_key(header::CONTENT_SECURITY_POLICY));
+        }
+        // P2-1: Generic Companion static path MUST return 304 on `If-None-Match: *` even when
+        // flat Vite fallback emits no ETag, and MUST NOT return 304 when If-None-Match fails to
+        // match even if If-Modified-Since would match.
+        let flat_star = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-abc123.js")
+                    .header(header::IF_NONE_MATCH, "*")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            flat_star.status(),
+            StatusCode::NOT_MODIFIED,
+            "If-None-Match: * on existing flat Vite asset without ETag must return 304"
+        );
+        // P2-3: `If-None-Match: *` combined with an unsatisfiable `Range` header MUST return
+        // `304 Not Modified` (conditional evaluated before range), whereas unsatisfiable `Range`
+        // alone returns `416 Range Not Satisfiable`.
+        let flat_star_range = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-abc123.js")
+                    .header(header::IF_NONE_MATCH, "*")
+                    .header(header::RANGE, "bytes=999999-1000000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            flat_star_range.status(),
+            StatusCode::NOT_MODIFIED,
+            "If-None-Match: * must take precedence over unsatisfiable Range"
+        );
+        let flat_bad_range = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-abc123.js")
+                    .header(header::RANGE, "bytes=999999-1000000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(flat_bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // P2-1: `If-Range` evaluated per RFC 9110 §13.1.5 before applying `Range`:
+        // stale ETag returns 200 OK full body; matching strong ETag returns 206 Partial Content!
+        let flat_stale_if_range = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-abc123.js")
+                    .header(header::RANGE, "bytes=0-3")
+                    .header(header::IF_RANGE, "\"stale-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            flat_stale_if_range.status(),
+            StatusCode::OK,
+            "stale If-Range must ignore Range and return full 200 OK"
+        );
+        let flat_etag = flat_stale_if_range.headers()[header::ETAG].clone();
+        let full_body = axum::body::to_bytes(flat_stale_if_range.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(full_body.as_ref(), b"console.log('ok');");
+
+        let flat_match_if_range = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/index-abc123.js")
+                    .header(header::RANGE, "bytes=0-3")
+                    .header(header::IF_RANGE, flat_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            flat_match_if_range.status(),
+            StatusCode::PARTIAL_CONTENT,
+            "matching strong If-Range must return 206 Partial Content"
+        );
+        let partial_body = axum::body::to_bytes(flat_match_if_range.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(partial_body.as_ref(), b"cons");
+        let spa_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spa_ok.status(), StatusCode::OK);
+        if let Some(lm) = spa_ok.headers().get(header::LAST_MODIFIED).cloned() {
+            let spa_mismatch = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/index.html")
+                        .header(header::IF_NONE_MATCH, "\"nonmatching-etag\"")
+                        .header(header::IF_MODIFIED_SINCE, lm)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                spa_mismatch.status(),
+                StatusCode::OK,
+                "generic static path must ignore If-Modified-Since when If-None-Match does not match"
+            );
+        }
+        // Flat Vite bundle directly inside `/assets/` continues serving cleanly.
+        for r in [&router, &dev] {
+            let flat = r
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/assets/index-abc123.js")
+                        .header(header::HOST, "127.0.0.1:41731")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(flat.status(), StatusCode::OK);
+        }
+        // Disallowed pack namespaces (including Windows dotted `/assets./` aliases!) MUST return 404,
+        // and junction/symlink escapes inside an allowed pack MUST return 403/404.
+        for r in [router, dev] {
+            for uri in [
+                "/assets/pack-private/",
+                "/assets/other-pack/secret.txt",
+                "/assets/other-pack/index.html",
+                "/assets/other-pack",
+                "/assets./other-pack/secret.txt",
+                "/assets%20/other-pack/secret.txt",
+                "/assets./index-abc123.js",
+            ] {
+                let resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::HOST, "127.0.0.1:41731")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
+            }
+            for escape_uri in [
+                "/assets/pack-default/escape/secret.txt",
+                "/assets/pack-default/%2e%2e/outside-secret/secret.txt",
+            ] {
+                let resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(escape_uri)
+                            .header(header::HOST, "127.0.0.1:41731")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(resp.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+                    "escape `{escape_uri}` must be blocked with 403/404, got {}",
+                    resp.status()
+                );
+            }
+        }
+        daemon.graceful_shutdown().await.unwrap();
+    }
+
+    // Also verify a junction/symlink legacy default pack root is refused BEFORE mounting.
+    let legacy_link = dir.join("legacy-pack-link");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &legacy_link.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, &legacy_link).unwrap();
+    }
+    let mut link_cfg = DaemonConfig::for_testing();
+    link_cfg.data_dir = dir.clone();
+    link_cfg.static_assets_dir = Some(legacy_link.clone());
+    link_cfg.static_web_dir = Some(web.clone());
+    link_cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+    link_cfg.companion.allowed_origin = Some(origin.into());
+    let link_daemon = DaemonHandle::bootstrap(link_cfg).await.unwrap();
+    let link_router = build_companion_router(
+        link_daemon.clone(),
+        link_daemon.companion_auth().clone(),
+        link_daemon.ws_registry().clone(),
+    )
+    .unwrap();
+    let blocked = link_router
+        .oneshot(
+            Request::builder()
+                .uri("/assets/pack-default/secret.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+    link_daemon.graceful_shutdown().await.unwrap();
+
+    // P1-4: A symlinked/junctioned `web/assets` directory MUST NEVER serve external files on
+    // EITHER Companion OR Dev HTTP routers!
+    let outside_web_assets = dir.join("outside-web-assets");
+    std::fs::create_dir_all(&outside_web_assets).unwrap();
+    std::fs::write(outside_web_assets.join("leak.js"), "console.log('leaked');").unwrap();
+    let web_with_linked_assets = dir.join("web-linked-assets");
+    std::fs::create_dir_all(&web_with_linked_assets).unwrap();
+    std::fs::write(web_with_linked_assets.join("index.html"), "SPA").unwrap();
+    let linked_web_assets = web_with_linked_assets.join("assets");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &linked_web_assets.to_string_lossy(),
+                &outside_web_assets.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_web_assets, &linked_web_assets).unwrap();
+    }
+    let mut linked_web_cfg = DaemonConfig::for_testing();
+    linked_web_cfg.data_dir = dir.clone();
+    linked_web_cfg.static_web_dir = Some(web_with_linked_assets.clone());
+    linked_web_cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+    linked_web_cfg.companion.allowed_origin = Some(origin.into());
+    let linked_web_daemon = DaemonHandle::bootstrap(linked_web_cfg).await.unwrap();
+    let linked_web_comp = build_companion_router(
+        linked_web_daemon.clone(),
+        linked_web_daemon.companion_auth().clone(),
+        linked_web_daemon.ws_registry().clone(),
+    )
+    .unwrap();
+    let linked_web_dev = build_dev_http_router(
+        linked_web_daemon.clone(),
+        "127.0.0.1:41731".parse().unwrap(),
+    )
+    .unwrap();
+    for r in [&linked_web_comp, &linked_web_dev] {
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/leak.js")
+                    .header(header::HOST, "127.0.0.1:41731")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "symlinked/junctioned web/assets must not serve flat files"
+        );
+    }
+    linked_web_daemon.graceful_shutdown().await.unwrap();
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(&linked_web_assets);
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(&escape_link);
+        let _ = std::fs::remove_dir(&legacy_link);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn campus_layout_validates_payload_and_import_preserves_topology_with_undo() {
+    let daemon = seeded_test_daemon().await;
+    let store = daemon.store();
+    let initial = store.export_campus_layout().await.unwrap();
+    initial.validate().unwrap();
+    assert!(initial
+        .decor
+        .iter()
+        .all(|obj| obj.kind == StationKind::Decor && obj.project_id.is_none()));
+    for kind in [
+        StationKind::CodingDesk,
+        StationKind::RugPod,
+        StationKind::GuildWhiteboard,
+        StationKind::QuestBell,
+    ] {
+        let mut invalid = initial.clone();
+        invalid.decor[0].kind = kind;
+        assert_eq!(
+            invalid.validate().unwrap_err().to_wire_rejection().code,
+            RejectionCode::InvalidInput
+        );
+    }
+    let invalid_changes: [fn(&mut acr_core::settings::CampusLayoutExport); 12] = [
+        |x| x.schema_version = 2,
+        |x| x.tiles = vec![x.tiles[0].clone(); 4097],
+        |x| x.decor = vec![x.decor[0].clone(); 257],
+        |x| x.tiles[0].tile_kind = "tile_custom".into(),
+        |x| x.tiles[0].gx = -33,
+        |x| x.tiles.push(x.tiles[0].clone()),
+        |x| x.decor[0].project_id = Some("proj-starter-guild".into()),
+        |x| x.decor[0].gz = 65,
+        |x| x.decor[0].rot = 4,
+        |x| x.decor[0].id = "../bad".into(),
+        |x| x.decor[0].asset_id = "not/one".into(),
+        |x| x.decor.push(x.decor[0].clone()),
+    ];
+    for change in invalid_changes {
+        let mut invalid = initial.clone();
+        change(&mut invalid);
+        assert_eq!(
+            store
+                .import_campus_layout(&invalid)
+                .await
+                .unwrap_err()
+                .to_wire_rejection()
+                .code,
+            RejectionCode::InvalidInput
+        );
+    }
+    let before = store.load_campus_snapshot(Vec::new()).await.unwrap();
+    let mut changed = initial.clone();
+    changed.tiles[0] = batch_tile(0, 0);
+    changed.decor[0].rot = 3;
+    changed.decor[0]
+        .metadata
+        .insert("label".into(), json!("Updated decor"));
+    let mut collides = changed.clone();
+    collides.decor[0].id = "obj-desk-claude".into();
+    assert_eq!(
+        store
+            .import_campus_layout(&collides)
+            .await
+            .unwrap_err()
+            .to_wire_rejection()
+            .code,
+        RejectionCode::Conflict
+    );
+    assert_eq!(count_build_undo(store).await, 0);
+    assert_eq!(store.list_tiles().await.unwrap(), before.tiles);
+    assert_eq!(store.list_objects().await.unwrap(), before.objects);
+
+    let undo = store.import_campus_layout(&changed).await.unwrap();
+    let BuildEditRequest::Batch { edits, .. } = undo.inverse else {
+        panic!("expected layout batch inverse")
+    };
+    assert_eq!(
+        edits.len(),
+        3,
+        "only changed tile and decor should emit edits"
+    );
+    let after = store.load_campus_snapshot(Vec::new()).await.unwrap();
+    assert_eq!(after.seats, before.seats);
+    assert_eq!(
+        serde_json::to_value(after.projects).unwrap(),
+        serde_json::to_value(before.projects).unwrap()
+    );
+    let protected = |objects: Vec<TownObject>| {
+        objects
+            .into_iter()
+            .filter(|obj| obj.kind != StationKind::Decor || obj.project_id.is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(protected(after.objects), protected(before.objects.clone()));
+    let imported = store.export_campus_layout().await.unwrap();
+    assert_eq!(imported.tiles, changed.tiles);
+    assert_eq!(imported.decor, changed.decor);
+    store.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(store.list_objects().await.unwrap(), before.objects);
+    assert_eq!(store.list_tiles().await.unwrap(), before.tiles);
+
+    changed.tiles = (12..30)
+        .flat_map(|gx| (12..30).map(move |gz| batch_tile(gx, gz)))
+        .collect();
+    let large_edit = store.import_campus_layout(&changed).await.unwrap();
+    assert!(
+        matches!(large_edit.inverse, BuildEditRequest::Batch { edits, .. } if edits.len() > 256)
+    );
+    assert_eq!(store.list_tiles().await.unwrap(), changed.tiles);
+    store.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(store.list_objects().await.unwrap(), before.objects);
+    assert_eq!(store.list_tiles().await.unwrap(), before.tiles);
+}
+
+#[tokio::test]
+async fn activity_ring_is_durable_ordered_bounded_and_redacted() {
+    use acr_core::activity::ActivityKind;
+    use acr_core::sqlite::activity::ACTIVITY_LOG_MAX_ENTRIES;
+
+    let dir = unique_temp_dir("activity-ring");
+    let db = dir.join("guild.sqlite");
+    let latest = {
+        let store = SqliteStore::open(&db, false).await.unwrap();
+        for n in 0..=ACTIVITY_LOG_MAX_ENTRIES {
+            store
+                .append_activity(
+                    ActivityKind::WhiteboardUpdated,
+                    Some("project-ring".into()),
+                    None,
+                    n.to_string(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let latest = store
+            .append_activity(
+                ActivityKind::WhiteboardUpdated,
+                Some("project-ring".into()),
+                None,
+                format!("sk-abcdefghijklm\u{202e}nop {}", "x".repeat(240)),
+                Some(format!("ACR_AGENT_TOKEN=secret {}", "y".repeat(1000))),
+            )
+            .await
+            .unwrap();
+        assert!(latest.title.starts_with("[REDACTED] "));
+        assert!(latest.detail.as_ref().unwrap().starts_with("[REDACTED] "));
+        assert_eq!(latest.title.chars().count(), 240);
+        assert_eq!(latest.detail.as_ref().unwrap().chars().count(), 1000);
+        store.close().await;
+        latest
+    };
+
+    let store = SqliteStore::open(&db, false).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM activity_log")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, ACTIVITY_LOG_MAX_ENTRIES);
+    let oldest: String = sqlx::query_scalar(
+        "SELECT title FROM activity_log ORDER BY created_at_ms ASC, rowid ASC LIMIT 1",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(oldest, "2");
+    let rows = store
+        .list_activity(u32::MAX, Some("project-ring"), None)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 200);
+    assert_eq!(rows[0], latest);
+    assert_eq!(rows[1].title, ACTIVITY_LOG_MAX_ENTRIES.to_string());
+    assert!(rows
+        .windows(2)
+        .all(|pair| pair[0].created_at >= pair[1].created_at));
+    assert_eq!(store.list_activity(0, None, None).await.unwrap(), [latest]);
+    assert!(store
+        .list_activity(50, None, Some(&[]))
+        .await
+        .unwrap()
+        .is_empty());
+    store.close().await;
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn read_server_websocket_text<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Value {
+    use tokio::io::AsyncReadExt;
+    assert_eq!(
+        reader.read_u8().await.unwrap(),
+        0x81,
+        "expected final text frame"
+    );
+    let size = match reader.read_u8().await.unwrap() {
+        size @ 0..=125 => usize::from(size),
+        126 => usize::from(reader.read_u16().await.unwrap()),
+        127 => usize::try_from(reader.read_u64().await.unwrap()).unwrap(),
+        _ => panic!("server frames must be unmasked"),
+    };
+    assert!(size < 16 * 1024);
+    let mut payload = vec![0; size];
+    reader.read_exact(&mut payload).await.unwrap();
+    serde_json::from_slice(&payload).unwrap()
+}
+
+#[tokio::test]
+async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_scope() {
+    use acr_core::activity::{ActivityEntry, ActivityKind};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let dir = unique_temp_dir("scoped-activity");
+    let origin = "https://activity.guild.example.test";
+    let mut config = DaemonConfig::for_testing();
+    config.data_dir = dir.clone();
+    config.seed_starter_campus = true;
+    config.companion.transport_mode = CompanionTransportMode::LanHttps;
+    config.companion.allowed_origin = Some(origin.into());
+    let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+    let store = daemon.store();
+    let project = "proj-starter-guild";
+    let seat = "seat-gpt-lead";
+    let other_project = test_project(store, "project-activity-other").await;
+
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+    let first = store
+        .append_activity(
+            ActivityKind::TurnStarted,
+            Some(project.into()),
+            Some(seat.into()),
+            "First turn",
+            None,
+        )
+        .await
+        .unwrap();
+    let second = store
+        .append_activity(
+            ActivityKind::WhiteboardUpdated,
+            Some(project.into()),
+            None,
+            "Board message",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .append_activity(
+            ActivityKind::WhiteboardUpdated,
+            Some(other_project.id.clone()),
+            None,
+            "Private board",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .append_activity(ActivityKind::BuildEdited, None, None, "Campus edit", None)
+        .await
+        .unwrap();
+
+    let scoped_cookie = |id: &str| {
+        let session = daemon
+            .companion_auth()
+            .issue_session_for_device(id)
+            .unwrap();
+        format!("acr_session={}", session.session_cookie_value)
+    };
+    let project_device = "project-device".to_owned();
+    let seat_device = "seat-device".to_owned();
+    let seat_only_device = "seat-only-device".to_owned();
+    let scopes = ["companion:read".to_owned(), format!("project:{project}")];
+    store
+        .enroll_device(&project_device, "Project device", &scopes, None)
+        .await
+        .unwrap();
+    let seat_scopes = [scopes[0].clone(), scopes[1].clone(), format!("seat:{seat}")];
+    store
+        .enroll_device(&seat_device, "Seat device", &seat_scopes, None)
+        .await
+        .unwrap();
+    let seat_only_scopes = ["companion:read".to_owned(), format!("seat:{seat}")];
+    store
+        .enroll_device(
+            &seat_only_device,
+            "Seat-only device",
+            &seat_only_scopes,
+            None,
+        )
+        .await
+        .unwrap();
+    let project_cookie = scoped_cookie(&project_device);
+    let seat_cookie = scoped_cookie(&seat_device);
+    let seat_only_cookie = scoped_cookie(&seat_only_device);
+    let get = |query: &str, cookie: &str| {
+        let request = Request::builder()
+            .uri(format!("/api/v1/activity{query}"))
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        router.clone().oneshot(request)
+    };
+    let decode = |response: axum::response::Response| async move {
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<Vec<ActivityEntry>>(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        get("", "invalid").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&format!("?projectId={}", other_project.id), &project_cookie)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // P1-4: Seat-only grant querying an unauthorized `?projectId=B` MUST return 403 Forbidden, NEVER 200 [].
+    assert_eq!(
+        get(
+            &format!("?projectId={}", other_project.id),
+            &seat_only_cookie
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    // P2-2: Unknown query params (`cursor`) and out-of-range `offset` MUST return 400 Bad Request.
+    assert_eq!(
+        get("?cursor=opaque", &project_cookie)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get("?offset=501", &project_cookie).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    // P1-5: Strict null-scope exclusion: `second` has `seat_id: None`, so project-scoped AND
+    // seat-scoped remote tokens MUST NOT receive it; only non-null `(projectId, seatId)` rows qualify.
+    let _ = &second;
+    assert_eq!(
+        decode(get("", &project_cookie).await.unwrap()).await,
+        [first.clone()]
+    );
+    assert_eq!(
+        decode(
+            get(&format!("?limit=1&projectId={project}"), &project_cookie)
+                .await
+                .unwrap()
+        )
+        .await,
+        [first.clone()]
+    );
+    assert_eq!(
+        decode(get("?limit=1", &seat_cookie).await.unwrap()).await,
+        [first.clone()]
+    );
+    assert_eq!(
+        decode(
+            get(&format!("?projectId={project}"), &seat_only_cookie)
+                .await
+                .unwrap()
+        )
+        .await,
+        [first]
+    );
+    assert!(
+        decode(get("?limit=1&offset=1", &project_cookie).await.unwrap())
+            .await
+            .is_empty()
+    );
+
+    let (dev_router, token) =
+        build_dev_http_router_with_token(daemon.clone(), "127.0.0.1:41731".parse().unwrap())
+            .unwrap();
+    let dev_read = |token: &str| {
+        Request::builder()
+            .uri("/api/v1/activity?limit=1")
+            .header(header::HOST, "127.0.0.1:41731")
+            .header("x-acr-dev-token", token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        dev_router
+            .clone()
+            .oneshot(dev_read("wrong"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let dev_entries = decode(
+        dev_router
+            .oneshot(dev_read(token.expose_secret()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(dev_entries[0].kind, ActivityKind::BuildEdited);
+    assert!(dev_entries[0].project_id.is_none());
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut client =
+            tokio::io::BufReader::new(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let upgrade = format!(
+            "GET /api/v1/ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nCookie: {project_cookie}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        client
+            .get_mut()
+            .write_all(upgrade.as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 101 "), "{line}");
+        loop {
+            line.clear();
+            assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert_eq!(
+            read_server_websocket_text(&mut client).await["kind"],
+            "hello"
+        );
+
+        // Null-seat whiteboard posts (both other project AND allowed project) and null-scope build edits
+        // MUST all be filtered out from scoped WS clients (strict null-scope exclusion, P1-5).
+        daemon
+            .post_human_whiteboard_message(&other_project.id, "Tester", "Private changed", &[])
+            .await
+            .unwrap();
+        daemon
+            .apply_build_edit(BuildEditRequest::SetTile {
+                tile: batch_tile(1, 1),
+            })
+            .await
+            .unwrap();
+        daemon
+            .post_human_whiteboard_message(&project.to_owned(), "Tester", "Null-seat board", &[])
+            .await
+            .unwrap();
+        // Seat-attributed activity in the allowed project MUST be delivered over WS!
+        daemon
+            .award_reward(
+                &seat.to_owned(),
+                1,
+                acr_core::ledgers::SnackType::HoneyScone,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let allowed = store
+            .list_activity_scoped(1, Some(project), Some(&[project.to_owned()]), None)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        loop {
+            let frame = read_server_websocket_text(&mut client).await;
+            if frame["event"]["kind"] == "activity_logged" {
+                assert_eq!(frame["event"]["daemonEpoch"], daemon.daemon_epoch());
+                let entry: ActivityEntry =
+                    serde_json::from_value(frame["event"]["entry"].clone()).unwrap();
+                assert_eq!(entry, allowed);
+                assert_eq!(entry.kind, ActivityKind::RewardGranted);
+                assert_eq!(entry.project_id.as_deref(), Some(project));
+                assert_eq!(entry.seat_id.as_deref(), Some(seat));
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+    daemon
+        .revoke_companion_device(&project_device)
+        .await
+        .unwrap();
+    daemon.graceful_shutdown().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn local_layout_ipc_targets_the_active_database_and_supports_undo() {
+    use acr_core::settings::CampusLayoutExport;
+    use acr_daemon::ipc::{LAYOUT_EXPORT_QUERY, LAYOUT_IMPORT_QUERY};
+
+    let dir = unique_temp_dir("layout-ipc");
+    let mut config = DaemonConfig::for_testing();
+    config.data_dir = dir.clone();
+    config.database_path = dir.join("guild.sqlite");
+    config.worktrees_dir = dir.join("worktrees");
+    config.blobs_dir = dir.join("blobs");
+    config.in_memory_db = false;
+    config.seed_starter_campus = true;
+    #[cfg(windows)]
+    {
+        config.ipc_endpoint = IpcEndpoint::WindowsNamedPipe {
+            pipe_name: format!(r"\\.\pipe\acr-layout-test-{}", Uuid::new_v4()),
+        };
+    }
+    #[cfg(unix)]
+    {
+        config.ipc_endpoint = IpcEndpoint::UnixDomainSocket {
+            socket_path: dir.join("daemon.sock"),
+        };
+    }
+    let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+    daemon
+        .track_background_task(daemon.start_local_ipc_server().unwrap())
+        .await;
+    let (mut client, _) = connect_local_user_client(
+        &daemon.config().ipc_endpoint,
+        daemon.ipc_auth().local_user_token().expose_secret(),
+    )
+    .await
+    .unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    let mut layout = None;
+    for (command, path_matches) in [
+        (LAYOUT_EXPORT_QUERY, true),
+        (LAYOUT_IMPORT_QUERY, false),
+        (LAYOUT_IMPORT_QUERY, true),
+    ] {
+        let request_id = Uuid::new_v4().to_string();
+        let path = if path_matches {
+            daemon.config().database_path.clone()
+        } else {
+            dir.join("other.sqlite")
+        };
+        let args = Map::from_iter([
+            ("databasePath".into(), json!(path)),
+            ("layout".into(), json!(layout)),
+        ]);
+        client
+            .write_json_timeout(
+                &LocalUserMessage::CliQuery {
+                    request_id: request_id.clone(),
+                    command: command.into(),
+                    args,
+                },
+                timeout,
+            )
+            .await
+            .unwrap();
+        let response: LocalUserMessage =
+            serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
+        let LocalUserMessage::CliResponse {
+            request_id: actual_id,
+            ok,
+            payload,
+        } = response
+        else {
+            panic!("expected local user query response");
+        };
+        assert_eq!(actual_id, request_id);
+        assert_eq!(ok, path_matches);
+        if command == LAYOUT_EXPORT_QUERY {
+            let mut exported: CampusLayoutExport = serde_json::from_value(payload).unwrap();
+            exported.tiles[0] = batch_tile(0, 0);
+            layout = Some(exported);
+        } else if ok {
+            assert!(payload["undoId"].as_str().unwrap().starts_with("undo-"));
+        } else {
+            assert_eq!(payload["code"], json!(RejectionCode::Conflict));
+            assert_eq!(count_build_undo(daemon.store()).await, 0);
+        }
+    }
+    assert_eq!(
+        daemon.store().list_tiles().await.unwrap(),
+        layout.unwrap().tiles
+    );
+    assert!(daemon.undo_build_edit().await.unwrap().is_some());
+    assert_ne!(
+        daemon.store().list_tiles().await.unwrap()[0],
+        batch_tile(0, 0)
+    );
+
+    // P1-8: Daemon IPC `layout.import` must enforce the same MAX_LAYOUT_IMPORT_BYTES cap.
+    let oversized_req_id = Uuid::new_v4().to_string();
+    let mut oversized_layout = daemon.store().export_campus_layout().await.unwrap();
+    oversized_layout.decor[0].metadata.insert(
+        "huge".into(),
+        Value::String("x".repeat(acr_core::settings::MAX_LAYOUT_IMPORT_BYTES + 4096)),
+    );
+    let oversized_args = Map::from_iter([
+        (
+            "databasePath".into(),
+            json!(daemon.config().database_path.clone()),
+        ),
+        ("layout".into(), json!(oversized_layout)),
+    ]);
+    client
+        .write_json_timeout(
+            &LocalUserMessage::CliQuery {
+                request_id: oversized_req_id.clone(),
+                command: LAYOUT_IMPORT_QUERY.into(),
+                args: oversized_args,
+            },
+            timeout,
+        )
+        .await
+        .unwrap();
+    let oversized_resp: LocalUserMessage =
+        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
+    match oversized_resp {
+        LocalUserMessage::CliResponse {
+            request_id,
+            ok,
+            payload,
+        } => {
+            assert_eq!(request_id, oversized_req_id);
+            assert!(!ok, "oversized IPC layout.import must be rejected");
+            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
+        }
+        _ => panic!("expected CliResponse for oversized layout.import"),
+    }
+
+    // P1-6: Whitespace-padded layout exceeding MAX_LAYOUT_IMPORT_BYTES must also be rejected
+    // BEFORE Value deserialization (matching CLI raw byte limit).
+    let padded_req_id = Uuid::new_v4().to_string();
+    let ws_pad = " ".repeat(acr_core::settings::MAX_LAYOUT_IMPORT_BYTES + 256);
+    let raw_padded_frame = format!(
+        r#"{{"kind":"cli_query","requestId":"{padded_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{"databasePath":{},"layout":{{{ws_pad}"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
+        serde_json::to_string(&daemon.config().database_path).unwrap()
+    );
+    client
+        .write_raw_line_for_test(&raw_padded_frame, timeout)
+        .await
+        .unwrap();
+    let padded_resp: LocalUserMessage =
+        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
+    match padded_resp {
+        LocalUserMessage::CliResponse {
+            request_id,
+            ok,
+            payload,
+        } => {
+            assert_eq!(request_id, padded_req_id);
+            assert!(
+                !ok,
+                "whitespace-padded >1 MiB IPC layout.import must be rejected"
+            );
+            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
+        }
+        _ => panic!("expected CliResponse for whitespace-padded layout.import"),
+    }
+
+    // P1-4: Duplicate `args.layout` keys (small dummy first + >1 MiB padded second) AND duplicate
+    // top-level `args` keys MUST be rejected BEFORE serde_json::Value deserialization!
+    let dup_layout_req_id = Uuid::new_v4().to_string();
+    let dup_layout_frame = format!(
+        r#"{{"kind":"cli_query","requestId":"{dup_layout_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{"databasePath":{},"layout":{{}},"layout":{{{ws_pad}"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
+        serde_json::to_string(&daemon.config().database_path).unwrap()
+    );
+    client
+        .write_raw_line_for_test(&dup_layout_frame, timeout)
+        .await
+        .unwrap();
+    let dup_layout_resp: LocalUserMessage =
+        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
+    match dup_layout_resp {
+        LocalUserMessage::CliResponse {
+            request_id,
+            ok,
+            payload,
+        } => {
+            assert_eq!(request_id, dup_layout_req_id);
+            assert!(!ok, "duplicate args.layout keys must be rejected");
+            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
+        }
+        _ => panic!("expected CliResponse for duplicate args.layout keys"),
+    }
+
+    let dup_args_req_id = Uuid::new_v4().to_string();
+    let dup_args_frame = format!(
+        r#"{{"kind":"cli_query","requestId":"{dup_args_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{}},"args":{{"databasePath":{},"layout":{{{ws_pad}"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
+        serde_json::to_string(&daemon.config().database_path).unwrap()
+    );
+    client
+        .write_raw_line_for_test(&dup_args_frame, timeout)
+        .await
+        .unwrap();
+    let dup_args_resp: LocalUserMessage =
+        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
+    match dup_args_resp {
+        LocalUserMessage::CliResponse {
+            request_id,
+            ok,
+            payload,
+        } => {
+            assert_eq!(request_id, dup_args_req_id);
+            assert!(!ok, "duplicate top-level args keys must be rejected");
+            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
+        }
+        _ => panic!("expected CliResponse for duplicate top-level args keys"),
+    }
+
+    // P1-5: Nested duplicate keys INSIDE `args.layout` (e.g. `schemaVersion: 0` then `1`) MUST
+    // ALSO be rejected recursively BEFORE `serde_json::Value` deserialization!
+    let dup_nested_req_id = Uuid::new_v4().to_string();
+    let dup_nested_frame = format!(
+        r#"{{"kind":"cli_query","requestId":"{dup_nested_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{"databasePath":{},"layout":{{"schemaVersion":0,"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
+        serde_json::to_string(&daemon.config().database_path).unwrap()
+    );
+    client
+        .write_raw_line_for_test(&dup_nested_frame, timeout)
+        .await
+        .unwrap();
+    let dup_nested_resp: LocalUserMessage =
+        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
+    match dup_nested_resp {
+        LocalUserMessage::CliResponse {
+            request_id,
+            ok,
+            payload,
+        } => {
+            assert_eq!(request_id, dup_nested_req_id);
+            assert!(!ok, "nested duplicate schemaVersion keys must be rejected");
+            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
+        }
+        _ => panic!("expected CliResponse for nested duplicate keys"),
+    }
+
+    // P1-3: Active daemon store binds OS FileIdentity and IPC rejects any distinct SQLite file.
+    assert!(
+        daemon.store().database_file_identity().is_some(),
+        "on-disk daemon SqliteStore must bind its OS FileIdentity"
+    );
+    let distinct_db = dir.join("distinct-other.sqlite");
+    std::fs::write(&distinct_db, b"SQLite format 3\0other").unwrap();
+    let mismatch_req_id = Uuid::new_v4().to_string();
+    let mismatch_frame = format!(
+        r#"{{"kind":"cli_query","requestId":"{mismatch_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{"databasePath":{},"layout":{{"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
+        serde_json::to_string(&distinct_db).unwrap()
+    );
+    client
+        .write_raw_line_for_test(&mismatch_frame, timeout)
+        .await
+        .unwrap();
+    let mismatch_resp: LocalUserMessage =
+        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
+    match mismatch_resp {
+        LocalUserMessage::CliResponse {
+            request_id,
+            ok,
+            payload,
+        } => {
+            assert_eq!(request_id, mismatch_req_id);
+            assert!(!ok, "distinct OS FileIdentity DB must be rejected");
+            assert_eq!(payload["code"], json!(RejectionCode::Conflict));
+        }
+        _ => panic!("expected CliResponse for mismatched DB identity"),
+    }
+
+    drop(client);
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn build_batch_undo_restores_seat_object_id_and_whiteboard_object_id_monotonically() {
+    let daemon = seeded_test_daemon().await;
+    let store = daemon.store();
+    let project_id = "proj-starter-guild".to_owned();
+
+    let seat_before = store.get_seat("seat-claude-lead").await.unwrap();
+    assert_eq!(
+        seat_before.seat_object_id.as_deref(),
+        Some("obj-desk-claude")
+    );
+    let proj_before = store.get_project(&project_id).await.unwrap();
+    assert_eq!(
+        proj_before.whiteboard_object_id.as_deref(),
+        Some("obj-whiteboard-1")
+    );
+    let rev_before = proj_before.policy_revision;
+
+    let second_wb = TownObject {
+        id: "obj-whiteboard-2".into(),
+        kind: StationKind::GuildWhiteboard,
+        asset_id: "whiteboard".into(),
+        gx: 4,
+        gz: 1,
+        rot: 0,
+        project_id: Some(project_id.clone()),
+        metadata: Map::new(),
+    };
+    daemon
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: "Replace desk and add whiteboard".into(),
+            edits: vec![
+                BuildEditRequest::RemoveObject {
+                    object_id: "obj-desk-claude".into(),
+                },
+                BuildEditRequest::PlaceObject { object: second_wb },
+            ],
+        })
+        .await
+        .unwrap();
+
+    let seat_mid = store.get_seat("seat-claude-lead").await.unwrap();
+    assert_eq!(seat_mid.seat_object_id, None);
+    let proj_mid = store.get_project(&project_id).await.unwrap();
+    assert_eq!(
+        proj_mid.whiteboard_object_id.as_deref(),
+        Some("obj-whiteboard-2")
+    );
+    assert!(proj_mid.policy_revision > rev_before);
+
+    // Single Undo MUST restore BOTH seat_object_id AND whiteboard_object_id while keeping policy_revision monotonic.
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+
+    let seat_after = store.get_seat("seat-claude-lead").await.unwrap();
+    assert_eq!(
+        seat_after.seat_object_id.as_deref(),
+        Some("obj-desk-claude")
+    );
+    let proj_after = store.get_project(&project_id).await.unwrap();
+    assert_eq!(
+        proj_after.whiteboard_object_id.as_deref(),
+        Some("obj-whiteboard-1")
+    );
+    assert!(
+        proj_after.policy_revision > proj_mid.policy_revision,
+        "policy_revision must stay strictly monotonic across batch undo"
+    );
+
+    // P1-1(a): Removing inactive whiteboard A while B is active -> Undo MUST keep B active!
+    let inactive_wb_a = TownObject {
+        id: "obj-whiteboard-inactive-a".into(),
+        kind: StationKind::GuildWhiteboard,
+        asset_id: "whiteboard".into(),
+        gx: 5,
+        gz: 1,
+        rot: 0,
+        project_id: Some(project_id.clone()),
+        metadata: Map::new(),
+    };
+    let active_wb_b = TownObject {
+        id: "obj-whiteboard-active-b".into(),
+        kind: StationKind::GuildWhiteboard,
+        asset_id: "whiteboard".into(),
+        gx: 6,
+        gz: 1,
+        rot: 0,
+        project_id: Some(project_id.clone()),
+        metadata: Map::new(),
+    };
+    daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject {
+            object: inactive_wb_a,
+        })
+        .await
+        .unwrap();
+    daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject {
+            object: active_wb_b,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_project(&project_id)
+            .await
+            .unwrap()
+            .whiteboard_object_id
+            .as_deref(),
+        Some("obj-whiteboard-active-b")
+    );
+    daemon
+        .apply_build_edit(BuildEditRequest::RemoveObject {
+            object_id: "obj-whiteboard-inactive-a".into(),
+        })
+        .await
+        .unwrap();
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .get_project(&project_id)
+            .await
+            .unwrap()
+            .whiteboard_object_id
+            .as_deref(),
+        Some("obj-whiteboard-active-b"),
+        "undoing removal of inactive whiteboard A must preserve active whiteboard B"
+    );
+
+    // P1-1(b): Moving an unbound whiteboard into project + removing it in ONE batch -> Undo succeeds cleanly!
+    let unbound_wb = TownObject {
+        id: "obj-whiteboard-unbound".into(),
+        kind: StationKind::GuildWhiteboard,
+        asset_id: "whiteboard".into(),
+        gx: 7,
+        gz: 1,
+        rot: 0,
+        project_id: None,
+        metadata: Map::new(),
+    };
+    daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject { object: unbound_wb })
+        .await
+        .unwrap();
+    daemon
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: "Bind then remove whiteboard".into(),
+            edits: vec![
+                BuildEditRequest::MoveObject {
+                    object_id: "obj-whiteboard-unbound".into(),
+                    gx: 7,
+                    gz: 2,
+                    rot: 0,
+                    project_id: Some(project_id.clone()),
+                    clear_project_id: false,
+                },
+                BuildEditRequest::RemoveObject {
+                    object_id: "obj-whiteboard-unbound".into(),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .get_project(&project_id)
+            .await
+            .unwrap()
+            .whiteboard_object_id
+            .as_deref(),
+        Some("obj-whiteboard-active-b")
+    );
+    let restored_unbound = store
+        .list_objects()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|o| o.id == "obj-whiteboard-unbound")
+        .expect("unbound whiteboard must be restored");
+    assert_eq!(restored_unbound.project_id, None);
+
+    // P1-1(c): Desk-only detach + Undo restore MUST advance policy_revision on BOTH forward and undo!
+    let rev_before_desk = store
+        .get_project(&project_id)
+        .await
+        .unwrap()
+        .policy_revision;
+    daemon
+        .apply_build_edit(BuildEditRequest::RemoveObject {
+            object_id: "obj-desk-claude".into(),
+        })
+        .await
+        .unwrap();
+    let rev_after_detach = store
+        .get_project(&project_id)
+        .await
+        .unwrap()
+        .policy_revision;
+    assert!(
+        rev_after_detach > rev_before_desk,
+        "desk-only detach must advance project policy_revision"
+    );
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+    let rev_after_restore = store
+        .get_project(&project_id)
+        .await
+        .unwrap()
+        .policy_revision;
+    assert!(
+        rev_after_restore > rev_after_detach,
+        "desk-only undo restore must advance project policy_revision"
+    );
+    assert_eq!(
+        store
+            .get_seat("seat-claude-lead")
+            .await
+            .unwrap()
+            .seat_object_id
+            .as_deref(),
+        Some("obj-desk-claude")
+    );
+
+    // P1-1(d): Moving an occupied desk while explicitly supplying its existing `project_id`
+    // MUST preserve `seat_object_id` across BOTH forward move AND Undo without detaching or
+    // spuriously mutating `policy_revision`.
+    let rev_before_same_proj_move = store
+        .get_project(&project_id)
+        .await
+        .unwrap()
+        .policy_revision;
+    daemon
+        .apply_build_edit(BuildEditRequest::MoveObject {
+            object_id: "obj-desk-claude".into(),
+            gx: 4,
+            gz: 4,
+            rot: 1,
+            project_id: Some(project_id.clone()),
+            clear_project_id: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_seat("seat-claude-lead")
+            .await
+            .unwrap()
+            .seat_object_id
+            .as_deref(),
+        Some("obj-desk-claude")
+    );
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .get_seat("seat-claude-lead")
+            .await
+            .unwrap()
+            .seat_object_id
+            .as_deref(),
+        Some("obj-desk-claude"),
+        "undoing same-project move of occupied desk must preserve seat_object_id"
+    );
+    assert_eq!(
+        store
+            .get_project(&project_id)
+            .await
+            .unwrap()
+            .policy_revision,
+        rev_before_same_proj_move,
+        "same-project desk move + undo must leave policy_revision unchanged"
+    );
+
+    // P1-2: Batch-removing an active whiteboard and re-placing it under the SAME ID at a new
+    // coordinate clears and restores `whiteboard_object_id` during Undo; `policy_revision` MUST
+    // still strictly advance even though pre-undo == post-undo `whiteboard_object_id`!
+    let active_wb_obj = store
+        .list_objects()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|o| o.id == "obj-whiteboard-active-b")
+        .expect("active whiteboard B must exist");
+    let mut moved_wb = active_wb_obj.clone();
+    moved_wb.gx += 1;
+    daemon
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: "Replace active whiteboard at new coord".into(),
+            edits: vec![
+                BuildEditRequest::RemoveObject {
+                    object_id: active_wb_obj.id.clone(),
+                },
+                BuildEditRequest::PlaceObject { object: moved_wb },
+            ],
+        })
+        .await
+        .unwrap();
+    let rev_before_wb_replace_undo = store
+        .get_project(&project_id)
+        .await
+        .unwrap()
+        .policy_revision;
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+    let proj_after_wb_replace_undo = store.get_project(&project_id).await.unwrap();
+    assert_eq!(
+        proj_after_wb_replace_undo.whiteboard_object_id.as_deref(),
+        Some("obj-whiteboard-active-b")
+    );
+    assert!(
+        proj_after_wb_replace_undo.policy_revision > rev_before_wb_replace_undo,
+        "undoing clear-then-restore of active whiteboard must still advance policy_revision"
+    );
+
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn build_mode_enforces_layout_bounds_and_export_parity() {
+    let daemon = seeded_test_daemon().await;
+    let store = daemon.store();
+
+    // P1-10: Build Mode rejects out-of-bounds coords and non-allowlisted tile kinds.
+    let bad_tile_coord = daemon
+        .apply_build_edit(BuildEditRequest::SetTile {
+            tile: acr_core::domain::TownTile {
+                gx: 65,
+                gz: 0,
+                tile_kind: "tile_wood".into(),
+                variant: None,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_tile_coord.to_wire_rejection().code,
+        RejectionCode::InvalidInput
+    );
+
+    let bad_tile_kind = daemon
+        .apply_build_edit(BuildEditRequest::SetTile {
+            tile: acr_core::domain::TownTile {
+                gx: 2,
+                gz: 2,
+                tile_kind: "tile_custom".into(),
+                variant: None,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_tile_kind.to_wire_rejection().code,
+        RejectionCode::InvalidInput
+    );
+
+    let bad_obj_coord = daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject {
+            object: TownObject {
+                id: "obj-oob".into(),
+                kind: StationKind::Decor,
+                asset_id: "prop_plant".into(),
+                gx: -33,
+                gz: 0,
+                rot: 0,
+                project_id: None,
+                metadata: Map::new(),
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_obj_coord.to_wire_rejection().code,
+        RejectionCode::InvalidInput
+    );
+
+    // Export validates against schema bounds (even if an invalid tile row were injected directly).
+    sqlx::query(
+        "INSERT INTO town_tiles (gx, gz, tile_kind, variant) VALUES (65, 0, 'tile_wood', NULL)",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let export_err = store.export_campus_layout().await.unwrap_err();
+    assert_eq!(
+        export_err.to_wire_rejection().code,
+        RejectionCode::InvalidInput
+    );
+
+    // P1-8: Removing a legacy OOB tile and clicking Undo MUST succeed without wedging older Undo entries!
+    daemon
+        .apply_build_edit(BuildEditRequest::RemoveTile { gx: 65, gz: 0 })
+        .await
+        .unwrap();
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+    assert!(
+        store
+            .list_tiles()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.gx == 65 && t.gz == 0),
+        "undoing removal of a legacy OOB tile must restore it cleanly"
+    );
+
+    // P1-8: Importing a valid layout MUST cleanly replace an invalid legacy OOB snapshot!
+    let valid_replacement = acr_core::settings::CampusLayoutExport {
+        schema_version: acr_core::settings::CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+        exported_at: Utc::now(),
+        tiles: vec![batch_tile(0, 0)],
+        decor: vec![],
+    };
+    store
+        .import_campus_layout(&valid_replacement)
+        .await
+        .unwrap();
+    assert_eq!(store.list_tiles().await.unwrap(), valid_replacement.tiles);
+    // And Build Mode SetTile enforces MAX_LAYOUT_TILES (4,096).
+    let mut full_tiles = Vec::with_capacity(acr_core::settings::MAX_LAYOUT_TILES);
+    for gx in 0..64 {
+        for gz in 0..64 {
+            full_tiles.push(acr_core::domain::TownTile {
+                gx,
+                gz,
+                tile_kind: "tile_wood".into(),
+                variant: None,
+            });
+        }
+    }
+    store
+        .import_campus_layout(&acr_core::settings::CampusLayoutExport {
+            schema_version: acr_core::settings::CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+            exported_at: Utc::now(),
+            tiles: full_tiles,
+            decor: vec![],
+        })
+        .await
+        .unwrap();
+    let over_cap = daemon
+        .apply_build_edit(BuildEditRequest::SetTile {
+            tile: acr_core::domain::TownTile {
+                gx: -1,
+                gz: -1,
+                tile_kind: "tile_wood".into(),
+                variant: None,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        over_cap.to_wire_rejection().code,
+        RejectionCode::InvalidInput
+    );
+
+    // P1-8: Build Mode enforces MAX_LAYOUT_DECOR (256) so Build Mode can never create a
+    // non-exportable campus, and rejects oversized unbound decor metadata exceeding 1 MiB export cap.
+    let decor_256: Vec<TownObject> = (0..acr_core::settings::MAX_LAYOUT_DECOR)
+        .map(|i| TownObject {
+            id: format!("obj-decor-cap-{i}"),
+            kind: StationKind::Decor,
+            asset_id: "prop_plant".into(),
+            gx: (i % 32) as i32,
+            gz: (i / 32) as i32,
+            rot: 0,
+            project_id: None,
+            metadata: Map::new(),
+        })
+        .collect();
+    store
+        .import_campus_layout(&acr_core::settings::CampusLayoutExport {
+            schema_version: acr_core::settings::CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+            exported_at: Utc::now(),
+            tiles: vec![batch_tile(0, 0)],
+            decor: decor_256,
+        })
+        .await
+        .unwrap();
+    let decor_257_err = daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject {
+            object: TownObject {
+                id: "obj-decor-cap-256".into(),
+                kind: StationKind::Decor,
+                asset_id: "prop_plant".into(),
+                gx: 10,
+                gz: 10,
+                rot: 0,
+                project_id: None,
+                metadata: Map::new(),
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        decor_257_err.to_wire_rejection().code,
+        RejectionCode::InvalidInput,
+        "257th unbound decor object must be rejected by Build Mode"
+    );
+
+    // Oversized unbound decor metadata pushing serialized layout over MAX_LAYOUT_IMPORT_BYTES is rejected.
+    store
+        .import_campus_layout(&acr_core::settings::CampusLayoutExport {
+            schema_version: acr_core::settings::CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+            exported_at: Utc::now(),
+            tiles: vec![batch_tile(0, 0)],
+            decor: vec![],
+        })
+        .await
+        .unwrap();
+    let mut huge_meta = Map::new();
+    huge_meta.insert(
+        "blob".into(),
+        json!("x".repeat(acr_core::settings::MAX_LAYOUT_IMPORT_BYTES)),
+    );
+    let huge_decor_err = daemon
+        .apply_build_edit(BuildEditRequest::PlaceObject {
+            object: TownObject {
+                id: "obj-decor-huge".into(),
+                kind: StationKind::Decor,
+                asset_id: "prop_plant".into(),
+                gx: 1,
+                gz: 1,
+                rot: 0,
+                project_id: None,
+                metadata: huge_meta,
+            },
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        huge_decor_err.to_wire_rejection().code,
+        RejectionCode::InvalidInput,
+        "unbound decor pushing layout export over 1 MiB must be rejected by Build Mode"
+    );
+
+    // P1-6: Moving unbound decor from (0, 0) to (-32, -32) adds 4 JSON bytes; when a campus is
+    // within 2 bytes of the worst-case export ceiling, that MoveObject MUST be rejected so
+    // subsequent export is guaranteed to stay within MAX_LAYOUT_IMPORT_BYTES!
+    let base_layout = acr_core::settings::CampusLayoutExport {
+        schema_version: acr_core::settings::CAMPUS_LAYOUT_EXPORT_SCHEMA_VERSION,
+        exported_at: chrono::DateTime::parse_from_rfc3339("9999-12-31T23:59:59.999999999Z")
+            .unwrap()
+            .to_utc(),
+        tiles: vec![batch_tile(0, 0)],
+        decor: vec![TownObject {
+            id: "obj-edge-move".into(),
+            kind: StationKind::Decor,
+            asset_id: "prop_plant".into(),
+            gx: 0,
+            gz: 0,
+            rot: 0,
+            project_id: None,
+            metadata: Map::from_iter([("pad".into(), json!(""))]),
+        }],
+    };
+    let overhead = serde_json::to_vec(&base_layout).unwrap().len();
+    let exact_pad_len = acr_core::settings::MAX_LAYOUT_IMPORT_BYTES - 1 - overhead - 2;
+    let mut edge_layout = base_layout.clone();
+    edge_layout.decor[0]
+        .metadata
+        .insert("pad".into(), json!("p".repeat(exact_pad_len)));
+    store.import_campus_layout(&edge_layout).await.unwrap();
+    // Moving (0, 0) -> (-32, -32) adds 4 bytes (exceeding remaining 2 bytes) -> rejected!
+    let move_overflow = daemon
+        .apply_build_edit(BuildEditRequest::MoveObject {
+            object_id: "obj-edge-move".into(),
+            gx: -32,
+            gz: -32,
+            rot: 0,
+            project_id: None,
+            clear_project_id: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        move_overflow.to_wire_rejection().code,
+        RejectionCode::InvalidInput,
+        "moving unbound decor across the exact export byte boundary must be rejected"
+    );
+    // And exporting the untouched campus MUST still succeed cleanly within 1 MiB!
+    let exported_edge = store.export_campus_layout().await.unwrap();
+    assert!(
+        exported_edge.to_bounded_json_bytes().unwrap().len()
+            <= acr_core::settings::MAX_LAYOUT_IMPORT_BYTES
+    );
+
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() {
+    use acr_core::activity::ActivityKind;
+    use acr_daemon::events::DaemonEvent;
+    use acr_drivers::claude::{ClaudeCodeDriver, CLAUDE_PINNED_VERSION};
+    use acr_drivers::manifest::{DriverManifest, SchemaCompatibility};
+    use acr_drivers::protocol::{
+        DriverLaunchRequest, DriverResult, ProcessTreeTerminationProof, SessionReleaseReceipt,
+        VerifiedLaunchPlan,
+    };
+    use acr_drivers::{AgentDriver, DriverEventChannels, DriverSession};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct SubagentOpaqueClaudeDriver {
+        inner: FakeDriver,
+    }
+    struct WrapSess(Box<dyn DriverSession>);
+    #[async_trait::async_trait]
+    impl DriverSession for WrapSess {
+        fn fence(&self) -> &acr_core::runtime::SessionFence {
+            self.0.fence()
+        }
+        async fn send_fenced(
+            &self,
+            expected_fence: &acr_core::runtime::SessionFence,
+            req: acr_drivers::protocol::DriverRequest,
+        ) -> DriverResult<()> {
+            self.0.send_fenced(expected_fence, req).await
+        }
+        async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
+            self.0.release_for_pty().await
+        }
+        async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
+            let mut proof = self.0.kill_process_tree().await?;
+            proof.process_tree_id = Some("duplex-subagent-opaque".into());
+            Ok(proof)
+        }
+    }
+    #[async_trait::async_trait]
+    impl AgentDriver for SubagentOpaqueClaudeDriver {
+        fn manifest(&self) -> &DriverManifest {
+            self.inner.manifest()
+        }
+        async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
+            self.inner.probe_compatibility().await
+        }
+        async fn prepare_launch(
+            &self,
+            request: DriverLaunchRequest,
+        ) -> DriverResult<VerifiedLaunchPlan> {
+            self.inner.prepare_launch(request).await
+        }
+        async fn spawn_session(
+            &self,
+            plan: VerifiedLaunchPlan,
+        ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
+            let (client_stdout, mut server_stdout) = tokio::io::duplex(64 * 1024);
+            let (mut server_stdin, client_stdin) = tokio::io::duplex(64 * 1024);
+            let req = plan.request().clone();
+            let cwd = req.canonical_cwd.clone();
+            let plugin_name = req
+                .world_skill_dir
+                .as_deref()
+                .and_then(|d| std::path::Path::new(d).file_name())
+                .and_then(|n| n.to_str())
+                .map(String::from);
+            let perm_mode = match req.approval_mode {
+                ApprovalMode::Manual => "default",
+                ApprovalMode::AutoWorkspace => "acceptEdits",
+                ApprovalMode::FullControl => "bypassPermissions",
+            };
+            tokio::spawn(async move {
+                let opaque = "Authorization: Bearer demo-opaque-subagent-token";
+                let mut reader = BufReader::new(&mut server_stdin).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    match val.get("type").and_then(|v| v.as_str()) {
+                        Some("control_request") => {
+                            let req_id =
+                                val.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let subtype = val
+                                .get("request")
+                                .and_then(|r| r.get("subtype"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let body = match subtype {
+                                "initialize" => serde_json::json!({
+                                    "session_id": "claude-sid-subagent",
+                                    "claude_code_version": CLAUDE_PINNED_VERSION,
+                                    "cwd": cwd,
+                                    "permissionMode": perm_mode,
+                                    "plugins": plugin_name.as_ref().map(|p| vec![serde_json::json!({"name": p})]).unwrap_or_default(),
+                                    "commands": []
+                                }),
+                                "mcp_status" => serde_json::json!({
+                                    "mcpServers": [{ "name": "acr_world", "status": "connected" }]
+                                }),
+                                _ => serde_json::json!({}),
+                            };
+                            let resp = serde_json::json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": req_id,
+                                    "response": body
+                                }
+                            });
+                            let _ = server_stdout
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await;
+                            let _ = server_stdout.flush().await;
+                        }
+                        Some("user") => {
+                            // Emit synthetic Claude `task_started` & `task_notification` carrying an opaque
+                            // bearer credential in `task_id` before completing the turn.
+                            let task_started = serde_json::json!({
+                                "type": "system",
+                                "subtype": "task_started",
+                                "task_id": format!("task-{opaque}"),
+                                "description": format!("Helper {opaque}"),
+                                "session_id": "claude-sid-subagent"
+                            });
+                            let task_done = serde_json::json!({
+                                "type": "system",
+                                "subtype": "task_notification",
+                                "task_id": format!("task-{opaque}"),
+                                "status": "completed",
+                                "summary": format!("Done {opaque}"),
+                                "session_id": "claude-sid-subagent"
+                            });
+                            let result_frame = serde_json::json!({
+                                "type": "result",
+                                "subtype": "success",
+                                "is_error": false,
+                                "session_id": "claude-sid-subagent",
+                                "result": "ok"
+                            });
+                            let _ = server_stdout
+                                .write_all(
+                                    format!("{task_started}\n{task_done}\n{result_frame}\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                            let _ = server_stdout.flush().await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (inner, ch) = ClaudeCodeDriver::new()
+                .spawn_with_duplex(
+                    req,
+                    CLAUDE_PINNED_VERSION.to_string(),
+                    1,
+                    client_stdout,
+                    client_stdin,
+                    None,
+                )
+                .await?;
+            Ok((Box::new(WrapSess(inner)), ch))
+        }
+    }
+
+    let dir = unique_temp_dir("subagent-opaque");
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let daemon = seeded_test_daemon().await;
+    sqlx::query("UPDATE projects SET repo_path = ? WHERE id = 'proj-starter-guild'")
+        .bind(repo_dir.to_string_lossy().as_ref())
+        .execute(daemon.store().pool())
+        .await
+        .unwrap();
+    let mut events = daemon.subscribe_events();
+    daemon
+        .runtime()
+        .register_driver(Arc::new(SubagentOpaqueClaudeDriver {
+            inner: FakeDriver::new(HarnessKind::ClaudeCode),
+        }))
+        .await
+        .unwrap();
+    daemon.start_dispatch_worker().await;
+
+    let ack = daemon
+        .admit_operation(
+            &Principal::Desktop,
+            OperationAdmissionRequest {
+                client_request_id: "subagent-opaque-1".into(),
+                target: DispatchTarget::Seat {
+                    seat_id: "seat-claude-lead".into(),
+                },
+                input: PromptInputEnvelope::LiteralPrompt {
+                    text: "spawn subagent".into(),
+                    attributed_context: vec![],
+                },
+                expected_turn_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..40 {
+        let op = daemon
+            .store()
+            .get_operation(&ack.operation_id)
+            .await
+            .unwrap();
+        if op.state == OperationState::Completed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let entries = daemon
+        .list_activity(&Principal::Desktop, Some(50), None)
+        .await
+        .unwrap();
+    let subagent_entries: Vec<_> = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                ActivityKind::SubagentSpawned | ActivityKind::SubagentFinished
+            )
+        })
+        .collect();
+    assert!(
+        !subagent_entries.is_empty(),
+        "expected synthetic Claude subagent activity entries"
+    );
+    for entry in &entries {
+        assert!(!entry.title.contains("demo-opaque-subagent-token"));
+        assert!(!entry
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("demo-opaque-subagent-token"));
+    }
+    while let Ok(ev) = events.try_recv() {
+        if let DaemonEvent::ActivityLogged {
+            entry,
+            daemon_epoch,
+        } = ev
+        {
+            assert_eq!(daemon_epoch, Some(daemon.daemon_epoch()));
+            assert!(!entry.title.contains("demo-opaque-subagent-token"));
+            assert!(!entry
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("demo-opaque-subagent-token"));
+        }
+    }
+
+    daemon.graceful_shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn activity_excludes_free_text_opaque_credentials_and_records_task_creation() {
+    use acr_core::activity::{ActivityEntry, ActivityKind};
+    use acr_daemon::events::DaemonEvent;
+
+    let daemon = seeded_test_daemon().await;
+    let mut events = daemon.subscribe_events();
+    let project_id = "proj-starter-guild".to_owned();
+    let opaque_secret = "Authorization: Bearer demo-opaque-credential";
+
+    // 1. Batch label with opaque credential + Undo must NEVER leak into activity_log or WS.
+    daemon
+        .apply_build_edit(BuildEditRequest::Batch {
+            label: format!("Batch {opaque_secret}"),
+            edits: vec![BuildEditRequest::SetTile {
+                tile: batch_tile(3, 3),
+            }],
+        })
+        .await
+        .unwrap();
+    daemon.undo_last_build_edit().await.unwrap().unwrap();
+
+    // 2. Desktop task creation + transition with opaque credential in title must record fixed summaries only.
+    let task = daemon
+        .create_whiteboard_task(&project_id, &format!("Fix {opaque_secret}"), "desc")
+        .await
+        .unwrap();
+    daemon
+        .transition_whiteboard_task(
+            &Principal::Desktop,
+            &task.task_id,
+            task.version,
+            acr_core::whiteboard::WhiteboardTaskStatus::InProgress,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3. Companion HTTP task creation must also record activity without leaking free text.
+    let origin = "https://tasks.guild.example.test";
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.seed_starter_campus = true;
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+    cfg.companion.allowed_origin = Some(origin.into());
+    let comp_daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let task_device = "dev-task-writer".to_owned();
+    comp_daemon
+        .store()
+        .enroll_device(
+            &task_device,
+            "Task device",
+            &["companion:read".into(), "companion:write".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    let session = comp_daemon
+        .companion_auth()
+        .issue_session_for_device(&task_device)
+        .unwrap();
+    let comp_router = build_companion_router(
+        comp_daemon.clone(),
+        comp_daemon.companion_auth().clone(),
+        comp_daemon.ws_registry().clone(),
+    )
+    .unwrap();
+    let create_resp = comp_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(format!("/api/v1/projects/{project_id}/whiteboard/tasks"))
+                .header(header::ORIGIN, origin)
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", session.session_cookie_value),
+                )
+                .header("x-acr-csrf", &session.csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "title": format!("Companion {opaque_secret}"),
+                        "descriptionMd": "notes"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+    let comp_activity_resp = comp_router
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/activity")
+                .header(
+                    header::COOKIE,
+                    format!("acr_session={}", session.session_cookie_value),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_activity_resp.status(), StatusCode::OK);
+    let comp_entries: Vec<ActivityEntry> = serde_json::from_slice(
+        &axum::body::to_bytes(comp_activity_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        comp_entries
+            .iter()
+            .any(|e| e.kind == ActivityKind::WhiteboardUpdated
+                && e.title == "Created whiteboard task"),
+        "Companion HTTP task creation must record safe fixed-summary activity"
+    );
+    for entry in &comp_entries {
+        assert!(!entry.title.contains("demo-opaque-credential"));
+        assert!(!entry
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("demo-opaque-credential"));
+    }
+
+    // Verify desktop activity log & live broadcast events contain ZERO opaque credentials.
+    let desktop_entries = daemon
+        .list_activity(&Principal::Desktop, None, None)
+        .await
+        .unwrap();
+    assert!(desktop_entries
+        .iter()
+        .any(|e| e.detail.as_deref() == Some("Applied batch layout update (1 edits)")));
+    assert!(desktop_entries
+        .iter()
+        .any(|e| e.title == "Created whiteboard task"));
+    assert!(desktop_entries
+        .iter()
+        .any(|e| e.detail.as_deref() == Some("Updated whiteboard task status: in_progress")));
+    for entry in &desktop_entries {
+        assert!(!entry.title.contains("demo-opaque-credential"));
+        assert!(!entry
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("demo-opaque-credential"));
+    }
+
+    let mut seen_ws_entries = 0;
+    while let Ok(ev) = events.try_recv() {
+        if let DaemonEvent::ActivityLogged {
+            entry,
+            daemon_epoch,
+        } = ev
+        {
+            assert_eq!(daemon_epoch, Some(daemon.daemon_epoch()));
+            seen_ws_entries += 1;
+            assert!(!entry.title.contains("demo-opaque-credential"));
+            assert!(!entry
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("demo-opaque-credential"));
+        }
+    }
+    assert!(seen_ws_entries >= 4);
+
+    comp_daemon.graceful_shutdown().await.unwrap();
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn activity_records_turn_lifecycle_and_deduplicates_approval_decisions() {
+    use acr_core::activity::ActivityKind;
+    use acr_daemon::events::DaemonEvent;
+
+    let daemon = seeded_test_daemon().await;
+    let mut events = daemon.subscribe_events();
+    daemon
+        .runtime()
+        .register_default_fake_drivers()
+        .await
+        .unwrap();
+    daemon.start_dispatch_worker().await;
+
+    let ack = daemon
+        .admit_operation(
+            &Principal::Desktop,
+            OperationAdmissionRequest {
+                client_request_id: "activity-turn-1".into(),
+                target: DispatchTarget::Seat {
+                    seat_id: "seat-gpt-lead".into(),
+                },
+                input: PromptInputEnvelope::LiteralPrompt {
+                    text: "ping activity lifecycle".into(),
+                    attributed_context: vec![],
+                },
+                expected_turn_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    for _ in 0..40 {
+        let op = daemon
+            .store()
+            .get_operation(&ack.operation_id)
+            .await
+            .unwrap();
+        if op.state == OperationState::Completed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let kinds = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut kinds = Vec::new();
+        while kinds.len() < 2 {
+            if let DaemonEvent::ActivityLogged {
+                entry,
+                daemon_epoch,
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(daemon_epoch, Some(daemon.daemon_epoch()));
+                assert_eq!(entry.project_id.as_deref(), Some("proj-starter-guild"));
+                assert_eq!(entry.seat_id.as_deref(), Some("seat-gpt-lead"));
+                kinds.push(entry.kind);
+            }
+        }
+        kinds
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        kinds,
+        [ActivityKind::TurnStarted, ActivityKind::TurnCompleted]
+    );
+
+    // Verify approval decision retries do not append duplicate ActivityKind::ApprovalResolved rows.
+    daemon
+        .store()
+        .record_harness_session(
+            &"conn-act-app".into(),
+            &"seat-claude-lead".into(),
+            HarnessKind::ClaudeCode,
+            "2.1.330",
+            "h-act-app",
+            Some("sess-act-app"),
+            "C:\\repo",
+            TrustProfile::Untrusted,
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+    let app = make_pending_approval(
+        "app-act-dedup",
+        "conn-act-app",
+        "seat-claude-lead",
+        daemon.daemon_epoch(),
+        1,
+        NativeRequestId::Int { value: 7 },
+        ApprovalRiskClass::Low,
+        "cargo check",
+    );
+    daemon.store().record_pending_approval(&app).await.unwrap();
+    let req = acr_core::policy::ApprovalDecisionRequest {
+        approval_id: "app-act-dedup".into(),
+        seat_id: "seat-claude-lead".into(),
+        connection_id: "conn-act-app".into(),
+        daemon_epoch: daemon.daemon_epoch(),
+        conn_gen: 1,
+        choice: acr_core::runtime::ApprovalChoice::AllowOnce,
+        resolution: None,
+        canonical_action_digest: app.canonical_action_digest.clone(),
+        remote_challenge_token: None,
+        client_request_id: "act-app-retry-1".into(),
+    };
+    daemon
+        .decide_approval(&Principal::Desktop, req.clone())
+        .await
+        .unwrap();
+    daemon
+        .decide_approval(&Principal::Desktop, req)
+        .await
+        .unwrap();
+
+    let resolved_count = daemon
+        .list_activity(&Principal::Desktop, Some(200), None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind == ActivityKind::ApprovalResolved
+                && e.seat_id.as_deref() == Some("seat-claude-lead")
+        })
+        .count();
+    assert_eq!(
+        resolved_count, 1,
+        "idempotent approval decision retries must not add duplicate activity"
+    );
+
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn round6_p0_p1_p2_vfs_identity_head_range_weak_if_range_and_activity_rowid_retention() {
+    use acr_core::activity::ActivityKind;
+    use acr_core::sqlite::SqliteStore;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    // 1. P0-1 & P1-1: On-disk SqliteStore binds VFS handle identity upfront, read-only export
+    //    verifies SQLite's main VFS handle identity directly, and existing-handle overwrite
+    //    rejects a freshly hard-linked live `-wal` file (link_count > 1) without truncating it!
+    let dir = std::env::temp_dir().join(format!("acr-r6-gate-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("r6-vfs.sqlite");
+    let store = SqliteStore::open(&db_path, false).await.unwrap();
+    store.seed_starter_campus_if_empty().await.unwrap();
+    let expected_id = acr_core::artifact_fs::file_identity_no_follow(&db_path).unwrap();
+    assert_eq!(
+        store.database_file_identity(),
+        Some(expected_id),
+        "SqliteStore::open must bind main VFS handle identity matching on-disk file"
+    );
+
+    let (exported, protected) =
+        SqliteStore::export_campus_layout_read_only_with_protected(&db_path)
+            .await
+            .unwrap();
+    assert!(!exported.tiles.is_empty());
+    assert!(
+        protected.iter().any(|t| t.file_id == Some(expected_id)),
+        "read-only export must protect exact SQLite main VFS file identity"
+    );
+
+    // P0-1 regression: hard-link a live `-wal` file to an export destination AFTER protected
+    // targets were captured (simulate stale targets without that WAL file_id) -> must fail closed
+    // with Conflict due to `link_count > 1` AND preserve every byte of the live `-wal` file!
+    let mut wal_path_raw = std::ffi::OsString::from(db_path.as_os_str());
+    wal_path_raw.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_path_raw);
+    assert!(wal_path.exists(), "WAL file must exist after seeding");
+    let wal_before = std::fs::read(&wal_path).unwrap();
+    assert!(!wal_before.is_empty());
+    let hardlinked_wal_dest = dir.join("stale-wal-hardlink-export.json");
+    std::fs::hard_link(&wal_path, &hardlinked_wal_dest).unwrap();
+    let stale_protected: Vec<_> = protected
+        .iter()
+        .filter(|t| t.file_id == Some(expected_id))
+        .cloned()
+        .collect();
+    let hl_err = acr_core::artifact_fs::write_layout_export_atomic_safe(
+        &hardlinked_wal_dest,
+        &stale_protected,
+        b"{\"clobber\":true}",
+    )
+    .unwrap_err();
+    assert_eq!(
+        hl_err.to_wire_rejection().code,
+        RejectionCode::Conflict,
+        "multiply hard-linked destination (e.g. live -wal) must fail closed with Conflict"
+    );
+    assert_eq!(
+        std::fs::read(&wal_path).unwrap(),
+        wal_before,
+        "live -wal bytes must remain 100% untouched after rejecting hard-linked export destination"
+    );
+    std::fs::remove_file(&hardlinked_wal_dest).unwrap();
+
+    // P2-2 synchronized post-lock hardlink regression: test thread holds the exclusive OS lock on
+    // `post_lock_dest`, spawns the exporter thread (which passes pre-lock `link_count == 1` and
+    // blocks waiting on the lock), creates a hard link WHILE holding the lock, then releases the
+    // lock -> exporter MUST hit the post-lock `link_count != 1` guard, return `Conflict`, and
+    // leave `post_lock_dest` bytes 100% unmodified!
+    let post_lock_dest = dir.join("post-lock-hardlink-export.json");
+    let post_lock_peer = dir.join("post-lock-hardlink-peer.json");
+    let untouched_bytes = b"{\"postLockUntouched\":true}";
+    std::fs::write(&post_lock_dest, untouched_bytes).unwrap();
+    let lock_holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&post_lock_dest)
+        .unwrap();
+    lock_holder.lock().unwrap();
+    let (at_lock_tx, at_lock_rx) = std::sync::mpsc::channel();
+    let dest_for_thread = post_lock_dest.clone();
+    let exporter_thread = std::thread::spawn(move || {
+        // Synchronize strictly AFTER the exporter's pre-lock `link_count == 1` check passes and
+        // immediately BEFORE it enters `verified_file.lock()`, mathematically proving the hard
+        // link is created while the exporter is contending on the exclusive lock.
+        acr_core::artifact_fs::set_before_existing_export_lock_hook_for_test(move || {
+            at_lock_tx.send(()).unwrap();
+        });
+        acr_core::artifact_fs::write_layout_export_atomic_safe(
+            &dest_for_thread,
+            &[],
+            b"{\"clobberAfterLock\":true}",
+        )
+    });
+    at_lock_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("exporter thread must observe exclusive lock contention after pre-lock checks");
+    assert!(
+        !exporter_thread.is_finished(),
+        "exporter thread must be blocked waiting on the exclusive lock after pre-lock checks"
+    );
+    // Create the hard link WHILE the exporter is blocked on the exclusive lock!
+    std::fs::hard_link(&post_lock_dest, &post_lock_peer).unwrap();
+    assert!(
+        !exporter_thread.is_finished(),
+        "exporter thread must remain blocked until exclusive lock is released"
+    );
+    lock_holder.unlock().unwrap();
+    drop(lock_holder);
+    let post_lock_err = exporter_thread.join().unwrap().unwrap_err();
+    let post_lock_wire = post_lock_err.to_wire_rejection();
+    assert_eq!(
+        post_lock_wire.code,
+        RejectionCode::Conflict,
+        "post-lock link_count != 1 check must reject hard link created while waiting for lock"
+    );
+    assert!(
+        post_lock_wire
+            .message
+            .contains("after acquiring exclusive lock (link count 2)"),
+        "expected post-lock link-count rejection detail, got: {}",
+        post_lock_wire.message
+    );
+    assert_eq!(
+        std::fs::read(&post_lock_dest).unwrap(),
+        untouched_bytes,
+        "destination bytes must remain 100% unmodified when rejected by post-lock check"
+    );
+    std::fs::remove_file(&post_lock_peer).unwrap();
+    std::fs::remove_file(&post_lock_dest).unwrap();
+
+    // P2-2 regression: concurrent overwrites to an existing regular destination serialize cleanly
+    // under exclusive file lock with zero interleaved trailing bytes.
+    let race_dest = dir.join("concurrent-export.json");
+    std::fs::write(&race_dest, b"{}").unwrap();
+    let payload_a = serde_json::to_vec(&serde_json::json!({
+        "kind": "payload_a",
+        "pad": "A".repeat(4096),
+    }))
+    .unwrap();
+    let payload_b = serde_json::to_vec(&serde_json::json!({
+        "kind": "payload_b",
+        "pad": "B".repeat(512),
+    }))
+    .unwrap();
+    let d1 = race_dest.clone();
+    let d2 = race_dest.clone();
+    let pa = payload_a.clone();
+    let pb = payload_b.clone();
+    let p1 = protected.clone();
+    let p2 = protected.clone();
+    let t1 = std::thread::spawn(move || {
+        for _ in 0..16 {
+            acr_core::artifact_fs::write_layout_export_atomic_safe(&d1, &p1, &pa).unwrap();
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        for _ in 0..16 {
+            acr_core::artifact_fs::write_layout_export_atomic_safe(&d2, &p2, &pb).unwrap();
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    let final_race_bytes = std::fs::read(&race_dest).unwrap();
+    assert!(
+        final_race_bytes == payload_a || final_race_bytes == payload_b,
+        "exclusive lock must prevent interleaved trailing bytes across concurrent exports"
+    );
+
+    // 2. P2-2: Monotonic rowid retention survives clock rollback / future-skewed rows!
+    let future_dt = Utc::now() + chrono::Duration::days(10);
+    let future_rfc = future_dt.to_rfc3339();
+    let future_ms = future_dt.timestamp_millis();
+    for i in 0..acr_core::sqlite::activity::ACTIVITY_LOG_MAX_ENTRIES {
+        sqlx::query(
+            "INSERT INTO activity_log (id, kind, created_at, created_at_ms, project_id, seat_id, title, detail)
+             VALUES (?, 'whiteboard_updated', ?, ?, 'proj-starter-guild', NULL, ?, NULL)",
+        )
+        .bind(format!("future-skew-{i}"))
+        .bind(&future_rfc)
+        .bind(future_ms + i)
+        .bind(format!("Future skewed event {i}"))
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    let fresh_entry = store
+        .append_activity(
+            ActivityKind::WhiteboardUpdated,
+            Some("proj-starter-guild".into()),
+            None,
+            "Current-clock event after rollback",
+            None,
+        )
+        .await
+        .unwrap();
+    let listed = store.list_activity(10, None, None).await.unwrap();
+    assert_eq!(
+        listed.first().map(|e| e.id.as_str()),
+        Some(fresh_entry.id.as_str()),
+        "monotonic rowid ordering/retention must keep new rows first even after backward clock skew"
+    );
+    drop(store);
+
+    // 3. P2-1: RFC 9110 §14.2 HEAD + Range returns 200 OK full Content-Length & empty body;
+    //    RFC 9110 §13.1.5 / §8.8.2.2 weak fresh (<1s) Last-Modified If-Range falls back to 200 OK.
+    let web_dir = dir.join("web");
+    let assets_dir = web_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    let bundle_bytes = b"console.log('r6');";
+    std::fs::write(assets_dir.join("index-r6.js"), bundle_bytes).unwrap();
+    std::fs::write(web_dir.join("index.html"), b"<html><body>r6</body></html>").unwrap();
+
+    let mut cfg = DaemonConfig::for_testing();
+    cfg.data_dir = dir.clone();
+    cfg.static_web_dir = Some(web_dir);
+    cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
+    cfg.companion.allowed_origin = Some("https://127.0.0.1:4173".into());
+    let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+
+    // First fetch to get `Last-Modified` and strong `ETag` headers.
+    let get_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/assets/index-r6.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let fresh_lm = get_resp
+        .headers()
+        .get(header::LAST_MODIFIED)
+        .expect("flat asset must include Last-Modified")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let strong_etag = get_resp
+        .headers()
+        .get(header::ETAG)
+        .expect("flat asset must include strong ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // HEAD + Range MUST ignore Range per RFC 9110 §14.2 -> 200 OK, full Content-Length, empty body.
+    let head_range_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/assets/index-r6.js")
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        head_range_resp.status(),
+        StatusCode::OK,
+        "HEAD with Range must ignore Range and return 200 OK"
+    );
+    assert!(
+        head_range_resp
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .is_none(),
+        "HEAD 200 OK must not include Content-Range"
+    );
+    assert_eq!(
+        head_range_resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(bundle_bytes.len().to_string().as_str()),
+        "HEAD 200 OK must advertise full Content-Length"
+    );
+    let head_body = axum::body::to_bytes(head_range_resp.into_body(), 1024)
+        .await
+        .unwrap();
+    assert!(head_body.is_empty());
+
+    // Deterministic P2-1: ANY HTTP-date `If-Range` (whether matching `Last-Modified` or historical)
+    // falls back to `200 OK` full body (zero wall-clock `< 1s` assumption).
+    for date_validator in [&fresh_lm[..], "Wed, 21 Oct 2015 07:28:00 GMT"] {
+        let date_if_range_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/assets/index-r6.js")
+                    .header(header::RANGE, "bytes=0-3")
+                    .header(header::IF_RANGE, date_validator)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            date_if_range_resp.status(),
+            StatusCode::OK,
+            "date-form If-Range must deterministically fall back to 200 OK full body"
+        );
+        let full_body = axum::body::to_bytes(date_if_range_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(full_body.as_ref(), bundle_bytes);
+    }
+
+    // Matching strong quoted ETag `If-Range` still returns `206 Partial Content` cleanly.
+    let etag_if_range_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/assets/index-r6.js")
+                .header(header::RANGE, "bytes=0-3")
+                .header(header::IF_RANGE, &strong_etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        etag_if_range_resp.status(),
+        StatusCode::PARTIAL_CONTENT,
+        "matching strong ETag If-Range must return 206 Partial Content"
+    );
+    let partial_body = axum::body::to_bytes(etag_if_range_resp.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(partial_body.as_ref(), &bundle_bytes[0..=3]);
+
+    daemon.graceful_shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }

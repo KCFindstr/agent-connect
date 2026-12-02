@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
     rename_all_fields = "camelCase"
 )]
 pub enum DaemonEvent {
+    ActivityLogged {
+        entry: acr_core::activity::ActivityEntry,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_epoch: Option<DaemonEpoch>,
+    },
     CampusUpdated {
         daemon_epoch: DaemonEpoch,
         reason: String,
@@ -49,4 +54,46 @@ pub enum DaemonEvent {
         ledger: String,
     },
     DaemonDraining,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acr_core::activity::{ActivityEntry, ActivityKind};
+
+    fn sample_entry() -> ActivityEntry {
+        ActivityEntry {
+            id: "act-1".into(),
+            kind: ActivityKind::BuildEdited,
+            created_at: serde_json::from_str("\"2026-12-01T12:00:00Z\"").unwrap(),
+            project_id: Some("proj-1".into()),
+            seat_id: Some("seat-1".into()),
+            title: "Applied campus layout edit".into(),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn activity_logged_serializes_optional_daemon_epoch() {
+        let with_epoch = DaemonEvent::ActivityLogged {
+            entry: sample_entry(),
+            daemon_epoch: Some(7),
+        };
+        let encoded = serde_json::to_value(&with_epoch).unwrap();
+        assert_eq!(encoded["kind"], "activity_logged");
+        assert_eq!(encoded["daemonEpoch"], 7);
+
+        let without_epoch = DaemonEvent::ActivityLogged {
+            entry: sample_entry(),
+            daemon_epoch: None,
+        };
+        let encoded_none = serde_json::to_value(&without_epoch).unwrap();
+        assert!(encoded_none.get("daemonEpoch").is_none());
+
+        let decoded: DaemonEvent = serde_json::from_value(encoded_none).unwrap();
+        match decoded {
+            DaemonEvent::ActivityLogged { daemon_epoch, .. } => assert_eq!(daemon_epoch, None),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
 }

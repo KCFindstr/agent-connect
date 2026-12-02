@@ -2,9 +2,12 @@
 //! plus strictly loopback-only opt-in `--dev-http` router for local Vite frontend testing.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::SocketAddr;
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
+use acr_core::activity::ActivityEntry;
 use acr_core::commands::{CommandCatalog, CommandInvokeRequest, CommandInvokeResponse};
 use acr_core::domain::{CollaborationMode, ProjectPod, UpdateProjectRequest};
 use acr_core::error::{CoreError, CoreRejection, CoreResult, RejectionCode};
@@ -19,11 +22,13 @@ use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
 use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot, CompanionProjectSummary};
 use acr_core::whiteboard::{WhiteboardPost, WhiteboardTask};
 use async_trait::async_trait;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, IF_MODIFIED_SINCE, LAST_MODIFIED,
-    ORIGIN, REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, ETAG, HOST, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, ORIGIN,
+    RANGE, REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -31,6 +36,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Mutex};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -459,6 +465,24 @@ async fn event_permitted_for_scope_live(
         return true;
     }
     match event {
+        DaemonEvent::ActivityLogged { entry, .. } => {
+            // Strict null-scope exclusion: any scoped remote Companion token (project: and/or seat:)
+            // must ONLY receive activity rows attributed to BOTH a non-null project and non-null seat.
+            let (Some(pid), Some(sid)) = (entry.project_id.as_ref(), entry.seat_id.as_ref()) else {
+                return false;
+            };
+            if let Some(allowed) = proj_allow {
+                if !allowed.iter().any(|p| p == pid) {
+                    return false;
+                }
+            }
+            if let Some(allowed) = seat_allow {
+                if !allowed.iter().any(|s| s == sid) {
+                    return false;
+                }
+            }
+            true
+        }
         DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
         | DaemonEvent::SeatSpeechBubble { seat_id, .. }
         | DaemonEvent::SeatEmote { seat_id, .. }
@@ -581,11 +605,15 @@ fn percent_decode_path_lossy(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn normalize_route_segment(seg: &str) -> String {
+    seg.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+}
+
 fn is_api_namespace_path(raw_path: &str) -> bool {
     let matches_api = |p: &str| {
         p.split(['/', '\\'])
             .find(|seg| !seg.is_empty() && *seg != ".")
-            .is_some_and(|first_seg| first_seg.eq_ignore_ascii_case("api"))
+            .is_some_and(|first_seg| normalize_route_segment(first_seg) == "api")
     };
     matches_api(raw_path) || matches_api(&percent_decode_path_lossy(raw_path))
 }
@@ -622,8 +650,122 @@ async fn mark_document_response_middleware(req: Request, next: Next) -> Response
     response
 }
 
+fn collect_if_none_match_headers(headers: &HeaderMap) -> Option<Vec<Vec<u8>>> {
+    let mut found = false;
+    let mut out = Vec::new();
+    for val in headers.get_all(IF_NONE_MATCH) {
+        found = true;
+        out.push(val.as_bytes().to_vec());
+    }
+    found.then_some(out)
+}
+
+fn trim_http_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first == b' ' || first == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b' ' || last == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn split_etag_list_bytes(raw: &[u8]) -> Vec<&[u8]> {
+    let mut tokens = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    for (i, &b) in raw.iter().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                tokens.push(trim_http_ows(&raw[start..i]));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    tokens.push(trim_http_ows(&raw[start..]));
+    tokens
+}
+
+fn if_none_match_list_matches(header_values: &[Vec<u8>], current_etag: Option<&[u8]>) -> bool {
+    let current_opaque = current_etag.map(|etag| etag.strip_prefix(b"W/").unwrap_or(etag));
+    for header_value in header_values {
+        for candidate in split_etag_list_bytes(header_value) {
+            if candidate == b"*" {
+                return true;
+            }
+            if let Some(cur_opaque) = current_opaque {
+                let candidate_opaque = candidate.strip_prefix(b"W/").unwrap_or(candidate);
+                if candidate_opaque.len() >= 2
+                    && candidate_opaque.starts_with(b"\"")
+                    && candidate_opaque.ends_with(b"\"")
+                    && candidate_opaque == cur_opaque
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn if_none_match_has_wildcard(header_values: &[Vec<u8>]) -> bool {
+    header_values
+        .iter()
+        .any(|hv| split_etag_list_bytes(hv).into_iter().any(|tok| tok == b"*"))
+}
+
+fn parse_single_byte_range(raw: &str, total_len: usize) -> Option<Result<(usize, usize), ()>> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        // Ignore multi-range requests and return full 200 per RFC 9110 §14.2.
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if total_len == 0 {
+        return Some(Err(()));
+    }
+    if start_s.is_empty() {
+        let suffix: usize = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some(Ok((start, total_len - 1)));
+    }
+    let start: usize = start_s.trim().parse().ok()?;
+    if start >= total_len {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        let parsed: usize = end_s.trim().parse().ok()?;
+        if parsed < start {
+            return Some(Err(()));
+        }
+        parsed.min(total_len - 1)
+    };
+    Some(Ok((start, end)))
+}
+
 async fn companion_static_conditional_middleware(mut req: Request, next: Next) -> Response {
-    let ims_secs = if matches!(*req.method(), Method::GET | Method::HEAD) {
+    let is_get_or_head = matches!(*req.method(), Method::GET | Method::HEAD);
+    let inm_headers = if is_get_or_head {
+        collect_if_none_match_headers(req.headers())
+    } else {
+        None
+    };
+    let ims_secs = if is_get_or_head {
         req.headers()
             .get(IF_MODIFIED_SINCE)
             .and_then(|v| v.to_str().ok())
@@ -632,6 +774,17 @@ async fn companion_static_conditional_middleware(mut req: Request, next: Next) -
         None
     };
 
+    if inm_headers.is_some() {
+        req.headers_mut().remove(IF_NONE_MATCH);
+    }
+    if inm_headers
+        .as_deref()
+        .is_some_and(if_none_match_has_wildcard)
+    {
+        // Per RFC 9110 §13.2.2, `If-None-Match` is evaluated before `Range`; removing `Range`
+        // when `*` is present prevents `ServeDir` from returning 416 ahead of 304.
+        req.headers_mut().remove(RANGE);
+    }
     if ims_secs.is_some() {
         req.headers_mut().remove(IF_MODIFIED_SINCE);
     }
@@ -646,28 +799,39 @@ async fn companion_static_conditional_middleware(mut req: Request, next: Next) -
         response.extensions_mut().insert(CompanionDocumentResponse);
     }
 
-    if let Some(ims) = ims_secs {
-        if matches!(
-            response.status(),
-            StatusCode::OK | StatusCode::PARTIAL_CONTENT
-        ) {
-            let last_mod_secs = response
+    if matches!(
+        response.status(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT
+    ) {
+        // Per RFC 9110 §13.1.3, when `If-None-Match` is present it takes precedence over
+        // `If-Modified-Since`; `If-None-Match: *` matches any existing representation even
+        // when no `ETag` header is present, while a non-matching tag never falls through to 304.
+        let not_modified = if let Some(ref inm_list) = inm_headers {
+            let current_etag = response.headers().get(ETAG).map(|v| v.as_bytes());
+            if_none_match_list_matches(inm_list, current_etag)
+        } else if let Some(ims) = ims_secs {
+            response
                 .headers()
                 .get(LAST_MODIFIED)
                 .and_then(|v| v.to_str().ok())
-                .and_then(parse_http_date_unix_secs);
-            if let Some(last_mod) = last_mod_secs {
-                if last_mod <= ims {
-                    let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
-                    if let Some(lm) = response.headers().get(LAST_MODIFIED).cloned() {
-                        not_mod.headers_mut().insert(LAST_MODIFIED, lm);
-                    }
-                    if is_doc {
-                        not_mod.extensions_mut().insert(CompanionDocumentResponse);
-                    }
-                    return not_mod;
-                }
+                .and_then(parse_http_date_unix_secs)
+                .is_some_and(|last_mod| last_mod <= ims)
+        } else {
+            false
+        };
+
+        if not_modified {
+            let mut not_mod = StatusCode::NOT_MODIFIED.into_response();
+            if let Some(etag) = response.headers().get(ETAG).cloned() {
+                not_mod.headers_mut().insert(ETAG, etag);
             }
+            if let Some(lm) = response.headers().get(LAST_MODIFIED).cloned() {
+                not_mod.headers_mut().insert(LAST_MODIFIED, lm);
+            }
+            if is_doc {
+                not_mod.extensions_mut().insert(CompanionDocumentResponse);
+            }
+            return not_mod;
         }
     }
 
@@ -732,6 +896,619 @@ async fn companion_ingress_guard_middleware(
     next.run(req).await
 }
 
+const ALLOWED_ASSET_PACKS: &[&str] = &["pack-default", "pack-modern", "pack-cyberpunk"];
+const MAX_PACK_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+const DEV_STATIC_CSP: &str = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:;";
+
+fn resolve_strict_packs_root_mounts(
+    packs_root: &FsPath,
+) -> Vec<(&'static str, acr_core::artifact_fs::PinnedContainmentRoot)> {
+    let Ok(root) = acr_core::artifact_fs::PinnedContainmentRoot::open(packs_root) else {
+        return Vec::new();
+    };
+    ALLOWED_ASSET_PACKS
+        .iter()
+        .filter_map(|&pack_id| {
+            root.open_child_dir(pack_id)
+                .ok()
+                .map(|pinned| (pack_id, pinned))
+        })
+        .collect()
+}
+
+fn resolve_static_asset_pack_mounts(
+    static_assets_dir: &FsPath,
+) -> Vec<(&'static str, acr_core::artifact_fs::PinnedContainmentRoot)> {
+    // Pin the configured asset root FIRST via component-by-component no-follow walk so
+    // mount validation and request serving operate on the exact same kernel directory handles.
+    let Ok(root) = acr_core::artifact_fs::PinnedContainmentRoot::open(static_assets_dir) else {
+        return Vec::new();
+    };
+    let has_any_pack_child = match root.has_any_child_with_prefix("pack-") {
+        Ok(found) => found,
+        Err(_) => return Vec::new(),
+    };
+
+    // Select legacy single-pack mode ONLY when the pinned root has NO `pack-*` child entries
+    // (neither allowlisted nor unallowlisted like `pack-private`, nor rejected symlinks) AND
+    // directly contains a regular non-symlink `manifest.json`. Legacy mode strictly isolates to
+    // that single pinned directory and NEVER escapes to parent() to discover sibling packs.
+    if !has_any_pack_child && root.has_regular_file("manifest.json") {
+        return vec![("pack-default", root)];
+    }
+
+    ALLOWED_ASSET_PACKS
+        .iter()
+        .filter_map(|&pack_id| {
+            root.open_child_dir(pack_id)
+                .ok()
+                .map(|pinned| (pack_id, pinned))
+        })
+        .collect()
+}
+
+fn decode_percent_segment_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = decode_hex_nibble(bytes[i + 1])?;
+            let lo = decode_hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_pack_relative_segments(raw_path: &str) -> Result<Vec<String>, StatusCode> {
+    let Some(stripped) = raw_path.strip_prefix('/') else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let trailing_slash = stripped.is_empty() || stripped.ends_with('/');
+    let trimmed = stripped.strip_suffix('/').unwrap_or(stripped);
+    let mut segments = Vec::new();
+    if !trimmed.is_empty() {
+        for raw_seg in trimmed.split('/') {
+            if raw_seg.is_empty() || raw_seg.contains('\\') {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let decoded = decode_percent_segment_strict(raw_seg).ok_or(StatusCode::FORBIDDEN)?;
+            if decoded.is_empty()
+                || decoded == "."
+                || decoded == ".."
+                || decoded.contains('/')
+                || decoded.contains('\\')
+                || decoded.contains('\0')
+                || decoded.contains(':')
+                || decoded.ends_with('.')
+                || decoded.ends_with(' ')
+                || decoded.chars().any(char::is_control)
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            segments.push(decoded);
+        }
+    }
+    if trailing_slash {
+        segments.push("index.html".to_owned());
+    }
+    if segments.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(segments)
+}
+
+fn pack_asset_mime_type(file_name: &str) -> &'static str {
+    let ext = FsPath::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("xhtml") => "application/xhtml+xml; charset=utf-8",
+        Some("json") => "application/json",
+        Some("webp") => "image/webp",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("svg") => "image/svg+xml",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("map") => "application/json",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn format_http_date(dt: chrono::DateTime<chrono::Utc>) -> String {
+    dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+#[derive(Clone)]
+struct PackAssetMount {
+    pinned_root: Arc<acr_core::artifact_fs::PinnedContainmentRoot>,
+    csp: HeaderValue,
+}
+
+fn attach_pack_security_headers(resp: &mut Response, csp: &HeaderValue, is_doc: bool) {
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_SECURITY_POLICY, csp.clone());
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if is_doc {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+        resp.extensions_mut().insert(CompanionDocumentResponse);
+    }
+}
+
+async fn serve_contained_pack_asset(State(mount): State<PackAssetMount>, req: Request) -> Response {
+    let method = req.method().clone();
+    if !matches!(method, Method::GET | Method::HEAD) {
+        let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        resp.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        attach_pack_security_headers(&mut resp, &mount.csp, false);
+        return resp;
+    }
+
+    let segments = match parse_pack_relative_segments(req.uri().path()) {
+        Ok(s) => s,
+        Err(status) => {
+            let mut resp = status.into_response();
+            attach_pack_security_headers(&mut resp, &mount.csp, false);
+            return resp;
+        }
+    };
+    let file_name = segments.last().cloned().unwrap_or_default();
+    let if_none_match = collect_if_none_match_headers(req.headers());
+    let if_modified_since = req
+        .headers()
+        .get(IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_unix_secs);
+
+    let pinned_root = mount.pinned_root.clone();
+    let read_result = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u8>, String, Option<(i64, String)>), StatusCode> {
+            let (file, meta) =
+                pinned_root
+                    .open_contained_regular_file(&segments)
+                    .map_err(|err| match err {
+                        CoreError::Rejected {
+                            code: RejectionCode::Forbidden,
+                            ..
+                        } => StatusCode::FORBIDDEN,
+                        CoreError::Rejected {
+                            code: RejectionCode::NotFound,
+                            ..
+                        }
+                        | CoreError::NotFound(_) => StatusCode::NOT_FOUND,
+                        CoreError::Rejected {
+                            code: RejectionCode::InvalidInput,
+                            ..
+                        } => StatusCode::BAD_REQUEST,
+                        _ => StatusCode::NOT_FOUND,
+                    })?;
+            if meta.len() > MAX_PACK_ASSET_BYTES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let mut bytes = Vec::with_capacity((meta.len() as usize).min(65536));
+            file.take(MAX_PACK_ASSET_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if bytes.len() as u64 > MAX_PACK_ASSET_BYTES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let digest = hex::encode(Sha256::digest(&bytes));
+            let etag = format!("\"{}\"", &digest[..32]);
+            let last_modified = meta.modified().ok().map(|st| {
+                let dt: chrono::DateTime<chrono::Utc> = st.into();
+                (dt.timestamp(), format_http_date(dt))
+            });
+            Ok((bytes, etag, last_modified))
+        },
+    )
+    .await;
+
+    let (bytes, etag, last_modified) = match read_result {
+        Ok(Ok(data)) => data,
+        Ok(Err(status)) => {
+            let mut resp = status.into_response();
+            attach_pack_security_headers(&mut resp, &mount.csp, false);
+            return resp;
+        }
+        Err(_) => {
+            let mut resp = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            attach_pack_security_headers(&mut resp, &mount.csp, false);
+            return resp;
+        }
+    };
+
+    let mime = pack_asset_mime_type(&file_name);
+    let is_doc = mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml");
+
+    let not_modified = if let Some(ref inm_list) = if_none_match {
+        if_none_match_list_matches(inm_list, Some(etag.as_bytes()))
+    } else if let (Some(ims), Some((lm_secs, _))) = (if_modified_since, &last_modified) {
+        *lm_secs <= ims
+    } else {
+        false
+    };
+
+    if not_modified {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(ETAG, hv);
+        }
+        if let Some((_, ref lm_str)) = last_modified {
+            if let Ok(hv) = HeaderValue::from_str(lm_str) {
+                resp.headers_mut().insert(LAST_MODIFIED, hv);
+            }
+        }
+        attach_pack_security_headers(&mut resp, &mount.csp, is_doc);
+        return resp;
+    }
+
+    let content_len = bytes.len();
+    let body = if method == Method::HEAD {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(bytes)
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Ok(hv) = HeaderValue::from_str(&content_len.to_string()) {
+        resp.headers_mut().insert(CONTENT_LENGTH, hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(ETAG, hv);
+    }
+    if let Some((_, ref lm_str)) = last_modified {
+        if let Ok(hv) = HeaderValue::from_str(lm_str) {
+            resp.headers_mut().insert(LAST_MODIFIED, hv);
+        }
+    }
+    attach_pack_security_headers(&mut resp, &mount.csp, is_doc);
+    resp
+}
+
+fn build_pack_asset_router(
+    pinned_root: acr_core::artifact_fs::PinnedContainmentRoot,
+    csp: HeaderValue,
+) -> Router {
+    let mount = PackAssetMount {
+        pinned_root: Arc::new(pinned_root),
+        csp,
+    };
+    Router::new()
+        .fallback(serve_contained_pack_asset)
+        .with_state(mount)
+}
+
+#[derive(Clone)]
+struct PinnedWebAssetsState {
+    pinned_assets: Option<Arc<acr_core::artifact_fs::PinnedContainmentRoot>>,
+}
+
+enum WebAssetsAction {
+    NotAssetsNamespace,
+    RejectNotFound,
+    ServeFlatLeaf(String),
+}
+
+fn classify_web_assets_request(raw_path: &str) -> WebAssetsAction {
+    let decoded = percent_decode_path_lossy(raw_path);
+    let raw_in_assets = raw_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .next()
+        .is_some_and(|first| normalize_route_segment(first) == "assets");
+    let dec_segs: Vec<&str> = decoded
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let dec_in_assets = dec_segs
+        .first()
+        .is_some_and(|first| normalize_route_segment(first) == "assets");
+    if !raw_in_assets && !dec_in_assets {
+        return WebAssetsAction::NotAssetsNamespace;
+    }
+
+    // Any request targeting `/assets` MUST be handled strictly here and NEVER fall through to
+    // generic `ServeDir` (which could follow a symlinked/junctioned `web/assets` directory).
+    let Some(&first) = dec_segs.first() else {
+        return WebAssetsAction::RejectNotFound;
+    };
+    if !first.eq_ignore_ascii_case("assets") {
+        return WebAssetsAction::RejectNotFound;
+    }
+    #[cfg(not(windows))]
+    if raw_path.contains('\\') || decoded.contains('\\') {
+        return WebAssetsAction::RejectNotFound;
+    }
+    if raw_path.ends_with('/')
+        || raw_path.ends_with('\\')
+        || decoded.ends_with('/')
+        || decoded.ends_with('\\')
+    {
+        return WebAssetsAction::RejectNotFound;
+    }
+    if dec_segs.len() != 2 {
+        return WebAssetsAction::RejectNotFound;
+    }
+    let leaf = dec_segs[1];
+    if leaf.is_empty()
+        || leaf == "."
+        || leaf == ".."
+        || leaf.contains('/')
+        || leaf.contains('\\')
+        || leaf.contains('\0')
+        || leaf.contains(':')
+        || leaf.ends_with('.')
+        || leaf.ends_with(' ')
+        || leaf.chars().any(char::is_control)
+        || normalize_route_segment(leaf).starts_with("pack-")
+    {
+        return WebAssetsAction::RejectNotFound;
+    }
+    WebAssetsAction::ServeFlatLeaf(leaf.to_owned())
+}
+
+async fn serve_pinned_flat_web_asset(
+    pinned_assets: Arc<acr_core::artifact_fs::PinnedContainmentRoot>,
+    leaf: String,
+    req: Request,
+) -> Response {
+    let method = req.method().clone();
+    if !matches!(method, Method::GET | Method::HEAD) {
+        let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        resp.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        resp.headers_mut()
+            .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        resp.headers_mut()
+            .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+        return resp;
+    }
+
+    let if_none_match = collect_if_none_match_headers(req.headers());
+    let if_modified_since = req
+        .headers()
+        .get(IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_unix_secs);
+    let range_header = req
+        .headers()
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let if_range_headers: Vec<Vec<u8>> = req
+        .headers()
+        .get_all(IF_RANGE)
+        .iter()
+        .map(|v| v.as_bytes().to_vec())
+        .collect();
+
+    let leaf_for_io = leaf.clone();
+    let read_result = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u8>, String, Option<(i64, String)>), StatusCode> {
+            let (file, meta) = pinned_assets
+                .open_contained_regular_file(&[leaf_for_io])
+                .map_err(|err| match err {
+                    CoreError::Rejected {
+                        code: RejectionCode::NotFound,
+                        ..
+                    }
+                    | CoreError::NotFound(_) => StatusCode::NOT_FOUND,
+                    _ => StatusCode::NOT_FOUND,
+                })?;
+            if meta.len() > MAX_PACK_ASSET_BYTES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let mut bytes = Vec::with_capacity((meta.len() as usize).min(65536));
+            file.take(MAX_PACK_ASSET_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if bytes.len() as u64 > MAX_PACK_ASSET_BYTES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let digest = hex::encode(Sha256::digest(&bytes));
+            let etag = format!("\"{}\"", &digest[..32]);
+            let last_modified = meta.modified().ok().map(|st| {
+                let dt: chrono::DateTime<chrono::Utc> = st.into();
+                (dt.timestamp(), format_http_date(dt))
+            });
+            Ok((bytes, etag, last_modified))
+        },
+    )
+    .await;
+
+    let (bytes, etag, last_modified) = match read_result {
+        Ok(Ok(data)) => data,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let mime = pack_asset_mime_type(&leaf);
+    let is_doc = mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml");
+
+    // Per RFC 9110 §13.2.2, evaluate `If-None-Match` (including `*`) and `If-Modified-Since`
+    // against the opened representation BEFORE `Range` processing so `If-None-Match: *` with an
+    // unsatisfiable `Range` returns `304 Not Modified` instead of `416 Range Not Satisfiable`.
+    let not_modified = if let Some(ref inm_list) = if_none_match {
+        if_none_match_list_matches(inm_list, Some(etag.as_bytes()))
+    } else if let (Some(ims), Some((lm_secs, _))) = (if_modified_since, &last_modified) {
+        *lm_secs <= ims
+    } else {
+        false
+    };
+
+    if not_modified {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(hv) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(ETAG, hv);
+        }
+        if let Some((_, ref lm_str)) = last_modified {
+            if let Ok(hv) = HeaderValue::from_str(lm_str) {
+                resp.headers_mut().insert(LAST_MODIFIED, hv);
+            }
+        }
+        resp.headers_mut()
+            .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        resp.headers_mut()
+            .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+        if is_doc {
+            resp.extensions_mut().insert(CompanionDocumentResponse);
+        }
+        return resp;
+    }
+
+    let total_len = bytes.len();
+    // Per RFC 9110 §14.2, `Range` MUST ONLY be evaluated for `GET` (a server MUST ignore `Range`
+    // on `HEAD`, returning `200 OK` with full `Content-Length` and an empty body).
+    // Per RFC 9110 §13.1.5, accept ONLY a matching strong quoted ETag for `If-Range`: HTTP-date
+    // validators have 1-second resolution and cannot distinguish same-second replacements, so any
+    // date-form `If-Range` falls back deterministically to the full `200 OK` representation.
+    let range_allowed = method == Method::GET
+        && match if_range_headers.as_slice() {
+            [] => true,
+            [raw_ir] => {
+                let trimmed = trim_http_ows(raw_ir);
+                trimmed.starts_with(b"\"") && !etag.starts_with("W/") && trimmed == etag.as_bytes()
+            }
+            _ => false,
+        };
+    if range_allowed {
+        if let Some(ref raw_range) = range_header {
+            if let Some(parsed) = parse_single_byte_range(raw_range, total_len) {
+                match parsed {
+                    Err(()) => {
+                        let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                        if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                            resp.headers_mut().insert(CONTENT_RANGE, hv);
+                        }
+                        resp.headers_mut()
+                            .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                        resp.headers_mut()
+                            .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+                        return resp;
+                    }
+                    Ok((start, end)) => {
+                        let slice = bytes[start..=end].to_vec();
+                        let slice_len = slice.len();
+                        let mut resp = Response::new(axum::body::Body::from(slice));
+                        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                        resp.headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+                        resp.headers_mut()
+                            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                        if let Ok(hv) = HeaderValue::from_str(&slice_len.to_string()) {
+                            resp.headers_mut().insert(CONTENT_LENGTH, hv);
+                        }
+                        if let Ok(hv) =
+                            HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}"))
+                        {
+                            resp.headers_mut().insert(CONTENT_RANGE, hv);
+                        }
+                        if let Ok(hv) = HeaderValue::from_str(&etag) {
+                            resp.headers_mut().insert(ETAG, hv);
+                        }
+                        if let Some((_, ref lm_str)) = last_modified {
+                            if let Ok(hv) = HeaderValue::from_str(lm_str) {
+                                resp.headers_mut().insert(LAST_MODIFIED, hv);
+                            }
+                        }
+                        resp.headers_mut()
+                            .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                        resp.headers_mut()
+                            .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+                        if is_doc {
+                            resp.extensions_mut().insert(CompanionDocumentResponse);
+                        }
+                        return resp;
+                    }
+                }
+            }
+        }
+    }
+
+    let body = if method == Method::HEAD {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(bytes)
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp.headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(hv) = HeaderValue::from_str(&total_len.to_string()) {
+        resp.headers_mut().insert(CONTENT_LENGTH, hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(ETAG, hv);
+    }
+    if let Some((_, ref lm_str)) = last_modified {
+        if let Ok(hv) = HeaderValue::from_str(lm_str) {
+            resp.headers_mut().insert(LAST_MODIFIED, hv);
+        }
+    }
+    resp.headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    resp.headers_mut()
+        .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if is_doc {
+        resp.extensions_mut().insert(CompanionDocumentResponse);
+    }
+    resp
+}
+
+async fn strict_assets_namespace_guard(
+    State(state): State<PinnedWebAssetsState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match classify_web_assets_request(req.uri().path()) {
+        WebAssetsAction::NotAssetsNamespace => next.run(req).await,
+        WebAssetsAction::RejectNotFound => StatusCode::NOT_FOUND.into_response(),
+        WebAssetsAction::ServeFlatLeaf(leaf) => match state.pinned_assets {
+            Some(pinned) => serve_pinned_flat_web_asset(pinned, leaf, req).await,
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+    }
+}
+
+fn asset_path(path: &str) -> Option<String> {
+    let decoded = percent_decode_path_lossy(path);
+    let mut segments = decoded
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    if normalize_route_segment(segments.next()?) == "assets" {
+        return Some(segments.next().unwrap_or_default().to_owned());
+    }
+    None
+}
+
+async fn asset_spa_fallback_guard(req: Request, next: Next) -> Response {
+    if asset_path(req.uri().path()).is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
 /// Builds the dedicated, authenticated Companion v1.0 `axum::Router` (P0-4, G11).
 /// Fails closed if Companion transport is `Disabled` or lacks an explicit `https://` `allowed_origin`.
 pub fn build_companion_router(
@@ -776,6 +1553,7 @@ pub fn build_companion_router(
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/auth/enroll", post(enroll_device_handler))
         .route("/api/v1/snapshot", get(snapshot_handler))
+        .route("/api/v1/activity", get(get_activity_handler))
         .route("/api/v1/operations", post(admit_operation_handler))
         .route(
             "/api/v1/seats/{seat_id}/commands",
@@ -828,24 +1606,40 @@ pub fn build_companion_router(
         .route("/api/", any(api_not_found_handler))
         .route("/api/{*rest}", any(api_not_found_handler));
 
-    if let Some(assets_dir) = static_assets {
-        let assets = Router::new()
-            .fallback_service(ServeDir::new(assets_dir))
-            .layer(middleware::from_fn(companion_static_conditional_middleware));
-        router = router.nest_service("/assets/pack-default", assets);
+    let pack_mounts = if let Some(ref assets_dir) = static_assets {
+        resolve_static_asset_pack_mounts(assets_dir)
+    } else if let Some(ref web_dir) = static_web {
+        resolve_strict_packs_root_mounts(&web_dir.join("assets"))
+    } else {
+        Vec::new()
+    };
+    for (pack_id, pinned_root) in pack_mounts {
+        let pack_router = build_pack_asset_router(pinned_root, state.spa_csp.clone());
+        router = router.nest_service(&format!("/assets/{pack_id}"), pack_router);
     }
     if let Some(web_dir) = static_web {
         // SPA fallback serves `index.html` for non-API client routes such as `/pair` (FE-P0-05).
-        // Mark the SPA fallback directly as a document, classify conditional `304`s from the
-        // serving path's resolved MIME, and block raw/encoded/dot-segment `/api` fallthrough.
+        // Pin `web/assets` via no-follow walk so flat Vite assets are served strictly from the
+        // validated handle (never escaping through a symlinked/junctioned `web/assets` dir).
+        let pinned_web_assets = PinnedWebAssetsState {
+            pinned_assets: acr_core::artifact_fs::PinnedContainmentRoot::open(&web_dir)
+                .and_then(|web_root| web_root.open_child_dir("assets"))
+                .ok()
+                .map(Arc::new),
+        };
         let index_html = web_dir.join("index.html");
         let spa_index = Router::new()
             .fallback_service(ServeFile::new(index_html))
-            .layer(middleware::from_fn(mark_document_response_middleware));
+            .layer(middleware::from_fn(mark_document_response_middleware))
+            .layer(middleware::from_fn(asset_spa_fallback_guard));
         let spa = Router::new()
             .fallback_service(ServeDir::new(web_dir).fallback(spa_index))
             .layer(middleware::from_fn(companion_static_conditional_middleware))
-            .layer(middleware::from_fn(spa_api_namespace_guard_middleware));
+            .layer(middleware::from_fn(spa_api_namespace_guard_middleware))
+            .layer(middleware::from_fn_with_state(
+                pinned_web_assets,
+                strict_assets_namespace_guard,
+            ));
         router = router.fallback_service(spa);
     }
 
@@ -1029,6 +1823,7 @@ pub fn build_dev_http_router_with_token(
         .route("/api/v1/health", get(dev_health_handler))
         .route("/api/v1/dev/ws-ticket", post(dev_issue_ws_ticket_handler))
         .route("/api/v1/snapshot", get(dev_snapshot_handler))
+        .route("/api/v1/activity", get(dev_get_activity_handler))
         .route("/api/v1/operations", post(dev_admit_operation_handler))
         .route(
             "/api/v1/approvals/{approval_id}/decide",
@@ -1047,16 +1842,40 @@ pub fn build_dev_http_router_with_token(
             post(dev_post_whiteboard_handler),
         )
         .route("/api/v1/build/edit", post(dev_apply_build_edit_handler))
+        .route("/api/v1/build/undo", post(dev_undo_build_edit_handler))
         .route("/api/v1/rewards", post(dev_award_reward_handler))
         .route("/api/v1/ledgers", get(dev_get_ledgers_handler))
         .route("/api/v1/settings", get(dev_get_settings_handler))
         .route("/api/v1/ws", get(dev_ws_handler));
 
-    if let Some(assets_dir) = static_assets {
-        router = router.nest_service("/assets/pack-default", ServeDir::new(assets_dir));
+    let pack_mounts = if let Some(ref assets_dir) = static_assets {
+        resolve_static_asset_pack_mounts(assets_dir)
+    } else if let Some(ref web_dir) = static_web {
+        resolve_strict_packs_root_mounts(&web_dir.join("assets"))
+    } else {
+        Vec::new()
+    };
+    let dev_csp = HeaderValue::from_static(DEV_STATIC_CSP);
+    for (pack_id, pinned_root) in pack_mounts {
+        let pack_router = build_pack_asset_router(pinned_root, dev_csp.clone());
+        router = router.nest_service(&format!("/assets/{pack_id}"), pack_router);
     }
     if let Some(web_dir) = static_web {
-        router = router.fallback_service(ServeDir::new(web_dir));
+        let pinned_web_assets = PinnedWebAssetsState {
+            pinned_assets: acr_core::artifact_fs::PinnedContainmentRoot::open(&web_dir)
+                .and_then(|web_root| web_root.open_child_dir("assets"))
+                .ok()
+                .map(Arc::new),
+        };
+        router = router.fallback_service(
+            Router::new()
+                .fallback_service(ServeDir::new(web_dir))
+                .layer(middleware::from_fn(companion_static_conditional_middleware))
+                .layer(middleware::from_fn_with_state(
+                    pinned_web_assets,
+                    strict_assets_namespace_guard,
+                )),
+        );
     }
 
     // Apply Host DNS-rebinding middleware + explicit CORS across the ENTIRE router (including static mounts, P0-05 -> P1).
@@ -1235,6 +2054,49 @@ async fn enroll_device_handler(
             expires_at: issued.expires_at,
         }),
     ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivityQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+    project_id: Option<String>,
+}
+
+async fn get_activity_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<ActivityQuery>, QueryRejection>,
+) -> Result<Json<Vec<ActivityEntry>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let Query(query) = query.map_err(|err| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("invalid activity query parameters: {}", err.body_text()),
+        ))
+    })?;
+    if let Some(ref pid) = query.project_id {
+        require_project_scope_live(&state.daemon, &principal, pid)
+            .await
+            .map_err(map_error_response)?;
+    }
+    state
+        .daemon
+        .list_activity_paginated(
+            &principal,
+            query.limit,
+            query.offset,
+            query.project_id.as_deref(),
+        )
+        .await
+        .map(Json)
+        .map_err(map_error_response)
 }
 
 async fn snapshot_handler(
@@ -1679,7 +2541,6 @@ async fn create_task_handler(
         .map_err(map_error_response)?;
     let task = state
         .daemon
-        .store()
         .create_whiteboard_task_authorized(
             &principal,
             &project_id,
@@ -2093,6 +2954,33 @@ async fn dev_health_handler(
     }))
 }
 
+async fn dev_get_activity_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    query: Result<Query<ActivityQuery>, QueryRejection>,
+) -> Result<Json<Vec<ActivityEntry>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    let Query(query) = query.map_err(|err| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("invalid activity query parameters: {}", err.body_text()),
+        ))
+    })?;
+    state
+        .daemon
+        .list_activity_paginated(
+            &Principal::Desktop,
+            query.limit,
+            query.offset,
+            query.project_id.as_deref(),
+        )
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
 async fn dev_snapshot_handler(
     State(state): State<DevHttpState>,
     headers: HeaderMap,
@@ -2241,6 +3129,21 @@ async fn dev_post_whiteboard_handler(
         .map_err(map_error_response)
 }
 
+async fn dev_undo_build_edit_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Option<BuildUndoEntry>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .undo_build_edit()
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
 async fn dev_apply_build_edit_handler(
     State(state): State<DevHttpState>,
     headers: HeaderMap,
@@ -2363,4 +3266,121 @@ async fn dev_ws_handler(
                 None,
             )
         }))
+}
+
+#[cfg(test)]
+mod if_none_match_and_pack_mount_tests {
+    use super::*;
+
+    #[test]
+    fn if_none_match_handles_obs_text_and_wildcard_without_etag() {
+        let mut headers = HeaderMap::new();
+        // RFC 9110 obs-text byte (0x80) inside first entity-tag alongside a matching ASCII ETag.
+        let raw_val =
+            HeaderValue::from_bytes(b"\"obs-\x80\", W/\"deadbeef\"").expect("valid header bytes");
+        headers.append(IF_NONE_MATCH, raw_val);
+        let collected = collect_if_none_match_headers(&headers).unwrap();
+        assert!(if_none_match_list_matches(
+            &collected,
+            Some(b"\"deadbeef\"")
+        ));
+        assert!(!if_none_match_list_matches(&collected, Some(b"\"other\"")));
+
+        // Quoted comma inside an ETag must not split tokens spuriously.
+        let mut comma_headers = HeaderMap::new();
+        comma_headers.append(
+            IF_NONE_MATCH,
+            HeaderValue::from_static("\"a,b\", \"target\""),
+        );
+        let comma_collected = collect_if_none_match_headers(&comma_headers).unwrap();
+        assert!(if_none_match_list_matches(
+            &comma_collected,
+            Some(b"\"a,b\"")
+        ));
+        assert!(if_none_match_list_matches(
+            &comma_collected,
+            Some(b"\"target\"")
+        ));
+        assert!(!if_none_match_list_matches(
+            &comma_collected,
+            Some(b"\"a\"")
+        ));
+
+        // Wildcard `*` matches representation existence even when `ETag` is absent (`None`).
+        let mut star_headers = HeaderMap::new();
+        star_headers.append(IF_NONE_MATCH, HeaderValue::from_static("*"));
+        let star_collected = collect_if_none_match_headers(&star_headers).unwrap();
+        assert!(if_none_match_list_matches(&star_collected, None));
+    }
+
+    #[test]
+    fn legacy_pack_requires_direct_regular_manifest_json() {
+        let root = std::env::temp_dir().join(format!("acr-legacy-req-{}", uuid::Uuid::new_v4()));
+        let fake_pack = root.join("pack-default");
+        std::fs::create_dir_all(&fake_pack).unwrap();
+        std::fs::write(fake_pack.join("index.html"), "<html>not a pack</html>").unwrap();
+        assert!(
+            resolve_static_asset_pack_mounts(&fake_pack).is_empty(),
+            "directory named pack-default without manifest.json must NOT mount as legacy pack"
+        );
+
+        std::fs::write(fake_pack.join("manifest.json"), "{}").unwrap();
+        let mounted: Vec<_> = resolve_static_asset_pack_mounts(&fake_pack)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(mounted, ["pack-default"]);
+
+        // P1-2: If ANY `pack-*` child exists (even an unallowlisted `pack-private`), the root is
+        // treated as a packs root and MUST NOT fall back to legacy single-pack mode!
+        std::fs::create_dir(fake_pack.join("pack-private")).unwrap();
+        assert!(
+            resolve_static_asset_pack_mounts(&fake_pack).is_empty(),
+            "root containing unallowlisted pack-private child must NOT fall back to legacy mode"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod asset_pack_tests {
+    use super::*;
+
+    #[test]
+    fn sibling_symlinks_are_skipped_for_both_asset_configurations() {
+        let root = std::env::temp_dir().join(format!("acr-packs-{}", uuid::Uuid::new_v4()));
+        let packs = root.join("packs");
+        let default = packs.join("pack-default");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::write(default.join("manifest.json"), "{}").unwrap();
+        std::fs::create_dir(packs.join("pack-modern")).unwrap();
+        std::fs::create_dir(root.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), packs.join("pack-cyberpunk")).unwrap();
+        let packs_ids: Vec<_> = resolve_static_asset_pack_mounts(&packs)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(packs_ids, ["pack-default", "pack-modern"]);
+        // Legacy single-pack mode isolates strictly to the pinned root and does NOT discover siblings!
+        let legacy_ids: Vec<_> = resolve_static_asset_pack_mounts(&default)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(legacy_ids, ["pack-default"]);
+        let missing_legacy = root.join("pending");
+        assert!(resolve_static_asset_pack_mounts(&missing_legacy).is_empty());
+
+        // A packs directory whose `pack-default` is a rejected symlink must NOT fall back to legacy mode.
+        let bad_packs = root.join("bad-packs");
+        std::fs::create_dir_all(&bad_packs).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), bad_packs.join("pack-default")).unwrap();
+        std::fs::create_dir(bad_packs.join("pack-modern")).unwrap();
+        let bad_ids: Vec<_> = resolve_static_asset_pack_mounts(&bad_packs)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(bad_ids, ["pack-modern"]);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
