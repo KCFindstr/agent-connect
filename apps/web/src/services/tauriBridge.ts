@@ -8,16 +8,24 @@
  * Polling remains only as a fallback when the listener cannot be registered, plus a slow safety net.
  * Every refresh goes through one coalesced, generation/epoch-fenced refresher (P1-15).
  */
-import type { ApprovalMode, CampusSnapshot, CollaborationMode, ProjectPod, SeatId } from "@acr/shared-types";
+import type { ActivityEntry, ApprovalMode, CampusSnapshot, CollaborationMode, ProjectPod, SeatId } from "@acr/shared-types";
 
 import { createKeyedCoalescer, dispatchDaemonEvent } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
-import { toDaemonClientError, unsupported } from "./errors";
+import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
 import { assertValidProjectPatch } from "./projectPatch";
 import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
-import type { ConnectionState, DaemonClient, TauriArgs, TauriCommandName, TauriResult, TransportCapabilities } from "./types";
-import { isDaemonEvent, isRecord } from "./wireGuards";
+import type {
+  ConnectionState,
+  DaemonClient,
+  ListActivityOptions,
+  TauriArgs,
+  TauriCommandName,
+  TauriResult,
+  TransportCapabilities,
+} from "./types";
+import { cloneValidActivityEntryList, cloneValidDaemonEvent, isRecord } from "./wireGuards";
 
 interface TauriInternals {
   invoke: (command: string, args?: object) => Promise<unknown>;
@@ -80,7 +88,7 @@ async function listenTauriEvent(event: string, handler: (payload: unknown) => vo
       void internals.invoke("plugin:event|unlisten", { event, eventId }).catch(() => undefined);
     };
   } catch (error) {
-    console.warn("[tauri] acr://event listener unavailable — falling back to polling", error);
+    console.warn("[tauri] acr://event listener unavailable; falling back to polling", error);
     return null;
   }
 }
@@ -104,12 +112,23 @@ function normalizeDesktopSnapshot(snapshot: CampusSnapshot): CampusSnapshot {
 
 const NO_ARGS: Record<string, never> = {};
 
+function isUnboundTauriCommandError(error: unknown): boolean {
+  // Never swallow structured daemon rejections carrying an explicit rejection `code`.
+  if (error instanceof DaemonClientError) return false;
+  if (isRecord(error) && typeof error.code === "string") return false;
+  const message = (typeof error === "string" ? error : error instanceof Error ? error.message : "").trim();
+  // Anchor strictly to Tauri's exact unregistered-command response (`Command list_activity not found`).
+  return /^command\s+["'`]?list_activity["'`]?\s+not\s+found\.?$/i.test(message);
+}
+
 /** Desktop client: full IPC surface + `acr://event` push, with polling only as a fallback. */
 export function createTauriClient(): DaemonClient {
   const emitter = new ClientEventEmitter();
   const canListen = typeof tauriInternals()?.transformCallback === "function";
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let unlisten: (() => void) | null = null;
+  let listenGen = 0;
+  let needsPostListenReconcile = false;
   let subscribed = false;
   let disposed = false;
   let lastState: ConnectionState | null = null;
@@ -130,7 +149,9 @@ export function createTauriClient(): DaemonClient {
       }
       lastTauriEpoch = snapshot.daemonEpoch;
       setState("connected");
-      emitter.emit({ kind: "snapshot", snapshot });
+      const reconcileActivity = unlisten === null || needsPostListenReconcile;
+      needsPostListenReconcile = false;
+      emitter.emit(reconcileActivity ? { kind: "snapshot", snapshot, reconcileActivity: true } : { kind: "snapshot", snapshot });
     },
     onError: () => setState("reconnecting"),
   });
@@ -172,26 +193,36 @@ export function createTauriClient(): DaemonClient {
   const startLive = (): void => {
     if (subscribed || disposed) return;
     subscribed = true;
+    const myListenGen = ++listenGen;
     schedulePoll(FALLBACK_POLL_MS);
     void listenTauriEvent(DAEMON_EVENT, (payload) => {
-      if (!isDaemonEvent(payload)) {
+      if (disposed || !subscribed || myListenGen !== listenGen) return;
+      const event = cloneValidDaemonEvent(payload);
+      if (!event) {
         console.warn("[tauri] dropped a malformed acr://event payload");
         return;
       }
-      dispatchDaemonEvent(payload, emitter, sinks);
+      // Drop delayed `activity_logged` pushes arriving before a confirmed epoch or from a mismatched epoch.
+      if (event.kind === "activity_logged") {
+        if (lastTauriEpoch === null) return;
+        if (event.daemonEpoch !== undefined && event.daemonEpoch !== lastTauriEpoch) return;
+      }
+      dispatchDaemonEvent(event, emitter, sinks);
     }).then((stop) => {
       if (!stop) return;
-      if (disposed || !subscribed) {
+      if (disposed || !subscribed || myListenGen !== listenGen) {
         stop();
         return;
       }
       unlisten = stop;
+      needsPostListenReconcile = true;
       schedulePoll(SAFETY_POLL_MS);
       refresher.refresh();
     });
   };
 
   const stopLive = (): void => {
+    listenGen += 1;
     subscribed = false;
     unlisten?.();
     unlisten = null;
@@ -255,6 +286,27 @@ export function createTauriClient(): DaemonClient {
     awardReward: (args) => tauriInvoke("award_reward", args),
     getFourLedgers: () => tauriInvoke("get_four_ledgers", NO_ARGS),
     listRewardEvents: () => Promise.resolve([]),
+    listActivity: async (options?: ListActivityOptions): Promise<ActivityEntry[]> => {
+      const internals = tauriInternals();
+      if (!internals) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Tauri IPC is not available in this window");
+      }
+      let payload: unknown;
+      try {
+        payload = await internals.invoke("list_activity", {
+          limit: options?.limit ?? null,
+          projectId: options?.projectId ?? null,
+        });
+      } catch (error) {
+        if (isUnboundTauriCommandError(error)) return [];
+        throw toDaemonClientError(error);
+      }
+      const validated = cloneValidActivityEntryList(payload);
+      if (!validated) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed list_activity payload from Tauri IPC");
+      }
+      return validated;
+    },
     applyBuildEdit: (edit) => tauriInvoke("apply_build_edit", { edit }),
     undoBuildEdit: () => tauriInvoke("undo_build_edit", NO_ARGS),
     createProjectPod: () => unsupported(TRANSPORT, "Project Pod creation"),

@@ -1,7 +1,8 @@
 /**
  * Game-first minimal edge HUD. The wrapper never intercepts pointer input (only the small pills
  * hugging the edges opt back in), so the sunlit Guildhouse canvas stays wide open. In Build Mode the
- * Build dock takes the bottom edge and the party bar / minimap step aside.
+ * Build dock takes the bottom edge and the party bar / minimap step aside. In Zen / Cinema Mode all
+ * peripheral HUD chrome hides and only the floating `ZenRestorePill` remains in the top-right corner.
  */
 import type { ReactElement, RefObject } from "react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -16,6 +17,7 @@ import { BottomPartyAndPromptBar } from "./BottomPartyAndPromptBar";
 import { CampusMinimap } from "./CampusMinimap";
 import { TopLeftGuildCrest } from "./TopLeftGuildCrest";
 import { TopRightOrbCluster } from "./TopRightOrbCluster";
+import { ZenRestorePill } from "./ZenRestorePill";
 import { useCampusEffectsBridge } from "./useCampusEffectsBridge";
 
 const EDGE_PX = 12;
@@ -27,12 +29,26 @@ export interface GuildHudOverlayProps {
   canvasRef: RefObject<CampusCanvasHandle | null>;
   /** True only when the owning desktop campus WebGL renderer is in the `"ready"` state. */
   campusReady?: boolean;
+  /** Optional Activity Drawer open state forwarded to `TopRightOrbCluster`. */
+  activityOpen?: boolean;
+  /** Optional unread badge count for the Activity Drawer button. */
+  activityUnread?: number;
+  /** Optional toggle callback for the Activity Drawer button. */
+  onToggleActivity?: () => void;
 }
 
-export function GuildHudOverlay({ canvasRef, campusReady = true }: GuildHudOverlayProps): ReactElement {
+export function GuildHudOverlay({
+  canvasRef,
+  campusReady = true,
+  activityOpen,
+  activityUnread,
+  onToggleActivity,
+}: GuildHudOverlayProps): ReactElement {
   const { locale } = useI18n();
   const { isDesktop, width: viewportWidth } = useViewport();
-  const rightInset = useCanvasRightInset(isDesktop);
+  const zenMode = useUiStore((state) => state.zenMode);
+  const baseRightInset = useCanvasRightInset(isDesktop);
+  const rightInset = zenMode ? 0 : baseRightInset;
   const building = useUiStore((state) => state.buildModeEnabled);
   const pendingCount = usePendingApprovals().length;
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -79,6 +95,7 @@ export function GuildHudOverlay({ canvasRef, campusReady = true }: GuildHudOverl
   }, [isDesktop, rightInset]);
 
   useLayoutEffect(() => {
+    if (zenMode) return undefined;
     updateSealTop();
     const rafId = window.requestAnimationFrame(updateSealTop);
     window.addEventListener("resize", updateSealTop);
@@ -93,10 +110,28 @@ export function GuildHudOverlay({ canvasRef, campusReady = true }: GuildHudOverl
       window.removeEventListener("resize", updateSealTop);
       observer?.disconnect();
     };
-  }, [updateSealTop, viewportWidth, pendingCount, locale]);
+  }, [updateSealTop, viewportWidth, pendingCount, locale, zenMode]);
+
+  if (zenMode) {
+    return (
+      <div ref={overlayRef} className="pointer-events-none absolute inset-0 z-30 select-none">
+        <div
+          data-campus-hud-obstacle="true"
+          className="pointer-events-none absolute flex justify-end"
+          style={{ top: EDGE_PX, right: EDGE_PX }}
+        >
+          <ZenRestorePill canvasRef={canvasRef} />
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div ref={overlayRef} className="pointer-events-none absolute inset-0 z-30 select-none" style={{ right: rightInset }}>
+    <div
+      ref={overlayRef}
+      className="pointer-events-none absolute inset-0 z-30 transition-[right] duration-300 ease-pcr-out select-none"
+      style={{ right: rightInset }}
+    >
       <div
         className="pointer-events-none absolute inset-x-0 flex items-start justify-between gap-2"
         style={{ top: EDGE_PX, paddingInline: EDGE_PX }}
@@ -105,7 +140,11 @@ export function GuildHudOverlay({ canvasRef, campusReady = true }: GuildHudOverl
           <TopLeftGuildCrest />
         </div>
         <div ref={toolbarWrapRef} data-campus-hud-obstacle="true" className="flex min-w-0 shrink justify-end">
-          <TopRightOrbCluster />
+          <TopRightOrbCluster
+            activityOpen={activityOpen}
+            activityUnread={activityUnread}
+            onToggleActivity={onToggleActivity}
+          />
         </div>
       </div>
       <div ref={sealRowRef} className="pointer-events-none absolute inset-x-0 flex justify-center" style={{ top: sealTopPx }}>
@@ -113,7 +152,7 @@ export function GuildHudOverlay({ canvasRef, campusReady = true }: GuildHudOverl
           <ApprovalAlertSeal canvasRef={canvasRef} />
         </div>
       </div>
-      {building ? null : (
+      {building || !campusReady ? null : (
         <div data-campus-hud-obstacle="true" className="absolute" style={{ left: EDGE_PX, bottom: EDGE_PX + 80 }}>
           <CampusMinimap canvasRef={canvasRef} />
         </div>

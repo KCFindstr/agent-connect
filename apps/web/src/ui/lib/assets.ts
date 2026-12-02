@@ -15,15 +15,24 @@ export function packBaseUrlForTheme(theme: GuildTheme): string {
   return `${ASSETS_BASE}/${packIdForTheme(theme)}`;
 }
 
+/** Theme-specific icon overrides shipped inside `pack-modern` and `pack-cyberpunk`. */
+const THEMED_ICON_PATHS: ReadonlySet<string> = new Set(["icons/icon_shield.webp"]);
+
 /**
  * Resolve a pack-relative file (e.g. `characters/gemini/head.webp` or `furniture/desk_front.webp`)
- * to its served URL. When `theme` is supplied, `tiles/` and `furniture/` resolve against that theme's
- * scene pack (`pack-modern` / `pack-default` / `pack-cyberpunk`), while shared `characters/`,
- * `portraits/`, and `icons/` always resolve against `pack-default`.
+ * to its served URL. When `theme` is supplied, `tiles/`, `furniture/`, and theme-overridden crest
+ * icons (`icons/icon_shield.webp`) resolve against that theme's scene pack
+ * (`pack-modern` / `pack-default` / `pack-cyberpunk`), while shared `characters/`, `portraits/`,
+ * and remaining `icons/` resolve against `pack-default`.
  */
 export function packAssetUrl(relativePath: string, theme?: GuildTheme): string {
   const normalized = relativePath.replace(/^\/+/, "");
-  if (theme && (normalized.startsWith("tiles/") || normalized.startsWith("furniture/"))) {
+  if (
+    theme &&
+    (normalized.startsWith("tiles/") ||
+      normalized.startsWith("furniture/") ||
+      THEMED_ICON_PATHS.has(normalized))
+  ) {
     return `${packBaseUrlForTheme(theme)}/${normalized}`;
   }
   return `${PACK_BASE}/${normalized}`;
@@ -45,8 +54,8 @@ export type PortraitFamily = "gemini" | "claude" | "gpt";
 
 export const PORTRAIT_FAMILIES: readonly PortraitFamily[] = ["gemini", "claude", "gpt"];
 
-export function iconSrc(name: AssetIconName): string {
-  return `${PACK_BASE}/${ASSET_ICONS[name]}`;
+export function iconSrc(name: AssetIconName, theme?: GuildTheme): string {
+  return packAssetUrl(ASSET_ICONS[name], theme);
 }
 
 export function portraitSrc(family: PortraitFamily): string {

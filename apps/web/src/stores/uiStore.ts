@@ -7,7 +7,7 @@ import { create } from "zustand";
 
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
-import type { GuildTheme, LightingMood, MotionPreference } from "../ui";
+import type { GuildTheme, LightingMood, MotionPreference } from "../ui/lib/theme";
 import {
   DEFAULT_GUILD_THEME,
   LIGHTING_MOODS,
@@ -15,7 +15,8 @@ import {
   applyLightingMood,
   applyMotionPreference,
   isGuildTheme,
-} from "../ui";
+} from "../ui/lib/theme";
+import { useActivityStore } from "./activityStore";
 
 export type InspectorTab = "profile" | "chat" | "subagents" | "artifacts" | "terminal" | "reward";
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
@@ -116,6 +117,10 @@ export interface UiState extends PersistedUi {
   paletteOpen: boolean;
   rosterOpen: boolean;
   quickPromptExpanded: boolean;
+  /** Session-only Zen / Cinema HUD mode (never persisted to localStorage). */
+  zenMode: boolean;
+  /** True when Command Palette opened directly from Zen Mode so the palette still offers "Exit Zen Mode". */
+  zenBeforePalette: boolean;
   mobileTab: MobileTab;
   companionUnlocked: boolean;
   /** Manually locked Pocket Companion (tests the unlock flow on any transport). */
@@ -150,6 +155,8 @@ export interface UiActions {
   setPaletteOpen: (open: boolean) => void;
   setRosterOpen: (open: boolean) => void;
   setQuickPromptExpanded: (expanded: boolean) => void;
+  setZenMode: (enabled: boolean) => void;
+  toggleZenMode: () => void;
   toggleMinimap: () => void;
   setGuildTheme: (theme: GuildTheme) => void;
   setLightingMood: (mood: LightingMood) => void;
@@ -333,6 +340,38 @@ export function motionPreferenceOf(override: boolean | null): MotionPreference {
   return override ? "reduce" : "full";
 }
 
+/**
+ * Shared mutually exclusive modal/overlay reset so no two competing shell overlays can ever coexist.
+ * Preserves `buildModeEnabled` only for modals launched inside Build Mode (`openProjectSetup`,
+ * `setProjectStorageOpen`); every standalone shell mode/modal uses `SHELL_ALL_RESET`.
+ */
+const SHELL_MODAL_RESET = {
+  zenMode: false,
+  zenBeforePalette: false,
+  paletteOpen: false,
+  statsOpen: false,
+  settingsOpen: false,
+  whiteboardPodId: null,
+  projectShowcaseOpen: false,
+  projectShowcasePodId: null,
+  rosterOpen: false,
+  projectStorageOpen: false,
+  projectSetupPreview: null,
+} as const;
+
+const SHELL_DRAWER_RESET = {
+  inspectorOpen: false,
+  focusedApprovalId: null,
+  projectTalkPodId: null,
+} as const;
+
+const SHELL_ALL_RESET = {
+  ...SHELL_MODAL_RESET,
+  ...SHELL_DRAWER_RESET,
+  buildModeEnabled: false,
+  buildDraft: null,
+} as const;
+
 const persisted = loadPersistedUi();
 applyGuildTheme(persisted.guildTheme);
 applyLightingMood(persisted.lightingMood);
@@ -366,20 +405,24 @@ export const useUiStore = create<UiStore>()((set) => ({
   paletteOpen: false,
   rosterOpen: false,
   quickPromptExpanded: false,
+  zenMode: false,
+  zenBeforePalette: false,
   mobileTab: "squad",
   companionUnlocked: false,
   companionLockPreview: false,
 
-  openInspector: (seatId, options = {}) =>
+  openInspector: (seatId, options = {}) => {
+    useActivityStore.getState().closeDrawer();
     set((state) => ({
+      ...SHELL_ALL_RESET,
       inspectorOpen: true,
-      projectTalkPodId: null,
       selectedSeatId: seatId,
       selectedChildId: options.childId === undefined ? (state.selectedSeatId === seatId ? state.selectedChildId : null) : options.childId,
       inspectorTab: options.tab ?? (state.inspectorOpen ? state.inspectorTab : "chat"),
       focusedApprovalId: options.approvalId ?? null,
       focusedApprovalNonce: options.approvalId ? state.focusedApprovalNonce + 1 : state.focusedApprovalNonce,
-    })),
+    }));
+  },
   closeInspector: () => set({ inspectorOpen: false, focusedApprovalId: null }),
   clearFocusedApproval: () => set({ focusedApprovalId: null }),
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
@@ -389,29 +432,78 @@ export const useUiStore = create<UiStore>()((set) => ({
     set({ inspectorWidthPx: next });
     persistExplicitPref("inspectorWidthPx", String(next));
   },
-  // One right-hand drawer at a time: Project Talk and the Inspector replace each other.
-  openProjectTalk: (projectId) => set({ projectTalkPodId: projectId, inspectorOpen: false, focusedApprovalId: null }),
+  // One right-hand drawer at a time: Project Talk, Inspector, and Activity replace each other (and exit Build Mode).
+  openProjectTalk: (projectId) => {
+    useActivityStore.getState().closeDrawer();
+    set({ ...SHELL_ALL_RESET, projectTalkPodId: projectId });
+  },
   closeProjectTalk: () => set({ projectTalkPodId: null }),
-  openWhiteboard: (projectId) => set({ whiteboardPodId: projectId }),
+  openWhiteboard: (projectId) => {
+    useActivityStore.getState().closeDrawer();
+    set({ ...SHELL_ALL_RESET, whiteboardPodId: projectId });
+  },
   closeWhiteboard: () => set({ whiteboardPodId: null }),
   markWhiteboardSeen: (projectId, seq) =>
     set((state) =>
       (state.whiteboardSeenSeq[projectId] ?? 0) >= seq ? {} : { whiteboardSeenSeq: { ...state.whiteboardSeenSeq, [projectId]: seq } },
     ),
-  setBuildMode: (enabled) => set({ buildModeEnabled: enabled, buildDraft: null }),
+  setBuildMode: (enabled) => {
+    if (enabled) {
+      useActivityStore.getState().closeDrawer();
+      set({ ...SHELL_ALL_RESET, buildModeEnabled: true });
+      return;
+    }
+    set({ buildModeEnabled: false, buildDraft: null });
+  },
   setBuildDraft: (draft) => set({ buildDraft: draft }),
   setCreativeModeUnlocked: (unlocked) => set({ creativeModeUnlocked: unlocked }),
-  setStatsOpen: (open, tab) => set((state) => ({ statsOpen: open, statsTab: tab ?? state.statsTab })),
-  setSettingsOpen: (open, tab) => set((state) => ({ settingsOpen: open, settingsTab: tab ?? state.settingsTab })),
-  openProjectSetup: (preview) =>
+  setStatsOpen: (open, tab) => {
+    if (open) {
+      useActivityStore.getState().closeDrawer();
+      set((state) => ({
+        ...SHELL_ALL_RESET,
+        statsOpen: true,
+        statsTab: tab ?? state.statsTab,
+      }));
+      return;
+    }
+    set((state) => ({ statsOpen: false, statsTab: tab ?? state.statsTab }));
+  },
+  setSettingsOpen: (open, tab) => {
+    if (open) {
+      useActivityStore.getState().closeDrawer();
+      set((state) => ({
+        ...SHELL_ALL_RESET,
+        settingsOpen: true,
+        settingsTab: tab ?? state.settingsTab,
+      }));
+      return;
+    }
+    set((state) => ({ settingsOpen: false, settingsTab: tab ?? state.settingsTab }));
+  },
+  openProjectSetup: (preview) => {
+    useActivityStore.getState().closeDrawer();
     set((state) => ({
+      ...SHELL_MODAL_RESET,
+      ...SHELL_DRAWER_RESET,
       projectSetupPreview: preview,
       projectFoundingDraftId: state.projectFoundingDraftId ?? `found-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-    })),
+    }));
+  },
   closeProjectSetup: () => set({ projectSetupPreview: null }),
   clearProjectFoundingDraft: () => set({ projectFoundingDraftId: null }),
-  setProjectStorageOpen: (open) => set({ projectStorageOpen: open }),
-  openProjectShowcase: (projectId = null) => set({ projectShowcaseOpen: true, projectShowcasePodId: projectId }),
+  setProjectStorageOpen: (open) => {
+    if (open) {
+      useActivityStore.getState().closeDrawer();
+      set({ ...SHELL_MODAL_RESET, ...SHELL_DRAWER_RESET, projectStorageOpen: true });
+      return;
+    }
+    set({ projectStorageOpen: false });
+  },
+  openProjectShowcase: (projectId = null) => {
+    useActivityStore.getState().closeDrawer();
+    set({ ...SHELL_ALL_RESET, projectShowcaseOpen: true, projectShowcasePodId: projectId });
+  },
   closeProjectShowcase: () => set({ projectShowcaseOpen: false, projectShowcasePodId: null }),
   requestSeatMove: (request) => set({ seatMoveRequest: request }),
   cancelSeatMove: () =>
@@ -421,9 +513,39 @@ export const useUiStore = create<UiStore>()((set) => ({
         ? { seatId: state.seatMoveRequest.seatId, nonce: (state.seatMoveCancelled?.nonce ?? 0) + 1 }
         : state.seatMoveCancelled,
     })),
-  setPaletteOpen: (open) => set({ paletteOpen: open }),
-  setRosterOpen: (open) => set({ rosterOpen: open }),
+  setPaletteOpen: (open) => {
+    if (open) {
+      useActivityStore.getState().closeDrawer();
+      set((state) => ({
+        ...SHELL_ALL_RESET,
+        paletteOpen: true,
+        zenBeforePalette: state.zenMode || state.zenBeforePalette,
+      }));
+      return;
+    }
+    set({ paletteOpen: false, zenBeforePalette: false });
+  },
+  setRosterOpen: (open) => {
+    if (open) {
+      useActivityStore.getState().closeDrawer();
+      set({ ...SHELL_ALL_RESET, rosterOpen: true });
+      return;
+    }
+    set({ rosterOpen: false });
+  },
   setQuickPromptExpanded: (expanded) => set({ quickPromptExpanded: expanded }),
+  setZenMode: (enabled) => {
+    if (enabled) {
+      useActivityStore.getState().closeDrawer();
+      set({ ...SHELL_ALL_RESET, zenMode: true });
+      return;
+    }
+    set({ zenMode: false, zenBeforePalette: false });
+  },
+  toggleZenMode: () => {
+    const next = !useUiStore.getState().zenMode;
+    useUiStore.getState().setZenMode(next);
+  },
   toggleMinimap: () =>
     set((state) => {
       const next = !state.minimapOpen;
@@ -463,6 +585,28 @@ useUiStore.subscribe((state, previous) => {
   if (state.lightingMood !== previous.lightingMood) applyLightingMood(state.lightingMood);
   if (state.reduceMotionOverride !== previous.reduceMotionOverride) {
     applyMotionPreference(motionPreferenceOf(state.reduceMotionOverride));
+  }
+});
+
+// Mutual exclusion: opening the Activity Drawer exits Zen Mode, Build Mode, Palette, modals, setup previews, and competing drawers.
+useActivityStore.subscribe((state, previous) => {
+  if (!state.open || previous.open) return;
+  const ui = useUiStore.getState();
+  if (
+    ui.zenMode ||
+    ui.buildModeEnabled ||
+    ui.paletteOpen ||
+    ui.inspectorOpen ||
+    ui.projectTalkPodId !== null ||
+    ui.statsOpen ||
+    ui.settingsOpen ||
+    ui.whiteboardPodId !== null ||
+    ui.projectShowcaseOpen ||
+    ui.rosterOpen ||
+    ui.projectStorageOpen ||
+    ui.projectSetupPreview !== null
+  ) {
+    useUiStore.setState({ ...SHELL_ALL_RESET });
   }
 });
 

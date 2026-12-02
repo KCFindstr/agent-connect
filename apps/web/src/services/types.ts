@@ -6,6 +6,7 @@
  * events) and the `DaemonClient` interface. Wire types are re-exported for ergonomic app imports.
  */
 import type {
+  ActivityEntry,
   ApprovalDecisionRequest,
   ApprovalFullPayloadView,
   ApprovalMode,
@@ -52,6 +53,8 @@ import type {
 import type { SeatActivityHint } from "../campus/types";
 
 export type {
+  ActivityEntry,
+  ActivityKind,
   BuildEditRequest,
   BuildUndoEntry,
   EnrollDeviceRequest,
@@ -60,6 +63,11 @@ export type {
   GuildSettings,
   WhiteboardSnapshot,
 } from "@acr/shared-types";
+
+export interface ListActivityOptions {
+  limit?: number;
+  projectId?: ProjectId;
+}
 
 export type TransportMode = "tauri" | "companion" | "demo";
 /**
@@ -126,7 +134,7 @@ export type AwardRewardArgs = TauriArgs<"award_reward">;
 
 // ── Client-side Build Mode & seat relocation requests (no daemon DTO exists yet) ──
 
-/** What the Guild Master chooses when founding a Project Pod — a strict subset of `ProjectPod`. */
+/** What the Guild Master chooses when founding a Project Pod: a strict subset of `ProjectPod`. */
 export type ProjectPodDraft = Pick<ProjectPod, "name" | "repoPath" | "accentColor" | "shapeGlyph" | "collaborationMode">;
 
 /**
@@ -230,8 +238,9 @@ export type DaemonClientEvent =
       snapshot: CampusSnapshot;
       remotePolicy?: SnapshotRemotePolicy;
       companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>>;
+      reconcileActivity?: boolean;
     }
-  | { kind: "scope_reset"; credentialChanged?: boolean }
+  | { kind: "scope_reset"; credentialChanged?: boolean; transientDisconnect?: boolean }
   /** The daemon signalled a change; the store should re-fetch the snapshot. */
   | { kind: "snapshot_stale" }
   | { kind: "connection"; state: ConnectionState }
@@ -239,6 +248,7 @@ export type DaemonClientEvent =
   | { kind: "whiteboard"; snapshot: WhiteboardSnapshot; dispatchGen?: number }
   | { kind: "ledgers"; ledgers: FourLedgersSnapshot; dispatchGen?: number }
   | { kind: "activity"; seatId: SeatId; hint: SeatActivityHint | null }
+  | { kind: "activity_logged"; entry: ActivityEntry; silent?: boolean; daemonEpoch?: number }
   | { kind: "agent_exchange"; fromSeatId: SeatId; toSeatId: SeatId }
   | { kind: "chime"; chime: "approval" | "complete" | "mention" };
 
@@ -275,8 +285,10 @@ export interface DaemonClient {
   transitionWhiteboardTask(args: TransitionWhiteboardTaskArgs): Promise<WhiteboardTask>;
   awardReward(args: AwardRewardArgs): Promise<RewardEvent>;
   getFourLedgers(): Promise<FourLedgersSnapshot>;
-  /** Ledger 4a append-only tail (no daemon endpoint yet — real transports resolve empty). */
+  /** Ledger 4a append-only tail (no daemon endpoint yet; real transports resolve empty). */
   listRewardEvents(): Promise<RewardEvent[]>;
+  /** Recent Guildhouse activity timeline entries (newest first). */
+  listActivity(options?: ListActivityOptions): Promise<ActivityEntry[]>;
   applyBuildEdit(edit: BuildEditRequest): Promise<BuildUndoEntry>;
   undoBuildEdit(): Promise<BuildUndoEntry | null>;
   /** Found a Project Pod (sandbox only until the daemon exposes pod creation). */

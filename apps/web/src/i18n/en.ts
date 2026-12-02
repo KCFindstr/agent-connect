@@ -1,5 +1,7 @@
+import { EN_ACTIVITY } from "./en.activity";
 import { enDemo } from "./en.demo";
 import { enGameplay } from "./en.gameplay";
+import { EN_HUD } from "./en.hud";
 import { enModals } from "./en.modals";
 import { enSettings } from "./en.settings";
 import { enReview } from "./en.review";
@@ -251,6 +253,49 @@ export const en = {
   "build.invalidPlacement": "That spot is taken. Try another tile.",
   "build.assignPod": "Assign to pod",
   "build.sharedCampus": "Shared campus",
+  "build.categories": "Catalog categories",
+  "build.category.all": "All",
+  "build.category.stations": "Stations",
+  "build.category.lounge": "Lounge & Decor",
+  "build.category.carpets": "Carpets",
+  "build.category.floors": "Floors",
+  "build.tileHint": "Click or drag to paint floor tiles · Esc to stop",
+  "build.item.prop_sofa": "Lounge Sofa",
+  "build.item.prop_coffee_bar": "Coffee Bar",
+  "build.item.prop_arcade": "Arcade Cabinet",
+  "build.item.prop_cat_tree": "Cat Tree",
+  "build.item.prop_trophy_case": "Trophy Case",
+  "build.item.prop_divider": "Room Divider",
+  "build.item.tile_wood": "Wood Floor",
+  "build.item.tile_stone": "Stone Floor",
+  "build.item.tile_accent": "Accent Tile",
+  "build.layouts": "Layouts",
+  "build.layout.presetsTitle": "Room Presets",
+  "build.preset.cozy_studio.title": "Cozy Studio Lounge",
+  "build.preset.cozy_studio.subtitle": "Warm wood hall, accent border, sofa & coffee bar",
+  "build.preset.focus_atelier.title": "Focus Atelier",
+  "build.preset.focus_atelier.subtitle": "Accent perimeter trim, room dividers & trophy case",
+  "build.preset.arcade_cafe.title": "Arcade & Cafe Hall",
+  "build.preset.arcade_cafe.subtitle": "Checkered stone lounge with arcade cabinets & cafe",
+  "build.layout.export": "Export JSON",
+  "build.layout.import": "Import JSON",
+  "build.layout.importBatchLabel": "Import layout",
+  "build.layout.presetApplied": "Applied {name}",
+  "build.layout.imported": "Layout imported",
+  "build.layout.exported": "Layout exported",
+  "build.layout.exportedDetail": "Saved {tiles} floor tiles and {decor} decor pieces.",
+  "build.layout.undoHint": "Press Undo (Ctrl+Z) anytime to revert in one click.",
+  "build.layout.skippedCollision": "Skipped {count} decor item(s) to keep existing stations safe.",
+  "build.layout.noChanges": "The room already matches this layout.",
+  "build.layout.importFailed": "Couldn't import layout",
+  "build.layout.importInvalid": "This file is not a valid guildhouse layout JSON.",
+  "build.layout.importUnsupportedVersion": "Unsupported layout schema version (expected version 1).",
+  "build.layout.importTooLarge": "Layout file exceeds the size or item limit.",
+  "build.layout.importInvalidDecor": "Layouts can only import known decor items, never stations or desks.",
+  "build.layout.importOutOfBounds": "Some tiles or decor coordinates lie outside this room's floor grid.",
+  "demo.obj.loungeSofa": "Lounge Sofa",
+  "demo.obj.coffeeBar": "Espresso Bar",
+  "demo.obj.catTree": "Cozy Cat Tree",
 
   // ── Project Talk ─────────────────────────────────────────────
   "projectTalk.title": "Project Talk",
@@ -357,6 +402,19 @@ export const en = {
   "palette.availability.cached_offline": "Cached (offline)",
   "palette.availability.desktop_only": "Desktop only",
   "palette.availability.unavailable": "Unavailable",
+  "cmdk.action.theme": "Switch Theme: {theme}",
+  "cmdk.action.theme.current": "Current theme",
+  "cmdk.action.theme.switch": "Switch interface & 3D scene theme",
+  "cmdk.action.activity": "Live timeline of turns, approvals & edits",
+  "cmdk.action.zen.enter": "Enter Zen Mode",
+  "cmdk.action.zen.exit": "Exit Zen Mode",
+  "cmdk.action.zen": "Hide HUD chrome for cinema focus (H)",
+  "cmdk.action.minimap.show": "Show Minimap",
+  "cmdk.action.minimap.hide": "Hide Minimap",
+  "cmdk.action.minimap": "Toggle the interactive campus radar",
+  "cmdk.action.ambient.on": "Enable Ambient Soundscape",
+  "cmdk.action.ambient.off": "Disable Ambient Soundscape",
+  "cmdk.action.ambient": "Background audio: {scene}",
 
 
   // ── Rewards ──────────────────────────────────────────────────
@@ -377,8 +435,10 @@ export const en = {
   "toast.danger": "Trouble!",
   "gauge.noData": "No data",
 
+  ...EN_ACTIVITY,
   ...enDemo,
   ...enGameplay,
+  ...EN_HUD,
   ...enModals,
   ...enSettings,
   ...enReview,

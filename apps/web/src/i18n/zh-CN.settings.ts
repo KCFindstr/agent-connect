@@ -76,6 +76,12 @@ export const zhCNSettings: { readonly [K in keyof typeof enSettings]: string } =
   "settings.audio.muted": "提示音已静音",
   "settings.audio.volume": "音量",
   "settings.audio.test": "试听提示音",
+  "settings.audio.ambient": "环境氛围音景",
+  "settings.audio.ambient.description": "可选的主题匹配背景氛围音（{scene}），窗口隐藏时自动暂停。",
+  "settings.audio.ambient.volume": "氛围音量",
+  "settings.audio.ambient.scene.modern": "工作室低保真细雨",
+  "settings.audio.ambient.scene.fantasy": "公会壁炉与微风",
+  "settings.audio.ambient.scene.cyberpunk": "新东京屋顶雨夜",
 
   // ── 远程伴侣 ─────────────────────────────────────────────────
   "settings.companion.transport.subtitle": "手机如何连到公会小屋。每条通道都经过认证与加密。",

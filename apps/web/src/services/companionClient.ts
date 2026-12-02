@@ -41,16 +41,17 @@ import { assertValidProjectPatch } from "./projectPatch";
 import { newClientRequestId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
-import type { ApprovalDeliveryOutcome, ConnectionState, DaemonClient, TransportCapabilities } from "./types";
+import type { ApprovalDeliveryOutcome, ConnectionState, DaemonClient, ListActivityOptions, TransportCapabilities } from "./types";
 import type { Guard } from "./wireGuards";
 import {
+  cloneValidCompanionWsFrame,
+  isActivityEntryList,
   isAdmissionAck,
   isApprovalFullPayloadView,
   isCommandCatalog,
   isCommandInvokeResponse,
   isCompanionProjectSummary,
   isCompanionSnapshot,
-  isCompanionWsFrame,
   isDeviceGrantList,
   isFourLedgers,
   isGuildSettings,
@@ -79,7 +80,7 @@ type RouteBody<R extends Route> = CompanionHttpContract[R] extends { request: in
 /** Wire shape of a response: `void` routes carry no JSON body. */
 type Wire<T> = [T] extends [void] ? undefined : T;
 type RouteResponse<R extends Route> = Wire<CompanionHttpContract[R]["response"]>;
-type CallArgs<R extends Route> = RouteParams<R> & RouteBody<R>;
+type CallArgs<R extends Route> = RouteParams<R> & RouteBody<R> & { query?: URLSearchParams };
 
 function resolvePath(template: string, params: Readonly<Record<string, string>> | undefined): string {
   return template.replace(/:(\w+)/g, (_match, name: string) => {
@@ -158,6 +159,7 @@ export function createCompanionClient(): DaemonClient {
   /** Monotonic scope generation bumped on 401/unauthorized, reconnect, dispose, and epoch rollover (P1 #1). */
   let scopeGen = 0;
   let policy: RemoteApprovalPolicy | null = null;
+  let needsActivityReconcile = false;
   /** Per-(scopeGen, projectId) FIFO serialization chains so old-scope POSTs never block fresh-scope edits (P1 #1). */
   const projectQueues = new Map<string, Promise<void>>();
   /** Highest confirmed `policyRevision` seen per project within `lastSnapshotEpoch`. */
@@ -175,6 +177,7 @@ export function createCompanionClient(): DaemonClient {
     nextEpoch: number | null = null,
     clearEpochFloor = false,
     credentialChanged = false,
+    transientDisconnect = false,
   ): void => {
     scopeGen += 1;
     if (clearEpochFloor) {
@@ -184,7 +187,13 @@ export function createCompanionClient(): DaemonClient {
     }
     refresher.invalidate(acceptedEpochFloor);
     resetEpochCache();
-    emitter.emit(credentialChanged ? { kind: "scope_reset", credentialChanged: true } : { kind: "scope_reset" });
+    emitter.emit(
+      credentialChanged
+        ? { kind: "scope_reset", credentialChanged: true }
+        : transientDisconnect
+          ? { kind: "scope_reset", transientDisconnect: true }
+          : { kind: "scope_reset" },
+    );
   };
 
   const setState = (state: ConnectionState): void => {
@@ -199,8 +208,15 @@ export function createCompanionClient(): DaemonClient {
     validate: Guard<RouteResponse<R>>,
   ): Promise<{ status: number; body: RouteResponse<R> }> {
     const [method, template] = route.split(" ") as [MethodOf<R>, PathOf<R>];
-    const { params, body } = args as { params?: Readonly<Record<string, string>>; body?: unknown };
-    return companionRequest({ method, path: resolvePath(template, params), body, validate });
+    const { params, body, query } = args as {
+      params?: Readonly<Record<string, string>>;
+      body?: unknown;
+      query?: URLSearchParams;
+    };
+    const basePath = resolvePath(template, params);
+    const queryString = query?.toString() ?? "";
+    const path = queryString ? `${basePath}?${queryString}` : basePath;
+    return companionRequest({ method, path, body, validate });
   }
 
   const send = async <R extends Route>(route: R, args: CallArgs<R>, validate: Guard<RouteResponse<R>>): Promise<RouteResponse<R>> =>
@@ -269,6 +285,8 @@ export function createCompanionClient(): DaemonClient {
     lastSnapshot = fenced;
     policy = raw.remoteApprovalPolicy ?? null;
     accepted.publishedScope = scopeGen;
+    const reconcileActivity = needsActivityReconcile;
+    needsActivityReconcile = false;
     emitter.emit({
       kind: "snapshot",
       snapshot: fenced,
@@ -277,6 +295,7 @@ export function createCompanionClient(): DaemonClient {
         requireStepUpForHighRisk: raw.requireStepUpForHighRisk ?? null,
       },
       companionPodFields: extractCompanionPodFields(raw.projects),
+      ...(reconcileActivity ? { reconcileActivity: true } : {}),
     });
     if (reconnectAfterPublish && !disposed && !unauthorized) {
       attempt = 0;
@@ -383,6 +402,7 @@ export function createCompanionClient(): DaemonClient {
         } else if (floor === null) {
           acceptedEpochFloor = frame.daemonEpoch;
         }
+        needsActivityReconcile = true;
         refresher.refresh();
         return;
       }
@@ -512,8 +532,9 @@ export function createCompanionClient(): DaemonClient {
     let greeted = false;
     ws.onmessage = (message: MessageEvent<unknown>) => {
       if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
-      const frame = typeof message.data === "string" ? safeJson(message.data) : undefined;
-      if (!isCompanionWsFrame(frame)) {
+      const rawFrame = typeof message.data === "string" ? safeJson(message.data) : undefined;
+      const frame = cloneValidCompanionWsFrame(rawFrame);
+      if (!frame) {
         console.warn("[companion] dropped a malformed WebSocket frame");
         return;
       }
@@ -529,8 +550,9 @@ export function createCompanionClient(): DaemonClient {
       if (socket !== ws || mySocketGen !== socketGen) return;
       socket = null;
       if (disposed || unauthorized) return;
-      // Clear cached scoped policy until the reconnected session confirms a fresh snapshot (P1 #1).
-      invalidateScope(null);
+      // Clear cached scoped policy until the reconnected session confirms a fresh snapshot, while preserving Activity baseline across same-epoch reconnects (P1-1).
+      invalidateScope(null, false, false, true);
+      needsActivityReconcile = true;
       if (!greeted) {
         // A handshake that never said hello may be an expired session: let an authenticated GET decide.
         refresher
@@ -627,6 +649,28 @@ export function createCompanionClient(): DaemonClient {
     awardReward: (args) => send("POST /api/v1/rewards", { body: args }, isRewardEvent),
     getFourLedgers: () => send("GET /api/v1/ledgers", {}, isFourLedgers),
     listRewardEvents: () => Promise.resolve([]),
+    listActivity: async (options?: ListActivityOptions) => {
+      const query = new URLSearchParams();
+      if (options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0) {
+        query.set("limit", String(Math.floor(options.limit)));
+      }
+      if (options?.projectId) {
+        query.set("projectId", options.projectId);
+      }
+      try {
+        return await send("GET /api/v1/activity", { query }, isActivityEntryList);
+      } catch (error) {
+        const typed = toDaemonClientError(error);
+        if (
+          typed.code === "NOT_FOUND" ||
+          typed.code === "UNAVAILABLE_ON_REMOTE" ||
+          (typed.code === "SERVICE_UNAVAILABLE" && /^HTTP (404|405|501)$/.test(typed.message))
+        ) {
+          return [];
+        }
+        throw error;
+      }
+    },
     applyBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
     undoBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
     createProjectPod: () => unsupported(TRANSPORT, "Project Pod creation"),

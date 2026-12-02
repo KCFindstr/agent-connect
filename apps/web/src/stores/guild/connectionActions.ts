@@ -23,6 +23,7 @@ import {
   randomId,
   toDaemonClientError,
 } from "../../services";
+import { useActivityStore } from "../activityStore";
 import { flushPendingLocale } from "../localeActions";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals } from "../selectors";
@@ -70,6 +71,10 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
   let trackedSessionGen = -1;
   let trackedTransport: TransportMode | null = null;
   let trackedEpoch: number | null = null;
+  /** Preserved Activity baseline metadata across a transient same-credential Companion disconnect (P1-1). */
+  let preservedActivityEpoch: number | null = null;
+  let preservedActivityClient: DaemonClient | null = null;
+  let countNewActivityUnreadKey: string | null = null;
   /** Tracks whether secondary hydration is still needed for the current `(sessionGen, daemonEpoch)` (P1 #3). */
   let needsSecondaryHydration = false;
   let startedSecondaryKey = "";
@@ -137,6 +142,12 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
     resetResourceApplyFences();
   };
 
+  const clearPreservedActivity = (): void => {
+    preservedActivityEpoch = null;
+    preservedActivityClient = null;
+    countNewActivityUnreadKey = null;
+  };
+
   const applySnapshot = (
     incoming: CampusSnapshot,
     meta?: { remotePolicy?: SnapshotRemotePolicy; companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>> },
@@ -149,11 +160,26 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
     // Compare `daemonEpoch` ONLY within the same active client session & transport (P1 #1).
     if (!scopeChanged && current && incoming.daemonEpoch < current.daemonEpoch) return;
     const epochChanged = !scopeChanged && current !== null && incoming.daemonEpoch !== current.daemonEpoch;
+    const hadPreservedActivity = preservedActivityEpoch !== null;
+    const sameTransientReconnect =
+      scopeChanged &&
+      hadPreservedActivity &&
+      preservedActivityClient === getClient() &&
+      incoming.daemonEpoch === preservedActivityEpoch;
+    preservedActivityEpoch = null;
+    preservedActivityClient = null;
     if (epochChanged) {
       // Advance `sessionGen` on EVERY accepted epoch rollover (including Tauri) so retired work & queues never carry over (P1 #1).
       activeSessionGen += 1;
+      countNewActivityUnreadKey = null;
+      useActivityStore.getState().reset();
+    } else if (sameTransientReconnect) {
+      countNewActivityUnreadKey = scopeKeyOf(activeSessionGen, incoming.daemonEpoch);
+    } else if (hadPreservedActivity || (scopeChanged && current !== null)) {
+      countNewActivityUnreadKey = null;
+      useActivityStore.getState().reset();
     }
-    if (scopeChanged || epochChanged || trackedEpoch === null) {
+    if (scopeChanged || epochChanged || trackedEpoch === null || trackedEpoch !== incoming.daemonEpoch) {
       highestProjectRevision.clear();
       resetResourceApplyFences();
       trackedSessionGen = activeSessionGen;
@@ -228,7 +254,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
         ...policyPatch,
       };
     });
-    if (epochChanged) {
+    if (epochChanged || (scopeChanged && current !== null)) {
       if (get().hydration === "ready" || get().hydration === "loading") {
         needsSecondaryHydration = true;
       }
@@ -288,6 +314,11 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
         const key = scopeKeyOf(activeSessionGen, event.snapshot.daemonEpoch);
         if ((needsSecondaryHydration || get().hydration === "loading") && startedSecondaryKey !== key) {
           void ensureSecondaryLoad(getClient(), activeSessionGen, event.snapshot);
+        } else if (event.reconcileActivity && (get().hydration === "ready" || startedSecondaryKey === key)) {
+          void useActivityStore.getState().reconcile(getClient(), {
+            scopeKey: key,
+            countNewAsUnread: true,
+          });
         }
         wakeHydrationWaiters();
         return;
@@ -295,7 +326,17 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       case "scope_reset": {
         const client = getClient();
         const wasActive = get().hydration === "ready" || get().hydration === "loading" || needsSecondaryHydration;
+        const previousEpoch = get().confirmedEpoch ?? trackedEpoch;
         const nextGen = bumpSessionGen();
+        if (event.transientDisconnect && !event.credentialChanged) {
+          preservedActivityEpoch = previousEpoch ?? preservedActivityEpoch;
+          preservedActivityClient = client;
+          countNewActivityUnreadKey = null;
+          useActivityStore.getState().fenceScope();
+        } else {
+          clearPreservedActivity();
+          useActivityStore.getState().reset();
+        }
         if (event.credentialChanged) {
           retireHydrationRuns();
           needsSecondaryHydration = false;
@@ -347,6 +388,8 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
           retireHydrationRuns();
           const nextGen = bumpSessionGen();
           needsSecondaryHydration = false;
+          clearPreservedActivity();
+          useActivityStore.getState().reset();
           set({
             sessionGen: nextGen,
             hydration: "idle",
@@ -399,6 +442,22 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       case "chime":
         playChime(event.chime);
         return;
+      case "activity_logged": {
+        const state = get();
+        if (
+          state.connectionState === "unauthorized" ||
+          state.confirmedEpoch === null ||
+          state.hydration !== "ready" ||
+          needsSecondaryHydration
+        ) {
+          return;
+        }
+        if (event.daemonEpoch !== undefined && event.daemonEpoch !== state.confirmedEpoch) {
+          return;
+        }
+        useActivityStore.getState().pushEntry(event.entry, { silent: event.silent });
+        return;
+      }
     }
   };
 
@@ -484,7 +543,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
         chatByThread: mergeThreads(chat, state.chatByThread),
         settings,
         confirmedSettings: settings,
-        // On Companion, authoritative remote policy comes ONLY from accepted snapshots — never overwritten by `/settings` (P1 #2).
+        // On Companion, authoritative remote policy comes ONLY from accepted snapshots; never overwritten by `/settings` (P1 #2).
         remoteApprovalPolicy:
           client.mode === "companion" ? state.remoteApprovalPolicy : (settings?.remoteApprovalPolicy ?? null),
         ledgers: nextLedgers,
@@ -499,6 +558,9 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       };
     });
     if (!flushPendingLocale()) adoptDaemonLocale(client.mode, settings);
+    const countNewAsUnread = countNewActivityUnreadKey === key;
+    if (countNewAsUnread) countNewActivityUnreadKey = null;
+    void useActivityStore.getState().reconcile(client, { scopeKey: key, countNewAsUnread });
   };
 
   /** Race any pending secondary promise against scope/snapshot/auth signals so a retired promise can never park the caller (P1 #3). */
@@ -588,8 +650,11 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
           const code = toDaemonClientError(error).code;
           if (code === "UNAUTHORIZED") {
             retireHydrationRuns();
+            const nextGen = bumpSessionGen();
             needsSecondaryHydration = false;
-            set({ hydration: "idle", connectionState: "unauthorized", ...credentialBoundaryReset() });
+            clearPreservedActivity();
+            useActivityStore.getState().reset();
+            set({ sessionGen: nextGen, hydration: "idle", connectionState: "unauthorized", ...credentialBoundaryReset() });
             wakeHydrationWaiters();
             return;
           }
@@ -662,6 +727,8 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       retireHydrationRuns();
       const originSessionGen = bumpSessionGen();
       clearAllQuestionDrafts();
+      clearPreservedActivity();
+      useActivityStore.getState().reset();
       installClient(client, (event) => {
         if (getClient() === client) get().applyClientEvent(event);
       });
@@ -705,6 +772,10 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
           ? { ...current.ledgers, rewardEvents: mergeRewardEvents(rewardEvents, current.localRewardEvents) }
           : null,
       }));
+      void useActivityStore.getState().hydrate(
+        origin.client,
+        origin.epoch !== null ? { scopeKey: scopeKeyOf(origin.sessionGen, origin.epoch) } : undefined,
+      );
     });
   });
 
@@ -722,6 +793,8 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       // Invalidate EVERY transport's refresher BEFORE starting rehydration so it never joins a pre-reset GET (P1 #1).
       client.resume();
       const originSessionGen = bumpSessionGen();
+      clearPreservedActivity();
+      useActivityStore.getState().reset();
       set({
         sessionGen: originSessionGen,
         hydration: "loading",

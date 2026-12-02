@@ -36,6 +36,34 @@ try {
   const depthRes = depthMod.runDepthOrdering3dTests();
   console.log(`PASS depthOrdering3d.test.ts (${depthRes.passed} groups)`);
 
+  const rigMod = await server.ssrLoadModule("/src/campus/rigAnimator.test.ts");
+  const rigRes = rigMod.runRigAnimatorTests();
+  console.log(`PASS rigAnimator.test.ts (${rigRes.passed} groups)`);
+
+  const presetsMod = await server.ssrLoadModule("/src/features/build-mode/roomPresets.test.ts");
+  const presetsRes = await presetsMod.runRoomPresetsTests();
+  console.log(`PASS roomPresets.test.ts (${presetsRes.passed} groups)`);
+
+  const idleMod = await server.ssrLoadModule("/src/campus/idleLife.test.ts");
+  const idleRes = idleMod.runIdleLifeTests();
+  console.log(`PASS idleLife.test.ts (${idleRes.passed} groups)`);
+
+  const activityMod = await server.ssrLoadModule("/src/features/activity/activityUtils.test.ts");
+  const activityRes = await activityMod.runActivityUtilsTests();
+  console.log(`PASS activityUtils.test.ts (${activityRes.passed} groups)`);
+
+  const minimapMod = await server.ssrLoadModule("/src/features/hud/minimapMath.test.ts");
+  const minimapRes = minimapMod.runMinimapMathTests();
+  console.log(`PASS minimapMath.test.ts (${minimapRes.passed} groups)`);
+
+  const ambientMod = await server.ssrLoadModule("/src/services/ambientAudio.test.ts");
+  const ambientRes = ambientMod.runAmbientAudioTests();
+  console.log(`PASS ambientAudio.test.ts (${ambientRes.passed} groups)`);
+
+  const paletteMod = await server.ssrLoadModule("/src/features/palette/paletteItems.test.ts");
+  const paletteRes = paletteMod.runPaletteItemsTests();
+  console.log(`PASS paletteItems.test.ts (${paletteRes.passed} groups)`);
+
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const enKeys = Object.keys(en);
   const zhKeys = Object.keys(zhCN);

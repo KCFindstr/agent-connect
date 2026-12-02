@@ -36,7 +36,7 @@ export function TopLeftGuildCrest(): ReactElement {
       padding="none"
       flourishes={false}
       innerBorder={false}
-      className="pointer-events-auto max-w-full overflow-hidden rounded-full shadow-lg"
+      className="pcr-hud-crest pointer-events-auto max-w-full overflow-hidden rounded-full shadow-lg"
       style={cssVars({ "--panel-radius": "999px" })}
       bodyClassName="flex min-w-0 items-center gap-1 py-1 ps-1 pe-1.5 lg:gap-2 lg:ps-1.5 lg:pe-2"
     >

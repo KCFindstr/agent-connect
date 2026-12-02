@@ -78,6 +78,12 @@ export const enSettings = {
   "settings.audio.muted": "Chimes muted",
   "settings.audio.volume": "Volume",
   "settings.audio.test": "Test Chime",
+  "settings.audio.ambient": "Ambient soundscape",
+  "settings.audio.ambient.description": "Optional theme-matched background audio ({scene}). Pauses automatically while the window is hidden.",
+  "settings.audio.ambient.volume": "Ambient volume",
+  "settings.audio.ambient.scene.modern": "Studio Lo-Fi Rain",
+  "settings.audio.ambient.scene.fantasy": "Guildhall Hearth & Breeze",
+  "settings.audio.ambient.scene.cyberpunk": "Neo-Tokyo Rooftop Rain",
 
   // ── Remote Companion ─────────────────────────────────────────
   "settings.companion.transport.subtitle": "How your phone reaches the guildhouse. Every route is authenticated and encrypted.",

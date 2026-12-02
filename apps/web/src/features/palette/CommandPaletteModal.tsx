@@ -17,7 +17,7 @@ function ItemVisual({ visual }: { visual: PaletteVisual }): ReactElement {
     case "action": {
       const Icon = visual.icon;
       return (
-        <span className="grid size-8 flex-none place-items-center rounded-full border-2 border-gold/60 bg-vellum text-oak">
+        <span className="pcr-palette-action-icon pcr-palette-icon grid size-8 flex-none place-items-center rounded-full border-2 border-gold/60 bg-vellum text-oak">
           <Icon size={16} strokeWidth={2.4} aria-hidden="true" />
         </span>
       );
@@ -75,14 +75,14 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
   };
 
   return (
-    <GuildModal open={open} onClose={() => setPaletteOpen(false)} hideCloseButton size="lg" aria-label={t("palette.title")} bodyClassName="flex flex-col gap-2 pt-3">
+    <GuildModal open={open} onClose={() => setPaletteOpen(false)} hideCloseButton size="lg" aria-label={t("palette.title")} className="pcr-palette-modal" bodyClassName="flex flex-col gap-2 pt-3">
       <div className="flex items-center gap-2">
         <GuildTextField
           data-autofocus
           role="combobox"
           aria-label={t("palette.title")}
           aria-expanded={results.length > 0}
-          aria-controls={listId}
+          aria-controls={results.length > 0 ? listId : undefined}
           aria-autocomplete="list"
           aria-activedescendant={activeItem ? `${listId}-${activeItem.id}` : undefined}
           autoComplete="off"
@@ -100,17 +100,19 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
         />
         <GuildCloseButton onClick={() => setPaletteOpen(false)} className="flex-none" />
       </div>
-      <div ref={listRef} id={listId} role="listbox" aria-label={t("palette.title")} className="pcr-scroll max-h-[55dvh] overflow-y-auto px-1">
-        {results.length === 0 ? (
-          <p className="py-8 text-center text-[13px] text-ink-muted">{t("palette.empty")}</p>
-        ) : (
-          [...new Set(results.map((item) => item.group))].map((group) => {
+      {results.length === 0 ? (
+        <div role="status" aria-live="polite" className="pcr-palette-empty px-1 py-8 text-center text-[13px] text-ink-muted">
+          {t("palette.empty")}
+        </div>
+      ) : (
+        <div ref={listRef} id={listId} role="listbox" aria-label={t("palette.title")} className="pcr-palette-list pcr-scroll max-h-[55dvh] overflow-y-auto px-1">
+          {[...new Set(results.map((item) => item.group))].map((group) => {
             const items = results.filter((item) => item.group === group);
             if (items.length === 0) return null;
             const headingId = `${listId}-group-${group}`;
             return (
-              <div key={group} role="group" aria-labelledby={headingId} className="mb-1.5">
-                <p id={headingId} role="presentation" className="px-2 pt-1.5 pb-1 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">
+              <div key={group} role="group" aria-labelledby={headingId} className="pcr-palette-group mb-1.5">
+                <p id={headingId} role="presentation" className="pcr-palette-group-label px-2 pt-1.5 pb-1 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">
                   {t(`cmdk.group.${group}`)}
                 </p>
                 {items.map((item) => {
@@ -126,7 +128,7 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => run(item)}
                       className={cx(
-                        "flex cursor-pointer items-center gap-2.5 rounded-xl border-2 px-2 py-1.5",
+                        "pcr-palette-option flex cursor-pointer items-center gap-2.5 rounded-xl border-2 px-2 py-1.5",
                         selected ? "border-sky/60 bg-sky/15" : "border-transparent hover:bg-vellum",
                       )}
                     >
@@ -141,10 +143,10 @@ export function CommandPaletteModal({ canvas }: CommandPaletteModalProps): React
                 })}
               </div>
             );
-          })
-        )}
-      </div>
-      <p className="border-t border-gold/35 px-1 pt-2 text-[11px] text-ink-muted">{t("palette.hint")}</p>
+          })}
+        </div>
+      )}
+      <p className="pcr-palette-footer border-t border-gold/35 px-1 pt-2 text-[11px] text-ink-muted">{t("palette.hint")}</p>
     </GuildModal>
   );
 }

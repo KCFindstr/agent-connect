@@ -1,0 +1,455 @@
+/**
+ * Live Guild Activity Timeline slide-over drawer.
+ * Built on shared Guild UI primitives (`GuildDrawer`, `GuildPanel`, `GuildBadge`, `GuildButton`,
+ * `GuildSelect`) so Modern Studio, Sunlit Fantasy, and Cyberpunk Loft themes inherit automatically.
+ */
+import type { ActivityEntry, ActivityKind, ProjectId, ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
+import {
+  Activity,
+  CheckCircle2,
+  ClipboardList,
+  Crosshair,
+  Gift,
+  GitBranch,
+  Hammer,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+import type { ReactElement } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import { useViewport } from "../../hooks";
+import { useI18n } from "../../i18n";
+import type { ActivityTranslationKey } from "../../i18n/en.activity";
+import type { TranslationParams } from "../../i18n/types";
+import { ACTIVITY_DRAWER_WIDTH_PX, useActivityStore } from "../../stores/activityStore";
+import { getClient } from "../../stores/guild/support";
+import { useGuildStore } from "../../stores/guildStore";
+import {
+  GuildBadge,
+  GuildButton,
+  GuildDrawer,
+  GuildPanel,
+  GuildSelect,
+  PodShapeGlyph,
+  pushToast,
+  type GuildSelectOption,
+} from "../../ui";
+import {
+  ACTIVITY_FILTER_KINDS,
+  activityFilterLabelKey,
+  activityKindLabelKey,
+  activityToneOf,
+  filterActivityEntries,
+  formatActivityMessage,
+  formatRelativeTimestamp,
+  type ActivityFilterKind,
+} from "./activityUtils";
+
+const RELATIVE_TIME_TICK_MS = 30_000;
+
+/** Category glyphs mirror the card badge icons so each filter chip maps visually onto its cards. */
+const FILTER_ICON: Readonly<Record<ActivityFilterKind, LucideIcon | null>> = {
+  all: null,
+  turns: Play,
+  approvals: ShieldAlert,
+  subagents: GitBranch,
+  workspace: Hammer,
+};
+
+/** What the card's Focus CTA names: a seat ("Focus Gemini") or a Project Pod ("Focus Agent Connect"). */
+type ActivityJumpTarget = "seat" | "project";
+
+interface ActivityJump {
+  label: string;
+  target: ActivityJumpTarget;
+}
+
+export interface ActivityDrawerProps {
+  onFocusSeat?: (seatId: SeatId) => void;
+  onFocusProject?: (projectId: ProjectId) => void;
+}
+
+function renderKindIcon(kind: ActivityKind): ReactElement {
+  const props = { size: 13, strokeWidth: 2.3, "aria-hidden": true as const };
+  switch (kind) {
+    case "turn_started":
+      return <Play {...props} />;
+    case "turn_completed":
+      return <CheckCircle2 {...props} />;
+    case "approval_requested":
+      return <ShieldAlert {...props} />;
+    case "approval_resolved":
+      return <ShieldCheck {...props} />;
+    case "subagent_spawned":
+      return <GitBranch {...props} />;
+    case "subagent_finished":
+      return <Sparkles {...props} />;
+    case "whiteboard_updated":
+      return <ClipboardList {...props} />;
+    case "reward_granted":
+      return <Gift {...props} />;
+    case "build_edited":
+      return <Hammer {...props} />;
+  }
+}
+
+interface ActivityCardProps {
+  entry: ActivityEntry;
+  seat: SeatInstance | null;
+  pod: ProjectPod | null;
+  relativeTime: string;
+  kindLabel: string;
+  jump: ActivityJump | null;
+  onJump: (() => void) | null;
+}
+
+function ActivityCard({
+  entry,
+  seat,
+  pod,
+  relativeTime,
+  kindLabel,
+  jump,
+  onJump,
+}: ActivityCardProps): ReactElement {
+  const tone = activityToneOf(entry.kind);
+  const cta = onJump && jump ? jump : null;
+  // The CTA already names its target, so the metadata strip drops that name instead of truncating it twice.
+  const podName = pod && !(cta?.target === "project") ? pod.name : null;
+  const seatName = seat && !(cta?.target === "seat") ? seat.displayName : null;
+  const metaTitle = [pod?.name, seat?.displayName].filter((part): part is string => Boolean(part)).join(" · ");
+
+  return (
+    <li>
+      <GuildPanel
+        as="article"
+        variant="vellum"
+        padding="sm"
+        flourishes={false}
+        innerBorder={false}
+        bodyClassName="flex flex-col gap-1.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <GuildBadge tone={tone} variant="soft" size="sm" icon={renderKindIcon(entry.kind)}>
+            {kindLabel}
+          </GuildBadge>
+          <time
+            dateTime={entry.createdAt}
+            title={entry.createdAt}
+            className="flex-none text-[11px] font-semibold text-ink-muted tabular-nums"
+          >
+            {relativeTime}
+          </time>
+        </div>
+
+        <p className="text-[13px] leading-snug font-bold text-ink">{entry.title}</p>
+
+        {entry.detail ? (
+          <p className="truncate text-[12px] leading-snug text-ink-muted" title={entry.detail}>
+            {entry.detail}
+          </p>
+        ) : null}
+
+        {pod || seat || cta ? (
+          <div className="mt-0.5 flex items-center gap-2 border-t border-gold/25 pt-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5" title={metaTitle || undefined}>
+              {pod ? <PodShapeGlyph pod={pod} size={16} className="flex-none" /> : null}
+              {podName || seatName ? (
+                <span className="min-w-0 truncate py-px text-[12px] leading-[1.25]">
+                  {podName ? <span className="pcr-pod-name pcr-display">{podName}</span> : null}
+                  {podName && seatName ? <span className="text-ink-muted"> · </span> : null}
+                  {seatName ? <span className="font-semibold text-ink-soft">{seatName}</span> : null}
+                </span>
+              ) : null}
+            </div>
+            {cta && onJump ? (
+              <GuildButton
+                size="xs"
+                variant="ghost"
+                leadingIcon={<Crosshair size={12} />}
+                onClick={onJump}
+                aria-label={cta.label}
+                className="max-w-[62%] flex-none"
+              >
+                <span className="truncate">{cta.label}</span>
+              </GuildButton>
+            ) : null}
+          </div>
+        ) : null}
+      </GuildPanel>
+    </li>
+  );
+}
+
+export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerProps): ReactElement {
+  const { locale, t } = useI18n();
+  const { isDesktop } = useViewport();
+
+  const open = useActivityStore((state) => state.open);
+  const entries = useActivityStore((state) => state.entries);
+  const loading = useActivityStore((state) => state.loading);
+  const hydrated = useActivityStore((state) => state.hydrated);
+  const attempted = useActivityStore((state) => state.attempted);
+  const error = useActivityStore((state) => state.error);
+  const filterKind = useActivityStore((state) => state.filterKind);
+  const filterProjectId = useActivityStore((state) => state.filterProjectId);
+  const closeDrawer = useActivityStore((state) => state.closeDrawer);
+  const setFilterKind = useActivityStore((state) => state.setFilterKind);
+  const setFilterProject = useActivityStore((state) => state.setFilterProject);
+  const hydrate = useActivityStore((state) => state.hydrate);
+
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const hydration = useGuildStore((state) => state.hydration);
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const ta = useCallback(
+    (key: ActivityTranslationKey, params?: TranslationParams): string =>
+      formatActivityMessage(locale, key, params),
+    [locale],
+  );
+
+  const handleRefresh = useCallback((): void => {
+    try {
+      const client = getClient();
+      const { sessionGen, confirmedEpoch } = useGuildStore.getState();
+      const scopeKey = confirmedEpoch !== null ? `${sessionGen}:${confirmedEpoch}` : `${sessionGen}:none`;
+      void hydrate(client, { scopeKey });
+    } catch {
+      // Transport not yet installed; ignore until guild hydration completes.
+    }
+  }, [hydrate]);
+
+  // Auto-hydrate once on first open when not yet attempted, and keep relative timestamps fresh while visible.
+  useEffect(() => {
+    if (!open) return;
+    setNowMs(Date.now());
+    if (!hydrated && !attempted && !loading && hydration === "ready") {
+      handleRefresh();
+    }
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, RELATIVE_TIME_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [open, hydrated, attempted, loading, hydration, handleRefresh]);
+
+  const pods = useMemo(() => snapshot?.projects ?? [], [snapshot]);
+  const podsById = useMemo(() => new Map(pods.map((pod) => [pod.id, pod] as const)), [pods]);
+  const seatsById = useMemo(
+    () => new Map((snapshot?.seats ?? []).map((seat) => [seat.seatId, seat] as const)),
+    [snapshot],
+  );
+
+  const effectiveProjectId: ProjectId | "all" =
+    filterProjectId !== "all" && podsById.has(filterProjectId) ? filterProjectId : "all";
+
+  const visibleEntries = useMemo(
+    () => filterActivityEntries(entries, filterKind, effectiveProjectId),
+    [entries, filterKind, effectiveProjectId],
+  );
+
+  const projectOptions = useMemo<GuildSelectOption<ProjectId | "all">[]>(
+    () => [
+      { value: "all", label: ta("activity.projectFilter.all") },
+      ...pods.map((pod) => ({ value: pod.id, label: pod.name })),
+    ],
+    [pods, ta],
+  );
+
+  const hasActiveFilter = filterKind !== "all" || effectiveProjectId !== "all";
+
+  const handleJump = useCallback(
+    (entry: ActivityEntry): void => {
+      const liveSnapshot = useGuildStore.getState().snapshot;
+      if (entry.seatId && onFocusSeat) {
+        const seatExists = liveSnapshot?.seats.some((s) => s.seatId === entry.seatId) ?? false;
+        if (seatExists) {
+          onFocusSeat(entry.seatId);
+          if (!isDesktop) closeDrawer();
+          return;
+        }
+      }
+      if (entry.projectId && onFocusProject) {
+        const podExists = liveSnapshot?.projects.some((p) => p.id === entry.projectId) ?? false;
+        if (podExists) {
+          onFocusProject(entry.projectId);
+          if (!isDesktop) closeDrawer();
+          return;
+        }
+      }
+      pushToast({
+        tone: "warning",
+        title: ta("activity.title"),
+        message: locale === "zh-CN" ? "目标角色或项目小队已不存在。" : "That companion or project pod is no longer active.",
+      });
+    },
+    [onFocusSeat, onFocusProject, isDesktop, closeDrawer, locale, ta],
+  );
+
+  const resolveJump = useCallback(
+    (entry: ActivityEntry, seat: SeatInstance | null, pod: ProjectPod | null): ActivityJump | null => {
+      if (entry.seatId && seat && onFocusSeat) {
+        return { label: ta("activity.jump.seat", { name: seat.displayName }), target: "seat" };
+      }
+      if (entry.projectId && pod && onFocusProject) {
+        return { label: ta("activity.jump.project", { name: pod.name }), target: "project" };
+      }
+      return null;
+    },
+    [onFocusSeat, onFocusProject, ta],
+  );
+
+  return (
+    <GuildDrawer
+      open={open}
+      onClose={closeDrawer}
+      title={ta("activity.title")}
+      subtitle={ta("activity.subtitle")}
+      aria-label={ta("activity.ariaLabel")}
+      icon={<Activity size={18} strokeWidth={2.3} />}
+      modal={false}
+      defaultWidth={ACTIVITY_DRAWER_WIDTH_PX}
+      minWidth={320}
+      maxWidth={ACTIVITY_DRAWER_WIDTH_PX}
+      className="max-w-[380px]"
+      bodyClassName="flex flex-col gap-3"
+      headerActions={
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          loading={loading}
+          aria-label={ta("activity.refresh")}
+          title={ta("activity.refresh")}
+          onClick={handleRefresh}
+        >
+          <RefreshCw size={14} strokeWidth={2.4} />
+        </GuildButton>
+      }
+    >
+      <GuildPanel
+        as="section"
+        variant="vellum"
+        padding="sm"
+        flourishes={false}
+        innerBorder={false}
+        aria-label={ta("activity.filter.ariaLabel")}
+        bodyClassName="flex flex-col gap-2"
+      >
+        <div role="group" aria-label={ta("activity.filter.ariaLabel")} className="pcr-filter-chips">
+          {ACTIVITY_FILTER_KINDS.map((kind: ActivityFilterKind) => {
+            const active = filterKind === kind;
+            const KindIcon = FILTER_ICON[kind];
+            return (
+              <button
+                key={kind}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setFilterKind(kind)}
+                className="pcr-filter-chip"
+              >
+                {KindIcon ? <KindIcon size={12} strokeWidth={2.4} aria-hidden="true" /> : null}
+                <span className="leading-none">{ta(activityFilterLabelKey(kind))}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {pods.length > 1 ? (
+          <div className="flex items-center justify-between gap-2">
+            <GuildSelect<ProjectId | "all">
+              size="sm"
+              aria-label={ta("activity.projectFilter.ariaLabel")}
+              value={effectiveProjectId}
+              onChange={setFilterProject}
+              options={projectOptions}
+              className="min-w-0 flex-1"
+            />
+            <span className="flex-none text-[11px] font-semibold text-ink-muted tabular-nums">
+              {ta("activity.count", { shown: visibleEntries.length, total: entries.length })}
+            </span>
+          </div>
+        ) : entries.length > 0 ? (
+          <p className="text-end text-[11px] font-semibold text-ink-muted tabular-nums">
+            {ta("activity.count", { shown: visibleEntries.length, total: entries.length })}
+          </p>
+        ) : null}
+      </GuildPanel>
+
+      {error ? (
+        <GuildPanel
+          as="section"
+          role="alert"
+          variant="vellum"
+          padding="sm"
+          flourishes={false}
+          innerBorder={false}
+          bodyClassName="flex flex-col items-center gap-2 text-center"
+        >
+          <p className="text-[12.5px] leading-snug font-semibold text-ink">{error}</p>
+          <GuildButton size="xs" variant="rose" loading={loading} onClick={handleRefresh}>
+            {t("common.retry")}
+          </GuildButton>
+        </GuildPanel>
+      ) : null}
+
+      {loading && entries.length === 0 ? (
+        <GuildPanel variant="vellum" padding="md" flourishes={false} innerBorder={false}>
+          <p className="text-center text-[13px] font-semibold text-ink-muted">{ta("activity.loading")}</p>
+        </GuildPanel>
+      ) : visibleEntries.length === 0 && !error ? (
+        <GuildPanel
+          variant="vellum"
+          padding="md"
+          flourishes={false}
+          innerBorder={false}
+          bodyClassName="flex flex-col items-center gap-2 text-center"
+        >
+          <p className="pcr-display text-[14px] text-ink">{ta("activity.empty.title")}</p>
+          <p className="text-[12px] leading-relaxed text-ink-muted">
+            {hasActiveFilter ? ta("activity.empty.filtered") : ta("activity.empty.all")}
+          </p>
+          {hasActiveFilter ? (
+            <GuildButton
+              size="xs"
+              variant="sky"
+              onClick={() => {
+                setFilterKind("all");
+                setFilterProject("all");
+              }}
+            >
+              {ta("activity.empty.reset")}
+            </GuildButton>
+          ) : null}
+        </GuildPanel>
+      ) : (
+        <ol aria-label={ta("activity.ariaLabel")} className="flex flex-col gap-2">
+          {visibleEntries.map((entry) => {
+            const seat = entry.seatId ? (seatsById.get(entry.seatId) ?? null) : null;
+            const pod = entry.projectId ? (podsById.get(entry.projectId) ?? null) : null;
+            const jump = resolveJump(entry, seat, pod);
+            return (
+              <ActivityCard
+                key={entry.id}
+                entry={entry}
+                seat={seat}
+                pod={pod}
+                relativeTime={formatRelativeTimestamp(entry.createdAt, locale, nowMs)}
+                kindLabel={ta(activityKindLabelKey(entry.kind))}
+                jump={jump}
+                onJump={jump ? () => handleJump(entry) : null}
+              />
+            );
+          })}
+        </ol>
+      )}
+    </GuildDrawer>
+  );
+}
+
+export default ActivityDrawer;

@@ -1,11 +1,12 @@
 /**
  * Maps validated live `DaemonEvent`s (Tauri `acr://event`, Companion `daemon_event` frames) onto
- * client events. Snapshot-affecting events only *request* a refresh — the sinks coalesce bursts, so
+ * client events. Snapshot-affecting events only *request* a refresh; the sinks coalesce bursts, so
  * ten `seat_runtime_updated` frames cost one or two fetches, never ten.
  */
 import type { DaemonEvent, ProjectId } from "@acr/shared-types";
 
 import type { ClientEventEmitter } from "./emitter";
+import { cloneValidDaemonEvent } from "./wireGuards";
 
 export interface DaemonEventSinks {
   /** Coalesced, epoch-fenced snapshot refresh. */
@@ -14,7 +15,9 @@ export interface DaemonEventSinks {
   refreshLedgers: () => void;
 }
 
-export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmitter, sinks: DaemonEventSinks): void {
+export function dispatchDaemonEvent(rawEvent: DaemonEvent, emitter: ClientEventEmitter, sinks: DaemonEventSinks): void {
+  const event = cloneValidDaemonEvent(rawEvent);
+  if (!event) return;
   switch (event.kind) {
     case "campus_updated":
     case "seat_runtime_updated":
@@ -32,6 +35,15 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
     case "ledger_updated":
       sinks.refreshLedgers();
       return;
+    case "activity_logged": {
+      const daemonEpoch = event.daemonEpoch;
+      emitter.emit(
+        daemonEpoch !== undefined
+          ? { kind: "activity_logged", entry: event.entry, daemonEpoch }
+          : { kind: "activity_logged", entry: event.entry },
+      );
+      return;
+    }
     case "daemon_draining":
       emitter.emit({ kind: "connection", state: "reconnecting" });
       return;

@@ -27,6 +27,7 @@ import {
   liveSeats,
   seatApprovals,
 } from "./selectors";
+import { ACTIVITY_DRAWER_WIDTH_PX, useActivityStore } from "./activityStore";
 import { PROJECT_TALK_DRAWER_WIDTH_PX, useUiStore } from "./uiStore";
 
 const EMPTY_THREAD: readonly ChatEntry[] = Object.freeze([]);
@@ -80,16 +81,24 @@ export function useMentionDirectory(): MentionDirectoryEntry[] {
   return useMemo(() => buildMentionDirectory(snapshot?.seats ?? [], snapshot?.projects ?? []), [snapshot]);
 }
 
-/** Right inset covered by whichever right-hand drawer (Inspector or Project Talk) is actually rendered on desktop. */
+/**
+ * Right inset covered by whichever right-hand drawer (Inspector, Project Talk, or the non-modal
+ * Activity Drawer) is actually rendered on desktop. The canvas camera, the edge HUD overlay (and so
+ * `TopRightOrbCluster`), and minimap panning all read this one value so they shift in lockstep.
+ */
 export function useCanvasRightInset(isDesktop: boolean): number {
   const inspectorOpen = useUiStore((state) => state.inspectorOpen);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const inspectorWidthPx = useUiStore((state) => state.inspectorWidthPx);
   const projectTalkPodId = useUiStore((state) => state.projectTalkPodId);
+  const zenMode = useUiStore((state) => state.zenMode);
+  const activityOpen = useActivityStore((state) => state.open);
   const hasSeat = useGuildStore((state) => findSeat(state.snapshot, selectedSeatId) !== null);
   const hasPod = useGuildStore((state) => findPod(state.snapshot, projectTalkPodId) !== null);
   if (!isDesktop) return 0;
-  if (inspectorOpen && hasSeat) return inspectorWidthPx;
-  if (projectTalkPodId !== null && hasPod) return PROJECT_TALK_DRAWER_WIDTH_PX;
-  return 0;
+  const drawerInset =
+    inspectorOpen && hasSeat ? inspectorWidthPx : projectTalkPodId !== null && hasPod ? PROJECT_TALK_DRAWER_WIDTH_PX : 0;
+  // The Activity Drawer is hidden in Zen Mode (and auto-closes there), so it never reserves space then.
+  const activityInset = activityOpen && !zenMode ? ACTIVITY_DRAWER_WIDTH_PX : 0;
+  return Math.max(drawerInset, activityInset);
 }

@@ -2,11 +2,21 @@
  * Rich interactive local sandbox: active when neither the Tauri daemon nor a Companion responds,
  * so the whole Guildhouse is playable in any browser. Nothing leaves the page.
  */
-import type { DerivedAnimationState, ProjectPod, SeatId, SeatRuntimeSnapshot, UpdateProjectRequest } from "@acr/shared-types";
+import type {
+  BuildEditRequest,
+  DerivedAnimationState,
+  OperationAdmissionRequest,
+  ProjectId,
+  ProjectPod,
+  SeatId,
+  SeatRuntimeSnapshot,
+  UpdateProjectRequest,
+} from "@acr/shared-types";
 
 import type { Locale, TranslationKey } from "../i18n";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { systemMessage } from "./chatFactory";
+import { queryDemoActivity, recordDemoActivity, type RecordDemoActivityInput } from "./demo/activity";
 import { applyDemoBuildEdit } from "./demo/buildEdits";
 import { awardDemoReward, createDemoTask, demoWhiteboard, postDemoWhiteboard, transitionDemoTask } from "./demo/boards";
 import { SEAT_CLAUDE, SEAT_GEMINI, SEAT_GPT, nowIso } from "./demo/constants";
@@ -108,8 +118,51 @@ export function createDemoSandboxClient(): DaemonClient {
         }
       }
     }
+    for (const entry of world.activity) {
+      if (entry.id.startsWith("seed-act-")) {
+        emitter.emit({ kind: "activity_logged", entry: cloneOut(entry), silent: true });
+      }
+    }
     emitSeedHints(state.locale);
   });
+
+  const logActivity = (input: RecordDemoActivityInput): void => {
+    const { next } = recordDemoActivity(world.activity, emitter, input);
+    world.activity = next;
+  };
+
+  const resolveOperationSeat = (request: OperationAdmissionRequest): SeatId | null => {
+    const target = request.target;
+    if (target.kind === "seat") return target.seatId;
+    if (target.kind === "project_talk") {
+      const pod = world.snapshot.projects.find((candidate) => candidate.id === target.projectId);
+      const coordinator = world.snapshot.seats.find(
+        (seat) => seat.seatId === pod?.coordinatorSeatId || (seat.projectId === target.projectId && seat.seatRole === "lead"),
+      );
+      return coordinator?.seatId ?? null;
+    }
+    return target.parentSeatId;
+  };
+
+  const buildEditProjectId = (edit: BuildEditRequest): ProjectId | null => {
+    switch (edit.kind) {
+      case "place_object":
+        return edit.object.projectId;
+      case "move_object":
+        return edit.projectId ?? world.snapshot.objects.find((item) => item.id === edit.objectId)?.projectId ?? null;
+      case "remove_object":
+        return world.snapshot.objects.find((item) => item.id === edit.objectId)?.projectId ?? null;
+      case "restore_orphaned_project":
+        return edit.projectId;
+      case "unassign_desk_project":
+        return edit.previousProjectId ?? edit.reorphanProjectId;
+      case "batch":
+        return edit.edits.map(buildEditProjectId).find((id) => id !== null) ?? null;
+      case "set_tile":
+      case "remove_tile":
+        return null;
+    }
+  };
 
   const patchSeatAndRuntime = (seatId: SeatId, paused: boolean): void => {
     world.snapshot = patchSeat(world.snapshot, seatId, { userPaused: paused });
@@ -169,8 +222,76 @@ export function createDemoSandboxClient(): DaemonClient {
         return catalog;
       }),
     completeCommand: (args) => respond(() => completeDemoCommand(ctx, args)),
-    invokeCommand: (request) => respond(() => invokeDemoCommand(ctx, request)),
-    admitOperation: (request) => respond(() => admitDemoOperation(ctx, request)),
+    invokeCommand: (request) =>
+      respond(() => {
+        const result = invokeDemoCommand(ctx, request);
+        if (result.kind === "dispatched") {
+          const seat = world.snapshot.seats.find((candidate) => candidate.seatId === request.targetSeatId);
+          const seatName = seat?.displayName ?? request.targetSeatId;
+          const cmdText = `/${request.commandId}${request.args ? ` ${request.args}` : ""}`;
+          const isZh = useLocaleStore.getState().locale === "zh-CN";
+          logActivity({
+            kind: "turn_started",
+            projectId: seat?.projectId ?? null,
+            seatId: request.targetSeatId,
+            title: isZh ? `${seatName} 执行了命令 ${cmdText}` : `${seatName} invoked ${cmdText}`,
+            detail: null,
+          });
+          scheduler.after(
+            1900,
+            () => {
+              const zhNow = useLocaleStore.getState().locale === "zh-CN";
+              logActivity({
+                kind: "turn_completed",
+                projectId: seat?.projectId ?? null,
+                seatId: request.targetSeatId,
+                title: zhNow ? `${seatName} 完成了命令 ${cmdText}` : `${seatName} completed ${cmdText}`,
+                detail: null,
+              });
+            },
+            request.targetSeatId,
+          );
+        }
+        return result;
+      }),
+    admitOperation: (request) =>
+      respond(() => {
+        const ack = admitDemoOperation(ctx, request);
+        if (!ack.deduplicated) {
+          const seatId = resolveOperationSeat(request);
+          const seat = seatId ? world.snapshot.seats.find((candidate) => candidate.seatId === seatId) : null;
+          if (seat && !seat.userPaused) {
+            const rawPrompt =
+              request.input.kind === "literal_prompt"
+                ? request.input.text
+                : `/${request.input.request.commandId} ${request.input.request.args}`.trim();
+            const excerpt = rawPrompt.trim().slice(0, 72) || null;
+            const isZh = useLocaleStore.getState().locale === "zh-CN";
+            logActivity({
+              kind: "turn_started",
+              projectId: seat.projectId,
+              seatId: seat.seatId,
+              title: isZh ? `${seat.displayName} 开始了新回合` : `${seat.displayName} started a turn`,
+              detail: excerpt,
+            });
+            scheduler.after(
+              5200,
+              () => {
+                const zhNow = useLocaleStore.getState().locale === "zh-CN";
+                logActivity({
+                  kind: "turn_completed",
+                  projectId: seat.projectId,
+                  seatId: seat.seatId,
+                  title: zhNow ? `${seat.displayName} 完成了回合` : `${seat.displayName} finished a turn`,
+                  detail: excerpt,
+                });
+              },
+              seat.seatId,
+            );
+          }
+        }
+        return ack;
+      }),
     getApprovalPayload: (approvalId) =>
       respond(() => {
         const approval = findApproval(world.snapshot, approvalId);
@@ -186,7 +307,20 @@ export function createDemoSandboxClient(): DaemonClient {
       }),
     decideApproval: (request) =>
       respond(() => {
+        const pending = findApproval(world.snapshot, request.approvalId);
         decideDemoApproval(ctx, request);
+        const seat = world.snapshot.seats.find((candidate) => candidate.seatId === (pending?.seatId ?? request.seatId));
+        const choiceLabel = translateCurrent(`approvals.choice.${request.choice}`);
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "approval_resolved",
+          projectId: seat?.projectId ?? null,
+          seatId: pending?.seatId ?? request.seatId,
+          title: isZh
+            ? `已处理审批：${pending?.title ?? request.approvalId}`
+            : `Resolved approval: ${pending?.title ?? request.approvalId}`,
+          detail: choiceLabel,
+        });
         return "delivered" as const;
       }),
     setSeatApprovalMode: (seatId, approvalMode) =>
@@ -232,45 +366,119 @@ export function createDemoSandboxClient(): DaemonClient {
           derivedAnimation: restingAnimation(runtime),
         }));
         scheduler.emitSnapshot();
-        if (running) note(seatId, translateCurrent("demo.sys.interrupted"));
+        if (running) {
+          note(seatId, translateCurrent("demo.sys.interrupted"));
+          const seat = world.snapshot.seats.find((candidate) => candidate.seatId === seatId);
+          const isZh = useLocaleStore.getState().locale === "zh-CN";
+          logActivity({
+            kind: "turn_completed",
+            projectId: seat?.projectId ?? null,
+            seatId,
+            title: isZh ? `${seat?.displayName ?? seatId} 的回合已中止` : `${seat?.displayName ?? seatId} turn interrupted`,
+            detail: running.summary || null,
+          });
+        }
         return { interrupted: running !== null };
       }),
     setPodCollaborationMode: (projectId, collaborationMode) => respond(() => void applyProjectUpdate({ projectId, collaborationMode })),
     setPodAllowMultipleSeats: (projectId, allow) => respond(() => void applyProjectUpdate({ projectId, allowMultipleSeatsPerFamily: allow })),
     updateProject: (request) => respond(() => applyProjectUpdate(request)),
     getWhiteboardSnapshot: (projectId) => respond(() => demoWhiteboard(ctx, projectId)),
-    postWhiteboardMessage: (args) => respond(() => postDemoWhiteboard(ctx, args)),
+    postWhiteboardMessage: (args) =>
+      respond(() => {
+        const post = postDemoWhiteboard(ctx, args);
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "whiteboard_updated",
+          projectId: args.projectId,
+          seatId: post.authorSeatId,
+          title: isZh ? `${post.authorLabel} 在白板发布了留言` : `${post.authorLabel} posted to the whiteboard`,
+          detail: post.contentMd.trim().slice(0, 72) || null,
+        });
+        return post;
+      }),
     // Quest edits move each pod's open-quest count, so the workspace summaries are re-published too.
     createWhiteboardTask: (args) =>
       respond(() => {
         const task = createDemoTask(ctx, args);
         scheduler.emitSnapshot();
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "whiteboard_updated",
+          projectId: args.projectId,
+          seatId: null,
+          title: isZh ? `新增白板任务：${task.title}` : `Created whiteboard quest: ${task.title}`,
+          detail: task.descriptionMd.trim().slice(0, 72) || null,
+        });
         return task;
       }),
     transitionWhiteboardTask: (args) =>
       respond(() => {
         const task = transitionDemoTask(ctx, args);
         scheduler.emitSnapshot();
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "whiteboard_updated",
+          projectId: task.projectId,
+          seatId: task.claimedBySeatId,
+          title: isZh ? `任务状态更新：${task.title}` : `Updated quest: ${task.title}`,
+          detail: task.status,
+        });
         return task;
       }),
-    awardReward: (args) => respond(() => awardDemoReward(ctx, args)),
+    awardReward: (args) =>
+      respond(() => {
+        const reward = awardDemoReward(ctx, args);
+        const seat = world.snapshot.seats.find((candidate) => candidate.seatId === reward.seatId);
+        const seatName = seat?.displayName ?? reward.seatId;
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "reward_granted",
+          projectId: seat?.projectId ?? null,
+          seatId: reward.seatId,
+          title: isZh
+            ? `向 ${seatName} 发放了 ${reward.amount} 枚公会金币`
+            : `Awarded ${reward.amount} Guild Coins to ${seatName}`,
+          detail: reward.note?.trim() || reward.snackType,
+        });
+        return reward;
+      }),
     getFourLedgers: () => respond(() => world.ledgers),
     listRewardEvents: () => respond(() => world.rewardEvents),
+    listActivity: (options) => respond(() => queryDemoActivity(world.activity, options)),
     applyBuildEdit: (edit) =>
       respond(() => {
+        const projectId = buildEditProjectId(edit);
         const undo = applyDemoBuildEdit(world, edit);
         world.undoStack.push(undo);
         scheduler.emitSnapshot();
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "build_edited",
+          projectId,
+          seatId: null,
+          title: isZh ? "调整了公会小屋布置" : "Updated Guildhouse layout",
+          detail: undo.description || null,
+        });
         return undo;
       }),
     undoBuildEdit: () =>
       respond(() => {
         const last = world.undoStack.pop() ?? null;
         if (last) {
+          const projectId = buildEditProjectId(last.inverse);
           const priorOrphaned = world.undoOrphanedSnapshots.get(last.undoId);
           world.undoOrphanedSnapshots.delete(last.undoId);
           applyDemoBuildEdit(world, last.inverse, priorOrphaned);
           scheduler.emitSnapshot();
+          const isZh = useLocaleStore.getState().locale === "zh-CN";
+          logActivity({
+            kind: "build_edited",
+            projectId,
+            seatId: null,
+            title: isZh ? "撤销了建造修改" : "Undid layout edit",
+            detail: last.description || null,
+          });
         }
         return last;
       }),
@@ -320,7 +528,7 @@ export function createDemoSandboxClient(): DaemonClient {
         };
       }),
     getChatThreads: () => respond(() => world.chat),
-    openPreviewWebview: (payload) => respond(() => void console.info("[demo] preview webview", payload.url)),
+    openPreviewWebview: () => respond(() => undefined),
     closePreviewWebview: () => respond(() => undefined),
     subscribe: (listener) => {
       const unsubscribe = emitter.subscribe(listener);

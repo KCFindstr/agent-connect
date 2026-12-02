@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from "./types";
+import { ZH_CN_ACTIVITY } from "./zh-CN.activity";
 import { zhCNDemo } from "./zh-CN.demo";
 import { zhCNGameplay } from "./zh-CN.gameplay";
+import { ZH_CN_HUD } from "./zh-CN.hud";
 import { zhCNModals } from "./zh-CN.modals";
 import { zhCNSettings } from "./zh-CN.settings";
 import { zhCNReview } from "./zh-CN.review";
@@ -241,6 +243,49 @@ export const zhCN: TranslationDictionary = {
   "build.invalidPlacement": "这里已经被占用了，换一格试试。",
   "build.assignPod": "分配给小队",
   "build.sharedCampus": "公共区域",
+  "build.categories": "图鉴分类",
+  "build.category.all": "全部",
+  "build.category.stations": "工位",
+  "build.category.lounge": "休闲装饰",
+  "build.category.carpets": "地毯",
+  "build.category.floors": "地板",
+  "build.tileHint": "点击或拖动铺设地板 · Esc 停止",
+  "build.item.prop_sofa": "休闲沙发",
+  "build.item.prop_coffee_bar": "咖啡吧台",
+  "build.item.prop_arcade": "街机机台",
+  "build.item.prop_cat_tree": "猫爬架",
+  "build.item.prop_trophy_case": "荣誉展柜",
+  "build.item.prop_divider": "屏风隔断",
+  "build.item.tile_wood": "木质地板",
+  "build.item.tile_stone": "石质地砖",
+  "build.item.tile_accent": "拼花饰砖",
+  "build.layouts": "布局方案",
+  "build.layout.presetsTitle": "房间预设",
+  "build.preset.cozy_studio.title": "温馨工作室客厅",
+  "build.preset.cozy_studio.subtitle": "暖木大厅、饰砖边框、沙发与咖啡吧台",
+  "build.preset.focus_atelier.title": "专注工坊",
+  "build.preset.focus_atelier.subtitle": "饰砖沿边、屏风隔断与荣誉展柜",
+  "build.preset.arcade_cafe.title": "街机咖啡厅",
+  "build.preset.arcade_cafe.subtitle": "棋盘石砖休息区、街机机台与咖啡角",
+  "build.layout.export": "导出 JSON",
+  "build.layout.import": "导入 JSON",
+  "build.layout.importBatchLabel": "导入房间布局",
+  "build.layout.presetApplied": "已应用「{name}」",
+  "build.layout.imported": "布局已导入",
+  "build.layout.exported": "布局已导出",
+  "build.layout.exportedDetail": "已保存 {tiles} 块地板与 {decor} 件装饰。",
+  "build.layout.undoHint": "随时可按撤销（Ctrl+Z）一键还原。",
+  "build.layout.skippedCollision": "为保护现有工位，已跳过 {count} 件重叠装饰。",
+  "build.layout.noChanges": "当前房间已与该布局一致。",
+  "build.layout.importFailed": "无法导入布局",
+  "build.layout.importInvalid": "此文件不是有效的公会小屋布局 JSON。",
+  "build.layout.importUnsupportedVersion": "不支持的布局文件版本（仅支持版本 1）。",
+  "build.layout.importTooLarge": "布局文件超出了大小或数量上限。",
+  "build.layout.importInvalidDecor": "布局只能导入已知的装饰家具，不能包含工位或书桌。",
+  "build.layout.importOutOfBounds": "部分地板或装饰坐标超出了当前房间的地板范围。",
+  "demo.obj.loungeSofa": "休闲沙发",
+  "demo.obj.coffeeBar": "浓缩咖啡吧",
+  "demo.obj.catTree": "暖阳猫爬架",
 
   // ── Project Talk ─────────────────────────────────────────────
   "projectTalk.title": "项目对话",
@@ -346,6 +391,19 @@ export const zhCN: TranslationDictionary = {
   "palette.availability.cached_offline": "缓存（离线）",
   "palette.availability.desktop_only": "仅限桌面端",
   "palette.availability.unavailable": "不可用",
+  "cmdk.action.theme": "切换主题：{theme}",
+  "cmdk.action.theme.current": "当前主题",
+  "cmdk.action.theme.switch": "切换界面与 3D 园区主题",
+  "cmdk.action.activity": "查看轮次、审批与建造实时动态",
+  "cmdk.action.zen.enter": "进入沉浸模式",
+  "cmdk.action.zen.exit": "退出沉浸模式",
+  "cmdk.action.zen": "隐藏界面 HUD 进入专注视角 (H)",
+  "cmdk.action.minimap.show": "显示小地图",
+  "cmdk.action.minimap.hide": "隐藏小地图",
+  "cmdk.action.minimap": "切换可交互公会小地图雷达",
+  "cmdk.action.ambient.on": "开启环境氛围音景",
+  "cmdk.action.ambient.off": "关闭环境氛围音景",
+  "cmdk.action.ambient": "背景氛围音：{scene}",
 
 
   // ── Rewards ──────────────────────────────────────────────────
@@ -366,8 +424,10 @@ export const zhCN: TranslationDictionary = {
   "toast.danger": "出问题了！",
   "gauge.noData": "暂无数据",
 
+  ...ZH_CN_ACTIVITY,
   ...zhCNDemo,
   ...zhCNGameplay,
+  ...ZH_CN_HUD,
   ...zhCNModals,
   ...zhCNSettings,
   ...zhCNReview,

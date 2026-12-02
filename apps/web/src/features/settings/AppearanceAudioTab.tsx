@@ -11,6 +11,7 @@ import { MAX_HOVER_TIP_DELAY_MS } from "../../campus/hoverTiming";
 import { useReducedMotion } from "../../hooks";
 import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import { configureChimes, getChimeConfig, playChime } from "../../services";
+import { configureAmbient, getAmbientConfig, syncAmbientScene } from "../../services/ambientAudio";
 import { selectLocale, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme, LightingMood } from "../../ui";
 import { GUILD_THEMES, GuildButton, GuildSelect, GuildSlider, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
@@ -76,6 +77,7 @@ export function AppearanceAudioTab(): ReactElement {
   const setHoverTipDelayMs = useUiStore((state) => state.setHoverTipDelayMs);
   const updateSettings = useGuildStore((state) => state.updateSettings);
   const [chimes, setChimes] = useState(getChimeConfig);
+  const [ambient, setAmbient] = useState(getAmbientConfig);
   const themeRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const moodRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const localeOptions = useMemo(
@@ -95,6 +97,11 @@ export function AppearanceAudioTab(): ReactElement {
   };
 
   const changeChimes = (patch: Parameters<typeof configureChimes>[0]): void => setChimes(configureChimes(patch));
+
+  const changeAmbient = (patch: Parameters<typeof configureAmbient>[0]): void => {
+    syncAmbientScene(guildTheme, lightingMood);
+    setAmbient(configureAmbient(patch));
+  };
 
   const onThemeKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number): void => {
     let nextIndex: number | null = null;
@@ -286,6 +293,28 @@ export function AppearanceAudioTab(): ReactElement {
         >
           {t("settings.audio.test")}
         </GuildButton>
+        <div className="flex flex-col gap-3 border-t border-gold/25 pt-3">
+          <GuildToggle
+            tone="sky"
+            checked={ambient.enabled}
+            onChange={(enabled) => changeAmbient({ enabled })}
+            label={t("settings.audio.ambient")}
+            description={t("settings.audio.ambient.description", {
+              scene: t(`settings.audio.ambient.scene.${guildTheme}`),
+            })}
+          />
+          <GuildSlider
+            label={t("settings.audio.ambient.volume")}
+            min={0}
+            max={100}
+            step={5}
+            value={Math.round(ambient.volume * 100)}
+            formatValue={(normalized) => t("common.percent", { value: normalized })}
+            disabled={!ambient.enabled}
+            onChange={(value) => changeAmbient({ volume: value / 100 })}
+            tone="sky"
+          />
+        </div>
       </SettingsSection>
       {import.meta.env.DEV ? <DeveloperSection /> : null}
     </div>
