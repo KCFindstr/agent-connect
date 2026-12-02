@@ -8,11 +8,12 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 29,
-    "totalBytes": 1078230,
+    "totalWebpCount": 42,
+    "totalBytes": 1510824,
     "countsByCategory": {
-      "tiles": 5,
-      "furniture": 24
+      "tiles": 6,
+      "furniture": 35,
+      "icons": 1
     }
   },
   "assets": {
@@ -26,20 +27,28 @@
         "sha256": "4ad8d6bdd7288ee2"
       },
       {
+        "id": "tile_accent",
+        "file": "tiles/tile_accent.webp",
+        "width": 416,
+        "height": 222,
+        "bytes": 18456,
+        "sha256": "e1ade7da152ead4e"
+      },
+      {
         "id": "tile_stone",
         "file": "tiles/tile_stone.webp",
-        "width": 415,
+        "width": 416,
         "height": 222,
-        "bytes": 21696,
-        "sha256": "e646782e35826d3c"
+        "bytes": 14902,
+        "sha256": "f6445fc1febf3189"
       },
       {
         "id": "tile_wood",
         "file": "tiles/tile_wood.webp",
         "width": 416,
         "height": 222,
-        "bytes": 21628,
-        "sha256": "051c6303e2acece8"
+        "bytes": 13638,
+        "sha256": "63de588adda878a9"
       },
       {
         "id": "wall_window",
@@ -156,12 +165,68 @@
         "sha256": "d77916862518ff2d"
       },
       {
+        "id": "prop_arcade_nw",
+        "file": "furniture/prop_arcade_nw.webp",
+        "width": 328,
+        "height": 364,
+        "bytes": 25158,
+        "sha256": "8709926469480808"
+      },
+      {
+        "id": "prop_arcade_se",
+        "file": "furniture/prop_arcade_se.webp",
+        "width": 336,
+        "height": 370,
+        "bytes": 40966,
+        "sha256": "7a9eb332c80e1b1a"
+      },
+      {
         "id": "prop_cafe",
         "file": "furniture/prop_cafe.webp",
         "width": 470,
         "height": 476,
         "bytes": 59750,
         "sha256": "d5c2308932719f86"
+      },
+      {
+        "id": "prop_cat_tree",
+        "file": "furniture/prop_cat_tree.webp",
+        "width": 255,
+        "height": 502,
+        "bytes": 34394,
+        "sha256": "dc2708c172a3c41b"
+      },
+      {
+        "id": "prop_coffee_bar_nw",
+        "file": "furniture/prop_coffee_bar_nw.webp",
+        "width": 458,
+        "height": 508,
+        "bytes": 48480,
+        "sha256": "7f52b5618c70c99f"
+      },
+      {
+        "id": "prop_coffee_bar_se",
+        "file": "furniture/prop_coffee_bar_se.webp",
+        "width": 470,
+        "height": 484,
+        "bytes": 44826,
+        "sha256": "216b5075a2d9d130"
+      },
+      {
+        "id": "prop_divider_nw",
+        "file": "furniture/prop_divider_nw.webp",
+        "width": 460,
+        "height": 474,
+        "bytes": 31294,
+        "sha256": "f0d47abe544c3bed"
+      },
+      {
+        "id": "prop_divider_se",
+        "file": "furniture/prop_divider_se.webp",
+        "width": 460,
+        "height": 473,
+        "bytes": 25314,
+        "sha256": "7c8805c0ad01d3e6"
       },
       {
         "id": "prop_lantern",
@@ -178,6 +243,38 @@
         "height": 502,
         "bytes": 66198,
         "sha256": "110536f869c2195a"
+      },
+      {
+        "id": "prop_sofa_nw",
+        "file": "furniture/prop_sofa_nw.webp",
+        "width": 472,
+        "height": 429,
+        "bytes": 37218,
+        "sha256": "aa81b789f78ab8dd"
+      },
+      {
+        "id": "prop_sofa_se",
+        "file": "furniture/prop_sofa_se.webp",
+        "width": 476,
+        "height": 436,
+        "bytes": 48762,
+        "sha256": "be49ed540b6e15f2"
+      },
+      {
+        "id": "prop_trophy_case_nw",
+        "file": "furniture/prop_trophy_case_nw.webp",
+        "width": 290,
+        "height": 512,
+        "bytes": 24998,
+        "sha256": "6e616fde6e2832ef"
+      },
+      {
+        "id": "prop_trophy_case_se",
+        "file": "furniture/prop_trophy_case_se.webp",
+        "width": 290,
+        "height": 512,
+        "bytes": 49140,
+        "sha256": "e66bb2ebb01c38b3"
       },
       {
         "id": "quest_bell",
@@ -250,6 +347,16 @@
         "height": 419,
         "bytes": 34304,
         "sha256": "475f7298440cacb9"
+      }
+    ],
+    "icons": [
+      {
+        "id": "icon_shield",
+        "file": "icons/icon_shield.webp",
+        "width": 256,
+        "height": 256,
+        "bytes": 18372,
+        "sha256": "cb121614d3236fbc"
       }
     ]
   }

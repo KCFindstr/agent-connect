@@ -3,18 +3,18 @@
   "packId": "pack-default",
   "name": "Agent Connect: Re:Code - Default Sunlit Guildhouse Pack",
   "license": "CC BY-NC-SA 4.0",
-  "style": "Princess Connect! Re:Dive\u2013inspired sunlit anime Guildhouse (#4A3528 cel lineart)",
+  "style": "Princess Connect! Re:Dive–inspired sunlit anime Guildhouse (#4A3528 cel lineart)",
   "manifests": {
     "rigs": "rigs.json",
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 77,
-    "totalBytes": 2346610,
+    "totalWebpCount": 115,
+    "totalBytes": 3214038,
     "countsByCategory": {
-      "characters": 38,
-      "tiles": 5,
-      "furniture": 24,
+      "characters": 64,
+      "tiles": 6,
+      "furniture": 35,
       "portraits": 3,
       "icons": 7
     }
@@ -36,6 +36,22 @@
         "height": 260,
         "bytes": 12796,
         "sha256": "c41c175c19d67c70"
+      },
+      {
+        "id": "claude_backArmFar",
+        "file": "characters/claude/backArmFar.webp",
+        "width": 131,
+        "height": 260,
+        "bytes": 11190,
+        "sha256": "988228ffdf672e38"
+      },
+      {
+        "id": "claude_backArmNear",
+        "file": "characters/claude/backArmNear.webp",
+        "width": 167,
+        "height": 260,
+        "bytes": 13016,
+        "sha256": "db3b2d70fa637ae2"
       },
       {
         "id": "claude_backHair",
@@ -74,8 +90,8 @@
         "file": "characters/claude/book.webp",
         "width": 169,
         "height": 240,
-        "bytes": 9106,
-        "sha256": "1c7d5f42f3816e1f"
+        "bytes": 11954,
+        "sha256": "b45540231c5308d1"
       },
       {
         "id": "claude_drag",
@@ -84,6 +100,46 @@
         "height": 300,
         "bytes": 24934,
         "sha256": "1915de0262a25f03"
+      },
+      {
+        "id": "claude_eye_alert",
+        "file": "characters/claude/eye_alert.webp",
+        "width": 139,
+        "height": 85,
+        "bytes": 6204,
+        "sha256": "0d4311e641bf6d5c"
+      },
+      {
+        "id": "claude_eye_blink",
+        "file": "characters/claude/eye_blink.webp",
+        "width": 139,
+        "height": 85,
+        "bytes": 5464,
+        "sha256": "dd2de57aa5287b7d"
+      },
+      {
+        "id": "claude_eye_focused",
+        "file": "characters/claude/eye_focused.webp",
+        "width": 139,
+        "height": 85,
+        "bytes": 6094,
+        "sha256": "ae064b4c680465cc"
+      },
+      {
+        "id": "claude_eye_happy",
+        "file": "characters/claude/eye_happy.webp",
+        "width": 139,
+        "height": 85,
+        "bytes": 5556,
+        "sha256": "b00e7622e6667244"
+      },
+      {
+        "id": "claude_eye_sleep",
+        "file": "characters/claude/eye_sleep.webp",
+        "width": 139,
+        "height": 85,
+        "bytes": 5464,
+        "sha256": "dd2de57aa5287b7d"
       },
       {
         "id": "claude_head",
@@ -110,6 +166,14 @@
         "sha256": "44bbe519ac6fc274"
       },
       {
+        "id": "claude_openArmNear",
+        "file": "characters/claude/openArmNear.webp",
+        "width": 179,
+        "height": 260,
+        "bytes": 14806,
+        "sha256": "44501723cb14225c"
+      },
+      {
         "id": "claude_torso",
         "file": "characters/claude/torso.webp",
         "width": 231,
@@ -122,8 +186,8 @@
         "file": "characters/gemini/armFar.webp",
         "width": 177,
         "height": 256,
-        "bytes": 9608,
-        "sha256": "1893d66904310536"
+        "bytes": 13552,
+        "sha256": "0b4342f141f7a741"
       },
       {
         "id": "gemini_armNear",
@@ -132,6 +196,22 @@
         "height": 260,
         "bytes": 12734,
         "sha256": "0558d60ae457b5ac"
+      },
+      {
+        "id": "gemini_backArmFar",
+        "file": "characters/gemini/backArmFar.webp",
+        "width": 131,
+        "height": 256,
+        "bytes": 11166,
+        "sha256": "a1efa27f43b37f73"
+      },
+      {
+        "id": "gemini_backArmNear",
+        "file": "characters/gemini/backArmNear.webp",
+        "width": 167,
+        "height": 260,
+        "bytes": 13590,
+        "sha256": "f3e8b40d4f156f2d"
       },
       {
         "id": "gemini_backHair",
@@ -174,6 +254,62 @@
         "sha256": "985c92c0cde61e3f"
       },
       {
+        "id": "gemini_eye_alert",
+        "file": "characters/gemini/eye_alert.webp",
+        "width": 147,
+        "height": 86,
+        "bytes": 7100,
+        "sha256": "9a87e88592cc58a9"
+      },
+      {
+        "id": "gemini_eye_alert_left",
+        "file": "characters/gemini/eye_alert_left.webp",
+        "width": 147,
+        "height": 86,
+        "bytes": 7072,
+        "sha256": "707d0756fe091d9d"
+      },
+      {
+        "id": "gemini_eye_blink",
+        "file": "characters/gemini/eye_blink.webp",
+        "width": 147,
+        "height": 86,
+        "bytes": 6300,
+        "sha256": "f49abdaef4df70c4"
+      },
+      {
+        "id": "gemini_eye_focused",
+        "file": "characters/gemini/eye_focused.webp",
+        "width": 147,
+        "height": 86,
+        "bytes": 6930,
+        "sha256": "6f94253ed8039760"
+      },
+      {
+        "id": "gemini_eye_focused_left",
+        "file": "characters/gemini/eye_focused_left.webp",
+        "width": 147,
+        "height": 86,
+        "bytes": 6960,
+        "sha256": "42a971814d9ca50b"
+      },
+      {
+        "id": "gemini_eye_happy",
+        "file": "characters/gemini/eye_happy.webp",
+        "width": 147,
+        "height": 86,
+        "bytes": 6596,
+        "sha256": "9f2a20487fd70b2d"
+      },
+      {
+        "id": "gemini_eye_sleep",
+        "file": "characters/gemini/eye_sleep.webp",
+        "width": 147,
+        "height": 86,
+        "bytes": 6300,
+        "sha256": "f49abdaef4df70c4"
+      },
+      {
         "id": "gemini_head",
         "file": "characters/gemini/head.webp",
         "width": 257,
@@ -206,12 +342,20 @@
         "sha256": "3225f89f892b8934"
       },
       {
+        "id": "gemini_openArmNear",
+        "file": "characters/gemini/openArmNear.webp",
+        "width": 170,
+        "height": 260,
+        "bytes": 14750,
+        "sha256": "0d2f086387e35a99"
+      },
+      {
         "id": "gemini_tail",
         "file": "characters/gemini/tail.webp",
         "width": 236,
         "height": 180,
-        "bytes": 6022,
-        "sha256": "e36c9910ec3c7026"
+        "bytes": 9222,
+        "sha256": "62584ec172c082f8"
       },
       {
         "id": "gemini_torso",
@@ -236,6 +380,22 @@
         "height": 260,
         "bytes": 12206,
         "sha256": "51585480ef5b6c01"
+      },
+      {
+        "id": "gpt_backArmFar",
+        "file": "characters/gpt/backArmFar.webp",
+        "width": 152,
+        "height": 260,
+        "bytes": 12984,
+        "sha256": "35a69019fda98721"
+      },
+      {
+        "id": "gpt_backArmNear",
+        "file": "characters/gpt/backArmNear.webp",
+        "width": 180,
+        "height": 260,
+        "bytes": 14808,
+        "sha256": "e4fd89e9fe5be07a"
       },
       {
         "id": "gpt_backHair",
@@ -278,6 +438,46 @@
         "sha256": "f2956756c8bec9bb"
       },
       {
+        "id": "gpt_eye_alert",
+        "file": "characters/gpt/eye_alert.webp",
+        "width": 139,
+        "height": 83,
+        "bytes": 6034,
+        "sha256": "6e9fccbba2ac5acb"
+      },
+      {
+        "id": "gpt_eye_blink",
+        "file": "characters/gpt/eye_blink.webp",
+        "width": 139,
+        "height": 83,
+        "bytes": 5508,
+        "sha256": "39a65807b9395eaa"
+      },
+      {
+        "id": "gpt_eye_focused",
+        "file": "characters/gpt/eye_focused.webp",
+        "width": 139,
+        "height": 83,
+        "bytes": 6056,
+        "sha256": "41aba46ef4c59249"
+      },
+      {
+        "id": "gpt_eye_happy",
+        "file": "characters/gpt/eye_happy.webp",
+        "width": 139,
+        "height": 83,
+        "bytes": 5730,
+        "sha256": "1714f1d0bc76e34b"
+      },
+      {
+        "id": "gpt_eye_sleep",
+        "file": "characters/gpt/eye_sleep.webp",
+        "width": 139,
+        "height": 83,
+        "bytes": 5508,
+        "sha256": "39a65807b9395eaa"
+      },
+      {
         "id": "gpt_head",
         "file": "characters/gpt/head.webp",
         "width": 238,
@@ -300,6 +500,14 @@
         "height": 260,
         "bytes": 9476,
         "sha256": "349b24c817736103"
+      },
+      {
+        "id": "gpt_openArmNear",
+        "file": "characters/gpt/openArmNear.webp",
+        "width": 172,
+        "height": 260,
+        "bytes": 14524,
+        "sha256": "a7f792612255852f"
       },
       {
         "id": "gpt_tail",
@@ -336,20 +544,28 @@
         "sha256": "906762ab1ff3e556"
       },
       {
+        "id": "tile_accent",
+        "file": "tiles/tile_accent.webp",
+        "width": 416,
+        "height": 222,
+        "bytes": 28794,
+        "sha256": "0bf2f025cbd0c19e"
+      },
+      {
         "id": "tile_stone",
         "file": "tiles/tile_stone.webp",
-        "width": 415,
+        "width": 416,
         "height": 222,
-        "bytes": 13860,
-        "sha256": "cfb76576ddebdd56"
+        "bytes": 16882,
+        "sha256": "0ee2ee8c02e68302"
       },
       {
         "id": "tile_wood",
         "file": "tiles/tile_wood.webp",
         "width": 416,
         "height": 222,
-        "bytes": 18568,
-        "sha256": "f3680dfe06fba43c"
+        "bytes": 16916,
+        "sha256": "d82abcd34582cab2"
       },
       {
         "id": "wall_window",
@@ -466,12 +682,68 @@
         "sha256": "4b5dccf548ade903"
       },
       {
+        "id": "prop_arcade_nw",
+        "file": "furniture/prop_arcade_nw.webp",
+        "width": 208,
+        "height": 507,
+        "bytes": 42044,
+        "sha256": "ea579077a6f0372e"
+      },
+      {
+        "id": "prop_arcade_se",
+        "file": "furniture/prop_arcade_se.webp",
+        "width": 209,
+        "height": 498,
+        "bytes": 45860,
+        "sha256": "5e29b779677ee5bd"
+      },
+      {
         "id": "prop_cafe",
         "file": "furniture/prop_cafe.webp",
         "width": 470,
         "height": 502,
         "bytes": 77090,
         "sha256": "306f451f7bb01fc9"
+      },
+      {
+        "id": "prop_cat_tree",
+        "file": "furniture/prop_cat_tree.webp",
+        "width": 306,
+        "height": 502,
+        "bytes": 56736,
+        "sha256": "4f57b9a4bc3bd132"
+      },
+      {
+        "id": "prop_coffee_bar_nw",
+        "file": "furniture/prop_coffee_bar_nw.webp",
+        "width": 468,
+        "height": 512,
+        "bytes": 78186,
+        "sha256": "c5189465d003a3e5"
+      },
+      {
+        "id": "prop_coffee_bar_se",
+        "file": "furniture/prop_coffee_bar_se.webp",
+        "width": 449,
+        "height": 508,
+        "bytes": 74304,
+        "sha256": "e10398b2d7aa1199"
+      },
+      {
+        "id": "prop_divider_nw",
+        "file": "furniture/prop_divider_nw.webp",
+        "width": 400,
+        "height": 508,
+        "bytes": 48792,
+        "sha256": "a85859c7f0e99e89"
+      },
+      {
+        "id": "prop_divider_se",
+        "file": "furniture/prop_divider_se.webp",
+        "width": 406,
+        "height": 509,
+        "bytes": 55034,
+        "sha256": "c79c45ab559bcb3f"
       },
       {
         "id": "prop_lantern",
@@ -488,6 +760,38 @@
         "height": 512,
         "bytes": 80944,
         "sha256": "d8cbf050ba0cb71b"
+      },
+      {
+        "id": "prop_sofa_nw",
+        "file": "furniture/prop_sofa_nw.webp",
+        "width": 459,
+        "height": 438,
+        "bytes": 53518,
+        "sha256": "22ba18ea0a937c7c"
+      },
+      {
+        "id": "prop_sofa_se",
+        "file": "furniture/prop_sofa_se.webp",
+        "width": 467,
+        "height": 497,
+        "bytes": 63804,
+        "sha256": "b10a14ce0e77bb65"
+      },
+      {
+        "id": "prop_trophy_case_nw",
+        "file": "furniture/prop_trophy_case_nw.webp",
+        "width": 245,
+        "height": 512,
+        "bytes": 35574,
+        "sha256": "320cbf0ed8c64e3f"
+      },
+      {
+        "id": "prop_trophy_case_se",
+        "file": "furniture/prop_trophy_case_se.webp",
+        "width": 245,
+        "height": 511,
+        "bytes": 47710,
+        "sha256": "4c8199ebd33fe024"
       },
       {
         "id": "quest_bell",

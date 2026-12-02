@@ -1,18 +1,90 @@
 {
   "schemaVersion": "1.0.0",
   "packId": "pack-default",
-  "visualStyle": "Princess Connect! Re:Dive–inspired sunlit anime Guildhouse (2.35-head CrossPet proportions, warm-brown #4A3528 cel lineart)",
+  "visualStyle": "Princess Connect! Re:Dive-inspired sunlit anime Guildhouse (2.35-head CrossPet proportions, warm-brown #4A3528 cel lineart)",
   "kinematics": {
     "fixedSpringHz": 120,
     "walkCurves": {
-      "pyCurve": [[0, 0.018], [0.15, 0.048], [0.50, -0.020], [0.65, -0.038], [1, 0.018]],
-      "squashCurve": [[0, 1.00], [0.15, 0.962], [0.40, 1.00], [0.65, 1.028], [1, 1.00]],
-      "legCurveDeg": [[0, 24], [0.30, 2], [0.60, -21], [0.80, 3], [1, 24]]
+      "pyCurve": [
+        [
+          0,
+          0.018
+        ],
+        [
+          0.15,
+          0.048
+        ],
+        [
+          0.5,
+          -0.02
+        ],
+        [
+          0.65,
+          -0.038
+        ],
+        [
+          1,
+          0.018
+        ]
+      ],
+      "squashCurve": [
+        [
+          0,
+          1.0
+        ],
+        [
+          0.15,
+          0.962
+        ],
+        [
+          0.4,
+          1.0
+        ],
+        [
+          0.65,
+          1.028
+        ],
+        [
+          1,
+          1.0
+        ]
+      ],
+      "legCurveDeg": [
+        [
+          0,
+          24
+        ],
+        [
+          0.3,
+          2
+        ],
+        [
+          0.6,
+          -21
+        ],
+        [
+          0.8,
+          3
+        ],
+        [
+          1,
+          24
+        ]
+      ]
     },
     "springs": {
-      "hair": { "freqHz": 3.2, "zeta": 0.35 },
-      "tail": { "freqHz": 1.9, "zeta": 0.30 },
-      "wing": { "freqHz": 4.0, "zeta": 0.40 }
+      "hair": {
+        "freqHz": 3.2,
+        "zeta": 0.35
+      },
+      "tail": {
+        "freqHz": 1.9,
+        "zeta": 0.3
+      },
+      "wing": {
+        "freqHz": 4.0,
+        "zeta": 0.4
+      }
     },
     "farLimbTint": {
       "rgba": "rgba(38, 28, 68, 0.18)",
@@ -24,8 +96,18 @@
       "subagent": 0.31
     },
     "seatedAdjustments": {
-      "front": { "legRotDeg": -20, "legScaleY": 0.86, "legShiftX": 5 },
-      "back": { "legRotDeg": -16, "legScaleY": 0.86, "legShiftX": 5 }
+      "front": {
+        "legRotDeg": -32,
+        "legScaleY": 0.9,
+        "legShiftX": 6,
+        "kneeFoldDeg": 58
+      },
+      "back": {
+        "legRotDeg": -22,
+        "legScaleY": 0.9,
+        "legShiftX": 4,
+        "kneeFoldDeg": 44
+      }
     }
   },
   "characters": {
@@ -40,46 +122,683 @@
       "legLen": 92,
       "hipY": -92,
       "torsoPivotY": -12,
-      "neckOffset": { "x": 4, "y": -60 },
+      "neckOffset": {
+        "x": 4,
+        "y": -60
+      },
       "heterochromia": {
         "enabled": true,
-        "viewerLeftIris": { "color": "rose-pink", "hueDeg": 335.6 },
-        "viewerRightIris": { "color": "golden-yellow", "hueDeg": 33.2 },
+        "viewerLeftIris": {
+          "color": "rose-pink",
+          "hueDeg": 335.6
+        },
+        "viewerRightIris": {
+          "color": "golden-yellow",
+          "hueDeg": 33.2
+        },
         "swapHeadKeyWhenFacingLeft": true,
         "rightFacingHeadKey": "head",
         "leftFacingHeadKey": "head_left"
+      },
+      "personality": {
+        "tempo": 1.18,
+        "breathScale": 0.9,
+        "bounce": 1.25,
+        "typingRate": 1.25,
+        "tailWaveHz": 0.85,
+        "tailWaveDeg": 12,
+        "tailWaveK": 1.2,
+        "tailMass": 0.8,
+        "headTiltDeg": 2.4,
+        "pageTurnS": 2.6,
+        "gestureEveryS": 6.5,
+        "wingStretchEveryS": 0,
+        "postureDeg": 0.5,
+        "gestures": {
+          "glance": 3.5,
+          "stretch": 1.2,
+          "weightShift": 2.2,
+          "tailFlick": 3.2,
+          "yawn": 0.5
+        }
       },
       "drag": {
         "file": "characters/gemini/drag.webp",
         "width": 226,
         "height": 300,
         "scale": 0.85,
-        "pivot": { "x": 0.5, "y": 0.08 },
+        "pivot": {
+          "x": 0.5,
+          "y": 0.08
+        },
         "offsetY": -210
       },
       "front": {
-        "zOrder": ["tail", "backHair", "armFar", "legFar", "legNear", "torso", "armNear", "head"],
+        "zOrder": [
+          "tail",
+          "backHair",
+          "armFar",
+          "legFar",
+          "legNear",
+          "torso",
+          "armNear",
+          "head"
+        ],
         "parts": {
-          "tail":     { "file": "characters/gemini/tail.webp",     "width": 236, "height": 180, "parent": "pelvis", "scale": 0.56, "pivot": { "x": 0.86, "y": 0.28 }, "offset": { "x": -28, "y": -2  }, "farTint": false },
-          "backHair": { "file": "characters/gemini/backHair.webp", "width": 260, "height": 244, "parent": "neck",   "scale": 0.68, "pivot": { "x": 0.56, "y": 0.08 }, "offset": { "x": -20, "y": -32 }, "farTint": false },
-          "armFar":   { "file": "characters/gemini/armFar.webp",   "width": 177, "height": 256, "parent": "torso",  "scale": 0.42, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x":  16, "y": -50 }, "farTint": true  },
-          "legFar":   { "file": "characters/gemini/legFar.webp",   "width": 108, "height": 260, "parent": "pelvis", "scale": 0.37, "pivot": { "x": 0.45, "y": 0.10 }, "offset": { "x":  10, "y": -2  }, "farTint": true  },
-          "legNear":  { "file": "characters/gemini/legNear.webp",  "width": 102, "height": 260, "parent": "pelvis", "scale": 0.39, "pivot": { "x": 0.45, "y": 0.10 }, "offset": { "x": -10, "y":  0  }, "farTint": false },
-          "torso":    { "file": "characters/gemini/torso.webp",    "width": 242, "height": 260, "parent": "torso",  "scale": 0.61, "pivot": { "x": 0.52, "y": 0.58 }, "offset": { "x":  -2, "y":  0  }, "farTint": false },
-          "armNear":  { "file": "characters/gemini/armNear.webp",  "width": 187, "height": 260, "parent": "torso",  "scale": 0.44, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x": -16, "y": -46 }, "farTint": false },
-          "head":     { "file": "characters/gemini/head.webp",     "leftFile": "characters/gemini/head_left.webp", "width": 257, "height": 260, "parent": "neck", "scale": 0.64, "pivot": { "x": 0.54, "y": 0.82 }, "offset": { "x": 0, "y": 2 }, "farTint": false }
+          "tail": {
+            "file": "characters/gemini/tail.webp",
+            "width": 236,
+            "height": 180,
+            "parent": "pelvis",
+            "scale": 0.56,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -18,
+              "y": 4
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "tail",
+              "root": {
+                "x": 0.9,
+                "y": 0.58
+              },
+              "axis": {
+                "x": -0.92,
+                "y": -0.38
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.08,
+              "weightPower": 1.35
+            }
+          },
+          "backHair": {
+            "file": "characters/gemini/backHair.webp",
+            "width": 260,
+            "height": 244,
+            "parent": "neck",
+            "scale": 0.68,
+            "pivot": {
+              "x": 0.56,
+              "y": 0.08
+            },
+            "offset": {
+              "x": -20,
+              "y": -32
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "hair",
+              "root": {
+                "x": 0.56,
+                "y": 0.08
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.08,
+              "weightPower": 1.5
+            }
+          },
+          "armFar": {
+            "file": "characters/gemini/armFar.webp",
+            "width": 177,
+            "height": 256,
+            "parent": "torso",
+            "scale": 0.42,
+            "pivot": {
+              "x": 0.36,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 16,
+              "y": -50
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "legFar": {
+            "file": "characters/gemini/legFar.webp",
+            "width": 108,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.37,
+            "pivot": {
+              "x": 0.45,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 10,
+              "y": -2
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "legNear": {
+            "file": "characters/gemini/legNear.webp",
+            "width": 102,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.39,
+            "pivot": {
+              "x": 0.45,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -10,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "torso": {
+            "file": "characters/gemini/torso.webp",
+            "width": 242,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.61,
+            "pivot": {
+              "x": 0.52,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -2,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "cloth",
+              "root": {
+                "x": 0.52,
+                "y": 0.48
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 6,
+                "y": 8
+              },
+              "stiffness": 0.12,
+              "weightPower": 1.5,
+              "band": {
+                "from": 0.12,
+                "to": 0.42
+              }
+            }
+          },
+          "armNear": {
+            "file": "characters/gemini/armNear.webp",
+            "width": 187,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.44,
+            "pivot": {
+              "x": 0.36,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -16,
+              "y": -46
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "head": {
+            "file": "characters/gemini/head.webp",
+            "leftFile": "characters/gemini/head_left.webp",
+            "width": 257,
+            "height": 260,
+            "parent": "neck",
+            "scale": 0.64,
+            "pivot": {
+              "x": 0.54,
+              "y": 0.82
+            },
+            "offset": {
+              "x": 0,
+              "y": 2
+            },
+            "farTint": false
+          }
         }
       },
       "back": {
-        "zOrder": ["armFar", "legFar", "legNear", "torso", "armNear", "tail", "head"],
+        "zOrder": [
+          "tail",
+          "armFar",
+          "legFar",
+          "legNear",
+          "torso",
+          "armNear",
+          "head"
+        ],
         "parts": {
-          "armFar":   { "file": "characters/gemini/armFar.webp",    "width": 177, "height": 256, "parent": "torso",  "scale": 0.42, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x":  16, "y": -50 }, "farTint": true  },
-          "legFar":   { "file": "characters/gemini/backLeg.webp",   "width": 117, "height": 260, "parent": "pelvis", "scale": 0.37, "pivot": { "x": 0.48, "y": 0.10 }, "offset": { "x":  12, "y": -6  }, "farTint": true  },
-          "legNear":  { "file": "characters/gemini/backLeg.webp",   "width": 117, "height": 260, "parent": "pelvis", "scale": 0.39, "pivot": { "x": 0.48, "y": 0.10 }, "offset": { "x": -10, "y": -4  }, "farTint": false },
-          "torso":    { "file": "characters/gemini/backTorso.webp", "width": 220, "height": 260, "parent": "torso",  "scale": 0.61, "pivot": { "x": 0.50, "y": 0.58 }, "offset": { "x":  -2, "y":  0  }, "farTint": false },
-          "armNear":  { "file": "characters/gemini/armNear.webp",   "width": 187, "height": 260, "parent": "torso",  "scale": 0.44, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x": -16, "y": -46 }, "farTint": false },
-          "tail":     { "file": "characters/gemini/tail.webp",      "width": 236, "height": 180, "parent": "torso",  "scale": 0.56, "pivot": { "x": 0.86, "y": 0.28 }, "offset": { "x": -24, "y":  12 }, "farTint": false },
-          "head":     { "file": "characters/gemini/backHead.webp",  "width": 188, "height": 260, "parent": "neck",   "scale": 0.76, "pivot": { "x": 0.52, "y": 0.48 }, "offset": { "x":  -4, "y": -22 }, "farTint": false }
+          "tail": {
+            "file": "characters/gemini/tail.webp",
+            "width": 236,
+            "height": 180,
+            "parent": "torso",
+            "scale": 0.56,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -14,
+              "y": 16
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "tail",
+              "root": {
+                "x": 0.9,
+                "y": 0.58
+              },
+              "axis": {
+                "x": -0.92,
+                "y": -0.38
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.08,
+              "weightPower": 1.35
+            }
+          },
+          "armFar": {
+            "file": "characters/gemini/armFar.webp",
+            "width": 177,
+            "height": 256,
+            "parent": "torso",
+            "scale": 0.42,
+            "pivot": {
+              "x": 0.36,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 16,
+              "y": -50
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "legFar": {
+            "file": "characters/gemini/backLeg.webp",
+            "width": 117,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.37,
+            "pivot": {
+              "x": 0.48,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 12,
+              "y": -6
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "legNear": {
+            "file": "characters/gemini/backLeg.webp",
+            "width": 117,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.39,
+            "pivot": {
+              "x": 0.48,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -10,
+              "y": -4
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "torso": {
+            "file": "characters/gemini/backTorso.webp",
+            "width": 220,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.61,
+            "pivot": {
+              "x": 0.5,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -2,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "cloth",
+              "root": {
+                "x": 0.5,
+                "y": 0.48
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 6,
+                "y": 8
+              },
+              "stiffness": 0.12,
+              "weightPower": 1.5,
+              "band": {
+                "from": 0.12,
+                "to": 0.42
+              }
+            }
+          },
+          "armNear": {
+            "file": "characters/gemini/armNear.webp",
+            "width": 187,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.44,
+            "pivot": {
+              "x": 0.36,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -16,
+              "y": -46
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "head": {
+            "file": "characters/gemini/backHead.webp",
+            "width": 188,
+            "height": 260,
+            "parent": "neck",
+            "scale": 0.76,
+            "pivot": {
+              "x": 0.52,
+              "y": 0.48
+            },
+            "offset": {
+              "x": -4,
+              "y": -22
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "hair",
+              "root": {
+                "x": 0.52,
+                "y": 0.5
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.35,
+              "weightPower": 1.8
+            }
+          }
+        }
+      },
+      "expressions": {
+        "blink": {
+          "src": "characters/gemini/eye_blink.webp",
+          "rect": {
+            "x": 101,
+            "y": 126,
+            "w": 147,
+            "h": 86
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "sleep": {
+          "src": "characters/gemini/eye_sleep.webp",
+          "rect": {
+            "x": 101,
+            "y": 126,
+            "w": 147,
+            "h": 86
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "happy": {
+          "src": "characters/gemini/eye_happy.webp",
+          "rect": {
+            "x": 101,
+            "y": 126,
+            "w": 147,
+            "h": 86
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "alert": {
+          "src": "characters/gemini/eye_alert.webp",
+          "rect": {
+            "x": 101,
+            "y": 126,
+            "w": 147,
+            "h": 86
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          },
+          "leftSrc": "characters/gemini/eye_alert_left.webp",
+          "leftRect": {
+            "x": 101,
+            "y": 126,
+            "w": 147,
+            "h": 86
+          }
+        },
+        "focused": {
+          "src": "characters/gemini/eye_focused.webp",
+          "rect": {
+            "x": 101,
+            "y": 126,
+            "w": 147,
+            "h": 86
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          },
+          "leftSrc": "characters/gemini/eye_focused_left.webp",
+          "leftRect": {
+            "x": 101,
+            "y": 126,
+            "w": 147,
+            "h": 86
+          }
+        }
+      },
+      "armVariants": {
+        "backArmNear": {
+          "file": "characters/gemini/backArmNear.webp",
+          "width": 167,
+          "height": 260,
+          "pivot": {
+            "x": 0.465,
+            "y": 0.096
+          },
+          "scale": 0.44
+        },
+        "backArmFar": {
+          "file": "characters/gemini/backArmFar.webp",
+          "width": 131,
+          "height": 256,
+          "pivot": {
+            "x": 0.42,
+            "y": 0.095
+          },
+          "scale": 0.42
+        },
+        "openArmNear": {
+          "file": "characters/gemini/openArmNear.webp",
+          "width": 170,
+          "height": 260,
+          "pivot": {
+            "x": 0.378,
+            "y": 0.1
+          },
+          "scale": 0.44,
+          "raiseDeg": 133
         }
       }
     },
@@ -94,38 +813,612 @@
       "legLen": 92,
       "hipY": -92,
       "torsoPivotY": -12,
-      "neckOffset": { "x": 4, "y": -60 },
-      "heterochromia": { "enabled": false },
+      "neckOffset": {
+        "x": 4,
+        "y": -60
+      },
+      "heterochromia": {
+        "enabled": false
+      },
+      "personality": {
+        "tempo": 0.88,
+        "breathScale": 1.22,
+        "bounce": 0.88,
+        "typingRate": 0.95,
+        "tailWaveHz": 0,
+        "tailWaveDeg": 0,
+        "tailWaveK": 1,
+        "tailMass": 1,
+        "headTiltDeg": 3.2,
+        "pageTurnS": 3.8,
+        "gestureEveryS": 9.5,
+        "wingStretchEveryS": 0,
+        "postureDeg": -0.5,
+        "gestures": {
+          "glance": 3.2,
+          "stretch": 1.0,
+          "weightShift": 1.8,
+          "tailFlick": 0,
+          "yawn": 1.0
+        }
+      },
       "drag": {
         "file": "characters/claude/drag.webp",
         "width": 228,
         "height": 300,
         "scale": 0.85,
-        "pivot": { "x": 0.5, "y": 0.08 },
+        "pivot": {
+          "x": 0.5,
+          "y": 0.08
+        },
         "offsetY": -210
       },
       "front": {
-        "zOrder": ["backHair", "armFar", "legFar", "legNear", "torso", "armNear", "book", "head"],
+        "zOrder": [
+          "backHair",
+          "armFar",
+          "legFar",
+          "legNear",
+          "torso",
+          "armNear",
+          "book",
+          "head"
+        ],
         "parts": {
-          "backHair": { "file": "characters/claude/backHair.webp", "width": 260, "height": 251, "parent": "neck",   "scale": 0.66, "pivot": { "x": 0.58, "y": 0.08 }, "offset": { "x": -20, "y": -30 }, "farTint": false },
-          "armFar":   { "file": "characters/claude/armFar.webp",   "width": 190, "height": 260, "parent": "torso",  "scale": 0.42, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x":  16, "y": -48 }, "farTint": true  },
-          "legFar":   { "file": "characters/claude/legFar.webp",   "width": 92,  "height": 260, "parent": "pelvis", "scale": 0.36, "pivot": { "x": 0.45, "y": 0.10 }, "offset": { "x":  10, "y": -2  }, "farTint": true  },
-          "legNear":  { "file": "characters/claude/legNear.webp",  "width": 86,  "height": 260, "parent": "pelvis", "scale": 0.38, "pivot": { "x": 0.45, "y": 0.10 }, "offset": { "x": -10, "y":  0  }, "farTint": false },
-          "torso":    { "file": "characters/claude/torso.webp",    "width": 231, "height": 260, "parent": "torso",  "scale": 0.59, "pivot": { "x": 0.52, "y": 0.58 }, "offset": { "x":  -2, "y":  0  }, "farTint": false },
-          "armNear":  { "file": "characters/claude/armNear.webp",  "width": 186, "height": 260, "parent": "torso",  "scale": 0.44, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x": -16, "y": -44 }, "farTint": false },
-          "book":     { "file": "characters/claude/book.webp",     "width": 169, "height": 240, "parent": "torso",  "scale": 0.32, "pivot": { "x": 0.50, "y": 0.50 }, "offset": { "x":  22, "y": -18 }, "farTint": false, "hideWhenWalkWeightGt": 0.45 },
-          "head":     { "file": "characters/claude/head.webp",     "width": 251, "height": 260, "parent": "neck",   "scale": 0.54, "pivot": { "x": 0.56, "y": 0.84 }, "offset": { "x":   0, "y":  2  }, "farTint": false }
+          "backHair": {
+            "file": "characters/claude/backHair.webp",
+            "width": 260,
+            "height": 251,
+            "parent": "neck",
+            "scale": 0.66,
+            "pivot": {
+              "x": 0.58,
+              "y": 0.08
+            },
+            "offset": {
+              "x": -20,
+              "y": -30
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "hair",
+              "root": {
+                "x": 0.58,
+                "y": 0.08
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.1,
+              "weightPower": 1.5
+            }
+          },
+          "armFar": {
+            "file": "characters/claude/armFar.webp",
+            "width": 190,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.42,
+            "pivot": {
+              "x": 0.4,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 16,
+              "y": -48
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.46,
+                "y": 0.48
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "legFar": {
+            "file": "characters/claude/legFar.webp",
+            "width": 92,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.36,
+            "pivot": {
+              "x": 0.45,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 10,
+              "y": -2
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "legNear": {
+            "file": "characters/claude/legNear.webp",
+            "width": 86,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.38,
+            "pivot": {
+              "x": 0.45,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -10,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "torso": {
+            "file": "characters/claude/torso.webp",
+            "width": 231,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.59,
+            "pivot": {
+              "x": 0.52,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -2,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "cloth",
+              "root": {
+                "x": 0.52,
+                "y": 0.44
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 6,
+                "y": 8
+              },
+              "stiffness": 0.1,
+              "weightPower": 1.5,
+              "band": {
+                "from": 0.14,
+                "to": 0.4
+              }
+            }
+          },
+          "armNear": {
+            "file": "characters/claude/armNear.webp",
+            "width": 186,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.44,
+            "pivot": {
+              "x": 0.4,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -14,
+              "y": -44
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.45,
+                "y": 0.48
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "book": {
+            "file": "characters/claude/book.webp",
+            "width": 169,
+            "height": 240,
+            "parent": "armNear",
+            "socket": {
+              "x": 0.78,
+              "y": 0.58
+            },
+            "followRotation": 0.65,
+            "scale": 0.32,
+            "pivot": {
+              "x": 0.35,
+              "y": 0.52
+            },
+            "offset": {
+              "x": 4,
+              "y": -2
+            },
+            "farTint": false,
+            "hideWhenWalkWeightGt": 0.45
+          },
+          "head": {
+            "file": "characters/claude/head.webp",
+            "width": 251,
+            "height": 260,
+            "parent": "neck",
+            "scale": 0.54,
+            "pivot": {
+              "x": 0.56,
+              "y": 0.84
+            },
+            "offset": {
+              "x": 0,
+              "y": 2
+            },
+            "farTint": false
+          }
         }
       },
       "back": {
-        "zOrder": ["armFar", "legFar", "legNear", "torso", "armNear", "head"],
+        "zOrder": [
+          "armFar",
+          "legFar",
+          "legNear",
+          "torso",
+          "armNear",
+          "head"
+        ],
         "parts": {
-          "armFar":   { "file": "characters/claude/armFar.webp",    "width": 190, "height": 260, "parent": "torso",  "scale": 0.42, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x":  16, "y": -48 }, "farTint": true  },
-          "legFar":   { "file": "characters/claude/backLeg.webp",   "width": 74,  "height": 260, "parent": "pelvis", "scale": 0.36, "pivot": { "x": 0.48, "y": 0.10 }, "offset": { "x":  12, "y": -2  }, "farTint": true  },
-          "legNear":  { "file": "characters/claude/backLeg.webp",   "width": 74,  "height": 260, "parent": "pelvis", "scale": 0.38, "pivot": { "x": 0.48, "y": 0.10 }, "offset": { "x": -10, "y":  0  }, "farTint": false },
-          "torso":    { "file": "characters/claude/backTorso.webp", "width": 219, "height": 260, "parent": "torso",  "scale": 0.59, "pivot": { "x": 0.50, "y": 0.58 }, "offset": { "x":  -2, "y":  0  }, "farTint": false },
-          "armNear":  { "file": "characters/claude/armNear.webp",   "width": 186, "height": 260, "parent": "torso",  "scale": 0.44, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x": -16, "y": -44 }, "farTint": false },
-          "head":     { "file": "characters/claude/backHead.webp",  "width": 229, "height": 260, "parent": "neck",   "scale": 0.68, "pivot": { "x": 0.50, "y": 0.46 }, "offset": { "x":  -2, "y": -18 }, "farTint": false }
+          "armFar": {
+            "file": "characters/claude/armFar.webp",
+            "width": 190,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.42,
+            "pivot": {
+              "x": 0.4,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 16,
+              "y": -48
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.46,
+                "y": 0.48
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "legFar": {
+            "file": "characters/claude/backLeg.webp",
+            "width": 74,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.36,
+            "pivot": {
+              "x": 0.48,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 12,
+              "y": -2
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "legNear": {
+            "file": "characters/claude/backLeg.webp",
+            "width": 74,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.38,
+            "pivot": {
+              "x": 0.48,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -10,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "torso": {
+            "file": "characters/claude/backTorso.webp",
+            "width": 219,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.59,
+            "pivot": {
+              "x": 0.5,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -2,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "cloth",
+              "root": {
+                "x": 0.5,
+                "y": 0.44
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 6,
+                "y": 8
+              },
+              "stiffness": 0.1,
+              "weightPower": 1.5,
+              "band": {
+                "from": 0.14,
+                "to": 0.4
+              }
+            }
+          },
+          "armNear": {
+            "file": "characters/claude/armNear.webp",
+            "width": 186,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.44,
+            "pivot": {
+              "x": 0.4,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -14,
+              "y": -44
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.45,
+                "y": 0.48
+              },
+              "axis": {
+                "x": 0.92,
+                "y": 0.38
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "head": {
+            "file": "characters/claude/backHead.webp",
+            "width": 229,
+            "height": 260,
+            "parent": "neck",
+            "scale": 0.68,
+            "pivot": {
+              "x": 0.5,
+              "y": 0.46
+            },
+            "offset": {
+              "x": -2,
+              "y": -18
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "hair",
+              "root": {
+                "x": 0.5,
+                "y": 0.48
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.35,
+              "weightPower": 1.8
+            }
+          }
+        }
+      },
+      "expressions": {
+        "blink": {
+          "src": "characters/claude/eye_blink.webp",
+          "rect": {
+            "x": 96,
+            "y": 111,
+            "w": 139,
+            "h": 85
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "sleep": {
+          "src": "characters/claude/eye_sleep.webp",
+          "rect": {
+            "x": 96,
+            "y": 111,
+            "w": 139,
+            "h": 85
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "happy": {
+          "src": "characters/claude/eye_happy.webp",
+          "rect": {
+            "x": 96,
+            "y": 111,
+            "w": 139,
+            "h": 85
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "alert": {
+          "src": "characters/claude/eye_alert.webp",
+          "rect": {
+            "x": 96,
+            "y": 111,
+            "w": 139,
+            "h": 85
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "focused": {
+          "src": "characters/claude/eye_focused.webp",
+          "rect": {
+            "x": 96,
+            "y": 111,
+            "w": 139,
+            "h": 85
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        }
+      },
+      "armVariants": {
+        "backArmNear": {
+          "file": "characters/claude/backArmNear.webp",
+          "width": 167,
+          "height": 260,
+          "pivot": {
+            "x": 0.434,
+            "y": 0.094
+          },
+          "scale": 0.44
+        },
+        "backArmFar": {
+          "file": "characters/claude/backArmFar.webp",
+          "width": 131,
+          "height": 260,
+          "pivot": {
+            "x": 0.515,
+            "y": 0.095
+          },
+          "scale": 0.42
+        },
+        "openArmNear": {
+          "file": "characters/claude/openArmNear.webp",
+          "width": 179,
+          "height": 260,
+          "pivot": {
+            "x": 0.438,
+            "y": 0.1
+          },
+          "scale": 0.44,
+          "raiseDeg": 129
         }
       }
     },
@@ -140,43 +1433,793 @@
       "legLen": 92,
       "hipY": -92,
       "torsoPivotY": -12,
-      "neckOffset": { "x": 4, "y": -62 },
-      "heterochromia": { "enabled": false },
+      "neckOffset": {
+        "x": 4,
+        "y": -62
+      },
+      "heterochromia": {
+        "enabled": false
+      },
+      "personality": {
+        "tempo": 0.82,
+        "breathScale": 1.18,
+        "bounce": 0.82,
+        "typingRate": 0.92,
+        "tailWaveHz": 0.38,
+        "tailWaveDeg": 8,
+        "tailWaveK": 0.95,
+        "tailMass": 2.4,
+        "headTiltDeg": 1.4,
+        "pageTurnS": 3.6,
+        "gestureEveryS": 10.5,
+        "wingStretchEveryS": 14,
+        "postureDeg": -2.6,
+        "gestures": {
+          "glance": 2.8,
+          "stretch": 0.8,
+          "weightShift": 1.6,
+          "tailFlick": 1.4,
+          "yawn": 0.4
+        }
+      },
       "drag": {
         "file": "characters/gpt/drag.webp",
         "width": 244,
         "height": 300,
         "scale": 0.85,
-        "pivot": { "x": 0.5, "y": 0.08 },
+        "pivot": {
+          "x": 0.5,
+          "y": 0.08
+        },
         "offsetY": -210
       },
       "front": {
-        "zOrder": ["tail", "wingFar", "backHair", "wingNear", "armFar", "legFar", "legNear", "torso", "armNear", "head"],
+        "zOrder": [
+          "tail",
+          "wingFar",
+          "backHair",
+          "wingNear",
+          "armFar",
+          "legFar",
+          "legNear",
+          "torso",
+          "armNear",
+          "head"
+        ],
         "parts": {
-          "tail":     { "file": "characters/gpt/tail.webp",     "width": 260, "height": 174, "parent": "pelvis", "scale": 0.60, "pivot": { "x": 0.88, "y": 0.22 }, "offset": { "x": -24, "y":   6 }, "farTint": false },
-          "wingFar":  { "file": "characters/gpt/wing.webp",     "width": 260, "height": 180, "parent": "torso",  "scale": 0.50, "pivot": { "x": 0.90, "y": 0.22 }, "offset": { "x": -10, "y": -50 }, "farTint": true  },
-          "backHair": { "file": "characters/gpt/backHair.webp", "width": 260, "height": 238, "parent": "neck",   "scale": 0.64, "pivot": { "x": 0.62, "y": 0.06 }, "offset": { "x": -16, "y": -20 }, "farTint": false },
-          "wingNear": { "file": "characters/gpt/wing.webp",     "width": 260, "height": 180, "parent": "torso",  "scale": 0.54, "pivot": { "x": 0.90, "y": 0.22 }, "offset": { "x": -20, "y": -44 }, "farTint": false },
-          "armFar":   { "file": "characters/gpt/armFar.webp",   "width": 181, "height": 260, "parent": "torso",  "scale": 0.42, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x":  18, "y": -54 }, "farTint": true  },
-          "legFar":   { "file": "characters/gpt/legFar.webp",   "width": 102, "height": 260, "parent": "pelvis", "scale": 0.36, "pivot": { "x": 0.42, "y": 0.10 }, "offset": { "x":  10, "y": -2  }, "farTint": true  },
-          "legNear":  { "file": "characters/gpt/legNear.webp",  "width": 102, "height": 260, "parent": "pelvis", "scale": 0.38, "pivot": { "x": 0.42, "y": 0.10 }, "offset": { "x":  -8, "y":  0  }, "farTint": false },
-          "torso":    { "file": "characters/gpt/torso.webp",    "width": 231, "height": 260, "parent": "torso",  "scale": 0.64, "pivot": { "x": 0.54, "y": 0.58 }, "offset": { "x":  -2, "y":  0  }, "farTint": false },
-          "armNear":  { "file": "characters/gpt/armNear.webp",  "width": 180, "height": 260, "parent": "torso",  "scale": 0.44, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x": -16, "y": -48 }, "farTint": false },
-          "head":     { "file": "characters/gpt/head.webp",     "width": 238, "height": 260, "parent": "neck",   "scale": 0.62, "pivot": { "x": 0.56, "y": 0.84 }, "offset": { "x":   0, "y":  0  }, "farTint": false }
+          "tail": {
+            "file": "characters/gpt/tail.webp",
+            "width": 260,
+            "height": 174,
+            "parent": "pelvis",
+            "scale": 0.6,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.18
+            },
+            "offset": {
+              "x": -22,
+              "y": 6
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "tail",
+              "root": {
+                "x": 0.9,
+                "y": 0.18
+              },
+              "axis": {
+                "x": -0.94,
+                "y": 0.34
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.25,
+              "weightPower": 1.3
+            }
+          },
+          "wingFar": {
+            "file": "characters/gpt/wing.webp",
+            "width": 260,
+            "height": 180,
+            "parent": "torso",
+            "scale": 0.5,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.16
+            },
+            "offset": {
+              "x": -8,
+              "y": -50
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "wing",
+              "root": {
+                "x": 0.9,
+                "y": 0.16
+              },
+              "axis": {
+                "x": -0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.18,
+              "weightPower": 1.4
+            }
+          },
+          "backHair": {
+            "file": "characters/gpt/backHair.webp",
+            "width": 260,
+            "height": 238,
+            "parent": "neck",
+            "scale": 0.64,
+            "pivot": {
+              "x": 0.62,
+              "y": 0.06
+            },
+            "offset": {
+              "x": -16,
+              "y": -20
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "hair",
+              "root": {
+                "x": 0.62,
+                "y": 0.06
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.12,
+              "weightPower": 1.5
+            }
+          },
+          "wingNear": {
+            "file": "characters/gpt/wing.webp",
+            "width": 260,
+            "height": 180,
+            "parent": "torso",
+            "scale": 0.54,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.16
+            },
+            "offset": {
+              "x": -18,
+              "y": -44
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "wing",
+              "root": {
+                "x": 0.9,
+                "y": 0.16
+              },
+              "axis": {
+                "x": -0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.18,
+              "weightPower": 1.4
+            }
+          },
+          "armFar": {
+            "file": "characters/gpt/armFar.webp",
+            "width": 181,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.42,
+            "pivot": {
+              "x": 0.51,
+              "y": 0.09
+            },
+            "offset": {
+              "x": 18,
+              "y": -52
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.54,
+                "y": 0.32
+              },
+              "axis": {
+                "x": 0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "legFar": {
+            "file": "characters/gpt/legFar.webp",
+            "width": 102,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.36,
+            "pivot": {
+              "x": 0.42,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 10,
+              "y": -2
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "legNear": {
+            "file": "characters/gpt/legNear.webp",
+            "width": 102,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.38,
+            "pivot": {
+              "x": 0.42,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -8,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.46,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "torso": {
+            "file": "characters/gpt/torso.webp",
+            "width": 231,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.64,
+            "pivot": {
+              "x": 0.54,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -2,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "cloth",
+              "root": {
+                "x": 0.54,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 6,
+                "y": 8
+              },
+              "stiffness": 0.14,
+              "weightPower": 1.5,
+              "band": {
+                "from": 0.12,
+                "to": 0.42
+              }
+            }
+          },
+          "armNear": {
+            "file": "characters/gpt/armNear.webp",
+            "width": 180,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.44,
+            "pivot": {
+              "x": 0.34,
+              "y": 0.09
+            },
+            "offset": {
+              "x": -10,
+              "y": -46
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.44,
+                "y": 0.32
+              },
+              "axis": {
+                "x": 0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "head": {
+            "file": "characters/gpt/head.webp",
+            "width": 238,
+            "height": 260,
+            "parent": "neck",
+            "scale": 0.62,
+            "pivot": {
+              "x": 0.56,
+              "y": 0.84
+            },
+            "offset": {
+              "x": 0,
+              "y": 0
+            },
+            "farTint": false
+          }
         }
       },
       "back": {
-        "zOrder": ["armFar", "legFar", "legNear", "torso", "armNear", "tail", "wingFar", "wingNear", "head"],
+        "zOrder": [
+          "tail",
+          "wingFar",
+          "wingNear",
+          "armFar",
+          "legFar",
+          "legNear",
+          "torso",
+          "armNear",
+          "head"
+        ],
         "parts": {
-          "armFar":   { "file": "characters/gpt/armFar.webp",    "width": 181, "height": 260, "parent": "torso",  "scale": 0.42, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x":  18, "y": -54 }, "farTint": true  },
-          "legFar":   { "file": "characters/gpt/backLeg.webp",   "width": 74,  "height": 260, "parent": "pelvis", "scale": 0.36, "pivot": { "x": 0.48, "y": 0.10 }, "offset": { "x":  12, "y": -2  }, "farTint": true  },
-          "legNear":  { "file": "characters/gpt/backLeg.webp",   "width": 74,  "height": 260, "parent": "pelvis", "scale": 0.38, "pivot": { "x": 0.48, "y": 0.10 }, "offset": { "x": -10, "y":  0  }, "farTint": false },
-          "torso":    { "file": "characters/gpt/backTorso.webp", "width": 260, "height": 254, "parent": "torso",  "scale": 0.64, "pivot": { "x": 0.52, "y": 0.58 }, "offset": { "x":  -2, "y":  0  }, "farTint": false },
-          "armNear":  { "file": "characters/gpt/armNear.webp",   "width": 180, "height": 260, "parent": "torso",  "scale": 0.44, "pivot": { "x": 0.36, "y": 0.10 }, "offset": { "x": -16, "y": -48 }, "farTint": false },
-          "tail":     { "file": "characters/gpt/tail.webp",      "width": 260, "height": 174, "parent": "torso",  "scale": 0.58, "pivot": { "x": 0.88, "y": 0.22 }, "offset": { "x": -22, "y":  18 }, "farTint": false },
-          "wingFar":  { "file": "characters/gpt/wing.webp",      "width": 260, "height": 180, "parent": "torso",  "scale": 0.50, "pivot": { "x": 0.90, "y": 0.22 }, "offset": { "x": -10, "y": -54 }, "farTint": true  },
-          "wingNear": { "file": "characters/gpt/wing.webp",      "width": 260, "height": 180, "parent": "torso",  "scale": 0.54, "pivot": { "x": 0.90, "y": 0.22 }, "offset": { "x": -22, "y": -48 }, "farTint": false },
-          "head":     { "file": "characters/gpt/backHead.webp",  "width": 192, "height": 260, "parent": "neck",   "scale": 0.74, "pivot": { "x": 0.52, "y": 0.50 }, "offset": { "x":  -2, "y": -22 }, "farTint": false }
+          "tail": {
+            "file": "characters/gpt/tail.webp",
+            "width": 260,
+            "height": 174,
+            "parent": "torso",
+            "scale": 0.58,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.18
+            },
+            "offset": {
+              "x": -18,
+              "y": 16
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "tail",
+              "root": {
+                "x": 0.9,
+                "y": 0.18
+              },
+              "axis": {
+                "x": -0.94,
+                "y": 0.34
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.25,
+              "weightPower": 1.3
+            }
+          },
+          "wingFar": {
+            "file": "characters/gpt/wing.webp",
+            "width": 260,
+            "height": 180,
+            "parent": "torso",
+            "scale": 0.5,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.16
+            },
+            "offset": {
+              "x": -8,
+              "y": -54
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "wing",
+              "root": {
+                "x": 0.9,
+                "y": 0.16
+              },
+              "axis": {
+                "x": -0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.18,
+              "weightPower": 1.4
+            }
+          },
+          "wingNear": {
+            "file": "characters/gpt/wing.webp",
+            "width": 260,
+            "height": 180,
+            "parent": "torso",
+            "scale": 0.54,
+            "pivot": {
+              "x": 0.9,
+              "y": 0.16
+            },
+            "offset": {
+              "x": -18,
+              "y": -48
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "wing",
+              "root": {
+                "x": 0.9,
+                "y": 0.16
+              },
+              "axis": {
+                "x": -0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 8,
+                "y": 4
+              },
+              "stiffness": 0.18,
+              "weightPower": 1.4
+            }
+          },
+          "armFar": {
+            "file": "characters/gpt/armFar.webp",
+            "width": 181,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.42,
+            "pivot": {
+              "x": 0.51,
+              "y": 0.09
+            },
+            "offset": {
+              "x": 18,
+              "y": -52
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.54,
+                "y": 0.32
+              },
+              "axis": {
+                "x": 0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "legFar": {
+            "file": "characters/gpt/backLeg.webp",
+            "width": 74,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.36,
+            "pivot": {
+              "x": 0.48,
+              "y": 0.1
+            },
+            "offset": {
+              "x": 12,
+              "y": -2
+            },
+            "farTint": true,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "legNear": {
+            "file": "characters/gpt/backLeg.webp",
+            "width": 74,
+            "height": 260,
+            "parent": "pelvis",
+            "scale": 0.38,
+            "pivot": {
+              "x": 0.48,
+              "y": 0.1
+            },
+            "offset": {
+              "x": -10,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "knee",
+              "root": {
+                "x": 0.48,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.0,
+              "blend": 0.16
+            }
+          },
+          "torso": {
+            "file": "characters/gpt/backTorso.webp",
+            "width": 260,
+            "height": 254,
+            "parent": "torso",
+            "scale": 0.64,
+            "pivot": {
+              "x": 0.52,
+              "y": 0.58
+            },
+            "offset": {
+              "x": -2,
+              "y": 0
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "cloth",
+              "root": {
+                "x": 0.52,
+                "y": 0.46
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 6,
+                "y": 8
+              },
+              "stiffness": 0.14,
+              "weightPower": 1.5,
+              "band": {
+                "from": 0.12,
+                "to": 0.42
+              }
+            }
+          },
+          "armNear": {
+            "file": "characters/gpt/armNear.webp",
+            "width": 180,
+            "height": 260,
+            "parent": "torso",
+            "scale": 0.44,
+            "pivot": {
+              "x": 0.34,
+              "y": 0.09
+            },
+            "offset": {
+              "x": -10,
+              "y": -46
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "elbow",
+              "root": {
+                "x": 0.44,
+                "y": 0.32
+              },
+              "axis": {
+                "x": 0.88,
+                "y": 0.48
+              },
+              "segments": {
+                "x": 4,
+                "y": 6
+              },
+              "stiffness": 0.0,
+              "blend": 0.18
+            }
+          },
+          "head": {
+            "file": "characters/gpt/backHead.webp",
+            "width": 192,
+            "height": 260,
+            "parent": "neck",
+            "scale": 0.74,
+            "pivot": {
+              "x": 0.52,
+              "y": 0.5
+            },
+            "offset": {
+              "x": -2,
+              "y": -22
+            },
+            "farTint": false,
+            "deform": {
+              "kind": "hair",
+              "root": {
+                "x": 0.52,
+                "y": 0.5
+              },
+              "axis": {
+                "x": 0,
+                "y": 1
+              },
+              "segments": {
+                "x": 4,
+                "y": 8
+              },
+              "stiffness": 0.35,
+              "weightPower": 1.8
+            }
+          }
+        }
+      },
+      "expressions": {
+        "blink": {
+          "src": "characters/gpt/eye_blink.webp",
+          "rect": {
+            "x": 91,
+            "y": 121,
+            "w": 139,
+            "h": 83
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "sleep": {
+          "src": "characters/gpt/eye_sleep.webp",
+          "rect": {
+            "x": 91,
+            "y": 121,
+            "w": 139,
+            "h": 83
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "happy": {
+          "src": "characters/gpt/eye_happy.webp",
+          "rect": {
+            "x": 91,
+            "y": 121,
+            "w": 139,
+            "h": 83
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "alert": {
+          "src": "characters/gpt/eye_alert.webp",
+          "rect": {
+            "x": 91,
+            "y": 121,
+            "w": 139,
+            "h": 83
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        },
+        "focused": {
+          "src": "characters/gpt/eye_focused.webp",
+          "rect": {
+            "x": 91,
+            "y": 121,
+            "w": 139,
+            "h": 83
+          },
+          "offset": {
+            "x": 0,
+            "y": 0
+          }
+        }
+      },
+      "armVariants": {
+        "backArmNear": {
+          "file": "characters/gpt/backArmNear.webp",
+          "width": 180,
+          "height": 260,
+          "pivot": {
+            "x": 0.491,
+            "y": 0.093
+          },
+          "scale": 0.44
+        },
+        "backArmFar": {
+          "file": "characters/gpt/backArmFar.webp",
+          "width": 152,
+          "height": 260,
+          "pivot": {
+            "x": 0.465,
+            "y": 0.093
+          },
+          "scale": 0.42
+        },
+        "openArmNear": {
+          "file": "characters/gpt/openArmNear.webp",
+          "width": 172,
+          "height": 260,
+          "pivot": {
+            "x": 0.303,
+            "y": 0.09
+          },
+          "scale": 0.44,
+          "raiseDeg": 141
         }
       }
     }

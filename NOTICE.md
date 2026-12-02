@@ -16,7 +16,7 @@
 
 ---
 
-## Per-Asset Provenance Manifest (`assets/pack-default/` - 77 WebPs)
+## Per-Asset Provenance Manifest (`assets/pack-default/` - 89 WebPs)
 
 > Every visual asset shipped in `assets/pack-default/` (mirrored into `apps/web/public/assets/pack-default/` for Vite serving) is recorded below with dimensions, generator, reference inputs, 16-character SHA-256 digest prefix, and clearance status.
 
@@ -61,6 +61,7 @@
 | `assets/pack-default/characters/gpt/torso.webp` | Character Rig (gpt) | 231x260 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `e1075faa8afba1bb` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/characters/gpt/wing.webp` | Character Rig (gpt) | 260x180 | `gpt-6.2-astra` / `gpt-6.2-sol` (`rigging-poc-v4-assets`) | CrossPet gpt reference | `a3c6dd8b54bf1c82` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/tiles/rug_pod.webp` | Project Pod Rug | 512x256 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `rug_pod.webp`, `guide_rug_pod.png` | `906762ab1ff3e556` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/tiles/tile_accent.webp` | Campus Tile | 416x222 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 floor palette | `462e60d51b8004a7` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/tiles/tile_stone.webp` | Campus Tile | 415x222 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `cfb76576ddebdd56` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/tiles/tile_wood.webp` | Campus Tile | 416x222 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png` | `f3680dfe06fba43c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/tiles/wall_window.webp` | Guildhouse Wall | 408x512 | `gpt-6.2-sol (xhigh) built-in image_gen` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `6b050dbb804f63e5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
@@ -77,9 +78,20 @@
 | `assets/pack-default/furniture/drawing_corner.webp` | Furniture Station (4-Dir 2:1 Iso) | 263x504 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `4b5dccf548ade903` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/drawing_corner_nw.webp` | Furniture Station (4-Dir 2:1 Iso) | 274x504 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `b198ef6f50349fa5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/drawing_corner_se.webp` | Furniture Station (4-Dir 2:1 Iso) | 263x504 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `4b5dccf548ade903` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_arcade_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 208x507 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `ea579077a6f0372e` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_arcade_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 209x498 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `5e29b779677ee5bd` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_cafe.webp` | Guildhouse Prop | 470x502 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `306f451f7bb01fc9` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_cat_tree.webp` | Guildhouse Prop | 306x502 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `4f57b9a4bc3bd132` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_coffee_bar_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 468x512 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `c5189465d003a3e5` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_coffee_bar_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 449x508 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `e10398b2d7aa1199` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_divider_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 400x508 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `a85859c7f0e99e89` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_divider_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 406x509 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `c79c45ab559bcb3f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_lantern.webp` | Guildhouse Prop | 147x512 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `5790963d907c7a3c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/prop_plant.webp` | Guildhouse Prop | 398x512 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA)` | `astra_lineup_v4.png`, `batch_a1_floors.png` | `d8cbf050ba0cb71b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_sofa_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 459x438 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `22ba18ea0a937c7c` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_sofa_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 467x497 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `b10a14ce0e77bb65` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_trophy_case_nw.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 245x512 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `320cbf0ed8c64e3f` | `CC BY-NC-SA 4.0` | Pending public-release audit |
+| `assets/pack-default/furniture/prop_trophy_case_se.webp` | Guildhouse Prop (4-Dir 2:1 Iso) | 245x511 | `Wave 2 art pipeline (RGBA, 2:1 iso)` | Guildhouse Wave 2 decor palette | `4c8199ebd33fe024` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/quest_bell.webp` | Furniture Station (4-Dir 2:1 Iso) | 334x476 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `11de32822262fb2b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/quest_bell_nw.webp` | Furniture Station (4-Dir 2:1 Iso) | 338x476 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `f3318a838ca9ced8` | `CC BY-NC-SA 4.0` | Pending public-release audit |
 | `assets/pack-default/furniture/quest_bell_se.webp` | Furniture Station (4-Dir 2:1 Iso) | 334x476 | `gpt-6.2-sol (xhigh) built-in image_gen (RGBA, 2:1 iso v2)` | `make_iso_guide.py` 26.565 deg blueprint + PCR Guildhouse style ref | `11de32822262fb2b` | `CC BY-NC-SA 4.0` | Pending public-release audit |
@@ -104,17 +116,17 @@
 
 ## Bundled Theme Scene Packs (`assets/pack-modern/` & `assets/pack-cyberpunk/`)
 
-> Each theme scene pack provides 29 theme-specific tiles and furniture WebPs (5 tiles + 24 furniture/prop sprites, mirrored into `apps/web/public/assets/<pack-id>/` for Vite serving) with per-file dimensions and 16-character SHA-256 digest prefixes tracked in its `manifest.json`. Shared character rigs, portraits, and UI icons resolve from `assets/pack-default/`.
+> Each theme scene pack provides 42 theme-specific WebPs (6 tiles + 35 furniture/prop sprites + 1 themed Guild Crest icon, mirrored into `apps/web/public/assets/<pack-id>/` for Vite serving) with per-file dimensions and 16-character SHA-256 digest prefixes tracked in its `manifest.json`. Shared character rigs, portraits, and remaining UI icons resolve from `assets/pack-default/`.
 
 | Pack Path | Theme | Asset Count | Manifest | License | Clearance Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `assets/pack-modern/` | Modern Studio (`modern`, default) | 29 WebPs (5 tiles, 24 furniture) | `assets/pack-modern/manifest.json` | `CC BY-NC-SA 4.0` | Original generated studio pack |
-| `assets/pack-cyberpunk/` | Cyberpunk Loft (`cyberpunk`) | 29 WebPs (5 tiles, 24 furniture) | `assets/pack-cyberpunk/manifest.json` | `CC BY-NC-SA 4.0` | Original generated cyberpunk pack |
+| `assets/pack-modern/` | Modern Studio (`modern`, default) | 42 WebPs (6 tiles, 35 furniture, 1 icon) | `assets/pack-modern/manifest.json` | `CC BY-NC-SA 4.0` | Original generated studio pack |
+| `assets/pack-cyberpunk/` | Cyberpunk Loft (`cyberpunk`) | 42 WebPs (6 tiles, 35 furniture, 1 icon) | `assets/pack-cyberpunk/manifest.json` | `CC BY-NC-SA 4.0` | Original generated cyberpunk pack |
 
 ---
 
 ## Pre-Release Verification Checklist
 
 - [ ] Confirm upstream written/explicit license compatibility for all derived character references.
-- [x] Verify every generated/imported asset file (77/77 in `pack-default`, 29/29 in `pack-modern`, 29/29 in `pack-cyberpunk`) is tracked in this notice or its pack manifest.
+- [x] Verify every generated/imported asset file (89/89 in `pack-default`, 42/42 in `pack-modern`, 42/42 in `pack-cyberpunk`) is tracked in this notice or its pack manifest.
 - [ ] Replace any unverified asset with independently cleared originals prior to public v1.0 distribution.

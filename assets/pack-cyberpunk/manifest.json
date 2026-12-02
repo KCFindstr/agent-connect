@@ -3,16 +3,17 @@
   "packId": "pack-cyberpunk",
   "name": "Agent Connect: Re:Code - Cyberpunk Anime Netrunner Loft Pack",
   "license": "CC BY-NC-SA 4.0",
-  "style": "Cyberpunk: Edgerunners / Arknights / Zenless Zone Zero\u2013inspired anime netrunner loft (#121024 cel lineart, #00F0FF cyan / #FF2A85 magenta / #FFB800 amber / #9D4EDD ultraviolet)",
+  "style": "Cyberpunk: Edgerunners / Arknights / Zenless Zone Zero–inspired anime netrunner loft (#121024 cel lineart, #00F0FF cyan / #FF2A85 magenta / #FFB800 amber / #9D4EDD ultraviolet)",
   "manifests": {
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 29,
-    "totalBytes": 1237716,
+    "totalWebpCount": 42,
+    "totalBytes": 1791898,
     "countsByCategory": {
-      "tiles": 5,
-      "furniture": 24
+      "tiles": 6,
+      "furniture": 35,
+      "icons": 1
     }
   },
   "assets": {
@@ -26,20 +27,28 @@
         "sha256": "be4ad08abb205920"
       },
       {
+        "id": "tile_accent",
+        "file": "tiles/tile_accent.webp",
+        "width": 416,
+        "height": 222,
+        "bytes": 17886,
+        "sha256": "92ec8d24922f4fd5"
+      },
+      {
         "id": "tile_stone",
         "file": "tiles/tile_stone.webp",
-        "width": 415,
+        "width": 416,
         "height": 222,
-        "bytes": 28372,
-        "sha256": "9218e49e02dba0bf"
+        "bytes": 12522,
+        "sha256": "dd3aee5837c694c8"
       },
       {
         "id": "tile_wood",
         "file": "tiles/tile_wood.webp",
         "width": 416,
         "height": 222,
-        "bytes": 22956,
-        "sha256": "c04a8d5958cd0bda"
+        "bytes": 14758,
+        "sha256": "695447c6d09fd0a7"
       },
       {
         "id": "wall_window",
@@ -62,26 +71,26 @@
       {
         "id": "browser_bay",
         "file": "furniture/browser_bay.webp",
-        "width": 486,
-        "height": 487,
-        "bytes": 68550,
-        "sha256": "fe41bd73e03af46a"
+        "width": 467,
+        "height": 500,
+        "bytes": 68274,
+        "sha256": "8d77fc438f321ac0"
       },
       {
         "id": "browser_bay_nw",
         "file": "furniture/browser_bay_nw.webp",
-        "width": 486,
-        "height": 486,
-        "bytes": 50788,
-        "sha256": "06f64ac743c21b2e"
+        "width": 455,
+        "height": 508,
+        "bytes": 50666,
+        "sha256": "ddca4f2f63942b2a"
       },
       {
         "id": "browser_bay_se",
         "file": "furniture/browser_bay_se.webp",
-        "width": 486,
-        "height": 487,
-        "bytes": 68550,
-        "sha256": "fe41bd73e03af46a"
+        "width": 467,
+        "height": 500,
+        "bytes": 68274,
+        "sha256": "8d77fc438f321ac0"
       },
       {
         "id": "chair_back",
@@ -156,12 +165,68 @@
         "sha256": "83a0e49eebddf0dc"
       },
       {
+        "id": "prop_arcade_nw",
+        "file": "furniture/prop_arcade_nw.webp",
+        "width": 264,
+        "height": 501,
+        "bytes": 35738,
+        "sha256": "ebf8d454f88875f0"
+      },
+      {
+        "id": "prop_arcade_se",
+        "file": "furniture/prop_arcade_se.webp",
+        "width": 247,
+        "height": 504,
+        "bytes": 44312,
+        "sha256": "5babfc24928ea42f"
+      },
+      {
         "id": "prop_cafe",
         "file": "furniture/prop_cafe.webp",
         "width": 470,
         "height": 458,
         "bytes": 57320,
         "sha256": "3b63ffd0f591c9a2"
+      },
+      {
+        "id": "prop_cat_tree",
+        "file": "furniture/prop_cat_tree.webp",
+        "width": 319,
+        "height": 500,
+        "bytes": 53910,
+        "sha256": "ee79843a4c44d49d"
+      },
+      {
+        "id": "prop_coffee_bar_nw",
+        "file": "furniture/prop_coffee_bar_nw.webp",
+        "width": 446,
+        "height": 507,
+        "bytes": 72870,
+        "sha256": "2786adf930ac1f22"
+      },
+      {
+        "id": "prop_coffee_bar_se",
+        "file": "furniture/prop_coffee_bar_se.webp",
+        "width": 445,
+        "height": 510,
+        "bytes": 69890,
+        "sha256": "aa53f10318bb4d09"
+      },
+      {
+        "id": "prop_divider_nw",
+        "file": "furniture/prop_divider_nw.webp",
+        "width": 457,
+        "height": 507,
+        "bytes": 54478,
+        "sha256": "e9d48213b5e5ccd3"
+      },
+      {
+        "id": "prop_divider_se",
+        "file": "furniture/prop_divider_se.webp",
+        "width": 458,
+        "height": 510,
+        "bytes": 53702,
+        "sha256": "06a9c095188907cd"
       },
       {
         "id": "prop_lantern",
@@ -178,6 +243,38 @@
         "height": 512,
         "bytes": 65590,
         "sha256": "49fbd372c9334488"
+      },
+      {
+        "id": "prop_sofa_nw",
+        "file": "furniture/prop_sofa_nw.webp",
+        "width": 472,
+        "height": 363,
+        "bytes": 35584,
+        "sha256": "c9ac28bcf034878d"
+      },
+      {
+        "id": "prop_sofa_se",
+        "file": "furniture/prop_sofa_se.webp",
+        "width": 472,
+        "height": 392,
+        "bytes": 41812,
+        "sha256": "08409adca0f7f354"
+      },
+      {
+        "id": "prop_trophy_case_nw",
+        "file": "furniture/prop_trophy_case_nw.webp",
+        "width": 279,
+        "height": 512,
+        "bytes": 39814,
+        "sha256": "5453b55a40bf88cc"
+      },
+      {
+        "id": "prop_trophy_case_se",
+        "file": "furniture/prop_trophy_case_se.webp",
+        "width": 278,
+        "height": 512,
+        "bytes": 39796,
+        "sha256": "f4c756442f84ed04"
       },
       {
         "id": "quest_bell",
@@ -250,6 +347,16 @@
         "height": 426,
         "bytes": 36682,
         "sha256": "0a96d290ced1c5f3"
+      }
+    ],
+    "icons": [
+      {
+        "id": "icon_shield",
+        "file": "icons/icon_shield.webp",
+        "width": 256,
+        "height": 256,
+        "bytes": 19112,
+        "sha256": "ef55df4c3089d698"
       }
     ]
   }

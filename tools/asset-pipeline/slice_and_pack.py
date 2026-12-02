@@ -32,7 +32,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 
 def _green_score(r: int, g: int, b: int) -> int:
@@ -444,16 +444,18 @@ def build_pack_manifest(pack_dir: Path) -> Dict[str, Any]:
                 total_bytes += len(data)
         assets[cat] = items
 
+    manifests: Dict[str, str] = {}
+    if (pack_dir / "rigs.json").exists():
+        manifests["rigs"] = "rigs.json"
+    manifests["furniture"] = "furniture.json"
+
     manifest = {
         "schemaVersion": "1.0.0",
         "packId": pack_dir.name,
         "name": "Agent Connect: Re:Code — Default Sunlit Guildhouse Pack",
         "license": "CC BY-NC-SA 4.0",
         "style": "Princess Connect! Re:Dive–inspired sunlit anime Guildhouse (#4A3528 cel lineart)",
-        "manifests": {
-            "rigs": "rigs.json",
-            "furniture": "furniture.json",
-        },
+        "manifests": manifests,
         "stats": {
             "totalWebpCount": total_files,
             "totalBytes": total_bytes,
@@ -464,6 +466,54 @@ def build_pack_manifest(pack_dir: Path) -> Dict[str, Any]:
     out = pack_dir / "manifest.json"
     out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
+
+
+def feather_alpha_edge(img: Image.Image, *, radius: float = 0.85) -> Image.Image:
+    """Gently anti-alias hard binary silhouette edges without repainting interior art."""
+    rgba = img.convert("RGBA")
+    w, h = rgba.size
+    src = rgba.load()
+    alpha_ch = rgba.getchannel("A")
+    blurred = alpha_ch.filter(ImageFilter.GaussianBlur(radius=radius))
+    bpx = blurred.load()
+
+    out = rgba.copy()
+    dst = out.load()
+
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = src[x, y]
+            ba = bpx[x, y]
+            if a >= 250 and ba >= 252:
+                continue
+            if a < 16 and ba < 20:
+                dst[x, y] = (0, 0, 0, 0)
+                continue
+            if a >= 128:
+                # Soften only the outermost stair-stepped boundary pixel; RGB stays untouched.
+                new_a = max(1, min(255, round(0.32 * a + 0.68 * ba)))
+                dst[x, y] = (r, g, b, new_a)
+            elif ba >= 20:
+                # 1px outer AA fringe: inherit average RGB of adjacent solid pixels (zero dark halo).
+                sr = sg = sb = cnt = 0
+                for dy in (-1, 0, 1):
+                    ny = y + dy
+                    if 0 <= ny < h:
+                        for dx in (-1, 0, 1):
+                            nx = x + dx
+                            if 0 <= nx < w:
+                                nr, ng, nb, na = src[nx, ny]
+                                if na >= 128:
+                                    sr += nr
+                                    sg += ng
+                                    sb += nb
+                                    cnt += 1
+                if cnt > 0:
+                    new_a = max(1, min(230, round(ba * 0.75)))
+                    dst[x, y] = (round(sr / cnt), round(sg / cnt), round(sb / cnt), new_a)
+                else:
+                    dst[x, y] = (0, 0, 0, 0)
+    return out
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -502,6 +552,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_man = sub.add_parser("manifest", help="Generate manifest.json for an asset pack directory")
     p_man.add_argument("pack_dir", type=Path)
+
+    p_feather = sub.add_parser("feather-alpha", help="Edge-only alpha anti-aliasing for stair-stepped sprite parts")
+    p_feather.add_argument("files", nargs="+", type=Path)
+    p_feather.add_argument("--radius", type=float, default=0.85)
 
     args = parser.parse_args(argv)
 
@@ -559,6 +613,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "manifest":
         man = build_pack_manifest(args.pack_dir)
         print(json.dumps(man["stats"], indent=2))
+        return 0
+
+    if args.cmd == "feather-alpha":
+        results = []
+        for path in args.files:
+            with Image.open(path) as im:
+                feathered = feather_alpha_edge(im, radius=args.radius)
+            feathered.save(path, format="WEBP", quality=94, method=6)
+            px = feathered.load()
+            w, h = feathered.size
+            partial = opaque = 0
+            for y in range(h):
+                for x in range(w):
+                    a = px[x, y][3]
+                    if 16 <= a <= 239:
+                        partial += 1
+                    elif a >= 240:
+                        opaque += 1
+            results.append({
+                "file": str(path),
+                "size": [w, h],
+                "bytes": path.stat().st_size,
+                "partialPct": round(100.0 * partial / max(1, partial + opaque), 2),
+            })
+        print(json.dumps(results, indent=2))
         return 0
 
     return 1
