@@ -19,11 +19,13 @@
  * orthographic camera maps both pixel-identically, so HUD consumers such as the minimap and every DOM
  * overlay stay exact.
  */
-import type { ObjectId, ProjectId, SeatId } from "@acr/shared-types";
+import type { ObjectId, ProjectId, SeatId, TownTile } from "@acr/shared-types";
 import { NoToneMapping, SRGBColorSpace, Scene, WebGLRenderer } from "three";
 
+import { getEffectiveFloorTileOverride } from "../features/build-mode/campusReadiness";
 import { isCanvasHotkeyAllowed } from "../hooks";
-import { DEFAULT_GUILD_THEME } from "../ui";
+import { translateCurrent } from "../i18n";
+import { DEFAULT_GUILD_THEME, pushToast } from "../ui";
 import { AssetPackLoader, isLoaderDestroyedError, type LoadedAssetPack } from "./AssetPackLoader";
 import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
 import { CameraController, type ScreenPoint } from "./CameraController";
@@ -41,6 +43,7 @@ import {
   validatePlacement,
 } from "./furnitureGeometry";
 import { DEFAULT_HOVER_TIP_DELAY_MS, HoverCardController, clampHoverTipDelayMs } from "./hoverTiming";
+import { collectIdleDecorSpots } from "./idleLife";
 import { InputRouter } from "./InputRouter";
 import {
   DEFAULT_ISO,
@@ -63,6 +66,7 @@ import {
   computeSeatHome,
   indexScene,
   isStationCompatible,
+  seatAnimationState,
   type PodLayout,
   type SceneIndex,
   type SeatHome,
@@ -89,7 +93,9 @@ import {
   type LightingMood,
   type MentionSpotlightTarget,
   type MinimapMarker,
+  type MinimapRug,
   type MinimapState,
+  type MinimapStatusTone,
   type OverlayAnchor,
   type PaperAirplaneFlight,
   type RendererStatus,
@@ -141,7 +147,7 @@ const DEFAULT_DRAG_HANG_UNITS = 1.1;
 const SCREEN_TETHER_HEIGHT = 1.6;
 const CAMERA_NOTIFY_INTERVAL_S = 0.1;
 /** Minimap refresh cadence while something actually changed (event-driven, never polled). */
-const MINIMAP_NOTIFY_INTERVAL_S = 0.25;
+const MINIMAP_NOTIFY_INTERVAL_S = 0.1;
 const HIDDEN_ANCHOR: Readonly<OverlayAnchor> = Object.freeze({ x: 0, y: 0, visible: false, angleRad: 0, maxWidth: 0, tailOffsetX: 0 });
 /**
  * A released Project Carpet hover lingers this long (ms), so the pointer can cross from the carpet onto
@@ -162,6 +168,53 @@ const PROJECT_TAG_CORRIDOR_PAD_PX = 14;
 /** Safe max half-width (`max-w-[14rem]` = 224px) and horizontal gutter for speech bubbles on narrow viewports. */
 const BUBBLE_MAX_HALF_W = 114;
 const BUBBLE_EDGE_GUTTER_PX = 8;
+
+/** Integer Bresenham line cells from `(x0, z0)` to `(x1, z1)` inclusive so fast drags never skip floor tiles. */
+function bresenhamGridLine(x0: number, z0: number, x1: number, z1: number): Array<{ gx: number; gz: number }> {
+  const cells: Array<{ gx: number; gz: number }> = [];
+  let cx = x0;
+  let cz = z0;
+  const dx = Math.abs(x1 - x0);
+  const dz = Math.abs(z1 - z0);
+  const sx = x0 < x1 ? 1 : -1;
+  const sz = z0 < z1 ? 1 : -1;
+  let err = dx - dz;
+  const maxSteps = dx + dz + 1;
+  for (let i = 0; i <= maxSteps; i += 1) {
+    cells.push({ gx: cx, gz: cz });
+    if (cx === x1 && cz === z1) break;
+    const e2 = 2 * err;
+    if (e2 > -dz) {
+      err -= dz;
+      cx += sx;
+    }
+    if (e2 < dx) {
+      err += dx;
+      cz += sz;
+    }
+  }
+  return cells;
+}
+
+/**
+ * Sample integer Bresenham line cells from `lastTile` to `target` (filtering to `walkable`) while
+ * ALWAYS advancing `nextLastTile` to `target` (including void samples!) so dragging across a void
+ * gap never paints an unintended walkable interior chord.
+ */
+export function sampleBrushStrokeSegment(
+  lastTile: { gx: number; gz: number } | null,
+  target: { gx: number; gz: number },
+  walkable: ReadonlySet<string>,
+): { cells: Array<{ gx: number; gz: number }>; nextLastTile: { gx: number; gz: number } } {
+  const raw = lastTile !== null ? bresenhamGridLine(lastTile.gx, lastTile.gz, target.gx, target.gz) : [target];
+  return {
+    cells: raw.filter((cell) => walkable.has(cellKey(cell.gx, cell.gz))),
+    nextLastTile: { gx: target.gx, gz: target.gz },
+  };
+}
+
+/** Max deduplicated tiles accumulated in one atomic floor-brush drag stroke (matches batch cap). */
+const MAX_FLOOR_BRUSH_STROKE_TILES = 256;
 
 export class CampusEngine {
   /** DOM overlay feed (items + per-frame anchors). */
@@ -193,6 +246,11 @@ export class CampusEngine {
   private localDraft: BuildPlacementDraft | null = null;
   private buildPreview: BuildPlacementPreview | null = null;
   private objectDragId: ObjectId | null = null;
+  private tileBrushActive = false;
+  private tileBrushAssetId: string | null = null;
+  private tileBrushLastTile: { gx: number; gz: number } | null = null;
+  private tileBrushCapNotified = false;
+  private readonly tileBrushStroke = new Map<string, TownTile>();
   private lastPointer: Vec2 | null = null;
   private hoverSignature = "";
   private rightInsetPx = 0;
@@ -273,6 +331,14 @@ export class CampusEngine {
     return this.pack?.report ?? null;
   }
 
+  /** Live manual floor-drop coordinates and active pack furniture manifest (for Build Mode presets & imports). */
+  getLayoutContext(): { manualFloorPoints: GridPoint[]; furnitureManifest: FurnitureManifest | null } {
+    return {
+      manualFloorPoints: this.layers?.characters.getManualFloorPoints() ?? [],
+      furnitureManifest: this.pack?.furniture ?? null,
+    };
+  }
+
   // ── lifecycle ─────────────────────────────────────────────────────────────
 
   async mount(host: HTMLElement): Promise<void> {
@@ -320,6 +386,8 @@ export class CampusEngine {
       const onWindowBlur = (): void => {
         this.clearHoverState();
         this.cancelAllDrags();
+        this.lastPointer = null;
+        this.setBuildPreview(null);
       };
       const onWindowDragEnd = (): void => this.clearExternalDropPreview();
       window.addEventListener("blur", onWindowBlur);
@@ -338,6 +406,7 @@ export class CampusEngine {
       this.layers.lighting.setMood(this.mood, true);
       this.layers.tileMap.setLightingMood(this.mood);
       this.layers.tileMap.setBuildMode(this.build.enabled);
+      this.layers.characters.setIdlePausedForBuild(this.build.enabled, this.reduceMotion);
       this.layers.fx.setMentionTarget(this.mention);
       this.applyReduceMotion();
       this.applyScene();
@@ -504,9 +573,17 @@ export class CampusEngine {
 
   setBuildMode(state: BuildModeState): void {
     this.build = state;
-    if (!state.enabled) this.localDraft = null;
-    else this.clearHoverState();
+    if (!state.enabled) {
+      this.localDraft = null;
+      this.cancelTileBrush();
+    } else {
+      this.clearHoverState();
+      if (state.draft?.mode !== "tile" || state.draft.assetId !== this.tileBrushAssetId) {
+        this.cancelTileBrush();
+      }
+    }
     this.layers?.tileMap.setBuildMode(state.enabled);
+    this.layers?.characters.setIdlePausedForBuild(state.enabled, this.reduceMotion);
     this.layers?.furniture.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
     this.refreshBuildPreview();
   }
@@ -636,6 +713,8 @@ export class CampusEngine {
 
   /** Centre an iso world-px point (`gridToWorld` space, e.g. from the HUD minimap). */
   focusWorldPoint(wx: number, wy: number, rightInsetPx: number = this.rightInsetPx): void {
+    if (this.status !== "ready") return;
+    if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(rightInsetPx)) return;
     this.clearHoverState();
     this.camera.focusWorldPoint(wx, wy, rightInsetPx);
   }
@@ -670,11 +749,73 @@ export class CampusEngine {
 
   getMinimapState(): MinimapState {
     const layers = this.layers;
+    const pack = this.pack;
     const markers: MinimapMarker[] = [];
+    const rugs: MinimapRug[] = [];
+    const coveredProjects = new Set<ProjectId>();
+
+    for (const obj of this.index.objects) {
+      if (obj.kind !== "rug_pod") continue;
+      let gx = obj.gx;
+      let gz = obj.gz;
+      let w: number;
+      let h: number;
+      if (pack) {
+        const bounds = rugBounds(obj, pack.furniture);
+        gx = bounds.minGx;
+        gz = bounds.minGz;
+        w = Math.max(1, bounds.maxGx - bounds.minGx);
+        h = Math.max(1, bounds.maxGz - bounds.minGz);
+      } else {
+        const rawW = obj.metadata.w ?? obj.metadata.width;
+        const rawH = obj.metadata.h ?? obj.metadata.height;
+        const spanW = typeof rawW === "number" && Number.isInteger(rawW) && rawW >= 1 && rawW <= 32 ? rawW : 4;
+        const spanH = typeof rawH === "number" && Number.isInteger(rawH) && rawH >= 1 && rawH <= 32 ? rawH : 4;
+        const quarterTurn = normalizeRot(obj.rot) % 2 === 1;
+        w = quarterTurn ? spanH : spanW;
+        h = quarterTurn ? spanW : spanH;
+      }
+      if (obj.projectId) coveredProjects.add(obj.projectId);
+      rugs.push({
+        id: obj.id,
+        gx,
+        gz,
+        w,
+        h,
+        color: (obj.projectId && this.index.podsById.get(obj.projectId)?.accentColor) || "#c99342",
+      });
+    }
+
+    for (const layout of this.podLayouts) {
+      if (coveredProjects.has(layout.projectId)) continue;
+      rugs.push({
+        id: layout.projectId,
+        gx: layout.rug.minGx,
+        gz: layout.rug.minGz,
+        w: Math.max(0.5, layout.rug.maxGx - layout.rug.minGx),
+        h: Math.max(0.5, layout.rug.maxGz - layout.rug.minGz),
+        color: this.index.podsById.get(layout.projectId)?.accentColor ?? "#c99342",
+      });
+    }
+
     for (const seat of this.index.seats) {
       const point = layers?.characters.getSeatGridPoint(seat.seatId);
       if (!point) continue;
       const pod = this.index.podsById.get(seat.projectId);
+      const runtime = this.index.runtimesBySeat.get(seat.seatId);
+      const hasPendingApproval = runtime?.pendingApprovals.some((approval) => approval.state === "pending") ?? false;
+      const animState = seatAnimationState(this.index, seat.seatId);
+      let statusTone: MinimapStatusTone = "idle";
+      let pulsing = false;
+      if (hasPendingApproval || animState === "awaiting_approval") {
+        statusTone = "rose";
+        pulsing = true;
+      } else if (animState === "running_turn") {
+        statusTone = "sky";
+        pulsing = true;
+      } else if (animState === "ready_hot") {
+        statusTone = "mint";
+      }
       markers.push({
         id: seat.seatId,
         kind: "seat",
@@ -682,9 +823,13 @@ export class CampusEngine {
         gz: point.gz,
         color: pod?.accentColor ?? "#c99342",
         selected: this.scene.selection.seatId === seat.seatId,
+        statusTone,
+        pulsing,
       });
     }
+
     for (const obj of this.index.objects) {
+      if (obj.kind === "rug_pod") continue;
       const center = layers?.furniture.getObjectCenter(obj.id);
       if (!center) continue;
       markers.push({
@@ -696,11 +841,13 @@ export class CampusEngine {
         selected: this.scene.selection.objectId === obj.id,
       });
     }
+
     return {
       gridBounds: this.index.bounds,
       viewportCorners: this.camera.viewportGridCorners(),
       zoom: this.camera.currentZoom,
       markers,
+      rugs,
     };
   }
 
@@ -757,12 +904,13 @@ export class CampusEngine {
     return false;
   }
 
-  /** True when a non-HTML5 pointer drag (campus seat, dock pointer, or build object) owns the drag state. */
+  /** True when a non-HTML5 pointer drag (campus seat, dock pointer, build object, or floor brush stroke) owns the drag state. */
   private hasPointerDrag(): boolean {
     return (
       this.dragSource !== null ||
       this.externalDragCleanup !== null ||
       this.objectDragId !== null ||
+      this.tileBrushActive ||
       (this.layers?.characters.isDragging ?? false)
     );
   }
@@ -772,11 +920,12 @@ export class CampusEngine {
     return this.hasPointerDrag() || this.html5DragActive;
   }
 
-  /** Idempotently cancel every active pointer gesture (including armed Build presses), dock drag, and HTML5 preview. */
+  /** Idempotently cancel every active pointer gesture (including armed Build presses & floor brush strokes), dock drag, and HTML5 preview. */
   private cancelAllDrags(): void {
     this.cancelExternalDrag();
     this.clearExternalDropPreview();
     this.input?.cancel();
+    this.resetTileBrushState(true);
     if (this.dragCompat) this.endCharacterDrag();
   }
 
@@ -1092,6 +1241,7 @@ export class CampusEngine {
     this.applyReduceMotion();
 
     tileMap.setTiles(this.index.tiles, this.index.bounds);
+    if (this.tileBrushStroke.size > 0) tileMap.setPreviewTiles(this.tileBrushStroke);
     furnitureLayer.setObjects(this.index.objects, this.podTables);
     tileMap.setPods(this.podLayouts, (id) => furnitureLayer.getObjectCenter(id));
     furnitureLayer.setSelectedObject(this.scene.selection.objectId);
@@ -1131,6 +1281,13 @@ export class CampusEngine {
       if (!home.placement) loungeSlots.set(seat.projectId, slot + 1);
       homes.set(seat.seatId, home);
     }
+    const blockedForIdle = this.furnitureOccupancy(furniture, null);
+    const blockedKeys = new Set(blockedForIdle.keys());
+    layers.characters.setIdleWorld({
+      walkable: this.index.walkable,
+      blocked: blockedKeys,
+      spots: collectIdleDecorSpots(this.index.objects, furniture, this.index.walkable, blockedKeys),
+    });
     layers.characters.sync(this.index, homes, this.walkOnDrop);
     // P2-2: If the snapshot removed the seat currently being dragged, cancel the full gesture cleanly.
     if (this.dragSource?.kind === "campus" && (!this.index.seatsById.has(this.dragSource.seatId) || !layers.characters.isDragging)) {
@@ -1567,6 +1724,7 @@ export class CampusEngine {
       reduceMotion: this.reduceMotion,
       project: this.project,
       viewport: { width: this.camera.viewportWidth, height: this.camera.viewportHeight },
+      sampleLight: (pos, out) => layers.lighting.sampleCharacterLight(pos, out),
     });
     layers.fx.update(dt, {
       reduceMotion: this.reduceMotion,
@@ -1916,6 +2074,7 @@ export class CampusEngine {
       isInteractive: () => this.status === "ready",
       hitTest: (sx, sy) => this.hitTestScreen(sx, sy),
       isBuildPlacing: () => this.status === "ready" && this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
+      isTileBrushing: () => this.status === "ready" && this.build.enabled && this.isTileBrushDraft() && this.objectDragId === null,
       reduceMotion: () => this.reduceMotion,
       onPointerDown: () => this.clearHoverState(),
       onHover: (sx, sy, hit) => this.handleHover(sx, sy, hit),
@@ -1923,6 +2082,9 @@ export class CampusEngine {
       onDragStart: (hit, sx, sy) => this.handleDragStart(hit, sx, sy),
       onDragMove: (sx, sy, vx) => this.handleDragMove(sx, sy, vx),
       onDragEnd: (sx, sy, cancelled) => this.handleDragEnd(sx, sy, cancelled),
+      onTileBrushStart: (sx, sy) => this.handleTileBrushStart(sx, sy),
+      onTileBrushMove: (sx, sy) => this.handleTileBrushMove(sx, sy),
+      onTileBrushEnd: (sx, sy, cancelled) => this.handleTileBrushEnd(sx, sy, cancelled),
       onBuildMove: (sx, sy) => {
         if (this.status !== "ready") return;
         this.lastPointer = { x: sx, y: sy };
@@ -1930,6 +2092,7 @@ export class CampusEngine {
       },
       onBuildCommit: (sx, sy) => {
         if (this.status !== "ready" || !this.isLocalInsideViewport(sx, sy)) return;
+        if (this.isTileBrushDraft()) return;
         this.updateBuildPreview(sx, sy);
         if (this.buildPreview?.valid) this.callbacks.onBuildPlace?.(this.buildPreview);
       },
@@ -1938,6 +2101,9 @@ export class CampusEngine {
 
   private handleHover(sx: number, sy: number, hit: CampusHitResult | null): void {
     this.lastPointer = sx < 0 ? null : { x: sx, y: sy };
+    if (sx < 0 && this.isTileBrushDraft() && !this.tileBrushActive) {
+      this.setBuildPreview(null);
+    }
     const signature = hit ? JSON.stringify(hit) : "";
     const canvas = this.renderer?.domElement;
     if (canvas) {
@@ -1999,6 +2165,7 @@ export class CampusEngine {
     if (this.status !== "ready") return;
     const cb = this.callbacks;
     if (this.build.enabled) {
+      if (this.isTileBrushDraft()) return;
       const pickUp = hit?.kind === "object" ? hit.objectId : hit?.kind === "pod_rug" ? this.carpetObjectAt(hit.projectId, sx, sy) : null;
       if (pickUp) cb.onBuildPickUp?.(pickUp);
       return;
@@ -2048,6 +2215,7 @@ export class CampusEngine {
     const layers = this.layers;
     if (!layers || this.status !== "ready" || this.hasActiveDrag()) return false;
     if (this.build.enabled) {
+      if (this.isTileBrushDraft()) return false;
       if (hit.kind !== "object") return false;
       const obj = this.index.objectsById.get(hit.objectId);
       if (!obj) return false;
@@ -2134,6 +2302,7 @@ export class CampusEngine {
         return;
       }
       if ((event.key === "r" || event.key === "R") && this.build.enabled && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (this.isTileBrushDraft()) return;
         if (this.localDraft) {
           this.localDraft = { ...this.localDraft, rot: nextRot(this.localDraft.rot) };
           this.refreshBuildPreview();
@@ -2292,6 +2461,148 @@ export class CampusEngine {
     return this.localDraft ?? this.build.draft;
   }
 
+  private isTileBrushDraft(): boolean {
+    return this.activeDraft()?.mode === "tile";
+  }
+
+  private resetTileBrushState(hideGhost: boolean): void {
+    const hadStroke = this.tileBrushActive || this.tileBrushStroke.size > 0;
+    this.tileBrushActive = false;
+    this.tileBrushAssetId = null;
+    this.tileBrushLastTile = null;
+    this.tileBrushCapNotified = false;
+    this.tileBrushStroke.clear();
+    if (hadStroke) {
+      this.layers?.tileMap.setPreviewTiles(null);
+    }
+    if (hideGhost) {
+      this.setBuildPreview(null);
+    }
+  }
+
+  private cancelTileBrush(): void {
+    if (this.tileBrushActive) {
+      this.input?.cancel();
+    }
+    this.resetTileBrushState(true);
+  }
+
+  private handleTileBrushStart(sx: number, sy: number): boolean {
+    if (this.status !== "ready" || !this.isTileBrushDraft() || this.hasActiveDrag()) return false;
+    const draft = this.activeDraft();
+    if (!draft) return false;
+    this.tileBrushActive = true;
+    this.tileBrushAssetId = draft.assetId;
+    this.tileBrushLastTile = null;
+    this.tileBrushCapNotified = false;
+    this.tileBrushStroke.clear();
+    this.lastPointer = { x: sx, y: sy };
+    this.accumulateBrushTileAt(sx, sy);
+    return true;
+  }
+
+  private handleTileBrushMove(sx: number, sy: number): void {
+    if (!this.tileBrushActive || this.status !== "ready" || !this.isTileBrushDraft()) return;
+    this.lastPointer = { x: sx, y: sy };
+    this.accumulateBrushTileAt(sx, sy);
+  }
+
+  private handleTileBrushEnd(sx: number, sy: number, cancelled: boolean): void {
+    if (!this.tileBrushActive) return;
+    const stillValid = !cancelled && this.status === "ready" && this.build.enabled && this.isTileBrushDraft();
+    if (stillValid && this.isLocalInsideViewport(sx, sy)) {
+      // Sample the owner's release coordinates (including Bresenham gap cells) before finalizing the stroke.
+      this.accumulateBrushTileAt(sx, sy);
+    }
+    const strokeTiles = [...this.tileBrushStroke.values()];
+    const assetId = this.tileBrushAssetId;
+    this.resetTileBrushState(cancelled || !stillValid);
+    if (cancelled || !stillValid) {
+      this.lastPointer = null;
+      return;
+    }
+    if (strokeTiles.length > 0 && assetId) {
+      const first = strokeTiles[0]!;
+      this.callbacks.onBuildPlace?.({
+        assetId,
+        stationKind: "decor",
+        mode: "tile",
+        gx: first.gx,
+        gz: first.gz,
+        rot: 0,
+        cells: strokeTiles.map((tile) => ({ gx: tile.gx, gz: tile.gz })),
+        valid: true,
+        blockedReason: null,
+        snappedProjectId: null,
+        movingObjectId: null,
+      });
+    }
+    if (this.isLocalInsideViewport(sx, sy)) {
+      this.lastPointer = { x: sx, y: sy };
+      this.updateBuildPreview(sx, sy);
+    } else {
+      this.lastPointer = null;
+      this.setBuildPreview(null);
+    }
+  }
+
+  private accumulateBrushTileAt(sx: number, sy: number): void {
+    if (this.status !== "ready" || !this.isLocalInsideViewport(sx, sy)) return;
+    this.updateBuildPreview(sx, sy);
+    const preview = this.buildPreview;
+    const assetId = this.tileBrushAssetId;
+    if (!preview || preview.mode !== "tile" || !assetId || preview.assetId !== assetId) return;
+
+    const target = { gx: preview.gx, gz: preview.gz };
+    const { cells: lineCells, nextLastTile } = sampleBrushStrokeSegment(
+      this.tileBrushLastTile,
+      target,
+      this.index.walkable,
+    );
+    // Always advance interpolation origin on every in-viewport pointer sample (even over void!)
+    // so dragging across a void gap never bridges an unintended walkable chord.
+    this.tileBrushLastTile = nextLastTile;
+
+    let addedAny = false;
+    let capBlocked = false;
+    for (const cell of lineCells) {
+      const key = cellKey(cell.gx, cell.gz);
+      if (this.tileBrushStroke.has(key)) continue;
+      if (!this.index.walkable.has(key)) continue;
+      const existing = this.index.tiles.find((tile) => tile.gx === cell.gx && tile.gz === cell.gz);
+      if (!existing) continue;
+      const pendingKind = getEffectiveFloorTileOverride(cell.gx, cell.gz);
+      const effectiveKind = pendingKind ?? existing.tileKind;
+      const effectiveVariant = pendingKind !== null ? null : existing.variant;
+      if (effectiveKind === assetId && effectiveVariant === null) continue;
+      if (this.tileBrushStroke.size >= MAX_FLOOR_BRUSH_STROKE_TILES) {
+        capBlocked = true;
+        if (!this.tileBrushCapNotified) {
+          this.tileBrushCapNotified = true;
+          pushToast({
+            tone: "warning",
+            title: translateCurrent("build.layout.importTooLarge"),
+          });
+        }
+        break;
+      }
+      this.tileBrushStroke.set(key, { gx: cell.gx, gz: cell.gz, tileKind: assetId, variant: null });
+      addedAny = true;
+    }
+    if (addedAny) {
+      this.layers?.tileMap.setPreviewTiles(this.tileBrushStroke);
+    }
+    if (capBlocked && preview.valid) {
+      const cappedPreview: BuildPlacementPreview = {
+        ...preview,
+        valid: false,
+        blockedReason: "out_of_bounds",
+      };
+      this.layers?.ghost.show(cappedPreview, null, null);
+      this.setBuildPreview(cappedPreview);
+    }
+  }
+
   private refreshBuildPreview(): void {
     if (this.lastPointer && this.activeDraft()) this.updateBuildPreview(this.lastPointer.x, this.lastPointer.y);
     else this.setBuildPreview(null);
@@ -2307,6 +2618,25 @@ export class CampusEngine {
     }
     const ground = this.camera.screenToGround(sx, sy);
     const tile = { gx: Math.floor(ground.gx), gz: Math.floor(ground.gz) };
+    if (draft.mode === "tile") {
+      const walkable = this.index.walkable.has(cellKey(tile.gx, tile.gz));
+      const preview: BuildPlacementPreview = {
+        assetId: draft.assetId,
+        stationKind: draft.stationKind,
+        mode: "tile",
+        gx: tile.gx,
+        gz: tile.gz,
+        rot: 0,
+        cells: [tile],
+        valid: walkable,
+        blockedReason: walkable ? null : "out_of_bounds",
+        snappedProjectId: null,
+        movingObjectId: null,
+      };
+      layers.ghost.show(preview, null, null);
+      this.setBuildPreview(preview);
+      return;
+    }
     const item = resolveItemSpec(pack.furniture, draft.stationKind, draft.assetId);
     const moving = draft.movingObjectId ? this.index.objectsById.get(draft.movingObjectId) : undefined;
     const draftMetadata: Record<string, unknown> =

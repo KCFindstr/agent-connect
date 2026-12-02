@@ -99,7 +99,7 @@ export interface GuildDataState {
   sessionGen: number;
   /** Daemon epoch confirmed by an authoritative snapshot in the current `sessionGen` (`null` until confirmed). */
   confirmedEpoch: number | null;
-  /** What the active transport supports — every control gates on this, never on click-time errors. */
+  /** What the active transport supports: every control gates on this, never on click-time errors. */
   capabilities: Readonly<TransportCapabilities>;
   connectionState: ConnectionState;
   snapshot: CampusSnapshot | null;
@@ -205,6 +205,10 @@ export interface GuildPodActions {
 
 export interface GuildBuildActions {
   placeOrMoveObject: (preview: BuildPlacementPreview) => Promise<boolean>;
+  /** Paint a single walkable floor tile (`set_tile`, deduplicating no-op paints). */
+  paintFloorTile: (gx: number, gz: number, tileKind: string) => Promise<boolean>;
+  /** Apply an atomic, 1-click undoable batch of build edits (room presets & layout JSON import). */
+  applyBuildBatch: (label: string, edits: readonly BuildEditRequest[]) => Promise<boolean>;
   /**
    * Found a Project Pod and lay its first anchor (Project Carpet or coding desk) at `preview` (undo
    * re-shelves the pod). Pass `draftId` so retries (even after repositioning) reuse the created pod.

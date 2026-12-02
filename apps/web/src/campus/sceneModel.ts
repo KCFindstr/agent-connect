@@ -102,7 +102,9 @@ export function computeTileBounds(
 }
 
 export function indexScene(snapshot: CampusSnapshot | null, furniture?: FurnitureManifest): SceneIndex {
-  const tiles = snapshot && snapshot.tiles.length > 0 ? snapshot.tiles : createDefaultRoomTiles();
+  const rawTiles = snapshot && snapshot.tiles.length > 0 ? snapshot.tiles : createDefaultRoomTiles();
+  // Canonical coordinate sort makes fallback seat-home hashing 100% independent of tile insertion order.
+  const tiles = [...rawTiles].sort((a, b) => a.gz - b.gz || a.gx - b.gx);
   const objects = snapshot?.objects ?? [];
   const seats = (snapshot?.seats ?? []).filter((seat) => seat.lifecycleState !== "retired");
   const seatByObjectId = new Map<ObjectId, SeatId>();

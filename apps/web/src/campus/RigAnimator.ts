@@ -6,11 +6,25 @@
  * Bones (rig units, PoC-identical):
  *   Root(feet) → Pelvis(0, hipY + pelvisY) → Torso(0, torsoPivotY; rot; squash sx/sy)
  *     → Neck socket(neckOffset; un-squashed 1/sx, 1/sy; ±2.5px micro-bob) → backHair + head
+ * Parts may also ride on another part through a `socket` (Claude's book sits in the `armNear` hand and
+ * follows typing, reading and cheering, including the elbow flex; it fades out just before that hand
+ * opens into the `openArmNear` wave and back in as the hand lowers).
+ *
  * Every part is a textured quad on the plane receiving the full composed bone matrix (the y-down 2D
  * affine lifted into a `Matrix4`), drawn with the 2-pass alpha pair (depth cutout + edge blend) and
  * nudged toward the camera by a micro step per manifest `zOrder` layer (whole stack < 0.03 tiles),
  * so the depth buffer keeps the interleaved draw order (e.g. backHair under the legs) without any
  * z-fighting while the character as a whole sorts by its true floor position.
+ *
+ * Parts with a `deform` block own a subdivided mesh bent on the CPU every frame (`RigDeform`): hair
+ * travelling waves, S-curve tails, wing flex, skirt-hem flutter + chest breathing, 2-bone knee folds and
+ * elbow flex. Raycasts, `alphaAt` pixel tests and the AABB all read the deformed vertices.
+ *
+ * Materials grade every part per theme x mood and add a 2D alpha-edge rim light toward the nearest
+ * lamp (`applyLighting`). Eye-patch overlays share the exact same grade but carry zero rim light. Choreography: smooth mood blends (continuous breathing phase), squash-turns,
+ * anticipation + follow-through, seeded idle gestures, approval attention, drag crossfade, lounge
+ * visits, per-character personality, and the blink / expression state machine driving optional
+ * Phase 4 eye-patch overlays (all no-ops until those sprites exist).
  *
  * Object graph: `root` (feet, facing the camera, positioned by the owner) → `lean` (the `1 / cos 30°`
  * vertical stretch that keeps rig px 1:1 on screen) → `px` (rig px → scene units) → `body` /
@@ -18,6 +32,7 @@
  */
 import type { DerivedAnimationState } from "@acr/shared-types";
 import {
+  CircleGeometry,
   Color,
   DoubleSide,
   Group,
@@ -25,7 +40,7 @@ import {
   MeshBasicMaterial,
   PlaneGeometry,
   RingGeometry,
-  CircleGeometry,
+  SRGBColorSpace,
   Sprite,
   SpriteMaterial,
   Vector3,
@@ -34,9 +49,18 @@ import {
 
 import { Affine2D } from "./Affine";
 import type { AssetPackLoader } from "./AssetPackLoader";
-import { CELEBRATION_DURATION_S, FAR_LIMB_TINT, MENTION_HOP_DURATION_S } from "./constants";
+import { CELEBRATION_DURATION_S, MENTION_HOP_DURATION_S } from "./constants";
 import type { WorkStyle } from "./furnitureGeometry";
 import type { CampusPalette } from "./palette";
+import {
+  ExpressionStateMachine,
+  IdleGestureScheduler,
+  SeededRandom,
+  TurnTransition,
+  type EmotionKey,
+  type RigVisitKind,
+} from "./RigChoreography";
+import { createDeformDrive, PartDeformer, resetDeformDrive, type DeformDrive, type DeformedPoint } from "./RigDeform";
 import {
   DEG,
   DragPendulum,
@@ -49,8 +73,29 @@ import {
   expSmooth,
   frac,
 } from "./SpringPhysics";
-import type { RigCharacterSpec, RigKinematics, RigPartSpec, RigView } from "./types";
-import { artMaterial, disposeObject3D, floorMaterial, FLOOR_ORDER, setTransparentSortKey, spriteArtMaterials, TRANSPARENT_BAND } from "./world3d";
+import {
+  createNeutralLightSample,
+  type CharacterLightSample,
+  type RigCharacterSpec,
+  type RigExpressionKey,
+  type RigExpressionOverlaySpec,
+  type RigKinematics,
+  type RigPartSpec,
+  type RigPersonalitySpec,
+  type RigView,
+} from "./types";
+import {
+  artMaterial,
+  characterMaterials,
+  createCharacterShadeUniforms,
+  disposeObject3D,
+  floorMaterial,
+  FLOOR_ORDER,
+  setTransparentSortKey,
+  TRANSPARENT_BAND,
+  type CharacterMaterials,
+  type CharacterShadeUniforms,
+} from "./world3d";
 
 export interface RigStationPose {
   /** Fold legs into the chair pose (stations with a chair layer). */
@@ -73,19 +118,87 @@ export interface RigFrameInput {
   reduceMotion: boolean;
   /** Springs frozen (reduced motion, or sleeping off-screen). */
   freezeSprings: boolean;
+  /** Lounge / decor activity after arriving at an idle stroll target (`null` / absent otherwise). */
+  visit?: RigVisitKind | null;
+}
+
+/** Texture lookups the rig needs (the `AssetPackLoader` subset; tests pass a stub). */
+export type RigTextureSource = Pick<AssetPackLoader, "getTexture" | "utilityTexture" | "isFallback">;
+
+export interface RigAnimatorOptions {
+  /** Seed for clocks, idle gestures and blinks (defaults to the character id). */
+  seed?: string;
+  /** Idle gestures on/off (calibration harness renders without them). */
+  idleGestures?: boolean;
+}
+
+/** Live pose readout for tests and the calibration harness. */
+export interface RigPoseProbe {
+  breathPhase: number;
+  breath: number;
+  swayAmp: number;
+  tailAngle: number;
+  wingAngle: number;
+  leanAngle: number;
+  squash: number;
+  turnScaleX: number;
+  facing: 1 | -1;
+  back: boolean;
+  dragBlend: number;
+  bodyVisible: boolean;
+  bodyOpacity: number;
+  gesture: string | null;
+  expression: Readonly<Record<RigExpressionKey, number>>;
+  expressionTarget: EmotionKey | null;
 }
 
 interface PartView {
   name: string;
+  /** Active spec (an arm variant may swap in). */
   spec: RigPartSpec;
+  /** Base spec from the view. */
+  baseSpec: RigPartSpec;
   /** Pass 1 (depth cutout) carrying the posed matrix. */
   mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
   /** Pass 2 (edge blend) child sharing the quad and the posed matrix. */
   edge: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  materials: CharacterMaterials;
   texture: Texture;
   leftTexture: Texture | null;
+  /** Open-palm raised-arm variant (`armVariants.openArmNear`). */
+  open: { spec: RigPartSpec; texture: Texture } | null;
+  usingOpen: boolean;
   /** Depth (rig px toward the camera) of this part's layer in `zOrder`. */
   z: number;
+  /** Subdivided CPU deformer (null = rigid shared quad). */
+  deformer: PartDeformer | null;
+  drive: DeformDrive;
+  /** Posed affine (rig px, y-down) mapping pivot-relative texture px, written every frame. */
+  posed: Affine2D;
+  /** Pre-scale posed affine (rig px, y-down) for child sockets without dividing by `spec.scale`. */
+  posedPreScale: Affine2D;
+  /** The part's own swing about its pivot this frame (rad). */
+  ownRot: number;
+  /** Socket parent (resolved at build time). */
+  parent: PartView | null;
+  /**
+   * Prop fade (0..1) multiplied into the rig opacity: a socketed prop (Claude's book) fades out before
+   * its parent hand opens into the open-palm variant, since an open, waving palm cannot hold it.
+   */
+  propFade: number;
+  /** Own edge-only switch for parts that fade independently of the rig (socketed props), else `null`. */
+  ownEdgeOnly: { value: number } | null;
+}
+
+interface OverlayView {
+  key: RigExpressionKey;
+  spec: RigExpressionOverlaySpec;
+  mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  edge: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  materials: CharacterMaterials;
+  texture: Texture;
+  leftTexture: Texture | null;
+  opacity: number;
 }
 
 const BREATH_PERIOD: Readonly<Record<DerivedAnimationState, number>> = {
@@ -102,6 +215,9 @@ const SWAY_AMP: Readonly<Record<DerivedAnimationState, number>> = {
   awaiting_approval: 1.25,
 };
 
+const MOOD_KEYS: readonly DerivedAnimationState[] = ["idle_sleeping", "ready_hot", "running_turn", "awaiting_approval"];
+const EMOTION_ORDER: readonly EmotionKey[] = ["sleep", "happy", "alert", "focused"];
+
 /**
  * Scene units between successive `zOrder` layers along the plane normal (resolved by the depth
  * buffer). Ten layers stay under 0.015 tiles, far below the 0.03-tile budget, so whole characters
@@ -110,6 +226,53 @@ const SWAY_AMP: Readonly<Record<DerivedAnimationState, number>> = {
 export const RIG_LAYER_STEP_UNITS = 0.0015;
 /** Landing squash length (s) after a dropped character touches down. */
 const LAND_DURATION_S = 0.55;
+/** Micro-crouch before a celebration jump (s). */
+export const CHEER_ANTICIPATION_S = 0.16;
+/** Bounds on external pointer/locomotion screen velocity & acceleration so extreme finite inputs never poison springs. */
+const MAX_SCREEN_VELOCITY = 4000;
+const MAX_SCREEN_ACCEL = 40_000;
+
+/** Pick-up / put-down crossfade between the rig and the held drag sprite (s). */
+export const DRAG_FADE_S = 0.16;
+/** Elbow flex limit (rad). */
+const ELBOW_LIMIT = 20 * DEG;
+/**
+ * Raised-hand drive (max of approval raise, cheer and stretch weights) above which the near arm swaps
+ * to its open-palm variant. Socketed props fade out over `[OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP]`
+ * so they are fully gone the frame the palm opens, and fade back in as the hand lowers again.
+ */
+export const OPEN_PALM_SWAP = 0.5;
+export const OPEN_PALM_PROP_FADE_START = 0.26;
+/**
+ * Raised near-hand target (deg, canvas sense: positive = clockwise on the y-down page) when the
+ * `openArmNear` art has no calibrated `raiseDeg`. The arm art is a bent forearm pointing forward, so a
+ * forward raise (negative angles, the pre-calibration -145..-158) parked the hand inside the big chibi
+ * head's silhouette, hidden behind it. The near hand instead sweeps back and up, staying in its `zOrder`
+ * slot (in front of the long back hair, behind the head): the open palm rises beside the back of the
+ * head and never crosses the face. Cheer and stretch targets are offsets from the same raise angle.
+ */
+export const RAISE_NEAR_DEG = 126;
+export const CHEER_RAISE_OFFSET_DEG = -3;
+/** The cheering near palm sways 75% of the shared cheer wave (+-9 deg) so it stays above the shoulder. */
+export const CHEER_NEAR_SWAY = 0.75;
+/** Keep the stretching near palm at the calibrated raise angle (0 deg extra) so it stays beside the head. */
+export const STRETCH_RAISE_OFFSET_DEG = 0;
+/** Eye-patch overlays sit inside the face: their feathered patch border must never catch rim light. */
+export const EYE_OVERLAY_RIM_SCALE = 0;
+
+function smoothstep(e0: number, e1: number, x: number): number {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function mix(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function parseHex(hex: string, fallback: number): number {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  return m?.[1] ? Number.parseInt(m[1], 16) : fallback;
+}
 
 export class RigAnimator {
   /** Feet anchor, positioned (and turned to face the camera) in world space by the owner. */
@@ -131,6 +294,10 @@ export class RigAnimator {
   private readonly dragMesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
   private readonly front: PartView[];
   private readonly back: PartView[];
+  /** Parent-before-child evaluation order per view (socketed parts after their parents). */
+  private readonly frontOrder: PartView[];
+  private readonly backOrder: PartView[];
+  private readonly overlays: OverlayView[] = [];
   /** Rig px per `zOrder` layer (`RIG_LAYER_STEP_UNITS` in the `px` group's units). */
   private readonly zStep: number;
   /** Rig px in front of the topmost part for sparkles and Zzz. */
@@ -138,14 +305,25 @@ export class RigAnimator {
     return this.zStep * (Math.max(this.front.length, this.back.length) + 1);
   }
 
-  private facing: 1 | -1 = 1;
-  private isBack = false;
-  private idleClock = Math.random() * 10;
-  private workClock = Math.random() * 10;
+  private readonly personality: RigPersonalitySpec;
+  private readonly rng: SeededRandom;
+  private readonly turn = new TurnTransition(1, false);
+  private requestedFacing: 1 | -1 = 1;
+  private requestedBack = false;
+  private idleClock: number;
+  private workClock: number;
+  private breathPhase = 0;
+  private swayAmp = SWAY_AMP.ready_hot;
+  private hairPhase: number;
+  private tailPhase: number;
+  private clothPhase: number;
   private walkPhase = 0.8;
   private walkWeight = 0;
+  private prevWalkWeight = 0;
   private seatWeight = 0;
   private workWeight = 0;
+  private visitWeight = 0;
+  private visitKind: RigVisitKind | null = null;
   private isWalking = false;
   private finishingStep = false;
   private prevScreenVx = 0;
@@ -157,22 +335,50 @@ export class RigAnimator {
     running_turn: 0,
     awaiting_approval: 0,
   };
+  /** Remaining celebration time including the anticipation crouch. */
   private celebrateT = 0;
+  private prevCheerP = 0;
   private hopT = 0;
   private landT = 0;
   private landImpact = 0;
   private fallStretch = 0;
   private liftPx = 0;
   private sparkleTime = 0;
+  private prevAlertPhase = 0;
+  private prevWing = 0;
+  private wingVel = 0;
+  private dragBlend = 0;
+  private wasDragging = false;
+  private bodyOpacity = 1;
   private readonly hair: SecondOrderSpring;
   private readonly tail: SecondOrderSpring;
   private readonly wing: SecondOrderSpring;
+  /** Impact squash / rebound (hop landings, cheer touchdowns). */
+  private readonly impact = new SecondOrderSpring(4.6, 0.3);
+  /** Forward lean when starting a walk and overshoot when stopping. */
+  private readonly leanSpring = new SecondOrderSpring(2.2, 0.42);
+  /** Drag sprite stretch-and-settle on pick-up. */
+  private readonly dragStretch = new SecondOrderSpring(3.4, 0.28);
   private readonly pendulum = new DragPendulum();
+  private readonly gestures: IdleGestureScheduler;
+  private readonly expressions: ExpressionStateMachine;
+  private readonly gesturesEnabled: boolean;
+  /** Approval raise target (rad): the open-palm art's calibrated `raiseDeg`, else `RAISE_NEAR_DEG`. */
+  private readonly raiseNear: number;
+  private readonly hasTail: boolean;
+  private readonly hasWings: boolean;
+  private readonly shade: CharacterShadeUniforms;
+  /** Shared edge-only switch: `0` while the whole rig crossfades (translucent single pass). */
+  private readonly bodyEdgeOnly = { value: 1 };
+  private readonly farSrgb: { r: number; g: number; b: number };
+  private readonly farAlpha: number;
+  private readonly scratchColor = new Color();
+  private readonly scratchPoint: DeformedPoint = { x: 0, y: 0, angle: 0 };
 
   private readonly mPelvis = new Affine2D();
   private readonly mTorso = new Affine2D();
   private readonly mNeck = new Affine2D();
-  private readonly mPart = new Affine2D();
+  private readonly mOverlay = new Affine2D();
   /** Cached un-mirrored `body`-local AABB (rig px, y-down) across every visible posed part (zero per-frame alloc). */
   private readonly bodyLocalBounds = { minX: 0, minY: 0, maxX: 0, maxY: 0, valid: false };
 
@@ -182,17 +388,42 @@ export class RigAnimator {
   constructor(
     private readonly spec: RigCharacterSpec,
     private readonly kin: RigKinematics,
-    loader: AssetPackLoader,
+    private readonly loader: RigTextureSource,
     private readonly scale: number,
     private readonly palette: CampusPalette,
     private readonly pxPerUnit: number,
+    options: RigAnimatorOptions = {},
   ) {
+    this.personality = spec.personality;
+    const seed = `${spec.id}:${options.seed ?? spec.id}`;
+    this.rng = new SeededRandom(seed);
+    this.idleClock = this.rng.next() * 10;
+    this.workClock = this.rng.next() * 10;
+    this.breathPhase = this.rng.next();
+    this.hairPhase = this.rng.next() * TAU;
+    this.tailPhase = this.rng.next() * TAU;
+    this.clothPhase = this.rng.next() * TAU;
+    this.gestures = new IdleGestureScheduler(`${seed}:gestures`, this.personality);
+    this.expressions = new ExpressionStateMachine(`${seed}:eyes`);
+    this.gesturesEnabled = options.idleGestures ?? true;
+    this.raiseNear = (spec.armVariants.openArmNear?.raiseDeg ?? RAISE_NEAR_DEG) * DEG;
     this.hair = new SecondOrderSpring(kin.springs.hair.freqHz, kin.springs.hair.zeta);
-    this.tail = new SecondOrderSpring(kin.springs.tail.freqHz, kin.springs.tail.zeta);
+    // Heavier tails (GPT's dragon tail) answer with a lower, smoother spring frequency.
+    this.tail = new SecondOrderSpring(kin.springs.tail.freqHz / Math.sqrt(this.personality.tailMass), kin.springs.tail.zeta);
     this.wing = new SecondOrderSpring(kin.springs.wing.freqHz, kin.springs.wing.zeta);
     this.zStep = RIG_LAYER_STEP_UNITS * pxPerUnit;
-    this.front = this.buildView("front", loader);
-    this.back = this.buildView("back", loader);
+    this.shade = createCharacterShadeUniforms();
+    const farHex = parseHex(kin.farLimbTint.hex, 0x261c44);
+    this.farSrgb = { r: ((farHex >> 16) & 0xff) / 255, g: ((farHex >> 8) & 0xff) / 255, b: (farHex & 0xff) / 255 };
+    this.farAlpha = clamp(kin.farLimbTint.alpha, 0, 1);
+    this.front = this.buildView("front");
+    this.back = this.buildView("back");
+    this.frontOrder = this.evaluationOrder(this.front);
+    this.backOrder = this.evaluationOrder(this.back);
+    const allParts = [...this.front, ...this.back];
+    this.hasTail = allParts.some((p) => p.name === "tail");
+    this.hasWings = allParts.some((p) => p.name === "wingNear" || p.name === "wingFar");
+    this.buildOverlays();
 
     const drag = spec.drag;
     // The lifted `drag.webp` pose draws cleanly in the dedicated held-drag band above all world sprites.
@@ -256,6 +487,7 @@ export class RigAnimator {
     const neckY = spec.hipY + spec.torsoPivotY + spec.neckOffset.y;
     const headTop = head ? neckY + head.offset.y - head.pivot.y * head.height * head.scale : neckY - spec.headH;
     this.headTopPx = -headTop * scale;
+    this.applyLighting(createNeutralLightSample());
     this.applyView();
   }
 
@@ -273,25 +505,27 @@ export class RigAnimator {
     return -this.spec.drag.offsetY * this.scale;
   }
 
+  /** Displayed mirror (follows `setFacing` through the squash-turn midpoint). */
   get facingSign(): 1 | -1 {
-    return this.facing;
+    return this.turn.facing;
+  }
+
+  /** Displayed Back-3/4 view (follows `setView` through the squash-turn midpoint). */
+  get isBackView(): boolean {
+    return this.turn.back;
   }
 
   setFacing(facing: 1 | -1): void {
-    if (facing === this.facing) return;
-    this.facing = facing;
-    this.applyView();
+    this.requestedFacing = facing;
   }
 
   setView(isBack: boolean): void {
-    if (isBack === this.isBack) return;
-    this.isBack = isBack;
-    this.bodyLocalBounds.valid = false;
-    this.applyView();
+    this.requestedBack = isBack;
   }
 
   triggerCelebration(): void {
-    this.celebrateT = CELEBRATION_DURATION_S;
+    this.celebrateT = CELEBRATION_DURATION_S + CHEER_ANTICIPATION_S;
+    this.prevCheerP = 0;
     this.sparkleTime = 0;
   }
 
@@ -315,19 +549,123 @@ export class RigAnimator {
     this.fallStretch = 0;
     this.landT = 0;
     this.landImpact = 0;
+    this.impact.reset();
     this.pendulum.reset();
+  }
+
+  /**
+   * Theme x mood grade and lamp rim light for this character (call every frame before `update`;
+   * zero allocation). Far limbs blend the `rigs.json` far-limb tint toward the theme shadow tint.
+   */
+  applyLighting(light: CharacterLightSample): void {
+    const s = this.shade;
+    s.uAmbient.value.set(light.ambientR, light.ambientG, light.ambientB);
+    s.uSaturation.value = light.saturation;
+    s.uShadowTint.value.set(light.shadowR, light.shadowG, light.shadowB);
+    s.uShadowStrength.value = light.shadowStrength;
+    s.uRimColor.value.set(light.rimR, light.rimG, light.rimB);
+    const len = Math.hypot(light.rimDirX, light.rimDirY);
+    if (len > 1e-6) s.uRimDir.value.set(light.rimDirX / len, light.rimDirY / len);
+    const mixT = clamp(light.farTintMix, 0, 1);
+    const alpha = clamp(this.farAlpha * (1 + 0.8 * mixT), 0, 0.6);
+    const r = 1 - alpha + alpha * mix(this.farSrgb.r, light.shadowSrgbR, mixT);
+    const g = 1 - alpha + alpha * mix(this.farSrgb.g, light.shadowSrgbG, mixT);
+    const b = 1 - alpha + alpha * mix(this.farSrgb.b, light.shadowSrgbB, mixT);
+    this.scratchColor.setRGB(r, g, b, SRGBColorSpace);
+    for (const part of this.front) this.tintPart(part);
+    for (const part of this.back) this.tintPart(part);
+  }
+
+  /** Far-limb multiply (display-space `rigs.json` tint under neutral light). */
+  get farLimbColor(): Color {
+    return this.scratchColor;
+  }
+
+  /** Shared grade + rim uniforms (tests / harness). */
+  get shadeUniforms(): CharacterShadeUniforms {
+    return this.shade;
   }
 
   /** Active posed cutout part meshes & their live texture files for ray+alpha hit testing. */
   pickableParts(): Array<{ mesh: Mesh<PlaneGeometry, MeshBasicMaterial>; file: string }> {
-    const list = this.isBack ? this.back : this.front;
+    const list = this.turn.back ? this.back : this.front;
     const out: Array<{ mesh: Mesh<PlaneGeometry, MeshBasicMaterial>; file: string }> = [];
+    if (!this.body.visible) return out;
     for (const part of list) {
       if (!part.mesh.visible) continue;
-      const wantLeft = !this.isBack && this.facing < 0 && part.leftTexture !== null && part.spec.leftFile !== null;
-      out.push({ mesh: part.mesh, file: wantLeft && part.spec.leftFile ? part.spec.leftFile : part.spec.file });
+      out.push({ mesh: part.mesh, file: this.partFile(part) });
     }
     return out;
+  }
+
+  /** Posed affine of a part in the current view (tests / harness; `null` when absent). */
+  partPose(name: string): {
+    posed: Affine2D;
+    spec: RigPartSpec;
+    deformer: PartDeformer | null;
+    mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
+    /** Effective opacity (rig crossfade x prop fade). */
+    opacity: number;
+  } | null {
+    const list = this.turn.back ? this.back : this.front;
+    const part = list.find((p) => p.name === name);
+    return part
+      ? {
+          posed: part.posed,
+          spec: part.spec,
+          deformer: part.usingOpen ? null : part.deformer,
+          mesh: part.mesh,
+          opacity: this.bodyOpacity * part.propFade,
+        }
+      : null;
+  }
+
+  /** Material pair (grade + per-material rim scale) of a part in the current view (tests / harness). */
+  partShading(name: string): CharacterMaterials | null {
+    const list = this.turn.back ? this.back : this.front;
+    return list.find((p) => p.name === name)?.materials ?? null;
+  }
+
+  /** Material pairs of the loaded eye-patch overlays (tests / harness). */
+  overlayShading(): ReadonlyArray<{ key: RigExpressionKey; materials: CharacterMaterials }> {
+    return this.overlays.map((overlay) => ({ key: overlay.key, materials: overlay.materials }));
+  }
+
+  /** Current pose readout (tests / harness). */
+  probe(): RigPoseProbe {
+    return {
+      breathPhase: this.breathPhase,
+      breath: Math.sin(TAU * this.breathPhase),
+      swayAmp: this.swayAmp,
+      tailAngle: this.tail.value,
+      wingAngle: this.prevWing,
+      leanAngle: this.leanSpring.value,
+      squash: this.impact.value,
+      turnScaleX: this.turn.scaleX,
+      facing: this.turn.facing,
+      back: this.turn.back,
+      dragBlend: this.dragBlend,
+      bodyVisible: this.body.visible,
+      bodyOpacity: this.bodyOpacity,
+      gesture: this.gestures.active,
+      expression: this.expressions.weights,
+      expressionTarget: this.expressions.target,
+    };
+  }
+
+  /** Approval raise target of the near hand (deg; per-art `openArmNear.raiseDeg` or the default). */
+  get raiseNearDeg(): number {
+    return this.raiseNear / DEG;
+  }
+
+  /** Calibration harness only: jump the gait cycle to `t` (0..1). */
+  setWalkPhaseForCalibration(t: number): void {
+    if (Number.isFinite(t)) this.walkPhase = frac(t);
+  }
+
+  /** Effective layer depth: a raised open palm in back view lifts above the back hair so the waving hand stays visible. */
+  private partDepthZ(part: PartView, isBack: boolean): number {
+    return isBack && part.usingOpen ? this.back.length * this.zStep : part.z;
   }
 
   /**
@@ -339,111 +677,290 @@ export class RigAnimator {
     const zToDepthSum = Math.SQRT2 / this.pxPerUnit;
     for (let i = 0; i < this.front.length; i += 1) {
       const part = this.front[i]!;
-      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + part.z * zToDepthSum, i);
+      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + this.partDepthZ(part, false) * zToDepthSum, i);
     }
     for (let i = 0; i < this.back.length; i += 1) {
       const part = this.back[i]!;
-      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + part.z * zToDepthSum, i);
+      const backZ = this.partDepthZ(part, true);
+      const backTie = part.usingOpen ? this.back.length : i;
+      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + backZ * zToDepthSum, backTie);
+    }
+    const overlayZ = this.overlayZ();
+    for (let i = 0; i < this.overlays.length; i += 1) {
+      setTransparentSortKey(this.overlays[i]!.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + overlayZ * zToDepthSum, this.front.length + i);
     }
     const fxDepth = baseDepthSum + this.fxZ * zToDepthSum;
     for (const z of this.zzz) setTransparentSortKey(z, TRANSPARENT_BAND.worldSprites, fxDepth, 0);
     for (const sparkle of this.sparkles) setTransparentSortKey(sparkle, TRANSPARENT_BAND.worldSprites, fxDepth, 1);
   }
 
-  update(input: RigFrameInput): void {
-    const { dt, reduceMotion } = input;
+  update(rawInput: RigFrameInput): void {
+    const dt = Number.isFinite(rawInput.dt) && rawInput.dt > 0 ? Math.min(rawInput.dt, 0.25) : 0;
+    const screenVx = Number.isFinite(rawInput.screenVx) ? clamp(rawInput.screenVx, -MAX_SCREEN_VELOCITY, MAX_SCREEN_VELOCITY) : 0;
+    const screenSpeed = Number.isFinite(rawInput.screenSpeed) ? clamp(rawInput.screenSpeed, 0, MAX_SCREEN_VELOCITY) : 0;
+    const input: RigFrameInput =
+      dt === rawInput.dt && screenVx === rawInput.screenVx && screenSpeed === rawInput.screenSpeed
+        ? rawInput
+        : { ...rawInput, dt, screenVx, screenSpeed };
+    const { reduceMotion } = input;
     const motion = reduceMotion ? 0.3 : 1;
-    this.idleClock += dt;
+    const P = this.personality;
+    this.idleClock += dt * P.tempo;
     this.workClock += dt;
     this.celebrateT = Math.max(0, this.celebrateT - dt);
+    const hopWas = this.hopT;
     this.hopT = Math.max(0, this.hopT - dt);
     this.landT = Math.max(0, this.landT - dt);
     this.sparkleTime += dt;
 
-    for (const key of Object.keys(this.moodWeights) as DerivedAnimationState[]) {
-      this.moodWeights[key] = expSmooth(this.moodWeights[key], key === input.mood ? 1 : 0, 4, dt);
+    let weightSum = 0;
+    let period = 0;
+    let sway = 0;
+    for (const key of MOOD_KEYS) {
+      const w = expSmooth(this.moodWeights[key], key === input.mood ? 1 : 0, 4, dt);
+      this.moodWeights[key] = w;
+      weightSum += w;
+      period += w * BREATH_PERIOD[key];
+      sway += w * SWAY_AMP[key];
     }
+    // Continuous breathing phase: the blended period only changes the phase *rate*, so a mood switch
+    // never jumps the breath, and sway amplitude follows the same smooth mood weights.
+    const blendedPeriod = (period / Math.max(1e-6, weightSum)) * (P.breathScale / P.tempo);
+    this.breathPhase = frac(this.breathPhase + dt / Math.max(0.2, blendedPeriod));
+    this.swayAmp = sway / Math.max(1e-6, weightSum);
+    if (!reduceMotion) {
+      this.hairPhase = (this.hairPhase + dt * TAU * 1.35 * P.tempo) % TAU;
+      this.tailPhase = (this.tailPhase + dt * TAU * P.tailWaveHz * P.tempo) % TAU;
+      this.clothPhase = (this.clothPhase + dt * TAU * 1.9 * P.tempo) % TAU;
+    }
+    if (hopWas > 0 && this.hopT === 0 && !reduceMotion) this.kickImpact(0.55 * P.bounce);
 
-    this.body.visible = !input.dragging;
-    this.dragRoot.visible = input.dragging;
-    if (input.dragging) {
-      this.dragRoot.position.set(0, this.dragHangPx, 0);
-      // 2D rotation is clockwise on a y-down screen: negate on the y-up billboard.
-      this.dragPivot.rotation.z = -this.pendulum.step(dt, input.freezeSprings);
-      this.liftPx = 0;
-      this.drawFx(input);
-      return;
+    // Pick-up / put-down crossfade between the posed rig and the held drag sprite.
+    const dragTarget = input.dragging ? 1 : 0;
+    if (input.dragging && !this.wasDragging && !reduceMotion) this.dragStretch.reset(0.16);
+    this.wasDragging = input.dragging;
+    if (reduceMotion) {
+      this.dragBlend = dragTarget;
+    } else if (this.dragBlend !== dragTarget) {
+      const delta = dt / DRAG_FADE_S;
+      this.dragBlend =
+        dragTarget > this.dragBlend
+          ? Math.min(dragTarget, this.dragBlend + delta)
+          : Math.max(dragTarget, this.dragBlend - delta);
     }
-    this.pendulum.reset();
+    if (Math.abs(this.dragBlend - dragTarget) < 1e-4) this.dragBlend = dragTarget;
+    const dragVisible = this.dragBlend > 1e-3;
+    this.body.visible = this.dragBlend < 0.999;
+    this.dragRoot.visible = dragVisible;
+    if (dragVisible) this.poseDrag(input);
+    else this.pendulum.reset();
+
+    // Approval: a standing character turns to glance at the camera.
+    const alertFront = this.moodWeights.awaiting_approval > 0.5 && this.seatWeight < 0.3 && this.walkWeight < 0.3 && !input.dragging;
+    this.turn.request(this.requestedFacing, this.requestedBack && !alertFront);
+    if (this.turn.update(dt, reduceMotion || !this.body.visible)) {
+      this.bodyLocalBounds.valid = false;
+      this.applyView();
+    }
 
     this.advanceGait(input);
-    this.layoutBones(input, motion);
+    if (this.body.visible) {
+      this.layoutBones(input, motion);
+      this.setBodyOpacity(1 - smoothstep(0.3, 1, this.dragBlend));
+    }
+    if (input.dragging) this.liftPx = 0;
+    this.updateExpressions(input);
     this.drawFx(input);
   }
 
   /** Inject pendulum swing while dragged (pointer horizontal velocity, px/s). */
   nudgeDrag(pointerVx: number): void {
-    this.pendulum.impulse(pointerVx);
+    if (Number.isFinite(pointerVx)) this.pendulum.impulse(clamp(pointerVx, -MAX_SCREEN_VELOCITY, MAX_SCREEN_VELOCITY));
   }
 
   destroy(): void {
+    for (const part of [...this.front, ...this.back]) part.deformer?.dispose();
     disposeObject3D(this.root);
     disposeObject3D(this.floorFx);
   }
 
   // ── construction ──────────────────────────────────────────────────────────
 
-  private buildView(view: RigView, loader: AssetPackLoader): PartView[] {
+  private buildView(view: RigView): PartView[] {
     const viewSpec = this.spec[view];
-    return viewSpec.zOrder.flatMap((name, index) => {
-      const spec = viewSpec.parts[name];
-      if (!spec) return [];
-      const texture = loader.getTexture(spec.file);
+    const variants = this.spec.armVariants;
+    const parts = viewSpec.zOrder.flatMap((name, index): PartView[] => {
+      const baseSpec = viewSpec.parts[name];
+      if (!baseSpec) return [];
+      let spec = baseSpec;
+      // Back-view arm art (Phase 4) swaps in only when its texture really loaded.
+      const backVariant = view === "back" ? (name === "armNear" ? variants.backArmNear : name === "armFar" ? variants.backArmFar : undefined) : undefined;
+      if (backVariant && !this.loader.isFallback(backVariant.file)) {
+        spec = { ...baseSpec, file: backVariant.file, width: backVariant.width, height: backVariant.height, pivot: backVariant.pivot, scale: backVariant.scale ?? baseSpec.scale, deform: null };
+      }
+      const texture = this.loader.getTexture(spec.file);
       const leftTexture =
         spec.leftFile && (this.spec.heterochromia.enabled || this.spec.heterochromia.swapHeadKeyWhenFacingLeft)
-          ? loader.getTexture(spec.leftFile)
+          ? this.loader.getTexture(spec.leftFile)
           : null;
-      const color = new Color(spec.farTint ? FAR_LIMB_TINT : 0xffffff).getHex();
-      const materials = spriteArtMaterials(texture, color);
+      const openVariant = name === "armNear" ? variants.openArmNear : undefined;
+      const open =
+        openVariant && !this.loader.isFallback(openVariant.file)
+          ? {
+              spec: { ...baseSpec, file: openVariant.file, width: openVariant.width, height: openVariant.height, pivot: openVariant.pivot, scale: openVariant.scale ?? baseSpec.scale, deform: null },
+              texture: this.loader.getTexture(openVariant.file),
+            }
+          : null;
+      const deformer = spec.deform ? new PartDeformer(spec.deform, spec.width, spec.height) : null;
+      const geometry = deformer ? deformer.geometry : this.geometry;
+      // Socketed props fade on their own (open-palm hand-off), so they own their edge-only switch.
+      const ownEdgeOnly = baseSpec.parentPart ? { value: 1 } : null;
+      const materials = characterMaterials(texture, 0xffffff, this.shade, ownEdgeOnly ?? this.bodyEdgeOnly);
+      const mesh = new Mesh(geometry, materials.cutout);
+      mesh.matrixAutoUpdate = false;
+      mesh.visible = false;
+      // Pass 2 rides on the posed part (identity local transform, same quad / deformed mesh).
+      const edge = new Mesh(geometry, materials.edge);
+      edge.raycast = () => undefined;
+      mesh.add(edge);
+      this.body.add(mesh);
+      return [
+        {
+          name,
+          spec,
+          baseSpec: spec,
+          mesh,
+          edge,
+          materials,
+          texture,
+          leftTexture,
+          open,
+          usingOpen: false,
+          z: index * this.zStep,
+          deformer,
+          drive: createDeformDrive(),
+          posed: new Affine2D(),
+          posedPreScale: new Affine2D(),
+          ownRot: 0,
+          parent: null,
+          propFade: 1,
+          ownEdgeOnly,
+        },
+      ];
+    });
+    for (const part of parts) {
+      const parentName = part.spec.parentPart;
+      part.parent = parentName ? (parts.find((p) => p.name === parentName) ?? null) : null;
+    }
+    return parts;
+  }
+
+  /** Parents before children (the parser already rejected cycles and unknown parents). */
+  private evaluationOrder(parts: readonly PartView[]): PartView[] {
+    const out: PartView[] = [];
+    const placed = new Set<PartView>();
+    const visit = (part: PartView): void => {
+      if (placed.has(part)) return;
+      if (part.parent) visit(part.parent);
+      placed.add(part);
+      out.push(part);
+    };
+    for (const part of parts) visit(part);
+    return out;
+  }
+
+  private buildOverlays(): void {
+    const head = this.front.find((p) => p.name === "head");
+    if (!head) return;
+    const keys: readonly RigExpressionKey[] = ["blink", "sleep", "happy", "alert", "focused"];
+    for (const key of keys) {
+      const spec = this.spec.expressions[key];
+      // Absent or not-yet-generated eye patches are clean no-ops (no fallback textures over the face).
+      if (!spec || this.loader.isFallback(spec.src)) continue;
+      const texture = this.loader.getTexture(spec.src);
+      const leftTexture = spec.leftSrc && !this.loader.isFallback(spec.leftSrc) ? this.loader.getTexture(spec.leftSrc) : null;
+      // Same rig-wide grade as the head (shared `shade`), but zero rim: the patch border lies inside the
+      // face, so an alpha-edge rim there would trace a glowing rectangle around the eyes.
+      const materials = characterMaterials(texture, 0xffffff, this.shade, { value: 1 }, { rimScale: EYE_OVERLAY_RIM_SCALE });
       const mesh = new Mesh(this.geometry, materials.cutout);
       mesh.matrixAutoUpdate = false;
       mesh.visible = false;
-      // Pass 2 rides on the posed part (identity local transform, same quad).
+      mesh.raycast = () => undefined;
       const edge = new Mesh(this.geometry, materials.edge);
       edge.raycast = () => undefined;
       mesh.add(edge);
       this.body.add(mesh);
-      return [{ name, spec, mesh, edge, texture, leftTexture, z: index * this.zStep }];
-    });
+      this.overlays.push({ key, spec, mesh, edge, materials, texture, leftTexture, opacity: 0 });
+    }
+  }
+
+  private overlayZ(): number {
+    const head = this.front.find((p) => p.name === "head");
+    return (head?.z ?? 0) + this.zStep * 0.5;
+  }
+
+  private tintPart(part: PartView): void {
+    const color = part.spec.farTint ? this.scratchColor : null;
+    if (color) {
+      part.materials.cutout.color.copy(color);
+      part.materials.edge.color.copy(color);
+    }
+  }
+
+  private partFile(part: PartView): string {
+    if (part.usingOpen && part.open) return part.open.spec.file;
+    const wantLeft = !this.turn.back && this.turn.facing < 0 && part.leftTexture !== null && part.spec.leftFile !== null;
+    return wantLeft && part.spec.leftFile ? part.spec.leftFile : part.spec.file;
+  }
+
+  private setPartTexture(part: PartView, texture: Texture): void {
+    if (part.materials.cutout.map === texture) return;
+    part.materials.cutout.map = texture;
+    part.materials.cutout.needsUpdate = true;
+    part.materials.edge.map = texture;
+    part.materials.edge.needsUpdate = true;
   }
 
   private applyView(): void {
-    this.body.scale.x = this.facing * this.scale;
+    const isBack = this.turn.back;
     for (const part of this.front) {
-      part.mesh.visible = !this.isBack;
+      part.mesh.visible = !isBack;
       // Gemini heterochromia: the left-facing head art keeps rose-pink/golden irises anatomically
       // correct after the horizontal mirror.
-      const wantLeft = this.facing < 0 && part.leftTexture !== null;
-      const texture = wantLeft && part.leftTexture ? part.leftTexture : part.texture;
-      if (part.mesh.material.map !== texture) {
-        part.mesh.material.map = texture;
-        part.mesh.material.needsUpdate = true;
-        part.edge.material.map = texture;
-        part.edge.material.needsUpdate = true;
-      }
+      const wantLeft = this.turn.facing < 0 && part.leftTexture !== null;
+      if (!part.usingOpen) this.setPartTexture(part, wantLeft && part.leftTexture ? part.leftTexture : part.texture);
     }
-    for (const part of this.back) part.mesh.visible = this.isBack;
+    for (const part of this.back) part.mesh.visible = isBack;
+  }
+
+  /** Whole-rig opacity for the drag crossfade: below 1 the rig drops its depth cutout (translucent). */
+  private setBodyOpacity(opacity: number): void {
+    if (Math.abs(opacity - this.bodyOpacity) < 1e-4) return;
+    this.bodyOpacity = opacity;
+    this.bodyEdgeOnly.value = opacity < 0.999 ? 0 : 1;
+    for (const part of this.front) this.syncPartOpacity(part);
+    for (const part of this.back) this.syncPartOpacity(part);
+  }
+
+  /** Push rig opacity x prop fade into one part's 2-pass pair (translucent below 1: no depth cutout). */
+  private syncPartOpacity(part: PartView): void {
+    const opacity = this.bodyOpacity * part.propFade;
+    const translucent = opacity < 0.999;
+    part.materials.cutout.visible = !translucent;
+    part.materials.edge.opacity = opacity;
+    if (part.ownEdgeOnly) part.ownEdgeOnly.value = translucent ? 0 : 1;
   }
 
   // ── gait ──────────────────────────────────────────────────────────────────
 
   private advanceGait(input: RigFrameInput): void {
     const { dt } = input;
-    if (input.moving && !this.isWalking) {
+    const moving = input.moving && !input.dragging;
+    if (moving && !this.isWalking) {
       this.isWalking = true;
       this.finishingStep = false;
       if (this.walkWeight < 0.15) this.walkPhase = 0.8;
-    } else if (!input.moving && this.isWalking) {
+    } else if (!moving && this.isWalking) {
       this.finishingStep = true;
     }
 
@@ -466,16 +983,22 @@ export class RigAnimator {
       this.workStyle = input.station.workStyle;
       this.seatedPose = input.station.seatedPose;
     }
+    this.prevWalkWeight = this.walkWeight;
     this.walkWeight += ((this.isWalking ? 1 : 0) - this.walkWeight) * blend;
     this.seatWeight += ((atStation && this.seatedPose ? 1 : 0) - this.seatWeight) * blend;
     const working = atStation && input.mood === "running_turn";
     this.workWeight += ((working ? 1 : 0) - this.workWeight) * blend;
+    const visiting = !this.isWalking && !input.dragging && input.station === null && (input.visit ?? null) !== null;
+    if (visiting && input.visit) this.visitKind = input.visit;
+    this.visitWeight = expSmooth(this.visitWeight, visiting ? 1 : 0, 3.5, dt);
+    if (this.visitWeight < 0.005 && !visiting) this.visitKind = null;
 
     // 120 Hz secondary springs (hair / tail / wing), PoC targets.
-    const ax = (input.screenVx - this.prevScreenVx) / Math.max(1e-3, dt);
+    const ax = clamp((input.screenVx - this.prevScreenVx) / Math.max(1e-3, dt), -MAX_SCREEN_ACCEL, MAX_SCREEN_ACCEL);
     this.prevScreenVx = input.screenVx;
-    const localVx = (input.screenVx * this.facing) / this.spec.headH;
-    const localAx = (ax * this.facing) / this.spec.headH;
+    const facing = this.turn.facing;
+    const localVx = (input.screenVx * facing) / this.spec.headH;
+    const localAx = (ax * facing) / this.spec.headH;
     const { pyCurve } = this.kin.walkCurves;
     const sNow = frac(2 * this.walkPhase);
     const pyAcc = (evalCurve(sNow, pyCurve) - evalCurve(sNow - 0.04, pyCurve)) * 16 * this.walkWeight;
@@ -483,12 +1006,39 @@ export class RigAnimator {
     this.hair.step(dt, 0.06 * localVx + 0.004 * localAx + 0.035 * pyAcc, frozen);
     this.tail.step(dt, 0.05 * localVx + 0.004 * localAx + 0.03 * pyAcc, frozen);
     this.wing.step(dt, 0.035 * localVx + 0.003 * localAx + 0.045 * pyAcc, frozen);
+    // Lean into a starting walk, pitch forward and settle (spring overshoot) when stopping.
+    const dWalk = Math.abs(this.walkWeight - this.prevWalkWeight) / Math.max(1e-3, dt);
+    this.leanSpring.step(dt, 7 * DEG * clamp(dWalk * 0.2, 0, 1), frozen);
+    this.impact.step(dt, 0, frozen);
+    this.dragStretch.step(dt, 0, frozen);
+
+    const idle =
+      this.walkWeight < 0.05 &&
+      this.workWeight < 0.05 &&
+      !input.dragging &&
+      this.celebrateT === 0 &&
+      this.moodWeights.awaiting_approval < 0.3 &&
+      this.visitWeight < 0.3 &&
+      this.hopT === 0 &&
+      this.landT === 0;
+    const sleeping = this.moodWeights.idle_sleeping > 0.6 && this.walkWeight < 0.1 && !input.dragging;
+    if (this.gesturesEnabled) {
+      const before = this.gestures.active;
+      this.gestures.update(dt, { idle, sleeping, hasTail: this.hasTail, hasWings: this.hasWings, reduceMotion: input.reduceMotion });
+      // A tail flick starts with a real kick through the tail spring.
+      if (this.gestures.active === "tailFlick" && before !== "tailFlick" && !frozen) this.tail.velocity += 3.2 * this.gestures.side;
+    }
+  }
+
+  private kickImpact(amount: number): void {
+    this.impact.velocity += 2.4 * amount;
   }
 
   // ── pose ──────────────────────────────────────────────────────────────────
 
   private layoutBones(input: RigFrameInput, motion: number): void {
     const spec = this.spec;
+    const P = this.personality;
     const { pyCurve, squashCurve, legCurveDeg } = this.kin.walkCurves;
     const mw = this.moodWeights;
     const walkW = this.walkWeight;
@@ -502,108 +1052,230 @@ export class RigAnimator {
     const ic = this.idleClock;
     const wc = this.workClock;
     const Hpx = spec.headH;
+    const still = 1 - walkW;
+    const g = this.gestures;
+    const glanceE = g.weight("glance");
+    const stretchE = g.weight("stretch");
+    const shiftE = g.weight("weightShift") * (1 - seatW);
+    const flickE = g.weight("tailFlick");
+    const yawnE = g.weight("yawn");
+    const wingStretchE = g.weight("wingStretch");
+    const nodP = g.active === "nod" ? g.progress : -1;
+    const side = g.side;
+    const visitW = this.visitWeight;
+    const visit = this.visitKind;
+    const sipW = visit === "sip" ? visitW : 0;
+    const loungeW = visit === "lounge" ? visitW : 0;
+    const playW = visit === "play" ? visitW : 0;
+    const admireW = visit === "admire" ? visitW : 0;
 
-    const period = BREATH_PERIOD[input.mood];
-    const breathAmp = (1 + 0.2 * readyW + 0.25 * sleepW) * motion;
-    const idleBreath = Math.sin((TAU * ic) / period);
+    // Celebration: anticipation crouch, then hops with squash + rebound on every touchdown.
+    const cheerTotal = CELEBRATION_DURATION_S + CHEER_ANTICIPATION_S;
+    const cheerElapsed = this.celebrateT > 0 ? cheerTotal - this.celebrateT : -1;
+    const crouchW =
+      cheerElapsed < 0
+        ? 0
+        : cheerElapsed < CHEER_ANTICIPATION_S
+          ? Math.sin((Math.PI / 2) * (cheerElapsed / CHEER_ANTICIPATION_S))
+          : Math.max(0, 1 - (cheerElapsed - CHEER_ANTICIPATION_S) / 0.07);
+    const cheerRemain = cheerElapsed < CHEER_ANTICIPATION_S ? 0 : this.celebrateT;
+    const celebrateW = cheerRemain > 0 ? clamp(cheerRemain / 0.25, 0, 1) * clamp((CELEBRATION_DURATION_S - cheerRemain) / 0.2, 0, 1) : 0;
+    const cheerP = cheerRemain > 0 ? 1 - cheerRemain / CELEBRATION_DURATION_S : 0;
+
+    // Breathing on the continuous phase (no pop across mood switches).
+    const breathAmp = (1 + 0.2 * readyW + 0.25 * sleepW + 0.15 * loungeW) * motion;
+    const idleBreath = Math.sin(TAU * this.breathPhase);
     const pyWalk = evalCurve(s, pyCurve) * Hpx * walkW;
-    const pelvisY = pyWalk + idleBreath * 1.3 * breathAmp * (1 - walkW) + 2.5 * sleepW;
-    const bodySy = 1 + (evalCurve(s, squashCurve) - 1) * walkW + 0.011 * breathAmp * idleBreath * (1 - walkW);
+    const pelvisY = pyWalk + idleBreath * 1.3 * breathAmp * still + 2.5 * sleepW - 1.5 * stretchE + 3 * crouchW;
+    const pelvisX = 2.8 * side * shiftE;
+    const bodySy =
+      1 + (evalCurve(s, squashCurve) - 1) * walkW + 0.011 * breathAmp * idleBreath * still + 0.026 * stretchE + 0.014 * yawnE - 0.03 * crouchW;
     const bodySx = 1 / Math.sqrt(bodySy);
-    const pelvisRot = 2 * DEG * Math.sin(TAU * t) * walkW;
-    const celebrateW = this.celebrateT > 0 ? clamp(this.celebrateT / 0.25, 0, 1) * clamp((CELEBRATION_DURATION_S - this.celebrateT) / 0.2, 0, 1) : 0;
+    const pelvisRot = 2 * DEG * Math.sin(TAU * t) * walkW + 2.4 * DEG * side * shiftE;
+    const posture = P.postureDeg * DEG * still * (1 - sleepW) * (1 - seatW * 0.5);
     const torsoRot =
       (5.5 + 1.4 * Math.sin(TAU * (s - 0.1))) * DEG * walkW +
       2 * DEG * Math.sin(wc * 4) * workW * motion +
-      6 * DEG * sleepW * (1 - walkW) -
-      3 * DEG * celebrateW;
+      6 * DEG * sleepW * still -
+      3 * DEG * celebrateW +
+      posture +
+      this.leanSpring.value -
+      4 * DEG * stretchE -
+      2 * DEG * side * shiftE -
+      3 * DEG * yawnE -
+      1.2 * DEG * side * glanceE -
+      2 * DEG * alertW * still -
+      5 * DEG * loungeW +
+      2 * DEG * admireW +
+      5 * DEG * crouchW;
 
     const nearLeg = evalLeg(t, spec.legLen, pyWalk, walkW, legCurveDeg);
     const farLeg = evalLeg(t + 0.5, spec.legLen, pyWalk, walkW, legCurveDeg);
-    const seated = this.isBack ? this.kin.seatedAdjustments.back : this.kin.seatedAdjustments.front;
+    const swingNear = frac(t) > 0.6 ? Math.sin((Math.PI * (frac(t) - 0.6)) / 0.4) : 0;
+    const swingFar = frac(t + 0.5) > 0.6 ? Math.sin((Math.PI * (frac(t + 0.5) - 0.6)) / 0.4) : 0;
+    const seated = this.turn.back ? this.kin.seatedAdjustments.back : this.kin.seatedAdjustments.front;
     const sitRot = seated.legRotDeg * DEG * seatW;
     const sitSy = 1 - (1 - seated.legScaleY) * seatW;
     const sitShift = seated.legShiftX * seatW;
+    const kneeSeat = seated.kneeFoldDeg * DEG * seatW;
+    const kneeCrouch = (14 * crouchW + 10 * clamp(this.impact.value * 4, 0, 1)) * DEG;
 
-    const idleArm = 1.6 * DEG * Math.sin(TAU * (ic / 2.6 - 0.1)) * (1 - walkW - workW * 0.8) * motion;
+    // Arms + elbows.
+    const idleArm = 1.6 * DEG * Math.sin(TAU * (ic / 2.6 - 0.1)) * clamp(1 - walkW - workW * 0.8, 0, 1) * motion;
     let nearArmRot = evalArm(t, 1, walkW).rot + idleArm;
     let farArmRot = evalArm(t + 0.5, 0.82, walkW).rot - idleArm;
+    let nearElbow = 0;
+    let farElbow = 0;
     if (workW > 0.01) {
       const osc = motion;
+      const rate = P.typingRate;
       switch (this.workStyle) {
         case "sketching":
-          nearArmRot += (-50 * DEG + Math.sin(wc * 6.5) * 22 * DEG * osc) * workW;
+          nearArmRot += (-50 * DEG + Math.sin(wc * 6.5 * rate) * 22 * DEG * osc) * workW;
           farArmRot += -15 * DEG * workW;
+          nearElbow += (-12 * DEG + Math.sin(wc * 6.5 * rate + 0.8) * 6 * DEG * osc) * workW;
           break;
         case "reading": {
-          const flipPhase = frac(wc / 3.2);
+          const flipPhase = frac(wc / P.pageTurnS);
           const flip = flipPhase > 0.85 ? Math.sin(((flipPhase - 0.85) / 0.15) * Math.PI) * 25 * DEG * osc : 0;
           nearArmRot += (-58 * DEG + Math.sin(wc * 0.8) * 4 * DEG * osc - flip) * workW;
           farArmRot += -48 * DEG * workW;
+          nearElbow += (-18 * DEG + flip * 0.4) * workW;
+          farElbow += -14 * DEG * workW;
           break;
         }
         case "writing":
-          nearArmRot += (-100 * DEG + Math.sin(wc * 3) * 14 * DEG * osc) * workW;
+          nearArmRot += (-100 * DEG + Math.sin(wc * 3 * rate) * 14 * DEG * osc) * workW;
           farArmRot += -10 * DEG * workW;
+          nearElbow += (-14 * DEG + Math.sin(wc * 3 * rate + 1.2) * 6 * DEG * osc) * workW;
           break;
         case "typing":
-          nearArmRot += (-34 * DEG + Math.sin(wc * 16) * 13 * DEG * osc) * workW;
-          farArmRot += (-34 * DEG - Math.sin(wc * 16) * 13 * DEG * osc) * workW;
+          nearArmRot += (-34 * DEG + Math.sin(wc * 16 * rate) * 13 * DEG * osc) * workW;
+          farArmRot += (-34 * DEG - Math.sin(wc * 16 * rate) * 13 * DEG * osc) * workW;
+          nearElbow += (-10 * DEG + Math.sin(wc * 16 * rate + 0.9) * 8 * DEG * osc) * workW;
+          farElbow += (-10 * DEG - Math.sin(wc * 16 * rate + 0.9) * 8 * DEG * osc) * workW;
           break;
         case "none":
           break;
       }
     }
+    // Lounge / decor visits.
+    if (visitW > 0.001) {
+      const sipCycle = frac(ic / 5.2);
+      const sipRaise = smoothstep(0.08, 0.22, sipCycle) * (1 - smoothstep(0.52, 0.68, sipCycle));
+      nearArmRot = mix(nearArmRot, -112 * DEG * sipRaise - 18 * DEG, sipW);
+      farArmRot = mix(farArmRot, -22 * DEG, sipW);
+      nearElbow += -20 * DEG * sipRaise * sipW;
+      nearArmRot = mix(nearArmRot, 12 * DEG + Math.sin(ic * 0.7) * 2 * DEG * motion, admireW);
+      farArmRot = mix(farArmRot, 10 * DEG, admireW);
+      nearArmRot = mix(nearArmRot, -38 * DEG + Math.sin(wc * 14 * P.typingRate) * 10 * DEG * motion, playW);
+      farArmRot = mix(farArmRot, -36 * DEG - Math.sin(wc * 14 * P.typingRate + 1) * 10 * DEG * motion, playW);
+      nearElbow += -12 * DEG * playW;
+      farElbow += -12 * DEG * playW;
+      nearArmRot = mix(nearArmRot, 6 * DEG, loungeW);
+      farArmRot = mix(farArmRot, 4 * DEG, loungeW);
+    }
+    // Idle gestures (the stretching near hand opens and reaches back and up, see `RAISE_NEAR_DEG`).
+    nearArmRot = mix(nearArmRot, this.raiseNear + STRETCH_RAISE_OFFSET_DEG * DEG, stretchE * 0.92);
+    farArmRot = mix(farArmRot, -150 * DEG, stretchE * 0.92);
+    nearArmRot = mix(nearArmRot, -122 * DEG, yawnE * 0.9);
+    nearElbow += -20 * DEG * yawnE;
+    // Approval: raised attention hand with a small wave (standing or seated).
+    const raiseW = alertW * (1 - workW) * clamp(1 - walkW * 0.8, 0, 1) * (1 - celebrateW) * (1 - stretchE);
+    if (raiseW > 0.001) {
+      nearArmRot = mix(nearArmRot, this.raiseNear + Math.sin(ic * 5.5) * 7 * DEG * motion, raiseW);
+      nearElbow += (-14 * DEG + Math.sin(ic * 5.5 + 0.6) * 5 * DEG * motion) * raiseW;
+    }
+    if (crouchW > 0) {
+      nearArmRot = mix(nearArmRot, 16 * DEG, crouchW * 0.7);
+      farArmRot = mix(farArmRot, 14 * DEG, crouchW * 0.7);
+    }
     if (celebrateW > 0) {
       const wave = Math.sin(this.sparkleTime * 9) * 12 * DEG * motion;
-      nearArmRot = nearArmRot * (1 - celebrateW) + (-145 * DEG + wave) * celebrateW;
+      nearArmRot = nearArmRot * (1 - celebrateW) + (this.raiseNear + CHEER_RAISE_OFFSET_DEG * DEG + wave * CHEER_NEAR_SWAY) * celebrateW;
       farArmRot = farArmRot * (1 - celebrateW) + (-135 * DEG - wave) * celebrateW;
+      nearElbow = mix(nearElbow, -16 * DEG + wave * 0.5, celebrateW);
+      farElbow = mix(farElbow, -16 * DEG - wave * 0.5, celebrateW);
     }
+    nearElbow = clamp(nearElbow, -ELBOW_LIMIT, ELBOW_LIMIT);
+    farElbow = clamp(farElbow, -ELBOW_LIMIT, ELBOW_LIMIT);
 
+    // Head.
+    const nodCurve = nodP < 0 ? 0 : nodP < 0.78 ? smoothstep(0, 0.78, nodP) : 1 - smoothstep(0.78, 0.9, nodP);
     const headRot =
       (-3.5 - 0.8 * Math.sin(TAU * (s - 0.15)) - 0.9 * Math.sin(TAU * (t - 0.05))) * DEG * walkW +
-      1.4 * DEG * Math.sin((TAU * ic) / 3.4) * (1 - walkW) * motion +
+      1.4 * DEG * Math.sin((TAU * ic) / 3.4) * still * motion +
+      P.headTiltDeg * DEG * Math.sin(ic * 0.45 + 0.7) * still * (1 - sleepW) * motion +
       3 * DEG * Math.sin(wc * 2.5) * workW * motion +
       (8 + 3 * Math.sin(ic * 1.1) * motion) * DEG * sleepW +
-      (-2.5 + 2 * Math.sin(ic * 0.9) * motion) * DEG * readyW * (1 - walkW) +
+      11 * DEG * nodCurve +
+      (-2.5 + 2 * Math.sin(ic * 0.9) * motion) * DEG * readyW * still +
       (this.workStyle === "reading" ? 5 * DEG * workW : 0) -
-      4 * DEG * alertW;
+      4 * DEG * alertW -
+      2.5 * DEG * Math.sin(ic * 2.2) * alertW * motion -
+      6 * DEG * side * glanceE -
+      6 * DEG * stretchE -
+      9 * DEG * yawnE +
+      (-6 + 3 * Math.sin(ic * 0.6) * motion) * DEG * admireW -
+      4 * DEG * sipW * smoothstep(0.15, 0.3, frac(ic / 5.2)) +
+      4 * DEG * loungeW;
     const headMicroBob = clamp(0.35 * (evalCurve(s - 0.06, pyCurve) - evalCurve(s, pyCurve)) * Hpx * walkW, -2.5, 2.5);
 
-    const sway = SWAY_AMP[input.mood] * motion;
+    // Secondary motion: rigid share + deformer drives.
+    const sway = this.swayAmp * motion;
     const hairSway = this.hair.value;
-    const tailWag = this.tail.value + 7 * DEG * Math.sin(TAU * (t + 0.3)) * walkW + 5 * DEG * sway * Math.sin(ic * 2.2) * (1 - walkW);
+    const tailWave = P.tailWaveDeg * DEG * (0.45 + 0.55 * sway / 1.6) * (1 + 0.6 * walkW) * motion;
+    const tailWag =
+      this.tail.value * 0.65 +
+      5 * DEG * Math.sin(TAU * (t + 0.3)) * walkW +
+      3 * DEG * sway * Math.sin(ic * 2.2) * still +
+      12 * DEG * Math.sin(TAU * g.progress * 2) * flickE * side;
     const wingFlap =
-      this.wing.value + 9 * DEG * Math.sin(TAU * (s - 0.2)) * walkW + 4 * DEG * sway * Math.sin(ic * 2.5) * (1 - walkW) + 14 * DEG * celebrateW * Math.sin(this.sparkleTime * 12);
+      this.wing.value +
+      9 * DEG * Math.sin(TAU * (s - 0.2)) * walkW +
+      4 * DEG * sway * Math.sin(ic * 2.5) * still +
+      14 * DEG * celebrateW * Math.sin(this.sparkleTime * 12) +
+      24 * DEG * wingStretchE;
+    this.wingVel = (wingFlap - this.prevWing) / Math.max(1e-3, input.dt);
+    this.prevWing = wingFlap;
+    const hemSway = clamp(-hairSway * 16, -10, 10) + 1.6 * Math.sin(TAU * t) * walkW;
+    const hemFlutter = (0.9 * sway * still + 2.4 * walkW + 1.6 * celebrateW + 1.2 * crouchW) * motion;
 
     // Jumps / hops lift the whole body (world px).
     let lift = 0;
     if (!input.reduceMotion) {
-      if (this.celebrateT > 0) {
-        const p = 1 - this.celebrateT / CELEBRATION_DURATION_S;
-        lift += Math.abs(Math.sin(TAU * p)) * 26 * (1 - 0.35 * p);
+      if (cheerRemain > 0) {
+        lift += Math.abs(Math.sin(TAU * cheerP)) * 26 * (1 - 0.35 * cheerP) * P.bounce;
+        // Squash + rebound on each touchdown (mid-cycle and the final landing).
+        if ((this.prevCheerP < 0.5 && cheerP >= 0.5) || (this.prevCheerP < 0.995 && cheerP >= 0.995)) this.kickImpact(0.8 * P.bounce);
       }
-      if (this.hopT > 0) lift += Math.sin(Math.PI * (1 - this.hopT / MENTION_HOP_DURATION_S)) * 14;
+      if (this.hopT > 0) lift += Math.sin(Math.PI * (1 - this.hopT / MENTION_HOP_DURATION_S)) * 14 * P.bounce;
       if (alertW > 0.05 && walkW < 0.5) {
         const phase = frac(ic / 1.4);
-        lift += (phase < 0.3 ? Math.sin((phase / 0.3) * Math.PI) * 6 : 0) * alertW;
+        lift += (phase < 0.3 ? Math.sin((phase / 0.3) * Math.PI) * 6 : 0) * alertW * P.bounce;
+        if (this.prevAlertPhase < 0.3 && phase >= 0.3) this.kickImpact(0.25 * alertW * P.bounce);
+        this.prevAlertPhase = phase;
       }
+      lift += this.turn.hop * 3 * P.bounce;
     }
+    this.prevCheerP = cheerRemain > 0 ? cheerP : 0;
     this.liftPx = lift;
-    // Landing squash (damped wobble) and mid-air fall stretch, pivoting at the feet.
-    let squash = 0;
+    // Landing squash (damped wobble), impact spring rebound, crouch and mid-air fall stretch, at the feet.
+    let squash = this.impact.value + 0.06 * crouchW;
     if (this.landT > 0 && !input.reduceMotion) {
       const p = LAND_DURATION_S - this.landT;
-      squash = (0.1 + 0.16 * this.landImpact) * Math.exp(-7.5 * p) * Math.cos(17 * p);
+      squash += (0.1 + 0.16 * this.landImpact) * Math.exp(-7.5 * p) * Math.cos(17 * p);
     }
-    const stretch = 0.08 * this.fallStretch;
+    // Pick-up stretch while the rig crossfades into the drag sprite.
+    const dragE = Math.sin((Math.PI / 2) * clamp(this.dragBlend * 1.4, 0, 1));
+    const stretch = 0.08 * this.fallStretch + 0.14 * dragE;
     const sy = (1 - squash + stretch) * this.scale;
-    const sx = (1 + squash * 0.6 - stretch * 0.5) * this.scale;
-    this.body.scale.set(this.facing * sx, sy, 1);
-    this.body.position.y = lift;
+    const sx = (1 + squash * 0.6 - stretch * 0.5) * this.scale * this.turn.scaleX;
+    this.body.scale.set(this.turn.facing * sx, sy, 1);
+    this.body.position.y = lift + 6 * dragE;
 
     // Bones.
-    const pelvis = this.mPelvis.identity().translate(0, spec.hipY + pelvisY).rotate(pelvisRot);
+    const pelvis = this.mPelvis.identity().translate(pelvisX, spec.hipY + pelvisY).rotate(pelvisRot);
     const torso = this.mTorso.copyFrom(pelvis).translate(0, spec.torsoPivotY).rotate(torsoRot).scale(bodySx, bodySy);
     const neck = this.mNeck
       .copyFrom(torso)
@@ -611,69 +1283,133 @@ export class RigAnimator {
       .scale(1 / bodySx, 1 / bodySy)
       .translate(0, headMicroBob);
 
-    const parts = this.isBack ? this.back : this.front;
+    const isBack = this.turn.back;
+    const parts = isBack ? this.backOrder : this.frontOrder;
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
+    // Raised-hand drive: the near hand opens past `OPEN_PALM_SWAP`; a prop it holds fades out just before.
+    const openDrive = Math.max(raiseW, celebrateW, stretchE);
+    const heldPropFade = 1 - smoothstep(OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP, openDrive);
     for (const part of parts) {
-      const { name, spec: p } = part;
-      const m = this.mPart;
-      switch (p.parent) {
-        case "pelvis":
-          m.copyFrom(pelvis);
-          break;
-        case "torso":
-          m.copyFrom(torso);
-          break;
-        case "neck":
-          m.copyFrom(neck).rotate(headRot + (name === "backHair" ? hairSway : name === "head" && this.isBack ? hairSway * 0.45 : 0));
-          break;
+      const { name } = part;
+      // Open-palm raised arm variant (Phase 4) while the near hand is up.
+      if (part.open) {
+        const wantOpen = openDrive > OPEN_PALM_SWAP;
+        if (wantOpen !== part.usingOpen) {
+          part.usingOpen = wantOpen;
+          part.spec = wantOpen ? part.open.spec : part.baseSpec;
+          this.setPartTexture(part, wantOpen ? part.open.texture : part.texture);
+          if (wantOpen && part.deformer) part.deformer.reset();
+        }
       }
+      const p = part.spec;
+      const m = part.posed;
+      let own = 0;
+      if (part.parent) {
+        this.attachToSocket(part, part.parent, m);
+      } else {
+        switch (p.parent) {
+          case "pelvis":
+            m.copyFrom(pelvis);
+            break;
+          case "torso":
+            m.copyFrom(torso);
+            break;
+          case "neck":
+            m.copyFrom(neck).rotate(headRot + (name === "backHair" ? hairSway * 0.4 : name === "head" && isBack ? hairSway * 0.3 : 0));
+            break;
+        }
+      }
+      const drive = resetDeformDrive(part.drive);
       if (name === "legFar" || name === "legNear") {
         const leg = name === "legFar" ? farLeg : nearLeg;
-        m.translate(p.offset.x + sitShift, p.offset.y + leg.liftY).rotate(leg.rot + sitRot).scale(1, leg.sy * sitSy);
+        own = leg.rot + sitRot;
+        m.translate(p.offset.x + sitShift, p.offset.y + leg.liftY).rotate(own).scale(1, leg.sy * sitSy);
+        drive.bend = kneeSeat + kneeCrouch + 16 * DEG * (name === "legFar" ? swingFar : swingNear) * walkW;
       } else if (name === "armFar" || name === "armNear") {
-        m.translate(p.offset.x, p.offset.y).rotate(name === "armFar" ? farArmRot : nearArmRot);
+        own = name === "armFar" ? farArmRot : nearArmRot;
+        m.translate(p.offset.x, p.offset.y).rotate(own);
+        drive.bend = name === "armFar" ? farElbow : nearElbow;
       } else if (name === "tail") {
-        m.translate(p.offset.x, p.offset.y).rotate(tailWag);
+        own = tailWag;
+        m.translate(p.offset.x, p.offset.y).rotate(own);
+        drive.bend = this.tail.value * 0.9 + 10 * DEG * flickE * side;
+        drive.wave = tailWave * (1 + 1.4 * flickE);
+        drive.phase = this.tailPhase;
+        drive.waveK = P.tailWaveK;
       } else if (name === "wingFar" || name === "wingNear") {
-        m.translate(p.offset.x, p.offset.y).rotate(name === "wingFar" ? -wingFlap * 0.8 : wingFlap);
-      } else if (name === "book") {
-        m.translate(p.offset.x, p.offset.y + Math.sin(ic * 2.4) * 1.2 * motion).rotate(nearArmRot * 0.2);
-      } else {
+        own = name === "wingFar" ? -wingFlap * 0.8 : wingFlap;
+        m.translate(p.offset.x, p.offset.y).rotate(own);
+        drive.flex = clamp(-this.wingVel * 0.05, -0.35, 0.35) * (name === "wingFar" ? -0.8 : 1) + 0.25 * wingStretchE;
+        drive.wave = 1.6 * DEG * sway * motion;
+        drive.phase = this.clothPhase;
+        drive.waveK = 0.6;
+      } else if (!part.parent) {
         m.translate(p.offset.x, p.offset.y);
       }
+      if (name === "backHair" || (name === "head" && isBack)) {
+        drive.bend = hairSway * 1.4;
+        drive.wave = (2.2 * sway + 4 * walkW + 2 * celebrateW) * DEG * motion;
+        drive.phase = this.hairPhase;
+        drive.waveK = 0.8;
+      } else if (name === "torso") {
+        drive.sway = hemSway;
+        drive.flutter = hemFlutter;
+        drive.phase = this.clothPhase;
+        drive.breath = 0.016 * idleBreath * breathAmp * still;
+      }
+      part.ownRot = own;
       // Declared quad size (texture-size independent: fallbacks and real WebPs pose identically).
       const tw = p.width;
       const th = p.height;
+      part.posedPreScale.copyFrom(m);
       m.scale(p.scale, p.scale);
-      this.writePartMatrix(part, m, tw, th);
-      const visible = p.hideWhenWalkWeightGt === null || walkW <= p.hideWhenWalkWeightGt;
+      const activeDeformer = part.usingOpen ? null : part.deformer;
+      if (activeDeformer) activeDeformer.apply(drive);
+      this.writePartMatrix(part.mesh, m, tw, th, p.pivot.x, p.pivot.y, this.partDepthZ(part, isBack));
+      if (part.parent) {
+        // An open, waving palm cannot hold a prop: fade it out before the swap and never show it while
+        // the open-palm variant is up (no-op when the parent has no loaded open-palm art).
+        const fade = part.parent.open ? (part.parent.usingOpen ? 0 : heldPropFade) : 1;
+        if (fade !== part.propFade) {
+          part.propFade = fade;
+          this.syncPartOpacity(part);
+        }
+      }
+      const visible = (p.hideWhenWalkWeightGt === null || walkW <= p.hideWhenWalkWeightGt) && part.propFade > 0.01;
       part.mesh.visible = visible;
       if (!visible) continue;
-      // Exact body-local AABB across all 4 rotated/scaled texture corners using the part's actual pivot.
-      const lx0 = -p.pivot.x * tw;
-      const lx1 = (1 - p.pivot.x) * tw;
-      const ly0 = -p.pivot.y * th;
-      const ly1 = (1 - p.pivot.y) * th;
+      // Exact body-local AABB: every deformed vertex, or the 4 rotated/scaled quad corners.
       const { a, b, c, d, tx, ty } = m;
-      const x00 = a * lx0 + c * ly0 + tx;
-      const y00 = b * lx0 + d * ly0 + ty;
-      const x10 = a * lx1 + c * ly0 + tx;
-      const y10 = b * lx1 + d * ly0 + ty;
-      const x01 = a * lx0 + c * ly1 + tx;
-      const y01 = b * lx0 + d * ly1 + ty;
-      const x11 = a * lx1 + c * ly1 + tx;
-      const y11 = b * lx1 + d * ly1 + ty;
-      const pMinX = Math.min(x00, x10, x01, x11);
-      const pMaxX = Math.max(x00, x10, x01, x11);
-      const pMinY = Math.min(y00, y10, y01, y11);
-      const pMaxY = Math.max(y00, y10, y01, y11);
-      if (pMinX < minX) minX = pMinX;
-      if (pMaxX > maxX) maxX = pMaxX;
-      if (pMinY < minY) minY = pMinY;
-      if (pMaxY > maxY) maxY = pMaxY;
+      const px0 = p.pivot.x * tw;
+      const py0 = p.pivot.y * th;
+      if (activeDeformer && activeDeformer.isDeformed) {
+        const pos = activeDeformer.livePositions;
+        const n = activeDeformer.vertices;
+        for (let i = 0; i < n; i += 1) {
+          const lx = (pos[i * 3]! + 0.5) * tw - px0;
+          const ly = (0.5 - pos[i * 3 + 1]!) * th - py0;
+          const x = a * lx + c * ly + tx;
+          const y = b * lx + d * ly + ty;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      } else {
+        for (let corner = 0; corner < 4; corner += 1) {
+          const lx = (corner & 1 ? tw : 0) - px0;
+          const ly = (corner & 2 ? th : 0) - py0;
+          const x = a * lx + c * ly + tx;
+          const y = b * lx + d * ly + ty;
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
     }
     if (minX <= maxX && minY <= maxY) {
       this.bodyLocalBounds.minX = minX;
@@ -684,20 +1420,48 @@ export class RigAnimator {
     } else {
       this.bodyLocalBounds.valid = false;
     }
+    this.layoutOverlays();
+  }
+
+  /**
+   * Hand socket: the child rides on the parent's posed (and deformed) socket point, inheriting
+   * `followRotation` of the parent's own swing + joint flex (the book stays level-ish in the hand).
+   */
+  private attachToSocket(part: PartView, parent: PartView, m: Affine2D): void {
+    const p = part.spec;
+    const parentSpec = parent.spec;
+    const socket = p.socket ?? { x: parentSpec.pivot.x, y: parentSpec.pivot.y };
+    let sx = socket.x * parentSpec.width;
+    let sy = socket.y * parentSpec.height;
+    let flex = 0;
+    const parentDeformer = parent.usingOpen ? null : parent.deformer;
+    if (parentDeformer) {
+      const q = parentDeformer.mapPoint(sx, sy, this.scratchPoint);
+      sx = q.x;
+      sy = q.y;
+      flex = q.angle;
+    }
+    const unfollow = (1 - p.followRotation) * (parent.ownRot + flex);
+    const ps = parentSpec.scale;
+    m.copyFrom(parent.posedPreScale)
+      .translate(
+        (sx - parentSpec.pivot.x * parentSpec.width) * ps,
+        (sy - parentSpec.pivot.y * parentSpec.height) * ps,
+      )
+      .rotate(flex - unfollow)
+      .translate(p.offset.x, p.offset.y);
   }
 
   /**
    * Lift a y-down rig affine (pre-scaled to rig px) onto the y-up billboard plane: the unit quad
-   * `[-½, ½]²` maps to the part's pivot-anchored `tw × th` rect, then through `m` with y flipped.
+   * `[-½, ½]²` maps to the pivot-anchored `tw × th` rect, then through `m` with y flipped.
    */
-  private writePartMatrix(part: PartView, m: Affine2D, tw: number, th: number): void {
+  private writePartMatrix(mesh: Mesh, m: Affine2D, tw: number, th: number, px: number, py: number, z: number): void {
     const { a, b, c, d, tx, ty } = m;
-    const px = part.spec.pivot.x;
-    const py = part.spec.pivot.y;
     const ox = a * tw * (0.5 - px) + c * th * (0.5 - py) + tx;
     const oy = -(b * tw * (0.5 - px) + d * th * (0.5 - py) + ty);
-    part.mesh.matrix.set(a * tw, -c * th, 0, ox, -b * tw, d * th, 0, oy, 0, 0, 1, part.z, 0, 0, 0, 1);
-    part.mesh.matrixWorldNeedsUpdate = true;
+    mesh.matrix.set(a * tw, -c * th, 0, ox, -b * tw, d * th, 0, oy, 0, 0, 1, z, 0, 0, 0, 1);
+    mesh.matrixWorldNeedsUpdate = true;
   }
 
   /**
@@ -726,6 +1490,94 @@ export class RigAnimator {
     return this.px.localToWorld(out.set(x, y, 0));
   }
 
+  // ── drag ──────────────────────────────────────────────────────────────────
+
+  private poseDrag(input: RigFrameInput): void {
+    this.dragRoot.position.set(0, this.dragHangPx, 0);
+    const swing = this.pendulum.step(input.dt, input.freezeSprings);
+    // Dangling wiggle: a lazy kick of the legs layered on the pendulum (none under reduced motion).
+    const wiggle = input.reduceMotion ? 0 : 2.6 * DEG * Math.sin(this.sparkleTime * TAU * 1.15) * (1 - Math.abs(swing) / 0.55);
+    // 2D rotation is clockwise on a y-down screen: negate on the y-up billboard.
+    this.dragPivot.rotation.z = -(swing + wiggle);
+    const st = this.dragStretch.value;
+    this.dragPivot.scale.set(1 - 0.5 * st, 1 + st, 1);
+    const material = this.dragMesh.material;
+    const opacity = smoothstep(0, 0.6, this.dragBlend);
+    if (Math.abs(material.opacity - opacity) > 1e-4) material.opacity = opacity;
+  }
+
+  // ── expressions (Phase 4 hooks) ─────────────────────────────────────────
+
+  private updateExpressions(input: RigFrameInput): void {
+    const mw = this.moodWeights;
+    let target: EmotionKey | null = null;
+    if (input.dragging) target = "alert";
+    else if (mw.idle_sleeping > 0.5 && this.walkWeight < 0.5) target = "sleep";
+    else if (this.celebrateT > 0) target = "happy";
+    else if (mw.awaiting_approval > 0.5) target = "alert";
+    else if (this.workWeight > 0.5 && mw.running_turn > 0.5) target = "focused";
+    this.expressions.update(input.dt, target, input.reduceMotion);
+  }
+
+  /** Eye patches follow the posed head; only the dominant emotion (or a blink) shows. */
+  private layoutOverlays(): void {
+    if (this.overlays.length === 0) return;
+    const head = this.front.find((p) => p.name === "head");
+    const show = !this.turn.back && head !== undefined && head.mesh.visible;
+    const weights = this.expressions.weights;
+    // Dominant emotion, found in place (no per-frame allocation).
+    let dominantKey: RigExpressionKey | null = null;
+    let dominantWeight = 0.01;
+    for (const key of EMOTION_ORDER) {
+      if (weights[key] > dominantWeight) {
+        dominantKey = key;
+        dominantWeight = weights[key];
+      }
+    }
+    const blink = weights.blink;
+    const z = this.overlayZ();
+    for (const overlay of this.overlays) {
+      let opacity = 0;
+      if (show) {
+        if (overlay.key === "blink") opacity = clamp((blink - 0.25) / 0.35, 0, 1);
+        else if (dominantKey === overlay.key) opacity = blink > 0.6 && this.hasBlinkOverlay ? 0 : dominantWeight;
+      }
+      opacity *= this.bodyOpacity;
+      overlay.opacity = opacity;
+      overlay.mesh.visible = opacity > 0.01;
+      if (!overlay.mesh.visible || !head) continue;
+      const left = this.turn.facing < 0 && head.leftTexture !== null;
+      const texture = left && overlay.leftTexture ? overlay.leftTexture : overlay.texture;
+      if (overlay.materials.cutout.map !== texture) {
+        overlay.materials.cutout.map = texture;
+        overlay.materials.edge.map = texture;
+        overlay.materials.cutout.needsUpdate = true;
+        overlay.materials.edge.needsUpdate = true;
+      }
+      const rect = left && overlay.spec.leftRect ? overlay.spec.leftRect : overlay.spec.rect;
+      const hs = head.spec;
+      const m = this.mOverlay
+        .copyFrom(head.posed)
+        .translate(rect.x + overlay.spec.offset.x - hs.pivot.x * hs.width, rect.y + overlay.spec.offset.y - hs.pivot.y * hs.height);
+      this.writePartMatrix(overlay.mesh, m, rect.w, rect.h, 0, 0, z);
+      const translucent = opacity < 0.999;
+      overlay.materials.cutout.visible = !translucent;
+      overlay.materials.edgeOnlyUniform.value = translucent ? 0 : 1;
+      overlay.materials.edge.opacity = opacity;
+    }
+  }
+
+  private get hasBlinkOverlay(): boolean {
+    return this.overlays[0]?.key === "blink";
+  }
+
+  /** Overlay opacities by expression key (tests: no overlays = empty). */
+  overlayOpacities(): Partial<Record<RigExpressionKey, number>> {
+    const out: Partial<Record<RigExpressionKey, number>> = {};
+    for (const overlay of this.overlays) out[overlay.key] = overlay.opacity;
+    return out;
+  }
+
   // ── state FX (halo, sparkles, Zzz) ────────────────────────────────────────
 
   private drawFx(input: RigFrameInput): void {
@@ -745,8 +1597,9 @@ export class RigAnimator {
       this.haloFill.material.opacity = 0.22 * alertW * pulse;
     }
 
-    const celebrating = this.celebrateT > 0;
-    const p = celebrating ? 1 - this.celebrateT / CELEBRATION_DURATION_S : 0;
+    const cheerRemain = this.celebrateT > 0 && this.celebrateT <= CELEBRATION_DURATION_S ? this.celebrateT : 0;
+    const celebrating = cheerRemain > 0;
+    const p = celebrating ? 1 - cheerRemain / CELEBRATION_DURATION_S : 0;
     const fade = Math.sin(Math.PI * clamp(p, 0, 1));
     const cy = this.headTopPx * 0.55 + this.liftPx;
     this.sparkles.forEach((sparkle, i) => {

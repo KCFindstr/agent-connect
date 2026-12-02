@@ -16,6 +16,8 @@ export interface InputRouterHandlers {
   hitTest(sx: number, sy: number): CampusHitResult | null;
   /** Build Mode with an active placement draft (clicks commit, moves preview). */
   isBuildPlacing(): boolean;
+  /** Build Mode with an active floor-brush draft (primary press/drag paints one atomic stroke). */
+  isTileBrushing?(): boolean;
   reduceMotion(): boolean;
   onPointerDown?(): void;
   onHover(sx: number, sy: number, hit: CampusHitResult | null): void;
@@ -24,6 +26,10 @@ export interface InputRouterHandlers {
   onDragStart(hit: CampusHitResult, sx: number, sy: number): boolean;
   onDragMove(sx: number, sy: number, vx: number): void;
   onDragEnd(sx: number, sy: number, cancelled: boolean): void;
+  /** Return true to take over the gesture as an exclusive floor-brush stroke. */
+  onTileBrushStart?(sx: number, sy: number): boolean;
+  onTileBrushMove?(sx: number, sy: number): void;
+  onTileBrushEnd?(sx: number, sy: number, cancelled: boolean): void;
   onBuildMove(sx: number, sy: number): void;
   onBuildCommit(sx: number, sy: number): void;
 }
@@ -33,6 +39,7 @@ type Gesture =
   | { kind: "pressing"; pointerId: number; start: Vec2; hit: CampusHitResult | null }
   | { kind: "panning"; pointerId: number }
   | { kind: "entity"; pointerId: number }
+  | { kind: "tile_brush"; pointerId: number }
   | { kind: "pinching"; startDist: number; startZoom: number; lastMid: Vec2 };
 
 const WHEEL_NOTCH_PX = 40;
@@ -102,6 +109,7 @@ export class InputRouter {
       }
     }
     if (prev.kind === "entity") this.handlers.onDragEnd(this.last.x, this.last.y, true);
+    if (prev.kind === "tile_brush") this.handlers.onTileBrushEnd?.(this.last.x, this.last.y, true);
   }
 
   destroy(): void {
@@ -116,6 +124,7 @@ export class InputRouter {
   }
 
   private onPointerDown(e: PointerEvent): void {
+    if (this.gesture.kind === "tile_brush" && e.pointerId !== this.gesture.pointerId) return;
     if (this.handlers.isInteractive && !this.handlers.isInteractive()) return;
     const p = this.local(e);
     this.pointers.set(e.pointerId, p);
@@ -146,10 +155,15 @@ export class InputRouter {
       return;
     }
     if (e.button !== 0) return;
+    if (this.handlers.isTileBrushing?.() && this.handlers.onTileBrushStart?.(p.x, p.y)) {
+      this.gesture = { kind: "tile_brush", pointerId: e.pointerId };
+      return;
+    }
     this.gesture = { kind: "pressing", pointerId: e.pointerId, start: p, hit: this.handlers.hitTest(p.x, p.y) };
   }
 
   private onPointerMove(e: PointerEvent): void {
+    if (this.gesture.kind === "tile_brush" && e.pointerId !== this.gesture.pointerId) return;
     if (this.handlers.isInteractive && !this.handlers.isInteractive()) return;
     const p = this.local(e);
     const now = performance.now();
@@ -200,18 +214,26 @@ export class InputRouter {
         if (e.pointerId !== g.pointerId) break;
         this.handlers.onDragMove(p.x, p.y, (dx / dtMs) * 1000);
         break;
+      case "tile_brush":
+        if (e.pointerId !== g.pointerId) break;
+        this.handlers.onTileBrushMove?.(p.x, p.y);
+        break;
     }
-    if (this.handlers.isBuildPlacing() && g.kind !== "idle") this.handlers.onBuildMove(p.x, p.y);
+    if (this.handlers.isBuildPlacing() && g.kind !== "idle" && g.kind !== "tile_brush") {
+      this.handlers.onBuildMove(p.x, p.y);
+    }
     this.last = p;
     this.lastMoveAt = now;
   }
 
   private onLostPointerCapture(e: PointerEvent): void {
+    if (this.gesture.kind === "tile_brush" && e.pointerId !== this.gesture.pointerId) return;
     if (this.gesture.kind === "idle" && !this.pointers.has(e.pointerId)) return;
     this.onPointerUp(e, true, true);
   }
 
   private onPointerUp(e: PointerEvent, cancelled: boolean, fromLostCapture = false): void {
+    if (this.gesture.kind === "tile_brush" && e.pointerId !== this.gesture.pointerId) return;
     const p = this.local(e);
     const interactive = this.handlers.isInteractive ? this.handlers.isInteractive() : true;
     const effectiveCancel = cancelled || !interactive;
@@ -250,6 +272,11 @@ export class InputRouter {
         if (e.pointerId !== g.pointerId) return;
         this.gesture = { kind: "idle" };
         this.handlers.onDragEnd(p.x, p.y, effectiveCancel);
+        return;
+      case "tile_brush":
+        if (e.pointerId !== g.pointerId) return;
+        this.gesture = { kind: "idle" };
+        this.handlers.onTileBrushEnd?.(p.x, p.y, effectiveCancel);
         return;
       case "idle":
         return;

@@ -12,6 +12,59 @@ import type { BuildEditRequest, BuildUndoEntry } from "../types";
 import { nowIso } from "./constants";
 import type { DemoWorld } from "./world";
 
+const MAX_BATCH_EDITS = 256;
+const MAX_BATCH_LABEL_LEN = 120;
+/** Matches Rust `world.rs::is_forbidden_line_or_control_char` (Unicode Cc controls + U+2028/U+2029). */
+const FORBIDDEN_LABEL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
+/** Matches Rust `char::is_whitespace` (Unicode `White_Space` property, excluding U+FEFF). */
+const RUST_WHITESPACE_TRIM_RE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+function hasIsolatedSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rustTrim(value: string): string {
+  return value.replace(RUST_WHITESPACE_TRIM_RE, "");
+}
+
+function assertBatchLabel(label: string): string {
+  if (hasIsolatedSurrogate(label) || FORBIDDEN_LABEL_CHAR_RE.test(label)) {
+    throw new DaemonClientError(
+      "INVALID_INPUT",
+      `batch label must be 1..=${MAX_BATCH_LABEL_LEN} single-line non-control characters`,
+    );
+  }
+  const trimmed = rustTrim(label);
+  const scalarCount = Array.from(trimmed).length;
+  if (scalarCount === 0 || scalarCount > MAX_BATCH_LABEL_LEN) {
+    throw new DaemonClientError(
+      "INVALID_INPUT",
+      `batch label must be 1..=${MAX_BATCH_LABEL_LEN} single-line non-control characters`,
+    );
+  }
+  return trimmed;
+}
+
+function undoBatchLabel(label: string): string {
+  const scalars = Array.from(`Undo ${label}`);
+  return scalars.length <= MAX_BATCH_LABEL_LEN
+    ? scalars.join("")
+    : scalars.slice(0, MAX_BATCH_LABEL_LEN).join("");
+}
+
 function assertAxialRotation(rot: number): AxialRotation {
   if (!Number.isInteger(rot) || rot < 0 || rot > 3) {
     throw new DaemonClientError("INVALID_INPUT", `rotation must be an integer in 0..=3, got ${String(rot)}`);
@@ -167,10 +220,14 @@ function applyEdit(snapshot: CampusSnapshot, edit: BuildEditRequest): { snapshot
     case "remove_object":
       return removeObject(snapshot, edit.objectId);
     case "set_tile": {
-      const previous = tileAt(snapshot, edit.tile.gx, edit.tile.gz);
-      const tiles = snapshot.tiles.filter((tile) => tile.gx !== edit.tile.gx || tile.gz !== edit.tile.gz);
+      const previousIndex = snapshot.tiles.findIndex((tile) => tile.gx === edit.tile.gx && tile.gz === edit.tile.gz);
+      const previous = previousIndex >= 0 ? snapshot.tiles[previousIndex] : undefined;
+      const tiles =
+        previousIndex >= 0
+          ? snapshot.tiles.map((tile, idx) => (idx === previousIndex ? edit.tile : tile))
+          : [...snapshot.tiles, edit.tile].sort((a, b) => a.gz - b.gz || a.gx - b.gx);
       return {
-        snapshot: { ...snapshot, tiles: [...tiles, edit.tile] },
+        snapshot: { ...snapshot, tiles },
         undo: entry(
           `Paint ${edit.tile.tileKind}`,
           previous ? { kind: "set_tile", tile: previous } : { kind: "remove_tile", gx: edit.tile.gx, gz: edit.tile.gz },
@@ -208,6 +265,31 @@ function applyEdit(snapshot: CampusSnapshot, edit: BuildEditRequest): { snapshot
           ? { kind: "restore_orphaned_project", projectId: desk.projectId, deskObjectId: desk.id }
           : { kind: "unassign_desk_project", deskObjectId: desk.id, previousProjectId: null, reorphanProjectId: null };
       return { snapshot: next, undo: entry("Undo restore orphaned project", inverse) };
+    }
+    case "batch": {
+      const label = assertBatchLabel(edit.label);
+      if (!Array.isArray(edit.edits) || edit.edits.length === 0) {
+        throw new DaemonClientError("INVALID_INPUT", "batch edits must be non-empty");
+      }
+      if (edit.edits.length > MAX_BATCH_EDITS) {
+        throw new DaemonClientError("INVALID_INPUT", `batch edits cannot exceed ${MAX_BATCH_EDITS} items`);
+      }
+      let working = snapshot;
+      const inverses: BuildEditRequest[] = [];
+      for (const child of edit.edits) {
+        if (child.kind === "batch") {
+          throw new DaemonClientError("INVALID_INPUT", "batch edits cannot be nested");
+        }
+        const step = applyEdit(working, child);
+        working = step.snapshot;
+        inverses.push(step.undo.inverse);
+      }
+      const inverseBatch: BuildEditRequest = {
+        kind: "batch",
+        label: undoBatchLabel(label),
+        edits: inverses.reverse(),
+      };
+      return { snapshot: working, undo: entry(label, inverseBatch) };
     }
   }
 }

@@ -1,5 +1,6 @@
 /** Mutable in-memory world backing the local sandbox (fresh deep copies of every seed). */
 import type {
+  ActivityEntry,
   CampusSnapshot,
   CommandCatalog,
   DeviceGrant,
@@ -16,6 +17,7 @@ import type { WorkspaceRepoFacts } from "../projectWorkspaces";
 import { deriveProjectWorkspace } from "../projectWorkspaces";
 import type { BuildUndoEntry, ChatEntry, ChatThreads, FourLedgersSnapshot, GuildSettings, WhiteboardSnapshot } from "../types";
 import { DEMO_ART_BRANCH, DEMO_BRANCH, DEMO_EPOCH, POD_ART, POD_CORE, nowIso } from "./constants";
+import { relocalizeDemoActivity, seedDemoActivity } from "./activity";
 import { seedObjects, seedProjects, seedSeats, seedTiles } from "./seedCampus";
 import { seedChatThreads } from "./seedChat";
 import { seedCommandCatalogs } from "./seedCommands";
@@ -41,6 +43,7 @@ export interface DemoWorld {
   whiteboards: Record<ProjectId, WhiteboardSnapshot>;
   ledgers: FourLedgersSnapshot;
   rewardEvents: RewardEvent[];
+  activity: ActivityEntry[];
   settings: GuildSettings;
   devices: DeviceGrant[];
   grants: StandingGrant[];
@@ -110,6 +113,7 @@ export function createDemoWorld(locale: Locale = useLocaleStore.getState().local
     whiteboards: seedWhiteboards(locale),
     ledgers: seedLedgers(),
     rewardEvents: seedRewardEvents(locale),
+    activity: seedDemoActivity(locale),
     settings: { ...DEMO_SETTINGS, locale },
     devices: seedDevices(locale),
     grants: seedStandingGrants(),
@@ -251,6 +255,7 @@ export function relocalizeDemoWorld(world: DemoWorld, locale: Locale): ChatEntry
     const localized = nextRewards.get(event.rewardId);
     return localized ? { ...event, note: localized.note } : event;
   });
+  world.activity = relocalizeDemoActivity(world.activity, locale);
   world.devices = world.devices.map((device) => {
     const localized = nextDevices.get(device.deviceId);
     return localized ? { ...device, label: localized.label } : device;

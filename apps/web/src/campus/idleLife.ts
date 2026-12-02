@@ -1,0 +1,1330 @@
+/**
+ * Pure, deterministic planner for Cozy Idle Life strolls with 4-neighbor BFS grid pathfinding:
+ *
+ * - Only seats with `autonomyMode === "living"`, active & unpaused, `derivedAnimation === "ready_hot"`,
+ *   zero active turns, zero pending approvals, no manual floor drag override, and not currently dragged
+ *   are eligible (and never when `reduceMotion` or Build Mode pause is active).
+ * - Builds ONE single BFS reachability map per destination selection (`computeIdleReachabilityMap`)
+ *   so large 64x64 rooms with hundreds of decor spots plan in milliseconds.
+ * - Routes outbound strolls, normal returns, AND work/approval-preempted returns through exact
+ *   center-arrival 4-neighbor orthogonal waypoints (`WAYPOINT_CENTER_EPSILON = 0.03`), arbitrating
+ *   next-cell transit claims across ALL seats per tick so two seats never claim the same cell.
+ * - Keeps work/approval-preempted returns under live per-tick occupancy validation (reacting
+ *   immediately when a manual floor companion lands on the next tile) and restricts goal exemption
+ *   strictly to the seat's own walkable chair cell (stopping at the nearest safe walkable cell if
+ *   home is void or occupied by another seat).
+ */
+import type {
+  AutonomyMode,
+  DerivedAnimationState,
+  GridCoord,
+  ObjectId,
+  SeatId,
+  SeatLifecycleState,
+  TownObject,
+} from "@acr/shared-types";
+
+import { cellKey, footprintCells } from "./IsoMath";
+import { placementCells } from "./furnitureGeometry";
+import type { FurnitureManifest, GridPoint } from "./types";
+
+export const IDLE_STROLL_SPEED_MULTIPLIER = 0.65;
+export const IDLE_MIN_WAIT_S = 10;
+export const IDLE_MAX_WAIT_S = 18;
+export const IDLE_MIN_PAUSE_S = 6;
+export const IDLE_MAX_PAUSE_S = 11;
+export const WAYPOINT_CENTER_EPSILON = 0.03;
+const ARRIVAL_EPSILON_TILES = 0.14;
+const MAX_BFS_VISITED = 8192;
+
+/** Decor items that attract idle companions during `"living"` autonomy breaks. */
+export const IDLE_LOUNGE_ASSET_IDS: ReadonlySet<string> = new Set([
+  "prop_sofa",
+  "prop_coffee_bar",
+  "prop_arcade",
+  "prop_cat_tree",
+  "prop_trophy_case",
+  "prop_cafe",
+  "prop_plant",
+]);
+
+/** Known 1x2 decor footprints used when a fallback manifest omits Wave 2 entries. */
+const WIDE_DECOR_IDS: ReadonlySet<string> = new Set(["prop_sofa", "prop_coffee_bar", "prop_divider"]);
+
+export interface IdleDecorSpot {
+  objectId: ObjectId;
+  assetId: string;
+  tile: GridCoord;
+  point: GridPoint;
+  /** Unit direction from `point` toward the decor item's centre. */
+  faceDir: GridPoint;
+}
+
+export interface IdleWorldContext {
+  walkable: ReadonlySet<string>;
+  /** Solid furniture & Guild Table footprint cell keys (`cellKey(gx, gz)`). */
+  blocked: ReadonlySet<string>;
+  spots: readonly IdleDecorSpot[];
+}
+
+export interface IdleSeatInput {
+  seatId: SeatId;
+  autonomyMode: AutonomyMode;
+  lifecycleState?: SeatLifecycleState;
+  userPaused: boolean;
+  derivedAnimation: DerivedAnimationState;
+  hasActiveTurn: boolean;
+  hasPendingApproval: boolean;
+  hasManualFloorOverride: boolean;
+  isDragging: boolean;
+  /** True ONLY when the seat's home is a seated station chair (only own chair exempts furniture footprint). */
+  hasStationChair?: boolean;
+  pos: GridPoint;
+  homePoint: GridPoint;
+}
+
+export interface IdleUpdateOptions {
+  reduceMotion: boolean;
+  pausedForBuild?: boolean;
+}
+
+export type IdleSeatDirective =
+  | {
+      kind: "stroll";
+      point: GridPoint;
+      waypoints: readonly GridPoint[];
+      faceDir: GridPoint;
+      objectId: ObjectId;
+      tileKey: string;
+      speedMultiplier: number;
+    }
+  | {
+      kind: "return_home";
+      waypoints: readonly GridPoint[];
+      snap: boolean;
+      speedMultiplier: number;
+    }
+  | {
+      kind: "preempt_home";
+      waypoints: readonly GridPoint[];
+      snap: boolean;
+    }
+  | {
+      kind: "none";
+    };
+
+export interface IdlePathOptions {
+  /** Allow stepping out of `start` even if `start` lies on the seat's own desk-footprint chair tile. */
+  allowStartBlocked?: boolean;
+  /**
+   * Allow stepping into `goal` even if `goal` lies inside furniture (`blocked`), PROVIDED `goal`
+   * is still on walkable floor (`walkable.has(goalKey)`) and NOT in `hardBlocked` (other seats).
+   */
+  allowGoalBlocked?: boolean;
+  /** Hard-blocked cells (e.g. other seats' occupied cells) that NEVER get goal exemption. */
+  hardBlocked?: ReadonlySet<string>;
+}
+
+export interface IdleReachabilityMap {
+  readonly startKey: string;
+  readonly parent: ReadonlyMap<string, string | null>;
+  readonly coordByKey: ReadonlyMap<string, GridCoord>;
+}
+
+interface SeatStrollState {
+  phase: "at_home" | "visiting" | "returning" | "preempted_returning";
+  timerS: number;
+  step: number;
+  spot: IdleDecorSpot | null;
+  lastObjectId: ObjectId | null;
+  visitsThisTrip: number;
+  /** Remaining tile path (starts with current/anchor tile and ends at destination tile). */
+  path: GridCoord[];
+}
+
+function hashSeatStep(seatId: string, step: number): number {
+  let h = 2166136261 ^ Math.imul(step + 1, 2654435761);
+  for (let i = 0; i < seatId.length; i += 1) {
+    h ^= seatId.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function unitInterval(seatId: string, step: number): number {
+  return (hashSeatStep(seatId, step) % 10000) / 10000;
+}
+
+export function nextIdleWaitS(seatId: SeatId, step: number): number {
+  return IDLE_MIN_WAIT_S + unitInterval(seatId, step) * (IDLE_MAX_WAIT_S - IDLE_MIN_WAIT_S);
+}
+
+export function nextIdlePauseS(seatId: SeatId, step: number): number {
+  return IDLE_MIN_PAUSE_S + unitInterval(seatId, step + 97) * (IDLE_MAX_PAUSE_S - IDLE_MIN_PAUSE_S);
+}
+
+/** Strict eligibility gate for cozy idle strolling. */
+export function isSeatIdleEligible(seat: IdleSeatInput, reduceMotion: boolean): boolean {
+  if (reduceMotion) return false;
+  if (seat.autonomyMode !== "living") return false;
+  if (seat.lifecycleState === "retired" || seat.userPaused) return false;
+  if (seat.derivedAnimation !== "ready_hot") return false;
+  if (seat.hasActiveTurn || seat.hasPendingApproval) return false;
+  if (seat.hasManualFloorOverride || seat.isDragging) return false;
+  return true;
+}
+
+const ADJACENT_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [0, 1],
+  [1, 0],
+  [0, -1],
+  [-1, 0],
+];
+
+export function tileOfPoint(point: GridPoint): GridCoord {
+  return { gx: Math.floor(point.gx), gz: Math.floor(point.gz) };
+}
+
+function tileCenterPoint(tile: GridCoord): GridPoint {
+  return { gx: tile.gx + 0.5, gz: tile.gz + 0.5 };
+}
+
+/**
+ * Build ONE single 4-neighbor BFS reachability tree from `start` over all reachable walkable,
+ * unblocked floor cells. Supports O(1) reachability checks across hundreds of candidate spots.
+ */
+export function computeIdleReachabilityMap(
+  start: GridCoord,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+  allowStartBlocked = true,
+): IdleReachabilityMap {
+  const startKey = cellKey(start.gx, start.gz);
+  const parent = new Map<string, string | null>();
+  const coordByKey = new Map<string, GridCoord>();
+
+  if (!allowStartBlocked && (!walkable.has(startKey) || blocked.has(startKey))) {
+    return { startKey, parent, coordByKey };
+  }
+
+  const startCoord: GridCoord = { gx: start.gx, gz: start.gz };
+  parent.set(startKey, null);
+  coordByKey.set(startKey, startCoord);
+
+  const queue: GridCoord[] = [startCoord];
+  let head = 0;
+  while (head < queue.length && parent.size < MAX_BFS_VISITED) {
+    const current = queue[head]!;
+    head += 1;
+    const currentKey = cellKey(current.gx, current.gz);
+
+    for (const [dx, dz] of ADJACENT_OFFSETS) {
+      const nx = current.gx + dx;
+      const nz = current.gz + dz;
+      const nextKey = cellKey(nx, nz);
+      if (parent.has(nextKey)) continue;
+      if (!walkable.has(nextKey) || blocked.has(nextKey)) continue;
+
+      const nextCoord: GridCoord = { gx: nx, gz: nz };
+      parent.set(nextKey, currentKey);
+      coordByKey.set(nextKey, nextCoord);
+      queue.push(nextCoord);
+    }
+  }
+
+  return { startKey, parent, coordByKey };
+}
+
+/** Reconstruct `[start, ..., targetKey]` from a precomputed `IdleReachabilityMap` (`null` if unreachable). */
+export function reconstructReachabilityPath(map: IdleReachabilityMap, targetKey: string): GridCoord[] | null {
+  if (!map.parent.has(targetKey)) return null;
+  const reversed: GridCoord[] = [];
+  let cursor: string | null = targetKey;
+  while (cursor !== null) {
+    const coord = map.coordByKey.get(cursor);
+    if (coord) reversed.push(coord);
+    cursor = map.parent.get(cursor) ?? null;
+  }
+  return reversed.reverse();
+}
+
+/**
+ * Shortest 4-neighbor (orthogonal, zero corner-clipping) BFS grid path from `start` to `goal`
+ * over walkable, unblocked floor tiles.
+ * - Every intermediate cell strictly satisfies `walkable.has(key) && !blocked.has(key)` and `!hardBlocked?.has(key)`.
+ * - `goal` MUST ALWAYS lie on walkable floor (`walkable.has(goalKey)`) and NEVER in `hardBlocked`
+ *   (e.g. another seat's occupied cell); `allowGoalBlocked` only exempts furniture footprints (`blocked`)
+ *   for the returning seat's own chair cell!
+ */
+export function findIdleGridPath(
+  start: GridCoord,
+  goal: GridCoord,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+  options: IdlePathOptions = {},
+): GridCoord[] | null {
+  const allowStartBlocked = options.allowStartBlocked ?? true;
+  const allowGoalBlocked = options.allowGoalBlocked ?? false;
+  const hardBlocked = options.hardBlocked;
+  const startKey = cellKey(start.gx, start.gz);
+  const goalKey = cellKey(goal.gx, goal.gz);
+
+  if (!walkable.has(goalKey) || hardBlocked?.has(goalKey)) {
+    return null;
+  }
+  if (!allowGoalBlocked && blocked.has(goalKey)) {
+    return null;
+  }
+  if (!allowStartBlocked && (!walkable.has(startKey) || blocked.has(startKey) || hardBlocked?.has(startKey))) {
+    return null;
+  }
+  if (startKey === goalKey) {
+    return [{ gx: start.gx, gz: start.gz }];
+  }
+
+  const queue: GridCoord[] = [{ gx: start.gx, gz: start.gz }];
+  const parent = new Map<string, string | null>([[startKey, null]]);
+  const coordByKey = new Map<string, GridCoord>([[startKey, { gx: start.gx, gz: start.gz }]]);
+
+  let head = 0;
+  while (head < queue.length && parent.size < MAX_BFS_VISITED) {
+    const current = queue[head]!;
+    head += 1;
+    const currentKey = cellKey(current.gx, current.gz);
+
+    for (const [dx, dz] of ADJACENT_OFFSETS) {
+      const nx = current.gx + dx;
+      const nz = current.gz + dz;
+      const nextKey = cellKey(nx, nz);
+      if (parent.has(nextKey)) continue;
+      if (!walkable.has(nextKey) || hardBlocked?.has(nextKey)) continue;
+
+      const isGoal = nextKey === goalKey;
+      if (!isGoal && blocked.has(nextKey)) continue;
+      if (isGoal && !allowGoalBlocked && blocked.has(nextKey)) continue;
+
+      const nextCoord: GridCoord = { gx: nx, gz: nz };
+      parent.set(nextKey, currentKey);
+      coordByKey.set(nextKey, nextCoord);
+
+      if (isGoal) {
+        const reversed: GridCoord[] = [];
+        let cursor: string | null = nextKey;
+        while (cursor !== null) {
+          const coord = coordByKey.get(cursor);
+          if (coord) reversed.push(coord);
+          cursor = parent.get(cursor) ?? null;
+        }
+        return reversed.reverse();
+      }
+      queue.push(nextCoord);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Advance a companion along queued orthogonal waypoints for one frame (`dt` seconds at `speed` tiles/s).
+ * Clamps cleanly at each intermediate corner waypoint center (`WAYPOINT_CENTER_EPSILON`) without spending
+ * leftover step distance on the outgoing perpendicular leg in the same frame, eliminating L-turn oscillation.
+ */
+export function stepIdleWaypointsFrame(
+  pos: GridPoint,
+  waypoints: GridPoint[],
+  speed: number,
+  dt: number,
+): { pos: GridPoint; target: GridPoint | null; moving: boolean; lastDir: GridPoint | null } {
+  let cur: GridPoint = { gx: pos.gx, gz: pos.gz };
+  let remaining = Math.max(0, speed * dt);
+  let moving = false;
+  let lastDir: GridPoint | null = null;
+
+  while (remaining > 0 && waypoints.length > 0) {
+    const wp = waypoints[0]!;
+    const wdx = wp.gx - cur.gx;
+    const wdz = wp.gz - cur.gz;
+    const wdist = Math.hypot(wdx, wdz);
+    if (wdist <= WAYPOINT_CENTER_EPSILON) {
+      cur = { gx: wp.gx, gz: wp.gz };
+      waypoints.shift();
+      // Pause at corner center so the next planner tick cleanly advances to the outgoing leg.
+      break;
+    }
+    const step = Math.min(wdist, remaining);
+    const nx = wdx / wdist;
+    const nz = wdz / wdist;
+    cur = { gx: cur.gx + nx * step, gz: cur.gz + nz * step };
+    lastDir = { gx: nx, gz: nz };
+    moving = true;
+    remaining -= step;
+    if (wdist - step <= WAYPOINT_CENTER_EPSILON) {
+      cur = { gx: wp.gx, gz: wp.gz };
+      waypoints.shift();
+      // Stop cleanly at the corner center rather than overshooting onto the outgoing leg.
+      break;
+    }
+    break;
+  }
+
+  return { pos: cur, target: waypoints[0] ?? null, moving, lastDir };
+}
+
+/** Find the nearest strictly walkable, unblocked, unoccupied safe cell when home/current cell is unavailable. */
+function findNearestSafeReturnPath(
+  startTile: GridCoord,
+  goalTile: GridCoord,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+  hardBlocked: ReadonlySet<string>,
+): { path: GridCoord[]; targetPoint: GridPoint } | null {
+  const combinedBlocked = new Set<string>(blocked);
+  for (const key of hardBlocked) combinedBlocked.add(key);
+
+  const reach = computeIdleReachabilityMap(startTile, walkable, combinedBlocked, true);
+  let bestKey: string | null = null;
+  let bestDist = Infinity;
+
+  for (const [key, coord] of reach.coordByKey) {
+    // Require fallback stop to be strictly walkable, unblocked, and unoccupied!
+    if (!walkable.has(key) || combinedBlocked.has(key)) continue;
+    const dist = Math.hypot(coord.gx - goalTile.gx, coord.gz - goalTile.gz);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestKey = key;
+    }
+  }
+  if (!bestKey) return null;
+  const path = reconstructReachabilityPath(reach, bestKey);
+  const targetCoord = reach.coordByKey.get(bestKey);
+  if (!path || !targetCoord) return null;
+  return { path, targetPoint: tileCenterPoint(targetCoord) };
+}
+
+/** Find ANY nearest strictly walkable, unblocked, unoccupied cell in `walkable` (last-resort safe stop). */
+export function findNearestSafeWalkableCell(
+  nearTile: GridCoord,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+  hardBlocked: ReadonlySet<string>,
+): GridPoint | null {
+  let best: GridCoord | null = null;
+  let bestDist = Infinity;
+  for (const key of walkable) {
+    if (blocked.has(key) || hardBlocked.has(key)) continue;
+    const [gxStr, gzStr] = key.split(",");
+    const gx = Number(gxStr);
+    const gz = Number(gzStr);
+    if (!Number.isFinite(gx) || !Number.isFinite(gz)) continue;
+    const dist = Math.hypot(gx - nearTile.gx, gz - nearTile.gz);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = { gx, gz };
+    }
+  }
+  return best ? tileCenterPoint(best) : null;
+}
+
+/**
+ * Convert a 4-neighbor tile path `[start, ..., goal]` into continuous cell-center waypoints
+ * ending at `finalPoint` (skipping the start tile when `path.length > 1`).
+ */
+export function idlePathToWaypoints(path: readonly GridCoord[], finalPoint: GridPoint): GridPoint[] {
+  if (path.length <= 1) return [{ ...finalPoint }];
+  const out: GridPoint[] = [];
+  for (let i = 1; i < path.length - 1; i += 1) {
+    const tile = path[i]!;
+    out.push({ gx: tile.gx + 0.5, gz: tile.gz + 0.5 });
+  }
+  out.push({ ...finalPoint });
+  return out;
+}
+
+function decorCellsOf(obj: TownObject, furniture: FurnitureManifest): GridCoord[] {
+  if (furniture.items[obj.assetId]) {
+    return placementCells(furniture, obj);
+  }
+  if (obj.kind === "decor" && WIDE_DECOR_IDS.has(obj.assetId)) {
+    return footprintCells({ gx: obj.gx, gz: obj.gz }, 1, 2, obj.rot);
+  }
+  return placementCells(furniture, obj);
+}
+
+/**
+ * Collect every walkable, unobstructed floor tile directly adjacent to an interesting lounge/decor
+ * piece. Guarantees no returned tile ever lies inside any furniture footprint or Guild Table cell.
+ */
+export function collectIdleDecorSpots(
+  objects: readonly TownObject[],
+  furniture: FurnitureManifest,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+): IdleDecorSpot[] {
+  const spots: IdleDecorSpot[] = [];
+  for (const obj of objects) {
+    if (!IDLE_LOUNGE_ASSET_IDS.has(obj.assetId)) continue;
+    const cells = decorCellsOf(obj, furniture);
+    if (cells.length === 0) continue;
+    const cx = cells.reduce((sum, c) => sum + c.gx + 0.5, 0) / cells.length;
+    const cz = cells.reduce((sum, c) => sum + c.gz + 0.5, 0) / cells.length;
+    const seen = new Set<string>();
+    for (const cell of cells) {
+      for (const [dx, dz] of ADJACENT_OFFSETS) {
+        const gx = cell.gx + dx;
+        const gz = cell.gz + dz;
+        const key = cellKey(gx, gz);
+        if (seen.has(key) || !walkable.has(key) || blocked.has(key)) continue;
+        seen.add(key);
+        const px = gx + 0.5;
+        const pz = gz + 0.5;
+        const vx = cx - px;
+        const vz = cz - pz;
+        const len = Math.hypot(vx, vz) || 1;
+        spots.push({
+          objectId: obj.id,
+          assetId: obj.assetId,
+          tile: { gx, gz },
+          point: { gx: px, gz: pz },
+          faceDir: { gx: vx / len, gz: vz / len },
+        });
+      }
+    }
+  }
+  return spots;
+}
+
+function buildSeatSets(
+  worldBlocked: ReadonlySet<string>,
+  seatId: SeatId,
+  seatCurrentTiles: ReadonlyMap<SeatId, string>,
+  reservedSpotBySeat: ReadonlyMap<SeatId, string>,
+  claimedTransitBySeat: ReadonlyMap<SeatId, string>,
+): { blocked: Set<string>; hardBlocked: Set<string> } {
+  const blocked = new Set<string>(worldBlocked);
+  const hardBlocked = new Set<string>();
+  for (const [otherId, tileKey] of seatCurrentTiles) {
+    if (otherId !== seatId) {
+      blocked.add(tileKey);
+      hardBlocked.add(tileKey);
+    }
+  }
+  for (const [otherId, spotKey] of reservedSpotBySeat) {
+    if (otherId !== seatId) {
+      blocked.add(spotKey);
+      hardBlocked.add(spotKey);
+    }
+  }
+  for (const [otherId, transitKey] of claimedTransitBySeat) {
+    if (otherId !== seatId) {
+      blocked.add(transitKey);
+      hardBlocked.add(transitKey);
+    }
+  }
+  return { blocked, hardBlocked };
+}
+
+function isAlignedOnOutgoingLeg(pos: GridPoint, corner: GridCoord, outgoing: GridCoord): boolean {
+  const cx = corner.gx + 0.5;
+  const cz = corner.gz + 0.5;
+  const ox = outgoing.gx + 0.5;
+  const oz = outgoing.gz + 0.5;
+  if (outgoing.gx === corner.gx) {
+    if (Math.abs(pos.gx - cx) > WAYPOINT_CENTER_EPSILON) return false;
+    const lo = Math.min(cz, oz) - WAYPOINT_CENTER_EPSILON;
+    const hi = Math.max(cz, oz) + WAYPOINT_CENTER_EPSILON;
+    return pos.gz >= lo && pos.gz <= hi;
+  }
+  if (outgoing.gz === corner.gz) {
+    if (Math.abs(pos.gz - cz) > WAYPOINT_CENTER_EPSILON) return false;
+    const lo = Math.min(cx, ox) - WAYPOINT_CENTER_EPSILON;
+    const hi = Math.max(cx, ox) + WAYPOINT_CENTER_EPSILON;
+    return pos.gx >= lo && pos.gx <= hi;
+  }
+  return false;
+}
+
+/**
+ * Exact center-arrival path advancement & validation:
+ * - Advances past `path[startIdx]` into `path[startIdx + 1]` once the companion reaches `path[startIdx + 1]`'s
+ *   exact center (`dist <= WAYPOINT_CENTER_EPSILON`) OR is already orthogonally aligned on the outgoing leg
+ *   `path[startIdx + 1] -> path[startIdx + 2]` (preventing both early corner cutting AND L-turn oscillation!).
+ * - Strictly validates EVERY remaining cell INCLUDING 1-cell cached routes against `walkable`, `hardBlocked`
+ *   (other seats), and `blocked` (furniture, exempting ONLY `allowGoalBlocked` for a seat's own chair).
+ */
+function trimAndValidatePath(
+  path: readonly GridCoord[],
+  pos: GridPoint,
+  goalTile: GridCoord,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+  hardBlocked: ReadonlySet<string>,
+  allowGoalBlocked: boolean,
+): GridCoord[] | null {
+  if (path.length === 0) return null;
+  const last = path[path.length - 1]!;
+  if (last.gx !== goalTile.gx || last.gz !== goalTile.gz) return null;
+
+  let startIdx = 0;
+  // Advance past waypoints whose exact center has been reached (or whose outgoing orthogonal leg is already entered).
+  while (startIdx + 1 < path.length) {
+    const next = path[startIdx + 1]!;
+    const distToNextCenter = Math.hypot(pos.gx - (next.gx + 0.5), pos.gz - (next.gz + 0.5));
+    const afterNext = startIdx + 2 < path.length ? path[startIdx + 2]! : null;
+    if (
+      distToNextCenter <= WAYPOINT_CENTER_EPSILON ||
+      (afterNext !== null && isAlignedOnOutgoingLeg(pos, next, afterNext))
+    ) {
+      startIdx += 1;
+    } else {
+      break;
+    }
+  }
+
+  // Verify the companion is still inside `path[startIdx]` or cleanly crossing into `path[startIdx + 1]`.
+  const currentTile = tileOfPoint(pos);
+  const anchor = path[startIdx]!;
+  const nextTile = startIdx + 1 < path.length ? path[startIdx + 1]! : null;
+  const inAnchor = currentTile.gx === anchor.gx && currentTile.gz === anchor.gz;
+  const inNext = nextTile !== null && currentTile.gx === nextTile.gx && currentTile.gz === nextTile.gz;
+  if (!inAnchor && !inNext) return null;
+
+  const remaining = path.slice(startIdx);
+  // Always validate the destination cell (even on a 1-cell cached route!) plus every intermediate cell.
+  const goalCell = remaining[remaining.length - 1]!;
+  const goalKey = cellKey(goalCell.gx, goalCell.gz);
+  if (!walkable.has(goalKey) || hardBlocked.has(goalKey)) return null;
+  if (!allowGoalBlocked && blocked.has(goalKey)) return null;
+
+  for (let i = 1; i < remaining.length - 1; i += 1) {
+    const t = remaining[i]!;
+    const key = cellKey(t.gx, t.gz);
+    if (!walkable.has(key) || hardBlocked.has(key) || blocked.has(key)) return null;
+  }
+  return remaining;
+}
+
+export class IdleLifePlanner {
+  private readonly states = new Map<SeatId, SeatStrollState>();
+
+  /** True while the seat is actively strolling to a decor spot or casually strolling back to its desk. */
+  isActive(seatId: SeatId): boolean {
+    const phase = this.states.get(seatId)?.phase;
+    return phase === "visiting" || phase === "returning";
+  }
+
+  /** True while the seat is returning home (either casually or under live work/approval preemption). */
+  isReturningHome(seatId: SeatId): boolean {
+    const phase = this.states.get(seatId)?.phase;
+    return phase === "returning" || phase === "preempted_returning";
+  }
+
+  /** Transition an actively strolling seat into live-validated preempted return (used on snapshot work/approval start). */
+  preemptSeatToReturn(seatId: SeatId): void {
+    const existing = this.states.get(seatId);
+    if (!existing) return;
+    if (existing.phase === "visiting" || existing.phase === "returning") {
+      existing.phase = "preempted_returning";
+      existing.spot = null;
+      existing.path = [];
+      existing.visitsThisTrip = 0;
+      existing.step += 1;
+      existing.timerS = nextIdleWaitS(seatId, existing.step);
+    }
+  }
+
+  /** Transition a seat parked away from home (e.g. at a safe fallback cell) into `preempted_returning` so BFS routes it home safely. */
+  markSeatNeedsReturn(seatId: SeatId): void {
+    const existing = this.states.get(seatId);
+    if (!existing) {
+      this.states.set(seatId, {
+        phase: "preempted_returning",
+        timerS: nextIdleWaitS(seatId, 0),
+        step: 0,
+        spot: null,
+        lastObjectId: null,
+        visitsThisTrip: 0,
+        path: [],
+      });
+      return;
+    }
+    if (existing.phase !== "preempted_returning") {
+      existing.phase = "preempted_returning";
+      existing.spot = null;
+      existing.path = [];
+      existing.visitsThisTrip = 0;
+    }
+  }
+
+  /** Immediately clear any active stroll or return state for a seat (e.g. on drag start or station change). */
+  cancelSeat(seatId: SeatId): void {
+    const existing = this.states.get(seatId);
+    if (!existing) return;
+    existing.phase = "at_home";
+    existing.spot = null;
+    existing.path = [];
+    existing.visitsThisTrip = 0;
+    existing.step += 1;
+    existing.timerS = nextIdleWaitS(seatId, existing.step);
+  }
+
+  /** Remove all tracked seat states. */
+  clear(): void {
+    this.states.clear();
+  }
+
+  /** Advance idle stroll timers and emit per-seat BFS-routed, transit-arbitrated locomotion directives. */
+  update(
+    dt: number,
+    seats: readonly IdleSeatInput[],
+    world: IdleWorldContext,
+    motionOrOptions: boolean | IdleUpdateOptions,
+  ): Map<SeatId, IdleSeatDirective> {
+    const reduceMotion = typeof motionOrOptions === "boolean" ? motionOrOptions : motionOrOptions.reduceMotion;
+    const pausedForBuild = typeof motionOrOptions === "boolean" ? false : (motionOrOptions.pausedForBuild ?? false);
+    const globalSuspended = reduceMotion || pausedForBuild;
+
+    const directives = new Map<SeatId, IdleSeatDirective>();
+    const aliveIds = new Set<SeatId>();
+    const seatCurrentTiles = new Map<SeatId, string>();
+    const reservedSpotBySeat = new Map<SeatId, string>();
+    /** Next-cell transit claims shared across ALL seats in this frame so no two seats claim the same transit cell. */
+    const claimedTransitBySeat = new Map<SeatId, string>();
+
+    for (const seat of seats) {
+      aliveIds.add(seat.seatId);
+      const currentTile = cellKey(Math.floor(seat.pos.gx), Math.floor(seat.pos.gz));
+      seatCurrentTiles.set(seat.seatId, currentTile);
+      const st = this.states.get(seat.seatId);
+      if (st?.phase === "visiting" && st.spot && isSeatIdleEligible(seat, globalSuspended)) {
+        reservedSpotBySeat.set(seat.seatId, cellKey(st.spot.tile.gx, st.spot.tile.gz));
+      } else if (st?.phase === "preempted_returning" && st.path.length > 0) {
+        const dest = st.path[st.path.length - 1]!;
+        reservedSpotBySeat.set(seat.seatId, cellKey(dest.gx, dest.gz));
+      }
+    }
+
+    for (const seatId of [...this.states.keys()]) {
+      if (!aliveIds.has(seatId)) this.states.delete(seatId);
+    }
+
+    const spotLookup = new Set<string>(world.spots.map((s) => `${s.objectId}@${cellKey(s.tile.gx, s.tile.gz)}`));
+
+    const claimNextCellForPath = (seatId: SeatId, path: readonly GridCoord[], currentKey: string): void => {
+      const next = path.length > 1 ? path[1]! : path[0];
+      claimedTransitBySeat.set(seatId, next ? cellKey(next.gx, next.gz) : currentKey);
+    };
+
+    /** Plan or hold a safe return route (exempts furniture ONLY for the seat's own chair; stops at a safe walkable & unoccupied cell if home is unavailable). */
+    const resolveReturnRoute = (
+      seat: IdleSeatInput,
+      state: SeatStrollState,
+      currentTile: GridCoord,
+      homeTile: GridCoord,
+      blocked: ReadonlySet<string>,
+      hardBlocked: ReadonlySet<string>,
+    ): { waypoints: GridPoint[]; snap: boolean; reachedSafeStop: boolean } => {
+      const currentKey = cellKey(currentTile.gx, currentTile.gz);
+      const homeKey = cellKey(homeTile.gx, homeTile.gz);
+      const allowHomeFurniture = seat.hasStationChair === true;
+
+      // 1. Keep existing path if still valid against live occupancy, walkability & transit claims.
+      let route = trimAndValidatePath(
+        state.path,
+        seat.pos,
+        homeTile,
+        world.walkable,
+        blocked,
+        hardBlocked,
+        allowHomeFurniture,
+      );
+      if (!route) {
+        route = findIdleGridPath(currentTile, homeTile, world.walkable, blocked, {
+          allowStartBlocked: true,
+          allowGoalBlocked: allowHomeFurniture,
+          hardBlocked,
+        });
+      }
+      if (route) {
+        state.path = route;
+        claimNextCellForPath(seat.seatId, route, currentKey);
+        return { waypoints: idlePathToWaypoints(route, seat.homePoint), snap: false, reachedSafeStop: false };
+      }
+
+      // 2. If home itself is valid & unoccupied and blocked only by transient transit claims or another seat
+      // standing in the corridor, HOLD safely in place!
+      const staticHardBlocked = new Set<string>();
+      for (const [otherId, tileKey] of seatCurrentTiles) {
+        if (otherId !== seat.seatId) {
+          staticHardBlocked.add(tileKey);
+        }
+      }
+      const homeSafeToEnter =
+        world.walkable.has(homeKey) &&
+        !staticHardBlocked.has(homeKey) &&
+        (allowHomeFurniture || !world.blocked.has(homeKey));
+
+      if (homeSafeToEnter) {
+        const furnitureOnlyHomePath = findIdleGridPath(currentTile, homeTile, world.walkable, world.blocked, {
+          allowStartBlocked: true,
+          allowGoalBlocked: allowHomeFurniture,
+        });
+        if (furnitureOnlyHomePath) {
+          state.path = [];
+          claimedTransitBySeat.set(seat.seatId, currentKey);
+          return { waypoints: [{ ...seat.pos }], snap: false, reachedSafeStop: false };
+        }
+      }
+
+      // 3. Home tile is void, occupied by another seat, blocked by furniture (for unseated home), or walled off!
+      // NEVER enter a void, occupied cell, or non-chair furniture cell: stop at a strictly walkable & unoccupied safe cell.
+      const safeFallback = findNearestSafeReturnPath(currentTile, homeTile, world.walkable, blocked, hardBlocked);
+      if (!homeSafeToEnter) {
+        if (safeFallback && safeFallback.path.length > 1) {
+          const destCoord = safeFallback.path[safeFallback.path.length - 1]!;
+          state.path = safeFallback.path;
+          reservedSpotBySeat.set(seat.seatId, cellKey(destCoord.gx, destCoord.gz));
+          claimNextCellForPath(seat.seatId, safeFallback.path, currentKey);
+          return {
+            waypoints: idlePathToWaypoints(safeFallback.path, safeFallback.targetPoint),
+            snap: false,
+            reachedSafeStop: false,
+          };
+        }
+        state.path = [];
+        if (world.walkable.has(currentKey) && !world.blocked.has(currentKey) && !staticHardBlocked.has(currentKey)) {
+          claimedTransitBySeat.set(seat.seatId, currentKey);
+          return { waypoints: [tileCenterPoint(currentTile)], snap: false, reachedSafeStop: true };
+        }
+        const nearestSafe = findNearestSafeWalkableCell(currentTile, world.walkable, blocked, hardBlocked);
+        if (nearestSafe) {
+          const safeTile = tileOfPoint(nearestSafe);
+          claimedTransitBySeat.set(seat.seatId, cellKey(safeTile.gx, safeTile.gz));
+          return { waypoints: [nearestSafe], snap: true, reachedSafeStop: true };
+        }
+        return { waypoints: [{ ...seat.pos }], snap: false, reachedSafeStop: true };
+      }
+
+      // Home itself is valid & unoccupied, but walled off by static furniture/void -> snap home cleanly.
+      state.path = [];
+      return { waypoints: [], snap: true, reachedSafeStop: true };
+    };
+
+    for (const seat of seats) {
+      let state = this.states.get(seat.seatId);
+      if (!state) {
+        state = {
+          phase: "at_home",
+          timerS: nextIdleWaitS(seat.seatId, 0),
+          step: 0,
+          spot: null,
+          lastObjectId: null,
+          visitsThisTrip: 0,
+          path: [],
+        };
+        this.states.set(seat.seatId, state);
+      }
+
+      const currentTile = tileOfPoint(seat.pos);
+      const currentKey = cellKey(currentTile.gx, currentTile.gz);
+      const homeTile = tileOfPoint(seat.homePoint);
+      const homeKey = cellKey(homeTile.gx, homeTile.gz);
+      const { blocked: seatBlocked, hardBlocked } = buildSeatSets(
+        world.blocked,
+        seat.seatId,
+        seatCurrentTiles,
+        reservedSpotBySeat,
+        claimedTransitBySeat,
+      );
+
+      if (!isSeatIdleEligible(seat, globalSuspended)) {
+        const wasStrolling = state.phase === "visiting" || state.phase === "returning";
+        const wasPreemptedReturning = state.phase === "preempted_returning";
+
+        // Dragging or manual floor override owns the character immediately (never pull back to desk!).
+        if (seat.isDragging || seat.hasManualFloorOverride) {
+          if (state.phase !== "at_home") {
+            state.phase = "at_home";
+            state.spot = null;
+            state.path = [];
+            state.visitsThisTrip = 0;
+            state.step += 1;
+            state.timerS = nextIdleWaitS(seat.seatId, state.step);
+            reservedSpotBySeat.delete(seat.seatId);
+          }
+          directives.set(seat.seatId, { kind: "none" });
+          continue;
+        }
+
+        if (!wasStrolling && !wasPreemptedReturning) {
+          directives.set(seat.seatId, { kind: "none" });
+          continue;
+        }
+
+        // Build Mode or reduceMotion: cancel cleanly and snap home ONLY if home is walkable, unoccupied,
+        // and unblocked (exempting furniture ONLY for the seat's own chair)!
+        const allowHomeFurniture = seat.hasStationChair === true;
+        const homeSafe =
+          world.walkable.has(homeKey) &&
+          !hardBlocked.has(homeKey) &&
+          (allowHomeFurniture || !world.blocked.has(homeKey));
+
+        if (reduceMotion) {
+          state.phase = "at_home";
+          state.spot = null;
+          state.path = [];
+          state.visitsThisTrip = 0;
+          state.step += 1;
+          state.timerS = nextIdleWaitS(seat.seatId, state.step);
+          reservedSpotBySeat.delete(seat.seatId);
+          if (homeSafe) {
+            claimedTransitBySeat.set(seat.seatId, homeKey);
+            directives.set(seat.seatId, { kind: "preempt_home", waypoints: [], snap: true });
+          } else {
+            const safeFallback = findNearestSafeReturnPath(
+              currentTile,
+              homeTile,
+              world.walkable,
+              seatBlocked,
+              hardBlocked,
+            );
+            const fallbackPoint =
+              safeFallback?.targetPoint ??
+              findNearestSafeWalkableCell(currentTile, world.walkable, seatBlocked, hardBlocked) ??
+              { ...seat.pos };
+            const fallbackTile = tileOfPoint(fallbackPoint);
+            claimedTransitBySeat.set(seat.seatId, cellKey(fallbackTile.gx, fallbackTile.gz));
+            directives.set(seat.seatId, { kind: "preempt_home", waypoints: [fallbackPoint], snap: true });
+          }
+          continue;
+        }
+
+        if (pausedForBuild) {
+          // Normal motion in Build Mode: NEVER snap across obstacles!
+          // Route via BFS to home if reachable, else via BFS to a distinct reachable safe fallback,
+          // else hold cleanly in place and keep revalidating every tick until a path opens.
+          if (wasStrolling) {
+            state.phase = "preempted_returning";
+            state.spot = null;
+            state.path = [];
+            state.visitsThisTrip = 0;
+            state.step += 1;
+            state.timerS = nextIdleWaitS(seat.seatId, state.step);
+            reservedSpotBySeat.delete(seat.seatId);
+          }
+
+          const homeDist = Math.hypot(seat.pos.gx - seat.homePoint.gx, seat.pos.gz - seat.homePoint.gz);
+          if (homeDist <= ARRIVAL_EPSILON_TILES && homeSafe) {
+            state.phase = "at_home";
+            state.path = [];
+            reservedSpotBySeat.delete(seat.seatId);
+            claimedTransitBySeat.set(seat.seatId, homeKey);
+            directives.set(seat.seatId, {
+              kind: "preempt_home",
+              waypoints: [seat.homePoint],
+              snap: false,
+            });
+            continue;
+          }
+
+          if (homeSafe) {
+            let homeRoute = trimAndValidatePath(
+              state.path,
+              seat.pos,
+              homeTile,
+              world.walkable,
+              seatBlocked,
+              hardBlocked,
+              allowHomeFurniture,
+            );
+            if (!homeRoute) {
+              homeRoute = findIdleGridPath(currentTile, homeTile, world.walkable, seatBlocked, {
+                allowStartBlocked: true,
+                allowGoalBlocked: allowHomeFurniture,
+                hardBlocked,
+              });
+            }
+            if (homeRoute) {
+              state.phase = "preempted_returning";
+              state.path = homeRoute;
+              reservedSpotBySeat.set(seat.seatId, homeKey);
+              claimNextCellForPath(seat.seatId, homeRoute, currentKey);
+              directives.set(seat.seatId, {
+                kind: "preempt_home",
+                waypoints: idlePathToWaypoints(homeRoute, seat.homePoint),
+                snap: false,
+              });
+              continue;
+            }
+          }
+
+          let fallbackRoute: { path: GridCoord[]; targetPoint: GridPoint } | null = null;
+          let hadCachedFallback = false;
+          if (state.path.length > 0) {
+            const cachedDest = state.path[state.path.length - 1]!;
+            const validCached = trimAndValidatePath(
+              state.path,
+              seat.pos,
+              cachedDest,
+              world.walkable,
+              seatBlocked,
+              hardBlocked,
+              false,
+            );
+            if (validCached) {
+              fallbackRoute = { path: validCached, targetPoint: tileCenterPoint(cachedDest) };
+              hadCachedFallback = true;
+            }
+          }
+          if (!fallbackRoute) {
+            fallbackRoute = findNearestSafeReturnPath(
+              currentTile,
+              homeTile,
+              world.walkable,
+              seatBlocked,
+              hardBlocked,
+            );
+          }
+
+          if (fallbackRoute && fallbackRoute.path.length > 1) {
+            const destCoord = fallbackRoute.path[fallbackRoute.path.length - 1]!;
+            const destKey = cellKey(destCoord.gx, destCoord.gz);
+            state.phase = "preempted_returning";
+            state.path = fallbackRoute.path;
+            reservedSpotBySeat.set(seat.seatId, destKey);
+            claimNextCellForPath(seat.seatId, fallbackRoute.path, currentKey);
+            directives.set(seat.seatId, {
+              kind: "preempt_home",
+              waypoints: idlePathToWaypoints(fallbackRoute.path, fallbackRoute.targetPoint),
+              snap: false,
+            });
+            continue;
+          }
+
+          if (fallbackRoute && !homeSafe && hadCachedFallback) {
+            const destCoord = fallbackRoute.path[fallbackRoute.path.length - 1]!;
+            const destKey = cellKey(destCoord.gx, destCoord.gz);
+            const distToFallback = Math.hypot(
+              seat.pos.gx - fallbackRoute.targetPoint.gx,
+              seat.pos.gz - fallbackRoute.targetPoint.gz,
+            );
+            if (distToFallback <= ARRIVAL_EPSILON_TILES) {
+              state.phase = "at_home";
+              state.path = [];
+              reservedSpotBySeat.delete(seat.seatId);
+              claimedTransitBySeat.set(seat.seatId, destKey);
+              directives.set(seat.seatId, {
+                kind: "preempt_home",
+                waypoints: [fallbackRoute.targetPoint],
+                snap: false,
+              });
+              continue;
+            }
+          }
+
+          // Isolated on current tile or walled off from home/any multi-tile fallback:
+          // Hold cleanly in place (`snap: false`) and stay in `preempted_returning` to revalidate every tick.
+          state.phase = "preempted_returning";
+          state.path = [];
+          reservedSpotBySeat.delete(seat.seatId);
+          claimedTransitBySeat.set(seat.seatId, currentKey);
+          directives.set(seat.seatId, {
+            kind: "preempt_home",
+            waypoints: [{ ...seat.pos }],
+            snap: false,
+          });
+          continue;
+        }
+
+        // Work turn / approval / autonomy change: keep under LIVE per-tick route & occupancy validation!
+        if (wasStrolling) {
+          state.phase = "preempted_returning";
+          state.spot = null;
+          state.path = [];
+          state.visitsThisTrip = 0;
+          state.step += 1;
+          state.timerS = nextIdleWaitS(seat.seatId, state.step);
+          reservedSpotBySeat.delete(seat.seatId);
+        }
+
+        const homeDist = Math.hypot(seat.pos.gx - seat.homePoint.gx, seat.pos.gz - seat.homePoint.gz);
+        if (homeDist <= ARRIVAL_EPSILON_TILES && homeSafe) {
+          state.phase = "at_home";
+          state.path = [];
+          // On the transition tick from an active stroll, emit `preempt_home` (snap) so CharacterLayer clears
+          // any queued outbound stroll waypoints and restores seated placement immediately.
+          directives.set(
+            seat.seatId,
+            wasStrolling ? { kind: "preempt_home", waypoints: [], snap: true } : { kind: "none" },
+          );
+          continue;
+        }
+
+        const resolved = resolveReturnRoute(seat, state, currentTile, homeTile, seatBlocked, hardBlocked);
+        if (resolved.snap) {
+          state.phase = "at_home";
+          state.path = [];
+        }
+        directives.set(seat.seatId, {
+          kind: "preempt_home",
+          waypoints: resolved.waypoints,
+          snap: resolved.snap,
+        });
+        continue;
+      }
+
+      // Seat became idle-eligible again while still on a preempted return -> finish returning casually.
+      if (state.phase === "preempted_returning") {
+        state.phase = "returning";
+      }
+
+      if (state.phase === "at_home") {
+        state.timerS -= dt;
+        if (state.timerS > 0) {
+          directives.set(seat.seatId, { kind: "none" });
+          continue;
+        }
+        const picked = this.pickReachableSpot(
+          seat.seatId,
+          state.step,
+          state.lastObjectId,
+          currentTile,
+          world,
+          seatBlocked,
+        );
+        state.step += 1;
+        if (!picked) {
+          state.timerS = nextIdleWaitS(seat.seatId, state.step);
+          directives.set(seat.seatId, { kind: "none" });
+          continue;
+        }
+        const tileKey = cellKey(picked.spot.tile.gx, picked.spot.tile.gz);
+        reservedSpotBySeat.set(seat.seatId, tileKey);
+        claimNextCellForPath(seat.seatId, picked.path, currentKey);
+        state.phase = "visiting";
+        state.spot = picked.spot;
+        state.path = picked.path;
+        state.lastObjectId = picked.spot.objectId;
+        state.visitsThisTrip = 1;
+        state.timerS = nextIdlePauseS(seat.seatId, state.step);
+        directives.set(seat.seatId, {
+          kind: "stroll",
+          point: picked.spot.point,
+          waypoints: idlePathToWaypoints(picked.path, picked.spot.point),
+          faceDir: picked.spot.faceDir,
+          objectId: picked.spot.objectId,
+          tileKey,
+          speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+        });
+        continue;
+      }
+
+      if (state.phase === "visiting") {
+        const spot = state.spot;
+        const tileKey = spot ? cellKey(spot.tile.gx, spot.tile.gz) : "";
+        const spotStillValid =
+          spot !== null &&
+          world.walkable.has(tileKey) &&
+          !seatBlocked.has(tileKey) &&
+          spotLookup.has(`${spot.objectId}@${tileKey}`);
+
+        // Revalidate active path against live occupancy & transit claims; replan via BFS if blocked.
+        let activePath = spotStillValid
+          ? trimAndValidatePath(state.path, seat.pos, spot.tile, world.walkable, seatBlocked, hardBlocked, false)
+          : null;
+        if (spotStillValid && !activePath) {
+          activePath = findIdleGridPath(currentTile, spot.tile, world.walkable, seatBlocked, {
+            allowStartBlocked: true,
+            allowGoalBlocked: false,
+            hardBlocked,
+          });
+        }
+
+        // If the spot is still statically reachable, only blocked transiently by another seat's transit
+        // claim this tick (e.g. a narrow plus-corridor bottleneck), HOLD in current cell for this tick!
+        if (spot && spotStillValid && !activePath) {
+          const staticBlocked = new Set<string>(world.blocked);
+          const staticHardBlocked = new Set<string>();
+          for (const [otherId, tKey] of seatCurrentTiles) {
+            if (otherId !== seat.seatId) {
+              staticBlocked.add(tKey);
+              staticHardBlocked.add(tKey);
+            }
+          }
+          for (const [otherId, sKey] of reservedSpotBySeat) {
+            if (otherId !== seat.seatId) {
+              staticBlocked.add(sKey);
+              staticHardBlocked.add(sKey);
+            }
+          }
+          const staticPath = findIdleGridPath(currentTile, spot.tile, world.walkable, staticBlocked, {
+            allowStartBlocked: true,
+            allowGoalBlocked: false,
+            hardBlocked: staticHardBlocked,
+          });
+          if (staticPath) {
+            claimedTransitBySeat.set(seat.seatId, currentKey);
+            directives.set(seat.seatId, {
+              kind: "stroll",
+              point: spot.point,
+              waypoints: [{ ...seat.pos }],
+              faceDir: spot.faceDir,
+              objectId: spot.objectId,
+              tileKey,
+              speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+            });
+            continue;
+          }
+        }
+
+        if (!spot || !spotStillValid || !activePath) {
+          reservedSpotBySeat.delete(seat.seatId);
+          state.phase = "returning";
+          state.spot = null;
+          state.visitsThisTrip = 0;
+          state.step += 1;
+          const resolved = resolveReturnRoute(seat, state, currentTile, homeTile, seatBlocked, hardBlocked);
+          if (resolved.snap) {
+            state.phase = "at_home";
+            state.path = [];
+          }
+          directives.set(seat.seatId, {
+            kind: "return_home",
+            waypoints: resolved.waypoints,
+            snap: resolved.snap,
+            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+          });
+          continue;
+        }
+
+        state.path = activePath;
+        claimNextCellForPath(seat.seatId, activePath, currentKey);
+        const dist = Math.hypot(seat.pos.gx - spot.point.gx, seat.pos.gz - spot.point.gz);
+        if (dist <= ARRIVAL_EPSILON_TILES) {
+          state.timerS -= dt;
+        }
+        if (state.timerS > 0) {
+          directives.set(seat.seatId, {
+            kind: "stroll",
+            point: spot.point,
+            waypoints: idlePathToWaypoints(activePath, spot.point),
+            faceDir: spot.faceDir,
+            objectId: spot.objectId,
+            tileKey,
+            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+          });
+          continue;
+        }
+
+        // Cozy pause finished: optionally visit one more BFS-reachable decor item, otherwise stroll home.
+        reservedSpotBySeat.delete(seat.seatId);
+        const visitAnother = state.visitsThisTrip < 2 && hashSeatStep(seat.seatId, state.step + 31) % 2 === 1;
+        const nextPick = visitAnother
+          ? this.pickReachableSpot(seat.seatId, state.step, state.lastObjectId, currentTile, world, seatBlocked)
+          : null;
+        state.step += 1;
+        if (nextPick) {
+          const nextKey = cellKey(nextPick.spot.tile.gx, nextPick.spot.tile.gz);
+          reservedSpotBySeat.set(seat.seatId, nextKey);
+          claimNextCellForPath(seat.seatId, nextPick.path, currentKey);
+          state.spot = nextPick.spot;
+          state.path = nextPick.path;
+          state.lastObjectId = nextPick.spot.objectId;
+          state.visitsThisTrip += 1;
+          state.timerS = nextIdlePauseS(seat.seatId, state.step);
+          directives.set(seat.seatId, {
+            kind: "stroll",
+            point: nextPick.spot.point,
+            waypoints: idlePathToWaypoints(nextPick.path, nextPick.spot.point),
+            faceDir: nextPick.spot.faceDir,
+            objectId: nextPick.spot.objectId,
+            tileKey: nextKey,
+            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+          });
+        } else {
+          state.phase = "returning";
+          state.spot = null;
+          state.visitsThisTrip = 0;
+          const resolved = resolveReturnRoute(seat, state, currentTile, homeTile, seatBlocked, hardBlocked);
+          if (resolved.snap) {
+            state.phase = "at_home";
+            state.path = [];
+          }
+          directives.set(seat.seatId, {
+            kind: "return_home",
+            waypoints: resolved.waypoints,
+            snap: resolved.snap,
+            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+          });
+        }
+        continue;
+      }
+
+      // phase === "returning"
+      const allowReturnHomeFurniture = seat.hasStationChair === true;
+      const returnHomeSafe =
+        world.walkable.has(homeKey) &&
+        !hardBlocked.has(homeKey) &&
+        (allowReturnHomeFurniture || !world.blocked.has(homeKey));
+      const homeDist = Math.hypot(seat.pos.gx - seat.homePoint.gx, seat.pos.gz - seat.homePoint.gz);
+      if (homeDist <= ARRIVAL_EPSILON_TILES && returnHomeSafe) {
+        state.phase = "at_home";
+        state.spot = null;
+        state.path = [];
+        state.visitsThisTrip = 0;
+        state.step += 1;
+        state.timerS = nextIdleWaitS(seat.seatId, state.step);
+        directives.set(seat.seatId, { kind: "none" });
+        continue;
+      }
+
+      const resolved = resolveReturnRoute(seat, state, currentTile, homeTile, seatBlocked, hardBlocked);
+      if (resolved.snap) {
+        state.phase = "at_home";
+        state.spot = null;
+        state.path = [];
+        state.visitsThisTrip = 0;
+        state.step += 1;
+        state.timerS = nextIdleWaitS(seat.seatId, state.step);
+      }
+      directives.set(seat.seatId, {
+        kind: "return_home",
+        waypoints: resolved.waypoints,
+        snap: resolved.snap,
+        speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+      });
+    }
+
+    return directives;
+  }
+
+  /** Build ONE BFS reachability tree from `startTile`, filter spots in O(1), and reconstruct only the winner! */
+  private pickReachableSpot(
+    seatId: SeatId,
+    step: number,
+    lastObjectId: ObjectId | null,
+    startTile: GridCoord,
+    world: IdleWorldContext,
+    seatBlocked: ReadonlySet<string>,
+  ): { spot: IdleDecorSpot; path: GridCoord[] } | null {
+    const startKey = cellKey(startTile.gx, startTile.gz);
+    const reach = computeIdleReachabilityMap(startTile, world.walkable, seatBlocked, true);
+    const reachableSpots: IdleDecorSpot[] = [];
+
+    for (const spot of world.spots) {
+      const key = cellKey(spot.tile.gx, spot.tile.gz);
+      if (key === startKey) continue;
+      if (!reach.parent.has(key)) continue;
+      reachableSpots.push(spot);
+    }
+    if (reachableSpots.length === 0) return null;
+
+    const distinct = lastObjectId ? reachableSpots.filter((spot) => spot.objectId !== lastObjectId) : reachableSpots;
+    const pool = distinct.length > 0 ? distinct : reachableSpots;
+    const chosen = pool[hashSeatStep(seatId, step) % pool.length];
+    if (!chosen) return null;
+
+    const path = reconstructReachabilityPath(reach, cellKey(chosen.tile.gx, chosen.tile.gz));
+    if (!path) return null;
+    return { spot: chosen, path };
+  }
+}

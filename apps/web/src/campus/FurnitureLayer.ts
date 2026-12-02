@@ -365,7 +365,13 @@ export class FurnitureLayer {
   private addContactShadows(entry: PlacedFurniture): void {
     const { shadow, loader, proj } = this.deps;
     if (!shadow.enabled) return;
-    const anchor = itemAnchorPoint(entry.gx, entry.gz);
+    const anchor =
+      !entry.seat && entry.cells.length > 1
+        ? {
+            gx: entry.cells.reduce((sum, cell) => sum + cell.gx + 0.5, 0) / entry.cells.length,
+            gz: entry.cells.reduce((sum, cell) => sum + cell.gz + 0.5, 0) / entry.cells.length,
+          }
+        : itemAnchorPoint(entry.gx, entry.gz);
     const base = gridToWorld(anchor.gx, anchor.gz, 0, proj);
     const { rx, ry, offsetY } = entry.item.shadow;
     const blob = (cx: number, cy: number, ex: number, ey: number, alpha: number): void => {

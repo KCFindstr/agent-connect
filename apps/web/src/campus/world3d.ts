@@ -24,6 +24,7 @@ import {
   MeshBasicMaterial,
   RepeatWrapping,
   TubeGeometry,
+  Vector2,
   Vector3,
   type Curve,
   type Material,
@@ -355,6 +356,158 @@ export function spriteArtMaterials(map: Texture, color = 0xffffff): SpriteArtMat
     edge,
     edgeOnlyUniform,
   };
+}
+
+// ── Character grading + 2D rim light ─────────────────────────────────────────
+
+/**
+ * Per-character light uniforms shared by every part of one rig (both passes), updated in place each
+ * frame from `LightingRig` (theme x mood grade + nearest lantern / neon glow).
+ */
+export interface CharacterShadeUniforms {
+  /** Multiply applied to the unmatted art colour (theme ambient). */
+  uAmbient: { value: Vector3 };
+  /** Saturation (1 = untouched art). */
+  uSaturation: { value: number };
+  /** Multiply pulled into the darker tones (`uShadowStrength` x shadow mask). */
+  uShadowTint: { value: Vector3 };
+  uShadowStrength: { value: number };
+  /** Additive rim colour (pre-scaled by its strength) and screen-space direction toward the light. */
+  uRimColor: { value: Vector3 };
+  uRimDir: { value: Vector2 };
+  /** Texels between the alpha-gradient taps (rim thickness is ~3 taps). */
+  uRimWidth: { value: number };
+}
+
+export function createCharacterShadeUniforms(): CharacterShadeUniforms {
+  return {
+    uAmbient: { value: new Vector3(1, 1, 1) },
+    uSaturation: { value: 1 },
+    uShadowTint: { value: new Vector3(1, 1, 1) },
+    uShadowStrength: { value: 0 },
+    uRimColor: { value: new Vector3(0, 0, 0) },
+    uRimDir: { value: new Vector2(-0.6, 0.8) },
+    uRimWidth: { value: 2.5 },
+  };
+}
+
+const CHARACTER_SHADE_DECLS = /* glsl */ `
+uniform vec3 uAmbient;
+uniform float uSaturation;
+uniform vec3 uShadowTint;
+uniform float uShadowStrength;
+uniform vec3 uRimColor;
+uniform vec2 uRimDir;
+uniform float uRimWidth;
+uniform float uRimScale;
+uniform float uEdgeOnly;
+`;
+
+/**
+ * Unmatte + grade + alpha-edge rim light (linear-light values: pack art is sRGB-decoded on sampling,
+ * so luma thresholds are linear). The screen-space light direction is carried into texture
+ * space through the UV derivatives (so mirrored, rotated and CPU-deformed parts all light correctly),
+ * then 3 alpha taps toward the light find the silhouette edge facing it. Derivatives are taken before
+ * the edge-pass discard; the cutout pass compiles the same body with `uEdgeOnly = 0`.
+ * `uRimScale` is per material (1 = silhouette parts, 0 = inner overlays such as eye patches, whose
+ * feathered patch border is not a silhouette edge and must never glow), while the grade itself
+ * (ambient, saturation, shadow tint) stays shared by the whole rig.
+ */
+const CHARACTER_MAP_FRAGMENT = /* glsl */ `
+#ifdef USE_MAP
+  vec2 rimDx = dFdx( vMapUv );
+  vec2 rimDy = dFdy( vMapUv );
+  vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+  if ( uEdgeOnly > 0.5 && sampledDiffuseColor.a >= 0.5 ) discard;
+  vec3 artRgb = min( sampledDiffuseColor.rgb / max( sampledDiffuseColor.a, 1e-3 ), vec3( 1.0 ) );
+  float artLuma = dot( artRgb, vec3( 0.299, 0.587, 0.114 ) );
+  artRgb = max( mix( vec3( artLuma ), artRgb, uSaturation ), vec3( 0.0 ) );
+  float shadowMask = 1.0 - smoothstep( 0.02, 0.35, artLuma );
+  artRgb = mix( artRgb, artRgb * uShadowTint, shadowMask * uShadowStrength );
+  artRgb *= uAmbient;
+  if ( uRimScale > 0.001 && dot( uRimColor, vec3( 1.0 ) ) > 0.002 ) {
+    vec2 texSize = vec2( textureSize( map, 0 ) );
+    vec2 rimStep = ( rimDx * uRimDir.x + rimDy * uRimDir.y ) * texSize;
+    float rimLen = length( rimStep );
+    if ( rimLen > 1e-6 ) {
+      rimStep = rimStep / ( rimLen * texSize ) * uRimWidth;
+      float a1 = texture2D( map, vMapUv + rimStep ).a;
+      float a2 = texture2D( map, vMapUv + rimStep * 2.0 ).a;
+      float a3 = texture2D( map, vMapUv + rimStep * 3.0 ).a;
+      float open = clamp( 1.0 - ( a1 * 0.45 + a2 * 0.35 + a3 * 0.2 ), 0.0, 1.0 );
+      artRgb += uRimColor * ( uRimScale * open * mix( 0.25, 1.0, smoothstep( 0.03, 0.3, artLuma ) ) );
+    }
+  }
+  diffuseColor *= vec4( min( artRgb, vec3( 1.0 ) ), sampledDiffuseColor.a );
+#endif
+`;
+
+export interface CharacterMaterials extends SpriteArtMaterials {
+  /** Rig-wide grade + rim uniforms (shared by reference across every part and overlay of one rig). */
+  shade: CharacterShadeUniforms;
+  /** Per-material rim-light multiplier (`uRimScale`), shared by this pair's cutout + edge passes. */
+  rimScale: { value: number };
+}
+
+export interface CharacterMaterialOptions {
+  /** Rim-light multiplier for this part (default 1; 0 for inner overlays such as eye patches). */
+  rimScale?: number;
+}
+
+/**
+ * Character variant of `spriteArtMaterials`: the identical disjoint 2-pass split (depth cutout at
+ * `alpha >= 0.5`, edge blend below it, unmatted so there are no dark fringes) plus the theme/mood grade
+ * and the dynamic 2D rim light. `shade` is shared by reference across a rig's parts; `edgeOnly` may
+ * also be shared so a whole rig fades together; `rimScale` is owned by this material pair.
+ */
+export function characterMaterials(
+  map: Texture,
+  color: number,
+  shade: CharacterShadeUniforms,
+  edgeOnlyUniform: { value: number } = { value: 1 },
+  options: CharacterMaterialOptions = {},
+): CharacterMaterials {
+  const cutoutEdgeOnly = { value: 0 };
+  const rimScale = { value: Math.max(0, options.rimScale ?? 1) };
+  const install =
+    (edgeOnly: { value: number }) =>
+    (shader: { uniforms: Record<string, { value: unknown }>; fragmentShader: string }): void => {
+      shader.uniforms.uAmbient = shade.uAmbient;
+      shader.uniforms.uSaturation = shade.uSaturation;
+      shader.uniforms.uShadowTint = shade.uShadowTint;
+      shader.uniforms.uShadowStrength = shade.uShadowStrength;
+      shader.uniforms.uRimColor = shade.uRimColor;
+      shader.uniforms.uRimDir = shade.uRimDir;
+      shader.uniforms.uRimWidth = shade.uRimWidth;
+      shader.uniforms.uRimScale = rimScale;
+      shader.uniforms.uEdgeOnly = edgeOnly;
+      shader.fragmentShader = `${CHARACTER_SHADE_DECLS}${shader.fragmentShader.replace("#include <map_fragment>", CHARACTER_MAP_FRAGMENT)}`;
+    };
+  const cutout = new MeshBasicMaterial({
+    map,
+    color,
+    alphaTest: CUTOUT_ALPHA_TEST,
+    transparent: false,
+    depthWrite: true,
+    depthTest: true,
+    side: DoubleSide,
+    toneMapped: false,
+  });
+  cutout.onBeforeCompile = install(cutoutEdgeOnly);
+  cutout.customProgramCacheKey = () => "acr-character-cutout";
+  const edge = new MeshBasicMaterial({
+    map,
+    color,
+    alphaTest: 0.004,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    side: DoubleSide,
+    toneMapped: false,
+  });
+  edge.onBeforeCompile = install(edgeOnlyUniform);
+  edge.customProgramCacheKey = () => "acr-character-edge";
+  return { cutout, edge, edgeOnlyUniform, shade, rimScale };
 }
 
 /** Texture-space rectangle of a quad: `(u0, v0)` at its top-left corner, `(u1, v1)` at bottom-right. */

@@ -319,6 +319,8 @@ export class CameraController {
    * (`rightInsetPx` wide).
    */
   focusGridPoint(gx: number, gz: number, rightInsetPx = 0, zoom?: number): void {
+    if (!Number.isFinite(gx) || !Number.isFinite(gz) || !Number.isFinite(rightInsetPx)) return;
+    if (zoom !== undefined && !Number.isFinite(zoom)) return;
     if (zoom !== undefined) this.targetZoom = clamp(zoom, MIN_ZOOM, MAX_ZOOM);
     this.zoomAnchor = null;
     this.velocity = { x: 0, z: 0 };
@@ -329,6 +331,8 @@ export class CameraController {
 
   /** Iso world px variant (`gridToWorld` space, e.g. the HUD minimap). */
   focusWorldPoint(wx: number, wy: number, rightInsetPx = 0, zoom?: number): void {
+    if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(rightInsetPx)) return;
+    if (zoom !== undefined && !Number.isFinite(zoom)) return;
     const g = worldToGrid(wx, wy, this.proj);
     this.focusGridPoint(g.gx, g.gz, rightInsetPx, zoom);
   }

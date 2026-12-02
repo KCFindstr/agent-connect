@@ -74,20 +74,181 @@ export interface ViewportSize {
 export type RigBone = "pelvis" | "torso" | "neck";
 export type RigView = "front" | "back";
 
+/**
+ * Live2D-lite CPU mesh deformer family of a part:
+ * - `hair` / `tail` / `wing`: a bending chain from `root` along `axis` (travelling wave, S-curve, flex),
+ * - `cloth`: torso skirt-hem flutter below `root.y` plus chest breathing inside `band`,
+ * - `knee` / `elbow`: a 2-bone joint at `root` folding everything past it along `axis`.
+ */
+export type RigDeformKind = "hair" | "tail" | "wing" | "cloth" | "knee" | "elbow";
+
+export interface RigDeformSpec {
+  kind: RigDeformKind;
+  /** Chain root / joint / hem start in the part's normalized texture space (0..1, y-down). */
+  root: Vec2;
+  /** Unit direction from `root` toward the free end, in texture px (normalized by the parser). */
+  axis: Vec2;
+  /** Grid subdivisions across (`x`) and down (`y`) the texture (each 1..32). */
+  segments: { x: number; y: number };
+  /** 0..1 resistance to bending: every deformer amplitude scales by `1 - stiffness`. */
+  stiffness: number;
+  /** Bend weight falloff exponent along the axis (`v^1.5` for back hair). */
+  weightPower: number;
+  /** Joint crease half-width as a fraction of the axis length (knee / elbow). */
+  blend: number;
+  /** Normalized texture `v` range breathing with the chest (`cloth` only). */
+  band: { from: number; to: number } | null;
+}
+
 export interface RigPartSpec {
   file: string;
   /** Alternate texture used when facing left in Front-3/4 (Gemini heterochromia). */
   leftFile: string | null;
   width: number;
   height: number;
+  /** Skeleton bone the part rides on (for socketed parts: the bone of `parentPart`). */
   parent: RigBone;
+  /** Parent part in the same view (hand sockets: `"armNear"`), or `null` for bone-mounted parts. */
+  parentPart: string | null;
+  /** Attachment point on `parentPart` in its normalized texture space (0..1, y-down). */
+  socket: Vec2 | null;
+  /** 0..1 share of the parent part's own swing (and joint flex) a socketed part inherits. */
+  followRotation: number;
   scale: number;
   pivot: Vec2;
   offset: Vec2;
   farTint: boolean;
   /** Hide the part when the walk blend weight exceeds this value (Claude's book). */
   hideWhenWalkWeightGt: number | null;
+  /** Optional subdivided-mesh deformer (absent = rigid quad). */
+  deform: RigDeformSpec | null;
 }
+
+/**
+ * Per-character light sample (`LightingRig.sampleCharacterLight` -> `RigAnimator.applyLighting`):
+ * the theme x mood grade plus a rim light aimed at the nearest lamp / neon glow. Multiplies and the
+ * rim colour are linear-light; `shadowSrgb*` is the display-space tint the far limbs lean toward.
+ */
+export interface CharacterLightSample {
+  ambientR: number;
+  ambientG: number;
+  ambientB: number;
+  saturation: number;
+  shadowR: number;
+  shadowG: number;
+  shadowB: number;
+  shadowStrength: number;
+  shadowSrgbR: number;
+  shadowSrgbG: number;
+  shadowSrgbB: number;
+  /** Additive rim colour, pre-scaled by its strength (0 = no rim). */
+  rimR: number;
+  rimG: number;
+  rimB: number;
+  /** Screen-space unit direction (x right, y up) from the character toward the light. */
+  rimDirX: number;
+  rimDirY: number;
+  /** 0..1 pull of the far-limb tint toward the theme shadow tint. */
+  farTintMix: number;
+}
+
+export function createNeutralLightSample(): CharacterLightSample {
+  return {
+    ambientR: 1,
+    ambientG: 1,
+    ambientB: 1,
+    saturation: 1,
+    shadowR: 1,
+    shadowG: 1,
+    shadowB: 1,
+    shadowStrength: 0,
+    shadowSrgbR: 0.15,
+    shadowSrgbG: 0.11,
+    shadowSrgbB: 0.27,
+    rimR: 0,
+    rimG: 0,
+    rimB: 0,
+    rimDirX: -0.6,
+    rimDirY: 0.8,
+    farTintMix: 0,
+  };
+}
+
+/** Seeded idle gestures a character performs while standing around (sleep nods are scheduled separately). */
+export type RigGestureKind = "glance" | "stretch" | "weightShift" | "tailFlick" | "yawn";
+
+/** Per-character motion personality (`rigs.json -> characters.<id>.personality`, every field optional). */
+export interface RigPersonalitySpec {
+  /** Idle tempo multiplier (breathing rate, sway, gesture frequency). */
+  tempo: number;
+  /** Breathing period multiplier (> 1 = calmer, slower breaths). */
+  breathScale: number;
+  /** Hop / bounce height multiplier. */
+  bounce: number;
+  /** Typing / writing hand speed multiplier. */
+  typingRate: number;
+  /** Tail S-wave frequency (Hz), amplitude (deg) and waves along the tail. */
+  tailWaveHz: number;
+  tailWaveDeg: number;
+  tailWaveK: number;
+  /** Tail inertia: > 1 = heavier, lower-frequency spring response. */
+  tailMass: number;
+  /** Extra idle head-tilt amplitude (deg). */
+  headTiltDeg: number;
+  /** Reading page-turn period (s). */
+  pageTurnS: number;
+  /** Mean seconds between idle gestures. */
+  gestureEveryS: number;
+  /** Mean seconds between slow wing stretches (0 = never). */
+  wingStretchEveryS: number;
+  /** Standing posture offset (deg; negative = chest up, poised and upright). */
+  postureDeg: number;
+  /** Relative idle gesture weights. */
+  gestures: Readonly<Record<RigGestureKind, number>>;
+}
+
+/** Phase 4 eye-patch expressions layered over the head art. */
+export type RigExpressionKey = "blink" | "sleep" | "happy" | "alert" | "focused";
+
+export interface RigRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface RigExpressionOverlaySpec {
+  /** Pack-relative WebP of the eye patch. */
+  src: string;
+  /** Placement rect in the head texture (px, y-down). */
+  rect: RigRect;
+  /** Patch for the left-facing head art (Gemini `head_left`), with its own rect. */
+  leftSrc: string | null;
+  leftRect: RigRect | null;
+  /** Extra nudge in head texture px. */
+  offset: Vec2;
+}
+
+export type RigExpressionMap = Readonly<Partial<Record<RigExpressionKey, RigExpressionOverlaySpec>>>;
+
+/** Optional arm art variants: back-view arms and the open-palm raised near arm. */
+export type RigArmVariantKey = "backArmNear" | "backArmFar" | "openArmNear";
+
+export interface RigArmVariantSpec {
+  file: string;
+  width: number;
+  height: number;
+  pivot: Vec2;
+  /** Override of the base arm's part scale (`null` = keep). */
+  scale: number | null;
+  /**
+   * `openArmNear` only: raised-hand shoulder angle (deg, canvas sense, positive = back and up), calibrated
+   * per art so the open palm rises beside the head clear of the face (`null` = engine default).
+   */
+  raiseDeg: number | null;
+}
+
+export type RigArmVariantMap = Readonly<Partial<Record<RigArmVariantKey, RigArmVariantSpec>>>;
 
 export interface RigViewSpec {
   zOrder: readonly string[];
@@ -133,6 +294,11 @@ export interface RigCharacterSpec {
   drag: RigDragSpec;
   front: RigViewSpec;
   back: RigViewSpec;
+  personality: RigPersonalitySpec;
+  /** Eye-patch overlays (empty until the Phase 4 sprites land). */
+  expressions: RigExpressionMap;
+  /** Arm art variants (empty until the Phase 4 sprites land). */
+  armVariants: RigArmVariantMap;
 }
 
 /** `[t, value]` keyframes over one normalized cycle. */
@@ -147,6 +313,8 @@ export interface SeatedAdjustment {
   legRotDeg: number;
   legScaleY: number;
   legShiftX: number;
+  /** Knee fold (deg) applied by `knee` deformers while seated (0 = stiff plank legs). */
+  kneeFoldDeg: number;
 }
 
 export interface RigKinematics {
@@ -399,13 +567,17 @@ export interface CampusSceneState {
 // Build mode
 // ─────────────────────────────────────────────────────────────────────────────
 
+export type BuildDraftMode = "object" | "tile";
+
 export interface BuildPlacementDraft {
-  /** `furniture.json` item id (falls back to the station kind default). */
+  /** `furniture.json` item id (or floor tile id when `mode === "tile"`). */
   assetId: string;
   stationKind: StationKind;
   rot: AxialRotation;
   /** Set when relocating an existing object instead of placing a new one. */
   movingObjectId: ObjectId | null;
+  /** `"object"` (default) places/moves furniture or carpets; `"tile"` paints walkable floor tiles. */
+  mode?: BuildDraftMode;
 }
 
 export interface BuildModeState {
@@ -427,6 +599,8 @@ export interface BuildPlacementPreview {
   /** Project Pod whose rug the placement snaps into (null = shared campus). */
   snappedProjectId: ProjectId | null;
   movingObjectId: ObjectId | null;
+  /** `"tile"` when painting a floor tile brush instead of placing an object. */
+  mode?: BuildDraftMode;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -483,6 +657,17 @@ export interface CameraViewState {
   pitchRad: number;
 }
 
+export type MinimapStatusTone = "rose" | "sky" | "mint" | "lavender" | "idle";
+
+export interface MinimapRug {
+  id: string;
+  gx: number;
+  gz: number;
+  w: number;
+  h: number;
+  color: string;
+}
+
 export interface MinimapMarker {
   id: string;
   kind: "seat" | "object";
@@ -490,6 +675,8 @@ export interface MinimapMarker {
   gz: number;
   color: string;
   selected: boolean;
+  statusTone?: MinimapStatusTone;
+  pulsing?: boolean;
 }
 
 export interface MinimapState {
@@ -498,6 +685,8 @@ export interface MinimapState {
   viewportCorners: readonly [GridPoint, GridPoint, GridPoint, GridPoint];
   zoom: number;
   markers: readonly MinimapMarker[];
+  /** Live Project Carpet rectangles on the floor plane. */
+  rugs: readonly MinimapRug[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

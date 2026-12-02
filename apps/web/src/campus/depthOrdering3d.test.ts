@@ -51,6 +51,7 @@ import {
   type TransparentRenderItem,
 } from "./world3d";
 import { resolveAssetCandidates } from "./AssetPackLoader";
+import { createFallbackFurnitureManifest } from "./fallbackManifests";
 import { APPROVAL_SEAL_HALF_W_PX, APPROVAL_SEAL_HEIGHT_PX, resolveApprovalSealAnchor } from "./overlayProjection";
 import { palettesEqual, resolveCampusPalette } from "./palette";
 import { Object3D } from "three";
@@ -582,6 +583,46 @@ export function runDepthOrdering3dTests(): { passed: number } {
       (cyberSceneUrls[1]?.includes("/pack-default/furniture/desk.webp") ?? false),
     "theme scene asset still checks active theme pack before pack-default fallback",
   );
+  passed += 1;
+
+  // 13. 1x2 lounge/decor props (prop_sofa, prop_coffee_bar, prop_divider): w=1,h=2 footprint at rot 0,
+  // distinct 2-strip depth planes across all 4 rotations, and bounding box centered on the 2 footprint cells.
+  const allManifests: ReadonlyArray<readonly [string, FurnitureManifest]> = [
+    ...PACKS,
+    ["fallback", createFallbackFurnitureManifest()],
+  ];
+  for (const [packId, furniture] of allManifests) {
+    const artScale = computeArtScale(furniture);
+    for (const id of ["prop_sofa", "prop_coffee_bar", "prop_divider"] as const) {
+      const item = furniture.items[id];
+      assert(item !== undefined, `${packId}: ships ${id}`);
+      assert(item.footprint.w === 1 && item.footprint.h === 2, `${packId} ${id}: rot-0 footprint must be 1x2 (got ${item.footprint.w}x${item.footprint.h})`);
+      for (const rot of [0, 1, 2, 3] as const) {
+        const rotKey = rot === 0 ? "0" : rot === 1 ? "1" : rot === 2 ? "2" : "3";
+        const fp = item.footprintsByRotation[rotKey];
+        const expectW = rot % 2 === 0 ? 1 : 2;
+        const expectH = rot % 2 === 0 ? 2 : 1;
+        assert(fp.w === expectW && fp.h === expectH, `${packId} ${id} rot ${rot}: expected ${expectW}x${expectH}`);
+        const layout = furnitureSpritePlanes(item, { ...AT, rot, kind: "decor" }, artScale, proj);
+        assert(layout.cells.length === 2, `${packId} ${id} rot ${rot}: spans 2 cells`);
+        const fronts = layout.planes.filter((p) => p.role === "front").sort((a, b) => a.rect.x - b.rect.x);
+        assert(fronts.length === 2, `${packId} ${id} rot ${rot}: renders 2 vertical strips`);
+        const s0 = fronts[0]!;
+        const s1 = fronts[1]!;
+        assert(s0.tile !== null && s1.tile !== null, `${packId} ${id} rot ${rot}: both strips have footprint tiles`);
+        assert(cellKey(s0.tile.gx, s0.tile.gz) !== cellKey(s1.tile.gx, s1.tile.gz), `${packId} ${id} rot ${rot}: 2 strips occupy strictly distinct tiles`);
+        assert(Math.abs(depthSum(s0.ground) - depthSum(s1.ground)) > 0.5, `${packId} ${id} rot ${rot}: 2 strips sit on distinct 3D depth planes`);
+        const midGx = (layout.cells[0]!.gx + 0.5 + layout.cells[1]!.gx + 0.5) / 2;
+        const midGz = (layout.cells[0]!.gz + 0.5 + layout.cells[1]!.gz + 0.5) / 2;
+        const midWorld = gridToWorld(midGx, midGz, 0, proj);
+        const boxCenterX = (s0.rect.x + (s1.rect.x + s1.rect.width)) / 2;
+        const layerSpec = item.rotations?.[rotKey]?.frontLayer ?? item.layers.front!;
+        const pivotWorldY = s0.rect.y + layerSpec.pivot.py * s0.rect.height;
+        assert(Math.abs(boxCenterX - midWorld.x) < 1e-6, `${packId} ${id} rot ${rot}: sprite horizontal center matches 2-cell midpoint (${boxCenterX} vs ${midWorld.x})`);
+        assert(Math.abs(pivotWorldY - midWorld.y) < 1e-6, `${packId} ${id} rot ${rot}: sprite base pivot matches 2-cell midpoint (${pivotWorldY} vs ${midWorld.y})`);
+      }
+    }
+  }
   passed += 1;
 
   return { passed };

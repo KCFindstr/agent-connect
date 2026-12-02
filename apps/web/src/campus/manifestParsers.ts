@@ -33,12 +33,23 @@ import type {
   LayerOrderMap,
   PackAssetEntry,
   PackManifest,
+  RigArmVariantKey,
+  RigArmVariantMap,
+  RigArmVariantSpec,
   RigBone,
   RigCharacterSpec,
+  RigDeformKind,
+  RigDeformSpec,
   RigDragSpec,
+  RigExpressionKey,
+  RigExpressionMap,
+  RigExpressionOverlaySpec,
+  RigGestureKind,
   RigKinematics,
   RigManifest,
   RigPartSpec,
+  RigPersonalitySpec,
+  RigRect,
   RigViewSpec,
   RotationKey,
   SeatAnchorSpec,
@@ -90,33 +101,199 @@ function curve(value: unknown, path: string): CurveKeyframes {
 
 // ── rigs.json ───────────────────────────────────────────────────────────────
 
-function rigBone(value: unknown, path: string): RigBone {
-  const bone = expectString(value, path);
-  if (bone === "pelvis" || bone === "torso" || bone === "neck") return bone;
-  throw new Error(`Unknown rig bone "${bone}" at "${path}"`);
+function isRigBone(value: string): value is RigBone {
+  return value === "pelvis" || value === "torso" || value === "neck";
 }
 
-function rigPart(value: unknown, path: string): RigPartSpec {
+const DEFORM_KINDS: readonly RigDeformKind[] = ["hair", "tail", "wing", "cloth", "knee", "elbow"];
+const MAX_DEFORM_SEGMENTS = 32;
+
+function rigDeform(value: unknown, path: string): RigDeformSpec {
   const r = expectRecord(value, path);
+  const kindRaw = expectString(r.kind, `${path}.kind`);
+  const kind = DEFORM_KINDS.find((k) => k === kindRaw);
+  if (!kind) throw new Error(`Unknown deform kind "${kindRaw}" at "${path}.kind"`);
+  const root = vec2(r.root, `${path}.root`);
+  const axisRaw = vec2(r.axis, `${path}.axis`);
+  const len = Math.hypot(axisRaw.x, axisRaw.y);
+  if (len < 1e-6) throw new Error(`Deform axis at "${path}.axis" must be non-zero`);
+  const seg = expectRecord(r.segments, `${path}.segments`);
+  const band = nullable(r.band, `${path}.band`, (inner, innerPath) => {
+    const b = expectRecord(inner, innerPath);
+    const from = expectBoundedNumber(b.from, `${innerPath}.from`, 0, 1);
+    const to = expectBoundedNumber(b.to, `${innerPath}.to`, 0, 1);
+    if (to <= from) throw new Error(`Deform band at "${innerPath}" needs from < to`);
+    return { from, to };
+  });
   return {
-    file: expectString(r.file, `${path}.file`),
-    leftFile: optionalString(r.leftFile, `${path}.leftFile`),
-    width: expectBoundedInt(r.width, `${path}.width`, 1, MAX_ASSET_DIMENSION),
-    height: expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION),
-    parent: rigBone(r.parent, `${path}.parent`),
-    scale: expectNumber(r.scale, `${path}.scale`),
-    pivot: vec2(r.pivot, `${path}.pivot`),
-    offset: vec2(r.offset, `${path}.offset`),
-    farTint: optionalBoolean(r.farTint, `${path}.farTint`, false),
-    hideWhenWalkWeightGt: nullable(r.hideWhenWalkWeightGt, `${path}.hideWhenWalkWeightGt`, expectNumber),
+    kind,
+    root: { x: expectBoundedNumber(root.x, `${path}.root.x`, -0.5, 1.5), y: expectBoundedNumber(root.y, `${path}.root.y`, -0.5, 1.5) },
+    axis: { x: axisRaw.x / len, y: axisRaw.y / len },
+    segments: {
+      x: expectBoundedInt(seg.x, `${path}.segments.x`, 1, MAX_DEFORM_SEGMENTS),
+      y: expectBoundedInt(seg.y, `${path}.segments.y`, 1, MAX_DEFORM_SEGMENTS),
+    },
+    stiffness: r.stiffness === undefined ? 0 : expectBoundedNumber(r.stiffness, `${path}.stiffness`, 0, 1),
+    weightPower: r.weightPower === undefined ? 1 : expectBoundedNumber(r.weightPower, `${path}.weightPower`, 0.1, 8),
+    blend: r.blend === undefined ? 0.12 : expectBoundedNumber(r.blend, `${path}.blend`, 0.01, 1),
+    band,
+  };
+}
+
+/** Raw part parent: a bone name, or (resolved by `rigView`) another part of the same view. */
+interface RawRigPart {
+  spec: RigPartSpec;
+  parentRef: string;
+}
+
+function rigPart(value: unknown, path: string): RawRigPart {
+  const r = expectRecord(value, path);
+  const parentRef = expectString(r.parent, `${path}.parent`);
+  const bone = isRigBone(parentRef) ? parentRef : null;
+  const socket = nullable(r.socket, `${path}.socket`, vec2);
+  if (!bone && !socket) throw new Error(`Part parented to "${parentRef}" at "${path}" needs a socket`);
+  return {
+    parentRef,
+    spec: {
+      file: expectString(r.file, `${path}.file`),
+      leftFile: optionalString(r.leftFile, `${path}.leftFile`),
+      width: expectBoundedInt(r.width, `${path}.width`, 1, MAX_ASSET_DIMENSION),
+      height: expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION),
+      parent: bone ?? "torso",
+      parentPart: bone ? null : parentRef,
+      socket: bone ? null : socket,
+      followRotation: r.followRotation === undefined ? 1 : expectBoundedNumber(r.followRotation, `${path}.followRotation`, 0, 1),
+      scale: expectNumber(r.scale, `${path}.scale`),
+      pivot: vec2(r.pivot, `${path}.pivot`),
+      offset: vec2(r.offset, `${path}.offset`),
+      farTint: optionalBoolean(r.farTint, `${path}.farTint`, false),
+      hideWhenWalkWeightGt: nullable(r.hideWhenWalkWeightGt, `${path}.hideWhenWalkWeightGt`, expectNumber),
+      deform: nullable(r.deform, `${path}.deform`, rigDeform),
+    },
   };
 }
 
 function rigView(value: unknown, path: string): RigViewSpec {
   const r = expectRecord(value, path);
-  const parts = expectRecordOf(r.parts, `${path}.parts`, rigPart);
+  const raw = expectRecordOf(r.parts, `${path}.parts`, rigPart);
+  const parts: Record<string, RigPartSpec> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    // Socketed parts inherit the skeleton bone of their parent chain (cycles and unknown parents throw).
+    let ref = entry.parentRef;
+    const seen = new Set<string>([key]);
+    while (!isRigBone(ref)) {
+      const parent = raw[ref];
+      if (!parent) throw new Error(`Unknown parent part "${ref}" at "${path}.parts.${key}.parent"`);
+      if (seen.has(ref)) throw new Error(`Parent cycle through "${ref}" at "${path}.parts.${key}.parent"`);
+      seen.add(ref);
+      ref = parent.parentRef;
+    }
+    parts[key] = { ...entry.spec, parent: ref };
+  }
   const zOrder = expectArray(r.zOrder, `${path}.zOrder`, expectString).filter((key) => key in parts);
   return { zOrder, parts };
+}
+
+const GESTURE_KINDS: readonly RigGestureKind[] = ["glance", "stretch", "weightShift", "tailFlick", "yawn"];
+
+/** Neutral personality (also the fallback for every missing `personality` field). */
+export const DEFAULT_RIG_PERSONALITY: RigPersonalitySpec = Object.freeze({
+  tempo: 1,
+  breathScale: 1,
+  bounce: 1,
+  typingRate: 1,
+  tailWaveHz: 0.55,
+  tailWaveDeg: 6,
+  tailWaveK: 1,
+  tailMass: 1,
+  headTiltDeg: 1.5,
+  pageTurnS: 3.2,
+  gestureEveryS: 8,
+  wingStretchEveryS: 0,
+  postureDeg: 0,
+  gestures: Object.freeze({ glance: 3, stretch: 1, weightShift: 2, tailFlick: 1.5, yawn: 0.6 }),
+});
+
+function personality(value: unknown, path: string): RigPersonalitySpec {
+  if (value === undefined || value === null) return DEFAULT_RIG_PERSONALITY;
+  const r = expectRecord(value, path);
+  const d = DEFAULT_RIG_PERSONALITY;
+  const num = (key: keyof Omit<RigPersonalitySpec, "gestures">, min: number, max: number): number =>
+    r[key] === undefined ? d[key] : expectBoundedNumber(r[key], `${path}.${key}`, min, max);
+  const g: JsonRecord = r.gestures === undefined ? {} : expectRecord(r.gestures, `${path}.gestures`);
+  const gestures = {} as Record<RigGestureKind, number>;
+  for (const kind of GESTURE_KINDS) {
+    gestures[kind] = g[kind] === undefined ? d.gestures[kind] : expectBoundedNumber(g[kind], `${path}.gestures.${kind}`, 0, 100);
+  }
+  return {
+    tempo: num("tempo", 0.25, 4),
+    breathScale: num("breathScale", 0.25, 4),
+    bounce: num("bounce", 0, 4),
+    typingRate: num("typingRate", 0.25, 4),
+    tailWaveHz: num("tailWaveHz", 0, 6),
+    tailWaveDeg: num("tailWaveDeg", 0, 45),
+    tailWaveK: num("tailWaveK", 0, 4),
+    tailMass: num("tailMass", 0.25, 8),
+    headTiltDeg: num("headTiltDeg", 0, 20),
+    pageTurnS: num("pageTurnS", 0.5, 30),
+    gestureEveryS: num("gestureEveryS", 1, 120),
+    wingStretchEveryS: num("wingStretchEveryS", 0, 600),
+    postureDeg: num("postureDeg", -15, 15),
+    gestures,
+  };
+}
+
+const EXPRESSION_KEYS: readonly RigExpressionKey[] = ["blink", "sleep", "happy", "alert", "focused"];
+
+function rigRect(value: unknown, path: string): RigRect {
+  const r = expectRecord(value, path);
+  return {
+    x: expectBoundedNumber(r.x, `${path}.x`, -MAX_ASSET_DIMENSION, MAX_ASSET_DIMENSION),
+    y: expectBoundedNumber(r.y, `${path}.y`, -MAX_ASSET_DIMENSION, MAX_ASSET_DIMENSION),
+    w: expectBoundedNumber(r.w, `${path}.w`, 1, MAX_ASSET_DIMENSION),
+    h: expectBoundedNumber(r.h, `${path}.h`, 1, MAX_ASSET_DIMENSION),
+  };
+}
+
+function expressions(value: unknown, path: string): RigExpressionMap {
+  if (value === undefined || value === null) return {};
+  const r = expectRecord(value, path);
+  const out: Partial<Record<RigExpressionKey, RigExpressionOverlaySpec>> = {};
+  for (const key of EXPRESSION_KEYS) {
+    const entry = r[key];
+    if (entry === undefined || entry === null) continue;
+    const e = expectRecord(entry, `${path}.${key}`);
+    out[key] = {
+      src: expectString(e.src, `${path}.${key}.src`),
+      rect: rigRect(e.rect, `${path}.${key}.rect`),
+      leftSrc: optionalString(e.leftSrc, `${path}.${key}.leftSrc`),
+      leftRect: nullable(e.leftRect, `${path}.${key}.leftRect`, rigRect),
+      offset: e.offset === undefined ? { x: 0, y: 0 } : vec2(e.offset, `${path}.${key}.offset`),
+    };
+  }
+  return out;
+}
+
+const ARM_VARIANT_KEYS: readonly RigArmVariantKey[] = ["backArmNear", "backArmFar", "openArmNear"];
+
+function armVariants(value: unknown, path: string): RigArmVariantMap {
+  if (value === undefined || value === null) return {};
+  const r = expectRecord(value, path);
+  const out: Partial<Record<RigArmVariantKey, RigArmVariantSpec>> = {};
+  for (const key of ARM_VARIANT_KEYS) {
+    const entry = r[key];
+    if (entry === undefined || entry === null) continue;
+    const e = expectRecord(entry, `${path}.${key}`);
+    out[key] = {
+      file: expectString(e.file, `${path}.${key}.file`),
+      width: expectBoundedInt(e.width, `${path}.${key}.width`, 1, MAX_ASSET_DIMENSION),
+      height: expectBoundedInt(e.height, `${path}.${key}.height`, 1, MAX_ASSET_DIMENSION),
+      pivot: vec2(e.pivot, `${path}.${key}.pivot`),
+      scale: nullable(e.scale, `${path}.${key}.scale`, (v, p) => expectBoundedNumber(v, p, 0.05, 10)),
+      raiseDeg: nullable(e.raiseDeg, `${path}.${key}.raiseDeg`, (v, p) => expectBoundedNumber(v, p, 60, 200)),
+    };
+  }
+  return out;
 }
 
 function rigDrag(value: unknown, path: string): RigDragSpec {
@@ -171,6 +348,9 @@ function rigCharacter(value: unknown, path: string, key: string): RigCharacterSp
     drag: rigDrag(r.drag, `${path}.drag`),
     front: rigView(r.front, `${path}.front`),
     back: rigView(r.back, `${path}.back`),
+    personality: personality(r.personality, `${path}.personality`),
+    expressions: expressions(r.expressions, `${path}.expressions`),
+    armVariants: armVariants(r.armVariants, `${path}.armVariants`),
   };
 }
 
@@ -185,6 +365,7 @@ function seatedAdjustment(value: unknown, path: string): SeatedAdjustment {
     legRotDeg: expectNumber(r.legRotDeg, `${path}.legRotDeg`),
     legScaleY: expectNumber(r.legScaleY, `${path}.legScaleY`),
     legShiftX: expectNumber(r.legShiftX, `${path}.legShiftX`),
+    kneeFoldDeg: r.kneeFoldDeg === undefined ? 0 : expectBoundedNumber(r.kneeFoldDeg, `${path}.kneeFoldDeg`, -150, 150),
   };
 }
 

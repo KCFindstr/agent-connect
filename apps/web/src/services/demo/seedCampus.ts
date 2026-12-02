@@ -34,7 +34,13 @@ export function seedTiles(): TownTile[] {
   const tiles: TownTile[] = [];
   for (let gx = 0; gx < WIDTH; gx += 1) {
     for (let gz = 0; gz < DEPTH; gz += 1) {
-      tiles.push({ gx, gz, tileKind: gz >= DEPTH - 2 ? "tile_stone" : "tile_wood", variant: null });
+      const tileKind =
+        gz >= DEPTH - 2
+          ? "tile_stone"
+          : gz === DEPTH - 3 && gx >= 1 && gx <= WIDTH - 2
+            ? "tile_accent"
+            : "tile_wood";
+      tiles.push({ gx, gz, tileKind, variant: null });
     }
   }
   return tiles;
@@ -77,7 +83,10 @@ export function seedObjects(locale: Locale = "en"): TownObject[] {
     obj("obj-plant-hall", "decor", "prop_plant", 0, 0, null, t("demo.obj.plantHall")),
     obj("obj-plant-window", "decor", "prop_plant", 7, 0, null, t("demo.obj.plantWindow")),
     obj("obj-lantern-east", "decor", "prop_lantern", 11, 0, null, t("demo.obj.lanternEast")),
-    obj("obj-tea-table", "decor", "prop_cafe", 7, 8, null, t("demo.obj.teaTable")),
+    obj("obj-lounge-sofa", "decor", "prop_sofa", 2, 8, null, t("demo.obj.loungeSofa"), 0),
+    obj("obj-coffee-bar", "decor", "prop_coffee_bar", 9, 8, null, t("demo.obj.coffeeBar"), 1),
+    obj("obj-cat-tree", "decor", "prop_cat_tree", 11, 5, null, t("demo.obj.catTree"), 0),
+    obj("obj-tea-table", "decor", "prop_cafe", 5, 8, null, t("demo.obj.teaTable")),
     obj("obj-lantern-terrace", "decor", "prop_lantern", 0, 9, null, t("demo.obj.lanternTerrace")),
     obj("obj-plant-terrace", "decor", "prop_plant", 11, 9, null, t("demo.obj.plantTerrace")),
   ];

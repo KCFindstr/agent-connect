@@ -15,6 +15,7 @@ import {
   type Ref,
 } from "react";
 
+import { registerDesktopCampusLayoutProvider } from "../features/build-mode/campusReadiness";
 import { useReducedMotion } from "../hooks";
 import { useI18n } from "../i18n";
 import { DEFAULT_GUILD_THEME, cx, useLatestRef } from "../ui";
@@ -159,6 +160,9 @@ export function CampusCanvas({
       characterDropEnabled: initialRef.current.characterDropEnabled,
     });
     setEngine(instance);
+    const unregisterLayoutProvider = callbacksRef.current?.onBuildPlace
+      ? registerDesktopCampusLayoutProvider(() => instance.getLayoutContext())
+      : null;
     instance.mount(host).catch((error: unknown) => {
       if (disposed) return;
       console.error("[campus] failed to start the Guildhouse canvas", error);
@@ -166,6 +170,7 @@ export function CampusCanvas({
     });
     return () => {
       disposed = true;
+      unregisterLayoutProvider?.();
       instance.destroy();
       setEngine((current) => (current === instance ? null : current));
     };

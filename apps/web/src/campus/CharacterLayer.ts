@@ -31,12 +31,29 @@ import type { ScreenPoint } from "./CameraController";
 import { LEAD_WALK_SPEED_TILES, MAX_VISIBLE_SUBAGENTS, SUBAGENT_WALK_SPEED_TILES } from "./constants";
 import type { DragLanding } from "./dragLanding";
 import { crewSlotPoint, type SeatPlacement } from "./furnitureGeometry";
-import type { IsoProjection } from "./IsoMath";
+import {
+  IdleLifePlanner,
+  findNearestSafeWalkableCell,
+  isSeatIdleEligible,
+  stepIdleWaypointsFrame,
+  tileOfPoint,
+  type IdleSeatInput,
+  type IdleWorldContext,
+} from "./idleLife";
+import { cellKey, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { RigAnimator } from "./RigAnimator";
+import { visitKindForAsset } from "./RigChoreography";
 import { resolveRigFamily, seatAnimationState, type SceneIndex, type SeatHome } from "./sceneModel";
 import { clamp, expSmooth, shouldFreezeSprings } from "./SpringPhysics";
-import type { CampusHitResult, GridPoint, RigManifest, Vec3 } from "./types";
+import {
+  createNeutralLightSample,
+  type CampusHitResult,
+  type CharacterLightSample,
+  type GridPoint,
+  type RigManifest,
+  type Vec3,
+} from "./types";
 import {
   deterministicTieOffset,
   disposeObject3D,
@@ -62,6 +79,8 @@ export interface CharacterFrameContext {
   reduceMotion: boolean;
   project: (x: number, y: number, z: number) => ScreenPoint;
   viewport: { width: number; height: number };
+  /** Sample theme x mood character lighting & nearest lantern rim light at a world feet point. */
+  sampleLight?: (worldPos: Vec3, out: CharacterLightSample) => CharacterLightSample;
 }
 
 /** Drop-target preview ring under a held character. */
@@ -107,10 +126,19 @@ interface CharacterEntity {
   slot: number;
   /** World feet (includes sit lift and fall height). */
   feet: Vec3;
+  /** Floor direction to face while paused next to a lounge/decor item during idle strolls. */
+  idleFaceDir: GridPoint | null;
+  /** Asset id of the lounge/decor piece currently visited during an idle stroll (`null` otherwise). */
+  idleVisitAssetId: string | null;
+  /** Remaining BFS grid waypoints to follow cell-by-cell (empty for direct/non-routed targets). */
+  waypoints: GridPoint[];
+  /** Per-character light sample buffer so rim direction history stays isolated per character (zero alloc). */
+  lightSample: CharacterLightSample;
 }
 
 interface PendingHome {
   home: SeatHome;
+  kind: "station" | "floor";
   /** `seatObjectId` at drop time; the override clears once the snapshot moves past it. */
   baselineObjectId: ObjectId | null;
   expiresAtS: number | null;
@@ -154,6 +182,37 @@ function subagentMood(child: SubagentSummary): DerivedAnimationState {
   return "ready_hot";
 }
 
+/** True only when a seat's home is a seated station chair (standing stations on adjacent floor tiles never exempt blocking decor). */
+export function hasStationChairForHome(home: SeatHome): boolean {
+  return home.placement !== null && home.placement.seatedPose;
+}
+
+/** Decide how entering Build Mode handles an actively strolling seat (`reduceMotion` snaps safely; normal motion delegates to BFS fallback). */
+export function resolveBuildPauseTransition(reduceMotion: boolean): "snap_safe" | "preempt_bfs" {
+  return reduceMotion ? "snap_safe" : "preempt_bfs";
+}
+
+/** Decide whether `CharacterLayer.sync()` should target `home.point`, hand off a parked fallback to BFS return, hold a safe fallback cell, or relocate to a safe cell. */
+export function resolveSyncRestingTarget(
+  homeSafe: boolean,
+  currentPos: GridPoint,
+  currentCellSafe: boolean,
+  homePoint?: GridPoint,
+):
+  | { action: "home" }
+  | { action: "preempt_bfs_return"; point: GridPoint }
+  | { action: "hold_fallback"; point: GridPoint }
+  | { action: "snap_safe_fallback" } {
+  if (homeSafe) {
+    if (homePoint && Math.hypot(currentPos.gx - homePoint.gx, currentPos.gz - homePoint.gz) > 0.14) {
+      return { action: "preempt_bfs_return", point: { ...currentPos } };
+    }
+    return { action: "home" };
+  }
+  if (currentCellSafe) return { action: "hold_fallback", point: { ...currentPos } };
+  return { action: "snap_safe_fallback" };
+}
+
 export class CharacterLayer {
   /** Character sprite planes (world pass). */
   readonly root = new Group();
@@ -182,6 +241,10 @@ export class CharacterLayer {
   private pendingMoved = false;
   private orbitClock = 0;
   private readonly scratch = new Vector3();
+  private readonly idlePlanner = new IdleLifePlanner();
+  private sceneIndex: SceneIndex | null = null;
+  private idleWorld: IdleWorldContext = { walkable: new Set(), blocked: new Set(), spots: [] };
+  private idlePausedForBuild = false;
 
   constructor(private readonly deps: CharacterLayerDeps) {
     this.root.name = "campus:characters";
@@ -198,8 +261,50 @@ export class CharacterLayer {
     this.dropMarker = this.floorMesh(new RingGeometry(0.3, 0.38, 40), palette.mint, FLOOR_ORDER.marker + 0.5);
   }
 
+  /** Update the walkable/blocked/decor world view used by cozy idle life strolls. */
+  setIdleWorld(world: IdleWorldContext): void {
+    this.idleWorld = world;
+  }
+
+  /** Live manual floor-drop positions (used by Build Mode presets/imports so decor never covers parked companions). */
+  getManualFloorPoints(): GridPoint[] {
+    const points: GridPoint[] = [];
+    for (const pending of this.pending.values()) {
+      if (pending.kind === "floor") {
+        points.push({ gx: pending.home.point.gx, gz: pending.home.point.gz });
+      }
+    }
+    return points;
+  }
+
+  /** Suspend idle strolling while Build Mode is open: snap strictly to a verified safe cell under `reduceMotion`, or delegate to live BFS preemption otherwise. */
+  setIdlePausedForBuild(paused: boolean, reduceMotion = false): void {
+    const entering = paused && !this.idlePausedForBuild;
+    this.idlePausedForBuild = paused;
+    if (!entering) return;
+    const transition = resolveBuildPauseTransition(reduceMotion);
+    for (const [seatId, home] of this.homes) {
+      const entity = this.entities.get(seatId);
+      if (!entity || entity.dragging) continue;
+      if (this.pending.get(seatId)?.kind === "floor") continue;
+      const wasActive =
+        this.idlePlanner.isActive(seatId) ||
+        this.idlePlanner.isReturningHome(seatId) ||
+        entity.waypoints.length > 0;
+      if (!wasActive) continue;
+      if (transition === "snap_safe") {
+        this.idlePlanner.cancelSeat(seatId);
+        this.snapEntityToSafeHomeOrFallback(seatId, entity, home);
+      } else {
+        // Keep Build Mode returns under live IdleLifePlanner validation (safe home snap OR obstacle-avoiding BFS fallback).
+        this.idlePlanner.preemptSeatToReturn(seatId);
+      }
+    }
+  }
+
   /** Reconcile seats + subagents with the current snapshot. */
   sync(index: SceneIndex, homes: ReadonlyMap<SeatId, SeatHome>, walkOnDrop = false): void {
+    this.sceneIndex = index;
     const alive = new Set<string>();
     this.homes.clear();
     for (const [seatId, home] of homes) this.homes.set(seatId, home);
@@ -215,19 +320,82 @@ export class CharacterLayer {
       const family = resolveRigFamily(seat.canonicalModelFamily || seat.modelSlug, this.deps.rigs);
       const existed = this.entities.has(seat.seatId);
       const lead = this.ensureEntity(seat.seatId, "lead", seat.seatId, null, family, home.point);
-      lead.target = home.point;
-      lead.placement = home.placement;
-      lead.mood = seatAnimationState(index, seat.seatId);
+      const mood = seatAnimationState(index, seat.seatId);
+      lead.mood = mood;
+      if (stationChanged) {
+        this.idlePlanner.cancelSeat(seat.seatId);
+        lead.waypoints = [];
+      }
+      const runtime = index.runtimesBySeat.get(seat.seatId);
+      const hasManualFloorOverride = this.pending.get(seat.seatId)?.kind === "floor";
+      const idleEligible = isSeatIdleEligible(
+        {
+          seatId: seat.seatId,
+          autonomyMode: seat.autonomyMode,
+          lifecycleState: seat.lifecycleState,
+          userPaused: seat.userPaused,
+          derivedAnimation: mood,
+          hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
+          hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
+          hasManualFloorOverride,
+          isDragging: lead.dragging,
+          pos: lead.pos,
+          homePoint: home.point,
+        },
+        this.idlePausedForBuild,
+      );
+      if (!idleEligible && this.idlePlanner.isActive(seat.seatId)) {
+        lead.speed = LEAD_WALK_SPEED_TILES;
+        lead.idleFaceDir = null;
+        lead.idleVisitAssetId = null;
+        if (lead.dragging || hasManualFloorOverride) {
+          this.idlePlanner.cancelSeat(seat.seatId);
+          lead.waypoints = [];
+        } else {
+          // Keep Build Mode & work/approval-preempted returns under LIVE per-tick validation inside IdleLifePlanner.
+          this.idlePlanner.preemptSeatToReturn(seat.seatId);
+        }
+      } else if (!this.idlePlanner.isActive(seat.seatId) && !this.idlePlanner.isReturningHome(seat.seatId) && lead.waypoints.length === 0) {
+        const homeSafe = this.isHomeSafeToSnap(seat.seatId, home);
+        const curKey = cellKey(Math.floor(lead.pos.gx), Math.floor(lead.pos.gz));
+        const otherOccupied = this.otherLeadOccupiedTiles(seat.seatId);
+        const curSafe =
+          (this.idleWorld.walkable.size === 0 || this.idleWorld.walkable.has(curKey)) &&
+          !this.idleWorld.blocked.has(curKey) &&
+          !otherOccupied.has(curKey);
+        const decision = resolveSyncRestingTarget(
+          homeSafe,
+          lead.pos,
+          curSafe,
+          this.idleWorld.walkable.size > 0 && !hasManualFloorOverride ? home.point : undefined,
+        );
+        if (decision.action === "home") {
+          lead.target = home.point;
+          lead.placement = home.placement;
+          lead.speed = LEAD_WALK_SPEED_TILES;
+          lead.idleFaceDir = null;
+          lead.idleVisitAssetId = null;
+        } else if (decision.action === "preempt_bfs_return") {
+          this.idlePlanner.markSeatNeedsReturn(seat.seatId);
+          lead.target = decision.point;
+          lead.placement = null;
+          lead.speed = LEAD_WALK_SPEED_TILES;
+          lead.idleFaceDir = null;
+          lead.idleVisitAssetId = null;
+        } else if (decision.action === "hold_fallback") {
+          lead.target = decision.point;
+          lead.placement = null;
+          lead.speed = LEAD_WALK_SPEED_TILES;
+          lead.idleFaceDir = null;
+          lead.idleVisitAssetId = null;
+        } else {
+          this.snapEntityToSafeHomeOrFallback(seat.seatId, lead, home);
+        }
+      }
       // Production (`walkOnDrop === false`): confirmed relocations / cross-pod Summary Fork moves
-      // place the seat directly at its confirmed station instead of walking across the room.
+      // place the seat directly at its confirmed station (or verified safe fallback) instead of walking across the room.
       if (existed && stationChanged && !walkOnDrop && !lead.dragging) {
-        lead.pos = { ...home.point };
-        lead.air = null;
-        lead.settleT = 0;
-        lead.sitBlend = home.placement ? 1 : 0;
-        lead.feet = { x: home.point.gx, y: 0, z: home.point.gz };
-        lead.rig.resetTransientMotion();
-        this.pendingMoved = true;
+        this.snapEntityToSafeHomeOrFallback(seat.seatId, lead, home);
       }
       alive.add(lead.key);
 
@@ -267,8 +435,10 @@ export class CharacterLayer {
 
   /** Locally keep a dropped character at `home` until the snapshot acknowledges the move. */
   setPendingHome(seatId: SeatId, home: SeatHome, kind: "station" | "floor", mode: "direct" | "walk" = "direct"): void {
+    this.idlePlanner.cancelSeat(seatId);
     this.pending.set(seatId, {
       home,
+      kind,
       baselineObjectId: this.seatToObject.get(seatId) ?? null,
       expiresAtS: kind === "station" ? this.clock + STATION_PENDING_TIMEOUT_S : null,
       mode,
@@ -277,28 +447,42 @@ export class CharacterLayer {
     if (entity) {
       entity.target = home.point;
       entity.placement = home.placement;
+      entity.speed = LEAD_WALK_SPEED_TILES;
+      entity.idleFaceDir = null;
+      entity.idleVisitAssetId = null;
+      entity.waypoints = [];
     }
   }
 
   /** Drop any local home override so the seat uses its snapshot home again. */
   clearPendingHome(seatId: SeatId): void {
+    this.idlePlanner.cancelSeat(seatId);
     this.pending.delete(seatId);
     const entity = this.entities.get(seatId);
     const home = this.homes.get(seatId);
     if (entity && home) {
       entity.target = home.point;
       entity.placement = home.placement;
+      entity.speed = LEAD_WALK_SPEED_TILES;
+      entity.idleFaceDir = null;
+      entity.idleVisitAssetId = null;
+      entity.waypoints = [];
     }
   }
 
   /** Restore a seat to its snapshot home (directly when `walk` is false, or walking when true). */
   restoreSeatHome(seatId: SeatId, walk = false): void {
+    this.idlePlanner.cancelSeat(seatId);
     this.pending.delete(seatId);
     const entity = this.entities.get(seatId);
     const home = this.homes.get(seatId);
     if (!entity || !home) return;
     entity.target = { ...home.point };
     entity.placement = home.placement;
+    entity.speed = LEAD_WALK_SPEED_TILES;
+    entity.idleFaceDir = null;
+    entity.idleVisitAssetId = null;
+    entity.waypoints = [];
     entity.air = null;
     entity.settleT = 0;
     entity.rig.resetTransientMotion();
@@ -330,6 +514,12 @@ export class CharacterLayer {
     return this.homes.get(seatId)?.point ?? null;
   }
 
+  /** Live rig handle for a lead seat (tests / diagnostics). */
+  getLeadRig(seatId: SeatId): RigAnimator | null {
+    const entity = this.entities.get(seatId);
+    return entity && entity.kind === "lead" ? entity.rig : null;
+  }
+
   triggerCelebration(seatId: SeatId): void {
     this.entities.get(seatId)?.rig.triggerCelebration();
   }
@@ -343,6 +533,11 @@ export class CharacterLayer {
   beginSeatDrag(seatId: SeatId, point: Vec3): boolean {
     const entity = this.entities.get(seatId);
     if (!entity) return false;
+    this.idlePlanner.cancelSeat(seatId);
+    entity.speed = LEAD_WALK_SPEED_TILES;
+    entity.idleFaceDir = null;
+    entity.idleVisitAssetId = null;
+    entity.waypoints = [];
     this.startDrag(entity, point);
     return true;
   }
@@ -544,6 +739,7 @@ export class CharacterLayer {
         this.restoreSeatHome(seatId, pending.mode === "walk");
       }
     }
+    this.tickIdleLife(dt, ctx.reduceMotion);
     for (const entity of this.entities.values()) {
       if (entity.kind === "subagent") this.updateMiniTarget(entity, ctx.reduceMotion);
       this.updateEntity(entity, ctx);
@@ -552,6 +748,7 @@ export class CharacterLayer {
   }
 
   destroy(): void {
+    this.idlePlanner.clear();
     for (const key of [...this.entities.keys()]) this.removeEntity(key);
     for (const puff of this.puffs) disposeObject3D(puff.mesh);
     this.puffs = [];
@@ -587,7 +784,7 @@ export class CharacterLayer {
     const spec = rigs.characters[family] ?? Object.values(rigs.characters)[0];
     if (!spec) throw new Error("rigs manifest has no characters");
     const scale = kind === "subagent" ? rigs.kinematics.scales.subagent : rigs.kinematics.scales.lead;
-    const rig = new RigAnimator(spec, rigs.kinematics, loader, scale, palette, this.ppu);
+    const rig = new RigAnimator(spec, rigs.kinematics, loader, scale, palette, this.ppu, { seed: key });
     // Strictly vertical plane facing the fixed camera; the `1 / cos 30°` stretch keeps rig px 1:1.
     rig.root.rotation.y = CAMERA_YAW;
     rig.lean.scale.y = this.ppu / this.elevPpu;
@@ -618,6 +815,10 @@ export class CharacterLayer {
       settleT: 0,
       slot: 0,
       feet: { x: spawn.gx, y: 0, z: spawn.gz },
+      idleFaceDir: null,
+      idleVisitAssetId: null,
+      waypoints: [],
+      lightSample: createNeutralLightSample(),
     };
     this.entities.set(key, entity);
     return entity;
@@ -694,6 +895,171 @@ export class CharacterLayer {
     }
   }
 
+  private otherLeadOccupiedTiles(excludeSeatId: SeatId): Set<string> {
+    const occupied = new Set<string>();
+    for (const [otherKey, other] of this.entities) {
+      if (other.kind !== "lead" || otherKey === excludeSeatId) continue;
+      occupied.add(cellKey(Math.floor(other.pos.gx), Math.floor(other.pos.gz)));
+    }
+    for (const [otherSeatId, pending] of this.pending) {
+      if (otherSeatId === excludeSeatId || pending.kind !== "floor") continue;
+      occupied.add(cellKey(Math.floor(pending.home.point.gx), Math.floor(pending.home.point.gz)));
+    }
+    return occupied;
+  }
+
+  /** Unified destination safety check: walkable, unoccupied by another seat, and furniture-exempt ONLY for seated station chairs. */
+  private isHomeSafeToSnap(seatId: SeatId, home: SeatHome): boolean {
+    const homeKey = cellKey(Math.floor(home.point.gx), Math.floor(home.point.gz));
+    if (this.idleWorld.walkable.size > 0 && !this.idleWorld.walkable.has(homeKey)) return false;
+    if (!hasStationChairForHome(home) && this.idleWorld.blocked.has(homeKey)) return false;
+    const otherOccupied = this.otherLeadOccupiedTiles(seatId);
+    return !otherOccupied.has(homeKey);
+  }
+
+  private snapEntityToSafeHomeOrFallback(seatId: SeatId, entity: CharacterEntity, home: SeatHome): void {
+    if (this.isHomeSafeToSnap(seatId, home)) {
+      this.snapEntityToHome(entity, home);
+      return;
+    }
+    const otherOccupied = this.otherLeadOccupiedTiles(seatId);
+    const curKey = cellKey(Math.floor(entity.pos.gx), Math.floor(entity.pos.gz));
+    const curSafe =
+      (this.idleWorld.walkable.size === 0 || this.idleWorld.walkable.has(curKey)) &&
+      !this.idleWorld.blocked.has(curKey) &&
+      !otherOccupied.has(curKey);
+    const fallbackPoint = curSafe
+      ? { ...entity.pos }
+      : findNearestSafeWalkableCell(tileOfPoint(entity.pos), this.idleWorld.walkable, this.idleWorld.blocked, otherOccupied) ??
+        { ...entity.pos };
+    this.snapEntityToPoint(entity, fallbackPoint);
+  }
+
+  private snapEntityToPoint(entity: CharacterEntity, point: GridPoint): void {
+    entity.waypoints = [];
+    entity.target = { ...point };
+    entity.placement = null;
+    entity.speed = LEAD_WALK_SPEED_TILES;
+    entity.idleFaceDir = null;
+    entity.idleVisitAssetId = null;
+    entity.pos = { ...point };
+    entity.air = null;
+    entity.settleT = 0;
+    entity.sitBlend = 0;
+    entity.feet = { x: point.gx, y: 0, z: point.gz };
+    entity.rig.resetTransientMotion();
+    this.anyMoved = true;
+    this.pendingMoved = true;
+  }
+
+  private snapEntityToHome(entity: CharacterEntity, home: SeatHome): void {
+    entity.waypoints = [];
+    entity.target = { ...home.point };
+    entity.placement = home.placement;
+    entity.speed = LEAD_WALK_SPEED_TILES;
+    entity.idleFaceDir = null;
+    entity.idleVisitAssetId = null;
+    entity.pos = { ...home.point };
+    entity.air = null;
+    entity.settleT = 0;
+    entity.sitBlend = home.placement ? 1 : 0;
+    entity.feet = { x: home.point.gx, y: 0, z: home.point.gz };
+    entity.rig.resetTransientMotion();
+    this.anyMoved = true;
+    this.pendingMoved = true;
+  }
+
+  private tickIdleLife(dt: number, reduceMotion: boolean): void {
+    const index = this.sceneIndex;
+    if (!index) return;
+    const inputs: IdleSeatInput[] = [];
+    for (const seat of index.seats) {
+      const entity = this.entities.get(seat.seatId);
+      const home = this.homes.get(seat.seatId);
+      if (!entity || !home) continue;
+      const runtime = index.runtimesBySeat.get(seat.seatId);
+      inputs.push({
+        seatId: seat.seatId,
+        autonomyMode: seat.autonomyMode,
+        lifecycleState: seat.lifecycleState,
+        userPaused: seat.userPaused,
+        derivedAnimation: entity.mood,
+        hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
+        hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
+        hasManualFloorOverride: this.pending.get(seat.seatId)?.kind === "floor",
+        isDragging: entity.dragging,
+        hasStationChair: hasStationChairForHome(home),
+        pos: entity.pos,
+        homePoint: home.point,
+      });
+    }
+    const directives = this.idlePlanner.update(dt, inputs, this.idleWorld, {
+      reduceMotion,
+      pausedForBuild: this.idlePausedForBuild,
+    });
+    for (const [seatId, directive] of directives) {
+      const entity = this.entities.get(seatId);
+      const home = this.homes.get(seatId);
+      if (!entity || !home) continue;
+      switch (directive.kind) {
+        case "stroll": {
+          entity.waypoints = [...directive.waypoints];
+          entity.target = entity.waypoints[0] ?? directive.point;
+          entity.placement = null;
+          entity.speed = LEAD_WALK_SPEED_TILES * directive.speedMultiplier;
+          entity.idleFaceDir = directive.faceDir;
+          const spot = this.idleWorld.spots.find((s) => s.objectId === directive.objectId);
+          entity.idleVisitAssetId = spot?.assetId ?? null;
+          break;
+        }
+        case "return_home":
+          entity.idleVisitAssetId = null;
+          if (directive.snap || (reduceMotion && directive.waypoints.length === 0)) {
+            this.snapEntityToSafeHomeOrFallback(seatId, entity, home);
+          } else {
+            entity.waypoints = [...directive.waypoints];
+            entity.target = entity.waypoints[0] ?? home.point;
+            const lastWp = directive.waypoints[directive.waypoints.length - 1];
+            const reachesHome =
+              lastWp !== undefined && Math.hypot(lastWp.gx - home.point.gx, lastWp.gz - home.point.gz) <= 0.14;
+            entity.placement = reachesHome ? home.placement : null;
+            entity.speed = LEAD_WALK_SPEED_TILES * directive.speedMultiplier;
+            entity.idleFaceDir = null;
+          }
+          break;
+        case "preempt_home":
+          entity.idleVisitAssetId = null;
+          if (directive.snap && (reduceMotion || !this.idlePausedForBuild)) {
+            const snapDest = directive.waypoints[directive.waypoints.length - 1];
+            if (snapDest && Math.hypot(snapDest.gx - home.point.gx, snapDest.gz - home.point.gz) > 0.14) {
+              this.snapEntityToPoint(entity, snapDest);
+            } else {
+              this.snapEntityToSafeHomeOrFallback(seatId, entity, home);
+            }
+          } else {
+            entity.waypoints = [...directive.waypoints];
+            entity.target = entity.waypoints[0] ?? { ...entity.pos };
+            const lastWp = directive.waypoints[directive.waypoints.length - 1];
+            const reachesHome =
+              lastWp !== undefined && Math.hypot(lastWp.gx - home.point.gx, lastWp.gz - home.point.gz) <= 0.14;
+            entity.placement = reachesHome ? home.placement : null;
+            entity.speed = LEAD_WALK_SPEED_TILES;
+            entity.idleFaceDir = null;
+          }
+          break;
+        case "none":
+          if (!this.idlePlanner.isActive(seatId) && !this.idlePlanner.isReturningHome(seatId)) {
+            if (entity.idleFaceDir !== null || entity.idleVisitAssetId !== null) {
+              entity.idleFaceDir = null;
+              entity.idleVisitAssetId = null;
+              entity.speed = LEAD_WALK_SPEED_TILES;
+            }
+          }
+          break;
+      }
+    }
+  }
+
   /** Resolve Front/Back-3/4 and the mirror for a floor direction against the fixed camera. */
   private faceAlong(rig: RigAnimator, dirX: number, dirZ: number, yaw: number, threshold: { x: number; z: number }): void {
     const screenX = dirX * Math.cos(yaw) - dirZ * Math.sin(yaw);
@@ -712,6 +1078,7 @@ export class CharacterLayer {
       rig.root.position.set(p.x, p.y, p.z);
       rig.floorFx.position.set(p.x, ROOM_HEIGHTS.decal * 2, p.z);
       this.placeShadow(entity, p.x, p.z, p.y);
+      if (ctx.sampleLight) rig.applyLighting(ctx.sampleLight(entity.feet, entity.lightSample));
       rig.update({
         dt,
         moving: false,
@@ -722,6 +1089,7 @@ export class CharacterLayer {
         dragging: true,
         reduceMotion: ctx.reduceMotion,
         freezeSprings: ctx.reduceMotion,
+        visit: null,
       });
       return;
     }
@@ -761,8 +1129,23 @@ export class CharacterLayer {
       entity.settleT = Math.max(0, entity.settleT - dt);
     } else if (ctx.reduceMotion || dist > TELEPORT_TILES) {
       rig.setFallStretch(0);
-      if (dist > 1e-4) this.anyMoved = true;
-      entity.pos = { ...entity.target };
+      const finalTarget = entity.waypoints.length > 0 ? entity.waypoints[entity.waypoints.length - 1]! : entity.target;
+      entity.waypoints = [];
+      entity.target = { ...finalTarget };
+      if (Math.hypot(finalTarget.gx - entity.pos.gx, finalTarget.gz - entity.pos.gz) > 1e-4) this.anyMoved = true;
+      entity.pos = { ...finalTarget };
+    } else if (entity.waypoints.length > 0) {
+      rig.setFallStretch(0);
+      const stepped = stepIdleWaypointsFrame(entity.pos, entity.waypoints, entity.speed, dt);
+      entity.pos = stepped.pos;
+      if (stepped.target) entity.target = stepped.target;
+      if (stepped.moving && stepped.lastDir) {
+        moving = true;
+        const screenX = stepped.lastDir.gx * Math.cos(CAMERA_YAW) - stepped.lastDir.gz * Math.sin(CAMERA_YAW);
+        screenVx = screenX * entity.speed * this.ppu;
+        screenSpeed = entity.speed * this.ppu * 0.85;
+        this.faceAlong(rig, stepped.lastDir.gx, stepped.lastDir.gz, CAMERA_YAW, { x: 0.15, z: 0.3 });
+      }
     } else if (dist > 0.06) {
       rig.setFallStretch(0);
       // Hurry a little on long trips (e.g. walking home from a far-away drop).
@@ -782,11 +1165,17 @@ export class CharacterLayer {
 
     if (moving) this.anyMoved = true;
     const grounded = entity.air === null && entity.settleT <= 0;
-    const arrived = grounded && !moving && Math.hypot(entity.target.gx - entity.pos.gx, entity.target.gz - entity.pos.gz) <= 0.06;
+    const arrived =
+      grounded &&
+      !moving &&
+      entity.waypoints.length === 0 &&
+      Math.hypot(entity.target.gx - entity.pos.gx, entity.target.gz - entity.pos.gz) <= 0.06;
     const atStation = arrived && entity.placement !== null && entity.kind === "lead";
     if (atStation && entity.placement) {
       const f = entity.placement.faceDir;
       this.faceAlong(rig, f.gx, f.gz, CAMERA_YAW, { x: 0.02, z: 0.02 });
+    } else if (arrived && entity.idleFaceDir !== null && entity.kind === "lead") {
+      this.faceAlong(rig, entity.idleFaceDir.gx, entity.idleFaceDir.gz, CAMERA_YAW, { x: 0.05, z: 0.05 });
     } else if ((arrived || !grounded) && !ctx.reduceMotion) {
       rig.setView(false);
     }
@@ -808,7 +1197,6 @@ export class CharacterLayer {
     const rz = fz + tie.z;
     entity.feet = { x: rx, y: ry, z: rz };
     rig.root.position.set(rx, ry, rz);
-    rig.setDepthOrder(rx + rz);
     rig.floorFx.position.set(groundX, ROOM_HEIGHTS.decal * 2, groundZ);
 
     const headWorldY = entity.feet.y + (rig.headTopPx + rig.lift) / this.elevPpu;
@@ -823,7 +1211,12 @@ export class CharacterLayer {
       Math.max(pf.y, ph.y) < -margin ||
       Math.min(pf.y, ph.y) > vh + margin;
     const frozenOffscreen = entity.offscreen && entity.mood === "idle_sleeping" && !moving && grounded;
+    if (ctx.sampleLight) rig.applyLighting(ctx.sampleLight(entity.feet, entity.lightSample));
     if (!frozenOffscreen) {
+      const visit =
+        arrived && !atStation && entity.kind === "lead" && entity.idleVisitAssetId !== null
+          ? visitKindForAsset(entity.idleVisitAssetId)
+          : null;
       rig.update({
         dt,
         moving,
@@ -834,8 +1227,10 @@ export class CharacterLayer {
         dragging: false,
         reduceMotion: ctx.reduceMotion,
         freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: entity.mood }),
+        visit,
       });
     }
+    rig.setDepthOrder(rx + rz);
     this.placeShadow(entity, groundX, groundZ, height + rig.lift / this.elevPpu);
   }
 

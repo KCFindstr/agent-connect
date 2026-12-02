@@ -4,6 +4,7 @@
  * broken; if the art is missing too, `AssetPackLoader` substitutes procedural textures.
  */
 import { DEFAULT_LAYER_ORDER, DEFAULT_TILE_HEIGHT_PX, DEFAULT_TILE_WIDTH_PX } from "./constants";
+import { DEFAULT_RIG_PERSONALITY } from "./manifestParsers";
 import { LEG_CURVE, PY_CURVE, SQ_CURVE } from "./SpringPhysics";
 import type {
   FootprintSpec,
@@ -43,11 +44,15 @@ function part(family: string, seed: PartSeed): RigPartSpec {
     width: 240,
     height: 260,
     parent,
+    parentPart: null,
+    socket: null,
+    followRotation: 1,
     scale,
     pivot: { x: pivotX, y: pivotY },
     offset: { x: offsetX, y: offsetY },
     farTint,
     hideWhenWalkWeightGt: null,
+    deform: null,
   };
 }
 
@@ -117,6 +122,9 @@ function character(
     },
     front,
     back,
+    personality: DEFAULT_RIG_PERSONALITY,
+    expressions: {},
+    armVariants: {},
   };
 }
 
@@ -138,8 +146,8 @@ export function createFallbackRigManifest(): RigManifest {
       farLimbTint: { rgba: "rgba(38, 28, 68, 0.18)", hex: "#261C44", alpha: 0.18 },
       scales: { lead: 0.49, subagent: 0.31 },
       seatedAdjustments: {
-        front: { legRotDeg: -20, legScaleY: 0.86, legShiftX: 5 },
-        back: { legRotDeg: -16, legScaleY: 0.86, legShiftX: 5 },
+        front: { legRotDeg: -20, legScaleY: 0.86, legShiftX: 5, kneeFoldDeg: 0 },
+        back: { legRotDeg: -16, legScaleY: 0.86, legShiftX: 5, kneeFoldDeg: 0 },
       },
     },
     characters: {
@@ -225,10 +233,19 @@ interface ItemSeed {
   seatReach?: number;
   sitDy?: number;
   wide: boolean;
+  /** Optional explicit rot-0 footprint override (e.g. `1x2` for wide lounge props spanning `gz`). */
+  footprint?: FootprintSpec;
   shadow: readonly [rx: number, ry: number, offsetY: number];
   /** Grid-locked 4-direction art (rotatable stations only). */
   views?: StationViews;
 }
+
+const OFFSETS_1X2: Readonly<Record<RotationKey, { dx: number; dy: number }>> = {
+  "0": { dx: -32, dy: 16 },
+  "1": { dx: 32, dy: -16 },
+  "2": { dx: 32, dy: -16 },
+  "3": { dx: -32, dy: 16 },
+};
 
 function rotationSpecs(
   seed: ItemSeed,
@@ -237,22 +254,28 @@ function rotationSpecs(
   const views = seed.views;
   if (!views) return null;
   const seats = seed.seatReach === undefined ? null : seatAnchors(seed.seatReach);
+  const is1x2 = footprints["0"].w === 1 && footprints["0"].h === 2;
   return perRotation((key, rot) => {
     const mirrored = rot % 2 === 1;
     // SE / SW sitters show their back to the camera, so the chair backrest covers them.
     const backToCamera = rot < 2;
-    const view = (art: DirectionalArt): FurnitureLayerSpec => {
+    const view = (art: DirectionalArt, apply1x2Offset: boolean): FurnitureLayerSpec => {
       const base = backToCamera ? art.se : art.nw;
       const count = base.verticalStrips.length > 1 ? 2 : 1;
-      return mirrored ? { ...base, verticalStrips: strips(base.width, base.height, count, true) } : base;
+      const offset = apply1x2Offset && is1x2 ? { ...OFFSETS_1X2[key] } : base.offset;
+      return {
+        ...base,
+        offset,
+        verticalStrips: mirrored ? strips(base.width, base.height, count, true) : base.verticalStrips,
+      };
     };
     const seat = seats?.[key] ?? null;
     return {
       dir: STATION_DIRECTIONS[rot],
       flipX: mirrored,
       footprint: footprints[key],
-      frontLayer: view(views.front),
-      backLayer: views.chair ? view(views.chair) : null,
+      frontLayer: view(views.front, true),
+      backLayer: views.chair ? view(views.chair, false) : null,
       chairDrawOrder: views.chair ? (backToCamera ? "in_front_of_character" : "behind_character") : null,
       seatAnchorGrid: seat ? { dx: seat.dx, dz: seat.dz } : null,
       sitOffsetPx: seat ? { dx: 0, dy: seed.sitDy ?? 0 } : null,
@@ -262,9 +285,13 @@ function rotationSpecs(
 }
 
 function item(seed: ItemSeed): FurnitureItemSpec {
-  const footprint: FootprintSpec = seed.wide ? { w: 2, h: 1 } : { w: 1, h: 1 };
+  const footprint: FootprintSpec = seed.footprint ?? (seed.wide ? { w: 2, h: 1 } : { w: 1, h: 1 });
   const rotated: FootprintSpec = { w: footprint.h, h: footprint.w };
   const footprints = perRotation((_, rot) => (rot % 2 === 0 ? footprint : rotated));
+  const front =
+    footprint.w === 1 && footprint.h === 2
+      ? { ...seed.front, offset: { ...OFFSETS_1X2["0"] } }
+      : seed.front;
   return {
     id: seed.id,
     name: seed.id,
@@ -278,7 +305,7 @@ function item(seed: ItemSeed): FurnitureItemSpec {
         seed.seatReach === undefined
           ? null
           : { anchorByRotation: seatAnchors(seed.seatReach), sitOffsetPx: { dx: 0, dy: seed.sitDy ?? 0 } },
-      front: seed.front,
+      front,
     },
     shadow: { rx: seed.shadow[0], ry: seed.shadow[1], offsetY: seed.shadow[2] },
     rotations: rotationSpecs(seed, footprints),
@@ -320,6 +347,12 @@ export function createFallbackFurnitureManifest(): FurnitureManifest {
     item({ id: "prop_plant", category: "prop", stationKind: null, front: layer("furniture/prop_plant.webp", 398, 512, 1, 0.9, 0), wide: false, shadow: [30, 14, 4] }),
     item({ id: "prop_cafe", category: "prop", stationKind: null, front: layer("furniture/prop_cafe.webp", 470, 502, 1, 0.86, 0), wide: false, shadow: [40, 19, 5] }),
     item({ id: "prop_lantern", category: "prop", stationKind: null, front: layer("furniture/prop_lantern.webp", 147, 512, 1, 0.92, 0), wide: false, shadow: [22, 11, 3] }),
+    item({ id: "prop_sofa", category: "prop", stationKind: null, front: layer("furniture/prop_sofa_se.webp", 467, 497, 2, 0.781, 0), wide: true, footprint: { w: 1, h: 2 }, shadow: [58, 26, 5], views: { front: directional("prop_sofa", [467, 497, 0.781], [459, 438, 0.756], 2, 0), chair: null } }),
+    item({ id: "prop_coffee_bar", category: "prop", stationKind: null, front: layer("furniture/prop_coffee_bar_se.webp", 449, 508, 2, 0.796, 0), wide: true, footprint: { w: 1, h: 2 }, shadow: [58, 26, 5], views: { front: directional("prop_coffee_bar", [449, 508, 0.796], [468, 512, 0.781], 2, 0), chair: null } }),
+    item({ id: "prop_arcade", category: "prop", stationKind: null, front: layer("furniture/prop_arcade_se.webp", 209, 498, 1, 0.897, 0), wide: false, shadow: [34, 16, 4], views: { front: directional("prop_arcade", [209, 498, 0.897], [208, 507, 0.900], 1, 0), chair: null } }),
+    item({ id: "prop_cat_tree", category: "prop", stationKind: null, front: layer("furniture/prop_cat_tree.webp", 306, 502, 1, 0.88, 0), wide: false, shadow: [32, 15, 4] }),
+    item({ id: "prop_trophy_case", category: "prop", stationKind: null, front: layer("furniture/prop_trophy_case_se.webp", 245, 511, 1, 0.87, 0), wide: false, shadow: [34, 16, 4], views: { front: directional("prop_trophy_case", [245, 511, 0.87], [245, 512, 0.87], 1, 0), chair: null } }),
+    item({ id: "prop_divider", category: "prop", stationKind: null, front: layer("furniture/prop_divider_se.webp", 406, 509, 2, 0.788, 0), wide: true, footprint: { w: 1, h: 2 }, shadow: [54, 22, 5], views: { front: directional("prop_divider", [406, 509, 0.788], [400, 508, 0.790], 2, 0), chair: null } }),
   ];
   return {
     schemaVersion: "fallback",
@@ -334,7 +367,8 @@ export function createFallbackFurnitureManifest(): FurnitureManifest {
     },
     tiles: {
       tile_wood: tile("tile_wood", "floor", "tiles/tile_wood.webp", [416, 222]),
-      tile_stone: tile("tile_stone", "floor", "tiles/tile_stone.webp", [415, 222]),
+      tile_stone: tile("tile_stone", "floor", "tiles/tile_stone.webp", [416, 222]),
+      tile_accent: tile("tile_accent", "floor", "tiles/tile_accent.webp", [416, 222]),
       rug_pod: tile("rug_pod", "rug", "tiles/rug_pod.webp", [512, 256], {
         footprint: { w: 2, h: 2 },
         anchor: { px: 0.5, py: 0.5 },

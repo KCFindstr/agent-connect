@@ -55,9 +55,6 @@ export const PEER_EXCHANGE_MAX_TILES = 5;
 /** Mini-chibis rendered per Lead before collapsing into a `+N` badge. */
 export const MAX_VISIBLE_SUBAGENTS = 6;
 
-/** Far-limb cool anime shadow as a multiplicative cutout material tint (≈ `#261C44 @ 0.18`). */
-export const FAR_LIMB_TINT = 0xd7d2e6;
-
 /** Procedural contact shadow defaults (`furniture.json → projection.proceduralShadow`). */
 export const DEFAULT_CONTACT_SHADOW = Object.freeze({ color: 0x2b1f1a, alpha: 0.22 });
 

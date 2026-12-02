@@ -34,7 +34,7 @@ import { parseShapeGlyph } from "../ui";
 import type { AssetPackLoader } from "./AssetPackLoader";
 import { rugTileSpec } from "./furnitureGeometry";
 import { shapeGlyphPolygon } from "./graphicsUtils";
-import { boundsContainTile, gridToWorld, type IsoProjection } from "./IsoMath";
+import { boundsContainTile, cellKey, gridToWorld, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { mixColor } from "./palette";
 import type { PodLayout } from "./sceneModel";
@@ -91,11 +91,7 @@ const SUN_BY_THEME: Readonly<Record<GuildTheme, Readonly<Record<LightingMood, Su
   },
 };
 
-const FLOOR_ALT_TINT: Readonly<Record<GuildTheme, number>> = {
-  fantasy: 0xfaf2e4,
-  modern: 0xf3f7fc,
-  cyberpunk: 0xeaf0ff,
-};
+export const FLOOR_TILE_UV_SHRINK = 0.96;
 
 const CABLE_FLOW_UNITS_PER_S = 0.28;
 const RUG_Y = ROOM_HEIGHTS.decal;
@@ -107,6 +103,18 @@ const MAX_SUN_SHAFTS = 32;
 const SLAB_TOP_LINE_PX = 2.5;
 const SLAB_GROOVE_PX = 1.5;
 const SLAB_BOTTOM_LINE_PX = 2;
+
+const FALLBACK_ACCENT_TILE_SPEC: TileSpec = Object.freeze({
+  id: "tile_accent",
+  name: "tile_accent",
+  kind: "floor",
+  side: null,
+  file: "tiles/tile_accent.webp",
+  size: [416, 222] as const,
+  footprint: { w: 1, h: 1 },
+  anchor: { px: 0.5, py: 0.48 },
+  verticalStrips: [],
+});
 
 interface PodVisual {
   projectId: ProjectId;
@@ -175,12 +183,15 @@ export class TileMapLayer {
   readonly wallRoot = new Group();
 
   private readonly groundRoot = new Group();
+  private readonly tilesRoot = new Group();
   private readonly shaftRoot = new Group();
   private readonly podRoot = new Group();
   private readonly cableRoot = new Group();
   private readonly gridRoot = new Group();
 
   private tiles: readonly TownTile[] = [];
+  private previewTiles: ReadonlyMap<string, TownTile> | null = null;
+  private previewSignature = "";
   private bounds: GridBounds = { minGx: 0, minGz: 0, maxGx: 0, maxGz: 0 };
   private tilesSignature = "";
   private podsSignature = "";
@@ -197,7 +208,7 @@ export class TileMapLayer {
   constructor(private readonly deps: TileMapLayerDeps) {
     this.floorRoot.name = "campus:floor";
     this.wallRoot.name = "campus:walls";
-    this.floorRoot.add(this.groundRoot, this.podRoot, this.shaftRoot, this.cableRoot, this.gridRoot);
+    this.floorRoot.add(this.groundRoot, this.tilesRoot, this.podRoot, this.shaftRoot, this.cableRoot, this.gridRoot);
     this.gridRoot.visible = false;
   }
 
@@ -208,6 +219,21 @@ export class TileMapLayer {
     this.tiles = tiles;
     this.bounds = bounds;
     this.rebuildGround();
+  }
+
+  /** Apply an immediate local visual tile override map during an active floor-brush drag stroke. */
+  setPreviewTiles(overrides: ReadonlyMap<string, TownTile> | null): void {
+    const hasOverrides = overrides !== null && overrides.size > 0;
+    const signature = hasOverrides
+      ? Array.from(overrides.values())
+          .map((t) => `${t.gx},${t.gz},${t.tileKind}`)
+          .sort()
+          .join("|")
+      : "";
+    if (signature === this.previewSignature) return;
+    this.previewSignature = signature;
+    this.previewTiles = hasOverrides ? new Map(overrides) : null;
+    this.rebuildFloorTiles();
   }
 
   setPods(pods: readonly PodLayout[], deskPoint: (objectId: ObjectId) => GridPoint | null): void {
@@ -278,7 +304,7 @@ export class TileMapLayer {
   // ── Ground ────────────────────────────────────────────────────────────────
 
   private rebuildGround(): void {
-    for (const group of [this.groundRoot, this.gridRoot]) this.clearGroup(group);
+    for (const group of [this.groundRoot, this.tilesRoot, this.gridRoot]) this.clearGroup(group);
     this.clearWalls();
     this.buildSlab();
     this.buildFloorTiles();
@@ -288,6 +314,11 @@ export class TileMapLayer {
     }
     this.buildShafts();
     this.buildGrid();
+  }
+
+  private rebuildFloorTiles(): void {
+    this.clearGroup(this.tilesRoot);
+    this.buildFloorTiles();
   }
 
   private clearGroup(group: Group): void {
@@ -343,18 +374,26 @@ export class TileMapLayer {
 
   private floorSpecFor(tileKind: string): TileSpec | null {
     const tiles = this.deps.furniture.tiles;
+    if (tileKind === "tile_accent") {
+      const accent = tiles.tile_accent;
+      return accent?.kind === "floor" ? accent : FALLBACK_ACCENT_TILE_SPEC;
+    }
     const direct = tiles[tileKind];
     if (direct?.kind === "floor") return direct;
-    const wanted = /stone|terrace|court/i.test(tileKind) ? "tile_stone" : "tile_wood";
-    return tiles[wanted] ?? Object.values(tiles).find((t) => t.kind === "floor") ?? null;
+    if (/accent/i.test(tileKind)) {
+      const accent = tiles.tile_accent;
+      return accent?.kind === "floor" ? accent : FALLBACK_ACCENT_TILE_SPEC;
+    }
+    const wanted = /stone|terrace|courtyard|court/i.test(tileKind) ? "tile_stone" : "tile_wood";
+    return tiles[wanted] ?? tiles.tile_wood ?? Object.values(tiles).find((t) => t.kind === "floor") ?? null;
   }
 
   private buildFloorTiles(): void {
     const { loader } = this.deps;
     const batches = new Map<string, { spec: TileSpec; positions: number[]; uvs: number[]; colors: number[] }>();
     const plain = new Color(0xffffff);
-    const alt = new Color(FLOOR_ALT_TINT[this.activeTheme]);
-    for (const tile of this.tiles.slice(0, MAX_FLOOR_TILES)) {
+    for (const baseTile of this.tiles.slice(0, MAX_FLOOR_TILES)) {
+      const tile = this.previewTiles?.get(cellKey(baseTile.gx, baseTile.gz)) ?? baseTile;
       const spec = this.floorSpecFor(tile.tileKind);
       if (!spec) continue;
       let batch = batches.get(spec.file);
@@ -366,9 +405,8 @@ export class TileMapLayer {
       const scale = width / Math.max(1, spec.size[0]);
       const cx = spec.anchor.px * spec.size[0] * scale;
       const cy = spec.anchor.py * spec.size[1] * scale;
-      const uv = diamondUvs(cx, cy, width / 2, width / 4, width, height, 0.975);
-      const tint = (tile.gx + tile.gz) % 2 === 1 ? alt : plain;
-      pushDiamondQuad(batch, tile.gx, tile.gz, tile.gx + 1, tile.gz + 1, 0, uv, tint);
+      const uv = diamondUvs(cx, cy, width / 2, width / 4, width, height, FLOOR_TILE_UV_SHRINK);
+      pushDiamondQuad(batch, tile.gx, tile.gz, tile.gx + 1, tile.gz + 1, 0, uv, plain);
     }
     for (const batch of batches.values()) {
       const geometry = new BufferGeometry();
@@ -386,7 +424,7 @@ export class TileMapLayer {
       mesh.renderOrder = FLOOR_ORDER.tiles;
       mesh.name = `floor:${batch.spec.id}`;
       mesh.raycast = () => undefined;
-      this.groundRoot.add(mesh);
+      this.tilesRoot.add(mesh);
     }
   }
 

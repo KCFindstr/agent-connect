@@ -1,27 +1,59 @@
 /**
- * Build Mode catalog backed by the default art pack: the Project Carpet (`rug_pod`, which founds or
- * extends a Project Pod's workspace zone) leads, then furniture & props from `/furniture`. Stations
- * are free; decor and specialty stations unlock with Guild Coins (or Creative Mode).
+ * Build Mode catalog backed by the active theme's art pack: Project Carpets, coding/specialty
+ * stations, Wave 2 lounge & decor furniture, and floor tile paint brushes. Stations and floor
+ * brushes are free; decor and specialty stations unlock with Guild Coins (or Creative Mode).
  */
 import type { StationKind } from "@acr/shared-types";
 
+import type { BuildDraftMode } from "../../campus/types";
 import type { TranslationKey } from "../../i18n";
 import type { GuildTheme } from "../../ui";
 import { packAssetUrl } from "../../ui";
 
+export type BuildCatalogCategory = "all" | "stations" | "lounge" | "carpets" | "floors";
+export type BuildItemCategory = Exclude<BuildCatalogCategory, "all">;
+
 export interface BuildCatalogItem {
-  /** `furniture.json` item (or tile) id. */
+  /** `furniture.json` item id (or floor tile id when `mode === "tile"`). */
   assetId: string;
   stationKind: StationKind;
-  /** Pack-relative path (e.g. `furniture/desk_front.webp`), resolved per active theme. */
+  category: BuildItemCategory;
+  mode: BuildDraftMode;
+  /** Rot-0 grid footprint (`{ w, h }`). */
+  footprint: Readonly<{ w: number; h: number }>;
+  /** Pack-relative path (e.g. `furniture/desk_front.webp` or `tiles/tile_wood.webp`), resolved per active theme. */
   packPath: string;
   labelKey: TranslationKey;
   /** Guild Coins required before the item unlocks (0 = always available). */
   unlockCoins: number;
 }
 
-function entry(assetId: string, stationKind: StationKind, packPath: string, labelKey: TranslationKey, unlockCoins = 0): BuildCatalogItem {
-  return { assetId, stationKind, packPath, labelKey, unlockCoins };
+export const BUILD_CATALOG_CATEGORIES: readonly { id: BuildCatalogCategory; labelKey: TranslationKey }[] = [
+  { id: "all", labelKey: "build.category.all" },
+  { id: "stations", labelKey: "build.category.stations" },
+  { id: "lounge", labelKey: "build.category.lounge" },
+  { id: "carpets", labelKey: "build.category.carpets" },
+  { id: "floors", labelKey: "build.category.floors" },
+];
+
+function entry(
+  assetId: string,
+  stationKind: StationKind,
+  category: BuildItemCategory,
+  packPath: string,
+  labelKey: TranslationKey,
+  options: { unlockCoins?: number; mode?: BuildDraftMode; footprint?: { w: number; h: number } } = {},
+): BuildCatalogItem {
+  return {
+    assetId,
+    stationKind,
+    category,
+    mode: options.mode ?? "object",
+    footprint: options.footprint ?? { w: 1, h: 1 },
+    packPath,
+    labelKey,
+    unlockCoins: options.unlockCoins ?? 0,
+  };
 }
 
 export function catalogThumbnailUrl(item: BuildCatalogItem, theme: GuildTheme): string {
@@ -33,20 +65,61 @@ export function catalogFallbackThumbnailUrl(item: BuildCatalogItem): string {
 }
 
 const furniture = (file: string): string => `furniture/${file}.webp`;
+const tile = (file: string): string => `tiles/${file}.webp`;
 
 export const BUILD_CATALOG: readonly BuildCatalogItem[] = [
-  entry("rug_pod", "rug_pod", "tiles/rug_pod.webp", "campus.station.rug_pod"),
-  entry("coding_desk", "coding_desk", furniture("desk_front"), "campus.station.coding_desk"),
-  entry("browser_bay", "browser_bay", furniture("browser_bay"), "campus.station.browser_bay", 200),
-  entry("drawing_corner", "drawing_corner", furniture("drawing_corner"), "campus.station.drawing_corner", 400),
-  entry("research_nook", "research_nook", furniture("research_nook"), "campus.station.research_nook", 300),
-  entry("whiteboard", "guild_whiteboard", furniture("whiteboard"), "campus.station.guild_whiteboard"),
-  entry("quest_bell", "quest_bell", furniture("quest_bell"), "campus.station.quest_bell", 150),
-  entry("prop_plant", "decor", furniture("prop_plant"), "build.item.prop_plant"),
-  entry("prop_cafe", "decor", furniture("prop_cafe"), "build.item.prop_cafe", 100),
-  entry("prop_lantern", "decor", furniture("prop_lantern"), "build.item.prop_lantern", 250),
+  // Carpets
+  entry("rug_pod", "rug_pod", "carpets", tile("rug_pod"), "campus.station.rug_pod", { footprint: { w: 2, h: 2 } }),
+  // Stations
+  entry("coding_desk", "coding_desk", "stations", furniture("desk_front"), "campus.station.coding_desk", { footprint: { w: 2, h: 1 } }),
+  entry("browser_bay", "browser_bay", "stations", furniture("browser_bay"), "campus.station.browser_bay", { unlockCoins: 200, footprint: { w: 2, h: 1 } }),
+  entry("drawing_corner", "drawing_corner", "stations", furniture("drawing_corner"), "campus.station.drawing_corner", { unlockCoins: 400 }),
+  entry("research_nook", "research_nook", "stations", furniture("research_nook"), "campus.station.research_nook", { unlockCoins: 300, footprint: { w: 2, h: 1 } }),
+  entry("whiteboard", "guild_whiteboard", "stations", furniture("whiteboard"), "campus.station.guild_whiteboard"),
+  entry("quest_bell", "quest_bell", "stations", furniture("quest_bell"), "campus.station.quest_bell", { unlockCoins: 150 }),
+  // Lounge & Decor (Wave 2 showcase items lead the decor group)
+  entry("prop_sofa", "decor", "lounge", furniture("prop_sofa_se"), "build.item.prop_sofa", { unlockCoins: 150, footprint: { w: 1, h: 2 } }),
+  entry("prop_coffee_bar", "decor", "lounge", furniture("prop_coffee_bar_se"), "build.item.prop_coffee_bar", { unlockCoins: 200, footprint: { w: 1, h: 2 } }),
+  entry("prop_arcade", "decor", "lounge", furniture("prop_arcade_se"), "build.item.prop_arcade", { unlockCoins: 250 }),
+  entry("prop_cat_tree", "decor", "lounge", furniture("prop_cat_tree"), "build.item.prop_cat_tree", { unlockCoins: 120 }),
+  entry("prop_trophy_case", "decor", "lounge", furniture("prop_trophy_case_se"), "build.item.prop_trophy_case", { unlockCoins: 180 }),
+  entry("prop_divider", "decor", "lounge", furniture("prop_divider_se"), "build.item.prop_divider", { unlockCoins: 80, footprint: { w: 1, h: 2 } }),
+  entry("prop_cafe", "decor", "lounge", furniture("prop_cafe"), "build.item.prop_cafe", { unlockCoins: 100 }),
+  entry("prop_plant", "decor", "lounge", furniture("prop_plant"), "build.item.prop_plant"),
+  entry("prop_lantern", "decor", "lounge", furniture("prop_lantern"), "build.item.prop_lantern", { unlockCoins: 250 }),
+  // Floor tile paint brushes
+  entry("tile_wood", "decor", "floors", tile("tile_wood"), "build.item.tile_wood", { mode: "tile" }),
+  entry("tile_stone", "decor", "floors", tile("tile_stone"), "build.item.tile_stone", { mode: "tile" }),
+  entry("tile_accent", "decor", "floors", tile("tile_accent"), "build.item.tile_accent", { mode: "tile" }),
 ];
+
+export const FLOOR_TILE_KINDS = ["tile_wood", "tile_stone", "tile_accent"] as const;
+export type AllowedFloorTileKind = (typeof FLOOR_TILE_KINDS)[number];
+
+const FLOOR_TILE_KIND_SET: ReadonlySet<string> = new Set(FLOOR_TILE_KINDS);
+
+export function isAllowedFloorTileKind(tileKind: string): tileKind is AllowedFloorTileKind {
+  return FLOOR_TILE_KIND_SET.has(tileKind);
+}
+
+export const DECOR_ASSET_IDS = [
+  "prop_sofa",
+  "prop_coffee_bar",
+  "prop_arcade",
+  "prop_cat_tree",
+  "prop_trophy_case",
+  "prop_divider",
+  "prop_cafe",
+  "prop_plant",
+  "prop_lantern",
+] as const;
+export type AllowedDecorAssetId = (typeof DECOR_ASSET_IDS)[number];
 
 export function catalogItemFor(assetId: string): BuildCatalogItem | null {
   return BUILD_CATALOG.find((candidate) => candidate.assetId === assetId) ?? null;
+}
+
+export function catalogItemsForCategory(category: BuildCatalogCategory): readonly BuildCatalogItem[] {
+  if (category === "all") return BUILD_CATALOG;
+  return BUILD_CATALOG.filter((item) => item.category === category);
 }

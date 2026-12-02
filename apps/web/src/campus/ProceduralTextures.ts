@@ -15,6 +15,7 @@ import type { Vec2 } from "./types";
 export type FallbackArtKind =
   | "tile_wood"
   | "tile_stone"
+  | "tile_accent"
   | "rug"
   | "wall_window"
   | "wall_wood"
@@ -44,6 +45,7 @@ export type FallbackArtKind =
 const FILE_KIND_RULES: ReadonlyArray<readonly [RegExp, FallbackArtKind]> = [
   [/tile_wood/, "tile_wood"],
   [/tile_stone/, "tile_stone"],
+  [/tile_accent/, "tile_accent"],
   [/rug/, "rug"],
   [/wall_window/, "wall_window"],
   [/wall_wood/, "wall_wood"],
@@ -204,8 +206,18 @@ function paintFor(width: number, palette: CampusPalette): Paint {
 
 // ── Floor, rugs, walls ──────────────────────────────────────────────────────
 
-function drawFloorTile(g: CanvasRenderingContext2D, w: number, h: number, ctx: FallbackArtContext, stone: boolean): void {
+type FloorTileVariant = "wood" | "stone" | "accent";
+
+function drawFloorTile(
+  g: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  ctx: FallbackArtContext,
+  variant: FloorTileVariant,
+): void {
   const { palette } = ctx;
+  const stone = variant === "stone";
+  const accent = variant === "accent";
   const cy = (ctx.pivot?.y ?? 0.48) * h;
   const hw = w / 2 - 2;
   const hh = hw / 2;
@@ -214,10 +226,18 @@ function drawFloorTile(g: CanvasRenderingContext2D, w: number, h: number, ctx: F
   const bottom = { x: w / 2, y: cy + hh };
   const left = { x: w / 2 - hw, y: cy };
   const thick = Math.max(4, h - (cy + hh) - 2);
-  const edge = stone ? mixColor(palette.vellum, palette.oakDeep, 0.35) : palette.oakDeep;
+  const edge = accent
+    ? mixColor(palette.goldDeep, palette.oakDeep, 0.45)
+    : stone
+      ? mixColor(palette.vellum, palette.oakDeep, 0.35)
+      : palette.oakDeep;
   poly(g, [left, bottom, { x: bottom.x, y: bottom.y + thick }, { x: left.x, y: left.y + thick }], toCssHex(mixColor(edge, palette.ink, 0.15)), null);
   poly(g, [bottom, right, { x: right.x, y: right.y + thick }, { x: bottom.x, y: bottom.y + thick }], toCssHex(edge), null);
-  const base = stone ? mixColor(palette.parchment, palette.vellum, 0.55) : palette.oakLight;
+  const base = accent
+    ? mixColor(palette.parchmentElevated, palette.goldHi, 0.26)
+    : stone
+      ? mixColor(palette.parchment, palette.vellum, 0.55)
+      : palette.oakLight;
   poly(g, [top, right, bottom, left], toCssHex(base), null);
 
   g.save();
@@ -228,21 +248,39 @@ function drawFloorTile(g: CanvasRenderingContext2D, w: number, h: number, ctx: F
   g.lineTo(left.x, left.y);
   g.closePath();
   g.clip();
-  g.strokeStyle = toCssHex(stone ? mixColor(palette.vellum, palette.oak, 0.35) : palette.oak);
-  g.lineWidth = Math.max(1.5, w * 0.006);
-  const lines = stone ? 3 : 7;
-  for (let i = 1; i < lines; i += 1) {
-    const t = i / lines;
-    // Plank / grout lines parallel to the +gz axis.
-    g.beginPath();
-    g.moveTo(top.x + (right.x - top.x) * t, top.y + (right.y - top.y) * t);
-    g.lineTo(left.x + (bottom.x - left.x) * t, left.y + (bottom.y - left.y) * t);
-    g.stroke();
-    if (stone) {
+  if (accent) {
+    // Crisp themed inlay diamond + subtle cross-chevron accent pattern.
+    const inset = (scale: number): Vec2[] => [
+      { x: w / 2, y: cy - hh * scale },
+      { x: w / 2 + hw * scale, y: cy },
+      { x: w / 2, y: cy + hh * scale },
+      { x: w / 2 - hw * scale, y: cy },
+    ];
+    poly(g, inset(0.76), toCssHex(mixColor(palette.parchment, palette.lavender, 0.14)), {
+      ink: toCssHex(palette.gold),
+      line: Math.max(2, w * 0.008),
+    });
+    poly(g, inset(0.38), toCssHex(mixColor(palette.goldHi, palette.parchmentElevated, 0.4)), {
+      ink: toCssHex(palette.goldDeep),
+      line: Math.max(1.5, w * 0.006),
+    });
+  } else {
+    g.strokeStyle = toCssHex(stone ? mixColor(palette.vellum, palette.oak, 0.35) : palette.oak);
+    g.lineWidth = Math.max(1.5, w * 0.006);
+    const lines = stone ? 3 : 7;
+    for (let i = 1; i < lines; i += 1) {
+      const t = i / lines;
+      // Plank / grout lines parallel to the +gz axis.
       g.beginPath();
-      g.moveTo(top.x + (left.x - top.x) * t, top.y + (left.y - top.y) * t);
-      g.lineTo(right.x + (bottom.x - right.x) * t, right.y + (bottom.y - right.y) * t);
+      g.moveTo(top.x + (right.x - top.x) * t, top.y + (right.y - top.y) * t);
+      g.lineTo(left.x + (bottom.x - left.x) * t, left.y + (bottom.y - left.y) * t);
       g.stroke();
+      if (stone) {
+        g.beginPath();
+        g.moveTo(top.x + (left.x - top.x) * t, top.y + (left.y - top.y) * t);
+        g.lineTo(right.x + (bottom.x - right.x) * t, right.y + (bottom.y - right.y) * t);
+        g.stroke();
+      }
     }
   }
   const sheen = g.createLinearGradient(left.x, top.y, right.x, bottom.y);
@@ -618,8 +656,13 @@ export function drawFallbackArt(file: string, width: number, height: number, ctx
   const kind = classifyPackFile(file);
   switch (kind) {
     case "tile_wood":
+      drawFloorTile(g, w, h, ctx, "wood");
+      break;
     case "tile_stone":
-      drawFloorTile(g, w, h, ctx, kind === "tile_stone");
+      drawFloorTile(g, w, h, ctx, "stone");
+      break;
+    case "tile_accent":
+      drawFloorTile(g, w, h, ctx, "accent");
       break;
     case "rug":
       drawRug(g, w, h, ctx);

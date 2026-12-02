@@ -42,8 +42,33 @@ import type {
   ManifestName,
   PackManifest,
   RigManifest,
+  TileSpec,
   Vec2,
 } from "./types";
+
+const FALLBACK_ACCENT_TILE_SPEC: TileSpec = Object.freeze({
+  id: "tile_accent",
+  name: "tile_accent",
+  kind: "floor",
+  side: null,
+  file: "tiles/tile_accent.webp",
+  size: [416, 222] as const,
+  footprint: { w: 1, h: 1 },
+  anchor: { px: 0.5, py: 0.48 },
+  verticalStrips: [],
+});
+
+/** Ensure older custom furniture manifests lacking `tiles.tile_accent` still expose its fallback spec. */
+function ensureAccentTileSpec(furniture: FurnitureManifest): FurnitureManifest {
+  if (furniture.tiles.tile_accent?.kind === "floor") return furniture;
+  return {
+    ...furniture,
+    tiles: {
+      ...furniture.tiles,
+      tile_accent: FALLBACK_ACCENT_TILE_SPEC,
+    },
+  };
+}
 
 export interface LoadedAssetPack {
   manifest: PackManifest | null;
@@ -72,12 +97,24 @@ interface TextureRequest {
   defaultPackOnly?: boolean;
 }
 
-/** Resolve ordered fetch URLs for a pack asset (shared rigs skip absent theme URLs directly). */
+/** Resolve ordered fetch URLs for a pack asset (shared rigs or fallback-geometry scenes route straight to `pack-default`). */
 export function resolveAssetCandidates(file: string, theme: GuildTheme, defaultPackOnly = false): string[] {
   const defaultUrl = packAssetUrl(file);
   if (defaultPackOnly) return [defaultUrl];
   const primaryUrl = packAssetUrl(file, theme);
   return primaryUrl === defaultUrl ? [defaultUrl] : [primaryUrl, defaultUrl];
+}
+
+/**
+ * True when scene art must load exclusively from `pack-default` (or procedural fallback) because the
+ * resolved furniture geometry itself came from `pack-default` / built-in fallback rather than `theme`'s pack.
+ */
+export function shouldUseDefaultScenePack(
+  theme: GuildTheme,
+  furniture: Pick<FurnitureManifest, "packId">,
+): boolean {
+  if (theme === "fantasy") return true;
+  return furniture.packId === "pack-default";
 }
 
 interface LoadedSlotBatch {
@@ -208,14 +245,15 @@ export class AssetPackLoader {
     if (!furniture) manifestFallbacks.push("furniture");
 
     const rigManifest = rigs ?? createFallbackRigManifest();
-    const furnitureManifest = furniture ?? createFallbackFurnitureManifest();
+    const furnitureManifest = ensureAccentTileSpec(furniture ?? createFallbackFurnitureManifest());
     this.rigsManifest = rigManifest;
     this.rigsFallback = !rigs;
 
     // Scene-only theme packs omit `manifests.rigs`; route shared character rig art directly to `pack-default`.
     const sharedDefaultRigs = !manifest?.manifests.rigs;
+    const defaultSceneOnly = shouldUseDefaultScenePack(this.theme, furnitureManifest);
     const rigRequests = this.collectRigRequests(rigManifest, this.palette, sharedDefaultRigs);
-    const sceneRequests = this.collectSceneRequests(furnitureManifest, this.palette);
+    const sceneRequests = this.collectSceneRequests(furnitureManifest, this.palette, defaultSceneOnly);
     for (const [file, req] of rigRequests) this.requests.set(file, req);
     for (const [file, req] of sceneRequests) {
       this.requests.set(file, req);
@@ -265,8 +303,9 @@ export class AssetPackLoader {
     if (!furniture) manifestFallbacks.push("furniture");
 
     const rigManifest = this.rigsManifest ?? this.pack?.rigs ?? createFallbackRigManifest();
-    const furnitureManifest = furniture ?? createFallbackFurnitureManifest();
-    const sceneRequests = this.collectSceneRequests(furnitureManifest, nextPalette);
+    const furnitureManifest = ensureAccentTileSpec(furniture ?? createFallbackFurnitureManifest());
+    const defaultSceneOnly = shouldUseDefaultScenePack(theme, furnitureManifest);
+    const sceneRequests = this.collectSceneRequests(furnitureManifest, nextPalette, defaultSceneOnly);
     const batch = await this.loadSlotsSafely(Array.from(sceneRequests.values()), theme, nextPalette);
     const staged = batch.slots;
 
@@ -476,12 +515,28 @@ export class AssetPackLoader {
         }
       }
       add(character.drag.file, character.drag.width, character.drag.height, accent);
+      for (const expr of Object.values(character.expressions)) {
+        if (!expr) continue;
+        add(expr.src, Math.max(1, Math.round(expr.rect.w)), Math.max(1, Math.round(expr.rect.h)), accent);
+        if (expr.leftSrc) {
+          const lr = expr.leftRect ?? expr.rect;
+          add(expr.leftSrc, Math.max(1, Math.round(lr.w)), Math.max(1, Math.round(lr.h)), accent);
+        }
+      }
+      for (const variant of Object.values(character.armVariants)) {
+        if (!variant) continue;
+        add(variant.file, variant.width, variant.height, accent);
+      }
     }
     return map;
   }
 
   /** Theme-owned art: floor tiles, carpets, back-wall art, every furniture layer and chair. */
-  private collectSceneRequests(furniture: FurnitureManifest, palette: CampusPalette): Map<string, TextureRequest> {
+  private collectSceneRequests(
+    furniture: FurnitureManifest,
+    palette: CampusPalette,
+    defaultPackOnly = false,
+  ): Map<string, TextureRequest> {
     const map = new Map<string, TextureRequest>();
     for (const tile of Object.values(furniture.tiles)) {
       if (!map.has(tile.file)) {
@@ -491,8 +546,19 @@ export class AssetPackLoader {
           height: tile.size[1],
           accent: palette.gold,
           pivot: { x: tile.anchor.px, y: tile.anchor.py },
+          defaultPackOnly,
         });
       }
+    }
+    if (!map.has("tiles/tile_accent.webp")) {
+      map.set("tiles/tile_accent.webp", {
+        file: "tiles/tile_accent.webp",
+        width: 416,
+        height: 222,
+        accent: palette.gold,
+        pivot: { x: 0.5, y: 0.48 },
+        defaultPackOnly,
+      });
     }
     const addLayer = (layer: FurnitureLayerSpec | null): void => {
       if (!layer || map.has(layer.file)) return;
@@ -502,6 +568,7 @@ export class AssetPackLoader {
         height: layer.height,
         accent: palette.lavender,
         pivot: { x: layer.pivot.px, y: layer.pivot.py },
+        defaultPackOnly,
       });
     };
     for (const item of Object.values(furniture.items)) {
