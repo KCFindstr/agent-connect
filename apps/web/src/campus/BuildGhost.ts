@@ -9,9 +9,10 @@
 import { BufferGeometry, Float32BufferAttribute, Group, Mesh } from "three";
 
 import type { AssetPackLoader } from "./AssetPackLoader";
-import { rugTileSpec } from "./furnitureGeometry";
+import { draftRugFootprint, rugTileSpec } from "./furnitureGeometry";
 import { boundsOfCells, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
+import { rugSliceGeometry } from "./rugSlices";
 import { furnitureSpritePlanes, srcUv } from "./spritePlanes";
 import { FLOOR_TILE_UV_SHRINK } from "./TileMapLayer";
 import type { BuildPlacementPreview, FurnitureItemSpec, FurnitureManifest, GridBounds, GridPoint, TileSpec } from "./types";
@@ -261,12 +262,11 @@ export class BuildGhost {
     const spec = rugTileSpec(this.deps.furniture);
     const bounds = boundsOfCells(preview.cells);
     if (!spec || !bounds) return;
-    const { minGx: x0, minGz: z0, maxGx: x1, maxGz: z1 } = bounds;
-    const y = ROOM_HEIGHTS.decal * 2;
-    // Diamond rug art: image top = (min,min), right = (max,min), bottom = (max,max), left = (min,max).
+    // Diamond rug art, border kept at its printed size (same draping as the placed carpet).
+    const slices = rugSliceGeometry(bounds, ROOM_HEIGHTS.decal * 2, draftRugFootprint(this.deps.furniture));
     const geometry = new BufferGeometry();
-    geometry.setAttribute("position", new Float32BufferAttribute([x0, y, z0, x0, y, z1, x1, y, z0, x1, y, z0, x0, y, z1, x1, y, z1], 3));
-    geometry.setAttribute("uv", new Float32BufferAttribute([0.5, 1, 0, 0.5, 1, 0.5, 1, 0.5, 0, 0.5, 0.5, 0], 2));
+    geometry.setAttribute("position", new Float32BufferAttribute(slices.positions, 3));
+    geometry.setAttribute("uv", new Float32BufferAttribute(slices.uvs, 2));
     const material = artMaterial({
       map: this.deps.loader.getTexture(spec.file),
       transparent: true,

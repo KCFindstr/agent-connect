@@ -5,6 +5,7 @@ import type { ActivityTranslationKey } from "./en.activity";
  * 必须与 `EN_ACTIVITY` 的键与占位符完全一致。
  */
 export const ZH_CN_ACTIVITY = {
+  "activity.kind.seat_notice": "代理通知",
   "activity.title": "公会动态",
   "activity.subtitle": "伙伴们的实时工作时间线",
   "activity.ariaLabel": "公会动态时间线",
@@ -12,6 +13,7 @@ export const ZH_CN_ACTIVITY = {
   "activity.unreadBadge": "{count} 条未读",
   "activity.refresh": "刷新",
   "activity.loading": "正在加载动态...",
+  "activity.search": "搜索标题、代理和项目",
   "activity.filter.ariaLabel": "按分类筛选动态",
   "activity.filter.all": "全部",
   "activity.filter.turns": "回合",
@@ -22,6 +24,8 @@ export const ZH_CN_ACTIVITY = {
   "activity.projectFilter.all": "全部小队",
   "activity.kind.turn_started": "回合开始",
   "activity.kind.turn_completed": "回合完成",
+  "activity.kind.agent_wake_started": "由代理发起的回合",
+  "activity.kind.agent_wake_waiting": "消息等待中",
   "activity.kind.approval_requested": "请求审批",
   "activity.kind.approval_resolved": "审批已处理",
   "activity.kind.subagent_spawned": "派发子代理",
@@ -41,4 +45,6 @@ export const ZH_CN_ACTIVITY = {
   "activity.time.hoursAgo": "{count} 小时前",
   "activity.time.daysAgo": "{count} 天前",
   "activity.count": "{shown} / {total} 条",
+  "activity.older": "显示更早的动态",
+  "activity.older.filtered": "在更早的动态中查找",
 } as const satisfies Record<ActivityTranslationKey, string>;

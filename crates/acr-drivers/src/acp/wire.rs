@@ -17,10 +17,6 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use acr_core::commands::{
-    CommandArgSchema, CommandAvailability, CommandEntry, CommandExecClass, CommandSchedulingPolicy,
-    CommandSource,
-};
 use acr_core::domain::{ApprovalMode, ChildAddressHandle, SubagentAction, SubagentInteractionTier};
 use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::SessionContextMetrics;
@@ -28,7 +24,7 @@ use acr_core::redaction::{redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{
     ApprovalChoice, ApprovalRiskClass, OfferedApprovalChoice, SessionFence, ThreadScope,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -320,6 +316,18 @@ impl AcpInitializeResult {
             .unwrap_or(false)
     }
 
+    pub fn prompt_capability(&self, key: &str) -> bool {
+        let caps = &self.agent_capabilities;
+        let flags = [
+            &caps.prompt_capabilities_camel,
+            &caps.prompt_capabilities_snake,
+        ]
+        .into_iter()
+        .filter_map(|entry| entry.as_ref()?.get(key)?.as_bool())
+        .collect::<Vec<_>>();
+        !flags.is_empty() && flags.into_iter().all(|enabled| enabled)
+    }
+
     /// `agy acp >= 1.5.0` steers a running turn natively via a second `session/prompt`
     /// (`t3code` `AntigravityAcpSupport.ts:76-84`).
     pub fn supports_agy_prompt_steering(&self) -> bool {
@@ -361,6 +369,7 @@ pub enum AcpSessionUpdate {
         status: Option<String>,
         #[serde(rename = "rawInput")]
         raw_input: Option<Value>,
+        content: Option<Value>,
     },
     ToolCallUpdate {
         #[serde(rename = "toolCallId")]
@@ -400,6 +409,12 @@ pub struct AcpAvailableCommand {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default, rename = "userInvocable")]
+    pub user_invocable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -475,7 +490,7 @@ pub fn has_shell_like_input(tool_call: &Value) -> bool {
 }
 
 /// Classifies whether a `session/request_permission` targets our own `acr_world` MCP server
-/// (`P0.5` — requires object `rawInput`, rejects shell/command keys of ANY JSON type, and
+/// (`P0.5`, requires object `rawInput`, rejects shell/command keys of ANY JSON type, and
 /// prevents rejected world titles from falling through to generic file auto-approval!).
 pub fn classify_acr_world_mcp_permission(tool_call: &Value) -> WorldMcpClassification {
     let title = tool_call
@@ -560,6 +575,17 @@ fn extract_tool_call_paths(tool_call: &Value) -> Option<Vec<String>> {
             "file_path",
             "targetFile",
             "target_file",
+            "FilePath",
+            "SourcePath",
+            "DestinationPath",
+            "sourcePath",
+            "destinationPath",
+            "source_path",
+            "destination_path",
+            "oldPath",
+            "newPath",
+            "from",
+            "to",
             "AbsolutePath",
             "TargetFile",
             "SearchPath",
@@ -600,7 +626,7 @@ fn extract_tool_call_paths(tool_call: &Value) -> Option<Vec<String>> {
 /// Uses `symlink_metadata` (never `.exists()`) while walking every component from the canonical
 /// worktree root downward so dangling symlinks and permission errors always fail closed!
 pub fn is_path_contained_in_worktree(bound_worktree_root: &Path, candidate_raw: &str) -> bool {
-    // P0.5: NEVER `.trim()` provider path inputs — on POSIX whitespace distinguishes filenames!
+    // P0.5: NEVER `.trim()` provider path inputs, on POSIX whitespace distinguishes filenames!
     // Reject empty, leading/trailing whitespace, NUL, or control characters outright.
     if candidate_raw.is_empty()
         || candidate_raw != candidate_raw.trim()
@@ -719,17 +745,103 @@ pub fn is_path_contained_in_worktree(bound_worktree_root: &Path, candidate_raw: 
     cur.starts_with(&canonical_root)
 }
 
+pub fn acp_permission_is_question(call: &Value) -> bool {
+    let question_kind = |kind| {
+        matches!(
+            kind,
+            "question" | "ask_user" | "askUser" | "elicitation" | "AskUserQuestion"
+        )
+    };
+    call.get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(question_kind)
+        || call
+            .get("toolName")
+            .and_then(Value::as_str)
+            .is_some_and(question_kind)
+        || (!is_acr_world_mcp_permission(call)
+            && (call
+                .pointer("/rawInput/questions")
+                .and_then(Value::as_array)
+                .is_some()
+                || call
+                    .pointer("/rawInput/question")
+                    .and_then(Value::as_str)
+                    .is_some()))
+}
+
 /// Evaluates Guild per-seat `ApprovalMode` against an incoming ACP `session/request_permission`.
 ///
 /// Security invariants (`P0.5`, `P0.6`):
 /// - Rejects duplicate `option_id`s (falls back to `AskUser`).
 /// - NEVER falls back to `allow_always` (auto-approval ONLY selects a unique `allow_once` option).
 /// - Rejected/spoofed `acr_world` titles NEVER fall through to generic `read`/`edit`/`search`.
+fn protected_agent_config(path: &str) -> bool {
+    let windows = cfg!(windows);
+    let mut parts = Vec::new();
+    for segment in path.split(|ch| ch == '/' || (windows && ch == '\\')) {
+        let segment = if windows {
+            segment
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(' ')
+        } else {
+            segment
+        };
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => {
+                let name = if windows {
+                    segment.trim_end_matches([' ', '.'])
+                } else {
+                    segment
+                };
+                if !name.is_empty() {
+                    parts.push(name);
+                }
+            }
+        }
+    }
+
+    let mut git = false;
+    for part in parts {
+        let segment = part.to_ascii_lowercase();
+        if (git && segment == "hooks")
+            || matches!(
+                segment.as_str(),
+                ".codex" | ".claude" | ".agents" | ".gemini" | ".mcp.json" | "mcp_config.json"
+            )
+            || windows && is_windows_short_name(&segment)
+        {
+            return true;
+        }
+        git = segment == ".git";
+    }
+    false
+}
+
+fn is_windows_short_name(segment: &str) -> bool {
+    let (stem, extension) = segment.split_once('.').unwrap_or((segment, ""));
+    stem.chars().count() <= 8
+        && extension.chars().count() <= 3
+        && !extension.contains('.')
+        && stem.rsplit_once('~').is_some_and(|(name, number)| {
+            !name.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 pub fn evaluate_acp_permission(
     mode: ApprovalMode,
     bound_worktree_root: Option<&Path>,
     params: &AcpRequestPermissionParams,
 ) -> AcpPermissionDisposition {
+    if acp_permission_is_question(&params.tool_call) {
+        return AcpPermissionDisposition::AskUser;
+    }
     let mut seen_opt_ids = std::collections::HashSet::new();
     for opt in &params.options {
         if opt.option_id.is_empty() || !seen_opt_ids.insert(opt.option_id.as_str()) {
@@ -775,7 +887,10 @@ pub fn evaluate_acp_permission(
                 .unwrap_or("");
             // P0.5: Never auto-approve ANY tool call carrying shell/command input keys!
             if !has_shell_like_input(&params.tool_call)
-                && matches!(kind, "read" | "edit" | "search")
+                && matches!(
+                    kind,
+                    "read" | "edit" | "search" | "delete" | "move" | "rename"
+                )
             {
                 let Some(root) = bound_worktree_root else {
                     return AcpPermissionDisposition::AskUser;
@@ -783,6 +898,11 @@ pub fn evaluate_acp_permission(
                 let Some(paths) = extract_tool_call_paths(&params.tool_call) else {
                     return AcpPermissionDisposition::AskUser;
                 };
+                if matches!(kind, "delete" | "move" | "rename")
+                    || kind == "edit" && paths.iter().any(|path| protected_agent_config(path))
+                {
+                    return AcpPermissionDisposition::AskUser;
+                }
                 if !paths.is_empty() && paths.iter().all(|p| is_path_contained_in_worktree(root, p))
                 {
                     return AcpPermissionDisposition::AutoSelect { option_id: opt_id };
@@ -790,7 +910,101 @@ pub fn evaluate_acp_permission(
             }
             AcpPermissionDisposition::AskUser
         }
-        ApprovalMode::Manual => AcpPermissionDisposition::AskUser,
+        ApprovalMode::Manual | ApprovalMode::Smart => AcpPermissionDisposition::AskUser,
+    }
+}
+
+fn targets_preapproved_world_tool(call: &Value) -> bool {
+    let title = call
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    title
+        .strip_prefix("MCP Tool ")
+        .or_else(|| title.strip_prefix("Run mcp_acr_world_"))
+        .is_some_and(|name| acr_core::ids::is_preapproved_world_tool(name.trim_end_matches('?')))
+}
+
+/// The one-time option for an exact, verified application tool call.
+pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<String> {
+    let mut ids = std::collections::HashSet::new();
+    if params
+        .options
+        .iter()
+        .any(|option| option.option_id.is_empty() || !ids.insert(option.option_id.as_str()))
+        || !is_acr_world_mcp_permission(&params.tool_call)
+    {
+        return None;
+    }
+    let title = params
+        .tool_call
+        .get("title")
+        .and_then(Value::as_str)?
+        .trim();
+    let raw = params
+        .tool_call
+        .get("rawInput")
+        .and_then(Value::as_object)?;
+    let (tool, arguments) = if let Some(rest) = title.strip_prefix("MCP Tool ") {
+        if raw.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "ServerName" | "ToolName" | "Arguments" | "toolAction" | "toolSummary"
+            )
+        }) {
+            return None;
+        }
+        (rest.trim_end_matches('?'), raw.get("Arguments"))
+    } else {
+        let rest = title.strip_prefix("Run mcp_acr_world_")?;
+        (rest.trim_end_matches('?'), params.tool_call.get("rawInput"))
+    };
+    if !acr_core::ids::is_preapproved_world_tool(tool) {
+        return None;
+    }
+    let known: &[&str] = match tool {
+        "world_speak" => &["text", "emotion"],
+        "world_emote" => &["emote"],
+        "world_move_to" => &["target"],
+        "world_look" => &["include_screenshot"],
+        "world_list_agents" => &["scope"],
+        "board_read" => &["cursor"],
+        "board_post" => &["message", "mention_seat_ids", "root_id"],
+        "board_claim_task" => &["task_id", "expected_version"],
+        "board_update_task" => &["task_id", "status", "expected_version"],
+        "board_pin_artifact" => &["title", "rel_path", "mime_type"],
+        "world_message_agent" => &["to_seat_id", "message", "mode", "root_id"],
+        "world_ask_user" => &["question", "options", "multiSelect", "allowFreeform"],
+        _ => &[],
+    };
+    let fits = match arguments {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(arguments)) => arguments.iter().all(|(key, value)| {
+            let key = key.as_str();
+            match key {
+                "toolAction" | "toolSummary" => value.is_string(),
+                _ if !known.contains(&key) => false,
+                "include_screenshot" | "multiSelect" | "allowFreeform" => value.is_boolean(),
+                "cursor" | "expected_version" => value.as_i64().is_some(),
+                "mention_seat_ids" | "options" => value
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(Value::is_string)),
+                _ => value.is_string(),
+            }
+        }),
+        Some(_) => false,
+    };
+    if !fits {
+        return None;
+    }
+    let mut once = params
+        .options
+        .iter()
+        .filter(|option| option.kind == "allow_once");
+    match (once.next(), once.next()) {
+        (Some(option), None) => Some(option.option_id.clone()),
+        _ => None,
     }
 }
 
@@ -822,11 +1036,11 @@ pub fn build_acp_permission_cancelled_reply(id: AcpRequestId) -> AcpResponse<Val
     }
 }
 
-/// Live tracked pending ACP permission request with expiry & lock-free revocation (`P0.4`).
+/// Live tracked pending ACP permission request with lock-free revocation (`P0.4`).
 #[derive(Debug, Clone)]
 pub struct PendingAcpPermission {
     pub options: Vec<AcpPermissionOption>,
-    pub expires_at: DateTime<Utc>,
+    pub is_question: bool,
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub claimed: bool,
 }
@@ -913,14 +1127,70 @@ pub fn redact_json_value(value: &Value) -> Value {
     }
 }
 
+pub(crate) fn acp_config_model(options: &[Value]) -> Option<String> {
+    let option = options.iter().find(|option| {
+        option.get("category").and_then(Value::as_str) == Some("model")
+            || option.get("id").and_then(Value::as_str) == Some("model")
+    })?;
+    crate::health::model_field(option.get("currentValue"), 160)
+}
+
+pub(crate) fn acp_reported_model(result: &Value) -> Option<String> {
+    crate::health::model_field(
+        result
+            .get("currentModelId")
+            .or_else(|| result.get("models")?.get("currentModelId")),
+        160,
+    )
+    .or_else(|| acp_config_model(result.get("configOptions")?.as_array()?))
+}
+
+pub(crate) fn acp_prompt_usage(
+    fence: &SessionFence,
+    turn_id: &str,
+    rpc_id: &AcpRequestId,
+    requested_model: String,
+    actual_model: Option<String>,
+    result: &Value,
+    observed_at: chrono::DateTime<Utc>,
+) -> Option<acr_core::ledgers::UsageSample> {
+    let usage = result.get("usage")?.as_object()?;
+    let tokens = |field| usage.get(field).and_then(Value::as_i64).unwrap_or(0).max(0);
+    let source_frame_id = format!("acp-prompt-g{}-{rpc_id:?}", fence.conn_gen);
+    Some(acr_core::ledgers::UsageSample {
+        id: format!("{}:{source_frame_id}", fence.seat_id),
+        seat_id: fence.seat_id.clone(),
+        harness: acr_core::domain::HarnessKind::Acp,
+        model_slug: requested_model,
+        actual_model,
+        harness_turn_id: turn_id.to_owned(),
+        child_id: None,
+        child_key: String::new(),
+        source_frame_id,
+        accounting_mode: acr_core::ledgers::UsageAccountingMode::Delta,
+        input_tokens: tokens("inputTokens"),
+        output_tokens: tokens("outputTokens"),
+        cache_read_tokens: tokens("cachedReadTokens"),
+        cache_write_tokens: tokens("cachedWriteTokens"),
+        estimated_cost_usd: None,
+        cost_source: acr_core::ledgers::UsageCostSource::None,
+        is_cumulative: false,
+        observed_at,
+    })
+}
+
 const MAX_PENDING_ACP_PERMISSIONS: usize = 256;
 const MAX_SEEN_ACP_PERMISSION_IDS: usize = 1024;
-const ACP_PERMISSION_TTL_SECS: i64 = 300;
 
 /// Stateful per-session ACP normalizer shared between live `GenericAcpDriver` and M0 fixtures.
 #[derive(Debug, Default)]
 pub struct AcpNormalizerState {
     pub approval_mode: ApprovalMode,
+    pub review_plan_supported: bool,
+    pub review_plan_active: bool,
+    pub pending_file_diffs: HashMap<String, Value>,
+    pub trusted_commands: bool,
+    pub native_commands: std::collections::HashSet<String>,
     /// When `true`, a FullControl downgrade failed to settle old work: all auto-grants AND
     /// new turns remain fenced until a subsequent downgrade succeeds (`P0.6`).
     pub downgrade_fenced: bool,
@@ -930,6 +1200,8 @@ pub struct AcpNormalizerState {
     /// Only Antigravity ACP terminates detached wakes on `usage_update` (`P1.10`).
     pub vendor_uses_usage_for_wake_completion: bool,
     pub bound_session_id: Option<String>,
+    pub actual_model: Option<String>,
+    pub requested_model: String,
     pub bound_worktree_root: Option<PathBuf>,
     pub active_turn_id: Option<String>,
     pub last_settled_turn: Option<(String, TurnOutcome)>,
@@ -937,6 +1209,8 @@ pub struct AcpNormalizerState {
     pub detached_wake_seq: u64,
     pub quarantining_load_replay: bool,
     pub last_replay_activity: Option<tokio::time::Instant>,
+    /// Set when this session was opened with the app's own, verified `acr_world` server.
+    pub world_server_offered: bool,
     pub pending_permissions: HashMap<NativeRequestId, PendingAcpPermission>,
     /// Bounded history of ALL seen permission IDs (including auto-approved IDs, `P0.4`, `P1.4`).
     pub seen_permission_ids: std::collections::VecDeque<NativeRequestId>,
@@ -1000,6 +1274,31 @@ pub fn normalize_acp_frame(
     let params = frame.params.as_ref().unwrap_or(&Value::Null);
     let now = Utc::now();
 
+    if method == "$/cancelRequest" && frame.id.is_none() {
+        if let Some(id) = params
+            .get("id")
+            .and_then(|id| serde_json::from_value::<AcpRequestId>(id.clone()).ok())
+        {
+            let native_request_id = NativeRequestId::from(&id);
+            if let Some(pending) = state.pending_permissions.remove(&native_request_id) {
+                pending
+                    .revoked
+                    .store(true, std::sync::atomic::Ordering::Release);
+                out.events.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: now,
+                        event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+                    },
+                ));
+            }
+        }
+        return out;
+    }
+
     if method == "session/request_permission" {
         let Some(req_id) = &frame.id else {
             return out;
@@ -1053,16 +1352,25 @@ pub fn normalize_acp_frame(
         }
 
         // P0.6: When a FullControl downgrade is fenced (failed to settle), suppress ALL auto-grants!
-        let effective_mode = if state.downgrade_fenced {
-            ApprovalMode::Manual
+        let is_question = acp_permission_is_question(&parsed.tool_call);
+        let disposition = if state.downgrade_fenced || state.review_plan_active || is_question {
+            AcpPermissionDisposition::AskUser
         } else {
-            state.approval_mode
+            match preapproved_world_option(&parsed) {
+                Some(option_id) if state.world_server_offered => {
+                    AcpPermissionDisposition::AutoSelect { option_id }
+                }
+                _ if targets_preapproved_world_tool(&parsed.tool_call) => {
+                    AcpPermissionDisposition::AskUser
+                }
+                _ => evaluate_acp_permission(
+                    state.approval_mode,
+                    state.bound_worktree_root.as_deref(),
+                    &parsed,
+                ),
+            }
         };
-        match evaluate_acp_permission(
-            effective_mode,
-            state.bound_worktree_root.as_deref(),
-            &parsed,
-        ) {
+        match disposition {
             AcpPermissionDisposition::AutoSelect { option_id } => {
                 out.immediate_replies
                     .push(build_acp_permission_selected_reply(
@@ -1074,12 +1382,11 @@ pub fn normalize_acp_frame(
             AcpPermissionDisposition::AskUser => {}
         }
 
-        let expires_at = now + chrono::Duration::seconds(ACP_PERMISSION_TTL_SECS);
         state.pending_permissions.insert(
             native_id.clone(),
             PendingAcpPermission {
                 options: parsed.options.clone(),
-                expires_at,
+                is_question,
                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 claimed: false,
             },
@@ -1122,6 +1429,46 @@ pub fn normalize_acp_frame(
             (EventOrigin::AutonomousWake, Some(wake_id))
         };
 
+        if is_question {
+            let question = acr_core::runtime::InteractiveQuestion {
+                question_id: "question".into(),
+                prompt: title.clone(),
+                options: parsed
+                    .options
+                    .iter()
+                    .map(|option| acr_core::runtime::InteractiveQuestionOption {
+                        id: option.option_id.clone(),
+                        label: redact_sensitive_text(&option.name),
+                        description: None,
+                    })
+                    .collect(),
+                multi_select: false,
+                allow_freeform: false,
+                is_secret: false,
+            };
+            out.events.push((
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: ThreadScope::Lead,
+                    origin,
+                    emitted_at: now,
+                    event: DriverEvent::UserInputRequested {
+                        payload: crate::protocol::UserInputRequestPayload {
+                            native_request_id: native_id,
+                            child_id: None,
+                            thread_id: Some(parsed.session_id),
+                            turn_id,
+                            title,
+                            questions: vec![question],
+                            deadline_at: None,
+                        },
+                    },
+                },
+            ));
+            return out;
+        }
+
         out.events.push((
             true,
             FencedDriverEvent {
@@ -1131,6 +1478,7 @@ pub fn normalize_acp_frame(
                 emitted_at: now,
                 event: DriverEvent::ApprovalRequested {
                     payload: ApprovalRequestPayload {
+                        plan: None,
                         native_request_id: native_id,
                         child_id: None,
                         thread_id: Some(parsed.session_id),
@@ -1144,7 +1492,7 @@ pub fn normalize_acp_frame(
                             .map(|p| p.to_string_lossy().into_owned()),
                         risk_class: ApprovalRiskClass::Medium,
                         offered_choices,
-                        expires_at: Some(expires_at),
+                        expires_at: None,
                     },
                 },
             },
@@ -1194,6 +1542,7 @@ pub fn normalize_acp_frame(
                             event: DriverEvent::AssistantDelta {
                                 turn_id,
                                 child_id: None,
+                                item_id: None,
                                 text_delta: text.to_string(),
                             },
                         },
@@ -1205,7 +1554,8 @@ pub fn normalize_acp_frame(
                 title,
                 kind,
                 raw_input,
-                ..
+                status,
+                content,
             } => {
                 let turn_id = if let Some(tid) = &state.active_turn_id {
                     tid.clone()
@@ -1215,6 +1565,22 @@ pub fn normalize_acp_frame(
                 } else {
                     format!("acp-replay-{}", update_params.session_id)
                 };
+                if status.as_deref() == Some("completed") {
+                    acp_file_edits(
+                        fence,
+                        &turn_id,
+                        origin,
+                        now,
+                        content.as_ref(),
+                        &mut out.events,
+                    );
+                } else if let Some(content) = content.filter(acp_has_diff) {
+                    if state.pending_file_diffs.len() < 16 {
+                        state
+                            .pending_file_diffs
+                            .insert(tool_call_id.clone(), content);
+                    }
+                }
                 let tool_name = title.clone().or(kind).unwrap_or_else(|| "tool".to_string());
                 let lower = tool_name.to_ascii_lowercase();
                 if lower.contains("invoke_subagent") || lower.contains("subagent") {
@@ -1276,8 +1642,10 @@ pub fn normalize_acp_frame(
                 tool_call_id,
                 status,
                 raw_output,
+                content,
                 ..
             } => {
+                let content = content.filter(acp_has_diff);
                 if let Some(st) = status.as_deref() {
                     if matches!(st, "completed" | "failed" | "cancelled") {
                         let turn_id = if let Some(tid) = &state.active_turn_id {
@@ -1287,6 +1655,17 @@ pub fn normalize_acp_frame(
                         } else {
                             format!("acp-replay-{}", update_params.session_id)
                         };
+                        let pending_diff = state.pending_file_diffs.remove(&tool_call_id);
+                        if st == "completed" {
+                            acp_file_edits(
+                                fence,
+                                &turn_id,
+                                origin,
+                                now,
+                                content.as_ref().or(pending_diff.as_ref()),
+                                &mut out.events,
+                            );
+                        }
                         let redacted_out = raw_output
                             .as_ref()
                             .map(redact_json_value)
@@ -1308,33 +1687,44 @@ pub fn normalize_acp_frame(
                             },
                         ));
                     }
+                } else if let Some(content) = content {
+                    if state.pending_file_diffs.len() < 16
+                        || state.pending_file_diffs.contains_key(&tool_call_id)
+                    {
+                        state.pending_file_diffs.insert(tool_call_id, content);
+                    }
                 }
             }
             AcpSessionUpdate::AvailableCommandsUpdate { available_commands } => {
-                let entries = available_commands
-                    .into_iter()
-                    .map(|c| {
-                        let clean = c.name.trim_start_matches('/').to_string();
-                        CommandEntry {
-                            command_id: format!("acp:{clean}"),
-                            display_name: format!("/{clean}"),
-                            native_spelling: format!("/{clean}"),
-                            description: if c.description.is_empty() {
-                                None
-                            } else {
-                                Some(c.description)
-                            },
-                            source: CommandSource::Acp,
-                            exec_class: CommandExecClass::Passthrough,
-                            availability: CommandAvailability::Available,
-                            arg_hint: None,
-                            arg_schema: CommandArgSchema::None,
-                            has_shell_pre_exec: false,
-                            unverified: false,
-                            scheduling_policy: CommandSchedulingPolicy::QueueOnTurnSlot,
+                let mut entries = Vec::new();
+                state.native_commands.clear();
+                if state.review_plan_supported {
+                    entries.push(acr_core::command_registry::native_plan_command(true));
+                }
+                if state.trusted_commands {
+                    for command in available_commands.into_iter().take(500) {
+                        if command.user_invocable == Some(false)
+                            || matches!(command.name.as_str(), "rewind" | "undo")
+                        {
+                            continue;
                         }
-                    })
-                    .collect();
+                        if let Some(entry) = acr_core::command_registry::skill_command(
+                            &command.name,
+                            Some(&command.description),
+                            command
+                                .input
+                                .as_ref()
+                                .and_then(|input| input["hint"].as_str()),
+                            command.name.contains(':')
+                                || command.source.as_deref() == Some("plugin"),
+                            command.source.is_none(),
+                        ) {
+                            if state.native_commands.insert(entry.command_id.clone()) {
+                                entries.push(entry);
+                            }
+                        }
+                    }
+                }
                 out.events.push((
                     true,
                     FencedDriverEvent {
@@ -1377,7 +1767,10 @@ pub fn normalize_acp_frame(
                 // Per t3code AntigravityAdapterV2.ts:249: Antigravity detached background wakes
                 // have no open `session/prompt` response and terminate cleanly on `usage_update`.
                 // Qualify strictly to providers that use this contract (`P1.10`).
-                if state.vendor_uses_usage_for_wake_completion && state.active_turn_id.is_none() {
+                if state.vendor_uses_usage_for_wake_completion
+                    && state.active_turn_id.is_none()
+                    && state.pending_permissions.is_empty()
+                {
                     if let Some(wake_id) = state.active_detached_wake_id.take() {
                         out.events.push((
                             true,
@@ -1395,13 +1788,198 @@ pub fn normalize_acp_frame(
                     }
                 }
             }
+            AcpSessionUpdate::ConfigOptionUpdate { config_options } => {
+                if let Some(model) = acp_config_model(&config_options) {
+                    state.actual_model = Some(model);
+                }
+            }
             AcpSessionUpdate::AgentThoughtChunk { .. }
             | AcpSessionUpdate::Plan { .. }
             | AcpSessionUpdate::CurrentModeUpdate { .. }
-            | AcpSessionUpdate::ConfigOptionUpdate { .. }
             | AcpSessionUpdate::Unknown => {}
         }
     }
 
     out
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use acr_core::ledgers::{UsageAccountingMode, UsageCostSource};
+
+    #[test]
+    fn agy_prompt_results_are_per_turn_and_thoughts_are_already_in_output() {
+        let fence = SessionFence {
+            connection_id: "acp-connection".into(),
+            seat_id: "seat-1".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("session".into()),
+        };
+        let first = json!({"stopReason":"end_turn","usage":{
+            "inputTokens":12483,"outputTokens":23,"cachedReadTokens":0,
+            "cachedWriteTokens":0,"thoughtTokens":21,"totalTokens":12506
+        }});
+        let second = json!({"stopReason":"end_turn","usage":{
+            "inputTokens":2158,"outputTokens":10,"cachedReadTokens":10426,
+            "thoughtTokens":8,"totalTokens":12594
+        }});
+        let run = |result: &Value, id: i64| {
+            acp_prompt_usage(
+                &fence,
+                "turn",
+                &AcpRequestId::Int(id),
+                "requested".into(),
+                acp_reported_model(&json!({"models":{"currentModelId":"current"}})),
+                result,
+                Utc::now(),
+            )
+        };
+        let first = run(&first, 1).unwrap();
+        let second = run(&second, 2).unwrap();
+        assert_eq!(
+            (
+                first.input_tokens,
+                first.output_tokens,
+                first.cache_read_tokens
+            ),
+            (12483, 23, 0)
+        );
+        assert_eq!(
+            (
+                second.input_tokens,
+                second.output_tokens,
+                second.cache_read_tokens
+            ),
+            (2158, 10, 10426)
+        );
+        assert_eq!(second.cache_write_tokens, 0);
+        assert_eq!(second.actual_model.as_deref(), Some("current"));
+        assert_eq!(second.model_slug, "requested");
+        assert_eq!(second.accounting_mode, UsageAccountingMode::Delta);
+        assert_eq!(second.cost_source, UsageCostSource::None);
+        assert_eq!(second.estimated_cost_usd, None);
+        assert_ne!(first.source_frame_id, second.source_frame_id);
+        assert!(run(&json!({"stopReason":"end_turn"}), 3).is_none());
+    }
+}
+
+#[cfg(test)]
+mod protected_config_tests {
+    use super::*;
+
+    #[test]
+    fn auto_workspace_asks_about_agent_config_edits_and_moves() {
+        let root = std::env::temp_dir();
+        let decision = |kind: &str, raw: Value| {
+            let params = AcpRequestPermissionParams {
+                session_id: "fixture".into(),
+                tool_call: json!({ "kind": kind, "rawInput": raw }),
+                options: vec![AcpPermissionOption {
+                    option_id: "once".into(),
+                    name: "once".into(),
+                    kind: "allow_once".into(),
+                }],
+            };
+            evaluate_acp_permission(ApprovalMode::AutoWorkspace, Some(&root), &params)
+        };
+        for candidate in [
+            "src/.codex/config.toml",
+            ".claude/settings.json",
+            "nested/.agents/rules",
+            "nested/.gemini/config.json",
+            "nested/.mcp.json",
+            "mcp_config.json",
+            "nested/.git/./hooks/pre-commit",
+            "nested/.git/x/../hooks/pre-commit",
+            "nested/.GIT/HOOKS/pre-commit",
+            "src/.CoDeX/config.toml",
+        ] {
+            assert!(protected_agent_config(candidate), "{candidate}");
+            assert_eq!(
+                decision("edit", json!({"path": candidate})),
+                AcpPermissionDisposition::AskUser
+            );
+            assert_eq!(
+                decision(
+                    "edit",
+                    json!({"oldPath": "README.md", "newPath": candidate})
+                ),
+                AcpPermissionDisposition::AskUser
+            );
+            assert_eq!(
+                decision("delete", json!({"path": candidate})),
+                AcpPermissionDisposition::AskUser
+            );
+        }
+        if cfg!(windows) {
+            for alias in ["CODEX~1/config.toml", "other/SETTIN~1.JSO"] {
+                assert!(protected_agent_config(alias));
+                assert_eq!(
+                    decision("edit", json!({"path": alias})),
+                    AcpPermissionDisposition::AskUser
+                );
+            }
+            assert!(protected_agent_config(r"src\.CODEX\config.toml"));
+            assert!(protected_agent_config(r".GIT\.\HOOKS.\pre-commit"));
+        }
+        assert!(!protected_agent_config("src/codex_notes.md"));
+        assert!(!protected_agent_config(".git/../hooks/pre-commit"));
+        assert!(matches!(
+            decision("edit", json!({"path": "acr-safe-new-file.txt"})),
+            AcpPermissionDisposition::AutoSelect { .. }
+        ));
+    }
+}
+
+fn acp_file_edits(
+    fence: &SessionFence,
+    turn_id: &str,
+    origin: EventOrigin,
+    now: chrono::DateTime<Utc>,
+    content: Option<&Value>,
+    events: &mut Vec<(bool, FencedDriverEvent)>,
+) {
+    for diff in content
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(64)
+    {
+        if diff["type"] != "diff" {
+            continue;
+        }
+        let Some(path) = diff["path"].as_str() else {
+            continue;
+        };
+        let before = diff["oldText"].as_str().map(crate::edit_report::content);
+        let after = diff["newText"].as_str().map(crate::edit_report::content);
+        events.push((
+            true,
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: ThreadScope::Lead,
+                origin,
+                emitted_at: now,
+                event: DriverEvent::FileEdited {
+                    turn_id: turn_id.into(),
+                    path: path.into(),
+                    before,
+                    after,
+                    patch: None,
+                    whole_file: true,
+                    change_kind: None,
+                    old_path: None,
+                },
+            },
+        ));
+    }
+}
+
+fn acp_has_diff(content: &Value) -> bool {
+    content
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["type"] == "diff"))
+        && content.to_string().len() <= acr_core::review::FILE_DIFF_LIMIT * 2
 }

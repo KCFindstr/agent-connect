@@ -32,7 +32,8 @@ import {
 
 import { parseShapeGlyph } from "../ui";
 import type { AssetPackLoader } from "./AssetPackLoader";
-import { rugTileSpec } from "./furnitureGeometry";
+import { draftRugFootprint, rugTileSpec } from "./furnitureGeometry";
+import { rugSliceGeometry } from "./rugSlices";
 import { shapeGlyphPolygon } from "./graphicsUtils";
 import { boundsContainTile, cellKey, gridToWorld, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
@@ -674,16 +675,15 @@ export class TileMapLayer {
     this.podVisuals = [];
     const rugSpec = rugTileSpec(furniture);
     const rugTexture = rugSpec ? loader.getTexture(rugSpec.file) : null;
+    const rugNatural = draftRugFootprint(furniture);
     this.pods.forEach((pod, index) => {
       const group = new Group();
       group.name = `pod:${pod.projectId}`;
       // Later pods paint over earlier ones (matches `hitTestPodRug`).
       const order = (base: number): number => base + index * 0.001;
-      // Carpet: the pack's diamond rug art draped onto the floor rectangle.
+      // Carpet: the pack's diamond rug art draped onto the floor rectangle, border kept at its printed size.
       const rugGeometry = new BufferGeometry();
-      const quad = { positions: [] as number[], uvs: [] as number[], colors: [] as number[] };
-      const uv = diamondUvs(0.5, 0.5, 0.5, 0.5, 1, 1, 1);
-      pushDiamondQuad(quad, pod.rug.minGx, pod.rug.minGz, pod.rug.maxGx, pod.rug.maxGz, RUG_Y, uv, new Color(0xffffff));
+      const quad = rugSliceGeometry(pod.rug, RUG_Y, rugNatural);
       rugGeometry.setAttribute("position", new Float32BufferAttribute(quad.positions, 3));
       rugGeometry.setAttribute("uv", new Float32BufferAttribute(quad.uvs, 2));
       const rug = new Mesh(

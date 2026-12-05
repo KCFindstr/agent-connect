@@ -8,7 +8,8 @@ use acr_core::domain::{
 };
 use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::{
-    AccountQuotaRecord, QuotaConfidence, SessionContextMetrics, UsageAccountingMode, UsageSample,
+    AccountQuotaRecord, QuotaConfidence, SessionContextMetrics, UsageAccountingMode,
+    UsageCostSource, UsageSample,
 };
 use acr_core::redaction::{redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{
@@ -147,7 +148,7 @@ pub fn map_approval_mode(
 ) -> (AskForApproval, &'static str, Option<&'static str>) {
     match mode {
         ApprovalMode::Manual => (
-            AskForApproval::Simple("on-request".to_string()),
+            AskForApproval::Simple("untrusted".to_string()),
             "workspace-write",
             Some("user"),
         ),
@@ -155,6 +156,11 @@ pub fn map_approval_mode(
             AskForApproval::Simple("on-request".to_string()),
             "workspace-write",
             Some("user"),
+        ),
+        ApprovalMode::Smart => (
+            AskForApproval::Simple("on-request".to_string()),
+            "workspace-write",
+            Some("auto_review"),
         ),
         ApprovalMode::FullControl => (
             AskForApproval::Simple("never".to_string()),
@@ -169,7 +175,7 @@ pub fn map_approval_mode(
 pub fn build_turn_sandbox_policy(mode: ApprovalMode, canonical_cwd: &str) -> Value {
     match mode {
         ApprovalMode::FullControl => json!({ "type": "dangerFullAccess" }),
-        ApprovalMode::Manual | ApprovalMode::AutoWorkspace => json!({
+        ApprovalMode::Manual | ApprovalMode::AutoWorkspace | ApprovalMode::Smart => json!({
             "type": "workspaceWrite",
             "writableRoots": [canonical_cwd],
             "networkAccess": false,
@@ -234,7 +240,7 @@ pub struct ThreadIdOnlyParams {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRevertParams {
     pub thread_id: String,
-    pub num_turns: u32,
+    pub before_turn_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -250,6 +256,9 @@ pub enum CodexUserInput {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         text_elements: Vec<Value>,
+    },
+    LocalImage {
+        path: String,
     },
     Skill {
         name: String,
@@ -276,6 +285,8 @@ pub struct TurnStartParams {
     pub approvals_reviewer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_policy: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collaboration_mode: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -455,11 +466,14 @@ pub struct CodexRateLimitSnapshot {
     pub limit_id: Option<String>,
     pub plan_type: Option<String>,
     pub rate_limit_reached_type: Option<String>,
+    pub normal_model_slug: Option<String>,
+    pub credits: Option<Value>,
+    pub is_using_credits: Option<bool>,
     pub primary: Option<CodexRateLimitWindow>,
     pub secondary: Option<CodexRateLimitWindow>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexRateLimitWindow {
     pub used_percent: f64,
@@ -467,10 +481,50 @@ pub struct CodexRateLimitWindow {
     pub resets_at: Option<i64>,
 }
 
+impl CodexRateLimitSnapshot {
+    pub(crate) fn quota_gate(
+        &self,
+        ordinary_usage_allowed: Option<bool>,
+        keyed_model: Option<&str>,
+    ) -> acr_core::harness_health::QuotaGate {
+        let using_overage = self.is_using_credits == Some(true)
+            || self.credits.as_ref().is_some_and(|credits| {
+                credits.get("hasCredits").and_then(Value::as_bool) == Some(true)
+                    || credits.get("unlimited").and_then(Value::as_bool) == Some(true)
+            });
+        let limited = match self.rate_limit_reached_type.as_deref() {
+            Some(
+                "rate_limit_reached"
+                | "workspace_owner_credits_depleted"
+                | "workspace_member_credits_depleted"
+                | "workspace_owner_usage_limit_reached"
+                | "workspace_member_usage_limit_reached",
+            ) => Some(true),
+            _ => ordinary_usage_allowed.map(|allowed| !allowed),
+        };
+        acr_core::harness_health::QuotaGate {
+            limited,
+            using_overage,
+            model: self
+                .normal_model_slug
+                .clone()
+                .or_else(|| keyed_model.map(str::to_owned)),
+        }
+    }
+}
+
+fn vendor_deadline(params: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    vendor_deadline_ms(params.get("autoResolutionMs").and_then(Value::as_u64), now)
+}
+
+fn vendor_deadline_ms(ms: Option<u64>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let duration = chrono::Duration::try_milliseconds(i64::try_from(ms?).ok()?)?;
+    now.checked_add_signed(duration)
+}
+
 const MAX_PENDING_CODEX_REQUESTS: usize = 256;
 const MAX_SEEN_REQUEST_IDS: usize = 1024;
 const MAX_SETTLED_TURNS: usize = 1024;
-const CODEX_DEFAULT_APPROVAL_TTL_SECS: i64 = 300;
 
 /// Stateful per-session normalizer tracking authoritative lineage (`P1.6`), live pending approvals
 /// (`P0.4`), monotonic usage sequences (`P1.14`), and bounded collections (`P1.4`).
@@ -479,6 +533,8 @@ pub struct CodexNormalizerState {
     pub root_thread_id: Option<String>,
     pub account_id: Option<String>,
     pub model_slug: String,
+    pub reported_thread_models: HashMap<String, String>,
+    pub reported_turn_models: HashMap<(String, String), String>,
     pub item_summaries: HashMap<String, String>,
     /// Authoritative parent -> children edges discovered strictly from verified `thread/started` (`P1.6`).
     pub parent_to_children: HashMap<String, Vec<String>>,
@@ -501,6 +557,32 @@ pub struct CodexNormalizerState {
 }
 
 impl CodexNormalizerState {
+    pub(crate) fn turn_model(&self, thread_id: &str, turn_id: &str) -> Option<String> {
+        self.reported_turn_models
+            .get(&(thread_id.to_owned(), turn_id.to_owned()))
+            .or_else(|| self.reported_thread_models.get(thread_id))
+            .cloned()
+    }
+
+    pub(crate) fn remember_turn_model(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        reported: Option<String>,
+    ) -> Option<String> {
+        if !self.is_known_lineage_thread(thread_id) {
+            return None;
+        }
+        let key = (thread_id.to_owned(), turn_id.to_owned());
+        let model = reported.or_else(|| self.turn_model(thread_id, turn_id))?;
+        if self.reported_turn_models.len() < MAX_SETTLED_TURNS
+            || self.reported_turn_models.contains_key(&key)
+        {
+            self.reported_turn_models.insert(key, model.clone());
+        }
+        Some(model)
+    }
+
     /// Returns true iff `thread_id` is the root OR reachable via verified BFS edges from root (`P1.6`).
     pub fn is_known_lineage_thread(&self, thread_id: &str) -> bool {
         let Some(root) = self.root_thread_id.as_deref() else {
@@ -548,7 +630,10 @@ impl CodexNormalizerState {
             self.active_turn_by_thread.remove(tid);
             self.queued_turns_by_thread.remove(tid);
             self.provisional_requests_by_thread.remove(tid);
+            self.reported_thread_models.remove(tid);
         }
+        self.reported_turn_models
+            .retain(|(thread_id, _), _| !revoke_set.contains(thread_id));
         self.pending_server_requests.retain(|_, req| {
             if revoke_set.contains(&req.thread_id) {
                 req.revoked
@@ -606,6 +691,7 @@ impl CodexNormalizerState {
             if let Some(oldest) = self.settled_turns_order.pop_front() {
                 self.settled_turns.remove(&oldest);
                 self.settled_turn_outcomes.remove(&oldest);
+                self.reported_turn_models.remove(&oldest);
             }
         }
         true
@@ -864,8 +950,7 @@ fn normalize_server_request(
                 ApprovalRiskClass::Medium
             };
             let choices = standard_codex_choices();
-            let default_deadline =
-                Some(emitted_at + chrono::Duration::seconds(CODEX_DEFAULT_APPROVAL_TTL_SECS));
+            let default_deadline = vendor_deadline(params, emitted_at);
             if !state.try_register_pending_request(
                 native_id.clone(),
                 PendingCodexRequest {
@@ -891,6 +976,7 @@ fn normalize_server_request(
                     emitted_at,
                     event: DriverEvent::ApprovalRequested {
                         payload: ApprovalRequestPayload {
+                            plan: None,
                             native_request_id: native_id,
                             child_id,
                             thread_id: Some(parsed.thread_id),
@@ -929,8 +1015,7 @@ fn normalize_server_request(
                     .unwrap_or_else(|| format!("fileChange item {}", parsed.item_id)),
             );
             let choices = standard_codex_choices();
-            let default_deadline =
-                Some(emitted_at + chrono::Duration::seconds(CODEX_DEFAULT_APPROVAL_TTL_SECS));
+            let default_deadline = vendor_deadline(params, emitted_at);
             if !state.try_register_pending_request(
                 native_id.clone(),
                 PendingCodexRequest {
@@ -956,6 +1041,7 @@ fn normalize_server_request(
                     emitted_at,
                     event: DriverEvent::ApprovalRequested {
                         payload: ApprovalRequestPayload {
+                            plan: None,
                             native_request_id: native_id,
                             child_id,
                             thread_id: Some(parsed.thread_id),
@@ -989,8 +1075,7 @@ fn normalize_server_request(
             let canonical_payload = serde_json::to_string_pretty(&redacted_perms)
                 .unwrap_or_else(|_| redacted_perms.to_string());
             let choices = standard_codex_choices();
-            let default_deadline =
-                Some(emitted_at + chrono::Duration::seconds(CODEX_DEFAULT_APPROVAL_TTL_SECS));
+            let default_deadline = vendor_deadline(params, emitted_at);
             if !state.try_register_pending_request(
                 native_id.clone(),
                 PendingCodexRequest {
@@ -1016,6 +1101,7 @@ fn normalize_server_request(
                     emitted_at,
                     event: DriverEvent::ApprovalRequested {
                         payload: ApprovalRequestPayload {
+                            plan: None,
                             native_request_id: native_id,
                             child_id,
                             thread_id: Some(parsed.thread_id),
@@ -1074,13 +1160,7 @@ fn normalize_server_request(
                     is_secret: q.is_secret,
                 })
                 .collect();
-            let deadline_at = parsed
-                .auto_resolution_ms
-                .and_then(|ms| i64::try_from(ms).ok())
-                .and_then(|ms| emitted_at.checked_add_signed(chrono::Duration::milliseconds(ms)))
-                .or_else(|| {
-                    Some(emitted_at + chrono::Duration::seconds(CODEX_DEFAULT_APPROVAL_TTL_SECS))
-                });
+            let deadline_at = vendor_deadline_ms(parsed.auto_resolution_ms, emitted_at);
             if !state.try_register_pending_request(
                 native_id.clone(),
                 PendingCodexRequest {
@@ -1137,8 +1217,7 @@ fn normalize_server_request(
             let thread_scope =
                 scope_for_thread(state, (!thread_id.is_empty()).then_some(thread_id.as_str()));
             let choices = standard_codex_choices();
-            let default_deadline =
-                Some(emitted_at + chrono::Duration::seconds(CODEX_DEFAULT_APPROVAL_TTL_SECS));
+            let default_deadline = vendor_deadline(params, emitted_at);
             if !state.try_register_pending_request(
                 native_id.clone(),
                 PendingCodexRequest {
@@ -1164,6 +1243,7 @@ fn normalize_server_request(
                     emitted_at,
                     event: DriverEvent::ApprovalRequested {
                         payload: ApprovalRequestPayload {
+                            plan: None,
                             native_request_id: native_id,
                             child_id: None,
                             thread_id: (!thread_id.is_empty()).then_some(thread_id),
@@ -1174,7 +1254,7 @@ fn normalize_server_request(
                             cwd: None,
                             risk_class: ApprovalRiskClass::Medium,
                             offered_choices: choices,
-                            expires_at: None,
+                            expires_at: default_deadline,
                         },
                     },
                 },
@@ -1182,6 +1262,35 @@ fn normalize_server_request(
         }
         _ => Vec::new(),
     }
+}
+
+fn codex_turn_model_event(
+    fence: &SessionFence,
+    state: &mut CodexNormalizerState,
+    thread_id: Option<&str>,
+    turn_id: &str,
+    params: &Value,
+    emitted_at: DateTime<Utc>,
+) -> Option<FencedDriverEvent> {
+    let thread_id = thread_id?;
+    let reported = crate::health::model_field(
+        params
+            .get("turn")
+            .and_then(|turn| turn.get("model"))
+            .or_else(|| params.get("model")),
+        160,
+    );
+    let actual_model = state.remember_turn_model(thread_id, turn_id, reported)?;
+    Some(FencedDriverEvent {
+        fence: fence.clone(),
+        thread_scope: scope_for_thread(state, Some(thread_id)),
+        origin: EventOrigin::LiveTurn,
+        emitted_at,
+        event: DriverEvent::TurnModelReported {
+            turn_id: turn_id.to_owned(),
+            actual_model,
+        },
+    })
 }
 
 fn normalize_notification(
@@ -1195,6 +1304,19 @@ fn normalize_notification(
     match method {
         "thread/started" => {
             if let Some(thread) = params.get("thread") {
+                if let Some(tid) = thread.get("id").and_then(Value::as_str) {
+                    let parent = thread.get("parentThreadId").and_then(Value::as_str);
+                    if state.is_known_lineage_thread(tid)
+                        || parent.is_some_and(|id| state.is_known_lineage_thread(id))
+                    {
+                        if let Some(model) = crate::health::model_field(
+                            thread.get("model").or_else(|| params.get("model")),
+                            160,
+                        ) {
+                            state.reported_thread_models.insert(tid.to_owned(), model);
+                        }
+                    }
+                }
                 if let (Some(tid), Some(parent_tid)) = (
                     thread.get("id").and_then(Value::as_str),
                     thread.get("parentThreadId").and_then(Value::as_str),
@@ -1296,6 +1418,11 @@ fn normalize_notification(
                     .active_turn_by_thread
                     .insert(tid.to_string(), turn_id.clone());
             }
+            if let Some(event) =
+                codex_turn_model_event(fence, state, thread_id, &turn_id, params, emitted_at)
+            {
+                out.push((true, event));
+            }
             out.push((
                 true,
                 FencedDriverEvent {
@@ -1354,6 +1481,11 @@ fn normalize_notification(
                 }
                 state.invalidate_approvals_for_turn(tid, &turn_id);
             }
+            if let Some(event) =
+                codex_turn_model_event(fence, state, thread_id, &turn_id, params, emitted_at)
+            {
+                out.push((true, event));
+            }
             out.push((
                 true,
                 FencedDriverEvent {
@@ -1364,6 +1496,27 @@ fn normalize_notification(
                     event: DriverEvent::TurnTerminal { turn_id, outcome },
                 },
             ));
+            // Some app-server versions include all items on the terminal turn.
+            if let Some(items) = turn.get("items").and_then(Value::as_array) {
+                let parts = items
+                    .iter()
+                    .filter(|item| item["type"] == "agentMessage")
+                    .filter_map(|item| item["text"].as_str());
+                let (text, truncated) = collect_assistant_text(parts);
+                if !text.is_empty() {
+                    let (_, terminal) = out.last().expect("terminal was just emitted");
+                    let snapshot = FencedDriverEvent {
+                        event: DriverEvent::AssistantSnapshot {
+                            turn_id: turn["id"].as_str().unwrap_or_default().to_owned(),
+                            item_id: None,
+                            text,
+                            truncated,
+                        },
+                        ..terminal.clone()
+                    };
+                    out.insert(out.len() - 1, (true, snapshot));
+                }
+            }
         }
         "item/agentMessage/delta" => {
             let thread_id = params.get("threadId").and_then(Value::as_str);
@@ -1393,6 +1546,10 @@ fn normalize_notification(
                         event: DriverEvent::AssistantDelta {
                             turn_id,
                             child_id,
+                            item_id: params
+                                .get("itemId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
                             text_delta: delta,
                         },
                     },
@@ -1402,8 +1559,113 @@ fn normalize_notification(
         "item/started" => {
             normalize_item_started(fence, state, params, emitted_at, &mut out);
         }
+        "item/autoApprovalReview/completed" => {
+            if let (Some(thread), Some(turn), Some(id), Some(choice)) = (
+                params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .filter(|thread| state.is_known_lineage_thread(thread)),
+                crate::health::model_field(params.get("turnId"), 256),
+                crate::health::model_field(params.get("reviewId"), 256),
+                match params.pointer("/review/status").and_then(Value::as_str) {
+                    Some("approved") => Some(ApprovalChoice::AllowOnce),
+                    Some("denied") => Some(ApprovalChoice::RejectOnce),
+                    _ => None,
+                },
+            ) {
+                if params.get("decisionSource").and_then(Value::as_str) == Some("agent") {
+                    let risk = match params.pointer("/review/riskLevel").and_then(Value::as_str) {
+                        Some("low") => ApprovalRiskClass::Low,
+                        Some("high" | "critical") => ApprovalRiskClass::High,
+                        _ => ApprovalRiskClass::Medium,
+                    };
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: scope_for_thread(state, Some(thread)),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at,
+                            event: DriverEvent::CliReviewDecided {
+                                review: acr_core::runtime::CliReviewDecision {
+                                    review_id: id,
+                                    turn_id: turn,
+                                    title: "Codex approval review".into(),
+                                    choice,
+                                    risk,
+                                },
+                            },
+                        },
+                    ));
+                }
+            }
+        }
         "item/completed" => {
             normalize_item_completed(fence, state, params, emitted_at, &mut out);
+            let item = &params["item"];
+            if let (Some(thread), Some(turn)) = (
+                params["threadId"]
+                    .as_str()
+                    .filter(|id| state.is_known_lineage_thread(id)),
+                params["turnId"].as_str(),
+            ) {
+                let event = |event| {
+                    (
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: scope_for_thread(state, Some(thread)),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at,
+                            event,
+                        },
+                    )
+                };
+                match item["type"].as_str() {
+                    Some("plan") => {
+                        if let Some(text) = item["text"].as_str() {
+                            out.push(event(DriverEvent::PlanUpdated {
+                                turn_id: turn.into(),
+                                text: crate::edit_report::bounded(text, 64 * 1024),
+                            }));
+                        }
+                    }
+                    Some("fileChange") if item["status"] == "completed" => {
+                        for change in item["changes"].as_array().into_iter().flatten().take(500) {
+                            if let (Some(path), Some(diff)) =
+                                (change["path"].as_str(), change["diff"].as_str())
+                            {
+                                let kind = match change["kind"]["type"].as_str() {
+                                    Some("add") => Some(acr_core::review::FileChangeKind::Added),
+                                    Some("delete") => {
+                                        Some(acr_core::review::FileChangeKind::Deleted)
+                                    }
+                                    _ => None,
+                                };
+                                let move_path = change["kind"]["move_path"]
+                                    .as_str()
+                                    .or_else(|| change["kind"]["movePath"].as_str());
+                                out.push(event(DriverEvent::FileEdited {
+                                    turn_id: turn.into(),
+                                    path: move_path.unwrap_or(path).into(),
+                                    before: None,
+                                    after: None,
+                                    patch: Some(crate::edit_report::bounded(
+                                        diff,
+                                        acr_core::review::FILE_DIFF_LIMIT + 1,
+                                    )),
+                                    whole_file: false,
+                                    change_kind: move_path
+                                        .map(|_| acr_core::review::FileChangeKind::Renamed)
+                                        .or(kind),
+                                    old_path: move_path.map(|_| path.into()),
+                                }));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         "turn/diff/updated" => {
             let thread_id = params.get("threadId").and_then(Value::as_str);
@@ -1456,12 +1718,18 @@ fn normalize_notification(
             if let Ok(envelope) = serde_json::from_value::<CodexRateLimitsEnvelope>(params.clone())
             {
                 let account_id_owned = state.account_id.clone();
-                for ev in quota_events_from_codex_stateful(
+                let model = state
+                    .root_thread_id
+                    .as_deref()
+                    .and_then(|id| state.reported_thread_models.get(id))
+                    .cloned();
+                for ev in quota_events_from_codex_stateful_for_model(
                     fence,
                     account_id_owned.as_deref(),
                     &envelope,
                     emitted_at,
                     &mut state.bucket_exhausted,
+                    model.as_deref(),
                 ) {
                     out.push((true, ev));
                 }
@@ -1475,6 +1743,9 @@ fn normalize_notification(
                 .unwrap_or("unknown")
                 .to_string();
             let usage = params.get("tokenUsage").unwrap_or(params);
+            let actual_model =
+                crate::health::model_field(usage.get("model").or_else(|| params.get("model")), 160)
+                    .or_else(|| thread_id.and_then(|id| state.turn_model(id, &turn_id)));
             let is_cumulative = usage.get("total").is_some();
             let block = usage
                 .get("total")
@@ -1573,6 +1844,7 @@ fn normalize_notification(
                             seat_id: fence.seat_id.clone(),
                             harness: HarnessKind::Codex,
                             model_slug: state.model_slug.clone(),
+                            actual_model,
                             harness_turn_id: turn_id,
                             child_id,
                             child_key,
@@ -1587,6 +1859,7 @@ fn normalize_notification(
                             cache_read_tokens: cached,
                             cache_write_tokens: 0,
                             estimated_cost_usd: None,
+                            cost_source: UsageCostSource::None,
                             is_cumulative,
                             observed_at: emitted_at,
                         },
@@ -1632,6 +1905,24 @@ fn normalize_notification(
             }
         }
         "error" => {
+            if codex_auth_error(params.get("error")) {
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::AuthStateChanged {
+                            provider: "openai".into(),
+                            account_id: format!("codex-seat-{}", fence.seat_id),
+                            auth_state: acr_core::runtime::AuthState::Expired {
+                                reason: Some("HARNESS_SIGNED_OUT".into()),
+                            },
+                        },
+                    },
+                ));
+            }
             let msg = params
                 .get("error")
                 .and_then(|e| e.get("message").and_then(Value::as_str))
@@ -1823,6 +2114,23 @@ fn normalize_item_started(
     }
 }
 
+fn collect_assistant_text<'a>(parts: impl Iterator<Item = &'a str>) -> (String, bool) {
+    use crate::protocol::{append_bounded_text, MAX_ASSISTANT_TEXT_BYTES};
+
+    let mut text = String::new();
+    let mut truncated = false;
+    for part in parts {
+        if !text.is_empty() {
+            truncated |= append_bounded_text(&mut text, "\n\n", MAX_ASSISTANT_TEXT_BYTES);
+        }
+        truncated |= append_bounded_text(&mut text, part, MAX_ASSISTANT_TEXT_BYTES);
+        if truncated {
+            break;
+        }
+    }
+    (text, truncated)
+}
+
 fn normalize_item_completed(
     fence: &SessionFence,
     state: &mut CodexNormalizerState,
@@ -1852,6 +2160,26 @@ fn normalize_item_completed(
     };
 
     match item_type {
+        "agentMessage" => {
+            if let Some(content) = item.get("text").and_then(Value::as_str) {
+                let (text, truncated) = collect_assistant_text(std::iter::once(content));
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::AssistantSnapshot {
+                            turn_id,
+                            item_id: Some(item_id),
+                            text,
+                            truncated,
+                        },
+                    },
+                ));
+            }
+        }
         "commandExecution" | "fileChange" | "mcpToolCall" => {
             let status = item
                 .get("status")
@@ -1915,7 +2243,7 @@ fn normalize_item_completed(
     }
 }
 
-/// Converts ALL Codex quota snapshots (primary + every keyed `rateLimitsByLimitId` bucket)
+/// Converts Codex quota snapshots (primary and distinct keyed `rateLimitsByLimitId` windows)
 /// into normalized Ledger 1 & Axis 5 events, tracking multi-bucket exhaustion/recovery (`P1.14`).
 pub fn quota_events_from_codex(
     fence: &SessionFence,
@@ -1934,7 +2262,7 @@ pub fn quota_events_from_codex(
 }
 
 /// Stateful multi-bucket quota normalizer preserving distinct seat-scoped accounts, emitting
-/// all keyed buckets without dropping primary-key collisions, and emitting `AuthState::Ok` ONLY
+/// distinct keyed windows even when the limit id is shared, and emitting `AuthState::Ok` ONLY
 /// when all tracked buckets recover below exhaustion (`P1.14`).
 pub fn quota_events_from_codex_stateful(
     fence: &SessionFence,
@@ -1943,24 +2271,45 @@ pub fn quota_events_from_codex_stateful(
     observed_at: DateTime<Utc>,
     bucket_exhausted: &mut HashMap<String, bool>,
 ) -> Vec<FencedDriverEvent> {
+    quota_events_from_codex_stateful_for_model(
+        fence,
+        account_id_override,
+        envelope,
+        observed_at,
+        bucket_exhausted,
+        None,
+    )
+}
+
+pub(super) fn quota_events_from_codex_stateful_for_model(
+    fence: &SessionFence,
+    account_id_override: Option<&str>,
+    envelope: &CodexRateLimitsEnvelope,
+    observed_at: DateTime<Utc>,
+    bucket_exhausted: &mut HashMap<String, bool>,
+    model: Option<&str>,
+) -> Vec<FencedDriverEvent> {
     let mut events = Vec::new();
-    let mut snapshots: Vec<(String, &CodexRateLimitSnapshot)> = Vec::new();
+    let mut snapshots = Vec::new();
 
     if let Some(rl) = &envelope.rate_limits {
         let key = rl
             .limit_id
             .clone()
             .unwrap_or_else(|| "codex_primary".to_string());
-        snapshots.push((key, rl));
+        snapshots.push((key, rl, None));
     }
     for (k, snap) in &envelope.rate_limits_by_limit_id {
-        // Keep keyed snapshots even when key matches primary limit_id by distinguishing namespace.
-        let key = if snapshots.iter().any(|(existing, _)| existing == k) {
+        let primary = envelope
+            .rate_limits
+            .as_ref()
+            .filter(|primary| primary.limit_id.as_deref().unwrap_or("codex_primary") == k);
+        let key = if primary.is_some() {
             format!("by_id:{k}")
         } else {
             k.clone()
         };
-        snapshots.push((key, snap));
+        snapshots.push((key, snap, primary));
     }
 
     // Never conflate distinct accounts onto `plan_type` (`P1.14`)!
@@ -1970,9 +2319,38 @@ pub fn quota_events_from_codex_stateful(
 
     let was_any_exhausted = bucket_exhausted.values().any(|&v| v);
     let mut newly_exhausted: Option<(String, Option<DateTime<Utc>>)> = None;
+    let using_credits = envelope
+        .rate_limits
+        .as_ref()
+        .is_some_and(|rates| rates.quota_gate(None, None).using_overage);
 
-    for (limit_key, snap) in snapshots {
-        for (slot, win_opt) in [("primary", &snap.primary), ("secondary", &snap.secondary)] {
+    for (limit_key, snap, primary) in snapshots {
+        let keyed_model = (!matches!(
+            limit_key.as_str(),
+            "codex" | "codex_primary" | "codex_keyed"
+        ))
+        .then_some(limit_key.as_str());
+        let mut gate = snap.quota_gate(
+            if keyed_model.is_none() {
+                envelope.ordinary_usage_allowed
+            } else {
+                None
+            },
+            keyed_model,
+        );
+        gate.using_overage |= using_credits;
+        for (slot, win_opt, primary_window) in [
+            (
+                "primary",
+                &snap.primary,
+                primary.and_then(|snapshot| snapshot.primary.as_ref()),
+            ),
+            (
+                "secondary",
+                &snap.secondary,
+                primary.and_then(|snapshot| snapshot.secondary.as_ref()),
+            ),
+        ] {
             let Some(win) = win_opt else { continue };
             let bucket = match win.window_duration_mins {
                 Some(300) => format!("{limit_key}:five_hour"),
@@ -1980,12 +2358,24 @@ pub fn quota_events_from_codex_stateful(
                 Some(mins) => format!("{limit_key}:{mins}m"),
                 None => format!("{limit_key}:{slot}"),
             };
+            if primary_window == Some(win) {
+                bucket_exhausted.remove(&gate.auth_bucket(&bucket));
+                continue;
+            }
             let resets_at = win
                 .resets_at
                 .and_then(|sec| Utc.timestamp_opt(sec, 0).single());
-            let util = (win.used_percent / 100.0).clamp(0.0, 1.0);
-            let is_exhausted = util >= 1.0;
-            bucket_exhausted.insert(bucket.clone(), is_exhausted);
+            let Some(used) = crate::health::used_percent(win.used_percent) else {
+                continue;
+            };
+            let util = used / 100.0;
+            let auth_bucket = gate.auth_bucket(&bucket);
+            let is_exhausted = gate.applies_to(model)
+                && gate.blocked()
+                && resets_at.is_none_or(|at| at > observed_at);
+            if gate.limited.is_some() || gate.using_overage {
+                bucket_exhausted.insert(auth_bucket.clone(), is_exhausted);
+            }
             events.push(FencedDriverEvent {
                 fence: fence.clone(),
                 thread_scope: ThreadScope::Lead,
@@ -2004,8 +2394,12 @@ pub fn quota_events_from_codex_stateful(
                     },
                 },
             });
-            if is_exhausted {
-                newly_exhausted = Some((bucket, resets_at));
+            if is_exhausted
+                && newly_exhausted.as_ref().is_none_or(|(_, prior)| {
+                    (resets_at.is_none(), resets_at) > (prior.is_none(), *prior)
+                })
+            {
+                newly_exhausted = Some((auth_bucket, resets_at));
             }
         }
     }
@@ -2037,4 +2431,11 @@ pub fn quota_events_from_codex_stateful(
         });
     }
     events
+}
+
+pub(crate) fn codex_auth_error(error: Option<&Value>) -> bool {
+    error
+        .and_then(|error| error.get("codexErrorInfo"))
+        .and_then(Value::as_str)
+        == Some("unauthorized")
 }

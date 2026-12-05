@@ -1,0 +1,115 @@
+/** What counts as news between two snapshots, and which notices are switched off. */
+import type { ApprovalRecord, AuthState, CampusSnapshot, HarnessKind, OperationKind, OperationRecord, SeatRuntimeSnapshot } from "@acr/shared-types";
+
+import { NOTICE_KINDS, isNoticeOn, parseNoticesOff } from "../../stores/noticeChoices";
+import { createDemoWorld } from "../../services/demo/world";
+import { POD_ART, POD_CORE, SEAT_CLAUDE, SEAT_GPT } from "../../services/demo/constants";
+import { mentionNoticeTitle } from "./mentionNoticeTitle";
+import { noticeFromEvent, noticesBetween, rememberNotice, startedByUser, whiteboardMentionNotices } from "./noticeDiff";
+
+function assert(condition: boolean, message: string): void {
+  if (!condition) throw new Error(`noticeDiff.test: ${message}`);
+}
+
+const op = (opId: string, kind: OperationKind = "user_prompt", patch: Partial<OperationRecord> = {}): OperationRecord => ({ opId, kind, state: "accepted", terminalAt: null, ...patch }) as OperationRecord;
+const approval = (approvalId: string, patch: Partial<ApprovalRecord> = {}): ApprovalRecord => ({ approvalId, title: `Run ${approvalId}`, state: "pending", ...patch }) as ApprovalRecord;
+const runtime = (seatId: string, patch: Partial<SeatRuntimeSnapshot> = {}): SeatRuntimeSnapshot =>
+  ({ seatId, activeOperation: null, pendingApprovals: [], authState: { kind: "ok" }, ...patch }) as SeatRuntimeSnapshot;
+const snapshot = (runtimes: SeatRuntimeSnapshot[], daemonEpoch = 1): CampusSnapshot =>
+  ({ daemonEpoch, runtimes, seats: runtimes.map(({ seatId }) => ({ seatId, harness: (seatId.startsWith("c") ? "codex" : "claude_code") as HarnessKind })) }) as unknown as CampusSnapshot;
+
+export function runNoticeDiffTests(): { passed: number } {
+  let passed = 0;
+
+  {
+    const before = snapshot([runtime("a", { pendingApprovals: [approval("1")] })]);
+    const after = snapshot([
+      runtime("a", {
+        pendingApprovals: [approval("1"), approval("2"), approval("3", { state: "decided" }), approval("4", { questions: [{ prompt: "Which branch?" }] as ApprovalRecord["questions"] })],
+      }),
+    ]);
+    const events = noticesBetween(before, after);
+    assert(events.map(({ key }) => key).join() === "approval:2,approval:4", "only new, open requests");
+    assert(events[0]?.kind === "approval" && events[0].text === "Run 2", "an approval carries its title");
+    assert(events[1]?.kind === "question" && events[1].text === "Which branch?", "a question carries its words");
+    passed += 1;
+  }
+
+  {
+    const before = snapshot([runtime("a", { activeOperation: op("x") }), runtime("b", { activeOperation: op("y", "agent_wake") }), runtime("c", { activeOperation: op("z") })]);
+    const after = snapshot([runtime("a"), runtime("b", { activeOperation: op("y2") }), runtime("c", { activeOperation: op("z", "user_prompt", { state: "failed", terminalAt: "2026-01-01T00:00:00Z" }) })]);
+    const ended = noticesBetween(before, after).flatMap((event) => (event.kind === "turn_ended" ? [event] : []));
+    assert(ended.map(({ operation }) => operation.opId).join() === "x,y,z", "gone, replaced and terminal turns have ended");
+    assert(ended[2]?.operation.state === "failed", "the terminal record wins over the running one");
+    assert(noticesBetween(after, after).length === 0 && noticesBetween(after, snapshot([runtime("c", { activeOperation: null })])).length === 0, "an ended turn is not reported again");
+    assert(startedByUser(op("x")) && !startedByUser(op("y", "agent_wake")), "agents' own turns are told apart");
+    passed += 1;
+  }
+
+  {
+    const limit: AuthState = { kind: "rate_limited", bucket: "5h", resetAt: "2026-01-01T05:00:00Z" };
+    const before = snapshot([runtime("c1"), runtime("c2"), runtime("a1")]);
+    const after = snapshot([runtime("c1", { authState: limit }), runtime("c2", { authState: limit }), runtime("a1", { authState: limit })]);
+    const events = noticesBetween(before, after);
+    assert(events.length === 2 && events.every((event) => event.kind === "cli_limit"), "one notice per CLI, not per agent");
+    assert(noticesBetween(after, after).length === 0, "a limit that stays is not news");
+    passed += 1;
+  }
+
+  {
+    const before = snapshot([runtime("a", { activeOperation: op("x") })]);
+    assert(noticesBetween(null, before).length === 0, "the first picture is where counting starts");
+    assert(noticesBetween(before, snapshot([runtime("a", { pendingApprovals: [approval("1")] })], 2)).length === 0, "nothing is reported across a restart");
+    assert(noticesBetween(before, snapshot([runtime("a", { activeOperation: op("x") }), runtime("new", { pendingApprovals: [approval("9")] })])).length === 0, "an agent seen for the first time brings no old news");
+    passed += 1;
+  }
+
+  {
+    assert(!isNoticeOn("mention") && isNoticeOn("approval"), "a fresh store defaults only mentions off");
+    assert(parseNoticesOff(null).join() === "mention" && parseNoticesOff("{").join() === "mention", "missing or unreadable storage uses defaults");
+    assert(parseNoticesOff("[]").length === 0, "a saved all-on choice is preserved");
+    assert(parseNoticesOff('["mention"]').join() === "mention", "a saved mention opt-out is preserved");
+    assert(parseNoticesOff('["turn_finished","unknown"]').join() === "turn_finished", "unknown names are dropped");
+    assert(parseNoticesOff(JSON.stringify(NOTICE_KINDS)).length === NOTICE_KINDS.length, "all can be off");
+    passed += 1;
+  }
+
+  {
+    const { snapshot: campus, whiteboards } = createDemoWorld("en");
+    const seen = new Set<string>();
+    const message = { kind: "agent_message", fromSeatId: SEAT_CLAUDE, toSeatId: SEAT_GPT,
+      mode: "mention", inboxId: "inbox-1", preview: "First line\nSecond line" } as const;
+    const mention = noticeFromEvent(message, campus);
+    assert(mention?.kind === "mention" && mentionNoticeTitle(mention, "en") === "Claude mentioned GPT" && mention.text === "First line", "agent mention names both sides and carries the first line");
+    assert(noticeFromEvent({ ...message, fromSeatId: "human" }, campus) === null, "the person’s mention stays quiet");
+    assert(rememberNotice(seen, "inbox:inbox-1") && !rememberNotice(seen, "inbox:inbox-1"), "inbox retries notify once");
+    assert(noticeFromEvent({ ...message, mode: "notify" }, campus) === null, "other agent messages stay quiet");
+    assert(noticeFromEvent({ ...message, preview: "a".repeat(150) }, campus)?.kind === "mention", "long mentions remain eligible");
+
+    const board = whiteboards[POD_CORE]!;
+    const post = { ...board.guildPosts[0]!, postId: "fresh", authorSeatId: SEAT_CLAUDE, authorLabel: "Claude", mentionSeatIds: [SEAT_GPT, SEAT_CLAUDE], contentMd: "Board line\nMore" };
+    const current = { ...board, guildPosts: [...board.guildPosts, post, post] };
+    const hits = whiteboardMentionNotices(board, current, campus);
+    assert(hits.length === 1 && hits[0]?.text === "Board line", "one board notice per post even with multiple recipients or copies");
+    const boardHit = hits[0];
+    assert(boardHit !== undefined && mentionNoticeTitle(boardHit, "zh-CN") === "Claude 提到了 GPT和Claude", "one localized title lists the recipients");
+    assert(boardHit !== undefined && mentionNoticeTitle({ ...boardHit, targets: ["A", "B", "C", "D", "E"] }, "en").endsWith(" +2"), "long lists show three names and the rest as a count");
+    assert(whiteboardMentionNotices(board, { ...board, guildPosts: [{ ...post, authorSeatId: null }] }, campus).length === 0, "a whiteboard post written by the person stays quiet");
+    assert(whiteboardMentionNotices(current, { ...current }, campus).length === 0, "refresh does not replay a notice");
+    assert(whiteboardMentionNotices(undefined, current, campus).length === 0, "old posts stay quiet during hydration");
+    assert(whiteboardMentionNotices(board, { ...current, projectId: POD_ART }, campus).length === 0, "mentions require a seat in this project");
+    passed += 1;
+  }
+
+  {
+    const campus = snapshot([runtime("a")]);
+    const launch = { kind: "harness_launch_rejected", daemonEpoch: campus.daemonEpoch, seatId: "a",
+      rejection: { code: "OWN_WRITER_LEASE_HELD", message: "Previous writer" } } as const;
+    const event = noticeFromEvent(launch, campus);
+    assert(event?.kind === "turn_failed" && event.seatId === "a" && event.rejection.code === "OWN_WRITER_LEASE_HELD", "a launch rejection notifies even without an active turn");
+    assert(noticeFromEvent({ ...launch, daemonEpoch: 99 }, campus) === null, "old daemon launches stay quiet");
+    passed += 1;
+  }
+
+  return { passed };
+}

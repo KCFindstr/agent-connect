@@ -35,7 +35,6 @@ pub struct DriverCapabilities {
     pub supports_session_load: bool,
     pub supports_session_resume: bool,
     pub supports_native_slash_commands: bool,
-    pub supports_pty_handoff: bool,
     pub supports_rate_limit_events: bool,
     pub default_subagent_tier: SubagentInteractionTier,
 }

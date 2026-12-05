@@ -15,12 +15,14 @@ fn default_guild_locale() -> String {
     "en".to_string()
 }
 
-fn default_wake_debounce_seconds() -> u32 {
-    30
+pub const DEFAULT_ACTIVITY_RETENTION: u32 = 20_000;
+
+fn default_activity_retention() -> u32 {
+    DEFAULT_ACTIVITY_RETENTION
 }
 
-fn default_causal_wake_budget() -> u32 {
-    6
+fn default_wake_debounce_seconds() -> u32 {
+    5
 }
 
 fn is_false(v: &bool) -> bool {
@@ -51,8 +53,10 @@ pub struct GuildSettings {
     pub allow_world_look_screenshots: bool,
     #[serde(default = "default_wake_debounce_seconds")]
     pub wake_debounce_seconds: u32,
-    #[serde(default = "default_causal_wake_budget")]
-    pub default_causal_wake_budget: u32,
+    #[serde(default = "default_activity_retention")]
+    pub activity_retention: u32,
+    #[serde(default)]
+    pub usage_retention_days: u32,
 }
 
 impl Default for GuildSettings {
@@ -67,10 +71,18 @@ impl Default for GuildSettings {
             default_collaboration_mode: CollaborationMode::GuildSwarm,
             remote_approval_policy: RemoteApprovalPolicy::LowAndMediumOnly,
             allow_world_look_screenshots: false,
-            wake_debounce_seconds: 30,
-            default_causal_wake_budget: 6,
+            wake_debounce_seconds: 5,
+            activity_retention: DEFAULT_ACTIVITY_RETENTION,
+            usage_retention_days: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RugSize {
+    pub w: u32,
+    pub h: u32,
 }
 
 /// Build-Mode mutation request applied to the Guildhouse Campus layout.
@@ -100,6 +112,8 @@ pub enum BuildEditRequest {
         /// When true, clears `project_id` to NULL (preserves lossless undo for binding an unbound object).
         #[serde(default, skip_serializing_if = "is_false")]
         clear_project_id: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rug_size: Option<RugSize>,
     },
     RemoveObject {
         object_id: ObjectId,
@@ -357,22 +371,24 @@ impl StarterCampusSeed {
         let desk_gemini_id = "obj-desk-gemini".to_string();
 
         let projects = vec![ProjectPod {
+            project_settings: Default::default(),
+            agent_wakes: true,
+            agent_turns_per_minute: Some(10),
             id: starter_project_id.clone(),
             name: "Guild Starter Atelier".to_string(),
             repo_path: None,
             repo_trust_hash: None,
+            trusted: false,
+            default_approval_mode: None,
             accent_color: "#F59E0B".to_string(),
             shape_glyph: "✦".to_string(),
             collaboration_mode: CollaborationMode::GuildSwarm,
-            allow_multiple_seats_per_family: false,
+            allow_multiple_seats_per_family: true,
             coordinator_seat_id: Some("seat-claude-lead".to_string()),
             whiteboard_object_id: Some(whiteboard_obj_id.clone()),
             policy_revision: 1,
             orphaned_at: None,
             created_at: now,
-            max_turns_per_hour: None,
-            max_tokens_per_hour: None,
-            max_spend_usd_per_day: None,
         }];
 
         let meta = |label: &str| {
@@ -471,9 +487,9 @@ impl StarterCampusSeed {
                 kind: StationKind::QuestBell,
                 asset_id: "quest_bell".to_string(),
                 gx: 5,
-                gz: 1,
+                gz: 2,
                 rot: 0,
-                project_id: Some(starter_project_id.clone()),
+                project_id: None,
                 metadata: meta("Guild Quest Bell"),
             },
             TownObject {
@@ -514,7 +530,7 @@ impl StarterCampusSeed {
                 name: "Claude (Claude Code)".to_string(),
                 harness: HarnessKind::ClaudeCode,
                 canonical_model_family: "claude".to_string(),
-                model_slug: "claude-sonnet-4-5".to_string(),
+                model_slug: String::new(),
                 default_approval_mode: ApprovalMode::Manual,
                 default_autonomy_mode: AutonomyMode::WorkFocused,
                 character_skin_id: "claude".to_string(),
@@ -525,7 +541,7 @@ impl StarterCampusSeed {
                 name: "GPT (Codex)".to_string(),
                 harness: HarnessKind::Codex,
                 canonical_model_family: "gpt".to_string(),
-                model_slug: "gpt-5.4".to_string(),
+                model_slug: String::new(),
                 default_approval_mode: ApprovalMode::Manual,
                 default_autonomy_mode: AutonomyMode::WorkFocused,
                 character_skin_id: "gpt".to_string(),
@@ -536,7 +552,7 @@ impl StarterCampusSeed {
                 name: "Gemini (ACP)".to_string(),
                 harness: HarnessKind::Acp,
                 canonical_model_family: "gemini".to_string(),
-                model_slug: "gemini-2.5-pro".to_string(),
+                model_slug: String::new(),
                 default_approval_mode: ApprovalMode::Manual,
                 default_autonomy_mode: AutonomyMode::WorkFocused,
                 character_skin_id: "gemini".to_string(),
@@ -546,13 +562,15 @@ impl StarterCampusSeed {
 
         let seats = vec![
             SeatInstance {
+                smart_approval: Default::default(),
                 seat_id: "seat-claude-lead".to_string(),
                 project_id: starter_project_id.clone(),
                 preset_id: "preset-claude".to_string(),
                 display_name: "Claude".to_string(),
                 harness: HarnessKind::ClaudeCode,
                 canonical_model_family: "claude".to_string(),
-                model_slug: "claude-sonnet-4-5".to_string(),
+                model_slug: String::new(),
+                effort: None,
                 seat_role: SeatRole::Lead,
                 lifecycle_state: SeatLifecycleState::Active,
                 role_monogram: Some("C".to_string()),
@@ -562,15 +580,18 @@ impl StarterCampusSeed {
                 trust_profile: TrustProfile::Untrusted,
                 keep_warm: false,
                 user_paused: false,
+                user_asleep: false,
             },
             SeatInstance {
+                smart_approval: Default::default(),
                 seat_id: "seat-gpt-lead".to_string(),
                 project_id: starter_project_id.clone(),
                 preset_id: "preset-gpt".to_string(),
                 display_name: "GPT".to_string(),
                 harness: HarnessKind::Codex,
                 canonical_model_family: "gpt".to_string(),
-                model_slug: "gpt-5.4".to_string(),
+                model_slug: String::new(),
+                effort: None,
                 seat_role: SeatRole::Lead,
                 lifecycle_state: SeatLifecycleState::Active,
                 role_monogram: Some("G".to_string()),
@@ -580,15 +601,18 @@ impl StarterCampusSeed {
                 trust_profile: TrustProfile::Untrusted,
                 keep_warm: false,
                 user_paused: false,
+                user_asleep: false,
             },
             SeatInstance {
+                smart_approval: Default::default(),
                 seat_id: "seat-gemini-lead".to_string(),
                 project_id: starter_project_id,
                 preset_id: "preset-gemini".to_string(),
                 display_name: "Gemini".to_string(),
                 harness: HarnessKind::Acp,
                 canonical_model_family: "gemini".to_string(),
-                model_slug: "gemini-2.5-pro".to_string(),
+                model_slug: String::new(),
+                effort: None,
                 seat_role: SeatRole::Lead,
                 lifecycle_state: SeatLifecycleState::Active,
                 role_monogram: Some("Gm".to_string()),
@@ -598,6 +622,7 @@ impl StarterCampusSeed {
                 trust_profile: TrustProfile::Untrusted,
                 keep_warm: false,
                 user_paused: false,
+                user_asleep: false,
             },
         ];
 

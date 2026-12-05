@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-turn-stats"
+description = "Enables the turn_stats command without any pre-configured scope."
+commands.allow = ["turn_stats"]
+
+[[permission]]
+identifier = "deny-turn-stats"
+description = "Denies the turn_stats command without any pre-configured scope."
+commands.deny = ["turn_stats"]

@@ -59,18 +59,45 @@ export type RejectionCode =
   | "WORK_FOCUSED_MODE"
   | "CROSS_PROJECT_DENIED"
   | "UNTRUSTED_WORKSPACE"
+  | "workspace_untrusted"
+  | "CODEX_PROJECT_CONFIG_ACTIVE"
+  | "APPROVAL_MODE_DOWNGRADED"
+  | "WORKSPACE_UNREADABLE"
   | "WRITER_LEASE_HELD"
+  | "OWN_WRITER_LEASE_HELD"
+  | "WORKTREE_LIMIT"
+  | "QUEUE_FULL"
+  | "attachment_too_large"
+  | "too_many_attachments"
+  | "attachment_unreadable"
+  | "attachment_store_full"
+  | "files_not_steerable"
   | "INVALID_STATE_TRANSITION"
   | "INVALID_INPUT"
   | "IDEMPOTENCY_CONFLICT"
+  | "DUPLICATE_REPO_PATH"
+  | "STALE_TRUST_HASH"
+  | "REVIEW_LIMIT_EXCEEDED"
+  | "BELOW_MINIMUM"
+  | "INVALID_CLI_VERSION"
+  | "HANDSHAKE_FAILED"
+  | "HARNESS_SIGNED_OUT"
+  | "UNSUPPORTED_MODEL"
+  | "model_not_available"
+  | "indeterminate"
   | "UNAUTHORIZED"
   | "FORBIDDEN"
   | "SERVICE_UNAVAILABLE"
   | "NOT_FOUND"
-  | "CONFLICT";
+  | "CONFLICT"
+  | "REVISION_CONFLICT"
+  | "INVALID_PERSONA"
+  | "SEAT_NOT_FOUND";
 
 /** Safe wire-serialized rejection payload shared across Tauri IPC and Companion HTTP (P2-2). */
 export interface CoreRejection {
   code: RejectionCode;
   message: string;
 }
+
+export type TurnId = string;

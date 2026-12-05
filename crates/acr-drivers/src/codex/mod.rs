@@ -10,9 +10,10 @@
 //! - `P1.1`, `P1.2`, `P1.3`, `P1.5`, `P1.6`, `P1.7`, `P1.13`, `P1.16`, `P2.1`:
 //!   Shared non-blocking duplex transport, `spawn_session_with_io` for real duplex M0 replay,
 //!   pre-bind event buffering, provisional turn slot before write, queued-turn stop wait,
-//!   authoritative lineage interrupts, exact `thread/closed` draining PTY release, `/codex:revert`
+//!   authoritative lineage interrupts, exact `thread/closed` handling, `/codex:revert`
 //!   & `/codex:skill`, and `acr_world` MCP config wiring.
 
+mod transcript;
 pub mod wire;
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,7 +37,7 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::discovery::{
-    discover_binary, probe_cli_version, qualify_observed_schema_hash, validate_explicit_executable,
+    discover_binary, qualify_observed_schema_hash, validate_explicit_executable,
     verify_vendor_artifact_identity, ResolvedBinary, SemVer, VersionPolicy,
 };
 use crate::manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
@@ -45,25 +46,24 @@ use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, Super
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
-    ReconcileScope, SessionReleaseReceipt, TurnOutcome, VerifiedLaunchPlan,
+    ReconcileScope, TurnOutcome, VerifiedLaunchPlan,
 };
-use crate::trait_def::{AgentDriver, DriverEventChannels, DriverSession};
+use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
-    estimate_fenced_event_bytes, spawn_ndjson_reader, spawn_ndjson_reader_cancellable,
-    teardown_supervised_transport, AbortOnDrop, NdjsonWriterHandle, PendingRpcTable, FRAME_QUEUED,
-    FRAME_WRITING,
+    estimate_fenced_event_bytes, spawn_ndjson_reader_cancellable, teardown_supervised_transport,
+    AbortOnDrop, NdjsonWriterHandle, PendingRpcTable, FRAME_QUEUED, FRAME_WRITING,
 };
 
 use self::wire::{
     build_turn_sandbox_policy, build_validated_codex_approval_response,
     build_validated_codex_user_input_response, map_approval_mode, normalize_codex_frame,
-    quota_events_from_codex_stateful, ClientInfo, CodexInboundFrame, CodexNormalizerState,
-    CodexOutboundNotification, CodexOutboundRequest, CodexOutboundResponse,
-    CodexRateLimitsEnvelope, CodexRequestId, CodexUserInput, InitializeCapabilities,
-    InitializeParams, InitializeResult, ReviewStartParams, ReviewTarget, SkillsExtraRootsSetParams,
-    ThreadIdOnlyParams, ThreadReadParams, ThreadResumeParams, ThreadRevertParams,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnSteerParams,
+    ClientInfo, CodexInboundFrame, CodexNormalizerState, CodexOutboundNotification,
+    CodexOutboundRequest, CodexOutboundResponse, CodexRateLimitsEnvelope, CodexRequestId,
+    CodexUserInput, InitializeCapabilities, InitializeParams, InitializeResult, ReviewStartParams,
+    ReviewTarget, SkillsExtraRootsSetParams, ThreadIdOnlyParams, ThreadReadParams,
+    ThreadResumeParams, ThreadRevertParams, ThreadStartParams, TurnInterruptParams,
+    TurnStartParams, TurnSteerParams,
 };
 
 pub const CODEX_PINNED_VERSION: &str = "0.167.0-alpha.3.2";
@@ -74,6 +74,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct CodexDriver {
     manifest: DriverManifest,
     version_policy: VersionPolicy,
+    live_probe: crate::health::LiveProbeCache,
     executable_override: Option<PathBuf>,
 }
 
@@ -107,12 +108,11 @@ impl CodexDriver {
                     supports_structured_approvals: true,
                     supports_concurrent_approvals: true,
                     supports_turn_steer: true,
-                    supports_mid_turn_prompt_steer: false,
+                    supports_mid_turn_prompt_steer: true,
                     supports_turn_interrupt: true,
                     supports_session_load: true,
                     supports_session_resume: true,
                     supports_native_slash_commands: true,
-                    supports_pty_handoff: true,
                     supports_rate_limit_events: true,
                     default_subagent_tier: SubagentInteractionTier::DirectNativeThread,
                 },
@@ -124,6 +124,7 @@ impl CodexDriver {
                 allowed_prerelease_prefix: Some("alpha.3".to_string()),
             },
             executable_override: None,
+            live_probe: Default::default(),
         }
     }
 
@@ -143,34 +144,64 @@ impl CodexDriver {
         Ok(resolved)
     }
 
-    /// Safe zero-token live probe that spawns `codex.exe app-server`, runs `initialize` ->
-    /// `initialized` -> `account/rateLimits/read`, and terminates via Job Object cleanly.
+    /// Initializes the installed CLI in an empty temporary home without sending a model turn.
     pub async fn probe_live_handshake(
         &self,
     ) -> DriverResult<(InitializeResult, CodexRateLimitsEnvelope)> {
         let resolved = self.resolve_executable()?;
-        let cwd = std::env::temp_dir();
-        let args = vec![
-            "app-server".to_string(),
-            "--stdio".to_string(),
-            "-c".to_string(),
-            "thread_unload_delay_secs=0".to_string(),
-        ];
-        let mut proc = spawn_supervised_stdio(
-            "codex-probe".to_string(),
-            &resolved.canonical_path,
-            &args,
-            &cwd,
-            4990,
-            &BTreeMap::new(),
-        )?;
+        let (init, quota, _, _) = self.probe_at(&resolved, true, false, None).await?;
+        Ok((init, quota))
+    }
+
+    fn probe(&self) -> crate::health::HarnessProbe<'_> {
+        crate::health::HarnessProbe {
+            manifest: &self.manifest,
+            policy: &self.version_policy,
+            cache: &self.live_probe,
+            observe_schema: |banner| qualify_observed_schema_hash(HarnessKind::Codex, banner),
+        }
+    }
+
+    async fn probe_at(
+        &self,
+        resolved: &ResolvedBinary,
+        isolated: bool,
+        usage_requested: bool,
+        native_turn: Option<(&str, &str)>,
+    ) -> DriverResult<(
+        InitializeResult,
+        CodexRateLimitsEnvelope,
+        crate::health::ProbeDetails,
+        Option<acr_core::transcript::TurnTranscript>,
+    )> {
+        let workspace = crate::health::ProbeWorkspace::new()?;
+        let cwd = &workspace.0;
+        let args = codex_runtime_args(cwd, false);
+        let mut proc = if isolated {
+            crate::process::spawn_isolated_handshake(
+                "codex-probe".into(),
+                &resolved.canonical_path,
+                &args,
+                cwd,
+                4990,
+            )?
+        } else {
+            spawn_supervised_stdio(
+                "codex-probe".into(),
+                &resolved.canonical_path,
+                &args,
+                cwd,
+                4990,
+                &BTreeMap::new(),
+            )?
+        };
 
         let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
         let pending = PendingRpcTable::<CodexRequestId>::default();
         let pending_reader = pending.clone();
         let pending_close = pending.clone();
 
-        let reader_task = spawn_ndjson_reader(
+        let reader_task = crate::transport::spawn_ndjson_reader_bounded(
             proc.stdout,
             move |line| {
                 let p = pending_reader.clone();
@@ -193,71 +224,147 @@ impl CodexDriver {
             move |_| async move {
                 pending_close.fail_all("codex probe closed").await;
             },
+            if native_turn.is_some() {
+                8 * 1024 * 1024
+            } else {
+                crate::ndjson::MAX_NDJSON_LINE_BYTES
+            },
         );
 
-        let init_val = call_rpc_with_timeout(
-            &writer,
-            &pending,
-            CodexRequestId::Int(1),
-            &CodexOutboundRequest {
-                id: CodexRequestId::Int(1),
-                method: "initialize",
-                params: Some(InitializeParams {
-                    client_info: ClientInfo {
-                        name: "agent-connect".to_string(),
-                        title: Some("Agent Connect".to_string()),
-                        version: env!("CARGO_PKG_VERSION").to_string(),
-                    },
-                    capabilities: Some(InitializeCapabilities {
-                        experimental_api: true,
+        let _tasks = crate::health::ProbeTasks([
+            reader_task.abort_handle(),
+            writer_task.abort_handle(),
+            proc.stderr_task.abort_handle(),
+        ]);
+        let result = async {
+            let init_val = call_rpc_with_timeout(
+                &writer,
+                &pending,
+                CodexRequestId::Int(1),
+                &CodexOutboundRequest {
+                    id: CodexRequestId::Int(1),
+                    method: "initialize",
+                    params: Some(InitializeParams {
+                        client_info: ClientInfo {
+                            name: "agent-connect".to_string(),
+                            title: Some("Agent Connect".to_string()),
+                            version: env!("CARGO_PKG_VERSION").to_string(),
+                        },
+                        capabilities: Some(InitializeCapabilities {
+                            experimental_api: true,
+                        }),
                     }),
-                }),
-            },
-            RPC_TIMEOUT,
-            false,
-            "initialize",
-        )
-        .await?;
-        let init: InitializeResult = serde_json::from_value(init_val).map_err(|err| {
-            DriverError::Protocol(format!("invalid codex initialize result: {err}"))
-        })?;
-
-        writer
-            .send_json(&CodexOutboundNotification::<Value> {
-                method: "initialized",
-                params: None,
-            })
+                },
+                RPC_TIMEOUT,
+                false,
+                "initialize",
+            )
             .await?;
+            let init: InitializeResult = serde_json::from_value(init_val).map_err(|err| {
+                DriverError::Protocol(format!("invalid codex initialize result: {err}"))
+            })?;
 
-        let rl_val = call_rpc_with_timeout(
-            &writer,
-            &pending,
-            CodexRequestId::Int(2),
-            &CodexOutboundRequest {
-                id: CodexRequestId::Int(2),
-                method: "account/rateLimits/read",
-                params: Some(json!({})),
-            },
-            RPC_TIMEOUT,
-            false,
-            "account/rateLimits/read",
-        )
-        .await?;
-        let rl: CodexRateLimitsEnvelope =
-            serde_json::from_value(rl_val).unwrap_or(CodexRateLimitsEnvelope {
-                ordinary_usage_allowed: None,
-                rate_limits: None,
-                rate_limits_by_limit_id: HashMap::new(),
-            });
+            if init.user_agent.trim().is_empty() {
+                return Err(DriverError::Protocol(
+                    "Codex initialize missing userAgent".into(),
+                ));
+            }
 
-        let _ = proc
+            writer
+                .send_json(&CodexOutboundNotification::<Value> {
+                    method: "initialized",
+                    params: None,
+                })
+                .await?;
+
+            let read = |id, method, params| {
+                let writer = &writer;
+                let pending = &pending;
+                async move { read_probe_rpc(writer, pending, id, method, params).await }
+            };
+            if let Some((thread_id, turn_id)) = native_turn {
+                let response = read(
+                    2,
+                    "thread/read",
+                    json!({ "threadId": thread_id, "includeTurns": true }),
+                )
+                .await;
+                let transcript = response
+                    .as_ref()
+                    .and_then(|data| transcript::parse(data, thread_id, turn_id));
+                return Ok((
+                    init,
+                    CodexRateLimitsEnvelope {
+                        ordinary_usage_allowed: None,
+                        rate_limits: None,
+                        rate_limits_by_limit_id: HashMap::new(),
+                    },
+                    Default::default(),
+                    transcript,
+                ));
+            }
+            let (account, quota, models, usage) = if isolated {
+                (None, None, None, None)
+            } else if usage_requested {
+                let account = read(2, "account/read", json!({ "refreshToken": false })).await;
+                if account
+                    .as_ref()
+                    .and_then(|data| data.get("account"))
+                    .is_some_and(Value::is_object)
+                {
+                    let (quota, usage) = tokio::join!(
+                        read(3, "account/rateLimits/read", json!({})),
+                        read(4, "account/usage/read", json!({})),
+                    );
+                    (account, quota, None, usage)
+                } else {
+                    (account, None, None, None)
+                }
+            } else {
+                let (account, models) = tokio::join!(
+                    read(2, "account/read", json!({ "refreshToken": false })),
+                    read_codex_models(&writer, &pending),
+                );
+                (account, None, models, None)
+            };
+            let quota: CodexRateLimitsEnvelope = quota
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or(CodexRateLimitsEnvelope {
+                    ordinary_usage_allowed: None,
+                    rate_limits: None,
+                    rate_limits_by_limit_id: HashMap::new(),
+                });
+            let mut details = codex_probe_details(account.as_ref(), &quota, models.as_ref());
+            details.smart_approval = codex_smart_approval(&init.user_agent);
+            if cfg!(windows) {
+                let readiness = read(5, "windowsSandbox/readiness", json!({})).await;
+                details.windows_sandbox = Some(codex_windows_readiness(readiness.as_ref()));
+            }
+            if usage_requested
+                && account
+                    .as_ref()
+                    .and_then(|value| value.get("account"))
+                    .is_some_and(Value::is_object)
+            {
+                details.provider_usage = Some(crate::provider_usage::codex_snapshot(
+                    usage.as_ref(),
+                    codex_usage_windows(&quota),
+                ));
+            }
+            Ok((init, quota, details, None))
+        }
+        .await;
+
+        let proof = proc
             .tree_guard
             .terminate_and_verify(&mut proc.child, None)
             .await;
-        reader_task.abort();
-        writer_task.abort();
-        proc.stderr_task.abort();
-        Ok((init, rl))
+        if cfg!(windows) && !proof.verified_dead {
+            return Err(DriverError::VerificationFailed(
+                "probe process tree did not confirm termination".into(),
+            ));
+        }
+        result
     }
 
     /// Duplex I/O seam driving the EXACT production `CodexSession` over any `AsyncRead`/`AsyncWrite`
@@ -284,7 +391,7 @@ impl CodexDriver {
         const MAX_STAGED_ACK_DELTA_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
 
         let (control_tx, control_rx) = mpsc::channel(128);
-        let (delta_tx, delta_rx) = mpsc::channel(512);
+        let (delta_tx, display) = DriverDeltaSender::channel(512);
         let (fault_tx, fault_rx) = watch::channel::<Option<String>>(None);
         let (startup_done_tx, startup_done_rx) = watch::channel(false);
         let (reader_cancel_tx, reader_cancel_rx) = watch::channel(false);
@@ -309,7 +416,6 @@ impl CodexDriver {
             StartupFlush {
                 bound_fence: SessionFence,
                 staged_frames: Vec<CodexInboundFrame>,
-                initial_rate_limits: Option<CodexRateLimitsEnvelope>,
             },
             LiveFrame {
                 frame: CodexInboundFrame,
@@ -357,7 +463,6 @@ impl CodexDriver {
                 &self,
                 bound_fence: SessionFence,
                 staged_frames: Vec<CodexInboundFrame>,
-                initial_rate_limits: Option<CodexRateLimitsEnvelope>,
             ) {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if g.faulted {
@@ -367,7 +472,6 @@ impl CodexDriver {
                 g.queue.push_back(PublisherMsg::StartupFlush {
                     bound_fence,
                     staged_frames,
-                    initial_rate_limits,
                 });
                 self.notify.notify_one();
             }
@@ -478,7 +582,7 @@ impl CodexDriver {
         // `bind_gate` -> `pub_queue`. Guarantees:
         // 1. Pre-bind notifications stage under BOTH frame & byte caps (`MAX_PRE_BIND_FRAMES` / `4 MiB`).
         // 2. Writer faults & stdout EOF route through `bind_gate` so faults NEVER overtake `SessionBound` or `StartupFlush`.
-        // 3. `StartupFlush` (staged frames + optional `account/rateLimits/read`) always precedes any `LiveFrame`.
+        // 3. `StartupFlush` (staged frames) always precedes any `LiveFrame`.
         let bind_gate = Arc::new(std::sync::Mutex::new(PreBindBuffer {
             bound: false,
             bound_fence: None,
@@ -558,7 +662,7 @@ impl CodexDriver {
                                  fence_snap: SessionFence,
                                  norm_arc: Arc<Mutex<CodexNormalizerState>>,
                                  c_tx: mpsc::Sender<FencedDriverEvent>,
-                                 d_tx: mpsc::Sender<FencedDriverEvent>,
+                                 d_tx: DriverDeltaSender,
                                  closed_set: Arc<Mutex<std::collections::HashSet<String>>>,
                                  closed_n: Arc<Notify>,
                                  started_n: Arc<Notify>,
@@ -601,6 +705,8 @@ impl CodexDriver {
                                 {
                                     staged.delta_bytes = staged.delta_bytes.saturating_add(charge);
                                     staged.deltas.push(ev);
+                                } else {
+                                    d_tx.mark_loss();
                                 }
                             }
                             drop(ag);
@@ -643,7 +749,6 @@ impl CodexDriver {
                     PublisherMsg::StartupFlush {
                         bound_fence,
                         staged_frames,
-                        initial_rate_limits,
                     } => {
                         for frame in staged_frames {
                             if let Err(err) = process_frame(
@@ -678,43 +783,8 @@ impl CodexDriver {
                                 return;
                             }
                         }
-                        if let Some(envelope) = initial_rate_limits {
-                            let quota_events = {
-                                let mut norm = pub_norm.lock().await;
-                                let acct = norm.account_id.clone();
-                                quota_events_from_codex_stateful(
-                                    &bound_fence,
-                                    acct.as_deref(),
-                                    &envelope,
-                                    Utc::now(),
-                                    &mut norm.bucket_exhausted,
-                                )
-                            };
-                            for ev in quota_events {
-                                if let Err(err) =
-                                    emit_fenced_event(&pub_control_tx, &pub_delta_tx, true, ev)
-                                        .await
-                                {
-                                    let reason = format!("codex control publisher faulted: {err}");
-                                    pub_queue_task.mark_faulted();
-                                    let _ = pub_reader_cancel.send(true);
-                                    pub_writer.close();
-                                    pub_pending.fail_all(&reason).await;
-                                    emit_fault_bounded(
-                                        &pub_control_tx,
-                                        bound_fence,
-                                        reason.clone(),
-                                        true,
-                                    )
-                                    .await;
-                                    let _ = pub_startup_done_tx.send(true);
-                                    let _ = pub_fault_tx.send(Some(reason));
-                                    return;
-                                }
-                            }
-                        }
                         // Explicit startup completion boundary (R9/R10 P1 #2/#3): all staged
-                        // pre-bind frames and initial rate limits are now published into `control_tx`.
+                        // pre-bind frames are now published into `control_tx`.
                         pub_queue_task.finish_startup();
                         let _ = pub_startup_done_tx.send(true);
                     }
@@ -798,9 +868,23 @@ impl CodexDriver {
                             return Ok(());
                         }
                     };
-                    // Resolve RPC responses immediately — NEVER blocked by `control_tx` backpressure!
+                    // Resolve RPC responses immediately, NEVER blocked by `control_tx` backpressure!
                     if let (Some(id), None) = (&frame.id, &frame.method) {
                         let res = match frame.error {
+                            Some(err)
+                                if err.code == 401 || wire::codex_auth_error(err.data.as_ref()) =>
+                            {
+                                Err(DriverError::AuthRequired)
+                            }
+                            Some(err)
+                                if err.code == -32600
+                                    && err.message == "no active turn to steer" =>
+                            {
+                                Err(DriverError::StaleTurn {
+                                    expected: String::new(),
+                                    active: None,
+                                })
+                            }
                             Some(err) => Err(DriverError::Protocol(format!(
                                 "codex rpc error {}",
                                 err.code
@@ -889,7 +973,7 @@ impl CodexDriver {
 
         // 1..4. Run full Codex bootstrap under a single abort helper (`P2.1`) so ANY failure
         // closes the writer, fails pending RPCs, aborts tasks, and kills the child tree cleanly!
-        let bootstrap_res: DriverResult<String> = async {
+        let bootstrap_res: DriverResult<_> = async {
             let init_id = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
             let init_val = call_rpc_with_timeout(
                 &writer,
@@ -933,7 +1017,7 @@ impl CodexDriver {
                 })
                 .await?;
 
-            // 2. Out-of-repo World skill injection — propagate failures (`P1.13`).
+            // 2. Out-of-repo World skill injection, propagate failures (`P1.13`).
             if let Some(skill_dir) = &request.world_skill_dir {
                 let sid = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
                 call_rpc_with_timeout(
@@ -960,7 +1044,12 @@ impl CodexDriver {
                 load_world_prompt_instructions(request.world_skill_dir.as_deref())?;
 
             // 4. Start or resume root thread (`P0.6`), passing fresh MCP config & localized instructions on BOTH paths!
-            let (approval_policy, sandbox, reviewer) = map_approval_mode(request.approval_mode);
+            let mut smart = codex_smart_approval(&verified_cli_version);
+            let mut effective_mode = request.approval_mode;
+            if effective_mode == ApprovalMode::Smart && !smart.available {
+                effective_mode = ApprovalMode::AutoWorkspace;
+            }
+            let (approval_policy, sandbox, reviewer) = map_approval_mode(effective_mode);
             let thread_resp = if let Some(resume) = &request.resume_binding {
                 let rid = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
                 call_rpc_with_timeout(
@@ -973,7 +1062,8 @@ impl CodexDriver {
                         params: Some(ThreadResumeParams {
                             thread_id: resume.harness_session_id.clone(),
                             cwd: Some(request.canonical_cwd.clone()),
-                            model: Some(request.model_slug.clone()),
+                            model: (!request.model_slug.is_empty())
+                                .then(|| request.model_slug.clone()),
                             approval_policy: Some(approval_policy),
                             approvals_reviewer: reviewer.map(String::from),
                             sandbox: Some(sandbox.to_string()),
@@ -997,7 +1087,8 @@ impl CodexDriver {
                         method: "thread/start",
                         params: Some(ThreadStartParams {
                             cwd: Some(request.canonical_cwd.clone()),
-                            model: Some(request.model_slug.clone()),
+                            model: (!request.model_slug.is_empty())
+                                .then(|| request.model_slug.clone()),
                             approval_policy: Some(approval_policy),
                             approvals_reviewer: reviewer.map(String::from),
                             sandbox: Some(sandbox.to_string()),
@@ -1012,6 +1103,38 @@ impl CodexDriver {
                 .await?
             };
 
+            let mut user_mcp_servers = Vec::new();
+            if process_handle.is_some() {
+                let id = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
+                let config = call_rpc_with_timeout(
+                    &writer,
+                    &pending_rpcs,
+                    id.clone(),
+                    &CodexOutboundRequest {
+                        id,
+                        method: "config/read",
+                        params: Some(json!({"cwd": request.canonical_cwd, "includeLayers": true})),
+                    },
+                    RPC_TIMEOUT,
+                    false,
+                    "config/read",
+                )
+                .await;
+                if (request.trust_profile == acr_core::domain::TrustProfile::Untrusted
+                    || process_handle
+                        .as_ref()
+                        .is_some_and(|handle| handle.isolate_project_config))
+                    && !config.as_ref().is_ok_and(verified_untrusted_config)
+                {
+                    return Err(DriverError::HarnessRejected(
+                        acr_core::error::RejectionCode::CodexProjectConfigActive,
+                    ));
+                }
+                if let Ok(config) = config {
+                    user_mcp_servers = codex_user_mcp_servers(&config);
+                }
+            }
+
             let thread_id = thread_resp
                 .get("thread")
                 .and_then(|t| t.get("id"))
@@ -1020,12 +1143,67 @@ impl CodexDriver {
                     DriverError::Protocol("codex thread/start response missing thread.id".into())
                 })?
                 .to_string();
-            Ok(thread_id)
+            if let Some(model) = crate::health::model_field(
+                thread_resp.get("model").or_else(|| {
+                    thread_resp
+                        .get("thread")
+                        .and_then(|thread| thread.get("model"))
+                }),
+                160,
+            ) {
+                normalizer
+                    .lock()
+                    .await
+                    .reported_thread_models
+                    .insert(thread_id.clone(), model);
+            }
+            if effective_mode == ApprovalMode::Smart
+                && thread_resp.get("approvalsReviewer").and_then(Value::as_str)
+                    != Some("auto_review")
+            {
+                smart = acr_core::approval_modes::SmartApproval::default();
+                effective_mode = ApprovalMode::AutoWorkspace;
+            }
+            let downgraded = cfg!(windows)
+                && effective_mode != ApprovalMode::FullControl
+                && thread_resp.pointer("/sandbox/type").and_then(Value::as_str) == Some("readOnly");
+            let skill_request = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
+            let skills = call_rpc_with_timeout(
+                &writer,
+                &pending_rpcs,
+                skill_request.clone(),
+                &CodexOutboundRequest {
+                    id: skill_request,
+                    method: "skills/list",
+                    params: Some(json!({"cwds": [&request.canonical_cwd]})),
+                },
+                Duration::from_millis(700),
+                false,
+                "skills/list",
+            )
+            .await
+            .ok()
+            .map_or_else(Vec::new, |value| codex_skills(&value, &request));
+            Ok((
+                thread_id,
+                skills,
+                user_mcp_servers,
+                smart,
+                effective_mode,
+                downgraded,
+            ))
         }
         .await;
 
-        let thread_id = match bootstrap_res {
-            Ok(tid) => tid,
+        let (
+            thread_id,
+            skills,
+            user_mcp_servers,
+            smart_approval,
+            effective_mode,
+            codex_sandbox_downgraded,
+        ) = match bootstrap_res {
+            Ok(result) => result,
             Err(err) => {
                 let _ = reader_cancel_tx.send(true);
                 publisher_task
@@ -1051,6 +1229,12 @@ impl CodexDriver {
                 if had_process {
                     return Err(DriverError::PostSpawnFailed {
                         reason: err.to_string(),
+                        rejection_code: match err {
+                            DriverError::HarnessRejected(
+                                code @ acr_core::error::RejectionCode::CodexProjectConfigActive,
+                            ) => Some(code),
+                            _ => None,
+                        },
                         termination_proof: proof,
                     });
                 }
@@ -1058,9 +1242,7 @@ impl CodexDriver {
             }
         };
 
-        // Bind authoritative provider identity. Keep `bind_gate.bound = false` while running the
-        // optional `account/rateLimits/read` RPC so RPC responses resolve immediately while any
-        // concurrent notifications remain staged in wire order (R7 P1 #3).
+        // Bind authoritative provider identity before publishing staged notifications.
         let bound_fence = SessionFence {
             harness_session_id: Some(thread_id.clone()),
             ..base_fence
@@ -1068,34 +1250,10 @@ impl CodexDriver {
         *fence_shared.lock().await = bound_fence.clone();
         normalizer.lock().await.root_thread_id = Some(thread_id.clone());
 
-        // 5. Optional zero-token account & rate-limit read BEFORE flipping `bind_gate.bound = true`:
-        // preserves bootstrap RPC wire order AND guarantees `publisher_task` normalizes the initial
-        // rate-limit snapshot strictly AFTER all staged pre-bind frames (with authoritative
-        // `account_id` and `bucket_exhausted` state, R7 P1 #3).
-        let rl_id = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-        let initial_rate_limits = match call_rpc_with_timeout(
-            &writer,
-            &pending_rpcs,
-            rl_id.clone(),
-            &CodexOutboundRequest {
-                id: rl_id,
-                method: "account/rateLimits/read",
-                params: Some(json!({})),
-            },
-            Duration::from_secs(5),
-            false,
-            "account/rateLimits/read",
-        )
-        .await
-        {
-            Ok(rl_val) => serde_json::from_value::<CodexRateLimitsEnvelope>(rl_val).ok(),
-            Err(_) => None,
-        };
-
         // Atomically hold `bind_gate` once: verify no early transport fault or pre-bind overflow,
         // emit the 2 fixed startup events (`SessionBound` + `CommandCatalogDiscovered`) directly
-        // into the empty 128-slot `control_tx`, enqueue `StartupFlush` (staged frames + optional
-        // initial rate limits) into the bounded publisher queue, and THEN flip `g.bound = true`!
+        // into the empty 128-slot `control_tx`, enqueue staged frames into the bounded
+        // publisher queue, and then flip `g.bound = true`.
         let publish_res: DriverResult<()> = {
             let mut g = bind_gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(reason) = g.early_fault.clone() {
@@ -1129,15 +1287,19 @@ impl CodexDriver {
                         origin: EventOrigin::LiveTurn,
                         emitted_at: Utc::now(),
                         event: DriverEvent::CommandCatalogDiscovered {
-                            entries: default_codex_commands(),
+                            entries: default_codex_commands()
+                                .into_iter()
+                                .chain([acr_core::command_registry::native_plan_command(false)])
+                                .chain(skills.iter().map(|(entry, _)| entry.clone()))
+                                .collect(),
                         },
                     })
                     .map_err(|_| DriverError::Closed)?;
 
                 let raw_buffered: Vec<CodexInboundFrame> = std::mem::take(&mut g.frames);
                 g.bytes = 0;
-                if !raw_buffered.is_empty() || initial_rate_limits.is_some() {
-                    pub_queue.push_startup(bound_fence.clone(), raw_buffered, initial_rate_limits);
+                if !raw_buffered.is_empty() {
+                    pub_queue.push_startup(bound_fence.clone(), raw_buffered);
                 } else {
                     let _ = startup_done_tx.send(true);
                 }
@@ -1171,6 +1333,7 @@ impl CodexDriver {
             if had_process {
                 return Err(DriverError::PostSpawnFailed {
                     reason: err.to_string(),
+                    rejection_code: None,
                     termination_proof: proof,
                 });
             }
@@ -1184,9 +1347,14 @@ impl CodexDriver {
         let session = CodexSession {
             fence: bound_fence,
             root_thread_id: thread_id,
+            skills: skills
+                .into_iter()
+                .map(|(entry, path)| (entry.command_id, path))
+                .collect(),
             canonical_cwd: request.canonical_cwd,
             model_slug: Arc::new(Mutex::new(request.model_slug)),
-            approval_mode: Arc::new(Mutex::new(request.approval_mode)),
+            effort: request.effort,
+            approval_mode: Arc::new(Mutex::new(effective_mode)),
             downgraded_from_full_control: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             policy_dispatch_lock: Arc::new(Mutex::new(())),
             pending_ack_gate,
@@ -1213,10 +1381,19 @@ impl CodexDriver {
         Ok((
             Box::new(session),
             DriverEventChannels {
+                launch_details: Some(acr_core::briefing::DriverLaunchDetails {
+                    user_codex_mcp_servers: user_mcp_servers,
+                    smart_approval,
+                    codex_sandbox_downgraded,
+                    ..Default::default()
+                }),
+                world_tools_available: request.mcp_config_path.is_some(),
                 control: control_rx,
-                deltas: delta_rx,
+                deltas: display.deltas,
+                snapshots: display.snapshots,
                 fault: fault_rx,
                 startup_done: startup_done_rx,
+                delta_loss: display.loss,
             },
         ))
     }
@@ -1224,6 +1401,7 @@ impl CodexDriver {
 
 /// Optional OS process ownership held by a live `CodexSession` (`None` in duplex replay tests).
 pub struct CodexProcessHandle {
+    isolate_project_config: bool,
     pub child: SupervisedChild,
     pub tree_guard: ProcessTreeGuard,
     pub stderr_ring: StderrRing,
@@ -1238,9 +1416,76 @@ impl AgentDriver for CodexDriver {
 
     async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
         let resolved = self.resolve_executable()?;
-        let banner = probe_cli_version(&resolved).await?;
-        let observed_schema = qualify_observed_schema_hash(HarnessKind::Codex, &banner);
-        Ok(self.version_policy.evaluate(&banner, &observed_schema))
+        self.probe()
+            .compatibility(&resolved, || async {
+                Ok(self.probe_at(&resolved, false, false, None).await?.2)
+            })
+            .await
+    }
+
+    async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
+        self.probe()
+            .health(self.resolve_executable(), |resolved| async move {
+                Ok(self.probe_at(&resolved, false, false, None).await?.2)
+            })
+            .await
+    }
+
+    async fn read_provider_usage(&self) -> acr_core::history::ProviderUsage {
+        use acr_core::harness_health::HarnessAuth;
+        use acr_core::history::ProviderUsage;
+        let Ok(binary) = self.resolve_executable() else {
+            return ProviderUsage::empty(HarnessKind::Codex, Some("DRIVER_UNAVAILABLE".into()));
+        };
+        match self.probe_at(&binary, false, true, None).await {
+            Ok((_, _, details, _)) => details.provider_usage.unwrap_or_else(|| {
+                ProviderUsage::empty(
+                    HarnessKind::Codex,
+                    Some(
+                        if details.auth == HarnessAuth::SignedOut {
+                            "HARNESS_SIGNED_OUT"
+                        } else {
+                            "PROVIDER_USAGE_UNAVAILABLE"
+                        }
+                        .into(),
+                    ),
+                )
+            }),
+            Err(_) => ProviderUsage::empty(
+                HarnessKind::Codex,
+                Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+            ),
+        }
+    }
+
+    async fn read_native_transcript(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<acr_core::transcript::TurnTranscript> {
+        if !acr_core::transcript::is_native_session_uuid(session_id) {
+            return None;
+        }
+        let binary = self.resolve_executable().ok()?;
+        self.probe_at(&binary, false, false, Some((session_id, turn_id)))
+            .await
+            .ok()?
+            .3
+    }
+
+    fn preview_launch(
+        &self,
+        request: &DriverLaunchRequest,
+    ) -> acr_core::briefing::DriverLaunchDetails {
+        let executable = self
+            .resolve_executable()
+            .ok()
+            .map(|path| path.path.to_string_lossy().into_owned());
+        let args = codex_runtime_args(
+            std::path::Path::new(&request.canonical_cwd),
+            request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
+        );
+        codex_launch_details(request, executable.as_deref(), &args, None)
     }
 
     async fn prepare_launch(
@@ -1248,46 +1493,34 @@ impl AgentDriver for CodexDriver {
         request: DriverLaunchRequest,
     ) -> DriverResult<VerifiedLaunchPlan> {
         let resolved = self.resolve_executable()?;
-        let banner = probe_cli_version(&resolved).await?;
-        let observed_schema = qualify_observed_schema_hash(HarnessKind::Codex, &banner);
-        let compat = self.version_policy.evaluate(&banner, &observed_schema);
-        match compat {
-            SchemaCompatibility::Verified {
-                cli_version,
-                schema_hash,
-            } => {
-                if let Some(resume) = &request.resume_binding {
-                    if resume.canonical_cwd != request.canonical_cwd {
-                        return Err(DriverError::VerificationFailed(format!(
-                            "resume canonical_cwd mismatch: expected `{}`, got `{}`",
-                            resume.canonical_cwd, request.canonical_cwd
-                        )));
-                    }
-                }
-                let policy_revision = derive_launch_policy_revision(&request);
-                Ok(VerifiedLaunchPlan::new_verified(
-                    self.manifest.driver_id.clone(),
-                    resolved.canonical_path.to_string_lossy().into_owned(),
-                    Some(resolved.canonical_path.to_string_lossy().into_owned()),
-                    Some(resolved.sha256),
-                    cli_version,
-                    schema_hash,
-                    self.manifest.capabilities.clone(),
-                    request,
-                    policy_revision,
-                ))
-            }
-            SchemaCompatibility::ReadOnlyDrift {
-                cli_version,
-                reason,
-            } => Err(DriverError::SchemaDrift {
-                cli_version,
-                reason,
-            }),
-            SchemaCompatibility::Refused { reason, .. } => {
-                Err(DriverError::VerificationFailed(reason))
+        let (cli_version, schema_hash) = self
+            .probe()
+            .qualify(&resolved, || async {
+                Ok(self.probe_at(&resolved, false, false, None).await?.2)
+            })
+            .await?;
+        if let Some(resume) = &request.resume_binding {
+            if resume.canonical_cwd != request.canonical_cwd
+                || resume.trust_profile != request.trust_profile
+            {
+                return Err(DriverError::VerificationFailed(format!(
+                    "resume canonical_cwd mismatch: expected `{}`, got `{}`",
+                    resume.canonical_cwd, request.canonical_cwd
+                )));
             }
         }
+        let policy_revision = derive_launch_policy_revision(&request);
+        Ok(VerifiedLaunchPlan::new_verified(
+            self.manifest.driver_id.clone(),
+            resolved.canonical_path.to_string_lossy().into_owned(),
+            Some(resolved.canonical_path.to_string_lossy().into_owned()),
+            Some(resolved.sha256),
+            cli_version,
+            schema_hash,
+            self.manifest.capabilities.clone(),
+            request,
+            policy_revision,
+        ))
     }
 
     async fn spawn_session(
@@ -1296,14 +1529,11 @@ impl AgentDriver for CodexDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let args = vec![
-            "app-server".to_string(),
-            "--stdio".to_string(),
-            "-c".to_string(),
-            "thread_unload_delay_secs=0".to_string(),
-            "-c".to_string(),
-            "shell_environment_policy.exclude=[\"ACR_*\"]".to_string(),
-        ];
+        let args = codex_runtime_args(
+            &cwd,
+            plan.request.trust_profile == acr_core::domain::TrustProfile::UserTrusted
+                && !plan.isolates_project_config(),
+        );
 
         let proc = spawn_supervised_stdio(
             plan.request.connection_id.clone(),
@@ -1314,7 +1544,14 @@ impl AgentDriver for CodexDriver {
             &plan.request.env_allowlist,
         )?;
 
+        let mut launch_details = codex_launch_details(
+            &plan.request,
+            Some(plan.executable_path()),
+            &args,
+            Some(proc.environment_names),
+        );
         let handle = CodexProcessHandle {
+            isolate_project_config: plan.isolates_project_config(),
             child: proc.child,
             tree_guard: proc.tree_guard,
             stderr_ring: proc.stderr_ring,
@@ -1330,6 +1567,15 @@ impl AgentDriver for CodexDriver {
             Some(handle),
         )
         .await
+        .map(|(session, mut channels)| {
+            if let Some(bootstrap) = channels.launch_details.take() {
+                launch_details.user_codex_mcp_servers = bootstrap.user_codex_mcp_servers;
+                launch_details.smart_approval = bootstrap.smart_approval;
+                launch_details.codex_sandbox_downgraded = bootstrap.codex_sandbox_downgraded;
+            }
+            channels.launch_details = Some(launch_details);
+            (session, channels)
+        })
     }
 }
 
@@ -1413,8 +1659,10 @@ struct ProvisionalAckBuffer {
 struct CodexSession {
     fence: SessionFence,
     root_thread_id: String,
+    skills: std::collections::HashMap<String, String>,
     canonical_cwd: String,
     model_slug: Arc<Mutex<String>>,
+    effort: Option<String>,
     approval_mode: Arc<Mutex<ApprovalMode>>,
     /// Set when the thread was downgraded from `FullControl`; refuses `review/start` (which cannot
     /// carry a replacement policy) until a thread rebind occurs (`P0.6`).
@@ -1428,7 +1676,7 @@ struct CodexSession {
     normalizer: Arc<Mutex<CodexNormalizerState>>,
     next_id: Arc<AtomicI64>,
     control_tx: mpsc::Sender<FencedDriverEvent>,
-    delta_tx: mpsc::Sender<FencedDriverEvent>,
+    delta_tx: DriverDeltaSender,
     fault_tx: watch::Sender<Option<String>>,
     _startup_done_tx: watch::Sender<bool>,
     reader_cancel_tx: watch::Sender<bool>,
@@ -1539,14 +1787,89 @@ impl CodexSession {
 
 #[async_trait]
 impl DriverSession for CodexSession {
+    async fn reported_model(&self) -> Option<String> {
+        let state = self.normalizer.lock().await;
+        let turn = state
+            .active_turn_by_thread
+            .get(&self.root_thread_id)
+            .map(String::as_str)
+            .unwrap_or_default();
+        state.turn_model(&self.root_thread_id, turn)
+    }
     fn fence(&self) -> &SessionFence {
         &self.fence
+    }
+
+    fn prompt_steer_options(&self) -> acr_core::runtime::PromptSteerOptions {
+        acr_core::runtime::PromptSteerOptions {
+            supported: true,
+            files: true,
+        }
     }
 
     async fn send_fenced(
         &self,
         expected_fence: &SessionFence,
         request: DriverRequest,
+    ) -> DriverResult<()> {
+        self.send_prompt_fenced(expected_fence, request, &[]).await
+    }
+
+    async fn rewind_conversation(&self, fence: &SessionFence, turn_id: &str) -> DriverResult<()> {
+        if fence != &self.fence {
+            return Err(DriverError::FenceMismatch(
+                "Codex rewind session changed".into(),
+            ));
+        }
+        let _policy = self.policy_dispatch_lock.lock().await;
+        let id = self.next_rpc_id();
+        call_rpc_with_timeout(
+            &self.writer,
+            &self.pending_rpcs,
+            id.clone(),
+            &CodexOutboundRequest {
+                id,
+                method: "thread/revert",
+                params: Some(ThreadRevertParams {
+                    thread_id: self.root_thread_id.clone(),
+                    before_turn_id: turn_id.to_owned(),
+                }),
+            },
+            RPC_TIMEOUT,
+            false,
+            "thread/revert",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn send_prompt_fenced(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+    ) -> DriverResult<()> {
+        self.send_prompt_with_files(expected_fence, request, mentions, &[])
+            .await
+    }
+
+    async fn send_queued_steer_with_files(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
+    ) -> DriverResult<()> {
+        self.send_prompt_with_files(expected_fence, request, mentions, files)
+            .await
+    }
+
+    async fn send_prompt_with_files(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
     ) -> DriverResult<()> {
         if expected_fence != &self.fence {
             return Err(DriverError::FenceMismatch(format!(
@@ -1557,6 +1880,45 @@ impl DriverSession for CodexSession {
         if self.writer.is_draining() && !matches!(request, DriverRequest::Shutdown) {
             return Err(DriverError::Closed);
         }
+
+        let mut plan = false;
+        let mut skill = None;
+        let request = match request {
+            DriverRequest::InvokeMappedRpc {
+                command_id,
+                args,
+                client_request_id,
+            } if command_id == "plan"
+                || acr_core::command_registry::skill_name(&command_id).is_some() =>
+            {
+                plan = command_id == "plan";
+                if plan && args.trim().is_empty() {
+                    return Err(DriverError::Protocol("Plan mode requires a task".into()));
+                }
+                if !plan {
+                    let path = self.skills.get(&command_id).ok_or_else(|| {
+                        DriverError::Unsupported(
+                            "Skill is absent from the current Codex catalog".into(),
+                        )
+                    })?;
+                    let name = acr_core::command_registry::skill_name(&command_id)
+                        .unwrap_or_default()
+                        .to_owned();
+                    skill = Some(CodexUserInput::Skill {
+                        name,
+                        path: path.clone(),
+                    });
+                }
+                DriverRequest::StartTurn {
+                    client_request_id,
+                    prompt_text: args,
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                }
+            }
+            other => other,
+        };
 
         match request {
             DriverRequest::StartTurn {
@@ -1570,10 +1932,8 @@ impl DriverSession for CodexSession {
                     .resolve_authoritative_thread_id(&target_thread, &child_handle)
                     .await?;
                 let composed = compose_literal_prompt(&prompt_text, attributed_context.as_deref());
-                let input = vec![CodexUserInput::Text {
-                    text: composed,
-                    text_elements: Vec::new(),
-                }];
+                let mut input = codex_prompt_input(composed, mentions, files);
+                input.extend(skill);
 
                 // P0.6: Serialize StartTurn with SetApprovalMode so policy downgrade cannot race dispatch!
                 let _policy_guard = self.policy_dispatch_lock.lock().await;
@@ -1582,6 +1942,21 @@ impl DriverSession for CodexSession {
                 // Always send explicit worktree-bounded `sandboxPolicy` on every turn (`P0.6`)!
                 let sandbox_policy = build_turn_sandbox_policy(mode, &self.canonical_cwd);
                 let model = self.model_slug.lock().await.clone();
+                let collaboration_mode = if plan {
+                    let native_model = if model.is_empty() {
+                        self.reported_model().await.ok_or_else(|| {
+                            DriverError::Unsupported(
+                                "Codex did not report a model for collaboration mode".into(),
+                            )
+                        })?
+                    } else {
+                        model.clone()
+                    };
+                    Some(json!({"mode": "plan", "settings": {"model": native_model,
+                        "reasoning_effort": self.effort, "developer_instructions": null}}))
+                } else {
+                    None
+                };
 
                 // Register provisional client request + ack-ordering gate BEFORE writing (`P1.5`, `R13 P1 #4`).
                 self.normalizer
@@ -1610,11 +1985,12 @@ impl DriverSession for CodexSession {
                             input,
                             client_user_message_id: Some(client_request_id.clone()),
                             cwd: Some(self.canonical_cwd.clone()),
-                            model: Some(model),
-                            effort: None,
+                            model: (!model.is_empty()).then_some(model),
+                            effort: self.effort.clone(),
                             approval_policy: Some(approval_policy),
                             approvals_reviewer: reviewer.map(String::from),
                             sandbox_policy: Some(sandbox_policy),
+                            collaboration_mode,
                         }),
                     },
                     RPC_TIMEOUT,
@@ -1647,7 +2023,7 @@ impl DriverSession for CodexSession {
                     .to_string();
                 // Distinguish explicit `startedAt: null` (queued ACK) from missing field (`P1.5`).
                 let queued = matches!(turn.get("startedAt"), Some(Value::Null));
-                {
+                let actual_model = {
                     let mut norm = self.normalizer.lock().await;
                     if let Some(pset) = norm.provisional_requests_by_thread.get_mut(&target_tid) {
                         pset.remove(&client_request_id);
@@ -1697,7 +2073,12 @@ impl DriverSession for CodexSession {
                         norm.active_turn_by_thread
                             .insert(target_tid.clone(), turn_id.clone());
                     }
-                }
+                    let reported = crate::health::model_field(
+                        turn.get("model").or_else(|| resp.get("model")),
+                        160,
+                    );
+                    norm.remember_turn_model(&target_tid, &turn_id, reported)
+                };
                 // P1.5 + R10 P1 #5: Publish `TurnAcknowledged` and flush any early staged
                 // notifications in ONE ordered transition while holding `pending_ack_gate`,
                 // fencing the entire transport on any control send failure!
@@ -1705,21 +2086,34 @@ impl DriverSession for CodexSession {
                 let staged = ag.remove(&target_tid).unwrap_or_default();
                 self.emit_control_or_fence(FencedDriverEvent {
                     fence: self.fence.clone(),
-                    thread_scope: target_thread,
+                    thread_scope: target_thread.clone(),
                     origin: EventOrigin::LiveTurn,
                     emitted_at: Utc::now(),
                     event: DriverEvent::TurnAcknowledged {
                         client_request_id: Some(client_request_id),
-                        turn_id,
+                        turn_id: turn_id.clone(),
                         queued,
                     },
                 })
                 .await?;
-                for ev in staged.control {
-                    self.emit_control_or_fence(ev).await?;
+                if let Some(actual_model) = actual_model {
+                    self.emit_control_or_fence(FencedDriverEvent {
+                        fence: self.fence.clone(),
+                        thread_scope: target_thread,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event: DriverEvent::TurnModelReported {
+                            turn_id,
+                            actual_model,
+                        },
+                    })
+                    .await?;
                 }
                 for ev in staged.deltas {
                     emit_fenced_event(&self.control_tx, &self.delta_tx, false, ev).await?;
+                }
+                for ev in staged.control {
+                    self.emit_control_or_fence(ev).await?;
                 }
                 drop(ag);
             }
@@ -1743,12 +2137,13 @@ impl DriverSession for CodexSession {
                         method: "turn/steer",
                         params: Some(TurnSteerParams {
                             thread_id: target_tid,
-                            expected_turn_id,
+                            expected_turn_id: expected_turn_id.clone(),
                             // P1.15: Apply `compose_literal_prompt` on steer paths too!
-                            input: vec![CodexUserInput::Text {
-                                text: compose_literal_prompt(&input_text, None),
-                                text_elements: Vec::new(),
-                            }],
+                            input: codex_prompt_input(
+                                compose_literal_prompt(&input_text, None),
+                                mentions,
+                                files,
+                            ),
                             client_user_message_id: Some(client_request_id),
                         }),
                     },
@@ -1756,7 +2151,14 @@ impl DriverSession for CodexSession {
                     false,
                     "turn/steer",
                 )
-                .await?;
+                .await
+                .map_err(|err| match err {
+                    DriverError::StaleTurn { active, .. } => DriverError::StaleTurn {
+                        expected: expected_turn_id,
+                        active,
+                    },
+                    other => other,
+                })?;
             }
             DriverRequest::InterruptTurn {
                 correlation_id,
@@ -1893,7 +2295,7 @@ impl DriverSession for CodexSession {
                 "codex:review" | "/review" => {
                     // P0.6: Serialize `review/start` under `policy_dispatch_lock` AND refuse if
                     // this thread was downgraded from `FullControl` (since `review/start` carries
-                    // no replacement approval/sandbox policy — require thread rebind!).
+                    // no replacement approval/sandbox policy, require thread rebind!).
                     let _policy_guard = self.policy_dispatch_lock.lock().await;
                     if self.downgraded_from_full_control.load(Ordering::Acquire) {
                         return Err(DriverError::PolicyViolation(
@@ -1958,17 +2360,17 @@ impl DriverSession for CodexSession {
 
                     let mut ag = self.pending_ack_gate.lock().await;
                     let staged = ag.remove(&self.root_thread_id).unwrap_or_default();
-                    // R10/R11 P1 #4: Require an authoritative native review turn ID — NEVER
+                    // R10/R11 P1 #4: Require an authoritative native review turn ID, NEVER
                     // substitute `client_request_id` or a stale prior root turn ID!
                     let Some(review_turn_id) =
                         extract_codex_rpc_turn_id(&resp, &staged.control, &prior_root_turn_ids)
                     else {
                         drop(ag);
-                        for ev in staged.control {
-                            self.emit_control_or_fence(ev).await?;
-                        }
                         for ev in staged.deltas {
                             emit_fenced_event(&self.control_tx, &self.delta_tx, false, ev).await?;
+                        }
+                        for ev in staged.control {
+                            self.emit_control_or_fence(ev).await?;
                         }
                         return Err(DriverError::Protocol(
                             "codex review/start response missing authoritative native turn id"
@@ -1997,11 +2399,11 @@ impl DriverSession for CodexSession {
                         },
                     })
                     .await?;
-                    for ev in staged.control {
-                        self.emit_control_or_fence(ev).await?;
-                    }
                     for ev in staged.deltas {
                         emit_fenced_event(&self.control_tx, &self.delta_tx, false, ev).await?;
+                    }
+                    for ev in staged.control {
+                        self.emit_control_or_fence(ev).await?;
                     }
                     drop(ag);
                 }
@@ -2093,12 +2495,12 @@ impl DriverSession for CodexSession {
                                     },
                                 })
                                 .await?;
-                                for ev in staged.control {
-                                    self.emit_control_or_fence(ev).await?;
-                                }
                                 for ev in staged.deltas {
                                     emit_fenced_event(&self.control_tx, &self.delta_tx, false, ev)
                                         .await?;
+                                }
+                                for ev in staged.control {
+                                    self.emit_control_or_fence(ev).await?;
                                 }
                                 drop(ag);
                                 break;
@@ -2157,7 +2559,52 @@ impl DriverSession for CodexSession {
                     .await?;
                 }
                 "codex:revert" | "/revert" => {
-                    let num_turns = args.trim().parse::<u32>().unwrap_or(1).max(1);
+                    let count = args.trim().parse::<usize>().unwrap_or(1).clamp(1, 200);
+                    let mut remaining = count;
+                    let mut cursor = None;
+                    let before_turn_id = loop {
+                        let id = self.next_rpc_id();
+                        let page = call_rpc_with_timeout(
+                            &self.writer,
+                            &self.pending_rpcs,
+                            id.clone(),
+                            &CodexOutboundRequest {
+                                id,
+                                method: "thread/turns/list",
+                                params: Some(json!({
+                                    "threadId": self.root_thread_id,
+                                    "sortDirection": "desc",
+                                    "limit": remaining.min(50),
+                                    "cursor": cursor,
+                                })),
+                            },
+                            RPC_TIMEOUT,
+                            false,
+                            "thread/turns/list",
+                        )
+                        .await?;
+                        let turns =
+                            page.get("data").and_then(Value::as_array).ok_or_else(|| {
+                                DriverError::Protocol("Codex returned an invalid turn page".into())
+                            })?;
+                        if let Some(turn) = turns.get(remaining - 1) {
+                            break turn
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DriverError::Protocol("Codex turn is missing its ID".into())
+                                })?
+                                .to_owned();
+                        }
+                        remaining -= turns.len();
+                        let next = page.get("nextCursor").and_then(Value::as_str);
+                        if turns.is_empty() || next.is_none() || next == cursor.as_deref() {
+                            return Err(DriverError::Protocol(format!(
+                                "Codex thread contains fewer than {count} turns"
+                            )));
+                        }
+                        cursor = next.map(str::to_owned);
+                    };
                     let id = self.next_rpc_id();
                     call_rpc_with_timeout(
                         &self.writer,
@@ -2168,7 +2615,7 @@ impl DriverSession for CodexSession {
                             method: "thread/revert",
                             params: Some(ThreadRevertParams {
                                 thread_id: self.root_thread_id.clone(),
-                                num_turns,
+                                before_turn_id,
                             }),
                         },
                         RPC_TIMEOUT,
@@ -2189,7 +2636,11 @@ impl DriverSession for CodexSession {
                         )));
                     }
                     *self.model_slug.lock().await = next_model.to_string();
-                    self.normalizer.lock().await.model_slug = next_model.to_string();
+                    let mut norm = self.normalizer.lock().await;
+                    if norm.model_slug != next_model {
+                        norm.reported_thread_models.clear();
+                        norm.model_slug = next_model.to_string();
+                    }
                 }
                 "codex:stop" | "/stop" => {
                     let active = self
@@ -2230,6 +2681,7 @@ impl DriverSession for CodexSession {
                 native_request_id,
                 choice_id,
                 choice,
+                ..
             } => {
                 // Claim live pending record with RAII drop guard + writer-boundary revocation check (`P0.4`).
                 let (result_val, revoked_flag, deadline_at) = {
@@ -2552,20 +3004,6 @@ impl DriverSession for CodexSession {
         Ok(())
     }
 
-    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-        self.writer.enter_draining();
-        let closed_ok = self.unsubscribe_root_and_wait().await;
-        // P1.7: Verify writer-tree death before certifying same-session PTY resumability!
-        let proof = self.kill_process_tree().await?;
-        Ok(SessionReleaseReceipt {
-            connection_id: self.fence.connection_id.clone(),
-            harness_session_id: Some(self.root_thread_id.clone()),
-            fence: Some(self.fence.clone()),
-            same_session_resumable: closed_ok && proof.verified_dead,
-            released_at: Utc::now(),
-        })
-    }
-
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
         let _ = self.reader_cancel_tx.send(true);
         self.writer.close();
@@ -2824,44 +3262,65 @@ pub fn load_world_prompt_instructions(
     }
 }
 
-pub fn load_acr_world_codex_config(
+/// Reads the daemon's own MCP config. It may name `acr_world` only, and its command must be a
+/// verified native binary.
+pub(crate) fn load_verified_world_entry(
     mcp_config_path: Option<&str>,
-) -> DriverResult<Option<HashMap<String, Value>>> {
+) -> DriverResult<Option<serde_json::Map<String, Value>>> {
     let Some(path) = mcp_config_path else {
         return Ok(None);
     };
     let raw = acr_core::artifact_fs::read_no_follow_bounded(Path::new(path), 256 * 1024).map_err(
-        |err| DriverError::VerificationFailed(format!("failed reading Codex MCP config: {err}")),
+        |err| DriverError::VerificationFailed(format!("failed reading world MCP config: {err}")),
     )?;
     let text = String::from_utf8(raw).map_err(|err| {
-        DriverError::VerificationFailed(format!("Codex MCP config is not valid UTF-8: {err}"))
+        DriverError::VerificationFailed(format!("world MCP config is not valid UTF-8: {err}"))
     })?;
     let doc: Value = serde_json::from_str(&text).map_err(|err| {
-        DriverError::VerificationFailed(format!("malformed Codex MCP config JSON: {err}"))
+        DriverError::VerificationFailed(format!("malformed world MCP config JSON: {err}"))
     })?;
     let Some(servers) = doc.get("mcpServers").and_then(Value::as_object) else {
         return Err(DriverError::VerificationFailed(
-            "Codex MCP config missing `mcpServers` object".into(),
+            "world MCP config missing `mcpServers` object".into(),
         ));
     };
     for name in servers.keys() {
         if name != "acr_world" {
             return Err(DriverError::VerificationFailed(format!(
-                "undeclared MCP server `{name}` in Codex MCP config (only `acr_world` is permitted)"
+                "undeclared MCP server `{name}` in world MCP config (only `acr_world` is permitted)"
             )));
         }
     }
-    let Some(world_entry) = servers.get("acr_world").cloned() else {
+    let Some(entry) = servers.get("acr_world") else {
         return Ok(None);
     };
-    let cmd = world_entry
+    let entry = entry.as_object().cloned().ok_or_else(|| {
+        DriverError::VerificationFailed("`acr_world` MCP entry is not an object".into())
+    })?;
+    let cmd = entry
         .get("command")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
-            DriverError::VerificationFailed("Codex `acr_world` MCP entry missing `command`".into())
+            DriverError::VerificationFailed("`acr_world` MCP entry missing `command`".into())
         })?;
     crate::discovery::validate_verified_native_binary(Path::new(cmd))?;
+    Ok(Some(entry))
+}
+
+pub fn load_acr_world_codex_config(
+    mcp_config_path: Option<&str>,
+) -> DriverResult<Option<HashMap<String, Value>>> {
+    let Some(mut world_entry) = load_verified_world_entry(mcp_config_path)? else {
+        return Ok(None);
+    };
+    // Set permission only on the exact application tool allowlist.
+    world_entry.remove("default_tools_approval_mode");
+    let tools: serde_json::Map<String, Value> = acr_core::ids::PREAPPROVED_WORLD_TOOL_NAMES
+        .iter()
+        .map(|tool| ((*tool).to_owned(), json!({ "approval_mode": "approve" })))
+        .collect();
+    world_entry.insert("tools".to_owned(), Value::Object(tools));
     let mut cfg = HashMap::new();
     cfg.insert(
         "mcp_servers".to_string(),
@@ -2984,10 +3443,12 @@ pub fn default_codex_commands() -> Vec<CommandEntry> {
             command_id: "codex:revert".to_string(),
             display_name: "/revert".to_string(),
             native_spelling: "/revert".to_string(),
-            description: Some("Revert recent Codex turns via thread/revert".to_string()),
+            description: Some(
+                "Removes the last turns from the conversation; files stay as they are".to_string(),
+            ),
             source: CommandSource::Codex,
             exec_class: CommandExecClass::MappedRpc,
-            availability: CommandAvailability::Available,
+            availability: CommandAvailability::DesktopOnly,
             arg_hint: Some("[num_turns]".to_string()),
             arg_schema: CommandArgSchema::Freeform {
                 hint: "Number of turns to revert (default 1)".to_string(),
@@ -3027,4 +3488,815 @@ pub fn default_codex_commands() -> Vec<CommandEntry> {
             scheduling_policy: CommandSchedulingPolicy::ImmediateControl,
         },
     ]
+}
+
+async fn read_probe_rpc(
+    writer: &NdjsonWriterHandle,
+    pending: &PendingRpcTable<CodexRequestId>,
+    id: i64,
+    method: &'static str,
+    params: Value,
+) -> Option<Value> {
+    let timeout = std::time::Duration::from_secs(if method == "thread/read" { 10 } else { 2 });
+    call_rpc_with_timeout(
+        writer,
+        pending,
+        CodexRequestId::Int(id),
+        &CodexOutboundRequest {
+            id: CodexRequestId::Int(id),
+            method,
+            params: Some(params),
+        },
+        timeout,
+        false,
+        method,
+    )
+    .await
+    .ok()
+}
+
+async fn read_codex_models(
+    writer: &NdjsonWriterHandle,
+    pending: &PendingRpcTable<CodexRequestId>,
+) -> Option<Value> {
+    let mut cursor = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for page_id in 100..300 {
+        let page = read_probe_rpc(
+            writer,
+            pending,
+            page_id,
+            "model/list",
+            json!({
+                "limit": (200 - models.len()).min(64),
+                "includeHidden": false,
+                "cursor": cursor,
+            }),
+        )
+        .await?;
+        models.extend(
+            page.get("data")?
+                .as_array()?
+                .iter()
+                .take(200 - models.len())
+                .cloned(),
+        );
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if models.len() == 200
+            || !cursor
+                .as_ref()
+                .is_some_and(|next| seen.insert(next.clone()))
+        {
+            break;
+        }
+    }
+    Some(json!({ "data": models }))
+}
+
+fn codex_probe_details(
+    account: Option<&Value>,
+    limits: &CodexRateLimitsEnvelope,
+    models: Option<&Value>,
+) -> crate::health::ProbeDetails {
+    use crate::health::{model_field, model_option, plan_label};
+    use acr_core::harness_health::{HarnessAuth, HarnessQuotaWindow};
+
+    let auth = match account.and_then(|response| response.get("account")) {
+        Some(Value::Null)
+            if account
+                .and_then(|response| response.get("requiresOpenaiAuth"))
+                .and_then(Value::as_bool)
+                != Some(false) =>
+        {
+            HarnessAuth::SignedOut
+        }
+        Some(Value::Object(_)) => HarnessAuth::SignedIn,
+        _ => HarnessAuth::Unknown,
+    };
+    let account_label = account
+        .and_then(|response| response.pointer("/account/planType"))
+        .and_then(Value::as_str)
+        .and_then(|plan| plan_label("ChatGPT", plan));
+    let primary = limits
+        .rate_limits
+        .as_ref()
+        .or_else(|| limits.rate_limits_by_limit_id.get("codex"));
+    let primary_id = primary
+        .and_then(|rates| rates.limit_id.as_deref())
+        .unwrap_or("codex");
+    let mut keyed: Vec<_> = limits
+        .rate_limits_by_limit_id
+        .iter()
+        .filter(|(id, _)| id.as_str() != primary_id && crate::provider_usage::safe_name(id))
+        .collect();
+    keyed.sort_unstable_by_key(|(id, _)| *id);
+    let quota = primary
+        .into_iter()
+        .map(|rates| (None, rates))
+        .chain(
+            keyed
+                .into_iter()
+                .map(|(id, rates)| (Some(id.as_str()), rates)),
+        )
+        .flat_map(|(id, rates)| {
+            let mut gate = rates.quota_gate(
+                if id.is_none() {
+                    limits.ordinary_usage_allowed
+                } else {
+                    None
+                },
+                id,
+            );
+            gate.using_overage |=
+                primary.is_some_and(|rates| rates.quota_gate(None, None).using_overage);
+            [
+                ("primary", rates.primary.as_ref()),
+                ("secondary", rates.secondary.as_ref()),
+            ]
+            .into_iter()
+            .filter_map(move |(slot, window)| {
+                let window = window?;
+                Some(HarnessQuotaWindow {
+                    gate: gate.clone(),
+                    label: id.map_or_else(|| slot.into(), |id| format!("{id}:{slot}")),
+                    used_percent: crate::health::used_percent(window.used_percent),
+                    window_minutes: window.window_duration_mins,
+                    resets_at: window
+                        .resets_at
+                        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0)),
+                })
+            })
+        })
+        .take(16)
+        .collect();
+    let models = models
+        .and_then(|response| response.get("data"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(200)
+        .filter_map(|model| {
+            let efforts = model
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(16)
+                .filter_map(|effort| model_field(effort.get("reasoningEffort"), 80))
+                .collect();
+            model_option(
+                model,
+                "model",
+                "displayName",
+                model.get("isDefault").and_then(Value::as_bool) == Some(true),
+                efforts,
+            )
+        })
+        .collect();
+    crate::health::ProbeDetails {
+        auth,
+        account_label,
+        quota,
+        models,
+        provider_usage: None,
+        ..Default::default()
+    }
+}
+
+fn codex_usage_windows(
+    quota: &CodexRateLimitsEnvelope,
+) -> Vec<acr_core::history::ProviderUsageWindow> {
+    let fence = SessionFence {
+        connection_id: String::new(),
+        daemon_epoch: 0,
+        conn_gen: 0,
+        seat_id: String::new(),
+        harness_session_id: None,
+    };
+    let mut windows: Vec<_> =
+        wire::quota_events_from_codex(&fence, Some("local"), quota, Utc::now())
+            .into_iter()
+            .filter_map(|event| {
+                let DriverEvent::AccountQuotaUpdated { quota } = event.event else {
+                    return None;
+                };
+                if !crate::provider_usage::safe_name(&quota.limit_bucket) {
+                    return None;
+                }
+                let window_minutes = match quota.limit_bucket.rsplit(':').next() {
+                    Some("five_hour") => Some(300),
+                    Some("seven_day") => Some(10080),
+                    Some(value) => value
+                        .strip_suffix('m')
+                        .and_then(|minutes| minutes.parse().ok()),
+                    None => None,
+                };
+                Some(acr_core::history::ProviderUsageWindow {
+                    bucket: quota.limit_bucket,
+                    utilization: quota.utilization,
+                    resets_at: quota.resets_at,
+                    window_minutes,
+                    confidence: quota.confidence,
+                })
+            })
+            .collect();
+    windows.sort_by(|a, b| a.bucket.cmp(&b.bucket));
+    windows.truncate(64);
+    windows
+}
+
+fn codex_launch_details(
+    request: &DriverLaunchRequest,
+    executable: Option<&str>,
+    args: &[String],
+    environment: Option<Vec<String>>,
+) -> acr_core::briefing::DriverLaunchDetails {
+    let (policy, sandbox, reviewer) = map_approval_mode(request.approval_mode);
+    let mut settings = BTreeMap::new();
+    if let Ok(Value::String(policy)) = serde_json::to_value(policy) {
+        settings.insert("approvalPolicy".into(), policy);
+    }
+    if let Some(reviewer) = reviewer {
+        settings.insert("approvalsReviewer".into(), reviewer.into());
+    }
+    settings.insert(
+        "sandboxPolicy.type".into(),
+        if request.approval_mode == ApprovalMode::FullControl {
+            "dangerFullAccess".into()
+        } else {
+            "workspaceWrite".into()
+        },
+    );
+    crate::launch_inspection::build_details(
+        executable,
+        args,
+        environment,
+        request,
+        settings,
+        Some(sandbox),
+    )
+}
+
+fn codex_windows_readiness(response: Option<&Value>) -> acr_core::approval_modes::WindowsSandbox {
+    use acr_core::approval_modes::WindowsSandbox;
+    match response
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+    {
+        Some("ready") => WindowsSandbox::Ready,
+        Some("notConfigured" | "updateRequired") => WindowsSandbox::Missing,
+        _ => WindowsSandbox::Unknown,
+    }
+}
+
+fn codex_smart_approval(user_agent: &str) -> acr_core::approval_modes::SmartApproval {
+    use acr_core::approval_modes::{SmartApproval, SmartUnavailableReason};
+    let version = user_agent
+        .split(|ch: char| ch.is_whitespace() || ch == '/')
+        .find_map(|part| {
+            let mut bits = part.split('.');
+            Some((
+                bits.next()?.parse::<u32>().ok()?,
+                bits.next()?.parse::<u32>().ok()?,
+            ))
+        });
+    if version.is_some_and(|v| v >= (0, 167)) {
+        SmartApproval::AVAILABLE
+    } else {
+        SmartApproval::unavailable(SmartUnavailableReason::CliVersion)
+    }
+}
+
+fn codex_user_mcp_servers(response: &Value) -> Vec<String> {
+    let Some(servers) = response
+        .pointer("/config/mcp_servers")
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let Some(origins) = response.get("origins").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter(|(name, settings)| {
+            let prefix = format!("mcp_servers.{name}.");
+            settings.get("enabled").and_then(Value::as_bool) != Some(false)
+                && origins.iter().any(|(key, origin)| {
+                    key.starts_with(&prefix)
+                        && origin.pointer("/name/type").and_then(Value::as_str) == Some("user")
+                })
+        })
+        .filter_map(|(name, _)| crate::health::model_field(Some(&Value::String(name.clone())), 160))
+        .take(256)
+        .collect()
+}
+
+fn verified_untrusted_config(response: &Value) -> bool {
+    let Some(layers) = response.get("layers").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(origins) = response.get("origins").and_then(Value::as_object) else {
+        return false;
+    };
+    let source =
+        |value: &Value| value.pointer("/name/type").and_then(Value::as_str) == Some("project");
+    layers.iter().all(|layer| {
+        layer
+            .pointer("/name/type")
+            .and_then(Value::as_str)
+            .is_some()
+            && (!source(layer)
+                || layer
+                    .get("disabledReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reason| !reason.is_empty()))
+    }) && origins.values().all(|origin| !source(origin))
+}
+
+fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
+    let mut args = vec![
+        "app-server".into(),
+        "--stdio".into(),
+        "-c".into(),
+        "thread_unload_delay_secs=0".into(),
+        "-c".into(),
+        "shell_environment_policy.exclude=[\"ACR_*\"]".into(),
+    ];
+    if !trusted {
+        args.extend([
+            "-c".into(),
+            "features.hooks=false".into(),
+            "-c".into(),
+            "features.plugins=false".into(),
+        ]);
+    }
+    let selected = if trusted { "trusted" } else { "untrusted" };
+    let projects = cwd
+        .ancestors()
+        .take(if trusted { 1 } else { usize::MAX })
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|path| {
+            let name = path.to_string_lossy();
+            let key = if let Some(remainder) = name.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{remainder}")
+            } else {
+                name.strip_prefix(r"\\?\").unwrap_or(&name).to_owned()
+            };
+            format!("{}={{trust_level=\"{selected}\"}}", toml_basic_string(&key))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    args.extend(["-c".into(), format!("projects={{{projects}}}")]);
+    args
+}
+
+fn toml_basic_string(value: &str) -> String {
+    use std::fmt::Write;
+    let mut escaped = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            ch if ch.is_control() => {
+                let _ = write!(escaped, "\\u{:04x}", ch as u32);
+            }
+            ch => escaped.push(ch),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+#[cfg(test)]
+mod probe_regressions {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[test]
+    fn codex_scoped_quota_and_windows_readiness_use_vendor_status() {
+        use acr_core::approval_modes::WindowsSandbox;
+        let health = |has_credits| {
+            let envelope = serde_json::from_value(json!({
+                "rateLimits": {"limitId":"codex", "primary":{"usedPercent":100}, "credits":{"hasCredits":has_credits}},
+                "rateLimitsByLimitId":{
+                    "codex_spark":{"limitId":"codex_spark","normalModelSlug":"gpt-codex-spark",
+                        "rateLimitReachedType":"rate_limit_reached","primary":{"usedPercent":100}}
+                }
+            })).unwrap();
+            codex_probe_details(
+                Some(&json!({"account":{"planType":"pro"}})),
+                &envelope,
+                None,
+            )
+        };
+        let idle = health(false);
+        assert!(!idle.quota[0].gate.blocked());
+        assert!(idle.quota[1].gate.blocked());
+        assert!(idle.quota[1].gate.applies_to(Some("gpt-codex-spark")));
+        assert!(!idle.quota[1].gate.applies_to(Some("gpt-codex")));
+        assert!(!health(true).quota[1].gate.blocked());
+        assert_eq!(
+            codex_windows_readiness(Some(&json!({"status":"ready"}))),
+            WindowsSandbox::Ready
+        );
+        assert_eq!(
+            codex_windows_readiness(Some(&json!({"status":"notConfigured"}))),
+            WindowsSandbox::Missing
+        );
+        assert_eq!(codex_windows_readiness(None), WindowsSandbox::Unknown);
+    }
+
+    #[test]
+    fn codex_config_verification_distinguishes_disabled_projects_and_user_servers() {
+        let mut config = json!({
+            "config": {"mcp_servers": {"personal": {"enabled": true}}},
+            "layers": [{"name": {"type": "project"}, "disabledReason": "untrusted"}],
+            "origins": {"mcp_servers.personal.command": {"name": {"type": "user"}}}
+        });
+        assert!(verified_untrusted_config(&config));
+        assert_eq!(codex_user_mcp_servers(&config), ["personal"]);
+        config["origins"]["mcp_servers.project.command"] = json!({"name": {"type": "project"}});
+        assert!(!verified_untrusted_config(&config));
+        config["origins"] = json!({});
+        config["layers"][0]["disabledReason"] = Value::Null;
+        assert!(!verified_untrusted_config(&config));
+        assert!(!verified_untrusted_config(&json!({"config": {}})));
+    }
+
+    #[test]
+    fn codex_project_override_is_one_inline_table_with_escaped_keys() {
+        let cwd = std::path::Path::new(if cfg!(windows) {
+            r"C:\temp\项目"
+        } else {
+            "/tmp/项目"
+        });
+        let extract = |trusted| {
+            let args = codex_runtime_args(cwd, trusted);
+            let overrides = args
+                .iter()
+                .filter(|arg| arg.starts_with("projects="))
+                .collect::<Vec<_>>();
+            assert_eq!(overrides.len(), 1);
+            assert!(!args.iter().any(|arg| arg == "mcp_servers={}"));
+            overrides[0].clone()
+        };
+        let trusted = extract(true);
+        let untrusted = extract(false);
+        assert_eq!(trusted.matches("trust_level").count(), 1);
+        assert_eq!(untrusted.matches("trust_level").count(), 3);
+        assert!(trusted.contains("项目"));
+        assert_eq!(toml_basic_string("a\"\n中"), "\"a\\\"\\u000a中\"");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "offline native Codex probe, requires an installed binary"]
+    async fn installed_codex_respects_folder_trust_without_a_turn() {
+        use tokio::io::AsyncWriteExt;
+        let Some(binary_dir) = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("OpenAI/Codex/bin"))
+        else {
+            return;
+        };
+        let Some(binary) = std::fs::read_dir(binary_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path().join("codex.exe"))
+            .find(|path| path.is_file())
+        else {
+            return;
+        };
+        let temp = std::env::temp_dir().join(format!("acr-codex-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&temp).unwrap();
+        for trusted in [false, true] {
+            let cwd = temp.join(format!("project-{trusted}"));
+            let home = temp.join(format!("home-{trusted}"));
+            std::fs::create_dir_all(cwd.join(".codex")).unwrap();
+            std::fs::create_dir_all(cwd.join(".git")).unwrap();
+            std::fs::create_dir(&home).unwrap();
+            let hook_marker = home.join("project-hook-ran");
+            std::fs::write(cwd.join(".codex/hooks.json"), json!({"hooks": {"SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": format!("cmd.exe /c echo ran > \"{}\"", hook_marker.display())}]}]}}).to_string()).unwrap();
+            std::fs::write(cwd.join(".codex/config.toml"),
+                "model = \"acr-be9a-offline\"\n[mcp_servers.acr_be9a_project]\ncommand = \"acr-be9a-nonexistent\"\n").unwrap();
+            let mut command = tokio::process::Command::new(&binary);
+            command
+                .args(codex_runtime_args(&cwd, trusted))
+                .current_dir(&cwd)
+                .env_clear()
+                .kill_on_drop(true);
+            for name in ["SystemRoot", "PATH", "WINDIR", "COMSPEC"] {
+                if let Some(value) = std::env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+            for name in [
+                "CODEX_HOME",
+                "HOME",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+                "TEMP",
+                "TMP",
+            ] {
+                command.env(name, &home);
+            }
+            let mut child = command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            async fn rpc(
+                stdin: &mut tokio::process::ChildStdin,
+                lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+                id: i64,
+                method: &str,
+                params: Value,
+            ) -> Value {
+                stdin
+                    .write_all(
+                        format!(
+                            "{}\n",
+                            json!({"id": id, "method": method, "params": params})
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let frame: Value =
+                            serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+                                .unwrap();
+                        if frame["id"] == id {
+                            assert!(frame.get("error").is_none(), "{method} rejected");
+                            return frame["result"].clone();
+                        }
+                    }
+                })
+                .await
+                .unwrap()
+            }
+            rpc(&mut stdin, &mut lines, 1, "initialize", json!({"clientInfo": {"name": "acr-offline-test", "version": "0"}, "capabilities": {"experimentalApi": true}})).await;
+            stdin
+                .write_all(b"{\"method\":\"initialized\"}\n")
+                .await
+                .unwrap();
+            let thread = rpc(&mut stdin, &mut lines, 2, "thread/start", json!({"cwd": cwd, "sandbox": "workspace-write", "approvalPolicy": "on-request", "ephemeral": true})).await;
+            let config = rpc(
+                &mut stdin,
+                &mut lines,
+                3,
+                "config/read",
+                json!({"cwd": cwd, "includeLayers": true}),
+            )
+            .await;
+            assert_eq!(thread["model"] == "acr-be9a-offline", trusted);
+            assert_eq!(
+                config
+                    .pointer("/config/mcp_servers/acr_be9a_project")
+                    .is_some(),
+                trusted
+            );
+            assert_eq!(verified_untrusted_config(&config), !trusted);
+            if !trusted {
+                let features = rpc(
+                    &mut stdin,
+                    &mut lines,
+                    4,
+                    "experimentalFeature/list",
+                    json!({"limit": 100}),
+                )
+                .await;
+                assert!(features["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|feature| feature["name"] == "hooks" && feature["enabled"] == false));
+                assert!(!hook_marker.exists());
+            }
+            assert!(!home.join("config.toml").exists());
+            drop(stdin);
+            drop(lines);
+            if tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .is_err()
+            {
+                child.kill().await.unwrap();
+            }
+        }
+        for attempt in 0..25 {
+            match std::fs::remove_dir_all(&temp) {
+                Ok(()) => break,
+                Err(error) if error.raw_os_error() == Some(32) && attempt < 24 => {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                Err(error) => panic!("could not remove offline probe workspace: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_primary_quota_windows_only_emit_different_values() {
+        let mut envelope = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 30, "windowDurationMins": 300, "resetsAt": 100},
+                "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 200}
+            },
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": 30, "windowDurationMins": 300, "resetsAt": 100},
+                    "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": 200}
+                }
+            }
+        });
+        let buckets = |value: Value| {
+            codex_usage_windows(&serde_json::from_value(value).unwrap())
+                .into_iter()
+                .map(|row| row.bucket)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            buckets(envelope.clone()),
+            ["codex:five_hour", "codex:seven_day"]
+        );
+        envelope["rateLimitsByLimitId"]["codex"]["secondary"]["usedPercent"] = json!(41);
+        assert_eq!(
+            buckets(envelope),
+            [
+                "by_id:codex:seven_day",
+                "codex:five_hour",
+                "codex:seven_day"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn transcript_rpc_accepts_a_reply_after_the_short_probe_deadline() {
+        let (out, input) = tokio::io::duplex(4096);
+        let (writer, task) = NdjsonWriterHandle::spawn(out);
+        let pending = PendingRpcTable::<CodexRequestId>::default();
+        let serve = async {
+            let mut lines = BufReader::new(input).lines();
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["method"], "thread/read");
+            assert_eq!(request["params"]["includeTurns"], true);
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            pending
+                .resolve(
+                    &CodexRequestId::Int(2),
+                    Ok(json!({
+                        "thread": { "id": "session", "turns": [{"id": "turn", "items": []}] }
+                    })),
+                )
+                .await;
+        };
+        let (reply, ()) = tokio::join!(
+            read_probe_rpc(
+                &writer,
+                &pending,
+                2,
+                "thread/read",
+                json!({"threadId":"session","includeTurns":true})
+            ),
+            serve,
+        );
+        task.abort();
+        assert!(reply
+            .and_then(|reply| transcript::parse(&reply, "session", "turn"))
+            .is_some());
+    }
+}
+
+fn codex_prompt_input(
+    mut text: String,
+    mentions: &[acr_core::policy::FileMention],
+    files: &[crate::PromptFile],
+) -> Vec<CodexUserInput> {
+    let mut native = Vec::new();
+    for file in files {
+        if file.handed_over == acr_core::attachments::HandedOver::Native
+            && file.file.kind == acr_core::policy::AttachmentKind::Image
+        {
+            native.push(CodexUserInput::LocalImage {
+                path: file.path.to_string_lossy().into_owned(),
+            });
+        } else {
+            crate::trait_def::append_attachment_path(&mut text, file);
+        }
+    }
+    crate::trait_def::append_file_mentions(&mut text, mentions);
+    let mut input = vec![CodexUserInput::Text {
+        text,
+        text_elements: Vec::new(),
+    }];
+    input.extend(native);
+    input
+}
+
+#[cfg(test)]
+mod attachment_frame_tests {
+    use super::*;
+    use crate::trait_def::attachment_fixture::file_at;
+    use acr_core::attachments::HandedOver;
+    use serde_json::json;
+
+    #[test]
+    fn codex_uses_local_image_and_plain_fallback_lines() {
+        let policy = build_turn_sandbox_policy(ApprovalMode::Manual, "/project");
+        assert_eq!(
+            policy,
+            json!({"type":"workspaceWrite","writableRoots":["/project"],"networkAccess":false})
+        );
+        let files = [
+            file_at(
+                "/run/picture.gif".into(),
+                "picture.gif",
+                b"GIF89a",
+                HandedOver::Native,
+            ),
+            file_at(
+                "/run/notes.txt".into(),
+                "notes.txt",
+                b"notes",
+                HandedOver::Path,
+            ),
+        ];
+        let input =
+            serde_json::to_value(codex_prompt_input("Read these".into(), &[], &files)).unwrap();
+        assert_eq!(
+            input,
+            json!([
+                {"type":"text","text":"Read these\nAttachment: notes.txt, text/plain, /run/notes.txt"},
+                {"type":"localImage","path":"/run/picture.gif"}
+            ])
+        );
+    }
+}
+
+fn codex_skills(response: &Value, request: &DriverLaunchRequest) -> Vec<(CommandEntry, String)> {
+    use acr_core::command_registry::skill_command;
+    let cwd = std::path::Path::new(&request.canonical_cwd);
+    let Some(group) = response["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| {
+            row["cwd"].as_str().is_some_and(|value| {
+                acr_core::artifact_fs::normalize_windows_verbatim_prefix(std::path::Path::new(
+                    value,
+                ))
+                .ok()
+                    == acr_core::artifact_fs::normalize_windows_verbatim_prefix(cwd).ok()
+            })
+        })
+    else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    group["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(500)
+        .filter_map(|row| {
+            let name = row["name"].as_str()?;
+            let path = row["path"].as_str()?;
+            let scope = row["scope"].as_str()?;
+            if row["enabled"].as_bool() != Some(true)
+                || row["userInvocable"].as_bool() == Some(false)
+                || row["user-invocable"].as_bool() == Some(false)
+                || path.len() > 4096
+                || !std::path::Path::new(path).is_absolute()
+                || path.chars().any(char::is_control)
+                || (request.trust_profile != acr_core::domain::TrustProfile::UserTrusted
+                    && (!matches!(scope, "user" | "system" | "admin")
+                        || std::path::Path::new(path).starts_with(cwd)))
+            {
+                return None;
+            }
+            let skill = skill_command(
+                name,
+                row["description"].as_str(),
+                row["argumentHint"].as_str(),
+                row["pluginId"].as_str().is_some(),
+                false,
+            )?;
+            seen.insert(skill.command_id.clone())
+                .then(|| (skill, path.to_owned()))
+        })
+        .collect()
 }

@@ -2,9 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::ids::{
-    ArtifactId, DeliveryId, GrantId, PolicyRevision, ProjectId, RootCausalId, SeatId, TaskId,
-};
+use crate::ids::{ArtifactId, DeliveryId, PolicyRevision, ProjectId, RootCausalId, SeatId, TaskId};
 
 /// Channel separation preventing native-to-guild feedback loops (§3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,6 +31,14 @@ pub struct WhiteboardPost {
     pub mention_seat_ids: Vec<SeatId>,
     pub root_causal_id: Option<RootCausalId>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhiteboardPostResult {
+    #[serde(flatten)]
+    pub post: WhiteboardPost,
+    pub undelivered: Vec<SeatId>,
 }
 
 /// Bounded `[Guild]` delta page returned by `board_read()` with durable cursor advancement (P1-8).
@@ -96,7 +102,7 @@ pub enum ArtifactProvenance {
 }
 
 /// Public immutable SHA-256 content-addressed artifact metadata (`whiteboard_artifacts`, P1-9).
-/// Deliberately omits internal host `blob_path` — clients fetch bytes via authorized `artifactId`.
+/// Deliberately omits internal host `blob_path` - clients fetch bytes via authorized `artifactId`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhiteboardArtifact {
@@ -150,20 +156,5 @@ pub struct OutboxDelivery {
     pub policy_revision: PolicyRevision,
     pub status: OutboxDeliveryStatus,
     pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-}
-
-/// One-shot scoped grant authorizing a single cross-project interaction (§6.5, P1-8).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CrossProjectGrant {
-    pub grant_id: GrantId,
-    pub from_seat_id: SeatId,
-    pub to_seat_id: SeatId,
-    pub action: String,
-    pub payload_digest: String,
-    pub artifact_ids: Vec<ArtifactId>,
-    pub policy_revision: PolicyRevision,
-    pub consumed_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
 }

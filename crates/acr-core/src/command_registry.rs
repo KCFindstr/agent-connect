@@ -6,19 +6,13 @@
 //! - Reserved namespace guard (`guild`, `acr`)
 //! - Human index-0 `/` parser with explicit plain-text escape (never triggered by untrusted text)
 //! - UTF-16 offset completion builder
-//! - Exclusive `PtyOnly` handoff lease state machine
-
-use std::collections::HashMap;
-
-use chrono::{Duration, Utc};
 
 use crate::commands::{
     CommandArgSchema, CommandAvailability, CommandEntry, CommandExecClass, CommandSchedulingPolicy,
-    CommandSource, CompletionCandidate, PtyHandoffState, TerminalHandoffLease,
+    CommandSource, CompletionCandidate,
 };
 use crate::domain::HarnessKind;
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::SeatId;
 
 /// Reserved host namespaces rejected if claimed by third-party plugins (§4.4).
 pub const RESERVED_NAMESPACES: &[&str] = &["guild", "acr"];
@@ -94,22 +88,10 @@ pub fn classify_command(
     is_terminal_slash: bool,
 ) -> (CommandExecClass, CommandSchedulingPolicy, bool) {
     let normalized = native_spelling.trim().trim_start_matches('/');
-    if is_terminal_slash
-        || matches!(
-            normalized,
-            "login"
-                | "config"
-                | "terminal-setup"
-                | "ide"
-                | "doctor"
-                | "color"
-                | "focus"
-                | "reload-plugins"
-        )
-    {
+    if is_terminal_slash || is_terminal_command(normalized) {
         return (
             CommandExecClass::PtyOnly,
-            CommandSchedulingPolicy::ExclusivePtyLease,
+            CommandSchedulingPolicy::ImmediateControl,
             false,
         );
     }
@@ -238,89 +220,133 @@ pub fn complete_entries_utf16(
         .collect()
 }
 
-/// Manages exclusive `PtyOnly` session handoff leases so two writers never collide (P1-6).
-#[derive(Default)]
-pub struct PtyLeaseManager {
-    leases: HashMap<String, TerminalHandoffLease>,
-    active_by_seat: HashMap<SeatId, String>,
+/// Known native commands that require the CLI's own terminal.
+pub fn is_terminal_command(native_spelling: &str) -> bool {
+    let normalized = native_spelling.trim().trim_start_matches('/');
+    matches!(
+        normalized,
+        "login"
+            | "config"
+            | "terminal-setup"
+            | "ide"
+            | "doctor"
+            | "color"
+            | "focus"
+            | "reload-plugins"
+            | "logout"
+            | "auth"
+    )
 }
 
-impl PtyLeaseManager {
-    pub fn new() -> Self {
-        Self::default()
-    }
+pub fn valid_native_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.'))
+        && name.split(':').all(|part| !part.is_empty())
+        && validate_plugin_namespace(name.split(':').next().unwrap_or_default()).is_ok()
+}
 
-    pub fn request_lease(
-        &mut self,
-        lease_id: String,
-        seat_id: SeatId,
-        command_id: String,
-        same_session_supported: bool,
-        ttl_seconds: i64,
-    ) -> CoreResult<TerminalHandoffLease> {
-        if let Some(existing_id) = self.active_by_seat.get(&seat_id) {
-            if let Some(existing) = self.leases.get(existing_id) {
-                if !matches!(
-                    existing.state,
-                    PtyHandoffState::Completed | PtyHandoffState::Aborted
-                ) && existing.expires_at > Utc::now()
-                {
-                    return Err(CoreError::rejected(
-                        RejectionCode::Conflict,
-                        format!("seat `{seat_id}` already holds active PTY lease `{existing_id}`"),
-                    ));
-                }
-            }
-        }
-        let lease = TerminalHandoffLease {
-            lease_id: lease_id.clone(),
-            seat_id: seat_id.clone(),
-            command_id,
-            state: PtyHandoffState::AwaitingTerminalBoundary,
-            same_session_supported,
-            expires_at: Utc::now() + Duration::seconds(ttl_seconds.max(30)),
-        };
-        self.active_by_seat.insert(seat_id, lease_id.clone());
-        self.leases.insert(lease_id, lease.clone());
-        Ok(lease)
+pub fn skill_command(
+    name: &str,
+    description: Option<&str>,
+    hint: Option<&str>,
+    plugin: bool,
+    unverified: bool,
+) -> Option<CommandEntry> {
+    if !valid_native_command_name(name) || name == "plan" || is_terminal_command(name) {
+        return None;
     }
+    let prefix = if plugin { "plugin" } else { "skill" };
+    let clean = |text: &str| {
+        crate::redaction::redact_sensitive_text(&crate::redaction::strip_bidi_overrides(text))
+            .chars()
+            .take(300)
+            .collect::<String>()
+    };
+    let hint = hint.map(clean).filter(|value| !value.is_empty());
+    Some(CommandEntry {
+        command_id: format!("{prefix}:{name}"),
+        display_name: format!("/{name}"),
+        native_spelling: format!("/{name}"),
+        description: description.map(clean).filter(|value| !value.is_empty()),
+        source: if plugin {
+            CommandSource::Plugin
+        } else {
+            CommandSource::Skill
+        },
+        exec_class: CommandExecClass::Passthrough,
+        availability: CommandAvailability::Available,
+        arg_hint: hint.clone(),
+        arg_schema: hint.map_or(CommandArgSchema::None, |hint| CommandArgSchema::Freeform {
+            hint,
+        }),
+        has_shell_pre_exec: false,
+        unverified,
+        scheduling_policy: CommandSchedulingPolicy::QueueOnTurnSlot,
+    })
+}
 
-    pub fn transition_lease(
-        &mut self,
-        lease_id: &str,
-        next: PtyHandoffState,
-    ) -> CoreResult<TerminalHandoffLease> {
-        let lease = self
-            .leases
-            .get_mut(lease_id)
-            .ok_or_else(|| CoreError::NotFound(format!("PTY lease `{lease_id}`")))?;
-        let allowed = matches!(
-            (lease.state, next),
-            (
-                PtyHandoffState::AwaitingTerminalBoundary,
-                PtyHandoffState::ReadyToAttach | PtyHandoffState::Aborted
-            ) | (
-                PtyHandoffState::ReadyToAttach,
-                PtyHandoffState::ActivePty | PtyHandoffState::Aborted
-            ) | (
-                PtyHandoffState::ActivePty,
-                PtyHandoffState::Reconciling | PtyHandoffState::Aborted
-            ) | (
-                PtyHandoffState::Reconciling,
-                PtyHandoffState::Completed | PtyHandoffState::Aborted
-            )
-        );
-        if !allowed {
-            return Err(CoreError::InvalidTransition(format!(
-                "invalid PTY lease transition {:?} -> {:?}",
-                lease.state, next
-            )));
+pub fn skill_name(command_id: &str) -> Option<&str> {
+    let (source, name) = command_id.split_once(':')?;
+    (matches!(source, "skill" | "plugin") && valid_native_command_name(name)).then_some(name)
+}
+
+/// Commands that submit a task through the same queue as a typed user prompt.
+pub fn native_turn_spelling(command_id: &str) -> Option<String> {
+    if command_id == "plan" {
+        return Some("/plan".into());
+    }
+    skill_name(command_id).map(|name| format!("/{name}"))
+}
+
+pub fn native_plan_command(unverified: bool) -> CommandEntry {
+    CommandEntry {
+        command_id: "plan".into(),
+        display_name: "/plan".into(),
+        native_spelling: "/plan".into(),
+        description: None,
+        source: CommandSource::Guild,
+        exec_class: CommandExecClass::MappedRpc,
+        availability: CommandAvailability::Available,
+        arg_hint: Some("task".into()),
+        arg_schema: CommandArgSchema::Freeform {
+            hint: "task".into(),
+        },
+        has_shell_pre_exec: false,
+        unverified,
+        scheduling_policy: CommandSchedulingPolicy::QueueOnTurnSlot,
+    }
+}
+
+#[cfg(test)]
+mod native_command_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_skill_names_and_bounds_descriptions() {
+        for name in [
+            "",
+            "/",
+            "nested/skill",
+            "a..b",
+            "a\nb",
+            "acr:private",
+            "guild:private",
+        ] {
+            assert!(skill_command(name, None, None, false, false).is_none());
         }
-        lease.state = next;
-        let updated = lease.clone();
-        if matches!(next, PtyHandoffState::Completed | PtyHandoffState::Aborted) {
-            self.active_by_seat.remove(&updated.seat_id);
-        }
-        Ok(updated)
+        let entry = skill_command(
+            "plugin:example",
+            Some(&"牛".repeat(301)),
+            Some("argument"),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(entry.description.unwrap().chars().count(), 300);
+        assert_eq!(skill_name(&entry.command_id), Some("plugin:example"));
     }
 }

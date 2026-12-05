@@ -3,7 +3,7 @@
  * Built on shared Guild UI primitives (`GuildDrawer`, `GuildPanel`, `GuildBadge`, `GuildButton`,
  * `GuildSelect`) so Modern Studio, Sunlit Fantasy, and Cyberpunk Loft themes inherit automatically.
  */
-import type { ActivityEntry, ActivityKind, ProjectId, ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
+import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 import {
   Activity,
   CheckCircle2,
@@ -12,8 +12,11 @@ import {
   Gift,
   GitBranch,
   Hammer,
+  Hourglass,
+  MessagesSquare,
   Play,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -27,6 +30,7 @@ import { useI18n } from "../../i18n";
 import type { ActivityTranslationKey } from "../../i18n/en.activity";
 import type { TranslationParams } from "../../i18n/types";
 import { ACTIVITY_DRAWER_WIDTH_PX, useActivityStore } from "../../stores/activityStore";
+import { seatNoticeCode, seatNoticeText } from "../../services/seatNotices";
 import { getClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
 import {
@@ -35,6 +39,7 @@ import {
   GuildDrawer,
   GuildPanel,
   GuildSelect,
+  GuildTextField,
   PodShapeGlyph,
   pushToast,
   type GuildSelectOption,
@@ -47,8 +52,10 @@ import {
   filterActivityEntries,
   formatActivityMessage,
   formatRelativeTimestamp,
+  searchActivityEntries,
   type ActivityFilterKind,
 } from "./activityUtils";
+import { useOlderActivity } from "./useOlderActivity";
 
 const RELATIVE_TIME_TICK_MS = 30_000;
 
@@ -74,13 +81,18 @@ export interface ActivityDrawerProps {
   onFocusProject?: (projectId: ProjectId) => void;
 }
 
-function renderKindIcon(kind: ActivityKind): ReactElement {
+function renderKindIcon(kind: ActivityWireKind): ReactElement {
   const props = { size: 13, strokeWidth: 2.3, "aria-hidden": true as const };
   switch (kind) {
     case "turn_started":
       return <Play {...props} />;
     case "turn_completed":
       return <CheckCircle2 {...props} />;
+    case "agent_wake_started":
+      return <MessagesSquare {...props} />;
+    case "agent_wake_waiting":
+      return <Hourglass {...props} />;
+    case "seat_notice":
     case "approval_requested":
       return <ShieldAlert {...props} />;
     case "approval_resolved":
@@ -99,7 +111,7 @@ function renderKindIcon(kind: ActivityKind): ReactElement {
 }
 
 interface ActivityCardProps {
-  entry: ActivityEntry;
+  entry: ActivityWireEntry;
   seat: SeatInstance | null;
   pod: ProjectPod | null;
   relativeTime: string;
@@ -117,6 +129,8 @@ function ActivityCard({
   jump,
   onJump,
 }: ActivityCardProps): ReactElement {
+  const { t } = useI18n();
+  const notice = entry.kind === "seat_notice" ? seatNoticeCode(entry.title) : null;
   const tone = activityToneOf(entry.kind);
   const cta = onJump && jump ? jump : null;
   // The CTA already names its target, so the metadata strip drops that name instead of truncating it twice.
@@ -147,9 +161,9 @@ function ActivityCard({
           </time>
         </div>
 
-        <p className="text-[13px] leading-snug font-bold text-ink">{entry.title}</p>
+        <p className="text-[13px] leading-snug font-bold text-ink">{notice ? seatNoticeText(t, notice) : entry.title}</p>
 
-        {entry.detail ? (
+        {!notice && entry.detail ? (
           <p className="truncate text-[12px] leading-snug text-ink-muted" title={entry.detail}>
             {entry.detail}
           </p>
@@ -207,6 +221,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
   const hydration = useGuildStore((state) => state.hydration);
 
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [query, setQuery] = useState("");
 
   const ta = useCallback(
     (key: ActivityTranslationKey, params?: TranslationParams): string =>
@@ -248,10 +263,21 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
   const effectiveProjectId: ProjectId | "all" =
     filterProjectId !== "all" && podsById.has(filterProjectId) ? filterProjectId : "all";
 
-  const visibleEntries = useMemo(
-    () => filterActivityEntries(entries, filterKind, effectiveProjectId),
-    [entries, filterKind, effectiveProjectId],
+  const namesOf = useCallback(
+    (entry: ActivityWireEntry): readonly string[] => [
+      (entry.seatId ? seatsById.get(entry.seatId)?.displayName : undefined) ?? "",
+      (entry.projectId ? podsById.get(entry.projectId)?.name : undefined) ?? "",
+    ],
+    [seatsById, podsById],
   );
+  const names = useMemo(() => [...seatsById.values()].map(({ displayName }) => displayName).concat(pods.map(({ name }) => name)), [seatsById, pods]);
+  const liveEntries = useMemo(
+    () => searchActivityEntries(filterActivityEntries(entries, filterKind, effectiveProjectId), query, namesOf),
+    [entries, filterKind, effectiveProjectId, query, namesOf],
+  );
+  const older = useOlderActivity(open, entries, liveEntries, { kind: filterKind, projectId: effectiveProjectId, text: query, namesOf, names });
+  const visibleEntries = older.entries;
+  const totalCount = entries.length + (visibleEntries.length - liveEntries.length);
 
   const projectOptions = useMemo<GuildSelectOption<ProjectId | "all">[]>(
     () => [
@@ -261,10 +287,10 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
     [pods, ta],
   );
 
-  const hasActiveFilter = filterKind !== "all" || effectiveProjectId !== "all";
+  const hasActiveFilter = filterKind !== "all" || effectiveProjectId !== "all" || query.trim() !== "";
 
   const handleJump = useCallback(
-    (entry: ActivityEntry): void => {
+    (entry: ActivityWireEntry): void => {
       const liveSnapshot = useGuildStore.getState().snapshot;
       if (entry.seatId && onFocusSeat) {
         const seatExists = liveSnapshot?.seats.some((s) => s.seatId === entry.seatId) ?? false;
@@ -292,7 +318,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
   );
 
   const resolveJump = useCallback(
-    (entry: ActivityEntry, seat: SeatInstance | null, pod: ProjectPod | null): ActivityJump | null => {
+    (entry: ActivityWireEntry, seat: SeatInstance | null, pod: ProjectPod | null): ActivityJump | null => {
       if (entry.seatId && seat && onFocusSeat) {
         return { label: ta("activity.jump.seat", { name: seat.displayName }), target: "seat" };
       }
@@ -341,6 +367,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
         aria-label={ta("activity.filter.ariaLabel")}
         bodyClassName="flex flex-col gap-2"
       >
+        <GuildTextField size="sm" type="search" aria-label={ta("activity.search")} placeholder={ta("activity.search")} leadingIcon={<Search size={14} />} value={query} maxLength={120} onValueChange={setQuery} />
         <div role="group" aria-label={ta("activity.filter.ariaLabel")} className="pcr-filter-chips">
           {ACTIVITY_FILTER_KINDS.map((kind: ActivityFilterKind) => {
             const active = filterKind === kind;
@@ -371,12 +398,12 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
               className="min-w-0 flex-1"
             />
             <span className="flex-none text-[11px] font-semibold text-ink-muted tabular-nums">
-              {ta("activity.count", { shown: visibleEntries.length, total: entries.length })}
+              {ta("activity.count", { shown: visibleEntries.length, total: totalCount })}
             </span>
           </div>
         ) : entries.length > 0 ? (
           <p className="text-end text-[11px] font-semibold text-ink-muted tabular-nums">
-            {ta("activity.count", { shown: visibleEntries.length, total: entries.length })}
+            {ta("activity.count", { shown: visibleEntries.length, total: totalCount })}
           </p>
         ) : null}
       </GuildPanel>
@@ -421,6 +448,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
               onClick={() => {
                 setFilterKind("all");
                 setFilterProject("all");
+                setQuery("");
               }}
             >
               {ta("activity.empty.reset")}
@@ -448,6 +476,12 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
           })}
         </ol>
       )}
+      {older.error ? <p role="alert" className="text-center text-[12.5px] font-semibold text-rose-deep">{older.error}</p> : null}
+      {older.available || older.loading ? (
+        <GuildButton size="xs" variant="ghost" loading={older.loading} onClick={older.showOlder} className="self-center">
+          {ta(hasActiveFilter ? "activity.older.filtered" : "activity.older")}
+        </GuildButton>
+      ) : null}
     </GuildDrawer>
   );
 }

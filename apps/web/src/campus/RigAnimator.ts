@@ -57,7 +57,10 @@ import {
   IdleGestureScheduler,
   SeededRandom,
   TurnTransition,
+  EmotePlayer,
   type EmotionKey,
+  type IdleGestureId,
+  type RigEmote,
   type RigVisitKind,
 } from "./RigChoreography";
 import { createDeformDrive, PartDeformer, resetDeformDrive, type DeformDrive, type DeformedPoint } from "./RigDeform";
@@ -76,7 +79,9 @@ import {
 import {
   createNeutralLightSample,
   type CharacterLightSample,
+  type RigArmVariantSpec,
   type RigCharacterSpec,
+  type RigCupSpec,
   type RigExpressionKey,
   type RigExpressionOverlaySpec,
   type RigKinematics,
@@ -150,8 +155,44 @@ export interface RigPoseProbe {
   bodyVisible: boolean;
   bodyOpacity: number;
   gesture: string | null;
+  emote: string | null;
   expression: Readonly<Record<RigExpressionKey, number>>;
   expressionTarget: EmotionKey | null;
+}
+
+/**
+ * Arm art shown in place of the base arm: the low open palm, overhead, bent to the mouth (an empty hand,
+ * for a yawn), or holding the cup drawn in the hand: at rest (`hold`) and at the lips (`sip`).
+ */
+type ArmPose = "open" | "up" | "mouth" | "sip" | "hold";
+
+function isCupArm(pose: ArmPose | null): boolean {
+  return pose === "hold" || pose === "sip";
+}
+
+/**
+ * Equal-power crossfade of two arm drawings at weight `w` (0 = only `from`, 1 = only `to`): where the two overlap
+ * (the shoulder) the arm stays nearly solid, and each cup fades smoothly instead of popping.
+ */
+export function crossfade(w: number): { from: number; to: number } {
+  const k = (clamp(w, 0, 1) * Math.PI) / 2;
+  return { from: Math.cos(k), to: Math.sin(k) };
+}
+
+/** The drawn cup arm on screen, and the drawing at the lips crossfading in over it (weight `w`, 0..1). */
+interface CupPick {
+  pose: "hold" | "sip";
+  next: "sip" | null;
+  w: number;
+}
+
+interface ArmAlt {
+  spec: RigPartSpec;
+  texture: Texture;
+  /** Turn of the fully raised pose (rad). */
+  raise: number;
+  /** Drawn over the head while it is up. */
+  inFront: boolean;
 }
 
 interface PartView {
@@ -167,9 +208,10 @@ interface PartView {
   materials: CharacterMaterials;
   texture: Texture;
   leftTexture: Texture | null;
-  /** Open-palm raised-arm variant (`armVariants.openArmNear`). */
-  open: { spec: RigPartSpec; texture: Texture } | null;
-  usingOpen: boolean;
+  /** Loaded arm variants of this part in this view. */
+  alts: Readonly<Partial<Record<ArmPose, ArmAlt>>>;
+  /** Variant on screen (`null` = base art). */
+  pose: ArmPose | null;
   /** Depth (rig px toward the camera) of this part's layer in `zOrder`. */
   z: number;
   /** Subdivided CPU deformer (null = rigid shared quad). */
@@ -190,6 +232,45 @@ interface PartView {
   propFade: number;
   /** Own edge-only switch for parts that fade independently of the rig (socketed props), else `null`. */
   ownEdgeOnly: { value: number } | null;
+  /** Fade-out (0..1) of the near arm while a cup drawing crossfades in over it. */
+  swapFade: number;
+}
+
+/** The part of a split arm drawing that passes over the head, and the rest of it for while it is translucent. */
+interface FrontArmView {
+  pose: ArmPose;
+  mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  edge: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  geometry: PlaneGeometry;
+  /** The drawing without the front part: a translucent arm shows each pixel once, not twice where the two overlap. */
+  rest: PlaneGeometry;
+  /** The same front part of the cup drawing crossfading in (`null` unless this is a cup arm). */
+  ghost: { mesh: Mesh<PlaneGeometry, MeshBasicMaterial>; edge: Mesh<PlaneGeometry, MeshBasicMaterial> } | null;
+}
+
+/** A drawn cup arm crossfading in over the near arm: the rest drawing as she takes the cup, the lips one as she drinks. */
+interface CupGhostView {
+  mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  edge: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  materials: CharacterMaterials;
+  edgeOnly: { value: number };
+  /** Drawing shown (`null` = hidden). */
+  pose: ArmPose | null;
+  /** Its fade-in (0..1), before the rig opacity. */
+  fade: number;
+  posed: Affine2D;
+  z: number;
+}
+
+interface CupView {
+  spec: RigCupSpec;
+  mesh: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  edge: Mesh<PlaneGeometry, MeshBasicMaterial>;
+  materials: CharacterMaterials;
+  edgeOnly: { value: number };
+  posed: Affine2D;
+  fade: number;
+  z: number;
 }
 
 interface OverlayView {
@@ -246,19 +327,61 @@ const ELBOW_LIMIT = 20 * DEG;
 export const OPEN_PALM_SWAP = 0.5;
 export const OPEN_PALM_PROP_FADE_START = 0.26;
 /**
- * Raised near-hand target (deg, canvas sense: positive = clockwise on the y-down page) when the
- * `openArmNear` art has no calibrated `raiseDeg`. The arm art is a bent forearm pointing forward, so a
- * forward raise (negative angles, the pre-calibration -145..-158) parked the hand inside the big chibi
- * head's silhouette, hidden behind it. The near hand instead sweeps back and up, staying in its `zOrder`
- * slot (in front of the long back hair, behind the head): the open palm rises beside the back of the
- * head and never crosses the face. Cheer and stretch targets are offsets from the same raise angle.
+ * Overhead and mouth art swap in at the same drive as the open palm. The swapped-in arm starts lowered
+ * by these angles (deg, forward and down) and foreshortened, then swings up and out to its full length.
  */
-export const RAISE_NEAR_DEG = 126;
-export const CHEER_RAISE_OFFSET_DEG = -3;
-/** The cheering near palm sways 75% of the shared cheer wave (+-9 deg) so it stays above the shoulder. */
+export const OVERHEAD_NEAR_ENTER_DEG = 78;
+export const OVERHEAD_FAR_ENTER_DEG = 40;
+export const MOUTH_ENTER_DEG = 34;
+/**
+ * Drinking, one sip every `SIP_CYCLE_S` idle seconds at the coffee bar; the cup at the lips tips by `SIP_TIP_DEG`.
+ * A pack without the drawn rest arm (`holdArm`) keeps the elbow bent and the loose cup level
+ * in front of the chest instead (the mouth art, lowered by `SIP_REST_LOWER_DEG`), and the sip art takes over at the
+ * lips past `SIP_ART_LIFT`.
+ */
+export const SIP_REST_LOWER_DEG = 50;
+export const SIP_ART_LIFT = 0.85;
+export const SIP_TIP_DEG = 6;
+export const SIP_CYCLE_S = 7.5;
+
+/** Lift (0 at the chest, 1 at the lips) and tip of one sip, over its own 0..1 time `t`. */
+export function sipMotion(t: number, raise: readonly [number, number], tip: readonly [number, number], lower: readonly [number, number]): { lift: number; tip: number } {
+  return {
+    lift: smoothstep(raise[0], raise[1], t) * (1 - smoothstep(lower[0], lower[1], t)),
+    tip: smoothstep(tip[0], tip[0] + 0.06, t) * (1 - smoothstep(tip[1] - 0.06, tip[1], t)),
+  };
+}
+/** A coffee-bar sip, over `SIP_CYCLE_S`: rest, lift, sip, lower, rest. */
+const SIP_VISIT_TIMING = { raise: [0.5, 0.62], tip: [0.63, 0.8], lower: [0.8, 0.93] } as const;
+/** The coffee emote's one sip, over its whole length. */
+const SIP_EMOTE_TIMING = { raise: [0.14, 0.34], tip: [0.35, 0.62], lower: [0.62, 0.82] } as const;
+/** A split raised arm (`frontFrom`) sweeps up from outside: the hanging arm swings back this far first (deg). */
+export const OUTWARD_SWING_DEG = 20;
+export const ARM_FORESHORTEN = 0.24;
+/**
+ * Raised near-hand target (deg, canvas sense: positive = clockwise on the y-down page, which carries a
+ * hanging hand BACKWARD) when the `openArmNear` art has no calibrated `raiseDeg`. The arm art is a long
+ * sleeve whose forearm already points forward, so a small negative turn lifts the open palm in front of
+ * the chest. Larger forward turns hide the hand behind the big chibi head, and positive turns put it
+ * behind the back, so every lifted pose stays between rest and `raise + RAISE_REACH_DEG`. Work, visit,
+ * cheer and stretch lifts scale with the same per-art angle.
+ */
+export const RAISE_NEAR_DEG = -40;
+/** Extra forward travel (deg) allowed past the raise angle before the hand would slip behind the head. */
+export const RAISE_REACH_DEG = -22;
+export const CHEER_RAISE_OFFSET_DEG = -7;
+/** The cheering near palm sways 75% of the shared cheer wave (+-9 deg) so it stays clear of the face. */
 export const CHEER_NEAR_SWAY = 0.75;
-/** Keep the stretching near palm at the calibrated raise angle (0 deg extra) so it stays beside the head. */
-export const STRETCH_RAISE_OFFSET_DEG = 0;
+/** The stretching near palm reaches a little past the raise angle. */
+export const STRETCH_RAISE_OFFSET_DEG = -8;
+/** The yawning far arm swings back (deg), so its hand does not show beside the near elbow. */
+export const YAWN_FAR_DEG = 14;
+/** Relaxed back-view arm angles (deg): the hand art points forward, so a small turn hangs it at the hip. */
+export const BACK_REST_NEAR_DEG = 8;
+export const BACK_REST_FAR_DEG = 2;
+/** Relaxed front-view arm angles (deg): the near hand hangs, the far hand shows past the skirt. */
+export const NEAR_REST_DEG = 20;
+export const FAR_REST_DEG = -8;
 /** Eye-patch overlays sit inside the face: their feathered patch border must never catch rim light. */
 export const EYE_OVERLAY_RIM_SCALE = 0;
 
@@ -290,6 +413,15 @@ export class RigAnimator {
   private readonly dragPivot = new Group();
   private readonly geometry = new PlaneGeometry(1, 1);
   private readonly zzz: Sprite[] = [];
+  private cup: CupView | null = null;
+  private cupGhost: CupGhostView | null = null;
+  /**
+   * The parts of the near arm's drawings (bent to the mouth, at the lips, overhead) that pass over the head; the rest
+   * stays tucked under the hair. They share the near arm's materials.
+   */
+  private readonly frontArms: FrontArmView[] = [];
+  /** The near arm's own quad, restored when no split drawing needs its rest geometry. */
+  private armNearGeometry: PlaneGeometry | null = null;
   private readonly sparkles: Array<Mesh<PlaneGeometry, MeshBasicMaterial>> = [];
   private readonly haloRing: Mesh<RingGeometry, MeshBasicMaterial>;
   private readonly haloFill: Mesh<CircleGeometry, MeshBasicMaterial>;
@@ -325,6 +457,9 @@ export class RigAnimator {
   private seatWeight = 0;
   private workWeight = 0;
   private visitWeight = 0;
+  /** How far the cup at the lips is tipped (0..1): the eyes close while it is. */
+  private sipTip = 0;
+  /** Turn (rad) of the drawn cup arm on screen toward its neighbour, set with the pose each frame. */
   private visitKind: RigVisitKind | null = null;
   private isWalking = false;
   private finishingStep = false;
@@ -364,10 +499,17 @@ export class RigAnimator {
   private readonly pendulum = new DragPendulum();
   private readonly gestures: IdleGestureScheduler;
   private readonly expressions: ExpressionStateMachine;
+  private readonly emotes = new EmotePlayer();
   private readonly gesturesEnabled: boolean;
   private readonly compactArms: boolean;
   /** Approval raise target (rad): the open-palm art's calibrated `raiseDeg`, else `RAISE_NEAR_DEG`. */
+  /** The far arm hangs half hidden behind the body, so one-handed gestures leave it there. */
+  private readonly farArmHangs: boolean;
   private readonly raiseNear: number;
+  /** Furthest forward arm angle (rad) that keeps the hand in front of the head. */
+  private readonly reachNear: number;
+  /** Per-art scale of every forward lift, relative to `RAISE_NEAR_DEG`. */
+  private readonly liftScale: number;
   private readonly hasTail: boolean;
   private readonly hasWings: boolean;
   private readonly shade: CharacterShadeUniforms;
@@ -376,6 +518,7 @@ export class RigAnimator {
   private readonly farSrgb: { r: number; g: number; b: number };
   private readonly farAlpha: number;
   private readonly scratchColor = new Color();
+  private readonly untinted = new Color(0xffffff);
   private readonly scratchPoint: DeformedPoint = { x: 0, y: 0, angle: 0 };
 
   private readonly mPelvis = new Affine2D();
@@ -410,14 +553,18 @@ export class RigAnimator {
     this.expressions = new ExpressionStateMachine(`${seed}:eyes`);
     this.gesturesEnabled = options.idleGestures ?? true;
     this.compactArms = options.compactArms ?? false;
-    this.raiseNear = (spec.armVariants.openArmNear?.raiseDeg ?? RAISE_NEAR_DEG) * DEG;
+    this.farArmHangs = typeof spec.front.parts.armFar?.restBendDeg === "number";
+    const raiseDeg = spec.armVariants.openArmNear?.raiseDeg ?? RAISE_NEAR_DEG;
+    this.raiseNear = raiseDeg * DEG;
+    this.reachNear = (raiseDeg + RAISE_REACH_DEG) * DEG;
+    this.liftScale = raiseDeg / RAISE_NEAR_DEG;
     this.hair = new SecondOrderSpring(kin.springs.hair.freqHz, kin.springs.hair.zeta);
     // Heavier tails (GPT's dragon tail) answer with a lower, smoother spring frequency.
     this.tail = new SecondOrderSpring(kin.springs.tail.freqHz / Math.sqrt(this.personality.tailMass), kin.springs.tail.zeta);
     this.wing = new SecondOrderSpring(kin.springs.wing.freqHz, kin.springs.wing.zeta);
     this.zStep = RIG_LAYER_STEP_UNITS * pxPerUnit;
     this.shade = createCharacterShadeUniforms();
-    const farHex = parseHex(kin.farLimbTint.hex, 0x261c44);
+    const farHex = parseHex(kin.farLimbTint.hex, 0x5a3e78);
     this.farSrgb = { r: ((farHex >> 16) & 0xff) / 255, g: ((farHex >> 8) & 0xff) / 255, b: (farHex & 0xff) / 255 };
     this.farAlpha = clamp(kin.farLimbTint.alpha, 0, 1);
     this.front = this.buildView("front");
@@ -428,6 +575,9 @@ export class RigAnimator {
     this.hasTail = allParts.some((p) => p.name === "tail");
     this.hasWings = allParts.some((p) => p.name === "wingNear" || p.name === "wingFar");
     this.buildOverlays();
+    this.buildCupGhost();
+    this.buildFrontArms();
+    this.buildCup();
 
     const drag = spec.drag;
     // The lifted `drag.webp` pose draws cleanly in the dedicated held-drag band above all world sprites.
@@ -537,6 +687,22 @@ export class RigAnimator {
     this.hopT = MENTION_HOP_DURATION_S;
   }
 
+  /** Perform an emote the agent asked for. */
+  playEmote(emote: RigEmote): void {
+    if (emote === "cheer") {
+      this.emotes.cancel();
+      this.triggerCelebration();
+      return;
+    }
+    this.emotes.play(emote);
+    if (emote === "sparkle") this.sparkleTime = 0;
+  }
+
+  /** Light head bob while a spoken line is on screen. */
+  talkFor(seconds: number): void {
+    this.emotes.talk(seconds);
+  }
+
   /** Touch-down after a drop: squash-and-stretch scaled by the fall `impact` (0‥1). */
   triggerLand(impact: number): void {
     this.landT = LAND_DURATION_S;
@@ -580,6 +746,11 @@ export class RigAnimator {
     for (const part of this.back) this.tintPart(part);
   }
 
+  /** Screen side (+1 right, -1 left) where this character's raised near hand shows. */
+  get raisedHandSide(): 1 | -1 {
+    return this.turn.back === this.turn.facing < 0 ? -1 : 1;
+  }
+
   /** Far-limb multiply (display-space `rigs.json` tint under neutral light). */
   get farLimbColor(): Color {
     return this.scratchColor;
@@ -619,11 +790,31 @@ export class RigAnimator {
           posed: part.posed,
           ownRotation: part.ownRot,
           spec: part.spec,
-          deformer: part.usingOpen ? null : part.deformer,
+          deformer: part.pose ? null : part.deformer,
           mesh: part.mesh,
-          opacity: this.bodyOpacity * part.propFade,
+          opacity: this.bodyOpacity * part.propFade * part.swapFade,
         }
       : null;
+  }
+
+  /**
+   * The cup in her hand, the forearm piece in front of her face, and the drawn cup arm crossfading in over the near
+   * arm (tests / harness).
+   */
+  heldProbe(): {
+    cup: { opacity: number; x: number; y: number; z: number } | null;
+    forearmInFront: boolean;
+    crossfading: { file: string; opacity: number; z: number } | null;
+  } {
+    const cup = this.cup;
+    const ghost = this.cupGhost;
+    const arm = this.front.find((p) => p.name === "armNear");
+    const next = ghost && ghost.pose && ghost.mesh.visible ? arm?.alts[ghost.pose] : undefined;
+    return {
+      cup: cup && cup.mesh.visible ? { opacity: cup.fade, x: cup.posed.tx, y: cup.posed.ty, z: cup.z } : null,
+      forearmInFront: this.frontArms.some((front) => front.mesh.visible),
+      crossfading: ghost && next ? { file: next.spec.file, opacity: ghost.fade * this.bodyOpacity, z: ghost.z } : null,
+    };
   }
 
   /** Material pair (grade + per-material rim scale) of a part in the current view (tests / harness). */
@@ -654,6 +845,7 @@ export class RigAnimator {
       bodyVisible: this.body.visible,
       bodyOpacity: this.bodyOpacity,
       gesture: this.gestures.active,
+      emote: this.emotes.active,
       expression: this.expressions.weights,
       expressionTarget: this.expressions.target,
     };
@@ -664,14 +856,14 @@ export class RigAnimator {
     return this.raiseNear / DEG;
   }
 
+  /** Calibration harness only: idle gestures stop starting on their own; `kind` (if given) plays now. */
+  playGestureForCalibration(kind: IdleGestureId | null): void {
+    this.gestures.holdForCalibration(kind);
+  }
+
   /** Calibration harness only: jump the gait cycle to `t` (0..1). */
   setWalkPhaseForCalibration(t: number): void {
     if (Number.isFinite(t)) this.walkPhase = frac(t);
-  }
-
-  /** Effective layer depth: a raised open palm in back view lifts above the back hair so the waving hand stays visible. */
-  private partDepthZ(part: PartView, isBack: boolean): number {
-    return isBack && part.usingOpen ? this.back.length * this.zStep : part.z;
   }
 
   /**
@@ -683,18 +875,23 @@ export class RigAnimator {
     const zToDepthSum = Math.SQRT2 / this.pxPerUnit;
     for (let i = 0; i < this.front.length; i += 1) {
       const part = this.front[i]!;
-      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + this.partDepthZ(part, false) * zToDepthSum, i);
+      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + this.liveZ(part) * zToDepthSum, i);
     }
     for (let i = 0; i < this.back.length; i += 1) {
       const part = this.back[i]!;
-      const backZ = this.partDepthZ(part, true);
-      const backTie = part.usingOpen ? this.back.length : i;
-      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + backZ * zToDepthSum, backTie);
+      setTransparentSortKey(part.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + part.z * zToDepthSum, i);
     }
     const overlayZ = this.overlayZ();
     for (let i = 0; i < this.overlays.length; i += 1) {
       setTransparentSortKey(this.overlays[i]!.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + overlayZ * zToDepthSum, this.front.length + i);
     }
+    const headZ = this.headZ();
+    for (const front of this.frontArms) {
+      setTransparentSortKey(front.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + (headZ + this.zStep * 0.7) * zToDepthSum, this.front.length + this.overlays.length);
+      if (front.ghost) setTransparentSortKey(front.ghost.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + (headZ + this.zStep * 0.72) * zToDepthSum, this.front.length + this.overlays.length);
+    }
+    if (this.cup) setTransparentSortKey(this.cup.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + this.cup.z * zToDepthSum, this.front.length + this.overlays.length + 1);
+    if (this.cupGhost) setTransparentSortKey(this.cupGhost.edge, TRANSPARENT_BAND.worldSprites, baseDepthSum + this.cupGhost.z * zToDepthSum, this.front.length + this.overlays.length + 2);
     const fxDepth = baseDepthSum + this.fxZ * zToDepthSum;
     for (const z of this.zzz) setTransparentSortKey(z, TRANSPARENT_BAND.worldSprites, fxDepth, 0);
     for (const sparkle of this.sparkles) setTransparentSortKey(sparkle, TRANSPARENT_BAND.worldSprites, fxDepth, 1);
@@ -718,6 +915,8 @@ export class RigAnimator {
     this.hopT = Math.max(0, this.hopT - dt);
     this.landT = Math.max(0, this.landT - dt);
     this.sparkleTime += dt;
+    if (input.dragging || input.mood === "idle_sleeping") this.emotes.cancel();
+    this.emotes.update(dt);
 
     let weightSum = 0;
     let period = 0;
@@ -761,9 +960,10 @@ export class RigAnimator {
     if (dragVisible) this.poseDrag(input);
     else this.pendulum.reset();
 
-    // Approval: a standing character turns to glance at the camera.
-    const alertFront = this.moodWeights.awaiting_approval > 0.5 && this.seatWeight < 0.3 && this.walkWeight < 0.3 && !input.dragging;
-    this.turn.request(this.requestedFacing, this.requestedBack && !alertFront);
+    // Approval or a wave: a standing character turns to glance at the camera.
+    const wantsCamera = this.moodWeights.awaiting_approval > 0.5 || this.emotes.active === "wave" || this.celebrateT > 0;
+    const glanceFront = wantsCamera && this.seatWeight < 0.3 && this.walkWeight < 0.3 && !input.dragging;
+    this.turn.request(this.requestedFacing, this.requestedBack && !glanceFront);
     if (this.turn.update(dt, reduceMotion || !this.body.visible)) {
       this.bodyLocalBounds.valid = false;
       this.applyView();
@@ -786,6 +986,10 @@ export class RigAnimator {
 
   destroy(): void {
     for (const part of [...this.front, ...this.back]) part.deformer?.dispose();
+    for (const front of this.frontArms) {
+      front.geometry.dispose();
+      front.rest.dispose();
+    }
     disposeObject3D(this.root);
     disposeObject3D(this.floorFx);
   }
@@ -809,18 +1013,32 @@ export class RigAnimator {
         spec.leftFile && (this.spec.heterochromia.enabled || this.spec.heterochromia.swapHeadKeyWhenFacingLeft)
           ? this.loader.getTexture(spec.leftFile)
           : null;
-      const openVariant = name === "armNear" ? variants.openArmNear : undefined;
-      const open =
-        openVariant && !this.loader.isFallback(openVariant.file)
-          ? {
-              spec: { ...baseSpec, file: openVariant.file, width: openVariant.width, height: openVariant.height, pivot: openVariant.pivot, scale: openVariant.scale ?? baseSpec.scale, deform: null },
-              texture: this.loader.getTexture(openVariant.file),
-            }
-          : null;
+      // The open palm and the mouth arm are front-view art; each view has its own overhead arms.
+      const alts: Partial<Record<ArmPose, ArmAlt>> = {};
+      if (name === "armNear" || name === "armFar") {
+        const near = name === "armNear";
+        const candidates: readonly (readonly [ArmPose, RigArmVariantSpec | undefined])[] = [
+          ["open", near && view === "front" ? variants.openArmNear : undefined],
+          ["up", view === "front" ? (near ? variants.raisedArmNear : variants.raisedArmFar) : near ? variants.raisedBackArmNear : variants.raisedBackArmFar],
+          ["mouth", near && view === "front" ? variants.mouthArm : undefined],
+          ["sip", near && view === "front" ? variants.sipArm : undefined],
+          ["hold", near && view === "front" ? variants.holdArm : undefined],
+        ];
+        for (const [pose, art] of candidates) {
+          if (!art || this.loader.isFallback(art.file)) continue;
+          alts[pose] = {
+            spec: { ...baseSpec, file: art.file, width: art.width, height: art.height, pivot: art.pivot, scale: art.scale ?? baseSpec.scale, offset: art.offset ?? baseSpec.offset, deform: null, farTint: pose !== "up" && baseSpec.farTint },
+            texture: this.loader.getTexture(art.file),
+            raise: (art.raiseDeg ?? (pose === "open" ? RAISE_NEAR_DEG : 0)) * DEG,
+            inFront: art.inFront && art.frontFrom === null && view === "front",
+          };
+        }
+      }
       const deformer = spec.deform ? new PartDeformer(spec.deform, spec.width, spec.height) : null;
       const geometry = deformer ? deformer.geometry : this.geometry;
-      // Socketed props fade on their own (open-palm hand-off), so they own their edge-only switch.
-      const ownEdgeOnly = baseSpec.parentPart ? { value: 1 } : null;
+      // Socketed props fade on their own (open-palm hand-off), and so does a near arm that crossfades into its cup
+      // drawings, so they own their edge-only switch.
+      const ownEdgeOnly = baseSpec.parentPart || (alts.hold && alts.sip) ? { value: 1 } : null;
       const materials = characterMaterials(texture, 0xffffff, this.shade, ownEdgeOnly ?? this.bodyEdgeOnly);
       const mesh = new Mesh(geometry, materials.cutout);
       mesh.matrixAutoUpdate = false;
@@ -840,8 +1058,8 @@ export class RigAnimator {
           materials,
           texture,
           leftTexture,
-          open,
-          usingOpen: false,
+          alts,
+          pose: null,
           z: index * this.zStep,
           deformer,
           drive: createDeformDrive(),
@@ -851,6 +1069,7 @@ export class RigAnimator {
           parent: null,
           propFade: 1,
           ownEdgeOnly,
+          swapFade: 1,
         },
       ];
     });
@@ -900,6 +1119,99 @@ export class RigAnimator {
     }
   }
 
+  private buildFrontArms(): void {
+    const v = this.spec.armVariants;
+    const arm = this.front.find((p) => p.name === "armNear");
+    this.armNearGeometry = arm ? arm.mesh.geometry : null;
+    this.buildFrontArm("mouth", v.mouthArm?.frontFrom ?? null);
+    this.buildFrontArm("up", v.raisedArmNear?.frontFrom ?? null);
+    this.buildFrontArm("hold", v.holdArm?.frontFrom ?? null);
+    this.buildFrontArm("sip", v.sipArm?.frontFrom ?? null);
+  }
+
+  /** Splits one quad at `from`: `front` keeps the part right of it (above it for raised art), else the rest. */
+  private splitQuad(pose: ArmPose, from: number, front: boolean): PlaneGeometry {
+    // Same texture mapping as the whole arm.
+    const geometry = new PlaneGeometry(1, 1);
+    const position = geometry.getAttribute("position");
+    const uv = geometry.getAttribute("uv");
+    for (let i = 0; i < position.count; i += 1) {
+      if (pose !== "up" && (position.getX(i) < 0) === front) {
+        position.setX(i, from - 0.5);
+        uv.setX(i, from);
+      } else if (pose === "up" && (position.getY(i) < 0) === front) {
+        position.setY(i, 0.5 - from);
+        uv.setY(i, 1 - from);
+      }
+    }
+    return geometry;
+  }
+
+  private buildFrontArm(pose: ArmPose, from: number | null): void {
+    const arm = this.front.find((p) => p.name === "armNear");
+    if (!arm || !arm.alts[pose] || from === null || from <= 0 || from >= 1) return;
+    const geometry = this.splitQuad(pose, from, true);
+    const rest = this.splitQuad(pose, from, false);
+    const piece = (materials: CharacterMaterials): { mesh: Mesh<PlaneGeometry, MeshBasicMaterial>; edge: Mesh<PlaneGeometry, MeshBasicMaterial> } => {
+      const mesh = new Mesh(geometry, materials.cutout);
+      mesh.matrixAutoUpdate = false;
+      mesh.visible = false;
+      mesh.raycast = () => undefined;
+      const edge = new Mesh(geometry, materials.edge);
+      edge.raycast = () => undefined;
+      mesh.add(edge);
+      this.body.add(mesh);
+      return { mesh, edge };
+    };
+    const own = piece(arm.materials);
+    const ghost = this.cupGhost && isCupArm(pose) ? piece(this.cupGhost.materials) : null;
+    this.frontArms.push({ pose, mesh: own.mesh, edge: own.edge, geometry, rest, ghost });
+  }
+
+  /** The cup drawing crossfading in over the near arm (only with both the rest and the lips drawings). */
+  private buildCupGhost(): void {
+    const arm = this.front.find((p) => p.name === "armNear");
+    const first = arm?.alts.hold;
+    if (!arm || !first || !arm.alts.sip) return;
+    const edgeOnly = { value: 1 };
+    const materials = characterMaterials(first.texture, 0xffffff, this.shade, edgeOnly);
+    const mesh = new Mesh(this.geometry, materials.cutout);
+    mesh.matrixAutoUpdate = false;
+    mesh.visible = false;
+    mesh.raycast = () => undefined;
+    const edge = new Mesh(this.geometry, materials.edge);
+    edge.raycast = () => undefined;
+    mesh.add(edge);
+    this.body.add(mesh);
+    this.cupGhost = { mesh, edge, materials, edgeOnly, pose: null, fade: 0, posed: new Affine2D(), z: 0 };
+  }
+
+  private buildCup(): void {
+    const spec = this.spec.cup;
+    if (!spec || this.loader.isFallback(spec.file)) return;
+    const edgeOnly = { value: 1 };
+    const materials = characterMaterials(this.loader.getTexture(spec.file), 0xffffff, this.shade, edgeOnly);
+    const mesh = new Mesh(this.geometry, materials.cutout);
+    mesh.matrixAutoUpdate = false;
+    mesh.visible = false;
+    mesh.raycast = () => undefined;
+    const edge = new Mesh(this.geometry, materials.edge);
+    edge.raycast = () => undefined;
+    mesh.add(edge);
+    this.body.add(mesh);
+    this.cup = { spec, mesh, edge, materials, edgeOnly, posed: new Affine2D(), fade: 0, z: 0 };
+  }
+
+  /** Layer depth of a part now: lifted art marked `inFront` passes over the head and its eye patches. */
+  private liveZ(part: PartView): number {
+    const alt = part.pose ? part.alts[part.pose] : undefined;
+    return alt?.inFront ? this.headZ() + this.zStep * (part.name === "armNear" ? 0.65 : 0.6) : part.z;
+  }
+
+  private headZ(): number {
+    return this.front.find((p) => p.name === "head")?.z ?? 0;
+  }
+
   private overlayZ(): number {
     const head = this.front.find((p) => p.name === "head");
     return (head?.z ?? 0) + this.zStep * 0.5;
@@ -914,7 +1226,8 @@ export class RigAnimator {
   }
 
   private partFile(part: PartView): string {
-    if (part.usingOpen && part.open) return part.open.spec.file;
+    const alt = part.pose ? part.alts[part.pose] : undefined;
+    if (alt) return alt.spec.file;
     const wantLeft = !this.turn.back && this.turn.facing < 0 && part.leftTexture !== null && part.spec.leftFile !== null;
     return wantLeft && part.spec.leftFile ? part.spec.leftFile : part.spec.file;
   }
@@ -934,7 +1247,7 @@ export class RigAnimator {
       // Gemini heterochromia: the left-facing head art keeps rose-pink/golden irises anatomically
       // correct after the horizontal mirror.
       const wantLeft = this.turn.facing < 0 && part.leftTexture !== null;
-      if (!part.usingOpen) this.setPartTexture(part, wantLeft && part.leftTexture ? part.leftTexture : part.texture);
+      if (!part.pose) this.setPartTexture(part, wantLeft && part.leftTexture ? part.leftTexture : part.texture);
     }
     for (const part of this.back) part.mesh.visible = isBack;
   }
@@ -948,9 +1261,9 @@ export class RigAnimator {
     for (const part of this.back) this.syncPartOpacity(part);
   }
 
-  /** Push rig opacity x prop fade into one part's 2-pass pair (translucent below 1: no depth cutout). */
+  /** Push rig opacity x prop fade x drawing swap into one part's 2-pass pair (translucent below 1: no depth cutout). */
   private syncPartOpacity(part: PartView): void {
-    const opacity = this.bodyOpacity * part.propFade;
+    const opacity = this.bodyOpacity * part.propFade * part.swapFade;
     const translucent = opacity < 0.999;
     part.materials.cutout.visible = !translucent;
     part.materials.edge.opacity = opacity;
@@ -992,7 +1305,10 @@ export class RigAnimator {
     this.prevWalkWeight = this.walkWeight;
     this.walkWeight += ((this.isWalking ? 1 : 0) - this.walkWeight) * blend;
     this.seatWeight += ((atStation && this.seatedPose ? 1 : 0) - this.seatWeight) * blend;
-    const working = atStation && input.mood === "running_turn";
+    // Subagents have no desk of their own: they tap away on the spot while they run.
+    const miniWorking = this.compactArms && !this.isWalking && !input.dragging && input.mood === "running_turn";
+    if (miniWorking && !input.station) this.workStyle = "typing";
+    const working = (atStation && input.mood === "running_turn") || miniWorking;
     this.workWeight += ((working ? 1 : 0) - this.workWeight) * blend;
     const visiting = !this.isWalking && !input.dragging && input.station === null && (input.visit ?? null) !== null;
     if (visiting && input.visit) this.visitKind = input.visit;
@@ -1026,7 +1342,8 @@ export class RigAnimator {
       this.moodWeights.awaiting_approval < 0.3 &&
       this.visitWeight < 0.3 &&
       this.hopT === 0 &&
-      this.landT === 0;
+      this.landT === 0 &&
+      this.emotes.active === null;
     const sleeping = this.moodWeights.idle_sleeping > 0.6 && this.walkWeight < 0.1 && !input.dragging;
     if (this.gesturesEnabled) {
       const before = this.gestures.active;
@@ -1074,6 +1391,21 @@ export class RigAnimator {
     const loungeW = visit === "lounge" ? visitW : 0;
     const playW = visit === "play" ? visitW : 0;
     const admireW = visit === "admire" ? visitW : 0;
+    // Requested emotes, held back while walking.
+    const em = this.emotes;
+    const emoteStill = clamp(1 - walkW * 1.4, 0, 1);
+    const waveE = em.weight("wave") * emoteStill;
+    const nodE = em.weight("nod");
+    const thinkE = em.weight("think");
+    const coffeeE = em.weight("coffee") * emoteStill;
+    // A cup in the near hand (coffee bar or coffee emote): `cupLift` 0 at the chest, 1 at the lips.
+    const visitSip = sipMotion(frac(ic / SIP_CYCLE_S), SIP_VISIT_TIMING.raise, SIP_VISIT_TIMING.tip, SIP_VISIT_TIMING.lower);
+    const emoteSip = sipMotion(em.progress, SIP_EMOTE_TIMING.raise, SIP_EMOTE_TIMING.tip, SIP_EMOTE_TIMING.lower);
+    const cupHold = Math.max(sipW, coffeeE);
+    const cupLift = sipW >= coffeeE ? visitSip.lift : emoteSip.lift;
+    const cupTip = (sipW >= coffeeE ? visitSip.tip : emoteSip.tip) * smoothstep(OPEN_PALM_SWAP, 1, cupHold) * motion;
+    this.sipTip = cupTip;
+    const talkE = em.talkWeight * (1 - sleepW) * motion;
 
     // Celebration: anticipation crouch, then hops with squash + rebound on every touchdown.
     const cheerTotal = CELEBRATION_DURATION_S + CHEER_ANTICIPATION_S;
@@ -1132,32 +1464,33 @@ export class RigAnimator {
     let farArmRot = evalArm(t + 0.5, 0.82, walkW).rot - idleArm;
     let nearElbow = 0;
     let farElbow = 0;
+    const lift = this.liftScale;
     if (workW > 0.01) {
       const osc = motion;
       const rate = P.typingRate;
       switch (this.workStyle) {
         case "sketching":
-          nearArmRot += (-50 * DEG + Math.sin(wc * 6.5 * rate) * 22 * DEG * osc) * workW;
-          farArmRot += -15 * DEG * workW;
+          nearArmRot += (-38 * DEG * lift + Math.sin(wc * 6.5 * rate) * 14 * DEG * osc) * workW;
+          farArmRot += (-16 * DEG * lift + Math.sin(wc * 1.3) * 2 * DEG * osc) * workW;
           nearElbow += (-12 * DEG + Math.sin(wc * 6.5 * rate + 0.8) * 6 * DEG * osc) * workW;
           break;
         case "reading": {
           const flipPhase = frac(wc / P.pageTurnS);
-          const flip = flipPhase > 0.85 ? Math.sin(((flipPhase - 0.85) / 0.15) * Math.PI) * 25 * DEG * osc : 0;
-          nearArmRot += (-58 * DEG + Math.sin(wc * 0.8) * 4 * DEG * osc - flip) * workW;
-          farArmRot += -48 * DEG * workW;
+          const flip = flipPhase > 0.85 ? Math.sin(((flipPhase - 0.85) / 0.15) * Math.PI) * 14 * DEG * osc : 0;
+          nearArmRot += (-32 * DEG * lift + Math.sin(wc * 0.8) * 4 * DEG * osc + flip) * workW;
+          farArmRot += (-32 * DEG * lift - Math.sin(wc * 0.8) * 2.5 * DEG * osc - flip * 0.6) * workW;
           nearElbow += (-18 * DEG + flip * 0.4) * workW;
           farElbow += -14 * DEG * workW;
           break;
         }
         case "writing":
-          nearArmRot += (-100 * DEG + Math.sin(wc * 3 * rate) * 14 * DEG * osc) * workW;
-          farArmRot += -10 * DEG * workW;
+          nearArmRot += (-42 * DEG * lift + Math.sin(wc * 3 * rate) * 12 * DEG * osc) * workW;
+          farArmRot += -10 * DEG * lift * workW;
           nearElbow += (-14 * DEG + Math.sin(wc * 3 * rate + 1.2) * 6 * DEG * osc) * workW;
           break;
         case "typing":
-          nearArmRot += (-34 * DEG + Math.sin(wc * 16 * rate) * 13 * DEG * osc) * workW;
-          farArmRot += (-34 * DEG - Math.sin(wc * 16 * rate) * 13 * DEG * osc) * workW;
+          nearArmRot += (-34 * DEG * lift + Math.sin(wc * 16 * rate) * 11 * DEG * osc) * workW;
+          farArmRot += (-34 * DEG * lift - Math.sin(wc * 16 * rate) * 11 * DEG * osc) * workW;
           nearElbow += (-10 * DEG + Math.sin(wc * 16 * rate + 0.9) * 8 * DEG * osc) * workW;
           farElbow += (-10 * DEG - Math.sin(wc * 16 * rate + 0.9) * 8 * DEG * osc) * workW;
           break;
@@ -1167,24 +1500,24 @@ export class RigAnimator {
     }
     // Lounge / decor visits.
     if (visitW > 0.001) {
-      const sipCycle = frac(ic / 5.2);
-      const sipRaise = smoothstep(0.08, 0.22, sipCycle) * (1 - smoothstep(0.52, 0.68, sipCycle));
-      nearArmRot = mix(nearArmRot, -112 * DEG * sipRaise - 18 * DEG, sipW);
-      farArmRot = mix(farArmRot, -22 * DEG, sipW);
-      nearElbow += -20 * DEG * sipRaise * sipW;
-      nearArmRot = mix(nearArmRot, 12 * DEG + Math.sin(ic * 0.7) * 2 * DEG * motion, admireW);
-      farArmRot = mix(farArmRot, 10 * DEG, admireW);
-      nearArmRot = mix(nearArmRot, -38 * DEG + Math.sin(wc * 14 * P.typingRate) * 10 * DEG * motion, playW);
-      farArmRot = mix(farArmRot, -36 * DEG - Math.sin(wc * 14 * P.typingRate + 1) * 10 * DEG * motion, playW);
+      // Until the bent cup arm swaps in, the hand comes forward to take the cup.
+      nearArmRot = mix(nearArmRot, -14 * DEG * lift, sipW);
+      farArmRot = mix(farArmRot, this.farArmHangs ? 0 : -22 * DEG, sipW);
+      nearElbow += -14 * DEG * sipW;
+      nearArmRot = mix(nearArmRot, 5 * DEG + Math.sin(ic * 0.7) * 2 * DEG * motion, admireW);
+      farArmRot = mix(farArmRot, 4 * DEG, admireW);
+      nearArmRot = mix(nearArmRot, -38 * DEG * lift + Math.sin(wc * 14 * P.typingRate) * 10 * DEG * motion, playW);
+      farArmRot = mix(farArmRot, -36 * DEG * lift - Math.sin(wc * 14 * P.typingRate + 1) * 10 * DEG * motion, playW);
       nearElbow += -12 * DEG * playW;
       farElbow += -12 * DEG * playW;
       nearArmRot = mix(nearArmRot, 6 * DEG, loungeW);
       farArmRot = mix(farArmRot, 4 * DEG, loungeW);
     }
-    // Idle gestures (the stretching near hand opens and reaches back and up, see `RAISE_NEAR_DEG`).
-    nearArmRot = mix(nearArmRot, this.raiseNear + STRETCH_RAISE_OFFSET_DEG * DEG, stretchE * 0.92);
-    farArmRot = mix(farArmRot, -150 * DEG, stretchE * 0.92);
-    nearArmRot = mix(nearArmRot, -122 * DEG, yawnE * 0.9);
+    // Idle gestures (the stretching near hand opens and reaches forward, see `RAISE_NEAR_DEG`).
+    nearArmRot = mix(nearArmRot, this.raiseNear + STRETCH_RAISE_OFFSET_DEG * DEG, stretchE);
+    farArmRot = mix(farArmRot, -56 * DEG * lift, stretchE);
+    nearArmRot = mix(nearArmRot, this.reachNear, yawnE);
+    farArmRot += YAWN_FAR_DEG * DEG * yawnE;
     nearElbow += -20 * DEG * yawnE;
     // Approval: raised attention hand with a small wave (standing or seated).
     const raiseW = alertW * (1 - workW) * clamp(1 - walkW * 0.8, 0, 1) * (1 - celebrateW) * (1 - stretchE);
@@ -1192,14 +1525,24 @@ export class RigAnimator {
       nearArmRot = mix(nearArmRot, this.raiseNear + Math.sin(ic * 5.5) * 7 * DEG * motion, raiseW);
       nearElbow += (-14 * DEG + Math.sin(ic * 5.5 + 0.6) * 5 * DEG * motion) * raiseW;
     }
+    if (coffeeE > 0.001) {
+      nearArmRot = mix(nearArmRot, -14 * DEG * lift, coffeeE);
+      farArmRot = mix(farArmRot, this.farArmHangs ? 0 : -22 * DEG, coffeeE);
+      nearElbow = mix(nearElbow, -14 * DEG, coffeeE);
+    }
+    const waveW = waveE * (1 - celebrateW) * (1 - raiseW);
+    if (waveW > 0.001) {
+      nearArmRot = mix(nearArmRot, this.raiseNear + Math.sin(em.progress * TAU * 5) * 9 * DEG * motion, waveW);
+      nearElbow = mix(nearElbow, (-14 + Math.sin(em.progress * TAU * 5 + 0.6) * 7 * motion) * DEG, waveW);
+    }
     if (crouchW > 0) {
-      nearArmRot = mix(nearArmRot, 16 * DEG, crouchW * 0.7);
-      farArmRot = mix(farArmRot, 14 * DEG, crouchW * 0.7);
+      nearArmRot = mix(nearArmRot, 3 * DEG, crouchW * 0.7);
+      farArmRot = mix(farArmRot, 2 * DEG, crouchW * 0.7);
     }
     if (celebrateW > 0) {
       const wave = Math.sin(this.sparkleTime * 9) * 12 * DEG * motion;
       nearArmRot = nearArmRot * (1 - celebrateW) + (this.raiseNear + CHEER_RAISE_OFFSET_DEG * DEG + wave * CHEER_NEAR_SWAY) * celebrateW;
-      farArmRot = farArmRot * (1 - celebrateW) + (-135 * DEG - wave) * celebrateW;
+      farArmRot = farArmRot * (1 - celebrateW) + (-43 * DEG * lift - wave * CHEER_NEAR_SWAY) * celebrateW;
       nearElbow = mix(nearElbow, -16 * DEG + wave * 0.5, celebrateW);
       farElbow = mix(farElbow, -16 * DEG - wave * 0.5, celebrateW);
     }
@@ -1222,9 +1565,14 @@ export class RigAnimator {
       6 * DEG * side * glanceE -
       6 * DEG * stretchE -
       9 * DEG * yawnE +
-      (-6 + 3 * Math.sin(ic * 0.6) * motion) * DEG * admireW -
-      4 * DEG * sipW * smoothstep(0.15, 0.3, frac(ic / 5.2)) +
-      4 * DEG * loungeW;
+      (-6 + 3 * Math.sin(ic * 0.6) * motion) * DEG * admireW +
+      // The head dips to meet the rising cup, then tips back with it.
+      (2.5 * cupLift - 7 * cupTip) * DEG * cupHold +
+      4 * DEG * loungeW +
+      11 * DEG * nodE * Math.max(0, Math.sin(em.progress * TAU * 2)) -
+      (5 + 2 * Math.sin(ic * 1.3) * motion) * DEG * thinkE -
+      4 * DEG * waveE +
+      2.2 * DEG * Math.sin(wc * 10.5) * talkE;
     const headMicroBob = clamp(0.35 * (evalCurve(s - 0.06, pyCurve) - evalCurve(s, pyCurve)) * Hpx * walkW, -2.5, 2.5);
 
     // Secondary motion: rigid share + deformer drives.
@@ -1248,24 +1596,24 @@ export class RigAnimator {
     const hemFlutter = (0.9 * sway * still + 2.4 * walkW + 1.6 * celebrateW + 1.2 * crouchW) * motion;
 
     // Jumps / hops lift the whole body (world px).
-    let lift = 0;
+    let hopPx = 0;
     if (!input.reduceMotion) {
       if (cheerRemain > 0) {
-        lift += Math.abs(Math.sin(TAU * cheerP)) * 26 * (1 - 0.35 * cheerP) * P.bounce;
+        hopPx += Math.abs(Math.sin(TAU * cheerP)) * 26 * (1 - 0.35 * cheerP) * P.bounce;
         // Squash + rebound on each touchdown (mid-cycle and the final landing).
         if ((this.prevCheerP < 0.5 && cheerP >= 0.5) || (this.prevCheerP < 0.995 && cheerP >= 0.995)) this.kickImpact(0.8 * P.bounce);
       }
-      if (this.hopT > 0) lift += Math.sin(Math.PI * (1 - this.hopT / MENTION_HOP_DURATION_S)) * 14 * P.bounce;
+      if (this.hopT > 0) hopPx += Math.sin(Math.PI * (1 - this.hopT / MENTION_HOP_DURATION_S)) * 14 * P.bounce;
       if (alertW > 0.05 && walkW < 0.5) {
         const phase = frac(ic / 1.4);
-        lift += (phase < 0.3 ? Math.sin((phase / 0.3) * Math.PI) * 6 : 0) * alertW * P.bounce;
+        hopPx += (phase < 0.3 ? Math.sin((phase / 0.3) * Math.PI) * 6 : 0) * alertW * P.bounce;
         if (this.prevAlertPhase < 0.3 && phase >= 0.3) this.kickImpact(0.25 * alertW * P.bounce);
         this.prevAlertPhase = phase;
       }
-      lift += this.turn.hop * 3 * P.bounce;
+      hopPx += this.turn.hop * 3 * P.bounce;
     }
     this.prevCheerP = cheerRemain > 0 ? cheerP : 0;
-    this.liftPx = lift;
+    this.liftPx = hopPx;
     // Landing squash (damped wobble), impact spring rebound, crouch and mid-air fall stretch, at the feet.
     let squash = this.impact.value + 0.06 * crouchW;
     if (this.landT > 0 && !input.reduceMotion) {
@@ -1278,7 +1626,7 @@ export class RigAnimator {
     const sy = (1 - squash + stretch) * this.scale;
     const sx = (1 + squash * 0.6 - stretch * 0.5) * this.scale * this.turn.scaleX;
     this.body.scale.set(this.turn.facing * sx, sy, 1);
-    this.body.position.y = lift + 6 * dragE;
+    this.body.position.y = hopPx + 6 * dragE;
 
     // Bones.
     const pelvis = this.mPelvis.identity().translate(pelvisX, spec.hipY + pelvisY).rotate(pelvisRot);
@@ -1296,21 +1644,62 @@ export class RigAnimator {
     let maxX = -Infinity;
     let maxY = -Infinity;
     // Raised-hand drive: the near hand opens past `OPEN_PALM_SWAP`; a prop it holds fades out just before.
-    const gestureArmWeight = Math.max(raiseW, celebrateW, stretchE, yawnE);
-    const openDrive = this.compactArms ? 0 : Math.max(raiseW, celebrateW, stretchE);
-    const heldPropFade = 1 - smoothstep(OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP, openDrive);
+    const gestureArmWeight = Math.max(raiseW, celebrateW, stretchE, yawnE, waveW, coffeeE);
+    // The far arm only takes part in two-handed gestures: for the others it goes on hanging.
+    const farGestureWeight = Math.max(celebrateW, stretchE, this.farArmHangs ? 0 : coffeeE);
+    const farVisitW = this.farArmHangs ? Math.max(0, visitW - sipW) : visitW;
+    const openDrive = Math.max(raiseW, celebrateW, stretchE, waveW);
+    const overheadNear = Math.max(celebrateW, stretchE, waveW, raiseW);
+    const overheadFar = Math.max(celebrateW, stretchE);
+    // A held cup keeps the bent mouth arm on from the swap, lowered to the chest between sips.
+    const mouthDrive = Math.max(yawnE, cupHold);
+    const holdsCup = cupHold > OPEN_PALM_SWAP && cupHold >= yawnE;
+    // Taking the cup up (and putting it down): the drawn rest arm crossfades in over the plain arm.
+    const takeCup = cupHold >= yawnE ? smoothstep(OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP, cupHold) : 0;
+    const cheerWave = Math.sin(this.sparkleTime * 9) * celebrateW;
+    const overheadSwing = (9 * cheerWave + 13 * Math.sin(em.progress * TAU * 5) * waveW * (1 - celebrateW) + 8 * Math.sin(ic * 5.5) * raiseW * (1 - celebrateW)) * DEG * motion;
+    // Hands that type, draw, write, play or sip put their book away first; reading keeps it.
+    const stowW = Math.max(this.workStyle === "reading" || this.workStyle === "none" ? 0 : workW, sipW, playW, coffeeE);
+    const stowFade = 1 - smoothstep(OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP, stowW);
+    const heldPropFade = Math.min(stowFade, 1 - smoothstep(OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP, Math.max(openDrive, mouthDrive)));
+    const ghost = this.cupGhost;
+    let ghostAlt: ArmAlt | null = null;
     for (const part of parts) {
       const { name } = part;
-      // Open-palm raised arm variant (Phase 4) while the near hand is up.
-      if (part.open) {
-        const wantOpen = openDrive > OPEN_PALM_SWAP;
-        if (wantOpen !== part.usingOpen) {
-          part.usingOpen = wantOpen;
-          part.spec = wantOpen ? part.open.spec : part.baseSpec;
-          this.setPartTexture(part, wantOpen ? part.open.texture : part.texture);
-          if (wantOpen && part.deformer) part.deformer.reset();
+      // Lifted hands swap to the art drawn for that pose: overhead, at the mouth, or the low open palm.
+      const overhead = name === "armNear" ? overheadNear : name === "armFar" ? overheadFar : 0;
+      let cupPick: CupPick | null = null;
+      if (name === "armNear" || name === "armFar") {
+        const { alts } = part;
+        cupPick = name === "armNear" && holdsCup && overhead < 0.2 ? this.pickCupArm(alts, cupLift) : null;
+        const cupArm = cupPick?.pose ?? null;
+        const pose: ArmPose | null =
+          alts.up && overhead > OPEN_PALM_SWAP
+            ? "up"
+            : cupArm
+              ? cupArm
+              : alts.sip && holdsCup && cupLift > SIP_ART_LIFT && overhead < 0.2
+                ? "sip"
+                : alts.mouth && mouthDrive > OPEN_PALM_SWAP && overhead < 0.2
+                  ? "mouth"
+                  : alts.open && openDrive > OPEN_PALM_SWAP
+                    ? "open"
+                    : null;
+        if (pose !== part.pose) {
+          part.pose = pose;
+          const alt = pose ? alts[pose] : undefined;
+          part.spec = alt ? alt.spec : part.baseSpec;
+          this.setPartTexture(part, alt ? alt.texture : part.texture);
+          if (alt && part.deformer) part.deformer.reset();
+          // Overhead far arms are lit like the head they rise beside, not like a shaded far limb.
+          if (part.baseSpec.farTint) {
+            const tint = part.spec.farTint ? this.scratchColor : this.untinted;
+            part.materials.cutout.color.copy(tint);
+            part.materials.edge.color.copy(tint);
+          }
         }
       }
+      const armAlt = part.pose ? part.alts[part.pose] : undefined;
       const p = part.spec;
       const m = part.posed;
       let own = 0;
@@ -1339,20 +1728,79 @@ export class RigAnimator {
         const far = name === "armFar";
         const swing = far ? farArmRot : nearArmRot;
         const elbow = far ? farElbow : nearElbow;
-        // The cutout's hand already points forward. Add a relaxed downward rotation when idle
-        // and keep working hands close to the torso, especially in the back and miniature views.
-        if (this.compactArms) {
-          own = (isBack ? 32 : 24) * DEG + clamp(swing, -8 * DEG, 8 * DEG);
-          drive.bend = clamp(elbow, -8 * DEG, 8 * DEG);
+        // The cutout's hand already points forward. Hang it down when idle, and cap every forward lift
+        // so the hand stays in front of the head. Back views swing around their own forward rest.
+        const gesture = far ? farGestureWeight : gestureArmWeight;
+        const relax = still * (1 - workW) * (1 - (far ? farVisitW : visitW)) * (1 - gesture);
+        if (isBack) {
+          own = (part.baseSpec.restDeg ?? (far ? BACK_REST_FAR_DEG : BACK_REST_NEAR_DEG)) * DEG * (1 - gesture) + clamp(swing * (far ? 0.6 : 0.85), this.reachNear, 8 * DEG);
+        } else if (this.compactArms) {
+          const active = Math.max(gesture, workW);
+          own = mix(24, 10, walkW) * DEG * (1 - active) + clamp(swing * mix(0.5, 0.8, active), this.reachNear, 8 * DEG);
         } else {
-          const rest = swing + 20 * DEG * still * (1 - workW) * (1 - visitW);
-          const seated = clamp(rest, -28 * DEG, 26 * DEG);
-          const tucked = 30 * DEG + clamp(swing * 0.22, -12 * DEG, 12 * DEG);
-          const restrained = isBack ? tucked : mix(rest, seated, seatW);
-          own = mix(restrained, swing, gestureArmWeight);
-          drive.bend = mix(clamp(elbow, -14 * DEG, 14 * DEG), elbow, gestureArmWeight);
+          // The near hand hangs. The far hand rests a little forward, or it would hide behind the skirt.
+          const busy = Math.max(workW, playW) * (1 - gesture);
+          const hang = swing + ((part.baseSpec.restDeg ?? (far ? FAR_REST_DEG : NEAR_REST_DEG)) * relax + (part.baseSpec.workDeg ?? 0) * busy) * DEG;
+          own = Math.max(this.reachNear, mix(hang, Math.min(hang, 26 * DEG), seatW));
+        }
+        drive.bend = mix(clamp(elbow, -14 * DEG, 14 * DEG), elbow, gesture) + (part.baseSpec.restBendDeg ?? 0) * DEG * relax;
+        // Only the hand of a split arm passes over the head, so it may not cross the face on its way up.
+        const outward = !far && !isBack && overhead > 0 && this.frontArms.some((front) => front.pose === "up");
+        if (outward) {
+          const k = smoothstep(0, OPEN_PALM_SWAP, overhead);
+          own = mix(own, (part.baseSpec.restDeg ?? NEAR_REST_DEG) * DEG + OUTWARD_SWING_DEG * DEG, k);
+          drive.bend = mix(drive.bend, (part.baseSpec.restBendDeg ?? 0) * DEG, k);
+        }
+        // Overhead and mouth art enters lowered and foreshortened, then swings to its drawn pose.
+        let reach = 1;
+        let swapFade = 1;
+        if (armAlt && part.pose === "up") {
+          const enter = 1 - smoothstep(OPEN_PALM_SWAP, 1, overhead);
+          own = armAlt.raise + overheadSwing * (far ? -1 : 1) + (far ? OVERHEAD_FAR_ENTER_DEG : outward ? -OVERHEAD_NEAR_ENTER_DEG : OVERHEAD_NEAR_ENTER_DEG) * DEG * enter;
+          reach = 1 - ARM_FORESHORTEN * enter;
+        } else if (armAlt && part.alts.hold && isCupArm(part.pose)) {
+          // The drawn cup arms, as drawn: breathing at rest, tipped at the lips. On the way up (and down) the lips
+          // drawing crossfades in over the rest drawing; neither moves, each stays where it is drawn.
+          const settle = 1.5 * Math.sin(ic * 1.6) * motion * (1 - cupLift);
+          const turn = (settle - SIP_TIP_DEG * cupTip) * DEG;
+          own = armAlt.raise + turn;
+          const next = cupPick?.next ? part.alts[cupPick.next] : undefined;
+          if (ghost && cupPick?.next && next) {
+            const fade = crossfade(cupPick.w);
+            ghostAlt = next;
+            ghost.pose = cupPick.next;
+            ghost.fade = fade.to;
+            ghost.posed.copyFrom(m).translate(next.spec.offset.x, next.spec.offset.y).rotate(next.raise + turn).scale(next.spec.scale, next.spec.scale);
+            swapFade = fade.from;
+          }
+        } else if (armAlt && (part.pose === "mouth" || part.pose === "sip")) {
+          const enter = 1 - smoothstep(OPEN_PALM_SWAP, 1, mouthDrive);
+          own = armAlt.raise + MOUTH_ENTER_DEG * DEG * enter;
+          if (holdsCup) {
+            // Lowered to the chest (with a breath of movement), lifted to the lips, tipped there.
+            const settle = 1.5 * Math.sin(ic * 1.6) * motion * (1 - cupLift);
+            own += (SIP_REST_LOWER_DEG * (1 - cupLift) + settle - SIP_TIP_DEG * cupTip) * DEG;
+          }
+          reach = 1 - ARM_FORESHORTEN * 0.5 * enter;
+        } else if (part.alts.up || part.alts.mouth || part.alts.sip) {
+          reach = 1 - ARM_FORESHORTEN * smoothstep(0.2, OPEN_PALM_SWAP, Math.max(part.alts.up ? overhead : 0, part.alts.mouth || part.alts.sip ? mouthDrive * 0.5 : 0));
+        }
+        const hold = part.alts.hold;
+        if (ghost && hold && part.pose === null && !far && takeCup > 0 && overhead < 0.2) {
+          const settle = 1.5 * Math.sin(ic * 1.6) * motion;
+          const fade = crossfade(takeCup);
+          ghostAlt = hold;
+          ghost.pose = "hold";
+          ghost.fade = fade.to;
+          ghost.posed.copyFrom(m).translate(hold.spec.offset.x, hold.spec.offset.y).rotate(hold.raise + settle * DEG).scale(hold.spec.scale, hold.spec.scale);
+          swapFade = fade.from;
+        }
+        if (swapFade !== part.swapFade) {
+          part.swapFade = swapFade;
+          this.syncPartOpacity(part);
         }
         m.translate(p.offset.x, p.offset.y).rotate(own);
+        if (reach < 1) m.scale(1, reach);
       } else if (name === "tail") {
         own = tailWag;
         m.translate(p.offset.x, p.offset.y).rotate(own);
@@ -1387,13 +1835,14 @@ export class RigAnimator {
       const th = p.height;
       part.posedPreScale.copyFrom(m);
       m.scale(p.scale, p.scale);
-      const activeDeformer = part.usingOpen ? null : part.deformer;
+      const activeDeformer = part.pose ? null : part.deformer;
       if (activeDeformer) activeDeformer.apply(drive);
-      this.writePartMatrix(part.mesh, m, tw, th, p.pivot.x, p.pivot.y, this.partDepthZ(part, isBack));
+      this.writePartMatrix(part.mesh, m, tw, th, p.pivot.x, p.pivot.y, this.liveZ(part));
       if (part.parent) {
         // An open, waving palm cannot hold a prop: fade it out before the swap and never show it while
-        // the open-palm variant is up (no-op when the parent has no loaded open-palm art).
-        const fade = part.parent.open ? (part.parent.usingOpen ? 0 : heldPropFade) : 1;
+        // the open-palm variant is up (no-op when the parent has no loaded open-palm art). A busy hand puts it away.
+        const lifts = part.parent.alts.open ?? part.parent.alts.up;
+        const fade = part.parent.pose ? 0 : lifts ? heldPropFade : stowFade;
         if (fade !== part.propFade) {
           part.propFade = fade;
           this.syncPartOpacity(part);
@@ -1432,6 +1881,21 @@ export class RigAnimator {
         }
       }
     }
+    if (ghost && ghostAlt) {
+      // The cup drawing crossfading in counts as part of the body too.
+      const { a, b, c, d, tx, ty } = ghost.posed;
+      const g = ghostAlt.spec;
+      for (let corner = 0; corner < 4; corner += 1) {
+        const lx = ((corner & 1 ? 1 : 0) - g.pivot.x) * g.width;
+        const ly = ((corner & 2 ? 1 : 0) - g.pivot.y) * g.height;
+        const x = a * lx + c * ly + tx;
+        const y = b * lx + d * ly + ty;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
     if (minX <= maxX && minY <= maxY) {
       this.bodyLocalBounds.minX = minX;
       this.bodyLocalBounds.minY = minY;
@@ -1441,7 +1905,106 @@ export class RigAnimator {
     } else {
       this.bodyLocalBounds.valid = false;
     }
+    this.layoutHeldCup(Math.max(sipW, coffeeE), ghostAlt);
     this.layoutOverlays();
+  }
+
+  /**
+   * The drawn cup arm for `lift` (0 at rest, 1 at the lips); `null` without the rest drawing. In between, the drawing
+   * at the lips (`sipArm`) crossfades in over the rest drawing (`holdArm`) with the lift.
+   */
+  private pickCupArm(alts: Readonly<Partial<Record<ArmPose, ArmAlt>>>, lift: number): CupPick | null {
+    if (!alts.hold) return null;
+    const w = alts.sip ? clamp(lift, 0, 1) : 0;
+    if (w >= 1) return { pose: "sip", next: null, w: 0 };
+    return { pose: "hold", next: w > 0 ? "sip" : null, w };
+  }
+
+  /**
+   * The mouth-bent forearm in front of the face, the cup drawing crossfading in over the near arm (`next`), and the
+   * cup in the near hand (the drawn cup arms carry their own).
+   */
+  private layoutHeldCup(holdW: number, next: ArmAlt | null): void {
+    const arm = this.turn.back ? undefined : this.front.find((p) => p.name === "armNear");
+    const headZ = this.headZ();
+    const ghost = this.cupGhost;
+    const ghostShown = ghost !== null && next !== null && arm !== undefined && arm.mesh.visible && ghost.fade * this.bodyOpacity > 0.01;
+    if (ghost) {
+      ghost.mesh.visible = ghostShown;
+      if (!ghostShown) ghost.pose = null;
+    }
+    if (ghost && ghostShown && next) {
+      // Above the near arm (or the head, as the drawing asks), the same grade and tint, its own fade.
+      if (ghost.materials.cutout.map !== next.texture) {
+        ghost.materials.cutout.map = next.texture;
+        ghost.materials.cutout.needsUpdate = true;
+        ghost.materials.edge.map = next.texture;
+        ghost.materials.edge.needsUpdate = true;
+      }
+      ghost.materials.cutout.color.copy(arm.materials.cutout.color);
+      ghost.materials.edge.color.copy(arm.materials.edge.color);
+      const opacity = ghost.fade * this.bodyOpacity;
+      ghost.materials.cutout.visible = opacity >= 0.999;
+      ghost.materials.edge.opacity = opacity;
+      ghost.edgeOnly.value = opacity >= 0.999 ? 1 : 0;
+      ghost.z = (next.inFront ? headZ + this.zStep * 0.65 : arm.z) + this.zStep * 0.05;
+      const split = this.frontArms.find((front) => front.pose === ghost.pose);
+      const quad = split && opacity < 0.999 ? split.rest : this.geometry;
+      if (ghost.mesh.geometry !== quad) {
+        ghost.mesh.geometry = quad;
+        ghost.edge.geometry = quad;
+      }
+      this.writePartMatrix(ghost.mesh, ghost.posed, next.spec.width, next.spec.height, next.spec.pivot.x, next.spec.pivot.y, ghost.z);
+    }
+    for (const front of this.frontArms) {
+      const show = arm !== undefined && arm.pose === front.pose && arm.mesh.visible;
+      front.mesh.visible = show;
+      if (show) this.writePartMatrix(front.mesh, arm.posed, arm.spec.width, arm.spec.height, arm.spec.pivot.x, arm.spec.pivot.y, headZ + this.zStep * 0.7);
+      if (front.ghost) {
+        const ghostFront = ghostShown && ghost !== null && ghost.pose === front.pose && next !== null;
+        front.ghost.mesh.visible = ghostFront;
+        if (ghostFront) this.writePartMatrix(front.ghost.mesh, ghost.posed, next.spec.width, next.spec.height, next.spec.pivot.x, next.spec.pivot.y, headZ + this.zStep * 0.72);
+      }
+    }
+    if (arm && this.armNearGeometry) {
+      // A translucent split drawing leaves its front part to the piece over the head, so no pixel blends twice.
+      const split = this.frontArms.find((front) => front.pose === arm.pose);
+      const quad = split && this.bodyOpacity * arm.propFade * arm.swapFade < 0.999 ? split.rest : this.armNearGeometry;
+      if (arm.mesh.geometry !== quad) {
+        arm.mesh.geometry = quad;
+        arm.edge.geometry = quad;
+      }
+    }
+    const cup = this.cup;
+    if (!cup) return;
+    // With the drawn cup arms the cup only ever shows in them (the rest drawing crossfades in as she takes it).
+    const fade = arm && !ghost && (arm.pose === null || arm.pose === "mouth") ? smoothstep(OPEN_PALM_PROP_FADE_START, OPEN_PALM_SWAP, holdW) : 0;
+    const opacity = fade * this.bodyOpacity;
+    cup.fade = opacity;
+    cup.mesh.visible = opacity > 0.01;
+    if (!arm || !cup.mesh.visible) return;
+    const p = arm.spec;
+    const atMouth = arm.pose === "mouth";
+    const hand = atMouth ? (this.spec.armVariants.mouthArm?.hand ?? cup.spec.fist) : cup.spec.fist;
+    let hx = hand.x * p.width;
+    let hy = hand.y * p.height;
+    const deformer = arm.pose ? null : arm.deformer;
+    if (deformer) {
+      const q = deformer.mapPoint(hx, hy, this.scratchPoint);
+      hx = q.x;
+      hy = q.y;
+    }
+    const { a, b, c, d, tx, ty } = arm.posed;
+    const lx = hx - p.pivot.x * p.width;
+    const ly = hy - p.pivot.y * p.height;
+    // The cup stays level, tipping toward the mouth as it arrives.
+    cup.posed.identity().translate(a * lx + c * ly + tx, b * lx + d * ly + ty);
+    cup.posed.scale(cup.spec.scale, cup.spec.scale);
+    cup.z = atMouth ? headZ + this.zStep * 0.8 : arm.z + this.zStep * 0.5;
+    cup.materials.cutout.visible = opacity >= 0.999;
+    cup.materials.edge.opacity = opacity;
+    cup.edgeOnly.value = opacity >= 0.999 ? 1 : 0;
+    this.writePartMatrix(cup.mesh, cup.posed, cup.spec.width, cup.spec.height, cup.spec.grip.x, cup.spec.grip.y, cup.z);
   }
 
   /**
@@ -1455,7 +2018,7 @@ export class RigAnimator {
     let sx = socket.x * parentSpec.width;
     let sy = socket.y * parentSpec.height;
     let flex = 0;
-    const parentDeformer = parent.usingOpen ? null : parent.deformer;
+    const parentDeformer = parent.pose ? null : parent.deformer;
     if (parentDeformer) {
       const q = parentDeformer.mapPoint(sx, sy, this.scratchPoint);
       sx = q.x;
@@ -1536,6 +2099,10 @@ export class RigAnimator {
     else if (mw.idle_sleeping > 0.5 && this.walkWeight < 0.5) target = "sleep";
     else if (this.celebrateT > 0) target = "happy";
     else if (mw.awaiting_approval > 0.5) target = "alert";
+    else if (this.emotes.expression) target = this.emotes.expression;
+    else if (Math.max(this.gestures.weight("yawn"), this.gestures.weight("stretch")) > 0.35) target = "sleep";
+    // Eyes close while the cup is tipped at the lips.
+    else if (this.sipTip > 0.4) target = "sleep";
     else if (this.workWeight > 0.5 && mw.running_turn > 0.5) target = "focused";
     this.expressions.update(input.dt, target, input.reduceMotion);
   }
@@ -1620,11 +2187,12 @@ export class RigAnimator {
 
     const cheerRemain = this.celebrateT > 0 && this.celebrateT <= CELEBRATION_DURATION_S ? this.celebrateT : 0;
     const celebrating = cheerRemain > 0;
-    const p = celebrating ? 1 - cheerRemain / CELEBRATION_DURATION_S : 0;
+    const sparkling = !celebrating && this.emotes.active === "sparkle" && !input.dragging;
+    const p = celebrating ? 1 - cheerRemain / CELEBRATION_DURATION_S : sparkling ? this.emotes.progress : 0;
     const fade = Math.sin(Math.PI * clamp(p, 0, 1));
     const cy = this.headTopPx * 0.55 + this.liftPx;
     this.sparkles.forEach((sparkle, i) => {
-      const show = celebrating && (!input.reduceMotion || i === 0);
+      const show = (celebrating || sparkling) && (!input.reduceMotion || i === 0);
       sparkle.visible = show;
       if (!show) return;
       if (input.reduceMotion) {

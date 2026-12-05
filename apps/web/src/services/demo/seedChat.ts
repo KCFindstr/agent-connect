@@ -9,11 +9,13 @@ import {
   systemMessage,
   toolCallEntry,
 } from "../chatFactory";
+import { seatNoticeText } from "../seatNotices";
 import { childThreadKey, podThreadKey, seatThreadKey } from "../threadKeys";
 import type { ChatEntry, ChatThreads } from "../types";
 import {
   CHILD_EXPLORE_SCOUT,
   CHILD_TEST_RUNNER,
+  DEMO_SEAT_NOTICES,
   MINUTE_MS,
   POD_ART,
   POD_CORE,
@@ -58,7 +60,8 @@ export function seedChatThreads(locale: Locale = "en"): ChatThreads {
   const exploreScoutName = t("demo.subagent.exploreScout.name");
   return {
     [seatThreadKey(SEAT_GEMINI)]: [
-      seeded("seed-chat-gemini-1", humanMessage(t("demo.chat.gemini.1"), "delivered", isoAgo(16 * MINUTE_MS))),
+      { ...seeded("seed-chat-gemini-1", humanMessage(t("demo.chat.gemini.1"), "delivered", isoAgo(16 * MINUTE_MS))), turnId: "demo-gemini-crest" },
+      { kind: "plan", id: "seed-chat-gemini-plan", seatId: SEAT_GEMINI, turnId: "demo-gemini-crest", text: t("demo.chat.gemini.plan"), createdAt: isoAgo(15.5 * MINUTE_MS) },
       seeded("seed-chat-gemini-2", agentMessage(SEAT_GEMINI, "Gemini", t("demo.chat.gemini.2"), isoAgo(15 * MINUTE_MS))),
       seeded(
         "seed-chat-gemini-3",
@@ -115,8 +118,13 @@ export function seedChatThreads(locale: Locale = "en"): ChatThreads {
         ),
       ),
       seeded("seed-chat-gpt-5", systemMessage(t("demo.chat.gpt.sys1"), isoAgo(2 * MINUTE_MS))),
+      ...DEMO_SEAT_NOTICES.map(({ code, details }, index) => seeded(
+        "seed-chat-gpt-" + code,
+        systemMessage(seatNoticeText((key, params) => translate(locale, key, params), code, details), isoAgo((3 - index) * 15_000)),
+      )),
     ],
     [seatThreadKey(SEAT_ARCHIVIST)]: [
+      { ...seeded("seed-chat-archivist-prompt", humanMessage(t("demo.chat.archivist.prompt"), "delivered", isoAgo(91 * MINUTE_MS))), turnId: "demo-archivist-notes" },
       seeded("seed-chat-archivist-1", agentMessage(SEAT_ARCHIVIST, archivistName, t("demo.chat.archivist.1"), isoAgo(90 * MINUTE_MS))),
     ],
     [childThreadKey(SEAT_GPT, CHILD_TEST_RUNNER)]: [

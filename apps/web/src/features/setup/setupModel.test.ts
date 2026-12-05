@@ -1,0 +1,124 @@
+import type { HarnessHealth, RepositoryInspection } from "@acr/shared-types";
+
+import { en, zhCN } from "../../i18n";
+import type { ChatEntry } from "../../services";
+import { createDemoSandboxClient } from "../../services/demoSandbox";
+import { rejectionMessage } from "../../services/errors";
+import { canEditSeatModel } from "../agents/SeatModelButton";
+import { launchRejectionText, useHarnessHealth } from "../../stores";
+import { SETUP_STEPS, isSetupStep } from "../../stores/setupWizardStore";
+import { defaultModelLabel, effortHints, healthAdvice, isUsable, modelHints, quotaWindowLabel } from "../harness/harnessModel";
+import type { TestRun } from "./setupModel";
+import { neighbourStep, repositoryNote, testProgress } from "./setupModel";
+
+function assert(condition: boolean, message: string): void {
+  if (!condition) throw new Error(`setup: ${message}`);
+}
+
+const health = (over: Partial<HarnessHealth>): HarnessHealth => ({
+  harness: "codex",
+  displayName: "Codex",
+  state: "ready",
+  version: "2.0.0",
+  testedVersion: "1.0.0",
+  minimumVersion: "0.9.0",
+  displayPath: null,
+  auth: "signed_in",
+  accountLabel: null,
+  quota: [],
+  models: [],
+  reasonCode: null,
+  checkedAt: "2026-12-03T00:00:00Z",
+  ...over,
+});
+
+const reply = (id: string, text: string, turnStatus?: "streaming" | "completed" | "failed"): ChatEntry =>
+  ({ kind: "message", id, createdAt: "2026-12-03T00:00:00Z", author: "agent", authorLabel: "", seatId: "s", text, turnStatus }) as ChatEntry;
+
+export function runSetupTests(): { passed: number } {
+  let passed = 0;
+
+  // Steps
+  assert(SETUP_STEPS.length === 8 && new Set(SETUP_STEPS).size === 8, "eight different steps");
+  assert(SETUP_STEPS.every((step) => /^[A-Za-z0-9_-]{1,32}$/.test(step)), "every step id fits what the daemon stores");
+  assert(neighbourStep("welcome", -1) === null && neighbourStep("finish", 1) === null && neighbourStep("clis", 1) === "project", "steps follow each other and stop at the ends");
+  assert(isSetupStep("test") && !isSetupStep("nope") && !isSetupStep(null), "an unknown remembered step is ignored");
+  passed += 1;
+
+  // Health wording: every state and every known reason has advice in both languages
+  assert(healthAdvice(health({})) === null && isUsable(health({})) && isUsable(health({ state: "untested_version" })), "ready and newer CLIs can be used");
+  for (const state of ["signed_out", "outdated", "handshake_failed", "blocked", "missing"] as const) {
+    for (const reasonCode of [null, "NOT_FOUND", "DACL_UNSAFE", "PATH_NOT_TRUSTED", "PROBE_TIMEOUT", "DRIVER_UNAVAILABLE", "SOMETHING_NEW"]) {
+      const advice = healthAdvice(health({ state, reasonCode }));
+      assert(advice !== null && advice.key in en && advice.key in zhCN, `${state}/${reasonCode} has advice`);
+    }
+    assert(!isUsable(health({ state })), `${state} cannot be used`);
+  }
+  assert(healthAdvice(health({ state: "signed_out" }))?.signIn === true && !isUsable(null), "signed out offers the sign-in command");
+  passed += 1;
+
+  // Quota windows
+  const window = (windowMinutes: number | null) => quotaWindowLabel({ label: "primary", usedPercent: 1, windowMinutes, resetsAt: null });
+  const five = window(300);
+  const week = window(10_080);
+  const none = window(null);
+  assert("key" in five && five.key === "harness.quota.hours" && five.count === 5, "300 minutes is the 5-hour limit");
+  assert("key" in week && week.key === "harness.quota.days" && week.count === 7, "10080 minutes is the 7-day limit");
+  assert("text" in none && none.text === "primary", "without a length the CLI's own label is kept");
+  passed += 1;
+
+  // Models
+  const offered = health({ models: [{ id: "a", label: "Model A", isDefault: true, efforts: ["low", "max"], defaultEffort: null, description: null, inputs: null }, { id: "b", label: "Model B", isDefault: false, efforts: [], defaultEffort: null, description: null, inputs: null }] });
+  assert(modelHints(offered, ["", "b", "z"]).map(({ id }) => id).join() === "a,b,z", "the CLI's models come first, used ones follow, nothing repeats");
+  assert(modelHints(health({ models: [{ id: "default", label: "Default", isDefault: true, efforts: ["low"], defaultEffort: null, description: null, inputs: null }] }), []).length === 0, "the CLI's own default entry is the empty choice");
+  assert(defaultModelLabel(offered) === "Model A" && defaultModelLabel(null) === null, "the default model's name");
+  assert(effortHints(offered, "").join() === "low,max" && effortHints(offered, "b").length === 0 && effortHints(null, "a").length === 0, "levels come from the chosen or the default model and are never made up");
+  passed += 1;
+
+  // Repository note
+  const repo = (over: Partial<RepositoryInspection>): RepositoryInspection => ({ isGit: true, branch: "main", dirty: false, remoteHost: null, displayName: "x", ...over });
+  assert(repositoryNote(repo({})).map(({ key }) => key).join() === "setup.project.git,setup.project.clean", "a clean repository");
+  assert(repositoryNote(repo({ dirty: true, branch: null })).map(({ key }) => key).join() === "setup.project.gitDetached,setup.project.dirty", "a dirty repository without a branch");
+  assert(repositoryNote(repo({ isGit: false }))[0]?.tone === "warn", "a plain folder is a warning");
+  passed += 1;
+
+  // Test prompt
+  const run: TestRun = { sentAt: 0, accepted: null, before: new Set(["old"]) };
+  const sent: TestRun = { ...run, accepted: true };
+  const thread = [reply("old", "before", "completed")];
+  assert(testProgress(run, thread, false, false).phase === "sending", "nothing back yet");
+  assert(testProgress(sent, thread, false, false).phase === "working", "an older answer is not this answer");
+  assert(testProgress(sent, [...thread, reply("new", "I am", "streaming")], false, false).phase === "working", "a streaming answer is still running");
+  const answered = testProgress(sent, [...thread, reply("new", "In repo.", "completed")], false, false);
+  assert(answered.phase === "answered" && answered.text === "In repo.", "the new answer is shown");
+  assert(testProgress(sent, thread, false, true).phase === "approval", "a permission question is reported");
+  assert(testProgress(sent, thread, true, false).phase === "failed" && testProgress({ ...run, accepted: false }, thread, false, false).phase === "failed", "a refused launch or prompt is a failure");
+  assert(testProgress(sent, [...thread, reply("new", "half", "failed")], false, false).phase === "failed", "a failed turn is not an answer");
+  passed += 1;
+
+  // Launch refusals
+  useHarnessHealth.getState().reset();
+  useHarnessHealth.getState().reject("s1", { code: "UNSUPPORTED_MODEL", message: "raw" });
+  const expected = "GPT can't use this model. Choose another in the agent's model menu.";
+  for (const code of ["UNSUPPORTED_MODEL", "model_not_available"] as const) {
+    const rejection = { code, message: "raw" };
+    assert(rejectionMessage(rejection, "GPT") === expected && launchRejectionText(rejection, "GPT") === expected, "the seat notice and transport errors name the agent");
+  }
+  const seat = { harness: "codex", lifecycleState: "active" } as const;
+  const writable = createDemoSandboxClient({ companionPreview: "write" });
+  const readOnly = createDemoSandboxClient({ companionPreview: "read" });
+  assert(!writable.capabilities.seatLifecycle && canEditSeatModel(writable.capabilities.seatModel, seat), "a Companion write grant works without seat lifecycle");
+  assert(!canEditSeatModel(readOnly.capabilities.seatModel, seat) && !canEditSeatModel(true, { ...seat, lifecycleState: "retired" }), "the model stays read-only without its grant or for a retired seat");
+  writable.dispose();
+  readOnly.dispose();
+  assert(launchRejectionText({ code: "NOT_FOUND", message: "raw" }) === "raw", "an unknown one keeps the daemon's message");
+  assert(launchRejectionText({ code: "OWN_WRITER_LEASE_HELD", message: "raw" }, "GPT") === "GPT's last process may still be running in this folder. Nothing was sent.", "a blocked writer explains that the prompt was never sent");
+  useHarnessHealth.getState().clearRejection("other");
+  assert(useHarnessHealth.getState().rejections["s1"] !== undefined, "clearing one agent leaves the others");
+  useHarnessHealth.getState().clearRejection("s1");
+  assert(Object.keys(useHarnessHealth.getState().rejections).length === 0, "cleared");
+  useHarnessHealth.getState().reset();
+  passed += 1;
+
+  return { passed };
+}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-working-tree-changes"
+description = "Enables the get_working_tree_changes command without any pre-configured scope."
+commands.allow = ["get_working_tree_changes"]
+
+[[permission]]
+identifier = "deny-get-working-tree-changes"
+description = "Denies the get_working_tree_changes command without any pre-configured scope."
+commands.deny = ["get_working_tree_changes"]

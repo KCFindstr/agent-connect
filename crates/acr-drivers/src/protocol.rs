@@ -28,8 +28,20 @@ pub enum DriverError {
     #[error("harness binary unavailable or refused: {0}")]
     BinaryUnavailable(String),
 
+    #[error("harness binary not found")]
+    HarnessNotFound,
+
+    #[error("harness binary DACL is unsafe")]
+    UnsafeDacl,
+
     #[error("schema drift or init verification oracle failed: {0}")]
     VerificationFailed(String),
+
+    #[error("harness cannot launch: {0:?}")]
+    HarnessRejected(acr_core::error::RejectionCode),
+
+    #[error("harness requires sign-in")]
+    AuthRequired,
 
     #[error("schema drift detected (cli={cli_version}): {reason}")]
     SchemaDrift { cli_version: String, reason: String },
@@ -85,6 +97,7 @@ pub enum DriverError {
     #[error("post-spawn bootstrap failed: {reason}")]
     PostSpawnFailed {
         reason: String,
+        rejection_code: Option<acr_core::error::RejectionCode>,
         termination_proof: Option<ProcessTreeTerminationProof>,
     },
 }
@@ -115,6 +128,10 @@ impl DriverError {
                 RejectionCode::InvalidInput,
                 "invalid or unauthorized provider endpoint",
             ),
+            Self::HarnessRejected(code) => CoreError::rejected(*code, "harness cannot launch"),
+            Self::AuthRequired => {
+                CoreError::rejected(RejectionCode::HarnessSignedOut, "harness requires sign-in")
+            }
             Self::VerificationFailed(_) => CoreError::rejected(
                 RejectionCode::UntrustedWorkspace,
                 "workspace trust or launch verification failed",
@@ -124,7 +141,7 @@ impl DriverError {
                 "driver security policy denied operation",
             ),
             Self::SchemaDrift { cli_version, .. } => {
-                // P0.7: Emit ONLY numeric `{major}.{minor}.{patch}` or static `"unrecognized"` —
+                // P0.7: Emit ONLY numeric `{major}.{minor}.{patch}` or static `"unrecognized"`
                 // NEVER echo arbitrary raw prerelease or provider-controlled banner text on wire!
                 let safe_ver = crate::discovery::SemVer::parse_from_banner(cli_version)
                     .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
@@ -154,10 +171,16 @@ impl DriverError {
                 RejectionCode::ServiceUnavailable,
                 "harness driver operation timed out",
             ),
-            Self::BinaryUnavailable(_) => CoreError::rejected(
-                RejectionCode::ServiceUnavailable,
-                "verified harness binary unavailable",
-            ),
+            Self::BinaryUnavailable(_) | Self::HarnessNotFound | Self::UnsafeDacl => {
+                CoreError::rejected(
+                    RejectionCode::ServiceUnavailable,
+                    "verified harness binary unavailable",
+                )
+            }
+            Self::PostSpawnFailed {
+                rejection_code: Some(code),
+                ..
+            } => CoreError::rejected(*code, "harness bootstrap verification failed"),
             Self::Transport(_) | Self::Closed | Self::PostSpawnFailed { .. } => {
                 CoreError::rejected(
                     RejectionCode::ServiceUnavailable,
@@ -178,15 +201,11 @@ pub fn derive_launch_policy_revision(request: &DriverLaunchRequest) -> PolicyRev
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(format!(
-        "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}",
+        "{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
         request.approval_mode,
         request.autonomy_mode,
         request.collaboration_mode,
         request.trust_profile,
-        request
-            .approved_trust_settings_hash
-            .as_deref()
-            .unwrap_or(""),
         request.canonical_cwd,
         request.daemon_epoch,
         request.conn_gen,
@@ -214,9 +233,28 @@ pub type DriverResult<T> = Result<T, DriverError>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_fork: Option<ClaudeFork>,
     pub harness_session_id: String,
     pub canonical_cwd: String,
-    pub trust_settings_hash: String,
+    pub trust_profile: TrustProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeFork {
+    pub resume_at: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Default)]
+pub struct NativeFileRewind {
+    pub restored: Option<u64>,
+    pub skipped: Vec<String>,
+}
+
+pub enum ClaudeRewindParent {
+    SessionStart,
+    Message(String),
 }
 
 /// Sanitized launch inputs passed to `AgentDriver::prepare_launch` (P1-4 & P1-13).
@@ -230,12 +268,11 @@ pub struct DriverLaunchRequest {
     pub conn_gen: ConnGen,
     pub canonical_cwd: String,
     pub model_slug: String,
+    pub effort: Option<String>,
     pub approval_mode: ApprovalMode,
     pub autonomy_mode: AutonomyMode,
     pub collaboration_mode: CollaborationMode,
     pub trust_profile: TrustProfile,
-    /// SHA-256 fingerprint of approved workspace hooks/MCPs (required for `UserTrusted`, P1-4).
-    pub approved_trust_settings_hash: Option<String>,
     pub resume_binding: Option<ResumeBinding>,
     /// Path to daemon-composed `0600`/owner-ACL MCP config (containing one-time nonce).
     pub mcp_config_path: Option<String>,
@@ -285,6 +322,8 @@ pub struct VerifiedLaunchPlan {
     pub(crate) verified_schema_hash: String,
     pub(crate) negotiated_capabilities: DriverCapabilities,
     pub(crate) request: DriverLaunchRequest,
+    pub(crate) isolate_project_config: bool,
+    pub(crate) accepted_claude_settings: Option<BTreeMap<String, String>>,
     pub(crate) proof: LaunchVerificationProof,
 }
 
@@ -307,6 +346,8 @@ impl VerifiedLaunchPlan {
             verified_schema_hash,
             negotiated_capabilities,
             request,
+            isolate_project_config: false,
+            accepted_claude_settings: None,
             proof: LaunchVerificationProof {
                 driver_id: driver_id.into(),
                 canonical_executable_path,
@@ -314,6 +355,20 @@ impl VerifiedLaunchPlan {
                 policy_revision,
             },
         }
+    }
+
+    pub fn with_isolated_project_config(mut self) -> Self {
+        self.isolate_project_config = true;
+        self
+    }
+
+    pub fn isolates_project_config(&self) -> bool {
+        self.isolate_project_config
+    }
+
+    pub fn with_accepted_claude_settings(mut self, files: BTreeMap<String, String>) -> Self {
+        self.accepted_claude_settings = Some(files);
+        self
     }
 
     pub fn driver_id(&self) -> &str {
@@ -431,6 +486,8 @@ pub enum DriverRequest {
         native_request_id: NativeRequestId,
         choice_id: Option<String>,
         choice: ApprovalChoice,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     SubmitUserInput {
         native_request_id: NativeRequestId,
@@ -514,6 +571,7 @@ impl std::fmt::Debug for DriverRequest {
                 native_request_id,
                 choice_id,
                 choice,
+                ..
             } => f
                 .debug_struct("ResolveApproval")
                 .field("native_request_id", native_request_id)
@@ -618,6 +676,8 @@ pub enum EventOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequestPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     pub native_request_id: NativeRequestId,
     pub child_id: Option<String>,
     pub thread_id: Option<String>,
@@ -711,7 +771,16 @@ pub enum DriverEvent {
     AssistantDelta {
         turn_id: String,
         child_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
         text_delta: String,
+    },
+    /// Authoritative text for an entire turn (no item ID) or one completed assistant item.
+    AssistantSnapshot {
+        turn_id: String,
+        item_id: Option<String>,
+        text: String,
+        truncated: bool,
     },
     ToolStarted {
         turn_id: String,
@@ -732,8 +801,28 @@ pub enum DriverEvent {
         turn_id: String,
         unified_diff: String,
     },
+    FileEdited {
+        turn_id: String,
+        path: String,
+        before: Option<String>,
+        after: Option<String>,
+        patch: Option<String>,
+        whole_file: bool,
+        change_kind: Option<acr_core::review::FileChangeKind>,
+        old_path: Option<String>,
+    },
+    CheckpointRecorded {
+        turn_id: String,
+    },
+    PlanUpdated {
+        turn_id: String,
+        text: String,
+    },
     ApprovalRequested {
         payload: ApprovalRequestPayload,
+    },
+    CliReviewDecided {
+        review: acr_core::runtime::CliReviewDecision,
     },
     ApprovalResolvedExternally {
         native_request_id: NativeRequestId,
@@ -743,6 +832,10 @@ pub enum DriverEvent {
     },
     Subagent {
         event: SubagentEvent,
+    },
+    TurnModelReported {
+        turn_id: String,
+        actual_model: String,
     },
     UsageReported {
         sample: UsageSample,
@@ -774,6 +867,19 @@ pub enum DriverEvent {
     },
 }
 
+/// Maximum retained assistant text in a normalized completion frame or one chat message.
+pub const MAX_ASSISTANT_TEXT_BYTES: usize = 16 * 1024;
+
+/// Appends UTF-8 text without splitting a code point. Returns whether text was left out.
+pub fn append_bounded_text(output: &mut String, input: &str, limit: usize) -> bool {
+    let mut end = input.len().min(limit.saturating_sub(output.len()));
+    while !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.push_str(&input[..end]);
+    end != input.len()
+}
+
 /// Immutable fenced envelope wrapping every event emitted by a driver session (P0-2, P1-2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -783,18 +889,6 @@ pub struct FencedDriverEvent {
     pub origin: EventOrigin,
     pub emitted_at: DateTime<Utc>,
     pub event: DriverEvent,
-}
-
-/// Receipt proving a structured harness session released ownership cleanly for PTY handoff (`P1.7`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionReleaseReceipt {
-    pub connection_id: ConnectionId,
-    pub harness_session_id: Option<String>,
-    #[serde(default)]
-    pub fence: Option<SessionFence>,
-    pub same_session_resumable: bool,
-    pub released_at: DateTime<Utc>,
 }
 
 /// OS-verified proof that a seat's child process tree has fully terminated (`P0.2`).

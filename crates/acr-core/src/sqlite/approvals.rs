@@ -1,15 +1,14 @@
-//! Concurrent Approval Queue, Atomic Pending->Decided CAS, Expiry & Standing Grants (P0-3, P1-1, P1-12, G2, G4).
+//! Concurrent Approval Queue, Atomic Pending->Decided CAS, Expiry (P0-3, P1-1, P1-12, G2, G4).
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, NativeRequestId, ProjectId, SeatId};
+use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, NativeRequestId, SeatId};
 use crate::policy::{
     ApprovalDecisionRequest, ApprovalFullPayloadView, Principal, RemoteApprovalPolicy,
-    StandingGrant,
 };
 use crate::runtime::{
     ApprovalChoice, ApprovalDecisionState, ApprovalDeliveryState, ApprovalRecord,
@@ -20,21 +19,36 @@ use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
 impl SqliteStore {
     pub async fn record_pending_approval(&self, approval: &ApprovalRecord) -> CoreResult<()> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Self::record_pending_approval_tx(&mut conn, approval).await
+    }
+
+    async fn record_pending_approval_tx(
+        conn: &mut sqlx::SqliteConnection,
+        approval: &ApprovalRecord,
+    ) -> CoreResult<()> {
         let req_payload_json = serde_json::to_string(&approval.request_payload)?;
         let allowed_json = serde_json::to_string(&approval.allowed_choices)?;
         let created_at = approval.created_at.to_rfc3339();
         let created_at_ms = approval.created_at.timestamp_millis();
-        let expires_at = approval.expires_at.to_rfc3339();
-        let expires_at_ms = approval.expires_at.timestamp_millis();
+        let expires_at = approval.expires_at.map(|deadline| deadline.to_rfc3339());
+        let expires_at_ms = approval
+            .expires_at
+            .map(|deadline| deadline.timestamp_millis());
 
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO approvals (
                 approval_id, connection_id, seat_id, child_id, daemon_epoch, conn_gen,
                 native_request_id_kind, native_request_id_value, thread_id, turn_id, item_id,
                 title, request_payload_json, canonical_payload, payload_byte_len, canonical_action_digest,
                 cwd, risk_class, allowed_choices_json, decision_state, delivery_state, vendor_resolution,
                 created_at, created_at_ms, expires_at, expires_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+             WHERE NOT EXISTS (SELECT 1 FROM harness_sessions WHERE connection_id = ? AND approval_cutoff = 1)",
         )
         .bind(&approval.approval_id)
         .bind(&approval.connection_id)
@@ -62,10 +76,126 @@ impl SqliteStore {
         .bind(created_at_ms)
         .bind(&expires_at)
         .bind(expires_at_ms)
-        .execute(&self.pool)
+        .bind(&approval.connection_id)
+        .execute(conn)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if inserted.rows_affected() == 0 {
+            return Err(CoreError::rejected(
+                RejectionCode::WorkspaceUntrusted,
+                "approval admission closed after workspace trust changed",
+            ));
+        }
         Ok(())
+    }
+
+    pub async fn record_cli_review(
+        &self,
+        fence: &crate::runtime::SessionFence,
+        review: &crate::runtime::CliReviewDecision,
+        now: chrono::DateTime<Utc>,
+    ) -> CoreResult<bool> {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            &fence.seat_id,
+            &fence.harness_session_id,
+            &review.turn_id,
+            &review.review_id,
+        ))?));
+        let id = format!("cli-review-{digest}");
+        let payload = PendingRequestPayload::ToolApproval {
+            canonical_payload: String::new(),
+            payload_byte_len: 0,
+            canonical_action_digest: hex::encode(Sha256::digest([])),
+            cwd: None,
+            risk_class: review.risk,
+            offered_choices: Vec::new(),
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO approvals (
+                approval_id, connection_id, seat_id, daemon_epoch, conn_gen, native_request_id_kind,
+                native_request_id_value, turn_id, title, request_payload_json, canonical_payload, payload_byte_len,
+                canonical_action_digest, risk_class, allowed_choices_json, decision_state, delivery_state,
+                vendor_resolution, chosen, decided_by, created_at, created_at_ms
+            ) SELECT ?, h.connection_id, h.seat_id, h.daemon_epoch, h.conn_gen, 'str', ?, ?, ?, ?, '', 0, ?, ?,
+                '[]', 'decided', 'acked_by_vendor', 'resolved_by_vendor', ?, 'cli_reviewer', ?, ?
+            FROM harness_sessions h WHERE h.connection_id = ? AND h.seat_id = ? AND h.daemon_epoch = ?
+                AND h.conn_gen = ? AND h.closed_at IS NULL AND h.approval_cutoff = 0
+            ON CONFLICT DO NOTHING"
+        )
+        .bind(&id).bind(&id).bind(&review.turn_id).bind(&review.title).bind(serde_json::to_string(&payload)?)
+        .bind(hex::encode(Sha256::digest([]))).bind(enum_str(&review.risk)?).bind(enum_str(&review.choice)?)
+        .bind(now.to_rfc3339()).bind(now.timestamp_millis()).bind(&fence.connection_id).bind(&fence.seat_id)
+        .bind(self.daemon_epoch()).bind(fence.conn_gen).execute(&self.pool).await
+        .map_err(|error| CoreError::Storage(error.to_string()))?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
+    pub async fn record_world_question(
+        &self,
+        seat_id: &str,
+        connection_id: &str,
+        questions: Vec<crate::runtime::InteractiveQuestion>,
+    ) -> CoreResult<String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let fence: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as("SELECT h.conn_gen, h.harness_session_id, o.harness_turn_id FROM operations o JOIN harness_sessions h ON h.connection_id = o.connection_id AND h.conn_gen = o.conn_gen AND h.daemon_epoch = o.daemon_epoch JOIN seat_instances s ON s.seat_id = o.seat_id WHERE o.seat_id = ? AND h.seat_id = o.seat_id AND o.connection_id = ? AND o.daemon_epoch = ? AND o.state IN ('dispatching', 'accepted') AND h.closed_at IS NULL AND s.lifecycle_state = 'active' AND s.harness <> 'claude_code' LIMIT 1")
+            .bind(seat_id).bind(connection_id).bind(self.daemon_epoch).fetch_optional(&mut *tx).await.map_err(|e| CoreError::Storage(e.to_string()))?;
+        let Some((conn_gen, thread_id, turn_id)) = fence else {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "an active seat turn is required to ask a question",
+            ));
+        };
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approvals WHERE seat_id = ? AND daemon_epoch = ? AND approval_id GLOB 'worldq-*' AND decision_state = 'pending'")
+            .bind(seat_id).bind(self.daemon_epoch).fetch_one(&mut *tx).await.map_err(|e| CoreError::Storage(e.to_string()))?;
+        if pending >= 8 {
+            return Err(CoreError::rejected(
+                RejectionCode::QueueFull,
+                "answer the existing questions before asking more",
+            ));
+        }
+        let id = format!("worldq-{}", Uuid::new_v4().simple());
+        let canonical_payload = serde_json::to_string(&questions)?;
+        let record = ApprovalRecord {
+            approval_id: id.clone(),
+            connection_id: connection_id.into(),
+            seat_id: seat_id.into(),
+            child_id: None,
+            daemon_epoch: self.daemon_epoch,
+            conn_gen,
+            native_request_id: id.clone(),
+            native_request_key: NativeRequestId::Str { value: id.clone() },
+            thread_id,
+            turn_id,
+            item_id: None,
+            title: "Agent asks a question".into(),
+            payload_byte_len: canonical_payload.len() as u32,
+            canonical_action_digest: hex::encode(Sha256::digest(canonical_payload.as_bytes())),
+            canonical_payload,
+            cwd: None,
+            risk_class: ApprovalRiskClass::Low,
+            allowed_choices: vec![ApprovalChoice::AllowOnce, ApprovalChoice::Cancel],
+            offered_choices: Vec::new(),
+            questions: questions.clone(),
+            request_payload: PendingRequestPayload::UserInputQuestions { questions },
+            state: ApprovalState::Pending,
+            decision_state: ApprovalDecisionState::Pending,
+            delivery_state: ApprovalDeliveryState::NotSent,
+            vendor_resolution: VendorResolutionState::Open,
+            chosen: None,
+            decided_by: None,
+            created_at: Utc::now(),
+            expires_at: None,
+        };
+        Self::record_pending_approval_tx(&mut tx, &record).await?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(id)
     }
 
     pub async fn list_pending_approvals(
@@ -106,13 +236,29 @@ impl SqliteStore {
         Ok(res.rows_affected())
     }
 
+    /// Expires one pending request once its vendor deadline has passed.
+    pub async fn expire_due_approval(
+        &self,
+        approval_id: &str,
+        epoch: DaemonEpoch,
+    ) -> CoreResult<bool> {
+        let result = sqlx::query("UPDATE approvals SET decision_state = 'expired' WHERE approval_id = ? AND daemon_epoch = ? AND decision_state = 'pending' AND vendor_resolution = 'open' AND expires_at_ms <= ?")
+            .bind(approval_id)
+            .bind(epoch)
+            .bind(Utc::now().timestamp_millis())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Expires all pending approvals belonging to a closed/replaced connection generation (G2).
     pub async fn expire_approvals_for_connection(
         &self,
         connection_id: &ConnectionId,
     ) -> CoreResult<u64> {
         let res = sqlx::query(
-            "UPDATE approvals SET decision_state = 'expired' WHERE connection_id = ? AND decision_state = 'pending'",
+            "UPDATE approvals SET decision_state = 'expired' WHERE connection_id = ? AND decision_state = 'pending' AND approval_id NOT GLOB 'worldq-*'",
         )
         .bind(connection_id)
         .execute(&self.pool)
@@ -215,11 +361,13 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let row = sqlx::query(
-            "SELECT approval_id, seat_id, connection_id, daemon_epoch, conn_gen, title, allowed_choices_json, request_payload_json, canonical_payload, payload_byte_len, canonical_action_digest, cwd, risk_class, expires_at, expires_at_ms
+            "SELECT approval_id, seat_id, connection_id, daemon_epoch, conn_gen, title, allowed_choices_json, request_payload_json, canonical_payload, payload_byte_len, canonical_action_digest, cwd, risk_class, expires_at, expires_at_ms, decision_state
              FROM approvals
-             WHERE approval_id = ? AND decision_state = 'pending' AND vendor_resolution = 'open'",
+             WHERE approval_id = ? AND ((decision_state = 'pending' AND vendor_resolution = 'open')
+                 OR (? AND decision_state = 'decided'))",
         )
         .bind(approval_id)
+        .bind(matches!(principal, Principal::Desktop))
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?
@@ -246,17 +394,22 @@ impl SqliteStore {
         .await?;
 
         let now_ms = Utc::now().timestamp_millis();
-        let expires_at_ms: i64 = row
+        let expires_at_ms: Option<i64> = row
             .try_get("expires_at_ms")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if now_ms > expires_at_ms {
+        let pending = row.get::<&str, _>("decision_state") == "pending";
+        if pending && expires_at_ms.is_some_and(|deadline| now_ms >= deadline) {
             return Err(CoreError::rejected(
                 RejectionCode::StaleConnGen,
                 "approval request has expired",
             ));
         }
 
-        let challenge_token = Uuid::new_v4().to_string();
+        let challenge_token = if pending {
+            Uuid::new_v4().to_string()
+        } else {
+            String::new()
+        };
         let canonical_action_digest: String = row
             .try_get("canonical_action_digest")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -303,14 +456,14 @@ impl SqliteStore {
             .bind(&device_id)
             .bind(&canonical_action_digest)
             .bind(payload_byte_len)
-            .bind(expires_at_ms)
+            .bind(expires_at_ms.unwrap_or(i64::MAX))
             .bind(browser_session_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         }
 
-        let exp_raw: String = row
+        let exp_raw: Option<String> = row
             .try_get("expires_at")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         let view = ApprovalFullPayloadView {
@@ -334,7 +487,7 @@ impl SqliteStore {
             payload_byte_len: u32::try_from(payload_byte_len).unwrap_or(u32::MAX),
             canonical_action_digest,
             risk_class,
-            expires_at: parse_rfc3339(&exp_raw)?,
+            expires_at: exp_raw.as_deref().map(parse_rfc3339).transpose()?,
             remote_challenge_token: challenge_token,
             allowed_choices,
             payload,
@@ -504,8 +657,8 @@ impl SqliteStore {
         }
 
         let now_ms = Utc::now().timestamp_millis();
-        let expires_at_ms: i64 = row.get("expires_at_ms");
-        if now_ms > expires_at_ms {
+        let expires_at_ms: Option<i64> = row.get("expires_at_ms");
+        if expires_at_ms.is_some_and(|deadline| now_ms >= deadline) {
             return Err(CoreError::rejected(
                 RejectionCode::StaleConnGen,
                 "approval request expired",
@@ -550,35 +703,49 @@ impl SqliteStore {
         let risk_raw: String = row.get("risk_class");
         let risk_class: ApprovalRiskClass = parse_enum(&risk_raw)?;
 
-        // Join live OPEN harness_sessions verifying connection belongs to seat, is NOT closed,
-        // and matches the seat's latest active generation in this epoch (P0-04).
-        let latest_row = sqlx::query(
-            "SELECT connection_id, conn_gen FROM harness_sessions
+        let world_question = request.approval_id.starts_with("worldq-");
+        if world_question
+            && !matches!(
+                principal,
+                Principal::Desktop | Principal::LocalUser { .. } | Principal::RemoteDevice { .. }
+            )
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "only a person can answer a world question",
+            ));
+        }
+        if !world_question {
+            // Join live OPEN harness_sessions verifying connection belongs to seat, is NOT closed,
+            // and matches the seat's latest active generation in this epoch (P0-04).
+            let latest_row = sqlx::query(
+                "SELECT connection_id, conn_gen FROM harness_sessions
              WHERE seat_id = ? AND daemon_epoch = ? AND closed_at IS NULL
              ORDER BY conn_gen DESC, created_at_ms DESC LIMIT 1",
-        )
-        .bind(&db_seat)
-        .bind(self.daemon_epoch)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let Some(latest_row) = latest_row else {
-            return Err(CoreError::rejected(
-                RejectionCode::StaleConnGen,
-                "seat has no open live harness session for this approval",
-            ));
-        };
-        let latest_conn: String = latest_row
-            .try_get("connection_id")
+            )
+            .bind(&db_seat)
+            .bind(self.daemon_epoch)
+            .fetch_optional(&mut *tx)
+            .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let latest_gen: i64 = latest_row
-            .try_get("conn_gen")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if latest_conn != db_conn || latest_gen != db_conn_gen {
-            return Err(CoreError::rejected(
-                RejectionCode::StaleConnGen,
-                "approval connection/generation is no longer the seat's latest open session",
-            ));
+            let Some(latest_row) = latest_row else {
+                return Err(CoreError::rejected(
+                    RejectionCode::StaleConnGen,
+                    "seat has no open live harness session for this approval",
+                ));
+            };
+            let latest_conn: String = latest_row
+                .try_get("connection_id")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            let latest_gen: i64 = latest_row
+                .try_get("conn_gen")
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+            if latest_conn != db_conn || latest_gen != db_conn_gen {
+                return Err(CoreError::rejected(
+                    RejectionCode::StaleConnGen,
+                    "approval connection/generation is no longer the seat's latest open session",
+                ));
+            }
         }
 
         // Reject empty offered choices (never blindly allow arbitrary choices, P0-04).
@@ -589,6 +756,19 @@ impl SqliteStore {
             ));
         }
 
+        if let Some(note) = &request.note {
+            if !matches!(&stored_payload, PendingRequestPayload::Plan { .. })
+                || request.choice != ApprovalChoice::RejectOnce
+                || note.len() > 4096
+                || note.contains('\0')
+            {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "Invalid plan rejection note",
+                ));
+            }
+        }
+
         // Strictly validate typed `resolution` against offered vendor optionId / multi-question schema
         // with ZERO mismatched-variant fallthrough and secret redaction derived from stored questions (P0-04, P1-14).
         let (chosen_option_id, redacted_resolution_json) = match (
@@ -597,6 +777,9 @@ impl SqliteStore {
         ) {
             (
                 PendingRequestPayload::ToolApproval {
+                    offered_choices, ..
+                }
+                | PendingRequestPayload::Plan {
                     offered_choices, ..
                 },
                 Some(crate::runtime::PendingRequestResolution::Approval { choice_id, choice }),
@@ -632,6 +815,9 @@ impl SqliteStore {
             (
                 PendingRequestPayload::ToolApproval {
                     offered_choices, ..
+                }
+                | PendingRequestPayload::Plan {
+                    offered_choices, ..
                 },
                 None,
             ) => {
@@ -644,7 +830,7 @@ impl SqliteStore {
                 (None, None)
             }
             (
-                PendingRequestPayload::ToolApproval { .. },
+                PendingRequestPayload::ToolApproval { .. } | PendingRequestPayload::Plan { .. },
                 Some(crate::runtime::PendingRequestResolution::UserInput { .. }),
             ) => {
                 return Err(CoreError::rejected(
@@ -713,7 +899,25 @@ impl SqliteStore {
                             vec!["[REDACTED_SECRET_ANSWER]".to_string()],
                         );
                     } else {
-                        redacted_answers.insert(q.question_id.clone(), ans.clone());
+                        let safe_answers = if world_question {
+                            if ans.len() > 8
+                                || ans.iter().map(|value| value.chars().count()).sum::<usize>()
+                                    > 600
+                                || ans.iter().any(|value| {
+                                    value.trim().is_empty()
+                                        || super::inbox::clean_peer_text(value, 240) != value.trim()
+                                })
+                            {
+                                return Err(CoreError::rejected(
+                                    RejectionCode::InvalidInput,
+                                    "world question answers must be short and contain no secrets",
+                                ));
+                            }
+                            ans.iter().map(|value| value.trim().to_owned()).collect()
+                        } else {
+                            ans.clone()
+                        };
+                        redacted_answers.insert(q.question_id.clone(), safe_answers);
                     }
                 }
                 for key in answers.keys() {
@@ -922,6 +1126,59 @@ impl SqliteStore {
             }
         })?;
 
+        if world_question {
+            if let Some(crate::runtime::PendingRequestResolution::UserInput { answers, .. }) =
+                &request.resolution
+            {
+                let project: String = sqlx::query_scalar("SELECT project_id FROM seat_instances WHERE seat_id = ? AND lifecycle_state = 'active'")
+                    .bind(&db_seat).fetch_one(&mut *tx).await.map_err(|e| CoreError::Storage(e.to_string()))?;
+                let answer = answers
+                    .values()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let prompt = match &stored_payload {
+                    PendingRequestPayload::UserInputQuestions { questions } => questions
+                        .first()
+                        .map(|q| q.prompt.as_str())
+                        .unwrap_or_default(),
+                    _ => "",
+                };
+                let text = format!("Answer to your question {prompt:?}: {answer}");
+                let root = Uuid::new_v4().to_string();
+                let now = Utc::now();
+                super::inbox::insert_human_root(&mut tx, &root, &project, principal, &text, now)
+                    .await?;
+                let queued = super::inbox::NewInboxMessage {
+                    project: &project,
+                    sender: None,
+                    name: "Human",
+                    text: &text,
+                    post: &request.approval_id,
+                    root: &root,
+                    depth: 1,
+                    kind: crate::inbox::InboxKind::Answer,
+                    now,
+                }
+                .enqueue(&mut tx, std::slice::from_ref(&db_seat))
+                .await?;
+                if queued.is_empty() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::QueueFull,
+                        "the agent inbox is full",
+                    ));
+                }
+            }
+            sqlx::query(
+                "UPDATE approvals SET delivery_state = 'acked_by_vendor' WHERE approval_id = ?",
+            )
+            .bind(&request.approval_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        }
+
         let updated_row = sqlx::query("SELECT * FROM approvals WHERE approval_id = ?")
             .bind(&request.approval_id)
             .fetch_one(&mut *tx)
@@ -996,7 +1253,8 @@ impl SqliteStore {
                      AND a.decision_state = 'decided'
                      AND a.delivery_state = 'not_sent'
                      AND a.vendor_resolution = 'open'
-                     AND a.expires_at_ms >= ?
+                     AND EXISTS (SELECT 1 FROM harness_sessions h WHERE h.connection_id = a.connection_id AND h.approval_cutoff = 0)
+                     AND (a.expires_at_ms IS NULL OR a.expires_at_ms > ?)
                )",
         )
         .bind(&now_rfc)
@@ -1058,118 +1316,6 @@ impl SqliteStore {
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Creates a desktop-authorized time-bounded Standing Grant (§10.2, P1-12).
-    pub async fn create_standing_grant(
-        &self,
-        project_id: &ProjectId,
-        seat_id: Option<&SeatId>,
-        canonical_workspace_path: &str,
-        command_pattern: &str,
-        ttl_minutes: i64,
-    ) -> CoreResult<StandingGrant> {
-        let now = Utc::now();
-        let expires = now + Duration::minutes(ttl_minutes.clamp(1, 1440));
-        let grant = StandingGrant {
-            grant_id: Uuid::new_v4().to_string(),
-            project_id: project_id.clone(),
-            seat_id: seat_id.cloned(),
-            canonical_workspace_path: canonical_workspace_path.to_string(),
-            command_pattern: command_pattern.to_string(),
-            worktree_scoped: true,
-            created_at: now,
-            expires_at: expires,
-            revoked_at: None,
-        };
-        sqlx::query(
-            "INSERT INTO standing_grants (grant_id, project_id, seat_id, canonical_workspace_path, command_pattern, worktree_scoped, created_at, created_at_ms, expires_at, expires_at_ms)
-             VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
-        )
-        .bind(&grant.grant_id)
-        .bind(&grant.project_id)
-        .bind(&grant.seat_id)
-        .bind(&grant.canonical_workspace_path)
-        .bind(&grant.command_pattern)
-        .bind(now.to_rfc3339())
-        .bind(now.timestamp_millis())
-        .bind(expires.to_rfc3339())
-        .bind(expires.timestamp_millis())
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(grant)
-    }
-
-    /// Checks whether an active, unexpired Standing Grant covers `(project_id, seat_id, cwd, command)`.
-    pub async fn match_standing_grant(
-        &self,
-        project_id: &ProjectId,
-        seat_id: &SeatId,
-        canonical_cwd: &str,
-        command_text: &str,
-    ) -> CoreResult<Option<StandingGrant>> {
-        let now_ms = Utc::now().timestamp_millis();
-        let rows = sqlx::query(
-            "SELECT grant_id, project_id, seat_id, canonical_workspace_path, command_pattern, worktree_scoped, created_at, expires_at, revoked_at
-             FROM standing_grants
-             WHERE project_id = ?
-               AND (seat_id IS NULL OR seat_id = ?)
-               AND canonical_workspace_path = ?
-               AND revoked_at IS NULL
-               AND expires_at_ms >= ?",
-        )
-        .bind(project_id)
-        .bind(seat_id)
-        .bind(canonical_cwd)
-        .bind(now_ms)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let trimmed = command_text.trim();
-        for r in rows {
-            let pattern: String = r.get("command_pattern");
-            let matched = if let Some(prefix) = pattern.strip_suffix('*') {
-                trimmed.starts_with(prefix)
-            } else {
-                trimmed == pattern
-            };
-            if matched {
-                let created_raw: String = r.get("created_at");
-                let exp_raw: String = r.get("expires_at");
-                let ws_scoped: i64 = r.get("worktree_scoped");
-                return Ok(Some(StandingGrant {
-                    grant_id: r.get("grant_id"),
-                    project_id: r.get("project_id"),
-                    seat_id: r.get("seat_id"),
-                    canonical_workspace_path: r.get("canonical_workspace_path"),
-                    command_pattern: pattern,
-                    worktree_scoped: ws_scoped != 0,
-                    created_at: parse_rfc3339(&created_raw)?,
-                    expires_at: parse_rfc3339(&exp_raw)?,
-                    revoked_at: None,
-                }));
-            }
-        }
-        Ok(None)
-    }
-
-    pub async fn revoke_standing_grant(&self, grant_id: &str) -> CoreResult<()> {
-        let now = Utc::now();
-        let res = sqlx::query(
-            "UPDATE standing_grants SET revoked_at = ?, revoked_at_ms = ? WHERE grant_id = ?",
-        )
-        .bind(now.to_rfc3339())
-        .bind(now.timestamp_millis())
-        .bind(grant_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if res.rows_affected() == 0 {
-            return Err(CoreError::NotFound(format!("standing grant `{grant_id}`")));
-        }
         Ok(())
     }
 }
@@ -1278,6 +1424,9 @@ fn row_to_approval(r: sqlx::sqlite::SqliteRow) -> CoreResult<ApprovalRecord> {
     let (offered_choices, questions) = match &request_payload {
         PendingRequestPayload::ToolApproval {
             offered_choices, ..
+        }
+        | PendingRequestPayload::Plan {
+            offered_choices, ..
         } => (offered_choices.clone(), Vec::new()),
         PendingRequestPayload::UserInputQuestions { questions } => (Vec::new(), questions.clone()),
     };
@@ -1289,7 +1438,7 @@ fn row_to_approval(r: sqlx::sqlite::SqliteRow) -> CoreResult<ApprovalRecord> {
     let ven_raw = get_str("vendor_resolution")?;
     let chosen_raw = get_opt_str("chosen")?;
     let created_raw = get_str("created_at")?;
-    let expires_raw = get_str("expires_at")?;
+    let expires_raw = get_opt_str("expires_at")?;
 
     let decision_state: ApprovalDecisionState = parse_enum(&dec_raw)?;
     let delivery_state: ApprovalDeliveryState = parse_enum(&del_raw)?;
@@ -1330,6 +1479,6 @@ fn row_to_approval(r: sqlx::sqlite::SqliteRow) -> CoreResult<ApprovalRecord> {
         chosen: chosen_raw.as_deref().map(parse_enum).transpose()?,
         decided_by: get_opt_str("decided_by")?,
         created_at: parse_rfc3339(&created_raw)?,
-        expires_at: parse_rfc3339(&expires_raw)?,
+        expires_at: expires_raw.as_deref().map(parse_rfc3339).transpose()?,
     })
 }

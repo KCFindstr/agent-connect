@@ -1,16 +1,17 @@
 //! Project-Scoped Whiteboard, Native Projection Isolation, Optimistic Quest Cards,
-//! Immutable Artifacts & One-Shot Cross-Project Grants (§3.5, §6.3, §6.5, P1-8, P1-9).
+//! Immutable Artifacts (§3.5, §6.3, §6.5, P1-8, P1-9).
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::{ArtifactId, GrantId, PolicyRevision, ProjectId, RootCausalId, SeatId, TaskId};
+use crate::ids::{ProjectId, RootCausalId, SeatId, TaskId};
+use crate::inbox::InboxKind;
 use crate::policy::Principal;
 use crate::whiteboard::{
-    ArtifactProvenance, CrossProjectGrant, GuildBoardDeltaPage, WhiteboardArtifact,
-    WhiteboardChannel, WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus,
+    ArtifactProvenance, GuildBoardDeltaPage, WhiteboardArtifact, WhiteboardChannel, WhiteboardPost,
+    WhiteboardTask, WhiteboardTaskStatus,
 };
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
@@ -50,9 +51,65 @@ impl SqliteStore {
         mention_seat_ids: &[SeatId],
         root_causal_id: Option<&RootCausalId>,
     ) -> CoreResult<WhiteboardPost> {
+        self.write_guild_post(
+            principal,
+            project_id,
+            author_seat_id,
+            author_label,
+            content_md,
+            mention_seat_ids,
+            root_causal_id,
+            None,
+        )
+        .await?
+        .map(|(post, _)| post)
+        .ok_or_else(|| CoreError::Storage("whiteboard post was not written".into()))
+    }
+
+    /// Post and queue a delivery inside the same writer transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_inbox_board_message(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        author_label: &str,
+        content: &str,
+        targets: &[SeatId],
+        kind: InboxKind,
+    ) -> CoreResult<Option<(WhiteboardPost, Vec<crate::inbox::InboxItem>)>> {
+        let sender = if let Principal::SeatMcp { seat_id, .. } = principal {
+            Some(seat_id)
+        } else {
+            None
+        };
+        self.write_guild_post(
+            principal,
+            project_id,
+            sender,
+            author_label,
+            content,
+            targets,
+            None,
+            Some(kind),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_guild_post(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        author_seat_id: Option<&SeatId>,
+        author_label: &str,
+        content_md: &str,
+        mention_seat_ids: &[SeatId],
+        legacy_root: Option<&RootCausalId>,
+        delivery: Option<InboxKind>,
+    ) -> CoreResult<Option<(WhiteboardPost, Vec<crate::inbox::InboxItem>)>> {
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
@@ -69,7 +126,87 @@ impl SqliteStore {
 
         let post_id = Uuid::new_v4().to_string();
         let now = Utc::now();
-        let mentions_json = serde_json::to_string(mention_seat_ids)?;
+        let mut targets = mention_seat_ids.to_vec();
+        if delivery == Some(InboxKind::Mention) && author_seat_id.is_none() {
+            targets.extend(super::inbox::mention_targets(&mut tx, project_id, content_md).await?);
+        }
+        let (_, seat_scopes) = principal.resource_scopes();
+        targets.retain(|target| {
+            seat_scopes
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(target))
+        });
+        targets.sort_unstable();
+        targets.dedup();
+        let mentions_json = serde_json::to_string(&targets)?;
+        let mut depth = 0;
+        let mut root_id = legacy_root.cloned();
+        let mut safe_text = None;
+        if let Some(kind) = delivery {
+            safe_text = Some(if kind == InboxKind::Mention {
+                super::inbox::clean_peer_text(content_md, usize::MAX)
+            } else {
+                super::inbox::prepare_peer_message(content_md).0
+            });
+            if let Principal::SeatMcp {
+                seat_id,
+                connection_id,
+            } = principal
+            {
+                let lineage = super::inbox::sender_lineage(
+                    &mut tx,
+                    seat_id,
+                    project_id,
+                    connection_id,
+                    self.daemon_epoch,
+                )
+                .await?;
+                if let Some((root, parent_depth)) = lineage {
+                    root_id = Some(root);
+                    depth = parent_depth.saturating_add(1);
+                } else if kind != InboxKind::Mention {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        "an active turn is required to message a peer",
+                    ));
+                }
+            } else if !targets.is_empty() {
+                let root = Uuid::new_v4().to_string();
+                super::inbox::insert_human_root(
+                    &mut tx, &root, project_id, principal, content_md, now,
+                )
+                .await?;
+                root_id = Some(root);
+                depth = 1;
+            }
+            if root_id.is_some() {
+                for target in &targets {
+                    let project: Option<String> = sqlx::query_scalar(
+                        "SELECT project_id FROM seat_instances WHERE seat_id = ?",
+                    )
+                    .bind(target)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    if project.as_ref() != Some(project_id) && kind == InboxKind::Mention {
+                        continue;
+                    }
+                    if project.as_ref() != Some(project_id) {
+                        return Err(CoreError::rejected(
+                            RejectionCode::CrossProjectDenied,
+                            "Messages can only be sent within the same project.",
+                        ));
+                    }
+                    if author_seat_id.is_some()
+                        && !super::inbox::inbox_has_room(&mut tx, target).await?
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        let content_md = safe_text.as_deref().unwrap_or(content_md);
+        let root_causal_id = root_id.as_ref();
 
         sqlx::query(
             "INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at, created_at_ms)
@@ -89,25 +226,46 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
+        let pending = match (delivery, root_causal_id) {
+            (Some(kind), Some(root)) => {
+                super::inbox::NewInboxMessage {
+                    project: project_id,
+                    sender: author_seat_id.map(String::as_str),
+                    name: author_label,
+                    text: content_md,
+                    post: &post_id,
+                    root,
+                    depth,
+                    kind,
+                    now,
+                }
+                .enqueue(&mut tx, &targets)
+                .await?
+            }
+            _ => Vec::new(),
+        };
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        Ok(WhiteboardPost {
-            post_id,
-            seq: next_seq,
-            project_id: project_id.clone(),
-            channel: WhiteboardChannel::Guild,
-            source_instance_id: None,
-            native_object_id: None,
-            native_watermark: None,
-            author_seat_id: author_seat_id.cloned(),
-            author_label: author_label.to_string(),
-            content_md: content_md.to_string(),
-            mention_seat_ids: mention_seat_ids.to_vec(),
-            root_causal_id: root_causal_id.cloned(),
-            created_at: now,
-        })
+        Ok(Some((
+            WhiteboardPost {
+                post_id,
+                seq: next_seq,
+                project_id: project_id.clone(),
+                channel: WhiteboardChannel::Guild,
+                source_instance_id: None,
+                native_object_id: None,
+                native_watermark: None,
+                author_seat_id: author_seat_id.cloned(),
+                author_label: author_label.to_string(),
+                content_md: content_md.to_string(),
+                mention_seat_ids: targets,
+                root_causal_id: root_causal_id.cloned(),
+                created_at: now,
+            },
+            pending,
+        )))
     }
 
     /// Upserts a strictly read-only UI native projection (`channel = 'native_projection'`).
@@ -377,6 +535,7 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
+        Self::board_inbox_read(&mut tx, seat_id, &posts, now_ms).await?;
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -732,97 +891,6 @@ impl SqliteStore {
             });
         }
         Ok(out)
-    }
-
-    /// Mints a one-shot cross-project grant bound to exact target/action/payload/artifacts (§6.5).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn mint_cross_project_grant(
-        &self,
-        from_seat_id: &SeatId,
-        to_seat_id: &SeatId,
-        action: &str,
-        payload_digest: &str,
-        artifact_ids: &[ArtifactId],
-        policy_revision: PolicyRevision,
-        ttl_seconds: i64,
-    ) -> CoreResult<CrossProjectGrant> {
-        let now = Utc::now();
-        let expires = now + Duration::seconds(ttl_seconds.clamp(30, 3600));
-        let grant = CrossProjectGrant {
-            grant_id: Uuid::new_v4().to_string(),
-            from_seat_id: from_seat_id.clone(),
-            to_seat_id: to_seat_id.clone(),
-            action: action.to_string(),
-            payload_digest: payload_digest.to_string(),
-            artifact_ids: artifact_ids.to_vec(),
-            policy_revision,
-            consumed_at: None,
-            expires_at: expires,
-        };
-        let art_json = serde_json::to_string(artifact_ids)?;
-        sqlx::query(
-            "INSERT INTO cross_project_grants (grant_id, from_seat_id, to_seat_id, action, payload_digest, artifact_ids_json, policy_revision, expires_at, expires_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&grant.grant_id)
-        .bind(&grant.from_seat_id)
-        .bind(&grant.to_seat_id)
-        .bind(&grant.action)
-        .bind(&grant.payload_digest)
-        .bind(&art_json)
-        .bind(policy_revision)
-        .bind(expires.to_rfc3339())
-        .bind(expires.timestamp_millis())
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(grant)
-    }
-
-    /// Atomically consumes a one-shot cross-project grant (zero return-relay or reuse, §6.5, P1-8).
-    pub async fn consume_cross_project_grant(
-        &self,
-        grant_id: &GrantId,
-        from_seat_id: &SeatId,
-        to_seat_id: &SeatId,
-        action: &str,
-        payload_digest: &str,
-        policy_revision: PolicyRevision,
-    ) -> CoreResult<()> {
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-        let res = sqlx::query(
-            "UPDATE cross_project_grants
-             SET consumed_at = ?, consumed_at_ms = ?
-             WHERE grant_id = ?
-               AND from_seat_id = ?
-               AND to_seat_id = ?
-               AND action = ?
-               AND payload_digest = ?
-               AND policy_revision = ?
-               AND consumed_at IS NULL
-               AND expires_at_ms >= ?",
-        )
-        .bind(now.to_rfc3339())
-        .bind(now_ms)
-        .bind(grant_id)
-        .bind(from_seat_id)
-        .bind(to_seat_id)
-        .bind(action)
-        .bind(payload_digest)
-        .bind(policy_revision)
-        .bind(now_ms)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        if res.rows_affected() != 1 {
-            return Err(CoreError::rejected(
-                RejectionCode::CrossProjectDenied,
-                "cross-project grant is missing, expired, already consumed, or mismatched",
-            ));
-        }
-        Ok(())
     }
 }
 

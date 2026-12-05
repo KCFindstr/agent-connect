@@ -3,13 +3,14 @@
  * Capped at `DEMO_ACTIVITY_LIMIT` (200) entries, newest first, and re-localized in-place
  * whenever the user switches UI locale.
  */
-import type { ActivityEntry, ActivityKind, ProjectId, SeatId } from "@acr/shared-types";
+import type { ActivityWireEntry, ActivityWireKind, ProjectId, SeatId } from "@acr/shared-types";
 
 import type { Locale } from "../../i18n";
 import type { ClientEventEmitter } from "../emitter";
 import { randomId } from "../requestId";
 import type { ListActivityOptions } from "../types";
 import {
+  DEMO_SEAT_NOTICES,
   MINUTE_MS,
   POD_ART,
   POD_CORE,
@@ -22,10 +23,11 @@ import {
 } from "./constants";
 
 export const DEMO_ACTIVITY_LIMIT = 200;
+const DEFAULT_RETENTION = 20_000;
 
 interface SeedSpec {
   id: string;
-  kind: ActivityKind;
+  kind: ActivityWireKind;
   agoMinutes: number;
   projectId: ProjectId | null;
   seatId: SeatId | null;
@@ -46,7 +48,7 @@ const SEED_SPECS: readonly SeedSpec[] = [
     },
     zhCN: {
       title: "Gemini 开始了界面打磨回合",
-      detail: "正在为公会小屋 HUD 接入主题自适应样式令牌",
+      detail: "正在为公会小屋 HUD 接入主题自适应样式 Token",
     },
   },
   {
@@ -102,7 +104,7 @@ const SEED_SPECS: readonly SeedSpec[] = [
     seatId: SEAT_CLAUDE,
     en: {
       title: "Claude finished reviewing approval payload guards",
-      detail: "All 9 ActivityKind variants validated with zero warnings",
+      detail: "All 9 ActivityWireKind variants validated with zero warnings",
     },
     zhCN: {
       title: "Claude 完成了审批载荷守卫审查",
@@ -156,8 +158,12 @@ const SEED_SPECS: readonly SeedSpec[] = [
   },
 ];
 
-export function seedDemoActivity(locale: Locale = "en"): ActivityEntry[] {
-  return SEED_SPECS.map((spec) => {
+export function seedDemoActivity(locale: Locale = "en"): ActivityWireEntry[] {
+  const notices: ActivityWireEntry[] = DEMO_SEAT_NOTICES.map(({ code }, index) => ({
+    id: "seed-act-" + code, kind: "seat_notice", createdAt: isoAgo((3 - index) * 15_000),
+    projectId: POD_CORE, seatId: SEAT_GPT, title: code, detail: code,
+  }));
+  return [...notices, ...SEED_SPECS.map((spec): ActivityWireEntry => {
     const copy = locale === "zh-CN" ? spec.zhCN : spec.en;
     return {
       id: spec.id,
@@ -168,10 +174,10 @@ export function seedDemoActivity(locale: Locale = "en"): ActivityEntry[] {
       title: copy.title,
       detail: copy.detail,
     };
-  });
+  })];
 }
 
-export function relocalizeDemoActivity(entries: readonly ActivityEntry[], locale: Locale): ActivityEntry[] {
+export function relocalizeDemoActivity(entries: readonly ActivityWireEntry[], locale: Locale): ActivityWireEntry[] {
   const byId = new Map(SEED_SPECS.map((spec) => [spec.id, spec]));
   return entries.map((entry) => {
     const spec = byId.get(entry.id);
@@ -186,7 +192,7 @@ export function relocalizeDemoActivity(entries: readonly ActivityEntry[], locale
 }
 
 export interface RecordDemoActivityInput {
-  kind: ActivityKind;
+  kind: ActivityWireKind;
   projectId: ProjectId | null;
   seatId: SeatId | null;
   title: string;
@@ -196,15 +202,16 @@ export interface RecordDemoActivityInput {
 }
 
 /**
- * Append a live activity entry to the demo ring (newest first, capped at 200) and broadcast
+ * Append a live activity entry to the demo ring (newest first, bounded by retention) and broadcast
  * `DaemonClientEvent { kind: "activity_logged", entry }` to every subscriber.
  */
 export function recordDemoActivity(
-  activity: ActivityEntry[],
+  activity: ActivityWireEntry[],
   emitter: ClientEventEmitter,
   input: RecordDemoActivityInput,
-): { next: ActivityEntry[]; entry: ActivityEntry } {
-  const entry: ActivityEntry = {
+  retention = DEFAULT_RETENTION,
+): { next: ActivityWireEntry[]; entry: ActivityWireEntry } {
+  const entry: ActivityWireEntry = {
     id: input.id ?? randomId("act"),
     kind: input.kind,
     createdAt: input.createdAt ?? nowIso(),
@@ -213,15 +220,15 @@ export function recordDemoActivity(
     title: input.title,
     detail: input.detail,
   };
-  const next = [entry, ...activity.filter((existing) => existing.id !== entry.id)].slice(0, DEMO_ACTIVITY_LIMIT);
+  const next = [entry, ...activity.filter((existing) => existing.id !== entry.id)].slice(0, retention);
   emitter.emit({ kind: "activity_logged", entry: structuredClone(entry) });
   return { next, entry };
 }
 
 export function queryDemoActivity(
-  activity: readonly ActivityEntry[],
+  activity: readonly ActivityWireEntry[],
   options?: ListActivityOptions,
-): ActivityEntry[] {
+): ActivityWireEntry[] {
   const filtered = options?.projectId
     ? activity.filter((entry) => entry.projectId === options.projectId)
     : activity;

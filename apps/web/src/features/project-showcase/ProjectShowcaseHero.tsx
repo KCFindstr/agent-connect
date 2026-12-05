@@ -2,12 +2,13 @@
 import type { ProjectPod } from "@acr/shared-types";
 import { BellRing, FolderTree, GitBranch, Info, LayoutGrid, ScrollText, ShieldAlert, ShieldCheck, Users } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { liveSeats, useActiveSeatCounts, useGuildStore, useSeat } from "../../stores";
+import { useActiveSeatCounts, useGuildStore, useSeat } from "../../stores";
+import { useTrustReview } from "../../stores/trustReviewStore";
 import type { ToneName } from "../../ui";
-import { CollaborationModeChip, GuildBadge, GuildButton, PodShapeGlyph, cx, pushToast } from "../../ui";
+import { CollaborationModeChip, GuildBadge, GuildButton, PodShapeGlyph, cx } from "../../ui";
+import { isProjectTrusted } from "../shared/projectTrust";
 import type { ProjectMetrics } from "./projectMetrics";
 
 function TelemetryPill({ tone, icon, title, emphasis = false, mono = false, children }: {
@@ -31,26 +32,15 @@ export function ProjectShowcaseHero({ pod, metrics }: { pod: ProjectPod; metrics
   const { t } = useI18n();
   const counts = useActiveSeatCounts(pod.id);
   const coordinator = useSeat(pod.coordinatorSeatId);
-  const snapshot = useGuildStore((state) => state.snapshot);
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
-  const setProjectTrust = useGuildStore((state) => state.setProjectTrust);
+  const openTrustReview = useTrustReview((state) => state.open);
   const repoHidden = useGuildStore((state) => !state.capabilities.projectRepoPathEdit) && pod.repoPath === null;
   const rugBoundsState = useGuildStore((state) => state.companionPodFields[pod.id]?.rugBoundsState ?? null);
-  const [trustBusy, setTrustBusy] = useState(false);
   const { workspace, source } = metrics;
   const branch = workspace.gitBranch ?? null;
   const pending = workspace.pendingApprovalCount;
   const rug = workspace.rugBounds ?? null;
-  const podSeats = liveSeats(snapshot).filter((seat) => seat.projectId === pod.id);
-  const trusted = pod.repoTrustHash !== null || (podSeats.length > 0 && podSeats.every((seat) => seat.trustProfile === "user_trusted"));
-
-  const trustNow = async (): Promise<void> => {
-    if (trustBusy || !canTrust || !pod.repoPath) return;
-    setTrustBusy(true);
-    const updated = await setProjectTrust(pod.id, true);
-    setTrustBusy(false);
-    if (updated) pushToast({ tone: "success", title: t("workspace.trust.trustedToast") });
-  };
+  const trusted = isProjectTrusted(pod);
 
   return (
     <header className="flex flex-col gap-3 rounded-2xl border-2 border-gold/60 bg-parchment-elevated px-4 py-3">
@@ -80,7 +70,7 @@ export function ProjectShowcaseHero({ pod, metrics }: { pod: ProjectPod; metrics
                 </GuildBadge>
               ) : null}
               {!trusted && pod.repoPath && canTrust ? (
-                <GuildButton size="xs" variant="mint" leadingIcon={<ShieldCheck />} loading={trustBusy} onClick={() => void trustNow()}>
+                <GuildButton size="xs" variant="mint" leadingIcon={<ShieldCheck />} onClick={() => openTrustReview(pod.id)}>
                   {t("workspace.trust.button")}
                 </GuildButton>
               ) : null}

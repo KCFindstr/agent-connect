@@ -80,9 +80,7 @@ function projectTagItem(index: SceneIndex, projectId: ProjectId): ProjectTagOver
     openQuestCount: workspace ? workspace.openQuestCount : null,
     pendingApprovalCount,
     spendTodayUsd: workspace ? workspace.spendTodayUsd : null,
-    maxSpendUsdPerDay: pod.maxSpendUsdPerDay ?? null,
     turnsThisHour: workspace ? workspace.turnsThisHour : null,
-    maxTurnsPerHour: pod.maxTurnsPerHour ?? null,
   };
 }
 
@@ -219,10 +217,11 @@ export function buildOverlayItems(
         key: overlayKey("bubble", seat.seatId),
         seatId: seat.seatId,
         text: hint?.text ?? runtime?.activeOperation?.summary ?? "",
-        toolLabel: hint?.toolLabel ?? runtime?.subagents.find((s) => s.activeTool)?.activeTool ?? null,
+        toolLabel: hint?.speech ? null : (hint?.toolLabel ?? runtime?.subagents.find((s) => s.activeTool)?.activeTool ?? null),
         stationKind: station?.kind ?? null,
         objectId: station?.id ?? null,
         previewLines: hint?.previewLines ?? [],
+        speech: hint?.speech ?? null,
       });
     }
 
@@ -277,6 +276,8 @@ export interface ApprovalSealPlacementInput {
   midScreen: { x: number; y: number } | null;
   viewport: { width: number; height: number };
   rightInsetPx: number;
+  /** Screen side of the raised hand, which the seal must not cover. */
+  raisedHandSide?: 1 | -1;
   isPointOccluded: (sx: number, sy: number) => boolean;
 }
 
@@ -284,13 +285,13 @@ export interface ApprovalSealPlacementInput {
  * Resolve an in-bounds, reachable screen anchor for a lead's `OverlayApprovalSeal`:
  * 1. Lead visibility uses multi-sample head + upper-torso checks (hide only when both are occluded
  *    or the lead is outside the usable viewport left of the Inspector drawer).
- * 2. Every candidate (`(+38, +34)`, `(-38, +34)`, `(0, -14)`) must fit the FULL 36 px button box
+ * 2. Every candidate (beside the head away from the raised hand, beside it, then above) must fit the FULL 36 px button box
  *    strictly inside `[0, viewport.width - rightInsetPx] × [0, viewport.height]`.
  * 3. Prefer the first fitting & unoccluded candidate, else the first fitting candidate, else clamp
  *    strictly inside the usable viewport so an urgent approval CTA on a visible lead is never clipped.
  */
 export function resolveApprovalSealAnchor(input: ApprovalSealPlacementInput): { x: number; y: number } | null {
-  const { headScreen: p, midScreen, viewport, rightInsetPx, isPointOccluded } = input;
+  const { headScreen: p, midScreen, viewport, rightInsetPx, raisedHandSide = -1, isPointOccluded } = input;
   const usableWidth = Math.max(0, viewport.width - Math.max(0, rightInsetPx));
   const minX = APPROVAL_SEAL_HALF_W_PX + APPROVAL_SEAL_GUTTER_PX;
   const maxX = usableWidth - APPROVAL_SEAL_HALF_W_PX - APPROVAL_SEAL_GUTTER_PX;
@@ -308,8 +309,8 @@ export function resolveApprovalSealAnchor(input: ApprovalSealPlacementInput): { 
 
   const fitsFullButton = (cx: number, cy: number): boolean => cx >= minX && cx <= maxX && cy >= minY && cy <= maxY;
   const candidates: ReadonlyArray<readonly [number, number]> = [
-    [38, 34],
-    [-38, 34],
+    [-38 * raisedHandSide, 34],
+    [38 * raisedHandSide, 34],
     [0, -14],
   ];
   let fallbackFitting: { x: number; y: number } | null = null;

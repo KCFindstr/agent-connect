@@ -1,19 +1,29 @@
-/** Build Mode: place / move / rotate, anchor orphaning to Project Storage, and undo / redo. */
+/**
+ * Build Mode: place / move / rotate, anchor orphaning to Project Storage, and undo / redo. Room edits show at once
+ * through `BuildOverlay` and reach the daemon in order behind them; only a refusal takes one back.
+ */
 import type { AxialRotation, CampusSnapshot, TownObject } from "@acr/shared-types";
 
 import type { BuildPlacementPreview } from "../../campus/types";
 import { cellKey, nextRot } from "../../campus/IsoMath";
 import { type AllowedFloorTileKind, catalogItemFor, isAllowedFloorTileKind } from "../../features/build-mode/buildCatalog";
-import { registerEffectiveFloorTileResolver } from "../../features/build-mode/campusReadiness";
 import { MAX_LAYOUT_TILES } from "../../features/build-mode/layoutTransfer";
 import { MAX_LAYOUT_BATCH_EDITS } from "../../features/build-mode/roomPresets";
 import { translateCurrent } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
 import { DaemonClientError, assertValidProjectName, isProjectAnchorKind, randomId } from "../../services";
 import { pushToast } from "../../ui";
+import { type BuildOverlay, snapshotLayoutSignature } from "./buildOverlay";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
 import { captureScopeOrigin, isScopeOriginActive, reportError } from "./support";
-import type { BuildChunksOutcome, BuildHistoryStep, GuildBuildActions, PlannedBuildChunksOutcome } from "./types";
+import type {
+  BuildChunksOutcome,
+  BuildHistoryStep,
+  BuildSfxKind,
+  GuildBuildActions,
+  GuildStore,
+  PlannedBuildChunksOutcome,
+} from "./types";
 
 function assertAxialRot(rot: number): AxialRotation {
   if (!Number.isInteger(rot) || rot < 0 || rot > 3) {
@@ -49,74 +59,6 @@ function lastIndexWhere<T>(items: readonly T[], predicate: (item: T) => boolean)
   return -1;
 }
 
-export interface FloorWriteScopeSnapshot {
-  readonly scopeKey: string;
-  readonly snapshot: CampusSnapshot | null;
-}
-
-/**
- * Scope-bound tracker for queued/in-flight floor-brush strokes and post-commit failed-refresh
- * overrides. Ensures stale writes never leak across `(client, sessionGen, epoch)` switches and
- * preserves committed paint locally until reconciled by a newer authoritative snapshot.
- */
-export class FloorWriteTracker {
-  private nextWriteId = 0;
-  private readonly pending: Array<{
-    writeId: number;
-    scopeKey: string;
-    cells: ReadonlyMap<string, AllowedFloorTileKind>;
-  }> = [];
-  private readonly committedUnrefreshed: Array<{
-    writeId: number;
-    scopeKey: string;
-    snapshotRef: CampusSnapshot | null;
-    cells: ReadonlyMap<string, AllowedFloorTileKind>;
-  }> = [];
-
-  enqueue(scopeKey: string, cells: ReadonlyMap<string, AllowedFloorTileKind>): number {
-    const writeId = ++this.nextWriteId;
-    this.pending.push({ writeId, scopeKey, cells });
-    return writeId;
-  }
-
-  /** Promote a committed stroke whose post-commit refresh failed before removing its pending marker. */
-  recordCommittedUnrefreshed(
-    writeId: number,
-    scopeKey: string,
-    snapshotRef: CampusSnapshot | null,
-    cells: ReadonlyMap<string, AllowedFloorTileKind>,
-  ): void {
-    this.committedUnrefreshed.push({ writeId, scopeKey, snapshotRef, cells });
-  }
-
-  complete(writeId: number): void {
-    const idx = this.pending.findIndex((entry) => entry.writeId === writeId);
-    if (idx >= 0) this.pending.splice(idx, 1);
-  }
-
-  overrideFor(key: string, live: FloorWriteScopeSnapshot): AllowedFloorTileKind | null {
-    for (let i = this.committedUnrefreshed.length - 1; i >= 0; i -= 1) {
-      const entry = this.committedUnrefreshed[i]!;
-      if (entry.scopeKey !== live.scopeKey || entry.snapshotRef !== live.snapshot) {
-        this.committedUnrefreshed.splice(i, 1);
-      }
-    }
-    for (let i = this.pending.length - 1; i >= 0; i -= 1) {
-      const entry = this.pending[i];
-      if (!entry || entry.scopeKey !== live.scopeKey) continue;
-      const hit = entry.cells.get(key);
-      if (hit !== undefined) return hit;
-    }
-    for (let i = this.committedUnrefreshed.length - 1; i >= 0; i -= 1) {
-      const entry = this.committedUnrefreshed[i];
-      if (!entry) continue;
-      const hit = entry.cells.get(key);
-      if (hit !== undefined) return hit;
-    }
-    return null;
-  }
-}
-
 export function snapshotMatchesFloorCells(
   snapshot: CampusSnapshot | null,
   expectedCells: ReadonlyMap<string, AllowedFloorTileKind | null>,
@@ -128,19 +70,6 @@ export function snapshotMatchesFloorCells(
     if (expectedKind === null ? tile !== undefined : tile?.tileKind !== expectedKind || tile.variant !== null) return false;
   }
   return true;
-}
-
-export function snapshotLayoutSignature(snapshot: CampusSnapshot | null): string {
-  if (!snapshot) return "";
-  const tiles = [...snapshot.tiles]
-    .sort((a, b) => a.gx - b.gx || a.gz - b.gz)
-    .map((tile) => `${tile.gx},${tile.gz}:${tile.tileKind}:${tile.variant ?? ""}`)
-    .join("|");
-  const objects = [...snapshot.objects]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((obj) => `${obj.id}:${obj.kind}:${obj.assetId}:${obj.gx},${obj.gz}:${obj.rot}:${obj.projectId ?? ""}`)
-    .join("|");
-  return `${tiles}#${objects}`;
 }
 
 /**
@@ -172,14 +101,18 @@ export async function fetchPostCommitSnapshot(
  */
 export class ScopedSerialQueue {
   private readonly tails = new Map<string, Promise<void>>();
+  private readonly counts = new Map<string, number>();
 
   enqueue<T>(scopeKey: string, task: () => Promise<T>): Promise<T> {
+    this.counts.set(scopeKey, (this.counts.get(scopeKey) ?? 0) + 1);
     const prev = this.tails.get(scopeKey) ?? Promise.resolve();
     const run = prev.then(task, task);
-    const tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
+    const finished = (): void => {
+      const left = (this.counts.get(scopeKey) ?? 1) - 1;
+      if (left > 0) this.counts.set(scopeKey, left);
+      else this.counts.delete(scopeKey);
+    };
+    const tail = run.then(finished, finished);
     this.tails.set(scopeKey, tail);
     void tail.finally(() => {
       if (this.tails.get(scopeKey) === tail) {
@@ -189,12 +122,83 @@ export class ScopedSerialQueue {
     return run;
   }
 
+  /** Tasks queued or running for `scopeKey`, the running one included. */
+  size(scopeKey: string): number {
+    return this.counts.get(scopeKey) ?? 0;
+  }
+
   get activeScopeCount(): number {
     return this.tails.size;
   }
 }
 
-export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActions {
+/** Place versus rotate-in-place, judged against the room as it was just before the edit. */
+function sfxFor(edits: readonly BuildEditRequest[], before: CampusSnapshot | null): BuildSfxKind | null {
+  const edit = edits[0];
+  if (!edit) return null;
+  if (edit.kind === "move_object") {
+    const prior = before?.objects.find((object) => object.id === edit.objectId);
+    const rotatedInPlace = prior !== undefined && prior.gx === edit.gx && prior.gz === edit.gz && prior.rot !== edit.rot;
+    return rotatedInPlace ? "build_rotate" : "build_place";
+  }
+  return edit.kind === "place_object" || edit.kind === "set_tile" || edit.kind === "batch" ? "build_place" : null;
+}
+
+/** The most edits an undo or redo shows before the daemon answers; a larger one waits for it. */
+const MAX_SHOWN_EDITS = MAX_LAYOUT_BATCH_EDITS;
+
+function countEdits(edits: readonly BuildEditRequest[]): number {
+  return edits.reduce((total, edit) => total + (edit.kind === "batch" ? edit.edits.length : 1), 0);
+}
+
+interface UndoUnit {
+  readonly forward: readonly BuildEditRequest[];
+  readonly inverse: readonly BuildEditRequest[];
+}
+
+export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildOverlay): GuildBuildActions {
+  const writeQueue = new ScopedSerialQueue();
+  /** Queued tasks per scope whose result is not shown ahead of the daemon: bulk edits, founding, a waiting undo. */
+  const waitingTasks = new Map<string, number>();
+
+  const clientIds = new WeakMap<object, number>();
+  let nextClientId = 0;
+  const scopeKeyFor = (origin: ScopeOrigin): string => {
+    let cid = clientIds.get(origin.client);
+    if (cid === undefined) {
+      cid = ++nextClientId;
+      clientIds.set(origin.client, cid);
+    }
+    return `${cid}:${origin.sessionGen}:${origin.epoch ?? "none"}`;
+  };
+
+  const enqueueWaiting = <T>(scopeKey: string, task: () => Promise<T>): Promise<T> => {
+    waitingTasks.set(scopeKey, (waitingTasks.get(scopeKey) ?? 0) + 1);
+    const finished = (): void => {
+      const left = (waitingTasks.get(scopeKey) ?? 1) - 1;
+      if (left > 0) waitingTasks.set(scopeKey, left);
+      else waitingTasks.delete(scopeKey);
+    };
+    const run = writeQueue.enqueue(scopeKey, task);
+    void run.then(finished, finished);
+    return run;
+  };
+
+  const sfxPatch = (state: GuildStore, sfx: BuildSfxKind | null): Partial<GuildStore> =>
+    sfx ? { buildSfx: { seq: (state.buildSfx?.seq ?? 0) + 1, kind: sfx } } : {};
+
+  const showView = (view: CampusSnapshot, sfx: BuildSfxKind | null = null): void => {
+    set((state) => ({
+      snapshot: view,
+      orphanedProjects: view.projects.filter((pod) => pod.orphanedAt !== null),
+      ...sfxPatch(state, sfx),
+    }));
+  };
+
+  /**
+   * Read the daemon's snapshot after a commit. The first read can be one that began before the commit, so a read
+   * that does not show every accepted edit yet (or fails the caller's own check) is made once more.
+   */
   const refreshSnapshot = async (
     origin: ScopeOrigin,
     expectedFloorCells?: ReadonlyMap<string, AllowedFloorTileKind | null>,
@@ -204,9 +208,10 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
       () => origin.client.getCampusSnapshot(),
       expectedFloorCells,
       () => isScopeOriginActive(get, origin),
-      isStaleSnapshot,
+      (candidate) => isStaleSnapshot?.(candidate) === true || !overlay.showsCommitted(candidate),
     );
     if (!nextSnapshot || !isScopeOriginActive(get, origin)) return;
+    overlay.settleCommitted();
     get().setSnapshot(nextSnapshot);
   };
 
@@ -226,69 +231,50 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
     }
   };
 
-  /** Apply an edit fenced to `(client, session, epoch)`; post-commit refresh failures never roll back commit status. */
+  /**
+   * Send one edit fenced to `(client, session, epoch)` and record its undo step; resolves whether the daemon took it.
+   * `shownId` is its overlay entry when the room already shows it: a later queued edit then reads the daemon for
+   * both. A failed read after the commit never rolls the commit back.
+   */
   const applyEditInternal = async (
     edit: BuildEditRequest,
     origin: ScopeOrigin,
     expectedFloorCells?: ReadonlyMap<string, AllowedFloorTileKind>,
-  ): Promise<{ committed: boolean; refreshed: boolean }> => {
+    shownId?: number,
+  ): Promise<boolean> => {
     if (!get().capabilities.buildEdit) {
       unsupported("build.title");
-      return { committed: false, refreshed: false };
+      return false;
     }
-    if (!isScopeOriginActive(get, origin)) {
-      return { committed: false, refreshed: false };
-    }
+    if (!isScopeOriginActive(get, origin)) return false;
     try {
       validateEditRotations(edit);
       const undo = await origin.client.applyBuildEdit(edit);
-      if (!isScopeOriginActive(get, origin)) {
-        return { committed: false, refreshed: false };
-      }
+      if (!isScopeOriginActive(get, origin)) return false;
+      if (shownId !== undefined) overlay.commit(shownId);
       set((state) => ({
         buildHistory: [...state.buildHistory, [{ edit, undo }]],
         redoStack: [],
+        ...sfxPatch(state, shownId === undefined ? sfxFor([edit], state.snapshot) : null),
       }));
     } catch (error) {
       if (isScopeOriginActive(get, origin)) reportError(error);
-      return { committed: false, refreshed: false };
+      return false;
     }
+    if (shownId !== undefined && writeQueue.size(scopeKeyFor(origin)) > 1) return true;
     try {
       await refreshSnapshot(origin, expectedFloorCells);
-      return { committed: true, refreshed: true };
     } catch (error) {
       // Edit is already committed on the daemon; surface refresh warning without rolling back success.
       if (isScopeOriginActive(get, origin)) reportError(error);
-      return { committed: true, refreshed: false };
     }
+    return true;
   };
-
-  const clientIds = new WeakMap<object, number>();
-  let nextClientId = 0;
-  const scopeKeyFor = (origin: ScopeOrigin): string => {
-    let cid = clientIds.get(origin.client);
-    if (cid === undefined) {
-      cid = ++nextClientId;
-      clientIds.set(origin.client, cid);
-    }
-    return `${cid}:${origin.sessionGen}:${origin.epoch ?? "none"}`;
-  };
-
-  const liveScopeSnapshot = (): FloorWriteScopeSnapshot | null => {
-    try {
-      const origin = captureScopeOrigin(get);
-      return { scopeKey: scopeKeyFor(origin), snapshot: get().snapshot };
-    } catch {
-      return null;
-    }
-  };
-
-  const writeQueue = new ScopedSerialQueue();
 
   const runBuild = async <T>(fallback: T, task: (origin: ScopeOrigin) => Promise<T>): Promise<T> => {
     try {
       const origin = captureScopeOrigin(get);
-      return await writeQueue.enqueue(scopeKeyFor(origin), async () => {
+      return await enqueueWaiting(scopeKeyFor(origin), async () => {
         if (!isScopeOriginActive(get, origin)) return fallback;
         return task(origin);
       });
@@ -297,14 +283,65 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
       return fallback;
     }
   };
-  const applyEdit = (edit: BuildEditRequest): Promise<boolean> =>
-    runBuild(false, async (origin) => (await applyEditInternal(edit, origin)).committed);
+  const applyEdit = (edit: BuildEditRequest): Promise<boolean> => runBuild(false, (origin) => applyEditInternal(edit, origin));
+
+  /**
+   * Take a shown entry back off the room. A refusal also drops later shown edits that needed it; a stroke that turned
+   * out to change nothing keeps them (`dropDependents` false).
+   */
+  const takeBack = (id: number, dropDependents = true): void => {
+    const view = overlay.fail(id, dropDependents);
+    if (view) showView(view);
+  };
+
+  /** The daemon refused a shown edit: take it, and anything that needed it, back off the room. */
+  const revertShown = async (id: number, origin: ScopeOrigin): Promise<void> => {
+    takeBack(id);
+    // The refusal can come from a change this room has not seen yet. A later queued edit reads the daemon anyway.
+    if (writeQueue.size(scopeKeyFor(origin)) > 1) return;
+    await refreshSnapshot(origin).catch(() => undefined);
+  };
+
+  const sendShown = async (id: number, edit: BuildEditRequest, origin: ScopeOrigin): Promise<void> => {
+    if (!isScopeOriginActive(get, origin)) {
+      overlay.discard(id);
+      return;
+    }
+    if (overlay.takeDropped(id)) return;
+    if (await applyEditInternal(edit, origin, undefined, id)) return;
+    if (isScopeOriginActive(get, origin)) await revertShown(id, origin);
+    else overlay.discard(id);
+  };
+
+  /**
+   * Show a room edit at once and send it behind the edits already queued. Resolves `true` as soon as it shows; a
+   * refusal takes it back off the room with one error. An edit the local rules refuse is sent and awaited instead,
+   * so the daemon has the last word.
+   */
+  const applyShown = (edit: BuildEditRequest): Promise<boolean> => {
+    if (!get().capabilities.buildEdit) return Promise.resolve(unsupported("build.title"));
+    let origin: ScopeOrigin;
+    try {
+      validateEditRotations(edit);
+      origin = captureScopeOrigin(get);
+    } catch (error) {
+      reportError(error);
+      return Promise.resolve(false);
+    }
+    const shown = get().snapshot;
+    const added = shown ? overlay.add(shown, "edit", [edit]) : null;
+    if (!added) return applyEdit(edit);
+    showView(added.view, sfxFor([edit], shown));
+    void writeQueue.enqueue(scopeKeyFor(origin), () => sendShown(added.id, edit, origin)).catch(reportError);
+    return Promise.resolve(true);
+  };
 
   const applyGroup = async (
     origin: ScopeOrigin,
     edits: readonly BuildEditRequest[],
-    keepRedo = false,
+    options: { keepRedo?: boolean; shownId?: number | undefined } = {},
   ): Promise<BuildChunksOutcome> => {
+    const { keepRedo = false, shownId } = options;
     const steps: BuildHistoryStep[] = [];
     let stopped: BuildChunksOutcome["stopped"] = null;
     const scopeActive = () => isScopeOriginActive(get, origin);
@@ -325,8 +362,17 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
         break;
       }
     }
+    if (scopeActive() && shownId !== undefined) {
+      // A shown group stays only when all of it went through; otherwise the read below shows what did.
+      if (stopped === null && steps.length === edits.length) overlay.commit(shownId);
+      else takeBack(shownId);
+    }
     if (scopeActive() && steps.length > 0) {
-      set((state) => ({ buildHistory: [...state.buildHistory, steps], redoStack: keepRedo ? state.redoStack : [] }));
+      set((state) => ({
+        buildHistory: [...state.buildHistory, steps],
+        redoStack: keepRedo ? state.redoStack : [],
+        ...sfxPatch(state, shownId === undefined ? sfxFor(steps.map(({ edit }) => edit), state.snapshot) : null),
+      }));
       const expectedFloorCells = new Map<string, AllowedFloorTileKind | null>();
       for (const { edit } of steps) {
         for (const child of edit.kind === "batch" ? edit.edits : [edit]) {
@@ -359,7 +405,8 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
     runBuild<PlannedBuildChunksOutcome>(
       { committedChunks: 0, totalChunks: 0, stopped: "scope_changed" },
       async (origin) => {
-        const snapshot = get().snapshot;
+        // Plan against what the daemon holds now, without edits that are shown but queued behind this one.
+        const snapshot = overlay.confirmedView() ?? get().snapshot;
         if (!snapshot) return { committedChunks: 0, totalChunks: 0, stopped: "invalid" };
         const plan = planForSnapshot(snapshot);
         if (!plan) return { committedChunks: 0, totalChunks: 0, stopped: "invalid" };
@@ -380,28 +427,12 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
       },
     );
 
-  const floorTracker = new FloorWriteTracker();
-
-  const pendingTileOverrideFor = (key: string): AllowedFloorTileKind | null => {
-    const live = liveScopeSnapshot();
-    return live ? floorTracker.overrideFor(key, live) : null;
-  };
-
-  registerEffectiveFloorTileResolver((gx, gz) => pendingTileOverrideFor(cellKey(gx, gz)));
-
-  const effectiveFloorKind = (gx: number, gz: number): { exists: boolean; tileKind: string; variant: string | null } => {
-    const existing = get().snapshot?.tiles.find((tile) => tile.gx === gx && tile.gz === gz);
-    if (!existing) return { exists: false, tileKind: "", variant: null };
-    const pending = pendingTileOverrideFor(cellKey(gx, gz));
-    if (pending !== null) return { exists: true, tileKind: pending, variant: null };
-    return { exists: true, tileKind: existing.tileKind, variant: existing.variant };
-  };
-
   const paintFloorCells = async (cells: ReadonlyArray<{ gx: number; gz: number }>, tileKind: string): Promise<boolean> => {
     if (!isAllowedFloorTileKind(tileKind)) {
       reportError(new DaemonClientError("INVALID_INPUT", `tileKind \`${tileKind}\` is not an allowed floor tile`));
       return false;
     }
+    const kind: AllowedFloorTileKind = tileKind;
     if (!get().capabilities.buildEdit) {
       return unsupported("build.title");
     }
@@ -433,61 +464,66 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
     }
     if (candidateCells.length === 0) return true;
 
-    let result = false;
-    const run = async (): Promise<void> => {
-      let writeId: number | null = null;
-      try {
-        if (!isScopeOriginActive(get, origin)) {
-          result = false;
-          return;
-        }
-        // Re-evaluate existence and no-op state INSIDE the FIFO queue against the live post-preceding snapshot.
-        const uniqueCells: Array<{ gx: number; gz: number; key: string }> = [];
-        for (const cell of candidateCells) {
-          const current = effectiveFloorKind(cell.gx, cell.gz);
-          if (!current.exists) continue;
-          if (current.tileKind === tileKind && current.variant === null) continue;
-          uniqueCells.push(cell);
-        }
-        if (uniqueCells.length === 0) {
-          result = true;
-          return;
-        }
-        const cellMap = new Map<string, AllowedFloorTileKind>();
-        for (const cell of uniqueCells) {
-          cellMap.set(cell.key, tileKind);
-        }
-        writeId = floorTracker.enqueue(originScopeKey, cellMap);
-        const edit: BuildEditRequest =
-          uniqueCells.length === 1
-            ? {
-                kind: "set_tile",
-                tile: { gx: uniqueCells[0]!.gx, gz: uniqueCells[0]!.gz, tileKind, variant: null },
-              }
-            : {
-                kind: "batch",
-                label: `Paint ${(() => {
-                  const brushItem = catalogItemFor(tileKind);
-                  return brushItem ? translateCurrent(brushItem.labelKey) : tileKind;
-                })()} (${uniqueCells.length})`,
-                edits: uniqueCells.map((cell) => ({
-                  kind: "set_tile" as const,
-                  tile: { gx: cell.gx, gz: cell.gz, tileKind, variant: null },
-                })),
-              };
-        const outcome = await applyEditInternal(edit, origin, cellMap);
-        result = outcome.committed;
-        // If commit succeeded on the daemon but snapshot refresh failed, preserve committed tile state
-        // locally until reconciled by a newer authoritative snapshot so follow-up strokes never turn into no-ops!
-        if (outcome.committed && !outcome.refreshed && isScopeOriginActive(get, origin)) {
-          floorTracker.recordCommittedUnrefreshed(writeId, originScopeKey, get().snapshot, cellMap);
-        }
-      } finally {
-        if (writeId !== null) floorTracker.complete(writeId);
+    /** Cells that have floor in `snapshot` and would change. */
+    const changedOn = (snapshot: CampusSnapshot | null): Array<{ gx: number; gz: number; key: string }> => {
+      const tiles = new Map((snapshot?.tiles ?? []).map((tile) => [cellKey(tile.gx, tile.gz), tile]));
+      return candidateCells.filter((cell) => {
+        const tile = tiles.get(cell.key);
+        return tile !== undefined && (tile.tileKind !== kind || tile.variant !== null);
+      });
+    };
+    const strokeEdit = (strokeCells: ReadonlyArray<{ gx: number; gz: number }>): BuildEditRequest => {
+      const [only] = strokeCells;
+      if (only && strokeCells.length === 1) {
+        return { kind: "set_tile", tile: { gx: only.gx, gz: only.gz, tileKind: kind, variant: null } };
       }
+      const brushItem = catalogItemFor(kind);
+      return {
+        kind: "batch",
+        label: `Paint ${brushItem ? translateCurrent(brushItem.labelKey) : kind} (${strokeCells.length})`,
+        edits: strokeCells.map((cell) => ({
+          kind: "set_tile" as const,
+          tile: { gx: cell.gx, gz: cell.gz, tileKind: kind, variant: null },
+        })),
+      };
     };
 
-    await writeQueue.enqueue(originScopeKey, run);
+    const shown = get().snapshot;
+    const showCells = changedOn(shown);
+    const added = shown && showCells.length > 0 ? overlay.add(shown, "edit", [strokeEdit(showCells)]) : null;
+    if (added) showView(added.view, "build_place");
+
+    let result = false;
+    const run = async (): Promise<void> => {
+      if (!isScopeOriginActive(get, origin)) {
+        if (added) overlay.discard(added.id);
+        return;
+      }
+      if (added && overlay.takeDropped(added.id)) return;
+      // Compare with what the daemon holds once the edits before this stroke land, never with the room as shown.
+      const sendCells = changedOn(overlay.confirmedView() ?? get().snapshot);
+      if (sendCells.length === 0) {
+        result = true;
+        if (added) takeBack(added.id, false);
+        return;
+      }
+      const expected = new Map<string, AllowedFloorTileKind>(sendCells.map((cell) => [cell.key, kind]));
+      if (await applyEditInternal(strokeEdit(sendCells), origin, expected, added?.id)) {
+        result = true;
+        return;
+      }
+      if (!added) return;
+      if (isScopeOriginActive(get, origin)) await revertShown(added.id, origin);
+      else overlay.discard(added.id);
+    };
+
+    // A stroke that changes nothing in the room as shown may still change the daemon's floor (an undo is queued
+    // ahead of it, say), so it is still sent; it just waits for the answer instead of showing first.
+    if (added) {
+      void writeQueue.enqueue(originScopeKey, run).catch(reportError);
+      return true;
+    }
+    await enqueueWaiting(originScopeKey, run);
     return result;
   };
 
@@ -502,6 +538,31 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
   const findObject = (objectId: string): TownObject | null =>
     get().snapshot?.objects.find((object) => object.id === objectId) ?? null;
 
+  /**
+   * Undo and redo as they will stand once every shown edit reaches the daemon, so Ctrl+Z can show its result at
+   * once. `null` while a queued task that is not shown (a bulk edit, founding, a waiting undo) makes that unknown.
+   */
+  const plannedHistory = (scopeKey: string): { undo: UndoUnit[]; redo: (readonly BuildEditRequest[])[] } | null => {
+    if ((waitingTasks.get(scopeKey) ?? 0) > 0) return null;
+    const { buildHistory, redoStack } = get();
+    const undo: UndoUnit[] = buildHistory.map((steps) => ({
+      forward: steps.map(({ edit }) => edit),
+      inverse: steps.map((step) => step.undo.inverse).reverse(),
+    }));
+    const redo: (readonly BuildEditRequest[])[] = [...redoStack];
+    for (const entry of overlay.pending) {
+      if (entry.kind === "undo") {
+        const unit = undo.pop();
+        if (unit) redo.push(unit.forward);
+        continue;
+      }
+      if (entry.kind === "redo") redo.pop();
+      else redo.length = 0;
+      undo.push({ forward: entry.edits, inverse: entry.inverse });
+    }
+    return { undo, redo };
+  };
+
   return {
     placeOrMoveObject: async (preview) => {
       if (!preview.valid) return false;
@@ -513,7 +574,14 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
       }
       const rot = assertAxialRot(preview.rot);
       const edit: BuildEditRequest = preview.movingObjectId
-        ? { kind: "move_object", objectId: preview.movingObjectId, gx: preview.gx, gz: preview.gz, rot }
+        ? {
+            kind: "move_object",
+            objectId: preview.movingObjectId,
+            gx: preview.gx,
+            gz: preview.gz,
+            rot,
+            ...(preview.stationKind === "rug_pod" && preview.rugSize ? { rugSize: preview.rugSize } : {}),
+          }
         : {
             kind: "place_object",
             object: {
@@ -527,14 +595,14 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
               metadata: rugSpanMetadata(preview),
             },
           };
-      return applyEdit(edit);
+      return applyShown(edit);
     },
 
     paintFloorTile,
 
     applyBuildBatch: async (label, edits) => {
       if (edits.length === 0) return false;
-      return applyEdit({ kind: "batch", label, edits: [...edits] });
+      return applyShown({ kind: "batch", label, edits: [...edits] });
     },
 
     applyBuildChunks,
@@ -570,11 +638,11 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
         let pod = retryEntry && retryEntry.draftId === stableDraftId ? retryEntry.pod : null;
         if (!pod) {
           assertValidProjectName(draft.name);
-          pod = await origin.client.createProjectPod(draft);
+          pod = await origin.client.createProjectPod(draft, stableDraftId);
           if (!isScopeOriginActive(get, origin)) return null;
           set({ pendingFoundedPod: { draftId: stableDraftId, pod } });
         }
-        const outcome = await applyEditInternal({
+        const placed = await applyEditInternal({
           kind: "place_object",
           object: {
             id: randomId("obj"),
@@ -591,7 +659,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
           },
         }, origin);
         if (!isScopeOriginActive(get, origin)) return null;
-        if (!outcome.committed) {
+        if (!placed) {
           // The pod exists but has no anchor: retain `pendingFoundedPod` so retrying (even at a new tile) reuses it.
           await refreshSnapshot(origin).catch(() => undefined);
           if (!isScopeOriginActive(get, origin)) return null;
@@ -612,23 +680,45 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
       }
     }),
 
-    abandonPendingFounding: () => set({ pendingFoundedPod: null }),
-
-    rotateObject: (objectId) => runBuild(undefined, async (origin) => {
-      const object = findObject(objectId);
-      if (!object) return;
-      await applyEditInternal({ kind: "move_object", objectId, gx: object.gx, gz: object.gz, rot: nextRot(object.rot) }, origin);
+    abandonPendingFounding: () => runBuild(false, async (origin) => {
+      const pending = get().pendingFoundedPod;
+      if (!pending) return true;
+      try {
+        await origin.client.abandonProjectPod?.(pending.pod.id);
+      } catch (error) {
+        if (!isScopeOriginActive(get, origin)) return false;
+        await refreshSnapshot(origin).catch(() => undefined);
+        if (!isScopeOriginActive(get, origin)) return false;
+        const { snapshot } = get();
+        const unfinished =
+          snapshot?.projects.some((pod) => pod.id === pending.pod.id) === true &&
+          !snapshot.objects.some((object) => object.projectId === pending.pod.id);
+        if (unfinished) {
+          reportError(error);
+          return false;
+        }
+      }
+      if (!isScopeOriginActive(get, origin)) return false;
+      if (get().pendingFoundedPod?.pod.id === pending.pod.id) set({ pendingFoundedPod: null });
+      await refreshSnapshot(origin).catch(() => undefined);
+      return true;
     }),
 
-    orphanDesk: (objectId) => runBuild(undefined, async (origin) => {
+    rotateObject: async (objectId) => {
       const object = findObject(objectId);
       if (!object) return;
-      const { committed } = await applyEditInternal({ kind: "remove_object", objectId }, origin);
+      await applyShown({ kind: "move_object", objectId, gx: object.gx, gz: object.gz, rot: nextRot(object.rot) });
+    },
+
+    orphanDesk: async (objectId) => {
+      const object = findObject(objectId);
+      if (!object) return;
+      if (!(await applyShown({ kind: "remove_object", objectId }))) return;
       const pod = get().orphanedProjects.find((candidate) => candidate.id === object.projectId);
-      if (committed && pod && isScopeOriginActive(get, origin)) {
+      if (pod) {
         pushToast({ tone: "info", title: translateCurrent("build.storage.title"), message: translateCurrent("build.storage.moved", { name: pod.name }) });
       }
-    }),
+    },
 
     restoreProjectFromStorage: async (projectId, deskObjectId) => {
       await applyEdit({ kind: "restore_orphaned_project", projectId, deskObjectId });
@@ -642,10 +732,23 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
         reportError(error);
         return;
       }
+      const scopeKey = scopeKeyFor(origin);
       const scopeActive = () => isScopeOriginActive(get, origin);
-      await writeQueue.enqueue(scopeKeyFor(origin), async () => {
-        if (!scopeActive()) return;
+      // Show the undo at once when its result is known: the daemon takes back whole groups, and nothing whose
+      // result is unknown is queued before it.
+      const { capabilities, snapshot: shown } = get();
+      const unit = capabilities.buildEdit && capabilities.compoundUndo === true ? plannedHistory(scopeKey)?.undo.at(-1) : undefined;
+      const added = unit && shown && countEdits(unit.inverse) <= MAX_SHOWN_EDITS ? overlay.add(shown, "undo", unit.inverse) : null;
+      if (added) showView(added.view);
+      const run = async (): Promise<void> => {
+        if (!scopeActive()) {
+          if (added) overlay.discard(added.id);
+          return;
+        }
+        // The edit it would take back was refused, so there is nothing of it to undo.
+        if (added && overlay.takeDropped(added.id)) return;
         if (!get().capabilities.buildEdit) {
+          if (added) takeBack(added.id);
           unsupported("build.title");
           return;
         }
@@ -653,7 +756,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
         const guarded = get().capabilities.compoundUndo === true;
         const last = (group?.length ?? 1) - 1;
         const redo: BuildEditRequest[] = [];
-        const beforeUndoSig = snapshotLayoutSignature(get().snapshot);
+        const beforeUndoSig = snapshotLayoutSignature(overlay.confirmedView() ?? get().snapshot);
         let undidAny = false;
         try {
           // A blind transport gets one pop per user action. Only a guarded pop may continue a group.
@@ -677,8 +780,16 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
         } catch (error) {
           if (scopeActive()) reportError(error);
         }
-        if (!scopeActive()) return;
+        if (!scopeActive()) {
+          if (added) overlay.discard(added.id);
+          return;
+        }
         if (redo.length > 0) set((state) => ({ redoStack: [...state.redoStack, redo] }));
+        if (added) {
+          if (undidAny) overlay.commit(added.id);
+          else takeBack(added.id);
+          if (writeQueue.size(scopeKey) > 1) return;
+        }
         try {
           await refreshSnapshot(
             origin,
@@ -690,7 +801,8 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
         } catch (error) {
           if (scopeActive()) reportError(error);
         }
-      });
+      };
+      await (added ? writeQueue.enqueue(scopeKey, run) : enqueueWaiting(scopeKey, run));
     },
 
     redoBuild: async () => {
@@ -701,17 +813,31 @@ export function createBuildActions(set: GuildSet, get: GuildGet): GuildBuildActi
         reportError(error);
         return;
       }
-      await writeQueue.enqueue(scopeKeyFor(origin), async () => {
-        if (!isScopeOriginActive(get, origin)) return;
+      const scopeKey = scopeKeyFor(origin);
+      const { capabilities, snapshot: shown } = get();
+      const planned = capabilities.buildEdit ? plannedHistory(scopeKey)?.redo.at(-1) : undefined;
+      const added = planned && shown && countEdits(planned) <= MAX_SHOWN_EDITS ? overlay.add(shown, "redo", planned) : null;
+      if (added && planned) showView(added.view, sfxFor(planned, shown));
+      const run = async (): Promise<void> => {
+        if (!isScopeOriginActive(get, origin)) {
+          if (added) overlay.discard(added.id);
+          return;
+        }
+        if (added && overlay.takeDropped(added.id)) return;
         const edits = get().redoStack.at(-1);
-        if (!edits) return;
-        const { committedChunks: committed } = await applyGroup(origin, edits, true);
+        if (!edits) {
+          if (added) takeBack(added.id);
+          return;
+        }
+        const { committedChunks: committed } = await applyGroup(origin, edits, { keepRedo: true, shownId: added?.id });
+        if (added && !isScopeOriginActive(get, origin)) overlay.discard(added.id);
         if (committed > 0 && isScopeOriginActive(get, origin)) {
           set((state) => ({
             redoStack: [...state.redoStack.slice(0, -1), ...(committed < edits.length ? [edits.slice(committed)] : [])],
           }));
         }
-      });
+      };
+      await (added ? writeQueue.enqueue(scopeKey, run) : enqueueWaiting(scopeKey, run));
     },
   };
 }

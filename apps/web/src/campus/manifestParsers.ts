@@ -36,6 +36,7 @@ import type {
   RigArmVariantKey,
   RigArmVariantMap,
   RigArmVariantSpec,
+  RigCupSpec,
   RigBone,
   RigCharacterSpec,
   RigDeformKind,
@@ -168,6 +169,9 @@ function rigPart(value: unknown, path: string): RawRigPart {
       offset: vec2(r.offset, `${path}.offset`),
       farTint: optionalBoolean(r.farTint, `${path}.farTint`, false),
       hideWhenWalkWeightGt: nullable(r.hideWhenWalkWeightGt, `${path}.hideWhenWalkWeightGt`, expectNumber),
+      restDeg: nullable(r.restDeg, `${path}.restDeg`, (v, p) => expectBoundedNumber(v, p, -90, 90)),
+      restBendDeg: nullable(r.restBendDeg, `${path}.restBendDeg`, (v, p) => expectBoundedNumber(v, p, -60, 60)),
+      workDeg: nullable(r.workDeg, `${path}.workDeg`, (v, p) => expectBoundedNumber(v, p, -10, 60)),
       deform: nullable(r.deform, `${path}.deform`, rigDeform),
     },
   };
@@ -274,7 +278,29 @@ function expressions(value: unknown, path: string): RigExpressionMap {
   return out;
 }
 
-const ARM_VARIANT_KEYS: readonly RigArmVariantKey[] = ["backArmNear", "backArmFar", "openArmNear"];
+const ARM_VARIANT_KEYS: readonly RigArmVariantKey[] = [
+  "backArmNear",
+  "backArmFar",
+  "openArmNear",
+  "raisedArmNear",
+  "raisedArmFar",
+  "raisedBackArmNear",
+  "raisedBackArmFar",
+  "mouthArm",
+  "sipArm",
+  "holdArm",
+];
+
+/** Allowed raise angles: forward only for the open palm, around straight up for overhead art, near the drawn pose for the cup arms. */
+const RAISE_DEG_BOUNDS: Readonly<Partial<Record<RigArmVariantKey, readonly [number, number]>>> = {
+  raisedArmNear: [-75, 30],
+  raisedArmFar: [-30, 75],
+  raisedBackArmNear: [-30, 75],
+  raisedBackArmFar: [-75, 30],
+  mouthArm: [-75, 20],
+  sipArm: [-75, 20],
+  holdArm: [-30, 30],
+};
 
 function armVariants(value: unknown, path: string): RigArmVariantMap {
   if (value === undefined || value === null) return {};
@@ -290,10 +316,29 @@ function armVariants(value: unknown, path: string): RigArmVariantMap {
       height: expectBoundedInt(e.height, `${path}.${key}.height`, 1, MAX_ASSET_DIMENSION),
       pivot: vec2(e.pivot, `${path}.${key}.pivot`),
       scale: nullable(e.scale, `${path}.${key}.scale`, (v, p) => expectBoundedNumber(v, p, 0.05, 10)),
-      raiseDeg: nullable(e.raiseDeg, `${path}.${key}.raiseDeg`, (v, p) => expectBoundedNumber(v, p, 60, 200)),
+      raiseDeg: nullable(e.raiseDeg, `${path}.${key}.raiseDeg`, (v, p) => {
+        const [min, max] = RAISE_DEG_BOUNDS[key] ?? [-75, -10];
+        return expectBoundedNumber(v, p, min, max);
+      }),
+      offset: nullable(e.offset, `${path}.${key}.offset`, vec2),
+      hand: nullable(e.hand, `${path}.${key}.hand`, vec2),
+      frontFrom: nullable(e.frontFrom, `${path}.${key}.frontFrom`, (v, p) => expectBoundedNumber(v, p, 0, 1)),
+      inFront: e.inFront === true,
     };
   }
   return out;
+}
+
+function rigCup(value: unknown, path: string): RigCupSpec {
+  const r = expectRecord(value, path);
+  return {
+    file: expectString(r.file, `${path}.file`),
+    width: expectBoundedInt(r.width, `${path}.width`, 1, MAX_ASSET_DIMENSION),
+    height: expectBoundedInt(r.height, `${path}.height`, 1, MAX_ASSET_DIMENSION),
+    scale: expectBoundedNumber(r.scale, `${path}.scale`, 0.05, 10),
+    grip: vec2(r.grip, `${path}.grip`),
+    fist: vec2(r.fist, `${path}.fist`),
+  };
 }
 
 function rigDrag(value: unknown, path: string): RigDragSpec {
@@ -351,6 +396,7 @@ function rigCharacter(value: unknown, path: string, key: string): RigCharacterSp
     personality: personality(r.personality, `${path}.personality`),
     expressions: expressions(r.expressions, `${path}.expressions`),
     armVariants: armVariants(r.armVariants, `${path}.armVariants`),
+    cup: nullable(r.cup, `${path}.cup`, rigCup),
   };
 }
 

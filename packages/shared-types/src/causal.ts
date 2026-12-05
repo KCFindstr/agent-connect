@@ -1,7 +1,9 @@
+import type { MessageMode } from "./whiteboard";
+import type { PageRequest } from "./history";
 import type {
+  ProjectId,
   DeliveryId,
   IsoTimestamp,
-  ProjectId,
   RejectionCode,
   RootCausalId,
   SeatId,
@@ -15,7 +17,6 @@ export interface CausalBranchContext {
 
 export interface CausalChainBudget {
   rootId: RootCausalId;
-  maxWakes: number;
   wakesUsed: number;
   visitedSeats: SeatId[];
   createdAt: IsoTimestamp;
@@ -36,18 +37,40 @@ export interface DebouncePolicy {
   windowSeconds: number;
 }
 
-export interface PodBudgetConfig {
-  projectId: ProjectId;
-  maxTurnsPerHour: number | null;
-  maxTokensPerHour: number | null;
-  maxSpendUsdPerDay: number | null;
+export type InboxKind = MessageMode | "mention" | "answer";
+
+export type InboxState = "pending" | "steered" | "in_next_turn" | "woke" | "read_on_board" | "dropped";
+
+export type ChainWaitReason =
+  | "debounce" | "rate" | "busy" | "stopped" | "asleep" | "cli_not_ready" | "cli_limit" | "wakes_off" | "next_turn";
+
+export interface ChainQueueEntry {
+  seatId: SeatId;
+  items: number;
+  reason: ChainWaitReason;
+  nextStartAt: IsoTimestamp | null;
 }
 
-export interface PodBudgetSnapshot {
+export interface CausalChain {
+  rootId: string;
   projectId: ProjectId;
-  turnsLastHour: number;
-  tokensLastHour: number;
-  spendUsdToday: number;
-  pausedByBudget: boolean;
-  config: PodBudgetConfig;
+  startedBy: { kind: "human" | "agent" | "system"; seatId: SeatId | null; deviceLabel: string | null };
+  preview: string | null;
+  startedAt: IsoTimestamp;
+  lastTurnAt: IsoTimestamp | null;
+  turns: number;
+  seatIds: SeatId[];
+  runningSeatIds: SeatId[];
+  queue: ChainQueueEntry[];
+  state: "running" | "waiting" | "finished" | "stopped";
+  stoppedAt: IsoTimestamp | null;
+}
+
+export interface ChainQuery extends PageRequest {
+  activeOnly: boolean;
+  projectId?: ProjectId;
+}
+
+export interface StoppedChains {
+  stopped: number;
 }

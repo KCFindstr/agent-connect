@@ -4,21 +4,15 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use acr_core::artifact_fs::{
-    read_regular_file_bounded, write_layout_export_atomic_safe, PinnedDbSource,
-};
+use acr_core::artifact_fs::{read_regular_file_bounded, write_layout_export_atomic_safe};
 use acr_core::error::{CoreError, RejectionCode};
 use acr_core::settings::{CampusLayoutExport, MAX_LAYOUT_IMPORT_BYTES};
-use acr_core::sqlite::{
-    diagnostics::{DatabaseDiagnostics, WalCheckpointReport},
-    resolve_existing_canonical_db_path, SqliteStore,
-};
+use acr_core::sqlite::{resolve_existing_canonical_db_path, SqliteStore};
 use acr_daemon::companion::serve_dev_http;
 use acr_daemon::ipc::{LocalUserMessage, LAYOUT_IMPORT_QUERY};
 use acr_daemon::ipc_transport::connect_local_user_client_verified;
 use acr_daemon::{DaemonConfig, DaemonHandle};
 use clap::Subcommand;
-use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -139,23 +133,6 @@ pub async fn handle_layout(action: LayoutAction) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DoctorReport {
-    data_dir: PathBuf,
-    data_dir_exists: bool,
-    data_dir_readable: bool,
-    data_dir_writable: bool,
-    database_path: PathBuf,
-    database_exists: bool,
-    database_readable: bool,
-    database: Option<DatabaseDiagnostics>,
-    database_error: Option<String>,
-    checkpoint: Option<WalCheckpointReport>,
-    checkpoint_error: Option<String>,
-    tools: std::collections::BTreeMap<&'static str, Option<PathBuf>>,
-}
-
 pub async fn handle_doctor(
     json: bool,
     checkpoint: bool,
@@ -165,82 +142,13 @@ pub async fn handle_doctor(
     let config = DaemonConfig::default();
     let data_dir = data_dir.unwrap_or(config.data_dir);
     let database_path = db.unwrap_or_else(|| data_dir.join("guild.sqlite"));
-    let mut checkpoint_report = None;
-    let mut checkpoint_error = None;
-    let (database_exists, database_readable, database, database_error) = match PinnedDbSource::pin(
-        &database_path,
-    ) {
-        Ok(pinned) => {
-            if checkpoint {
-                match SqliteStore::checkpoint_pinned_database(&pinned).await {
-                    Ok(result) => {
-                        let busy = (result.report.busy != 0)
-                            .then_some("WAL checkpoint incomplete because SQLite is busy");
-                        checkpoint_error = match (busy, result.post_error) {
-                            (Some(busy), Some(err)) => Some(format!("{busy}. {err}")),
-                            (None, Some(err)) => Some(err.to_string()),
-                            (Some(busy), None) => Some(busy.to_owned()),
-                            (None, None) => None,
-                        };
-                        checkpoint_report = Some(result.report);
-                    }
-                    Err(err) => checkpoint_error = Some(err.to_string()),
-                }
-            }
-            match pinned.check_database_readable() {
-                Ok(()) => match SqliteStore::inspect_pinned_database(&pinned).await {
-                    Ok(diagnostics) => {
-                        let error = (diagnostics.quick_check.as_slice() != ["ok"]).then(|| {
-                            format!(
-                                "SQLite quick_check failed: {}",
-                                diagnostics.quick_check.join(", ")
-                            )
-                        });
-                        (true, true, Some(diagnostics), error)
-                    }
-                    Err(err) => (true, true, None, Some(err.to_string())),
-                },
-                Err(err) => (true, false, None, Some(err.to_string())),
-            }
-        }
-        Err(
-            CoreError::NotFound(_)
-            | CoreError::Rejected {
-                code: RejectionCode::NotFound,
-                ..
-            },
-        ) => {
-            checkpoint_error = checkpoint.then(|| {
-                    format!(
-                        "--checkpoint requires an existing SQLite database. Database `{}` does not exist",
-                        database_path.display()
-                    )
-                });
-            (false, false, None, None)
-        }
-        Err(err) => {
-            let error = err.to_string();
-            checkpoint_error = checkpoint.then(|| error.clone());
-            (true, false, None, Some(error))
-        }
-    };
-    let report = DoctorReport {
-        data_dir_exists: data_dir.is_dir(),
-        data_dir_readable: std::fs::read_dir(&data_dir).is_ok(),
-        data_dir_writable: probe_dir_write(&data_dir),
+    let report = acr_daemon::doctor::inspect(
         data_dir,
         database_path,
-        database_exists,
-        database_readable,
-        database,
-        database_error,
-        checkpoint: checkpoint_report,
-        checkpoint_error,
-        tools: ["claude", "codex", "gemini", "git"]
-            .into_iter()
-            .map(|name| (name, find_on_path(name)))
-            .collect(),
-    };
+        checkpoint,
+        acr_daemon::harness_health::probe_local_harnesses(),
+    )
+    .await;
     let failure = report.checkpoint_error.clone().or_else(|| {
         report
             .database_error
@@ -306,6 +214,18 @@ pub async fn handle_doctor(
         if let Some(error) = report.database_error {
             println!("SQLite inspection failed ({error})");
         }
+        for harness in report.harnesses {
+            let state = serde_json::to_value(harness.state)?;
+            let auth = serde_json::to_value(harness.auth)?;
+            println!(
+                "{} {} (version {}, auth {}, reason {})",
+                harness.display_name,
+                state.as_str().unwrap_or("unknown"),
+                harness.version.as_deref().unwrap_or("unknown"),
+                auth.as_str().unwrap_or("unknown"),
+                harness.reason_code.as_deref().unwrap_or("none")
+            );
+        }
         for (tool, found) in report.tools {
             println!(
                 "{tool} {}",
@@ -324,40 +244,6 @@ pub async fn handle_doctor(
 
 fn show_optional<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
-}
-
-fn probe_dir_write(dir: &Path) -> bool {
-    let probe = dir.join(format!(".acr-doctor-{}", Uuid::new_v4()));
-    let Ok(file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    else {
-        return false;
-    };
-    drop(file);
-    std::fs::remove_file(probe).is_ok()
-}
-
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    #[cfg(windows)]
-    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT".into());
-    std::env::split_paths(&path).find_map(|dir| {
-        #[cfg(windows)]
-        return extensions
-            .split(';')
-            .filter(|ext| ext.starts_with('.'))
-            .map(|ext| dir.join(format!("{name}{ext}")))
-            .find(|path| path.is_file());
-        #[cfg(not(windows))]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let candidate = dir.join(name);
-            let metadata = candidate.metadata().ok()?;
-            (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
-        }
-    })
 }
 
 pub async fn handle_world(action: WorldAction) -> Result<(), Box<dyn std::error::Error>> {

@@ -6,26 +6,27 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 use std::sync::Arc;
 
+use crate::state::SeatCommandCatalog;
 use acr_core::activity::ActivityKind;
 use acr_core::commands::{CommandCatalog, PromptInputEnvelope};
-use acr_core::domain::{AutonomyMode, CollaborationMode, HarnessKind, SubagentSummary};
-use acr_core::error::{CoreError, CoreResult, RejectionCode};
+use acr_core::domain::{HarnessKind, SeatInstance, SubagentSummary};
+use acr_core::error::{CoreError, CoreRejection, CoreResult, RejectionCode};
 use acr_core::ids::SeatId;
 use acr_core::policy::{ApprovalDecisionRequest, Principal};
 use acr_core::prompt_templates::{
     render_crash_recovery_notice, render_project_talk_prompt, render_subagent_steer_relay,
-    render_world_skill_prompt, DEFAULT_LOCALE,
+    DEFAULT_LOCALE,
 };
 use acr_core::runtime::{
     ApprovalChoice, ApprovalDecisionState, ApprovalDeliveryState, ApprovalRecord,
-    ApprovalRiskClass, ApprovalState, AuthState, OperationKind, OperationRecord, OperationState,
-    PendingRequestPayload, PendingRequestResolution, SeatRuntimeSnapshot, SessionBindingState,
-    SessionFence, ThreadScope, TransportState, VendorResolutionState, WorkspaceWriterLease,
+    ApprovalRiskClass, ApprovalState, AuthState, DerivedAnimationState, OperationKind,
+    OperationRecord, OperationState, PendingRequestPayload, PendingRequestResolution,
+    SeatRuntimeSnapshot, SessionBindingState, SessionFence, ThreadScope, TransportState,
+    VendorResolutionState, WorkspaceWriterLease,
 };
 use acr_core::sqlite::operations::PersistedDispatchIntent;
-use acr_core::sqlite::{
-    OsReapMechanism, SeatWorkspaceLookup, SqliteStore, VerifiedProcessTreeDeath,
-};
+use acr_core::sqlite::{OsReapMechanism, SqliteStore, VerifiedProcessTreeDeath};
+use acr_core::store::HealthProblem;
 use acr_drivers::protocol::{
     DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, FencedDriverEvent, ResumeBinding,
     SubagentEvent, TurnOutcome,
@@ -41,13 +42,33 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::activity::record_and_broadcast_activity;
+use crate::chat::{broadcast_entry, ChatCapture};
 use crate::events::DaemonEvent;
 use crate::ipc::LocalIpcAuthStore;
+use crate::workspaces::WorkspaceChoice;
+
+mod inbox;
 
 struct LiveSessionHandle {
     session: Arc<dyn DriverSession>,
     fence: SessionFence,
     active_turn_id: Arc<RwLock<Option<String>>>,
+    steer_inflight: Arc<Mutex<()>>,
+    briefing: acr_core::briefing::SeatBriefingSnapshot,
+    isolate_project_config: bool,
+    policy_stop: Arc<Notify>,
+}
+
+/// How long a failed start may keep saving the events it already received.
+const STARTUP_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
+const PROJECT_CONFIG_VERIFICATION_FAILED: &str =
+    "Project configuration isolation could not be verified";
+
+struct InterruptResult {
+    seat_id: SeatId,
+    expected_turn_id: Option<String>,
+    attempted_turn_id: Option<String>,
+    result: Result<bool, CoreRejection>,
 }
 
 /// Coordinates live 5-axis runtime snapshots, account-level auth/rate-limit throttling,
@@ -55,43 +76,133 @@ struct LiveSessionHandle {
 /// delivery, and OS sleep/resume reconciliation.
 pub struct RuntimeManager {
     store: SqliteStore,
+    attachment_store: Option<Arc<crate::prompt_attachments::AttachmentStore>>,
     drivers: RwLock<DriverRegistry>,
     seats: RwLock<HashMap<SeatId, SeatRuntimeSnapshot>>,
     seat_locks: RwLock<HashMap<SeatId, Arc<Mutex<()>>>>,
+    retirement_signals: Mutex<HashMap<SeatId, Arc<Notify>>>,
+    project_policy_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     seat_port_bases: RwLock<HashMap<SeatId, u16>>,
     live_sessions: RwLock<HashMap<SeatId, LiveSessionHandle>>,
     resume_bindings: RwLock<HashMap<SeatId, ResumeBinding>>,
     account_auth: RwLock<HashMap<(String, String), AuthState>>,
     events_tx: broadcast::Sender<DaemonEvent>,
     dispatch_notify: Arc<Notify>,
+    inbox_readiness: Mutex<HashMap<HarnessKind, inbox::InboxReadiness>>,
+    provider_smart_health: RwLock<HashMap<HarnessKind, acr_core::harness_health::HarnessHealth>>,
+    seat_smart_availability:
+        RwLock<HashMap<SeatId, (String, acr_core::approval_modes::SmartApproval)>>,
+    inbox_launch_retry: Mutex<HashMap<SeatId, inbox::InboxLaunchRetry>>,
     next_conn_gen: AtomicI64,
     next_port_slot: AtomicU16,
     ipc_bootstrap: RwLock<Option<(Arc<LocalIpcAuthStore>, PathBuf)>>,
+    health_problems: std::sync::OnceLock<Vec<HealthProblem>>,
     /// Shared seat command catalogs guarded against reserved `guild:` / `acr:` spoofing (#18).
-    command_catalogs: RwLock<Option<Arc<RwLock<HashMap<SeatId, CommandCatalog>>>>>,
+    command_catalogs: RwLock<Option<Arc<RwLock<HashMap<SeatId, SeatCommandCatalog>>>>>,
     /// Bounded in-memory idempotency cache for `interrupt_seat_turn` `clientRequestId` retries (FE-P0-07).
-    recent_interrupts: RwLock<HashMap<String, (SeatId, Option<String>, bool)>>,
+    recent_interrupts: Mutex<HashMap<(String, String), InterruptResult>>,
+    queue_publication: Mutex<()>,
+    startup_drain_limit: std::sync::Mutex<std::time::Duration>,
+    worktrees: Arc<crate::worktree::WorktreeManager>,
+}
+
+fn quota_holds(state: &AuthState) -> bool {
+    match state {
+        AuthState::RateLimited { reset_at, .. } | AuthState::QuotaExhausted { reset_at, .. } => {
+            reset_at.is_none_or(|at| at > Utc::now())
+        }
+        _ => false,
+    }
 }
 
 impl RuntimeManager {
-    pub fn new(store: SqliteStore, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+    pub fn new(
+        store: SqliteStore,
+        events_tx: broadcast::Sender<DaemonEvent>,
+        worktrees: Arc<crate::worktree::WorktreeManager>,
+    ) -> Self {
         Self {
             store,
+            attachment_store: None,
             drivers: RwLock::new(DriverRegistry::new()),
             seats: RwLock::new(HashMap::new()),
             seat_locks: RwLock::new(HashMap::new()),
+            retirement_signals: Mutex::new(HashMap::new()),
+            project_policy_locks: Mutex::new(HashMap::new()),
             seat_port_bases: RwLock::new(HashMap::new()),
             live_sessions: RwLock::new(HashMap::new()),
             resume_bindings: RwLock::new(HashMap::new()),
             account_auth: RwLock::new(HashMap::new()),
             events_tx,
             dispatch_notify: Arc::new(Notify::new()),
+            inbox_readiness: Mutex::new(HashMap::new()),
+            provider_smart_health: RwLock::new(HashMap::new()),
+            seat_smart_availability: RwLock::new(HashMap::new()),
+            inbox_launch_retry: Mutex::new(HashMap::new()),
             next_conn_gen: AtomicI64::new(1),
             next_port_slot: AtomicU16::new(0),
             ipc_bootstrap: RwLock::new(None),
+            health_problems: std::sync::OnceLock::new(),
             command_catalogs: RwLock::new(None),
-            recent_interrupts: RwLock::new(HashMap::new()),
+            recent_interrupts: Mutex::new(HashMap::new()),
+            queue_publication: Mutex::new(()),
+            startup_drain_limit: std::sync::Mutex::new(STARTUP_DRAIN_LIMIT),
+            worktrees,
         }
+    }
+
+    pub(crate) fn with_attachment_store(
+        mut self,
+        store: Arc<crate::prompt_attachments::AttachmentStore>,
+    ) -> Self {
+        self.attachment_store = Some(store);
+        self
+    }
+
+    pub(crate) async fn attachment_support_for_admission(
+        &self,
+    ) -> impl FnOnce(HarnessKind, &str, &str) -> acr_core::attachments::AttachmentSupport {
+        let providers = self.provider_smart_health.read().await.clone();
+        let live: HashMap<_, _> = self
+            .live_sessions
+            .read()
+            .await
+            .iter()
+            .filter_map(|(seat, handle)| {
+                handle
+                    .session
+                    .prompt_attachment_support()
+                    .map(|support| (seat.clone(), support))
+            })
+            .collect();
+        move |harness, model, seat| {
+            live.get(seat).cloned().unwrap_or_else(|| {
+                crate::prompt_attachments::provider_attachment_support(
+                    providers.get(&harness),
+                    harness,
+                    model,
+                )
+            })
+        }
+    }
+
+    async fn stage_prompt_files(
+        &self,
+        operation_id: &str,
+    ) -> CoreResult<Vec<acr_drivers::PromptFile>> {
+        match &self.attachment_store {
+            Some(files) => files.stage(&self.store, operation_id).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// How long a failed start may keep saving the events it already received. Gates that check
+    /// which events are saved raise it, so a slow disk cannot decide their result.
+    pub fn set_startup_drain_limit(&self, limit: std::time::Duration) {
+        *self
+            .startup_drain_limit
+            .lock()
+            .expect("startup drain limit") = limit;
     }
 
     /// Returns a snapshot of currently active live `turn_id`s per seat for Companion snapshot hydration (FE-P0-07).
@@ -123,9 +234,9 @@ impl RuntimeManager {
 
     /// Attaches the shared guarded command catalog map so live `CommandCatalogDiscovered` events
     /// flow through the exact same namespace filter as explicit catalog updates (#18).
-    pub async fn configure_command_catalogs(
+    pub(crate) async fn configure_command_catalogs(
         &self,
-        catalogs: Arc<RwLock<HashMap<SeatId, CommandCatalog>>>,
+        catalogs: Arc<RwLock<HashMap<SeatId, SeatCommandCatalog>>>,
     ) {
         *self.command_catalogs.write().await = Some(catalogs);
     }
@@ -148,6 +259,108 @@ impl RuntimeManager {
         }
     }
 
+    pub(crate) async fn lock_project_policy(
+        &self,
+        project_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = Arc::clone(
+            self.project_policy_locks
+                .lock()
+                .await
+                .entry(project_id.to_owned())
+                .or_default(),
+        );
+        lock.lock_owned().await
+    }
+
+    pub(crate) async fn apply_live_approval_mode(
+        &self,
+        seat_id: &str,
+        previous_mode: acr_core::domain::ApprovalMode,
+        mode: acr_core::domain::ApprovalMode,
+    ) -> acr_core::policy::ApprovalModeAppliesFrom {
+        use acr_core::domain::ApprovalMode;
+        use acr_core::policy::ApprovalModeAppliesFrom;
+        let live = self.live_sessions.read().await.get(seat_id).map(|handle| {
+            (
+                Arc::clone(&handle.session),
+                handle.fence.clone(),
+                handle.briefing.approval_mode,
+                Arc::clone(&handle.policy_stop),
+            )
+        });
+        let Some((session, fence, current, stop)) = live else {
+            return ApprovalModeAppliesFrom::Now;
+        };
+        if mode == current {
+            return ApprovalModeAppliesFrom::Now;
+        }
+        if mode.rank() > previous_mode.rank() || mode.rank() > current.rank() {
+            return ApprovalModeAppliesFrom::NextTurn;
+        }
+        let applied_live = session.can_downgrade_live(current)
+            && tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.send_fenced(
+                    &fence,
+                    DriverRequest::SetApprovalMode {
+                        approval_mode: mode,
+                    },
+                ),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok());
+        if current == ApprovalMode::FullControl && !applied_live {
+            self.signal_policy_stop(&fence, &stop, RejectionCode::ApprovalModeDowngraded);
+            return ApprovalModeAppliesFrom::TurnInterrupted;
+        }
+        if !applied_live {
+            return ApprovalModeAppliesFrom::NextTurn;
+        }
+        if let Some(handle) = self
+            .live_sessions
+            .write()
+            .await
+            .get_mut(seat_id)
+            .filter(|handle| handle.fence == fence)
+        {
+            handle.briefing.approval_mode = mode;
+        }
+        ApprovalModeAppliesFrom::Now
+    }
+
+    fn signal_policy_stop(&self, fence: &SessionFence, signal: &Notify, reason: RejectionCode) {
+        signal.notify_one();
+        let _ = self.events_tx.send(DaemonEvent::TurnPolicyInterrupted {
+            daemon_epoch: fence.daemon_epoch,
+            seat_id: fence.seat_id.clone(),
+            connection_id: fence.connection_id.clone(),
+            reason,
+        });
+    }
+
+    pub(crate) async fn interrupt_project_for_trust(&self, project_id: &str) -> CoreResult<()> {
+        let seat_ids = self
+            .store
+            .list_seats()
+            .await?
+            .into_iter()
+            .filter(|seat| seat.project_id == project_id)
+            .map(|seat| seat.seat_id)
+            .collect::<Vec<_>>();
+        let sessions = self.live_sessions.read().await;
+        for seat_id in seat_ids {
+            if let Some(handle) = sessions.get(&seat_id) {
+                self.signal_policy_stop(
+                    &handle.fence,
+                    &handle.policy_stop,
+                    RejectionCode::WorkspaceUntrusted,
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn seat_supervisor_lock(&self, seat_id: &SeatId) -> Arc<Mutex<()>> {
         if let Some(lock) = self.seat_locks.read().await.get(seat_id) {
             return Arc::clone(lock);
@@ -158,6 +371,99 @@ impl RuntimeManager {
                 .entry(seat_id.clone())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
+    }
+
+    /// The seat's supervisor lock when no turn of it is being started, run or cleaned up.
+    pub(crate) async fn try_seat_supervisor_lock(
+        &self,
+        seat_id: &SeatId,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.seat_supervisor_lock(seat_id)
+            .await
+            .try_lock_owned()
+            .ok()
+    }
+
+    pub(crate) async fn reflect_managed_seat(&self, seat: &SeatInstance) {
+        let auth = self
+            .account_auth
+            .read()
+            .await
+            .get(&(
+                "local_cli".into(),
+                crate::harness_health::local_auth_key(seat.harness).into(),
+            ))
+            .cloned();
+        let mut seats = self.seats.write().await;
+        if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
+            seats.remove(&seat.seat_id);
+            return;
+        }
+        let snapshot = seats
+            .entry(seat.seat_id.clone())
+            .or_insert_with(|| SeatRuntimeSnapshot {
+                seat_id: seat.seat_id.clone(),
+                transport: TransportState::Stopped,
+                binding: SessionBindingState::Unbound,
+                fence: SessionFence {
+                    connection_id: format!("idle-{}", seat.seat_id),
+                    seat_id: seat.seat_id.clone(),
+                    daemon_epoch: self.store.daemon_epoch(),
+                    conn_gen: 0,
+                    harness_session_id: None,
+                },
+                user_paused: seat.user_paused,
+                prompt_options: None,
+                rewind: None,
+                model_change: acr_core::runtime::ModelChange::NextTurn,
+                active_operation: None,
+                pending_approvals: Vec::new(),
+                writer_lease: None,
+                auth_state: auth.unwrap_or_default(),
+                subagents: Vec::new(),
+                derived_animation: DerivedAnimationState::IdleSleeping,
+                updated_at: Utc::now(),
+                workspace: None,
+            });
+        snapshot.user_paused = seat.user_paused;
+        snapshot.updated_at = Utc::now();
+        let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+            seat_id: seat.seat_id.clone(),
+            derived_animation: snapshot.derived_animation,
+        });
+    }
+
+    async fn retirement_signal(&self, seat_id: &str) -> Arc<Notify> {
+        self.retirement_signals
+            .lock()
+            .await
+            .entry(seat_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) async fn retire_managed_seat(&self, seat_id: &SeatId) -> CoreResult<SeatInstance> {
+        let existing = self.store.get_seat(seat_id).await?;
+        if existing.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
+            return Ok(existing);
+        }
+        let paused = self
+            .store
+            .set_managed_seat_availability(seat_id, Some(true), None)
+            .await?;
+        self.reflect_managed_seat(&paused).await;
+        let signal = self.retirement_signal(seat_id).await;
+        signal.notify_one();
+        let lock = self.seat_supervisor_lock(seat_id).await;
+        let _guard = lock.lock_owned().await;
+        self.retirement_signals.lock().await.remove(seat_id);
+        let (seat, promoted) = self.store.finish_managed_seat_retirement(seat_id).await?;
+        self.resume_bindings.write().await.remove(seat_id);
+        self.reflect_managed_seat(&seat).await;
+        if let Some(promoted) = promoted {
+            self.reflect_managed_seat(&promoted).await;
+        }
+        Ok(seat)
     }
 
     /// Allocates a distinct non-colliding `port_base` range (stride 16) per seat using a CAS
@@ -196,6 +502,10 @@ impl RuntimeManager {
     }
 
     /// Wakes the supervised durable dispatch worker whenever a queued operation may be runnable (P0-01).
+    pub(crate) fn dispatch_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.dispatch_notify)
+    }
+
     pub fn notify_dispatch(&self) {
         self.dispatch_notify.notify_one();
     }
@@ -205,6 +515,7 @@ impl RuntimeManager {
     /// never cancel a newer turn (FE-P0-07).
     pub async fn interrupt_seat_turn(
         &self,
+        principal: &acr_core::policy::Principal,
         seat_id: &SeatId,
         target_thread: acr_core::runtime::ThreadScope,
         expected_turn_id: Option<String>,
@@ -215,20 +526,75 @@ impl RuntimeManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        if let Some(ref key) = dedup_key {
-            if let Some((prev_seat, prev_turn, prev_res)) =
-                self.recent_interrupts.read().await.get(key).cloned()
-            {
-                if prev_seat == *seat_id && prev_turn == expected_turn_id {
-                    return Ok(prev_res);
-                }
+        let Some(key) = dedup_key else {
+            return self
+                .interrupt_once(
+                    principal,
+                    seat_id,
+                    target_thread,
+                    expected_turn_id,
+                    None,
+                    &mut None,
+                )
+                .await;
+        };
+        let mut cache = self.recent_interrupts.lock().await;
+        let cache_key = (principal.canonical_id(), key.clone());
+        let mut attempted_turn_id = None;
+        let mut target_turn_id = expected_turn_id.clone();
+        if let Some(previous) = cache.get(&cache_key) {
+            if &previous.seat_id != seat_id || previous.expected_turn_id != expected_turn_id {
                 return Err(CoreError::rejected(
                     RejectionCode::IdempotencyConflict,
                     "interrupt clientRequestId already used for a different seat or expectedTurnId",
                 ));
             }
+            if previous.attempted_turn_id.is_none() || previous.result.is_ok() {
+                return previous
+                    .result
+                    .clone()
+                    .map_err(|err| CoreError::rejected(err.code, err.message));
+            }
+            attempted_turn_id.clone_from(&previous.attempted_turn_id);
+            target_turn_id.clone_from(&attempted_turn_id);
         }
+        let result = self
+            .interrupt_once(
+                principal,
+                seat_id,
+                target_thread,
+                target_turn_id,
+                Some(key.clone()),
+                &mut attempted_turn_id,
+            )
+            .await;
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(
+            cache_key,
+            InterruptResult {
+                seat_id: seat_id.clone(),
+                expected_turn_id,
+                attempted_turn_id,
+                result: result
+                    .as_ref()
+                    .copied()
+                    .map_err(CoreError::to_wire_rejection),
+            },
+        );
+        result
+    }
 
+    async fn interrupt_once(
+        &self,
+        principal: &acr_core::policy::Principal,
+        seat_id: &SeatId,
+        target_thread: ThreadScope,
+        expected_turn_id: Option<String>,
+        client_request_id: Option<String>,
+        attempted_turn_id: &mut Option<String>,
+    ) -> CoreResult<bool> {
         let maybe_live = {
             let guard = self.live_sessions.read().await;
             guard.get(seat_id).map(|h| {
@@ -246,17 +612,11 @@ impl RuntimeManager {
                     "expected turn is no longer active on this seat",
                 ));
             }
-            if let Some(key) = dedup_key {
-                let mut cache = self.recent_interrupts.write().await;
-                if cache.len() >= 2048 {
-                    cache.clear();
-                }
-                cache.insert(key, (seat_id.clone(), expected_turn_id, false));
-            }
             return Ok(false);
         };
 
-        let live_turn_id = active_turn_lock.read().await.clone();
+        let live_turn = active_turn_lock.read().await;
+        let live_turn_id = live_turn.clone();
         if let Some(ref expected) = expected_turn_id {
             if live_turn_id.as_deref() != Some(expected.as_str()) {
                 return Err(CoreError::rejected(
@@ -266,36 +626,197 @@ impl RuntimeManager {
             }
         }
 
-        let correlation_id = dedup_key
-            .clone()
-            .unwrap_or_else(|| format!("int-{}", Uuid::new_v4().simple()));
+        let correlation_id =
+            client_request_id.unwrap_or_else(|| format!("int-{}", Uuid::new_v4().simple()));
+        let Some(turn_id) = live_turn_id else {
+            return Ok(false);
+        };
+        if !self
+            .store
+            .request_user_stop(principal, &fence, &turn_id, &correlation_id)
+            .await?
+        {
+            return Ok(false);
+        }
+        *attempted_turn_id = Some(turn_id.clone());
         let req = DriverRequest::InterruptTurn {
             correlation_id: Some(correlation_id),
-            turn_id: expected_turn_id.clone().or(live_turn_id),
+            turn_id: Some(turn_id),
             target_thread,
             child_thread_lineage: Vec::new(),
         };
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            session.send_fenced(&fence, req),
-        )
-        .await
-        {
-            Ok(Ok(())) => {
-                if let Some(key) = dedup_key {
-                    let mut cache = self.recent_interrupts.write().await;
-                    if cache.len() >= 2048 {
-                        cache.clear();
-                    }
-                    cache.insert(key, (seat_id.clone(), expected_turn_id, true));
-                }
-                Ok(true)
-            }
-            Ok(Err(_)) | Err(_) => Err(CoreError::rejected(
+        let send = tokio::spawn(async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.send_fenced(&fence, req),
+            )
+            .await
+        });
+        drop(live_turn);
+        self.refresh_prompt_queue(seat_id).await;
+        match send.await {
+            Ok(Ok(Ok(()))) => Ok(true),
+            _ => Err(CoreError::rejected(
                 RejectionCode::ServiceUnavailable,
                 "failed sending fenced interrupt to live driver session",
             )),
         }
+    }
+
+    pub(crate) async fn refresh_prompt_queue(&self, seat_id: &str) {
+        let _publication = self.queue_publication.lock().await;
+        if let Ok(seat) = self.store.get_seat(seat_id).await {
+            self.reflect_managed_seat(&seat).await;
+        }
+        if let Ok(prompts) = self
+            .list_queued_prompts(&acr_core::policy::Principal::Desktop, seat_id)
+            .await
+        {
+            let _ = self.events_tx.send(DaemonEvent::PromptQueueUpdated {
+                daemon_epoch: self.store.daemon_epoch(),
+                seat_id: seat_id.to_owned(),
+                prompts,
+            });
+        }
+    }
+
+    pub(crate) async fn list_queued_prompts(
+        &self,
+        principal: &acr_core::policy::Principal,
+        seat_id: &str,
+    ) -> CoreResult<Vec<acr_core::policy::QueuedPrompt>> {
+        let mut prompts = self.store.list_queued_prompts(principal, seat_id).await?;
+        let auth = self.seat_auth_state(seat_id).await;
+        if quota_holds(&auth) {
+            for prompt in &mut prompts {
+                if prompt.held.is_none() {
+                    prompt.held = Some(acr_core::policy::PromptHold::UsageLimit);
+                }
+            }
+        }
+        Ok(prompts)
+    }
+
+    pub(crate) async fn steer_queued_prompt(
+        self: &Arc<Self>,
+        principal: &acr_core::policy::Principal,
+        operation_id: &str,
+    ) -> CoreResult<acr_core::policy::PromptQueueOutcome> {
+        let manager = Arc::clone(self);
+        let principal = principal.clone();
+        let operation_id = operation_id.to_owned();
+        tokio::spawn(async move { manager.steer_prompt_once(&principal, &operation_id).await })
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+    }
+
+    async fn steer_prompt_once(
+        &self,
+        principal: &acr_core::policy::Principal,
+        operation_id: &str,
+    ) -> CoreResult<acr_core::policy::PromptQueueOutcome> {
+        use acr_core::policy::PromptQueueOutcome as Outcome;
+        use acr_core::sqlite::prompt_queue::PromptSteerClaim;
+        let seat = self
+            .store
+            .queued_prompt_seat(principal, operation_id)
+            .await?;
+        let live = self.live_sessions.read().await.get(&seat).map(|handle| {
+            (
+                handle.session.clone(),
+                handle.fence.clone(),
+                handle.active_turn_id.clone(),
+                handle.steer_inflight.clone(),
+            )
+        });
+        let _guard = match &live {
+            Some((_, _, _, inflight)) => Some(inflight.clone().lock_owned().await),
+            None => None,
+        };
+        let turn_id = match &live {
+            Some((_, _, active, _)) => active.read().await.clone(),
+            None => None,
+        };
+        let fence = live.as_ref().map(|(_, fence, _, _)| fence);
+        let target = fence.zip(turn_id.as_deref());
+        let held = quota_holds(&self.seat_auth_state(&seat).await);
+        let files_steerable = live
+            .as_ref()
+            .is_some_and(|(session, _, _, _)| session.prompt_steer_options().files);
+        let (_, claim) = self
+            .store
+            .claim_prompt_steer_with_files(principal, operation_id, target, held, files_steerable)
+            .await?;
+        let outcome = match (claim, live, turn_id) {
+            (PromptSteerClaim::Report(outcome), _, _) => Some(outcome),
+            (PromptSteerClaim::Send(intent), Some((session, fence, _, _)), Some(turn)) => {
+                self.refresh_prompt_queue(&seat).await;
+                if !intent.mentions.is_empty() {
+                    let binding = self.resume_bindings.read().await.get(&seat).cloned();
+                    if !binding.is_some_and(|binding| {
+                        crate::file_mentions::validate_paths(
+                            std::path::Path::new(&binding.canonical_cwd),
+                            &intent.mentions,
+                        )
+                        .is_ok()
+                    }) {
+                        self.store
+                            .settle_prompt_steer(operation_id, Some(Outcome::Requeued))
+                            .await?;
+                        self.refresh_prompt_queue(&seat).await;
+                        return Err(CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            "A mentioned workspace path is no longer available",
+                        ));
+                    }
+                }
+                let files = match self.stage_prompt_files(operation_id).await {
+                    Ok(files) => files,
+                    Err(error) => {
+                        self.store
+                            .settle_prompt_steer(operation_id, Some(Outcome::Requeued))
+                            .await?;
+                        self.refresh_prompt_queue(&seat).await;
+                        return Err(error);
+                    }
+                };
+                let request = DriverRequest::SteerTurn {
+                    client_request_id: operation_id.to_owned(),
+                    expected_turn_id: turn,
+                    input_text: intent.prompt_text(),
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                };
+                let outcome = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    session.send_queued_steer_with_files(&fence, request, &intent.mentions, &files),
+                )
+                .await
+                {
+                    Ok(Ok(())) => Some(Outcome::Steered),
+                    Ok(Err(
+                        DriverError::StaleTurn { .. }
+                        | DriverError::FenceMismatch(_)
+                        | DriverError::Unsupported(_),
+                    )) => Some(Outcome::Requeued),
+                    _ => None,
+                };
+                self.store
+                    .settle_prompt_steer(operation_id, outcome)
+                    .await?;
+                outcome
+            }
+            _ => {
+                return Err(CoreError::Storage(
+                    "queued steer lost its fenced turn".into(),
+                ))
+            }
+        };
+        self.refresh_prompt_queue(&seat).await;
+        self.notify_dispatch();
+        outcome.ok_or_else(|| {
+            CoreError::rejected(RejectionCode::Indeterminate, "The steer outcome is unknown")
+        })
     }
 
     /// Persists `Indeterminate` on any live in-flight operations BEFORE shutdown cancellation,
@@ -366,12 +887,14 @@ impl RuntimeManager {
                     native_request_id: approval.native_request_key.clone(),
                     choice_id: choice_id.clone(),
                     choice: *choice,
+                    note: request.note.clone(),
                 }
             }
             None => DriverRequest::ResolveApproval {
                 native_request_id: approval.native_request_key.clone(),
                 choice_id: None,
                 choice: request.choice,
+                note: request.note.clone(),
             },
         };
 
@@ -450,7 +973,19 @@ impl RuntimeManager {
             if let Some(snap) = guard.get_mut(seat_id) {
                 snap.pending_approvals = pending;
             }
+            drop(guard);
+            self.refresh_prompt_queue(seat_id).await;
         }
+    }
+
+    pub(crate) async fn quota_held_seats(&self) -> Vec<SeatId> {
+        self.seats
+            .read()
+            .await
+            .values()
+            .filter(|runtime| quota_holds(&runtime.auth_state))
+            .map(|runtime| runtime.seat_id.clone())
+            .collect()
     }
 
     /// Spawns the supervised durable dispatch coordinator that claims committed `queued` operations
@@ -485,13 +1020,17 @@ impl RuntimeManager {
                         }
                         return;
                     }
-                    match manager.store.claim_next_queued_operation().await {
+                    let quota_held = manager.quota_held_seats().await;
+                    match manager.store.claim_next_ready_operation(&quota_held).await {
                         Ok(Some((op, intent))) => {
                             let mgr = Arc::clone(&manager);
                             let op_id = op.op_id.clone();
                             let turn_shutdown = shutdown_rx.resubscribe();
                             active_turns.spawn(async move {
+                                mgr.refresh_prompt_queue(&op.seat_id).await;
+                                let seat_id = op.seat_id.clone();
                                 mgr.dispatch_one_operation(op, intent, turn_shutdown).await;
+                                mgr.refresh_prompt_queue(&seat_id).await;
                                 // Re-wake coordinator to claim next queued op for this seat!
                                 mgr.notify_dispatch();
                                 Some(op_id)
@@ -505,7 +1044,18 @@ impl RuntimeManager {
                     }
                 }
 
+                let next_inbox = match manager.sweep_inbox().await {
+                    Ok(next) => next,
+                    Err(error) => {
+                        tracing::warn!(%error, "inbox scheduling failed");
+                        None
+                    }
+                };
+                let sleep_ms = next_inbox
+                    .map(|at| at.saturating_sub(Utc::now().timestamp_millis()).max(1) as u64)
+                    .unwrap_or(2_000);
                 tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)) => {}
                     _ = shutdown_rx.recv() => {
                         while let Some(res) = active_turns.join_next().await {
                             if let Err(join_err) = res {
@@ -528,8 +1078,17 @@ impl RuntimeManager {
 
     /// Settles a pre-send failure so a claimed `Dispatching` operation is NEVER stranded (P0-01, P0-03).
     async fn settle_pre_send_failure(&self, op_id: &str, reason: &str) {
+        self.settle_pre_send_rejection(op_id, reason, RejectionCode::ServiceUnavailable)
+            .await;
+    }
+
+    async fn settle_pre_send_rejection(&self, op_id: &str, reason: &str, code: RejectionCode) {
         tracing::warn!(op_id, reason, "settling pre-send dispatch failure");
-        if let Err(err) = self.store.settle_pre_send_failure(&op_id.to_string()).await {
+        if let Err(err) = self
+            .store
+            .settle_pre_send_failure_with_code(&op_id.to_owned(), code)
+            .await
+        {
             tracing::error!(op_id, error = %err, "pre-send settlement failed; falling back to Indeterminate recovery");
             let _ = self
                 .store
@@ -538,8 +1097,100 @@ impl RuntimeManager {
         }
     }
 
-    async fn dispatch_one_operation(
+    /// Puts a prompt back until its folder is free, and tells the screens.
+    async fn wait_for_workspace(&self, op: &OperationRecord, path: &str) {
+        if let Err(err) = self
+            .store
+            .requeue_for_workspace(&op.op_id, &op.seat_id, path)
+            .await
+        {
+            self.settle_pre_send_failure(&op.op_id, &format!("workspace queue failed: {err}"))
+                .await;
+            return;
+        }
+        if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
+            broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
+        }
+        self.announce_waiting_seats(Some(&op.seat_id)).await;
+        self.refresh_prompt_queue(&op.seat_id).await;
+    }
+
+    async fn handle_lease_acquisition_failure(
         &self,
+        op: &OperationRecord,
+        path: &str,
+        err: CoreError,
+    ) {
+        if matches!(
+            err,
+            CoreError::Rejected {
+                code: RejectionCode::WriterLeaseHeld,
+                ..
+            }
+        ) {
+            // Keep this operation claimed during the cooldown. Even a release concurrent
+            // with requeue cannot make the coordinator claim it again immediately.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            self.wait_for_workspace(op, path).await;
+        } else if matches!(
+            err,
+            CoreError::Rejected {
+                code: RejectionCode::OwnWriterLeaseHeld,
+                ..
+            }
+        ) {
+            if let Ok(true) = self.store.clear_workspace_wait(&op.seat_id).await {
+                self.announce_waiting_seats(Some(&op.seat_id)).await;
+            }
+            self.refuse_launch(op, err).await;
+        } else {
+            self.settle_pre_send_failure(
+                &op.op_id,
+                &format!("failed acquiring workspace writer lease before spawn: {err}"),
+            )
+            .await;
+        }
+    }
+
+    /// Queue positions changed: every waiting seat, and `also`, is read again by the screens.
+    async fn announce_waiting_seats(&self, also: Option<&SeatId>) {
+        let mut seats: Vec<SeatId> = match self.store.seat_workspace_rows().await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| row.waiting_path.is_some())
+                .map(|row| row.seat_id)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if let Some(also) = also.filter(|also| !seats.contains(also)) {
+            seats.push(also.clone());
+        }
+        let known = self.seats.read().await;
+        for seat_id in seats {
+            if let Some(snapshot) = known.get(&seat_id) {
+                let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                    derived_animation: snapshot.derived_animation,
+                    seat_id,
+                });
+            }
+        }
+    }
+
+    /// A launch the user has to do something about.
+    async fn refuse_launch(&self, op: &OperationRecord, err: CoreError) {
+        let rejection = err.to_wire_rejection();
+        let code = rejection.code;
+        let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+            daemon_epoch: self.store.daemon_epoch(),
+            seat_id: op.seat_id.clone(),
+            rejection,
+        });
+        self.settle_pre_send_rejection(&op.op_id, &format!("no usable workspace: {err}"), code)
+            .await;
+    }
+
+    async fn dispatch_one_operation(
+        self: &Arc<Self>,
         op: OperationRecord,
         intent: PersistedDispatchIntent,
         mut shutdown_rx: broadcast::Receiver<()>,
@@ -547,9 +1198,24 @@ impl RuntimeManager {
         // Acquire per-seat supervisor lock for the entire session lifecycle through cleanup (P0-01).
         let seat_lock = self.seat_supervisor_lock(&op.seat_id).await;
         let _seat_guard = seat_lock.lock_owned().await;
+        let retirement = self.retirement_signal(&op.seat_id).await;
 
         let seat = match self.store.get_seat(&op.seat_id).await {
             Ok(s) => s,
+            Err(err) => {
+                self.settle_pre_send_failure(&op.op_id, &format!("seat lookup failed: {err}"))
+                    .await;
+                return;
+            }
+        };
+        if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
+            self.settle_pre_send_failure(&op.op_id, "seat is retired")
+                .await;
+            return;
+        }
+        let policy_guard = self.lock_project_policy(&seat.project_id).await;
+        let seat = match self.store.get_seat(&op.seat_id).await {
+            Ok(seat) => seat,
             Err(err) => {
                 self.settle_pre_send_failure(&op.op_id, &format!("seat lookup failed: {err}"))
                     .await;
@@ -588,31 +1254,156 @@ impl RuntimeManager {
             return;
         }
 
-        // Resolve seat workspace strictly: refuse inactive/quarantined worktrees (P0-09).
-        let (cwd, active_worktree) = match self.store.lookup_seat_workspace(&seat.seat_id).await {
-            Ok(SeatWorkspaceLookup::ActiveWorktree(wt)) => (wt.clone(), Some(wt)),
-            Ok(SeatWorkspaceLookup::InactiveWorktree { state }) => {
-                self.settle_pre_send_failure(
+        if project
+            .repo_trust_hash
+            .as_deref()
+            .is_some_and(acr_core::management::is_workspace_review_hash)
+        {
+            let identity = project.repo_path.as_deref().and_then(|path| {
+                crate::workspaces::project_directory_identity(std::path::Path::new(path)).ok()
+            });
+            let matches = match identity {
+                Some(identity) => {
+                    self.store
+                        .verify_project_trust_identity(&project, &identity)
+                        .await
+                }
+                None => {
+                    let message = "project folder could not be read";
+                    let code = RejectionCode::WorkspaceUnreadable;
+                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                        daemon_epoch: self.store.daemon_epoch(),
+                        seat_id: op.seat_id.clone(),
+                        rejection: CoreError::rejected(code, message).to_wire_rejection(),
+                    });
+                    self.settle_pre_send_rejection(&op.op_id, message, code)
+                        .await;
+                    return;
+                }
+            };
+            match matches {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self
+                        .store
+                        .save_project_trust(&project, None, None, &Default::default())
+                        .await
+                        .is_ok()
+                    {
+                        let _ = self.interrupt_project_for_trust(&project.id).await;
+                        self.invalidate_project_resume_bindings(&project.id).await;
+                        let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+                            daemon_epoch: self.store.daemon_epoch(),
+                            reason: "project_trust_changed".into(),
+                        });
+                    }
+                    self.settle_pre_send_rejection(
+                        &op.op_id,
+                        "project folder identity changed",
+                        RejectionCode::WorkspaceUntrusted,
+                    )
+                    .await;
+                    return;
+                }
+                Err(err) => {
+                    self.refuse_launch(&op, err).await;
+                    return;
+                }
+            }
+        }
+
+        if !seat.model_slug.is_empty() {
+            let health = self.provider_smart_health.read().await;
+            let unavailable = health.get(&seat.harness).is_some_and(|health| {
+                health.auth == acr_core::harness_health::HarnessAuth::SignedIn
+                    && !health.models.is_empty()
+                    && !health.models.iter().any(|model| {
+                        model.id == seat.model_slug
+                            || model.quota_model_slug.as_deref() == Some(&seat.model_slug)
+                    })
+            });
+            if unavailable {
+                let reason = format!("The CLI did not list model {}.", seat.model_slug);
+                let code = RejectionCode::UnsupportedModel;
+                let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                    daemon_epoch: self.store.daemon_epoch(),
+                    seat_id: seat.seat_id.clone(),
+                    rejection: CoreError::rejected(code, &reason).to_wire_rejection(),
+                });
+                self.settle_pre_send_rejection(&op.op_id, &reason, code)
+                    .await;
+                return;
+            }
+        }
+
+        let prompt_files = match self.stage_prompt_files(&op.op_id).await {
+            Ok(files) => files,
+            Err(error) => {
+                let rejection = error.to_wire_rejection();
+                self.settle_pre_send_rejection(&op.op_id, &rejection.message, rejection.code)
+                    .await;
+                let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                    daemon_epoch: self.store.daemon_epoch(),
+                    seat_id: op.seat_id.clone(),
+                    rejection,
+                });
+                return;
+            }
+        };
+
+        // Every workspace is leased before a child process starts, so two seats can never write to
+        // one folder at the same time (P0-03, P0-09).
+        let workspace = match crate::workspaces::choose_workspace(
+            &self.store,
+            &self.worktrees,
+            &seat,
+            &project,
+        )
+        .await
+        {
+            Ok(WorkspaceChoice::Ready(workspace)) => workspace,
+            Ok(WorkspaceChoice::Wait(path)) => {
+                self.wait_for_workspace(&op, &path).await;
+                return;
+            }
+            Err(err) => {
+                self.refuse_launch(&op, err).await;
+                return;
+            }
+        };
+        let cwd = workspace.path.clone();
+        let active_worktree = Some(cwd.clone());
+        if !intent.mentions.is_empty() {
+            if let Err(err) =
+                crate::file_mentions::validate_paths(std::path::Path::new(&cwd), &intent.mentions)
+            {
+                self.refuse_launch(&op, err).await;
+                return;
+            }
+        }
+
+        let trust_profile = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
+        if matches!(&intent.input, PromptInputEnvelope::RegistryCommand { request } if acr_core::command_registry::skill_name(&request.command_id).is_some())
+        {
+            let scoped = if let Some(catalogs) = self.command_catalogs.read().await.clone() {
+                catalogs
+                    .read()
+                    .await
+                    .get(&seat.seat_id)
+                    .is_some_and(|catalog| catalog.native_trust == Some(trust_profile))
+            } else {
+                false
+            };
+            if !scoped {
+                self.settle_pre_send_rejection(
                     &op.op_id,
-                    &format!("seat worktree binding is inactive (`{state}`)"),
+                    "Skill trust changed before dispatch",
+                    RejectionCode::WorkspaceUntrusted,
                 )
                 .await;
                 return;
             }
-            Ok(SeatWorkspaceLookup::NoBinding) => match project.repo_path.clone() {
-                Some(repo) => {
-                    // Direct repository checkout ALSO takes a pre-spawn writer lease so two
-                    // seats can never concurrently write to the same checkout (P0-03).
-                    (repo.clone(), Some(repo))
-                }
-                None => (std::env::temp_dir().to_string_lossy().to_string(), None),
-            },
-            Err(err) => {
-                self.settle_pre_send_failure(&op.op_id, &format!("worktree lookup failed: {err}"))
-                    .await;
-                return;
-            }
-        };
+        }
 
         let driver = self.drivers.read().await.get(seat.harness);
         let Some(driver) = driver else {
@@ -633,44 +1424,75 @@ impl RuntimeManager {
             }
         };
 
-        // Drop the read lock BEFORE acquiring the write lock on cache miss or stale eviction (P0-01, #6).
-        // Always verify cached binding against the resolved `cwd` and current `repo_trust_hash` so an
-        // in-flight repo rebind can never race with asynchronous cache invalidation.
-        let expected_trust_hash = project.repo_trust_hash.as_deref().unwrap_or("");
+        // A native session is bound to its working folder and trust profile.
         let cached_resume = self
             .resume_bindings
             .read()
             .await
             .get(&seat.seat_id)
             .cloned();
-        let prior_resume = match cached_resume {
-            Some(b) if b.canonical_cwd == cwd && b.trust_settings_hash == expected_trust_hash => {
-                Some(b)
-            }
-            stale_or_none => {
-                if stale_or_none.is_some() {
-                    self.resume_bindings.write().await.remove(&seat.seat_id);
-                }
-                match self.store.load_latest_resume_tuple(&seat.seat_id).await {
-                    Ok(Some((sid, prev_cwd, prev_hash)))
-                        if prev_cwd == cwd
-                            && prev_hash.as_deref().unwrap_or("") == expected_trust_hash =>
-                    {
-                        let b = ResumeBinding {
-                            harness_session_id: sid,
-                            canonical_cwd: prev_cwd,
-                            trust_settings_hash: prev_hash.unwrap_or_default(),
-                        };
-                        self.resume_bindings
-                            .write()
-                            .await
-                            .insert(seat.seat_id.clone(), b.clone());
-                        Some(b)
+        let mut prior_resume = if seat.trust_profile != trust_profile {
+            self.resume_bindings.write().await.remove(&seat.seat_id);
+            None
+        } else {
+            match cached_resume {
+                Some(b) if b.canonical_cwd == cwd && b.trust_profile == trust_profile => Some(b),
+                stale_or_none => {
+                    if stale_or_none.is_some() {
+                        self.resume_bindings.write().await.remove(&seat.seat_id);
                     }
-                    _ => None,
+                    match self.store.load_latest_resume_tuple(&seat.seat_id).await {
+                        Ok(Some((sid, prev_cwd, prev_profile)))
+                            if prev_cwd == cwd && prev_profile == trust_profile =>
+                        {
+                            let b = ResumeBinding {
+                                claude_fork: None,
+                                harness_session_id: sid,
+                                canonical_cwd: prev_cwd,
+                                trust_profile: prev_profile,
+                            };
+                            self.resume_bindings
+                                .write()
+                                .await
+                                .insert(seat.seat_id.clone(), b.clone());
+                            Some(b)
+                        }
+                        _ => None,
+                    }
                 }
             }
         };
+
+        if seat.harness == HarnessKind::ClaudeCode {
+            match self.store.pending_claude_rewind(&seat.seat_id).await {
+                Ok(Some(rewind)) => {
+                    if prior_resume
+                        .as_ref()
+                        .is_some_and(|binding| binding.harness_session_id == rewind.source_session)
+                    {
+                        prior_resume = match (prior_resume, rewind.resume_at) {
+                            (Some(mut binding), Some(resume_at)) => {
+                                binding.claude_fork = Some(acr_drivers::protocol::ClaudeFork {
+                                    resume_at,
+                                    session_id: rewind.fork_id,
+                                });
+                                Some(binding)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.settle_pre_send_failure(
+                        &op.op_id,
+                        &format!("Could not read native conversation binding: {error}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
 
         // Load persisted GuildSettings.locale for localized World Skill, Project-Talk & relay prompts (#11).
         let locale = self
@@ -685,14 +1507,29 @@ impl RuntimeManager {
         let mcp_config_path = self
             .provision_seat_mcp_config(&seat.seat_id, &connection_id, daemon_epoch, conn_gen)
             .await;
+        let persona = self
+            .store
+            .seat_persona(&seat.seat_id)
+            .await
+            .unwrap_or_default();
+        let persona_section = persona
+            .as_ref()
+            .and_then(|record| record.persona.as_ref())
+            .and_then(|persona| {
+                acr_core::persona::render_section(persona, seat.autonomy_mode, &locale)
+            });
+        let launch_prompt = crate::briefing::world_prompt(
+            &locale,
+            project.collaboration_mode,
+            seat.autonomy_mode,
+            persona_section.as_deref(),
+        );
         let world_skill_dir = self
-            .provision_world_skill_dir(
-                &connection_id,
-                &locale,
-                project.collaboration_mode,
-                seat.autonomy_mode,
-            )
+            .provision_world_skill_dir(&connection_id, &launch_prompt)
             .await;
+        let resumed_session = prior_resume
+            .as_ref()
+            .map(|resume| resume.harness_session_id.clone());
 
         let launch_req = DriverLaunchRequest {
             connection_id: connection_id.clone(),
@@ -702,11 +1539,15 @@ impl RuntimeManager {
             conn_gen,
             canonical_cwd: cwd.clone(),
             model_slug: seat.model_slug.clone(),
-            approval_mode: seat.approval_mode,
+            effort: seat.effort.clone(),
+            approval_mode: if seat.trust_profile == trust_profile {
+                seat.approval_mode
+            } else {
+                acr_core::domain::ApprovalMode::Manual
+            },
             autonomy_mode: seat.autonomy_mode,
             collaboration_mode: project.collaboration_mode,
-            trust_profile: seat.trust_profile,
-            approved_trust_settings_hash: project.repo_trust_hash.clone(),
+            trust_profile,
             resume_binding: prior_resume,
             mcp_config_path: mcp_config_path
                 .as_ref()
@@ -718,14 +1559,34 @@ impl RuntimeManager {
             env_allowlist: BTreeMap::new(),
         };
 
+        let _ = self
+            .store
+            .note_turn_options(
+                &op.op_id,
+                &launch_req.model_slug,
+                launch_req.effort.as_deref(),
+            )
+            .await;
+        let mut current_briefing = crate::briefing::snapshot(
+            &launch_req,
+            persona_section.as_deref(),
+            world_skill_dir.as_ref().map(|_| launch_prompt.as_str()),
+            Vec::new(),
+        );
+        let launch_tools = crate::briefing::world_tools(&launch_req, true);
         let plan = match driver.prepare_launch(launch_req).await {
             Ok(p) => p,
             Err(err) => {
+                self.back_off_wake_launch(&op).await;
+                if matches!(err, DriverError::AuthRequired) {
+                    self.record_cli_sign_out(&seat).await;
+                }
                 cleanup_temp_mcp_config(mcp_config_path.as_deref());
                 cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                self.settle_pre_send_failure(
+                self.settle_pre_send_rejection(
                     &op.op_id,
                     &format!("driver prepare_launch failed: {err}"),
+                    err.to_core_error().to_wire_rejection().code,
                 )
                 .await;
                 return;
@@ -740,12 +1601,12 @@ impl RuntimeManager {
                 &connection_id,
                 &seat.seat_id,
                 seat.harness,
-                &driver.manifest().pinned_cli_version,
+                plan.verified_cli_version(),
                 &driver.manifest().schema_hash,
                 None,
                 &cwd,
-                seat.trust_profile,
-                project.repo_trust_hash.as_deref(),
+                trust_profile,
+                None,
                 conn_gen,
             )
             .await
@@ -766,10 +1627,10 @@ impl RuntimeManager {
                 .store
                 .acquire_worktree_lease(
                     &seat.seat_id,
+                    &workspace.repo_common_dir,
                     wt_path,
-                    wt_path,
-                    &format!("refs/heads/acr/{}", seat.seat_id),
-                    "HEAD",
+                    &workspace.branch_ref,
+                    &workspace.base_oid,
                     &connection_id,
                     Some(&pre_spawn_marker),
                 )
@@ -778,24 +1639,69 @@ impl RuntimeManager {
                 let _ = self.store.close_harness_session(&connection_id).await;
                 cleanup_temp_mcp_config(mcp_config_path.as_deref());
                 cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                self.settle_pre_send_failure(
-                    &op.op_id,
-                    &format!("failed acquiring workspace writer lease before spawn: {err}"),
-                )
-                .await;
+                self.handle_lease_acquisition_failure(&op, wt_path, err)
+                    .await;
                 return;
+            }
+            if let Ok(true) = self.store.clear_workspace_wait(&seat.seat_id).await {
+                self.announce_waiting_seats(None).await;
             }
             true
         } else {
             false
         };
 
+        let project_settings_change = crate::project_settings::change_for_launch(
+            &self.store,
+            &project,
+            seat.harness,
+            trust_profile,
+            &cwd,
+        )
+        .await;
+        let isolate_project_config = project_settings_change.is_some();
+        let plan = if isolate_project_config {
+            plan.with_isolated_project_config()
+        } else if seat.harness == HarnessKind::ClaudeCode
+            && trust_profile == acr_core::domain::TrustProfile::UserTrusted
+        {
+            plan.with_accepted_claude_settings(
+                crate::project_settings::accepted_claude_files(&self.store, &project.id).await,
+            )
+        } else {
+            plan
+        };
         let (session_box, mut channels) = match driver.spawn_session(plan).await {
             Ok(pair) => pair,
             Err(DriverError::PostSpawnFailed {
                 reason,
+                rejection_code,
                 termination_proof,
             }) => {
+                self.back_off_wake_launch(&op).await;
+                if reason == DriverError::AuthRequired.to_string() {
+                    self.record_cli_sign_out(&seat).await;
+                }
+                let unsupported_model = reason
+                    == DriverError::HarnessRejected(RejectionCode::UnsupportedModel).to_string();
+                if let Some(code) = rejection_code {
+                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                        daemon_epoch,
+                        seat_id: seat.seat_id.clone(),
+                        rejection: CoreError::rejected(code, PROJECT_CONFIG_VERIFICATION_FAILED)
+                            .to_wire_rejection(),
+                    });
+                } else if unsupported_model {
+                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                        daemon_epoch,
+                        seat_id: seat.seat_id.clone(),
+                        rejection: CoreError::rejected(
+                            RejectionCode::UnsupportedModel,
+                            format!("The CLI rejected model {}.", seat.model_slug),
+                        )
+                        .to_wire_rejection(),
+                    });
+                }
                 // R8 P1 #4: A child process WAS spawned before failure - NEVER fabricate
                 // `PreSpawnNoProcess`! Only release a workspace lease with a verified OS reap
                 // proof carrying a real `process_tree_id`; otherwise keep the lease AND op
@@ -836,6 +1742,35 @@ impl RuntimeManager {
                 cleanup_temp_mcp_config(mcp_config_path.as_deref());
                 cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
                 if reap_verified_dead && lease_released_cleanly {
+                    if let Some(code) = rejection_code {
+                        self.settle_pre_send_rejection(
+                            &op.op_id,
+                            PROJECT_CONFIG_VERIFICATION_FAILED,
+                            code,
+                        )
+                        .await;
+                        return;
+                    }
+                    if unsupported_model {
+                        self.update_seat_axes_with_fence(
+                            &seat.seat_id,
+                            TransportState::Faulted,
+                            SessionBindingState::Unbound,
+                            None,
+                            None,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                        )
+                        .await;
+                        self.settle_pre_send_rejection(
+                            &op.op_id,
+                            &format!("The CLI rejected model {}.", seat.model_slug),
+                            RejectionCode::UnsupportedModel,
+                        )
+                        .await;
+                        return;
+                    }
                     self.settle_pre_send_failure(
                         &op.op_id,
                         &format!("driver post-spawn bootstrap failed (reaped): {reason}"),
@@ -884,6 +1819,7 @@ impl RuntimeManager {
                 return;
             }
             Err(err) => {
+                self.back_off_wake_launch(&op).await;
                 if leased_worktree {
                     if let Ok(proof) = VerifiedProcessTreeDeath::from_verified_reap(
                         connection_id.clone(),
@@ -900,16 +1836,39 @@ impl RuntimeManager {
                 let _ = self.store.close_harness_session(&connection_id).await;
                 cleanup_temp_mcp_config(mcp_config_path.as_deref());
                 cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                self.settle_pre_send_failure(
-                    &op.op_id,
-                    &format!("driver spawn_session failed: {err}"),
-                )
-                .await;
+                if let DriverError::HarnessRejected(
+                    code @ (RejectionCode::CodexProjectConfigActive
+                    | RejectionCode::UnsupportedModel),
+                ) = err
+                {
+                    let reason = if code == RejectionCode::UnsupportedModel {
+                        format!("The CLI rejected model {}.", seat.model_slug)
+                    } else {
+                        PROJECT_CONFIG_VERIFICATION_FAILED.to_owned()
+                    };
+                    let rejection = CoreError::rejected(code, &reason);
+                    let _ = self.events_tx.send(DaemonEvent::HarnessLaunchRejected {
+                        daemon_epoch,
+                        seat_id: seat.seat_id.clone(),
+                        rejection: rejection.to_wire_rejection(),
+                    });
+                    self.settle_pre_send_rejection(&op.op_id, &reason, code)
+                        .await;
+                } else {
+                    self.settle_pre_send_failure(
+                        &op.op_id,
+                        &format!("driver spawn_session failed: {err}"),
+                    )
+                    .await;
+                }
                 return;
             }
         };
         let session: Arc<dyn DriverSession> = Arc::from(session_box);
         let fence = session.fence().clone();
+        if let Some(snapshot) = self.seats.write().await.get_mut(&seat.seat_id) {
+            snapshot.rewind = Some(rewind_support(seat.harness));
+        }
         if let Some(ref native_sid) = fence.harness_session_id {
             let _ = self
                 .store
@@ -919,15 +1878,35 @@ impl RuntimeManager {
 
         // Register live session so concurrent approval decisions and turn interrupts route
         // directly to this DriverSession with exact turn fencing (P0-04, FE-P0-07).
+        current_briefing.launch = channels.launch_details.take().unwrap_or_default();
+        self.record_launch_notices(
+            &seat,
+            &fence,
+            &mut current_briefing,
+            project_settings_change,
+        )
+        .await;
+        current_briefing.native_session_id = fence.harness_session_id.clone();
+        current_briefing.actual_model = session.reported_model().await;
+        if channels.world_tools_available {
+            current_briefing.tools = launch_tools;
+        }
         let live_turn_id = Arc::new(RwLock::new(None));
+        let policy_stop = Arc::new(Notify::new());
         self.live_sessions.write().await.insert(
             seat.seat_id.clone(),
             LiveSessionHandle {
                 session: Arc::clone(&session),
                 fence: fence.clone(),
                 active_turn_id: Arc::clone(&live_turn_id),
+                steer_inflight: Arc::new(Mutex::new(())),
+                briefing: current_briefing,
+                isolate_project_config,
+                policy_stop: Arc::clone(&policy_stop),
             },
         );
+
+        drop(policy_guard);
 
         let held_lease_snapshot = active_worktree.as_ref().map(|wt| WorkspaceWriterLease {
             worktree_path: wt.clone(),
@@ -957,6 +1936,39 @@ impl RuntimeManager {
 
         // Build typed DriverRequest preserving child_handle, attributed context, expected_turn_id,
         // RegistryCommand dispatch semantics, and localized Project-Talk / subagent relay framing (P1-03, P1-04, #11).
+        let wake = op.kind == OperationKind::AgentWake;
+        let mut peer_items = Vec::new();
+        if !matches!(intent.input, PromptInputEnvelope::RegistryCommand { .. })
+            && intent.expected_turn_id.is_none()
+            && op.target_thread == ThreadScope::Lead
+        {
+            let result = self
+                .store
+                .claim_inbox_turn(&seat.seat_id, &op.op_id, wake, Utc::now())
+                .await;
+            match result {
+                Ok(items) if !wake || !items.is_empty() => peer_items = items,
+                result => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "could not prepare the inbox for dispatch");
+                    }
+                    self.teardown_and_finalize(
+                        &seat.seat_id,
+                        &op.op_id,
+                        OperationState::Dispatching,
+                        Some(OperationState::Failed),
+                        None,
+                        &session,
+                        &fence,
+                        leased_worktree,
+                        mcp_config_path.as_deref(),
+                        world_skill_dir.as_deref(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
         let raw_prompt = intent.prompt_text();
         let localized_prompt = match op.kind {
             OperationKind::ProjectTalk => {
@@ -975,6 +1987,56 @@ impl RuntimeManager {
             }
             _ => raw_prompt,
         };
+        let starts_turn = !matches!(intent.input, PromptInputEnvelope::RegistryCommand { .. })
+            && intent.expected_turn_id.is_none()
+            && op.target_thread == ThreadScope::Lead;
+        // A conversation learns its persona from the instructions of its first launch. Later
+        // changes reach it once, in front of the next prompt, because a CLI may keep the
+        // instructions it started with. The stored prompt stays what the user typed.
+        let mut persona_note = None;
+        let mut persona_delivery = None;
+        if let Some(record) = &persona {
+            let wanted = acr_core::sqlite::PersonaDelivery {
+                revision: record.revision,
+                active: persona_section.is_some(),
+            };
+            match &resumed_session {
+                Some(session) => {
+                    match self.store.persona_delivery(&seat.seat_id, session).await {
+                        // Kept up to date in case the CLI resumes under another id.
+                        Ok(known) if known == Some(wanted) => persona_delivery = Some(wanted),
+                        Ok(known) if starts_turn => {
+                            if wanted.active || known.is_some_and(|known| known.active) {
+                                persona_note = Some(acr_core::persona::render_change(
+                                    record.persona.as_ref(),
+                                    seat.autonomy_mode,
+                                    &locale,
+                                ));
+                            }
+                            persona_delivery = Some(wanted);
+                        }
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!("persona delivery could not be read: {err}"),
+                    }
+                }
+                // An ACP agent may get its guide with the first prompt instead.
+                None if world_skill_dir.is_some()
+                    && (starts_turn || seat.harness != acr_core::domain::HarnessKind::Acp) =>
+                {
+                    persona_delivery = Some(wanted);
+                }
+                None => {}
+            }
+        }
+        let localized_prompt = match persona_note {
+            Some(note) => format!("{note}\n\n{localized_prompt}"),
+            None => localized_prompt,
+        };
+        let localized_prompt = format!(
+            "{}{localized_prompt}",
+            acr_core::inbox::quote_inbox(&peer_items, &locale)
+        );
+        let mut conversation = fence.harness_session_id.clone();
         let driver_req = match (&intent.input, &intent.expected_turn_id) {
             (PromptInputEnvelope::RegistryCommand { request }, _) => {
                 DriverRequest::InvokeMappedRpc {
@@ -1002,16 +2064,45 @@ impl RuntimeManager {
         let mut current_state = OperationState::Dispatching;
         let mut active_turn_id: Option<String> = intent.expected_turn_id.clone();
         let mut final_target_state: Option<OperationState> = None;
+        let mut chat = ChatCapture::new(
+            self.store.clone(),
+            self.events_tx.clone(),
+            fence.clone(),
+            &seat,
+            &op,
+            &cwd,
+        );
+        let mut chat_tick = tokio::time::interval(std::time::Duration::from_millis(100));
+        chat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut deltas_open = true;
+        let mut snapshots_open = true;
 
         // Poll `send_fenced`, `channels.control.recv()`, AND the persistent out-of-band `channels.fault`
         // signal concurrently so startup bursts drain cleanly while `send_fenced` is in flight AND
         // a saturated control queue can NEVER mask a publisher/transport fault (R6/R8 P1 #1, #2).
         {
-            let mut send_fut = Box::pin(session.send_fenced(&fence, driver_req));
+            let mut send_fut = Box::pin(session.send_prompt_with_files(
+                &fence,
+                driver_req,
+                &intent.mentions,
+                &prompt_files,
+            ));
             let mut send_pending = true;
 
             loop {
                 let envelope = tokio::select! {
+                    _ = policy_stop.notified() => {
+                        if !current_state.is_terminal() {
+                            final_target_state = Some(OperationState::Interrupted);
+                        }
+                        break;
+                    }
+                    _ = retirement.notified() => {
+                        if !current_state.is_terminal() {
+                            final_target_state = Some(OperationState::Interrupted);
+                        }
+                        break;
+                    }
                     _ = shutdown_rx.recv() => {
                         if !current_state.is_terminal() {
                             final_target_state = Some(OperationState::Indeterminate);
@@ -1022,12 +2113,11 @@ impl RuntimeManager {
                         // R9/R10 P1 #2: Drain the entire bounded `StartupFlush` (waiting on
                         // `channels.startup_done` up to 1.5s if still publishing) before tearing
                         // down on out-of-band fault so startup ledger events are never lost!
-                        let trust_hash = project.repo_trust_hash.as_deref().unwrap_or("");
                         self.drain_startup_controls_bounded(
                             &mut channels,
                             &fence,
                             &seat.seat_id,
-                            trust_hash,
+                            trust_profile,
                         )
                         .await;
                         tracing::warn!(op_id = %op.op_id, reason = %fault_reason, "out-of-band session fault signaled");
@@ -1039,17 +2129,22 @@ impl RuntimeManager {
                     send_res = &mut send_fut, if send_pending => {
                         send_pending = false;
                         if let Err(err) = send_res {
+                            if matches!(err, DriverError::AuthRequired) { self.record_cli_sign_out(&seat).await; }
+                            if !peer_items.is_empty() {
+                                let rejected = matches!(err, DriverError::AuthRequired | DriverError::FenceMismatch(_) | DriverError::Unsupported(_));
+                                let _ = self.store.settle_peer_delivery(&peer_items, rejected, "start_turn_send_failed").await;
+                                peer_items.clear();
+                            }
                             // R10 P1 #2: `send_fenced` can fail (e.g. `DriverError::Closed` after
                             // live overflow closes the writer) while `StartupFlush` is still
                             // actively publishing >128 startup events. Drain until `startup_done`
                             // (bounded 1.5s) before tearing down so no startup quota/session events
                             // are dropped!
-                            let trust_hash = project.repo_trust_hash.as_deref().unwrap_or("");
                             self.drain_startup_controls_bounded(
                                 &mut channels,
                                 &fence,
                                 &seat.seat_id,
-                                trust_hash,
+                                trust_profile,
                             )
                             .await;
                             tracing::warn!(op_id = %op.op_id, error = %err, "send_fenced failed; marking Indeterminate");
@@ -1058,6 +2153,28 @@ impl RuntimeManager {
                             }
                             break;
                         }
+                        continue;
+                    }
+                    delta = channels.deltas.recv(), if deltas_open => {
+                        match delta {
+                            Some(delta) => chat.ingest(delta, active_turn_id.as_deref()),
+                            None => deltas_open = false,
+                        }
+                        continue;
+                    }
+                    snapshot = channels.snapshots.recv(), if snapshots_open => {
+                        match snapshot {
+                            Some(snapshot) => {
+                                drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
+                                chat.ingest(snapshot, active_turn_id.as_deref());
+                            }
+                            None => snapshots_open = false,
+                        }
+                        continue;
+                    }
+                    _ = chat_tick.tick() => {
+                        if channels.delta_loss.load(Ordering::Acquire) { chat.note_loss(); }
+                        chat.flush_live();
                         continue;
                     }
                     maybe_ev = channels.control.recv() => match maybe_ev {
@@ -1074,6 +2191,31 @@ impl RuntimeManager {
                     continue;
                 }
 
+                if matches!(
+                    envelope.event,
+                    DriverEvent::AssistantSnapshot { .. } | DriverEvent::TurnTerminal { .. }
+                ) {
+                    // Drain the bounded display backlog preceding terminal control.
+                    drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
+                    drain_chat_lane(
+                        &mut chat,
+                        &mut channels.snapshots,
+                        active_turn_id.as_deref(),
+                    );
+                }
+                if matches!(
+                    envelope.event,
+                    DriverEvent::AssistantSnapshot { .. }
+                        | DriverEvent::ToolStarted { .. }
+                        | DriverEvent::ToolCompleted { .. }
+                        | DriverEvent::DiffUpdated { .. }
+                        | DriverEvent::FileEdited { .. }
+                        | DriverEvent::PlanUpdated { .. }
+                ) {
+                    chat.ingest(envelope, active_turn_id.as_deref());
+                    continue;
+                }
+
                 match envelope.event {
                     DriverEvent::SessionBound {
                         harness_session_id,
@@ -1084,17 +2226,57 @@ impl RuntimeManager {
                             .store
                             .bind_harness_session_id(&fence.connection_id, &harness_session_id)
                             .await;
+                        conversation = Some(harness_session_id.clone());
+                        if let Some(handle) =
+                            self.live_sessions.write().await.get_mut(&seat.seat_id)
+                        {
+                            if handle.fence.connection_id == fence.connection_id {
+                                handle.briefing.native_session_id =
+                                    Some(harness_session_id.clone());
+                            }
+                        }
                         self.resume_bindings.write().await.insert(
                             seat.seat_id.clone(),
                             ResumeBinding {
+                                claude_fork: None,
                                 harness_session_id,
                                 canonical_cwd,
-                                trust_settings_hash: project
-                                    .repo_trust_hash
-                                    .clone()
-                                    .unwrap_or_default(),
+                                trust_profile,
                             },
                         );
+                    }
+                    DriverEvent::CliReviewDecided { review } => {
+                        if matches!(
+                            envelope.origin,
+                            acr_drivers::protocol::EventOrigin::LiveTurn
+                                | acr_drivers::protocol::EventOrigin::AutonomousWake
+                        ) && self
+                            .store
+                            .record_cli_review(&fence, &review, envelope.emitted_at)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            record_and_broadcast_activity(
+                                &self.store,
+                                &self.events_tx,
+                                ActivityKind::ApprovalResolved,
+                                Some(&seat.project_id),
+                                Some(&seat.seat_id),
+                                review.title,
+                                Some("cli_reviewer".into()),
+                            )
+                            .await;
+                        }
+                    }
+                    DriverEvent::CheckpointRecorded { turn_id } => {
+                        if seat.harness == HarnessKind::ClaudeCode
+                            && active_turn_id.as_deref() == Some(turn_id.as_str())
+                        {
+                            let _ = self
+                                .store
+                                .record_checkpoint(&op.op_id, &fence.connection_id, &turn_id)
+                                .await;
+                        }
                     }
                     DriverEvent::ApprovalRequested { payload } => {
                         let mut hasher = Sha256::new();
@@ -1138,13 +2320,20 @@ impl RuntimeManager {
                             allowed_choices,
                             offered_choices: payload.offered_choices.clone(),
                             questions: Vec::new(),
-                            request_payload: PendingRequestPayload::ToolApproval {
-                                canonical_payload: payload.canonical_payload,
-                                payload_byte_len: payload_len,
-                                canonical_action_digest: digest,
-                                cwd: payload.cwd,
-                                risk_class: payload.risk_class,
-                                offered_choices: payload.offered_choices,
+                            request_payload: if let Some(plan) = payload.plan {
+                                PendingRequestPayload::Plan {
+                                    plan,
+                                    offered_choices: payload.offered_choices,
+                                }
+                            } else {
+                                PendingRequestPayload::ToolApproval {
+                                    canonical_payload: payload.canonical_payload,
+                                    payload_byte_len: payload_len,
+                                    canonical_action_digest: digest,
+                                    cwd: payload.cwd,
+                                    risk_class: payload.risk_class,
+                                    offered_choices: payload.offered_choices,
+                                }
                             },
                             decision_state: ApprovalDecisionState::Pending,
                             delivery_state: ApprovalDeliveryState::NotSent,
@@ -1153,9 +2342,10 @@ impl RuntimeManager {
                             chosen: None,
                             decided_by: None,
                             created_at: now,
-                            expires_at: payload.expires_at.unwrap_or(now + Duration::minutes(10)),
+                            expires_at: payload.expires_at,
                         };
                         if self.store.record_pending_approval(&record).await.is_ok() {
+                            self.schedule_approval_deadline(&record);
                             self.refresh_seat_pending_approvals(&seat.seat_id).await;
                             record_and_broadcast_activity(
                                 &self.store,
@@ -1250,9 +2440,10 @@ impl RuntimeManager {
                             chosen: None,
                             decided_by: None,
                             created_at: now,
-                            expires_at: payload.deadline_at.unwrap_or(now + Duration::minutes(10)),
+                            expires_at: payload.deadline_at,
                         };
                         if self.store.record_pending_approval(&record).await.is_ok() {
+                            self.schedule_approval_deadline(&record);
                             self.refresh_seat_pending_approvals(&seat.seat_id).await;
                             record_and_broadcast_activity(
                                 &self.store,
@@ -1274,7 +2465,7 @@ impl RuntimeManager {
                     DriverEvent::TurnAcknowledged {
                         client_request_id,
                         turn_id,
-                        ..
+                        queued,
                     } => {
                         // R8 P1 #1: Correlate strictly by target thread AND `client_request_id`
                         // (or pre-established `expected_turn_id` on steer) so unrelated/stale turns
@@ -1289,7 +2480,9 @@ impl RuntimeManager {
                             continue;
                         }
                         active_turn_id = Some(turn_id.clone());
+                        chat.acknowledge(&turn_id);
                         *live_turn_id.write().await = Some(turn_id.clone());
+                        self.notify_dispatch();
                         if current_state == OperationState::Dispatching {
                             if let Ok(updated) = self
                                 .store
@@ -1305,6 +2498,10 @@ impl RuntimeManager {
                                 .await
                             {
                                 current_state = OperationState::Accepted;
+                                peer_items.clear();
+                                if wake {
+                                    self.note_agent_wake_started(&seat, &op).await;
+                                }
                                 record_and_broadcast_activity(
                                     &self.store,
                                     &self.events_tx,
@@ -1332,6 +2529,18 @@ impl RuntimeManager {
                                 )
                                 .await;
                             }
+                        }
+                        if !queued {
+                            let _ = self
+                                .store
+                                .note_turn_started(
+                                    &op.op_id,
+                                    &fence,
+                                    &envelope.thread_scope,
+                                    &turn_id,
+                                    envelope.emitted_at,
+                                )
+                                .await;
                         }
                     }
                     DriverEvent::TurnStarted { turn_id } => {
@@ -1384,8 +2593,24 @@ impl RuntimeManager {
                                 .await;
                             }
                         }
+                        let _ = self
+                            .store
+                            .note_turn_started(
+                                &op.op_id,
+                                &fence,
+                                &envelope.thread_scope,
+                                &turn_id,
+                                envelope.emitted_at,
+                            )
+                            .await;
                     }
                     DriverEvent::TurnTerminal { turn_id, outcome } => {
+                        chat.settle_turn(
+                            &envelope.thread_scope,
+                            envelope.origin,
+                            &turn_id,
+                            &outcome,
+                        );
                         // R8 P1 #1: Ignore unrelated child or stale/pre-dispatch turn completions!
                         if !thread_scope_matches(&op.target_thread, &envelope.thread_scope)
                             || active_turn_id.as_deref() != Some(turn_id.as_str())
@@ -1394,7 +2619,16 @@ impl RuntimeManager {
                         }
                         *live_turn_id.write().await = None;
                         let target = match outcome {
-                            TurnOutcome::Completed => OperationState::Completed,
+                            TurnOutcome::Completed => {
+                                self.record_persona_delivery(
+                                    &seat.seat_id,
+                                    conversation.as_deref(),
+                                    persona_delivery,
+                                )
+                                .await;
+                                self.record_cli_turn_completed(&seat).await;
+                                OperationState::Completed
+                            }
                             TurnOutcome::Interrupted | TurnOutcome::Cancelled => {
                                 OperationState::Interrupted
                             }
@@ -1407,6 +2641,12 @@ impl RuntimeManager {
                         break;
                     }
                     DriverEvent::Subagent { event } => {
+                        if let SubagentEvent::Spawned {
+                            child_id, nickname, ..
+                        } = &event
+                        {
+                            chat.name_child(child_id, nickname);
+                        }
                         let (kind, title) = match event {
                             SubagentEvent::Spawned { .. } => {
                                 (ActivityKind::SubagentSpawned, "Subagent spawned")
@@ -1428,10 +2668,46 @@ impl RuntimeManager {
                         )
                         .await;
                     }
+                    DriverEvent::TurnModelReported {
+                        turn_id,
+                        actual_model,
+                    } => {
+                        if matches!(envelope.thread_scope, ThreadScope::Lead)
+                            && active_turn_id.as_deref() == Some(turn_id.as_str())
+                        {
+                            if let Some(handle) =
+                                self.live_sessions.write().await.get_mut(&seat.seat_id)
+                            {
+                                if handle.fence.connection_id == fence.connection_id {
+                                    handle.briefing.actual_model = Some(actual_model.clone());
+                                }
+                            }
+                        }
+                        let _ = self
+                            .store
+                            .record_turn_model(
+                                &fence,
+                                &envelope.thread_scope,
+                                &turn_id,
+                                &actual_model,
+                                None,
+                            )
+                            .await;
+                    }
                     DriverEvent::UsageReported { mut sample } => {
                         // Enforce owning seat_id fence before persisting usage into Ledger 2 (#4).
                         sample.seat_id = seat.seat_id.clone();
-                        if self.store.record_usage_sample(&sample).await.is_ok() {
+                        if self
+                            .store
+                            .record_usage_sample_before_deadline(
+                                &sample,
+                                Some(&fence.connection_id),
+                                None,
+                                None,
+                            )
+                            .await
+                            .is_ok()
+                        {
                             let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
                                 ledger: "usage".to_string(),
                             });
@@ -1447,6 +2723,30 @@ impl RuntimeManager {
                             });
                         }
                     }
+                    DriverEvent::AuthStateChanged {
+                        provider,
+                        account_id,
+                        auth_state,
+                    } => {
+                        if matches!(auth_state, AuthState::Expired { .. }) {
+                            self.record_cli_sign_out(&seat).await;
+                        }
+                        if let AuthState::RateLimited { bucket, .. }
+                        | AuthState::QuotaExhausted { bucket, .. } = &auth_state
+                        {
+                            let active_model = session.reported_model().await;
+                            if !acr_core::harness_health::quota_bucket_applies(
+                                bucket,
+                                active_model.as_deref().or(Some(&seat.model_slug)),
+                            ) {
+                                continue;
+                            }
+                        }
+                        self.set_account_auth_state(provider, account_id, auth_state.clone())
+                            .await;
+                        self.reflect_auth_state(&seat.seat_id, &auth_state).await;
+                        self.notify_dispatch();
+                    }
                     DriverEvent::AccountQuotaUpdated { quota } => {
                         if self.store.upsert_account_quota(&quota).await.is_ok() {
                             let _ = self.events_tx.send(DaemonEvent::LedgerUpdated {
@@ -1455,27 +2755,8 @@ impl RuntimeManager {
                         }
                     }
                     DriverEvent::CommandCatalogDiscovered { entries } => {
-                        if let Some(catalogs_arc) = self.command_catalogs.read().await.clone() {
-                            let mut guard = catalogs_arc.write().await;
-                            let next_rev = guard
-                                .get(&seat.seat_id)
-                                .map(|c| c.catalog_revision.saturating_add(1))
-                                .unwrap_or(1);
-                            let mut merged = acr_core::command_registry::builtin_guild_commands();
-                            merged.extend(entries);
-                            crate::state::filter_and_insert_command_catalog(
-                                &mut guard,
-                                CommandCatalog {
-                                    seat_id: seat.seat_id.clone(),
-                                    catalog_revision: next_rev,
-                                    scope: None,
-                                    stale: false,
-                                    cached: false,
-                                    entries: merged,
-                                    updated_at: Utc::now(),
-                                },
-                            );
-                        }
+                        self.update_cli_catalog(&seat.seat_id, trust_profile, &cwd, entries)
+                            .await;
                     }
                     DriverEvent::TransportFaulted { reason, .. } => {
                         tracing::warn!(op_id = %op.op_id, reason = %reason, "transport faulted");
@@ -1496,6 +2777,20 @@ impl RuntimeManager {
                 None
             }
         });
+        drain_chat_lane(&mut chat, &mut channels.deltas, active_turn_id.as_deref());
+        drain_chat_lane(
+            &mut chat,
+            &mut channels.snapshots,
+            active_turn_id.as_deref(),
+        );
+        if channels.delta_loss.load(Ordering::Acquire) {
+            chat.note_loss();
+        }
+        chat.finish(
+            target.unwrap_or(OperationState::Indeterminate).into(),
+            active_turn_id.as_deref(),
+        )
+        .await;
         self.teardown_and_finalize(
             &seat.seat_id,
             &op.op_id,
@@ -1509,17 +2804,117 @@ impl RuntimeManager {
             world_skill_dir.as_deref(),
         )
         .await;
+        if seat.harness == HarnessKind::ClaudeCode && active_turn_id.is_some() {
+            if let Some(session_id) = conversation.as_deref() {
+                let _ = self
+                    .store
+                    .finish_claude_rewind(&seat.seat_id, session_id)
+                    .await;
+            }
+        }
+        if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
+            broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
+        }
+    }
+
+    fn schedule_approval_deadline(self: &Arc<Self>, approval: &ApprovalRecord) {
+        let Some(deadline) = approval.expires_at else {
+            return;
+        };
+        let runtime = Arc::downgrade(self);
+        let approval_id = approval.approval_id.clone();
+        let seat_id = approval.seat_id.clone();
+        let epoch = approval.daemon_epoch;
+        tokio::spawn(async move {
+            while let Ok(delay) = (deadline - Utc::now()).to_std() {
+                if delay.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(delay.min(std::time::Duration::from_secs(3600))).await;
+            }
+            let Some(runtime) = runtime.upgrade() else {
+                return;
+            };
+            if runtime
+                .store
+                .expire_due_approval(&approval_id, epoch)
+                .await
+                .is_ok_and(|expired| expired)
+            {
+                runtime.refresh_seat_pending_approvals(&seat_id).await;
+                let _ = runtime.events_tx.send(DaemonEvent::ApprovalResolved {
+                    approval_id,
+                    seat_id,
+                });
+            }
+        });
     }
 
     /// Persists a single fenced startup/ledger control event strictly before `deadline`, checking
     /// `Instant::now() >= deadline` right before every SQLite submission so expired work is never
     /// submitted (R13 P1 #3).
+    async fn update_cli_catalog(
+        &self,
+        seat_id: &SeatId,
+        trust: acr_core::domain::TrustProfile,
+        cwd: &str,
+        entries: Vec<acr_core::commands::CommandEntry>,
+    ) {
+        let Some(catalogs) = self.command_catalogs.read().await.clone() else {
+            return;
+        };
+        let mut merged = acr_core::command_registry::builtin_guild_commands();
+        merged.extend(entries);
+        let revision = {
+            let mut guard = catalogs.write().await;
+            let revision = guard.get(seat_id).map_or(1, |current| {
+                current.visible.catalog_revision.saturating_add(1)
+            });
+            crate::state::filter_and_insert_command_catalog(
+                &mut guard,
+                CommandCatalog {
+                    seat_id: seat_id.clone(),
+                    catalog_revision: revision,
+                    scope: None,
+                    stale: false,
+                    cached: false,
+                    entries: merged,
+                    updated_at: Utc::now(),
+                },
+            );
+            if let Some(current) = guard.get_mut(seat_id) {
+                current.native_trust = Some(trust);
+            }
+            revision
+        };
+        if let (Some(catalog), Ok(trust)) = (
+            catalogs
+                .read()
+                .await
+                .get(seat_id)
+                .map(|item| item.visible.clone()),
+            serde_json::to_string(&trust),
+        ) {
+            if !cwd.is_empty() {
+                let _ = self
+                    .store
+                    .save_seat_cli_catalog(&catalog, &trust, cwd)
+                    .await;
+            }
+        }
+        let _ = self.events_tx.send(DaemonEvent::CommandCatalogUpdated {
+            daemon_epoch: self.store.daemon_epoch(),
+            seat_id: seat_id.clone(),
+            catalog_revision: revision,
+        });
+    }
+
     async fn persist_startup_ledger_event(
         &self,
         buffered: FencedDriverEvent,
         fence: &SessionFence,
         seat_id: &SeatId,
-        trust_settings_hash: &str,
+        trust_profile: acr_core::domain::TrustProfile,
         deadline: tokio::time::Instant,
     ) {
         if buffered.fence.daemon_epoch != fence.daemon_epoch
@@ -1553,9 +2948,10 @@ impl RuntimeManager {
                 self.resume_bindings.write().await.insert(
                     seat_id.clone(),
                     ResumeBinding {
+                        claude_fork: None,
                         harness_session_id,
                         canonical_cwd,
-                        trust_settings_hash: trust_settings_hash.to_string(),
+                        trust_profile,
                     },
                 );
             }
@@ -1577,6 +2973,21 @@ impl RuntimeManager {
                     )
                     .await;
             }
+            DriverEvent::TurnModelReported {
+                turn_id,
+                actual_model,
+            } => {
+                let _ = self
+                    .store
+                    .record_turn_model(
+                        fence,
+                        &buffered.thread_scope,
+                        &turn_id,
+                        &actual_model,
+                        Some(deadline),
+                    )
+                    .await;
+            }
             DriverEvent::UsageReported { mut sample } => {
                 if tokio::time::Instant::now() >= deadline {
                     return;
@@ -1587,6 +2998,7 @@ impl RuntimeManager {
                     .store
                     .record_usage_sample_before_deadline(
                         &sample,
+                        Some(&fence.connection_id),
                         Some(deadline),
                         Some(Box::new(move || {
                             let _ = tx.send(DaemonEvent::LedgerUpdated {
@@ -1618,32 +3030,16 @@ impl RuntimeManager {
                     .await;
             }
             DriverEvent::CommandCatalogDiscovered { entries } => {
-                if tokio::time::Instant::now() >= deadline {
-                    return;
-                }
-                if let Some(catalogs_arc) = self.command_catalogs.read().await.clone() {
-                    if tokio::time::Instant::now() >= deadline {
-                        return;
-                    }
-                    let mut guard = catalogs_arc.write().await;
-                    let next_rev = guard
+                if tokio::time::Instant::now() < deadline {
+                    let cwd = self
+                        .resume_bindings
+                        .read()
+                        .await
                         .get(seat_id)
-                        .map(|c| c.catalog_revision.saturating_add(1))
-                        .unwrap_or(1);
-                    let mut merged = acr_core::command_registry::builtin_guild_commands();
-                    merged.extend(entries);
-                    crate::state::filter_and_insert_command_catalog(
-                        &mut guard,
-                        CommandCatalog {
-                            seat_id: seat_id.clone(),
-                            catalog_revision: next_rev,
-                            scope: None,
-                            stale: false,
-                            cached: false,
-                            entries: merged,
-                            updated_at: Utc::now(),
-                        },
-                    );
+                        .map(|b| b.canonical_cwd.clone())
+                        .unwrap_or_default();
+                    self.update_cli_catalog(seat_id, trust_profile, &cwd, entries)
+                        .await;
                 }
             }
             _ => {}
@@ -1659,7 +3055,7 @@ impl RuntimeManager {
         buffered: FencedDriverEvent,
         fence: &SessionFence,
         seat_id: &SeatId,
-        trust_settings_hash: &str,
+        trust_profile: acr_core::domain::TrustProfile,
         deadline: tokio::time::Instant,
     ) -> bool {
         if tokio::time::Instant::now() >= deadline {
@@ -1672,14 +3068,14 @@ impl RuntimeManager {
                 buffered,
                 fence,
                 seat_id,
-                trust_settings_hash,
+                trust_profile,
                 deadline,
             ) => true,
         }
     }
 
     /// Drains startup/ledger control events from `channels.control` until `channels.startup_done`
-    /// transitions to `true` under ONE absolute 1.5s wall-clock deadline covering BOTH collection
+    /// transitions to `true` under ONE absolute wall-clock deadline (1.5s) covering BOTH collection
     /// and deadline-first persistence, followed by a capped final `try_recv()` snapshot (`<= 256`)
     /// under that same deadline (R9/R10/R11/R13 P1 #3).
     async fn drain_startup_controls_bounded(
@@ -1687,11 +3083,15 @@ impl RuntimeManager {
         channels: &mut DriverEventChannels,
         fence: &SessionFence,
         seat_id: &SeatId,
-        trust_settings_hash: &str,
+        trust_profile: acr_core::domain::TrustProfile,
     ) {
         const MAX_STARTUP_DRAIN_EVENTS: usize = 512;
         const MAX_FINAL_SWEEP_EVENTS: usize = 256;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let limit = *self
+            .startup_drain_limit
+            .lock()
+            .expect("startup drain limit");
+        let deadline = tokio::time::Instant::now() + limit;
         let mut drained = 0usize;
 
         while !*channels.startup_done.borrow() && drained < MAX_STARTUP_DRAIN_EVENTS {
@@ -1709,7 +3109,7 @@ impl RuntimeManager {
                         buffered,
                         fence,
                         seat_id,
-                        trust_settings_hash,
+                        trust_profile,
                         deadline,
                     )
                     .await
@@ -1734,7 +3134,7 @@ impl RuntimeManager {
                                 ev,
                                 fence,
                                 seat_id,
-                                trust_settings_hash,
+                                trust_profile,
                                 deadline,
                             )
                             .await
@@ -1770,7 +3170,7 @@ impl RuntimeManager {
                     buffered,
                     fence,
                     seat_id,
-                    trust_settings_hash,
+                    trust_profile,
                     deadline,
                 )
                 .await
@@ -1933,6 +3333,14 @@ impl RuntimeManager {
             }
         }
 
+        // An unknown outcome then no longer blocks the seat.
+        if reap_verified_dead && lease_released_cleanly {
+            let _ = self.store.mark_operation_process_ended(op_id).await;
+        }
+
+        if let Some(binding) = self.resume_bindings.read().await.get(seat_id) {
+            crate::file_mentions::invalidate(std::path::Path::new(&binding.canonical_cwd));
+        }
         // 5. Close harness session & remove temp MCP bootstrap config / world skill dir.
         let _ = self.store.close_harness_session(&fence.connection_id).await;
         cleanup_temp_mcp_config(mcp_config_path);
@@ -2020,6 +3428,9 @@ impl RuntimeManager {
                 300,
             )
             .ok()?;
+        let fallback_questions = self.store.get_seat(seat_id).await.is_ok_and(|seat| {
+            seat.harness.asks_questions() != acr_core::domain::AsksQuestions::Native
+        });
         let cfg_path = run_dir.join(format!("mcp-{}-{}.json", seat_id, conn_gen));
         let payload = serde_json::json!({
             "mcpServers": {
@@ -2031,7 +3442,8 @@ impl RuntimeManager {
                         "ACR_CONNECTION_ID": connection_id,
                         "ACR_MCP_BOOTSTRAP_NONCE": nonce.expose_secret(),
                         "ACR_DAEMON_EPOCH": daemon_epoch.to_string(),
-                        "ACR_CONN_GEN": conn_gen.to_string()
+                        "ACR_CONN_GEN": conn_gen.to_string(),
+                        "ACR_MCP_FALLBACK_QUESTIONS": if fallback_questions { "1" } else { "0" }
                     }
                 }
             }
@@ -2051,9 +3463,7 @@ impl RuntimeManager {
     async fn provision_world_skill_dir(
         &self,
         connection_id: &str,
-        locale: &str,
-        collaboration_mode: CollaborationMode,
-        autonomy_mode: AutonomyMode,
+        prompt_text: &str,
     ) -> Option<PathBuf> {
         let (_, run_dir) = self.ipc_bootstrap.read().await.clone()?;
         if acr_core::artifact_fs::reject_symlink_or_reparse_ancestors(&run_dir).is_err() {
@@ -2080,13 +3490,44 @@ impl RuntimeManager {
                 return None;
             }
         }
-        let prompt_text = render_world_skill_prompt(locale, collaboration_mode, autonomy_mode);
         let prompt_path = skill_dir.join("world_prompt.txt");
-        if crate::state::write_atomic_owner_file(&prompt_path, &prompt_text).is_ok() {
+        if crate::state::write_atomic_owner_file(&prompt_path, prompt_text).is_ok() {
             Some(skill_dir)
         } else {
             let _ = std::fs::remove_dir_all(&skill_dir);
             None
+        }
+    }
+
+    /// Looks for the parts an installation needs, once per start.
+    pub fn health_problems(&self) -> Vec<HealthProblem> {
+        self.health_problems
+            .get_or_init(|| {
+                let problems = health_problems_for(resolve_verified_acr_binary().as_deref());
+                if !problems.is_empty() {
+                    tracing::warn!("this installation has problems: {problems:?}");
+                }
+                problems
+            })
+            .clone()
+    }
+
+    /// Remembers the persona revision after a completed turn.
+    async fn record_persona_delivery(
+        &self,
+        seat_id: &str,
+        conversation: Option<&str>,
+        delivery: Option<acr_core::sqlite::PersonaDelivery>,
+    ) {
+        let (Some(conversation), Some(wanted)) = (conversation, delivery) else {
+            return;
+        };
+        if let Err(err) = self
+            .store
+            .record_persona_delivery(seat_id, conversation, wanted)
+            .await
+        {
+            tracing::warn!("persona delivery was not recorded: {err}");
         }
     }
 
@@ -2132,6 +3573,305 @@ impl RuntimeManager {
         Ok(())
     }
 
+    pub(crate) async fn seat_briefing(
+        &self,
+        seat_id: &str,
+    ) -> CoreResult<acr_core::briefing::SeatBriefing> {
+        use crate::briefing;
+        use acr_core::domain::{ApprovalMode, SeatLifecycleState};
+        use acr_core::sqlite::SeatWorkspaceLookup;
+
+        let seat = self.store.get_seat(&seat_id.to_owned()).await?;
+        if seat.lifecycle_state == SeatLifecycleState::Retired {
+            return Err(CoreError::rejected(
+                RejectionCode::SeatNotFound,
+                "seat is retired",
+            ));
+        }
+        let project = self.store.get_project(&seat.project_id).await?;
+        let current = self.live_sessions.read().await.get(seat_id).map(|handle| {
+            (
+                handle.briefing.clone(),
+                Arc::clone(&handle.session),
+                handle.isolate_project_config,
+            )
+        });
+        let current = if let Some((mut snapshot, session, isolate_project_config)) = current {
+            let review = briefing::inventory(snapshot.working_folder.as_deref()).await;
+            snapshot.project_instruction_files = briefing::instruction_files(
+                seat.harness,
+                snapshot.trust_profile,
+                review.as_ref(),
+                isolate_project_config,
+            );
+            if snapshot.actual_model.is_none() {
+                snapshot.actual_model = session.reported_model().await;
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        let mut blocked_code = None;
+        let managed_path = match self.store.lookup_seat_workspace(seat_id).await? {
+            SeatWorkspaceLookup::ActiveWorktree(path) => self
+                .store
+                .seat_managed_worktree(seat_id, &path)
+                .await?
+                .filter(|worktree| Some(&worktree.repo_path) == project.repo_path.as_ref())
+                .map(|_| path),
+            SeatWorkspaceLookup::InactiveWorktree { .. } => {
+                blocked_code = Some(RejectionCode::Conflict);
+                None
+            }
+            SeatWorkspaceLookup::NoBinding => None,
+        };
+        let managed = managed_path.is_some();
+        let cwd = if managed || blocked_code.is_some() {
+            managed_path
+        } else {
+            match project.repo_path.as_ref() {
+                Some(path) if self.store.workspace_holder(path, seat_id).await?.is_some() => None,
+                Some(path) => Some(path.clone()),
+                None => Some(
+                    self.worktrees
+                        .app_folder_path(&project.id)?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            }
+        };
+        let review = briefing::inventory(cwd.as_deref()).await;
+        let trust_profile = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
+        let mut resume = None;
+        if blocked_code.is_none() && seat.trust_profile == trust_profile {
+            if let Some((session_id, prior_cwd, prior_profile)) =
+                self.store.load_latest_resume_tuple(&seat.seat_id).await?
+            {
+                if Some(prior_cwd.as_str()) == cwd.as_deref() && prior_profile == trust_profile {
+                    resume = Some(ResumeBinding {
+                        claude_fork: None,
+                        harness_session_id: session_id,
+                        canonical_cwd: prior_cwd,
+                        trust_profile: prior_profile,
+                    });
+                }
+            }
+        }
+        let locale = self.store.load_guild_settings().await?.locale;
+        let persona = self.store.seat_persona(seat_id).await?;
+        let section = persona
+            .as_ref()
+            .and_then(|record| record.persona.as_ref())
+            .and_then(|persona| {
+                acr_core::persona::render_section(persona, seat.autonomy_mode, &locale)
+            });
+        let prompt = briefing::world_prompt(
+            &locale,
+            project.collaboration_mode,
+            seat.autonomy_mode,
+            section.as_deref(),
+        );
+        let can_provision = self.ipc_bootstrap.read().await.is_some();
+        let with_tools = can_provision
+            && seat.harness != HarnessKind::Byok
+            && tokio::task::spawn_blocking(resolve_verified_acr_binary)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+        let request = DriverLaunchRequest {
+            connection_id: String::new(),
+            seat_id: seat.seat_id.clone(),
+            harness: seat.harness,
+            daemon_epoch: self.store.daemon_epoch(),
+            conn_gen: 0,
+            canonical_cwd: cwd.unwrap_or_default(),
+            model_slug: seat.model_slug.clone(),
+            effort: seat.effort.clone(),
+            approval_mode: if seat.trust_profile == trust_profile {
+                seat.approval_mode
+            } else {
+                ApprovalMode::Manual
+            },
+            autonomy_mode: seat.autonomy_mode,
+            collaboration_mode: project.collaboration_mode,
+            trust_profile,
+            resume_binding: resume,
+            mcp_config_path: with_tools.then(|| "[generated]".into()),
+            world_skill_dir: can_provision.then(|| "[generated]".into()),
+            port_base: 0,
+            env_allowlist: BTreeMap::new(),
+        };
+        let files = briefing::instruction_files(
+            request.harness,
+            request.trust_profile,
+            review.as_ref(),
+            false,
+        );
+        let mut next_launch =
+            briefing::snapshot(&request, section.as_deref(), Some(&prompt), files);
+        next_launch.blocked_code = blocked_code;
+        next_launch.tools = briefing::world_tools(&request, with_tools);
+        let driver = self.drivers.read().await.get(seat.harness);
+        if let Some(driver) = driver {
+            next_launch.launch =
+                tokio::task::spawn_blocking(move || driver.preview_launch(&request))
+                    .await
+                    .unwrap_or_default();
+        }
+        Ok(acr_core::briefing::SeatBriefing {
+            seat_id: seat.seat_id,
+            current,
+            next_launch,
+        })
+    }
+
+    pub(crate) async fn read_native_turn(
+        &self,
+        session: &acr_core::sqlite::transcript::RecordedTurn,
+    ) -> Option<acr_core::transcript::TurnTranscript> {
+        let (Some(harness), Some(session_id), Some(turn_id)) = (
+            session.harness,
+            session.session_id.as_deref(),
+            session.turn_id.as_deref(),
+        ) else {
+            return None;
+        };
+        if !session.lead || !acr_core::transcript::is_native_session_uuid(session_id) {
+            return None;
+        }
+        // ACP session/load can start tools during replay. No installed adapter proves read-only replay.
+        if !matches!(harness, HarnessKind::Codex | HarnessKind::ClaudeCode) {
+            return None;
+        }
+        let driver = self.drivers.read().await.get(harness)?;
+        driver.read_native_transcript(session_id, turn_id).await
+    }
+
+    pub(crate) async fn read_native_provider_usage(
+        &self,
+        harness: HarnessKind,
+    ) -> acr_core::history::ProviderUsage {
+        let driver = self.drivers.read().await.get(harness);
+        match driver {
+            Some(driver) => driver.read_provider_usage().await,
+            None => {
+                acr_core::history::ProviderUsage::empty(harness, Some("DRIVER_UNAVAILABLE".into()))
+            }
+        }
+    }
+
+    pub(crate) async fn probe_harness_health(
+        &self,
+    ) -> Vec<acr_core::harness_health::HarnessHealth> {
+        use crate::harness_health::{auth_after_probe, local_auth_key, probe_drivers, HARNESSES};
+        let drivers = {
+            let registry = self.drivers.read().await;
+            HARNESSES.map(|harness| registry.get(harness))
+        };
+        let health = probe_drivers(drivers).await;
+        let seats = self.store.list_seats().await.unwrap_or_default();
+        for item in &health {
+            self.update_inbox_readiness(item).await;
+            let key = (
+                "local_cli".to_owned(),
+                local_auth_key(item.harness).to_owned(),
+            );
+            let account = {
+                let mut accounts = self.account_auth.write().await;
+                let current = accounts.entry(key).or_default();
+                if let Some(next) = auth_after_probe(current, item, None) {
+                    *current = next;
+                }
+                current.clone()
+            };
+            for seat in seats.iter().filter(|seat| seat.harness == item.harness) {
+                let current = self.seat_auth_state(&seat.seat_id).await;
+                // A seat with no state of its own takes what is known about the CLI account.
+                let next = auth_after_probe(&current, item, item.quota_model(&seat.model_slug))
+                    .or_else(|| {
+                        (current == AuthState::Unknown && account != AuthState::Unknown)
+                            .then(|| account.clone())
+                    });
+                if let Some(next) = next {
+                    self.reflect_auth_state(&seat.seat_id, &next).await;
+                }
+            }
+        }
+        health
+    }
+
+    async fn reflect_auth_state(&self, seat_id: &str, auth: &AuthState) {
+        let mut snapshots = self.seats.write().await;
+        if let Some(snapshot) = snapshots.get_mut(seat_id) {
+            if snapshot.auth_state != *auth {
+                snapshot.auth_state = auth.clone();
+                snapshot.updated_at = Utc::now();
+                let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                    seat_id: seat_id.to_owned(),
+                    derived_animation: snapshot.derived_animation,
+                });
+            }
+        }
+    }
+
+    async fn seat_auth_state(&self, seat_id: &str) -> AuthState {
+        self.seats
+            .read()
+            .await
+            .get(seat_id)
+            .map(|snapshot| snapshot.auth_state.clone())
+            .unwrap_or_default()
+    }
+
+    /// A finished turn proves the CLI is signed in, also when the next probe cannot tell. It clears
+    /// the sign-out on this CLI's account and on each of its seats, and no other state.
+    async fn record_cli_turn_completed(&self, seat: &SeatInstance) {
+        self.inbox_launch_retry.lock().await.remove(&seat.seat_id);
+        if let Some(probe) = self.inbox_readiness.lock().await.get_mut(&seat.harness) {
+            probe.turn_succeeded();
+        }
+        use crate::harness_health::{is_signed_out, local_auth_key};
+        if matches!(
+            self.seat_auth_state(&seat.seat_id).await,
+            AuthState::Unknown
+                | AuthState::RateLimited { reset_at: None, .. }
+                | AuthState::QuotaExhausted { reset_at: None, .. }
+        ) {
+            self.reflect_auth_state(&seat.seat_id, &AuthState::Ok).await;
+        }
+        {
+            let mut accounts = self.account_auth.write().await;
+            let key = (
+                "local_cli".to_owned(),
+                local_auth_key(seat.harness).to_owned(),
+            );
+            match accounts.get_mut(&key) {
+                Some(state) if is_signed_out(state) => *state = AuthState::Ok,
+                _ if !is_signed_out(&self.seat_auth_state(&seat.seat_id).await) => return,
+                _ => {}
+            }
+        }
+        let seats = self.store.list_seats().await.unwrap_or_default();
+        for other in seats.iter().filter(|other| other.harness == seat.harness) {
+            if is_signed_out(&self.seat_auth_state(&other.seat_id).await) {
+                self.reflect_auth_state(&other.seat_id, &AuthState::Ok)
+                    .await;
+            }
+        }
+    }
+
+    async fn record_cli_sign_out(&self, seat: &SeatInstance) {
+        let auth = crate::harness_health::signed_out_state();
+        self.set_account_auth_state(
+            "local_cli".into(),
+            crate::harness_health::local_auth_key(seat.harness).into(),
+            auth.clone(),
+        )
+        .await;
+        self.reflect_auth_state(&seat.seat_id, &auth).await;
+    }
+
     pub async fn probe_driver_compatibility(
         &self,
         harness: HarnessKind,
@@ -2163,6 +3903,9 @@ impl RuntimeManager {
 
         let mut map = self.seats.write().await;
         for seat in seats {
+            if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
+                continue;
+            }
             let seat_approvals: Vec<ApprovalRecord> = pending
                 .iter()
                 .filter(|a| a.seat_id == seat.seat_id)
@@ -2197,6 +3940,9 @@ impl RuntimeManager {
                         harness_session_id: None,
                     },
                     user_paused: seat.user_paused,
+                    prompt_options: None,
+                    rewind: None,
+                    model_change: acr_core::runtime::ModelChange::NextTurn,
                     active_operation: active_op,
                     pending_approvals: seat_approvals,
                     writer_lease: None,
@@ -2204,18 +3950,201 @@ impl RuntimeManager {
                     subagents: Vec::new(),
                     derived_animation: derived,
                     updated_at: now,
+                    workspace: None,
                 },
             );
         }
         Ok(())
     }
 
+    pub(crate) async fn smart_approval_for_seat(
+        &self,
+        seat: &SeatInstance,
+    ) -> acr_core::approval_modes::SmartApproval {
+        let seats = self.seat_smart_availability.read().await;
+        let providers = self.provider_smart_health.read().await;
+        Self::resolve_smart_approval(&seats, &providers, seat)
+    }
+
+    pub(crate) async fn smart_approval_resolver(
+        &self,
+    ) -> impl Fn(&SeatInstance) -> acr_core::approval_modes::SmartApproval + use<> {
+        let seats = self.seat_smart_availability.read().await.clone();
+        let providers = self.provider_smart_health.read().await.clone();
+        move |seat| Self::resolve_smart_approval(&seats, &providers, seat)
+    }
+
+    fn resolve_smart_approval(
+        seats: &HashMap<SeatId, (String, acr_core::approval_modes::SmartApproval)>,
+        providers: &HashMap<HarnessKind, acr_core::harness_health::HarnessHealth>,
+        seat: &SeatInstance,
+    ) -> acr_core::approval_modes::SmartApproval {
+        if let Some((_, smart)) = seats
+            .get(&seat.seat_id)
+            .filter(|(model, _)| model == &seat.model_slug)
+        {
+            return *smart;
+        }
+        providers
+            .get(&seat.harness)
+            .map_or(Default::default(), |health| {
+                health
+                    .models
+                    .iter()
+                    .find(|model| model.id == seat.model_slug)
+                    .and_then(|model| model.smart_approval)
+                    .unwrap_or(health.smart_approval)
+            })
+    }
+
+    async fn record_launch_notices(
+        &self,
+        seat: &SeatInstance,
+        fence: &SessionFence,
+        briefing: &mut acr_core::briefing::SeatBriefingSnapshot,
+        settings: Option<acr_core::domain::ProjectSettings>,
+    ) {
+        use crate::events::{SeatNoticeCode as Code, SeatNoticeDetail as Detail};
+        use acr_core::domain::ApprovalMode;
+        let smart = briefing.launch.smart_approval;
+        self.seat_smart_availability
+            .write()
+            .await
+            .insert(seat.seat_id.clone(), (seat.model_slug.clone(), smart));
+        let native = fence
+            .harness_session_id
+            .as_deref()
+            .unwrap_or(&fence.connection_id);
+        if briefing.approval_mode == ApprovalMode::Smart && !smart.available {
+            briefing.approval_mode = ApprovalMode::AutoWorkspace;
+            let reason = serde_json::to_value(smart.reason)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "not_offered".into());
+            self.seat_notice(
+                seat,
+                Code::SmartUnavailable,
+                native,
+                BTreeMap::from([("reason".into(), Detail::Text(reason))]),
+            )
+            .await;
+        }
+        if let Some(settings) = settings {
+            let key = settings.current_hash.as_deref().unwrap_or("unreadable");
+            self.seat_notice(
+                seat,
+                Code::ProjectSettingsChanged,
+                key,
+                BTreeMap::from([("files".into(), Detail::Files(settings.files))]),
+            )
+            .await;
+        }
+        if briefing.launch.codex_sandbox_downgraded {
+            self.seat_notice(seat, Code::CodexReadOnlySandbox, native, BTreeMap::new())
+                .await;
+        }
+    }
+
+    async fn seat_notice(
+        &self,
+        seat: &SeatInstance,
+        code: crate::events::SeatNoticeCode,
+        key: &str,
+        details: BTreeMap<String, crate::events::SeatNoticeDetail>,
+    ) {
+        let receipt = serde_json::json!([
+            code.wire(),
+            seat.project_id,
+            if matches!(code, crate::events::SeatNoticeCode::ProjectSettingsChanged) {
+                ""
+            } else {
+                &seat.seat_id
+            },
+            key
+        ])
+        .to_string();
+        match self
+            .store
+            .append_seat_notice_once(&seat.project_id, &seat.seat_id, code.wire(), &receipt)
+            .await
+        {
+            Ok(Some(entry)) => {
+                let daemon_epoch = self.store.daemon_epoch();
+                let _ = self.events_tx.send(DaemonEvent::SeatNotice {
+                    daemon_epoch,
+                    seat_id: seat.seat_id.clone(),
+                    project_id: seat.project_id.clone(),
+                    code,
+                    details,
+                });
+                let _ = self.events_tx.send(DaemonEvent::ActivityLogged {
+                    daemon_epoch: Some(daemon_epoch),
+                    entry,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "could not persist seat notice"),
+        }
+    }
+
+    fn seat_prompt_options(
+        seat: &SeatInstance,
+        session: Option<&LiveSessionHandle>,
+        health: Option<&acr_core::harness_health::HarnessHealth>,
+    ) -> acr_core::runtime::PromptOptions {
+        let attachments = session
+            .and_then(|live| live.session.prompt_attachment_support())
+            .unwrap_or_else(|| {
+                crate::prompt_attachments::provider_attachment_support(
+                    health,
+                    seat.harness,
+                    &seat.model_slug,
+                )
+            });
+        acr_core::runtime::PromptOptions {
+            steer: session
+                .map(|live| live.session.prompt_steer_options())
+                .unwrap_or_default(),
+            attachments: Some(attachments),
+        }
+    }
+
     pub async fn all_snapshots(&self) -> Vec<SeatRuntimeSnapshot> {
-        self.seats.read().await.values().cloned().collect()
+        let mut snapshots: Vec<_> = self.seats.read().await.values().cloned().collect();
+        let seats: HashMap<_, _> = self
+            .store
+            .list_seats()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|seat| (seat.seat_id.clone(), seat))
+            .collect();
+        let sessions = self.live_sessions.read().await;
+        let health = self.provider_smart_health.read().await;
+        for snapshot in &mut snapshots {
+            snapshot.prompt_options = seats.get(&snapshot.seat_id).map(|seat| {
+                Self::seat_prompt_options(
+                    seat,
+                    sessions.get(&snapshot.seat_id),
+                    health.get(&seat.harness),
+                )
+            });
+        }
+        snapshots
     }
 
     pub async fn get_snapshot(&self, seat_id: &str) -> Option<SeatRuntimeSnapshot> {
-        self.seats.read().await.get(seat_id).cloned()
+        let mut snapshot = self.seats.read().await.get(seat_id).cloned()?;
+        if let Ok(seat) = self.store.get_seat(seat_id).await {
+            let sessions = self.live_sessions.read().await;
+            let health = self.provider_smart_health.read().await;
+            snapshot.prompt_options = Some(Self::seat_prompt_options(
+                &seat,
+                sessions.get(seat_id),
+                health.get(&seat.harness),
+            ));
+        }
+        Some(snapshot)
     }
 
     /// Updates a seat's runtime snapshot axes (preserving the actual live `SessionFence`, P2-03).
@@ -2277,6 +4206,9 @@ impl RuntimeManager {
                 binding,
                 fence: default_fence,
                 user_paused: false,
+                prompt_options: None,
+                rewind: None,
+                model_change: acr_core::runtime::ModelChange::NextTurn,
                 active_operation: None,
                 pending_approvals: Vec::new(),
                 writer_lease: None,
@@ -2284,6 +4216,7 @@ impl RuntimeManager {
                 subagents: Vec::new(),
                 derived_animation: derived,
                 updated_at: Utc::now(),
+                workspace: None,
             });
         entry.transport = transport;
         entry.binding = binding;
@@ -2350,6 +4283,26 @@ impl RuntimeManager {
     }
 }
 
+pub(crate) fn rewind_support(harness: HarnessKind) -> acr_core::review::RewindSupport {
+    acr_core::review::RewindSupport {
+        conversation: matches!(harness, HarnessKind::Codex | HarnessKind::ClaudeCode),
+        files: harness == HarnessKind::ClaudeCode,
+        together: false,
+    }
+}
+
+pub(crate) fn launch_trust(
+    profile: acr_core::domain::TrustProfile,
+    hash: Option<&str>,
+) -> acr_core::domain::TrustProfile {
+    use acr_core::domain::TrustProfile;
+    if hash.is_some_and(acr_core::management::is_workspace_review_hash) {
+        profile
+    } else {
+        TrustProfile::Untrusted
+    }
+}
+
 fn cleanup_temp_mcp_config(path: Option<&std::path::Path>) {
     if let Some(p) = path {
         let _ = std::fs::remove_file(p);
@@ -2374,6 +4327,14 @@ where
         }
     }
     None
+}
+
+fn health_problems_for(acr_binary: Option<&std::path::Path>) -> Vec<HealthProblem> {
+    if acr_binary.is_some() {
+        Vec::new()
+    } else {
+        vec![HealthProblem::RoomToolsMissing]
+    }
 }
 
 /// Resolves an existing, verified canonical absolute native `acr` CLI binary path
@@ -2437,5 +4398,838 @@ async fn wait_for_channel_fault(rx: &mut tokio::sync::watch::Receiver<Option<Str
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+fn drain_chat_lane(
+    chat: &mut ChatCapture,
+    receiver: &mut tokio::sync::mpsc::Receiver<FencedDriverEvent>,
+    active_turn_id: Option<&str>,
+) {
+    for _ in 0..receiver.len() {
+        let Ok(event) = receiver.try_recv() else {
+            break;
+        };
+        chat.ingest(event, active_turn_id);
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use acr_core::ids::ConnectionId;
+
+    const WORKSPACE: &str = "fixture-workspace";
+
+    async fn claimed_prompt() -> (crate::DaemonHandle, OperationRecord) {
+        use acr_core::domain::DispatchTarget;
+        use acr_core::policy::OperationAdmissionRequest;
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        daemon
+            .admit_operation(
+                &Principal::Desktop,
+                OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
+                    client_request_id: "lease-race".into(),
+                    target: DispatchTarget::Seat {
+                        seat_id: "seat-gpt-lead".into(),
+                    },
+                    input: PromptInputEnvelope::LiteralPrompt {
+                        text: "still unsent".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let (op, _) = daemon
+            .store()
+            .claim_next_queued_operation()
+            .await
+            .unwrap()
+            .unwrap();
+        (daemon, op)
+    }
+
+    async fn reserve(
+        store: &SqliteStore,
+        seat: &str,
+        connection: &ConnectionId,
+        conn_gen: i64,
+    ) -> CoreResult<()> {
+        let seat_id = seat.to_owned();
+        let harness = store.get_seat(seat).await.unwrap().harness;
+        store
+            .record_harness_session(
+                connection,
+                &seat_id,
+                harness,
+                "1",
+                "fixture",
+                None,
+                WORKSPACE,
+                acr_core::domain::TrustProfile::Untrusted,
+                None,
+                conn_gen,
+            )
+            .await
+            .unwrap();
+        store
+            .acquire_worktree_lease(
+                &seat_id,
+                WORKSPACE,
+                WORKSPACE,
+                "HEAD",
+                "HEAD",
+                connection,
+                Some(&format!("pre-spawn:{connection}")),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn own_unverified_lease_fails_the_unsent_prompt_once() {
+        let (daemon, op) = claimed_prompt().await;
+        let store = daemon.store();
+        reserve(store, &op.seat_id, &"previous".into(), 1)
+            .await
+            .unwrap();
+        store
+            .close_harness_session(&"previous".into())
+            .await
+            .unwrap();
+        let mut events = daemon.subscribe_events();
+        let err = reserve(store, &op.seat_id, &"next".into(), 2)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_wire_rejection().code,
+            RejectionCode::OwnWriterLeaseHeld
+        );
+        daemon
+            .runtime()
+            .handle_lease_acquisition_failure(&op, WORKSPACE, err)
+            .await;
+        let settled = store.get_operation(&op.op_id).await.unwrap();
+        assert_eq!(settled.state, OperationState::Failed);
+        assert!(settled.connection_id.is_none());
+        assert!(store.claim_next_queued_operation().await.unwrap().is_none());
+        assert!(
+            matches!(events.try_recv().unwrap(), DaemonEvent::HarnessLaunchRejected { rejection, .. }
+            if rejection.code == RejectionCode::OwnWriterLeaseHeld && rejection.message.contains("Nothing was sent"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_contended_prompt_retries_once_after_the_folder_is_free() {
+        use acr_core::sqlite::{OsReapMechanism, VerifiedProcessTreeDeath};
+
+        for released_before_recheck in [false, true] {
+            let (daemon, op) = claimed_prompt().await;
+            let runtime = daemon.runtime();
+            let store = daemon.store();
+            let other = "seat-claude-lead".to_owned();
+            let holder: ConnectionId = "holder".into();
+            reserve(store, &other, &holder, 1).await.unwrap();
+            let err = reserve(store, &op.seat_id, &"raced".into(), 1)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_wire_rejection().code, RejectionCode::WriterLeaseHeld);
+            store.close_harness_session(&"raced".into()).await.unwrap();
+            let proof = VerifiedProcessTreeDeath::from_verified_reap(
+                holder,
+                1,
+                "pre-spawn:holder",
+                OsReapMechanism::PreSpawnNoProcess,
+            )
+            .unwrap();
+            if released_before_recheck {
+                store.release_worktree_lease(&other, &proof).await.unwrap();
+            }
+            let started = std::time::Instant::now();
+            runtime
+                .handle_lease_acquisition_failure(&op, WORKSPACE, err)
+                .await;
+            assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+            assert_eq!(
+                store.get_operation(&op.op_id).await.unwrap().state,
+                OperationState::Queued
+            );
+            if !released_before_recheck {
+                assert!(store.claim_next_queued_operation().await.unwrap().is_none());
+                store.release_worktree_lease(&other, &proof).await.unwrap();
+            }
+            let (retry, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
+            assert_eq!(retry.op_id, op.op_id);
+            reserve(store, &op.seat_id, &"retry".into(), 2)
+                .await
+                .unwrap();
+            assert!(store.claim_next_queued_operation().await.unwrap().is_none());
+        }
+    }
+
+    struct StopRaceSession {
+        fence: SessionFence,
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl DriverSession for StopRaceSession {
+        fn fence(&self) -> &SessionFence {
+            &self.fence
+        }
+
+        async fn send_fenced(
+            &self,
+            fence: &SessionFence,
+            request: DriverRequest,
+        ) -> acr_drivers::protocol::DriverResult<()> {
+            assert_eq!(&self.fence, fence);
+            assert!(
+                matches!(request, DriverRequest::InterruptTurn { turn_id: Some(turn), .. } if turn == "acknowledged")
+            );
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(DriverError::Closed)
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn kill_process_tree(
+            &self,
+        ) -> acr_drivers::protocol::DriverResult<acr_drivers::protocol::ProcessTreeTerminationProof>
+        {
+            Err(DriverError::Closed)
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_reaches_driver_before_acceptance_and_retries_after_send_failure() {
+        let (daemon, op) = claimed_prompt().await;
+        let store = daemon.store();
+        let fence = SessionFence {
+            seat_id: op.seat_id.clone(),
+            connection_id: "stop-race".into(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: None,
+        };
+        store
+            .record_harness_session(
+                &fence.connection_id,
+                &op.seat_id,
+                acr_core::domain::HarnessKind::Codex,
+                "1",
+                "fixture",
+                None,
+                WORKSPACE,
+                acr_core::domain::TrustProfile::Untrusted,
+                None,
+                fence.conn_gen,
+            )
+            .await
+            .unwrap();
+        let session = Arc::new(StopRaceSession {
+            fence: fence.clone(),
+            attempts: Default::default(),
+        });
+        let runtime = daemon.runtime();
+        let active = Arc::new(RwLock::new(Some("acknowledged".into())));
+        let briefing = runtime
+            .seat_briefing(&op.seat_id)
+            .await
+            .unwrap()
+            .next_launch;
+        runtime.live_sessions.write().await.insert(
+            op.seat_id.clone(),
+            LiveSessionHandle {
+                session: session.clone(),
+                fence: fence.clone(),
+                active_turn_id: active.clone(),
+                steer_inflight: Arc::new(Mutex::new(())),
+                briefing,
+                isolate_project_config: false,
+                policy_stop: Arc::new(Notify::new()),
+            },
+        );
+        let stop = || {
+            runtime.interrupt_seat_turn(
+                &Principal::Desktop,
+                &op.seat_id,
+                ThreadScope::Lead,
+                None,
+                Some("same-stop".into()),
+            )
+        };
+        assert_eq!(
+            stop().await.unwrap_err().to_wire_rejection().code,
+            RejectionCode::ServiceUnavailable
+        );
+        assert!(store.get_seat(&op.seat_id).await.unwrap().user_paused);
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 1);
+
+        store
+            .transition_operation(
+                &op.op_id,
+                Some(OperationState::Dispatching),
+                OperationState::Accepted,
+                Some(&fence.connection_id),
+                Some(fence.conn_gen),
+                None,
+                Some("acknowledged"),
+            )
+            .await
+            .unwrap();
+        assert!(stop().await.unwrap());
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 2);
+        *active.write().await = Some("later".into());
+        assert!(stop().await.unwrap());
+        assert_eq!(session.attempts.load(Ordering::SeqCst), 2);
+        runtime.live_sessions.write().await.remove(&op.seat_id);
+        store
+            .close_harness_session(&fence.connection_id)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn a_missing_room_program_is_a_typed_problem() {
+        assert!(health_problems_for(Some(std::path::Path::new("acr"))).is_empty());
+        let problems = health_problems_for(None);
+        assert_eq!(
+            serde_json::to_value(problems).unwrap(),
+            serde_json::json!(["room_tools_missing"])
+        );
+    }
+}
+
+#[cfg(test)]
+mod approval_mode_tests {
+    use super::*;
+    use acr_core::domain::ApprovalMode;
+    use acr_core::policy::{ApprovalModeAppliesFrom, Principal, ProjectApprovalModeAppliesFrom};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DowngradeSession {
+        fence: SessionFence,
+        accepts_live: bool,
+        sends: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl DriverSession for DowngradeSession {
+        fn fence(&self) -> &SessionFence {
+            &self.fence
+        }
+        fn can_downgrade_live(&self, _previous: ApprovalMode) -> bool {
+            self.accepts_live
+        }
+
+        async fn send_fenced(
+            &self,
+            fence: &SessionFence,
+            request: DriverRequest,
+        ) -> acr_drivers::protocol::DriverResult<()> {
+            assert_eq!(fence, &self.fence);
+            assert!(matches!(request, DriverRequest::SetApprovalMode { .. }));
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn kill_process_tree(
+            &self,
+        ) -> acr_drivers::protocol::DriverResult<acr_drivers::protocol::ProcessTreeTerminationProof>
+        {
+            Err(DriverError::Closed)
+        }
+    }
+
+    #[tokio::test]
+    async fn live_downgrade_checks_driver_before_sending() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let runtime = daemon.runtime();
+        let seat = "seat-gpt-lead";
+        let mut briefing = runtime.seat_briefing(seat).await.unwrap().next_launch;
+        for (current, accepts_live, applies_from, sends) in [
+            (
+                ApprovalMode::Smart,
+                false,
+                ApprovalModeAppliesFrom::NextTurn,
+                0,
+            ),
+            (
+                ApprovalMode::AutoWorkspace,
+                false,
+                ApprovalModeAppliesFrom::NextTurn,
+                0,
+            ),
+            (
+                ApprovalMode::FullControl,
+                false,
+                ApprovalModeAppliesFrom::TurnInterrupted,
+                0,
+            ),
+            (ApprovalMode::Smart, true, ApprovalModeAppliesFrom::Now, 1),
+        ] {
+            briefing.approval_mode = current;
+            let fence = SessionFence {
+                seat_id: seat.into(),
+                connection_id: Uuid::new_v4().to_string(),
+                daemon_epoch: daemon.daemon_epoch(),
+                conn_gen: 1,
+                harness_session_id: Some("fixture".into()),
+            };
+            let session = Arc::new(DowngradeSession {
+                fence: fence.clone(),
+                accepts_live,
+                sends: AtomicUsize::new(0),
+            });
+            runtime.live_sessions.write().await.insert(
+                seat.to_owned(),
+                LiveSessionHandle {
+                    session: session.clone(),
+                    fence,
+                    active_turn_id: Arc::new(RwLock::new(Some("fixture-turn".into()))),
+                    steer_inflight: Arc::new(Mutex::new(())),
+                    briefing: briefing.clone(),
+                    isolate_project_config: false,
+                    policy_stop: Arc::new(Notify::new()),
+                },
+            );
+            if current == ApprovalMode::FullControl {
+                let mut events = daemon.subscribe_events();
+                let result = daemon
+                    .set_project_approval_mode(
+                        &Principal::Desktop,
+                        "proj-starter-guild",
+                        Some(ApprovalMode::Manual),
+                        daemon.daemon_epoch(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    result
+                        .seats
+                        .iter()
+                        .find(|item| item.seat_id == seat)
+                        .unwrap()
+                        .applies_from,
+                    Some(ProjectApprovalModeAppliesFrom::TurnInterrupted)
+                );
+                assert_eq!(
+                    serde_json::to_value(&result).unwrap()["seats"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| item["seatId"] == seat)
+                        .unwrap()["appliesFrom"],
+                    "turn_interrupted"
+                );
+                assert!(matches!(
+                    events.try_recv().unwrap(),
+                    DaemonEvent::CampusUpdated { .. }
+                ));
+                assert!(
+                    matches!(events.try_recv().unwrap(), DaemonEvent::TurnPolicyInterrupted {
+                    reason: RejectionCode::ApprovalModeDowngraded, seat_id, daemon_epoch, ..
+                } if seat_id == seat && daemon_epoch == daemon.daemon_epoch())
+                );
+            } else {
+                assert_eq!(
+                    runtime
+                        .apply_live_approval_mode(seat, current, ApprovalMode::Manual)
+                        .await,
+                    applies_from
+                );
+            }
+            assert_eq!(session.sends.load(Ordering::SeqCst), sends);
+            runtime.live_sessions.write().await.remove(seat);
+        }
+        daemon.graceful_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn smart_fallback_and_sandbox_notice_are_fenced_and_deduplicated() {
+        use crate::events::SeatNoticeCode;
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let runtime = daemon.runtime();
+        let seat = daemon.store().get_seat("seat-gpt-lead").await.unwrap();
+        let mut events = daemon.subscribe_events();
+        let mut briefing = runtime
+            .seat_briefing(&seat.seat_id)
+            .await
+            .unwrap()
+            .next_launch;
+        let fence = SessionFence {
+            seat_id: seat.seat_id.clone(),
+            connection_id: "fixture".into(),
+            daemon_epoch: daemon.daemon_epoch(),
+            conn_gen: 1,
+            harness_session_id: Some("session".into()),
+        };
+        briefing.launch.codex_sandbox_downgraded = true;
+        for _ in 0..2 {
+            briefing.approval_mode = ApprovalMode::Smart;
+            runtime
+                .record_launch_notices(&seat, &fence, &mut briefing, None)
+                .await;
+            assert_eq!(briefing.approval_mode, ApprovalMode::AutoWorkspace);
+        }
+        let mut later = fence.clone();
+        later.harness_session_id = Some("after-sandbox-update".into());
+        briefing.launch.codex_sandbox_downgraded = false;
+        runtime
+            .record_launch_notices(&seat, &later, &mut briefing, None)
+            .await;
+        briefing.launch.codex_sandbox_downgraded = true;
+        for _ in 0..2 {
+            runtime
+                .record_launch_notices(&seat, &later, &mut briefing, None)
+                .await;
+        }
+        let mut codes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::SeatNotice {
+                daemon_epoch,
+                seat_id,
+                code,
+                ..
+            } = event
+            {
+                assert_eq!(daemon_epoch, fence.daemon_epoch);
+                assert_eq!(seat_id, seat.seat_id);
+                codes.push(code);
+            }
+        }
+        assert!(matches!(
+            codes.as_slice(),
+            [
+                SeatNoticeCode::SmartUnavailable,
+                SeatNoticeCode::CodexReadOnlySandbox,
+                SeatNoticeCode::CodexReadOnlySandbox,
+            ]
+        ));
+        let activity: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM activity_log WHERE kind = 'seat_notice'")
+                .fetch_one(daemon.db_pool())
+                .await
+                .unwrap();
+        assert_eq!(activity, 3);
+        daemon.graceful_shutdown().await.unwrap();
+    }
+}
+
+impl RuntimeManager {
+    pub(crate) async fn rewind_native(
+        &self,
+        request: acr_core::review::RewindRequest,
+    ) -> CoreResult<acr_core::review::RewindResult> {
+        use acr_core::review::{RewindOutcome, RewindResult};
+        use acr_core::sqlite::review::ClaudeRewindResume;
+        use acr_drivers::protocol::ClaudeRewindParent;
+
+        let empty = |outcome| Ok(RewindResult::empty(outcome));
+        if request.expected_daemon_epoch != self.store.daemon_epoch() {
+            return empty(RewindOutcome::Stale);
+        }
+        let seat = self.store.get_seat(&request.seat_id).await?;
+        let _policy = self.lock_project_policy(&seat.project_id).await;
+        let seat = self.store.get_seat(&request.seat_id).await?;
+        let support = rewind_support(seat.harness);
+        if (!request.files && !request.conversation)
+            || (request.files && !support.files)
+            || (request.conversation && !support.conversation)
+        {
+            return empty(RewindOutcome::Unsupported);
+        }
+        if self.live_sessions.read().await.contains_key(&seat.seat_id)
+            || self.store.seat_rewind_busy(&seat.seat_id).await?
+        {
+            return empty(RewindOutcome::Busy);
+        }
+        let project = self.store.get_project(&seat.project_id).await?;
+        let trust = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
+        if trust == acr_core::domain::TrustProfile::UserTrusted {
+            let Some(repo) = project.repo_path.as_deref() else {
+                return empty(RewindOutcome::Stale);
+            };
+            let identity =
+                crate::workspaces::project_directory_identity(std::path::Path::new(repo))?;
+            if !self
+                .store
+                .verify_project_trust_identity(&project, &identity)
+                .await?
+            {
+                return empty(RewindOutcome::Stale);
+            }
+        }
+        let Some((session_id, prior_cwd, prior_trust)) =
+            self.store.load_latest_resume_tuple(&seat.seat_id).await?
+        else {
+            return empty(RewindOutcome::Unsupported);
+        };
+        if trust != prior_trust {
+            return empty(RewindOutcome::Stale);
+        }
+        let Some(target) = self
+            .store
+            .rewind_target(&seat.seat_id, &session_id, &request.turn_id)
+            .await?
+        else {
+            return empty(RewindOutcome::Stale);
+        };
+        let driver = self.drivers.read().await.get(seat.harness).ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                "Rewind harness is unavailable",
+            )
+        })?;
+        let resume = if seat.harness == HarnessKind::ClaudeCode && request.conversation {
+            let resume_at = match driver
+                .claude_rewind_parent(&session_id, &target.turn_id)
+                .await
+            {
+                Some(ClaudeRewindParent::SessionStart) => None,
+                Some(ClaudeRewindParent::Message(uuid)) => Some(uuid),
+                None => return empty(RewindOutcome::Unsupported),
+            };
+            Some(ClaudeRewindResume {
+                source_session: session_id.clone(),
+                resume_at,
+                fork_id: Uuid::new_v4().to_string(),
+            })
+        } else {
+            None
+        };
+        let mut wrote_files = false;
+        let mut files_restored = None;
+        let mut skipped = Vec::new();
+        let checkpoint = target.checkpoint.as_deref().filter(|_| request.files);
+        if request.files && checkpoint.is_none() && !request.conversation {
+            return empty(RewindOutcome::Unsupported);
+        }
+        if checkpoint.is_some() || seat.harness == HarnessKind::Codex {
+            let workspace = match crate::workspaces::choose_workspace(
+                &self.store,
+                &self.worktrees,
+                &seat,
+                &project,
+            )
+            .await?
+            {
+                WorkspaceChoice::Ready(workspace) if workspace.path == prior_cwd => workspace,
+                WorkspaceChoice::Ready(_) => return empty(RewindOutcome::Stale),
+                WorkspaceChoice::Wait(_) => return empty(RewindOutcome::Busy),
+            };
+            let connection = format!("rewind-{}", Uuid::new_v4().simple());
+            let generation = self.next_conn_gen.fetch_add(1, Ordering::SeqCst);
+            let launch = DriverLaunchRequest {
+                connection_id: connection.clone(),
+                seat_id: seat.seat_id.clone(),
+                harness: seat.harness,
+                daemon_epoch: request.expected_daemon_epoch,
+                conn_gen: generation,
+                canonical_cwd: prior_cwd.clone(),
+                model_slug: seat.model_slug.clone(),
+                effort: seat.effort.clone(),
+                approval_mode: acr_core::domain::ApprovalMode::Manual,
+                autonomy_mode: seat.autonomy_mode,
+                collaboration_mode: project.collaboration_mode,
+                trust_profile: trust,
+                resume_binding: Some(ResumeBinding {
+                    claude_fork: None,
+                    harness_session_id: session_id.clone(),
+                    canonical_cwd: prior_cwd.clone(),
+                    trust_profile: trust,
+                }),
+                mcp_config_path: None,
+                world_skill_dir: None,
+                port_base: self.allocate_seat_port_base(&seat.seat_id).await?,
+                env_allowlist: BTreeMap::new(),
+            };
+            let plan = driver.prepare_launch(launch).await?;
+            let plan = if crate::project_settings::change_for_launch(
+                &self.store,
+                &project,
+                seat.harness,
+                trust,
+                &prior_cwd,
+            )
+            .await
+            .is_some()
+            {
+                plan.with_isolated_project_config()
+            } else if seat.harness == HarnessKind::ClaudeCode
+                && trust == acr_core::domain::TrustProfile::UserTrusted
+            {
+                plan.with_accepted_claude_settings(
+                    crate::project_settings::accepted_claude_files(&self.store, &project.id).await,
+                )
+            } else {
+                plan
+            };
+            self.store
+                .record_harness_session(
+                    &connection,
+                    &seat.seat_id,
+                    seat.harness,
+                    plan.verified_cli_version(),
+                    &driver.manifest().schema_hash,
+                    None,
+                    &prior_cwd,
+                    trust,
+                    None,
+                    generation,
+                )
+                .await?;
+            let marker = format!("pre-spawn:{connection}");
+            if let Err(error) = self
+                .store
+                .acquire_worktree_lease(
+                    &seat.seat_id,
+                    &workspace.repo_common_dir,
+                    &prior_cwd,
+                    &workspace.branch_ref,
+                    &workspace.base_oid,
+                    &connection,
+                    Some(&marker),
+                )
+                .await
+            {
+                let _ = self.store.close_harness_session(&connection).await;
+                return Err(error);
+            }
+            let spawned = driver.spawn_session(plan).await;
+            let (native_result, proof) = match spawned {
+                Ok((session, mut channels)) => {
+                    let fence = session.fence().clone();
+                    let work = async {
+                        if fence.harness_session_id.as_deref() != Some(session_id.as_str()) {
+                            return Err(DriverError::FenceMismatch(
+                                "Rewind provider returned a different native session".into(),
+                            ));
+                        }
+                        if let Some(checkpoint) = checkpoint {
+                            let result = session.rewind_files(&fence, checkpoint).await?;
+                            wrote_files = true;
+                            files_restored = result.restored;
+                            skipped = result.skipped;
+                        } else {
+                            session.rewind_conversation(&fence, &target.turn_id).await?;
+                        }
+                        Ok(())
+                    };
+                    tokio::pin!(work);
+                    let native_result = loop {
+                        tokio::select! {
+                            response = &mut work => break response,
+                            Some(_) = channels.control.recv() => {}
+                            Some(_) = channels.deltas.recv() => {}
+                            Some(_) = channels.snapshots.recv() => {}
+                        }
+                    };
+                    let proof = session.kill_process_tree().await.ok().and_then(|proof| {
+                        if !proof.verified_dead || proof.connection_id != connection {
+                            return None;
+                        }
+                        VerifiedProcessTreeDeath::from_verified_reap(
+                            connection.clone(),
+                            generation,
+                            proof.process_tree_id.as_deref()?,
+                            OsReapMechanism::DriverSessionReap,
+                        )
+                        .ok()
+                    });
+                    (native_result, proof)
+                }
+                Err(error @ DriverError::PostSpawnFailed { .. }) => {
+                    let proof = match &error {
+                        DriverError::PostSpawnFailed {
+                            termination_proof: Some(proof),
+                            ..
+                        } if proof.verified_dead && proof.connection_id == connection => {
+                            proof.process_tree_id.as_deref().and_then(|id| {
+                                VerifiedProcessTreeDeath::from_verified_reap(
+                                    connection.clone(),
+                                    generation,
+                                    id,
+                                    OsReapMechanism::DriverSessionReap,
+                                )
+                                .ok()
+                            })
+                        }
+                        _ => None,
+                    };
+                    (Err(error), proof)
+                }
+                Err(error) => (
+                    Err(error),
+                    VerifiedProcessTreeDeath::from_verified_reap(
+                        connection.clone(),
+                        generation,
+                        marker,
+                        OsReapMechanism::PreSpawnNoProcess,
+                    )
+                    .ok(),
+                ),
+            };
+            if let Some(proof) = proof {
+                self.store
+                    .release_worktree_lease(&seat.seat_id, &proof)
+                    .await?;
+                self.store.close_harness_session(&connection).await?;
+            } else {
+                return Err(CoreError::rejected(
+                    RejectionCode::ServiceUnavailable,
+                    "Could not verify rewind process termination",
+                ));
+            }
+            match native_result {
+                Ok(()) => {}
+                Err(DriverError::Unsupported(_)) if request.files && request.conversation => {
+                    skipped.push("Claude did not find a restorable file checkpoint".into());
+                }
+                Err(DriverError::Unsupported(_)) => return empty(RewindOutcome::Unsupported),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if request.files && checkpoint.is_none() {
+            skipped.push("Claude did not report a file checkpoint for this turn".into());
+        }
+        self.store
+            .record_rewind(
+                &seat.seat_id,
+                &target,
+                request.conversation,
+                resume.as_ref(),
+            )
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::SeatRewound {
+            daemon_epoch: request.expected_daemon_epoch,
+            seat_id: seat.seat_id,
+            turn_id: target.turn_id,
+            conversation: request.conversation,
+            files: wrote_files,
+        });
+        self.notify_dispatch();
+        Ok(RewindResult {
+            outcome: if skipped.is_empty() {
+                RewindOutcome::Rewound
+            } else {
+                RewindOutcome::Partial
+            },
+            restored_prompt: Some(target.prompt),
+            files_restored,
+            skipped,
+        })
     }
 }

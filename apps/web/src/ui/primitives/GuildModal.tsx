@@ -1,13 +1,16 @@
+import { Maximize2, Minimize2 } from "lucide-react";
 import type { ReactElement, ReactNode, RefObject } from "react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { useReducedMotion } from "../../hooks";
+import { useReducedMotion, useViewport } from "../../hooks";
+import { useI18n } from "../../i18n";
 import { cx } from "../lib/cx";
 import type { JewelTone } from "../lib/tones";
 import { useOverlay } from "../lib/useOverlay";
 import { usePresence } from "../lib/usePresence";
 import { CornerFlourishes } from "./CornerFlourish";
+import { GuildButton } from "./GuildButton";
 import { GuildCloseButton } from "./GuildCloseButton";
 import { GuildRibbonHeader } from "./GuildRibbonHeader";
 
@@ -20,6 +23,9 @@ const SIZE_CLASS: Readonly<Record<GuildModalSize, string>> = {
   xl: "w-[min(1000px,calc(100vw_-_1.5rem))]",
   full: "h-[calc(100dvh_-_1.5rem)] w-[calc(100vw_-_1.5rem)]",
 };
+
+/** Cuts scrolled content along the modal's own curve, above the inner line where a theme draws one. */
+const BODY_EDGE = "rounded-b-[inherit] [:root[data-guild-theme=fantasy]_&]:mb-[7px]";
 
 const EXIT_MS = 180;
 
@@ -40,6 +46,8 @@ export interface GuildModalProps {
   size?: GuildModalSize;
   /** Hold a steady viewport-bounded height across tab switches (`h-[min(780px,86dvh)]`). */
   fixedHeight?: boolean;
+  /** Offer to fill the window (default: the large sizes that hold something to read). */
+  maximizable?: boolean;
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
   hideCloseButton?: boolean;
@@ -64,6 +72,7 @@ export function GuildModal({
   children,
   size = "md",
   fixedHeight = false,
+  maximizable = size === "xl" || (size === "lg" && fixedHeight),
   closeOnBackdrop = true,
   closeOnEscape = true,
   hideCloseButton = false,
@@ -72,7 +81,15 @@ export function GuildModal({
   bodyClassName,
   "aria-label": ariaLabel,
 }: GuildModalProps): ReactElement | null {
+  const { t } = useI18n();
   const titleId = useId();
+  const viewport = useViewport();
+  const [wantsMax, setWantsMax] = useState(false);
+  const canMaximize = maximizable && viewport.isDesktop && !hideCloseButton;
+  const maximized = canMaximize && wantsMax;
+  useEffect(() => {
+    if (!open) setWantsMax(false);
+  }, [open]);
   const dialogRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -82,10 +99,11 @@ export function GuildModal({
   useOverlay({
     scope: "modal",
     open,
-    onClose,
+    // Escape restores the size first.
+    onClose: maximized ? () => setWantsMax(false) : onClose,
     containerRef: dialogRef,
     trapFocus: true,
-    closeOnEscape,
+    closeOnEscape: closeOnEscape || maximized,
     initialFocusRef,
   });
 
@@ -116,7 +134,23 @@ export function GuildModal({
 
   if (!mounted) return null;
 
-  const closeButton = hideCloseButton ? null : <GuildCloseButton onClick={onClose} />;
+  const closeButton = hideCloseButton ? null : canMaximize ? (
+    <span className="inline-flex items-center gap-2">
+      <GuildButton
+        variant="ghost"
+        size="sm"
+        iconOnly
+        aria-label={t(maximized ? "common.restoreSize" : "common.maximize")}
+        title={t(maximized ? "common.restoreSize" : "common.maximize")}
+        onClick={() => setWantsMax(!maximized)}
+      >
+        {maximized ? <Minimize2 /> : <Maximize2 />}
+      </GuildButton>
+      <GuildCloseButton onClick={onClose} />
+    </span>
+  ) : (
+    <GuildCloseButton onClick={onClose} />
+  );
   const hasRibbon = header === undefined && title !== undefined;
 
   return createPortal(
@@ -140,9 +174,10 @@ export function GuildModal({
         aria-label={hasRibbon ? undefined : ariaLabel}
         tabIndex={-1}
         data-state={state}
+        style={maximized ? { height: "calc(100dvh - 1.5rem)", maxHeight: "none" } : undefined}
         className={cx(
           "pcr-panel pcr-modal relative outline-none",
-          SIZE_CLASS[size],
+          SIZE_CLASS[maximized ? "full" : size],
           fixedHeight && "pcr-modal--fixed-height",
           className,
         )}
@@ -165,7 +200,7 @@ export function GuildModal({
           ) : null)}
         {subHeader ? <div className="relative z-[1] flex-none px-5 pt-3">{subHeader}</div> : null}
         {fixedHeight ? (
-          <div className="pcr-modal-scroll-wrap relative flex min-h-0 flex-1 flex-col">
+          <div className={cx("pcr-modal-scroll-wrap relative flex min-h-0 flex-1 flex-col overflow-hidden", !footer && BODY_EDGE)}>
             <div
               ref={bodyRef}
               onScroll={syncOverflow}
@@ -189,6 +224,7 @@ export function GuildModal({
           <div
             className={cx(
               "pcr-panel-body pcr-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4",
+              !footer && BODY_EDGE,
               subHeader ? "pt-3" : undefined,
               bodyClassName,
             )}

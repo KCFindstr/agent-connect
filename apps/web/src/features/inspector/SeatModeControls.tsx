@@ -1,24 +1,26 @@
 /**
  * Approval-mode switcher (with an explicit Full Control confirmation banner), world-autonomy
- * selector, and Sleep / Wake / Interrupt / Pause seat controls.
+ * selector, and Sleep / Wake / Stop seat controls.
  *
  * Every control reflects `capabilities` (P0-07): nothing is clickable that the transport cannot do.
- * On a remote Companion the approval-mode switcher mirrors the daemon's transition matrix (P0-08):
- * tightening is always allowed; `read_and_stop_only` forbids every escalation, and
- * `low_and_medium_only` forbids escalating to Full Control. An unknown policy fails closed.
+ * On a remote Companion the approval-mode switcher mirrors the daemon: it only tightens a mode.
+ * Everywhere, an untrusted project only offers Manual, and Smart only where the CLI has it.
  */
 import type { ApprovalMode, AutonomyMode, SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
-import { Moon, OctagonX, Pause, Play, Sun } from "lucide-react";
+import { Check, Moon, OctagonX, Sun } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId, useState } from "react";
 
+import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { remoteApprovalModeBlock } from "../../services";
-import { selectConfirmedRemotePolicy, useGuildStore } from "../../stores";
+import { healthFor, useGuildStore, useHarnessHealth } from "../../stores";
 import { APPROVAL_MODE_VISUALS, GuildButton, GuildSelect, ShapeGlyph, cx, toneClass } from "../../ui";
+import { ApprovalModeChips } from "../shared/ApprovalModeChips";
+import { SMART_MODE, approvalChoices, approvalEffectText, smartApprovalOf, smartBlockText } from "../shared/approvalModes";
+import { modeNeedsTrust } from "../shared/projectTrust";
 import { useSeatControls } from "./useSeatControls";
 
-const APPROVAL_MODES: readonly ApprovalMode[] = ["manual", "auto_workspace", "full_control"];
 const AUTONOMY_MODES: readonly AutonomyMode[] = ["living", "work_focused", "silent"];
 
 export interface SeatModeControlsProps {
@@ -26,15 +28,32 @@ export interface SeatModeControlsProps {
   runtime: SeatRuntimeSnapshot | null;
 }
 
-export function ApprovalModeSwitcher({ seat }: { seat: SeatInstance }): ReactElement {
-  const { t } = useI18n();
+export interface ApprovalModeSwitcherProps {
+  seat: SeatInstance;
+  /** Chips for a panel; a menu that spells each mode out for a popover. */
+  layout?: "chips" | "menu";
+}
+
+export function ApprovalModeSwitcher({ seat, layout = "chips" }: ApprovalModeSwitcherProps): ReactElement {
+  const { t, locale } = useI18n();
+  const health = useHarnessHealth((state) => state.health);
+  const harness = healthFor(health, seat.harness);
+  const smart = smartApprovalOf(seat) ?? smartApprovalOf(harness);
+  const [preview, setPreview] = useState<ApprovalMode | null>(null);
+  const effect = approvalEffectText(harness, preview ?? seat.approvalMode, t, locale);
+  const smartBlock = smartBlockText(smart);
   const setSeatApprovalMode = useGuildStore((state) => state.setSeatApprovalMode);
   const remote = useGuildStore((state) => state.transportMode === "companion");
-  // Only the daemon-confirmed policy counts remotely (including scoped snapshot policy); unknown fails closed.
-  const policy = useGuildStore(selectConfirmedRemotePolicy);
   const [confirming, setConfirming] = useState(false);
   const titleId = useId();
-  const blockFor = (mode: ApprovalMode) => (remote ? remoteApprovalModeBlock(policy, seat.approvalMode, mode) : null);
+  const effectId = useId();
+  const trusted = seat.trustProfile === "user_trusted";
+  const blockFor = (mode: ApprovalMode): TranslationKey | null => {
+    if (modeNeedsTrust(mode, trusted)) return "approvalMode.needsTrust";
+    if (mode === SMART_MODE && smartBlock !== null) return smartBlock;
+    return remote && remoteApprovalModeBlock(seat.approvalMode, mode) !== null ? "approvalMode.blocked.remote" : null;
+  };
+  const modes: readonly ApprovalMode[] = [...approvalChoices(smart, seat.approvalMode), "full_control"];
 
   const choose = (mode: ApprovalMode): void => {
     if (mode === seat.approvalMode || blockFor(mode) !== null) return;
@@ -48,37 +67,44 @@ export function ApprovalModeSwitcher({ seat }: { seat: SeatInstance }): ReactEle
 
   return (
     <div className="flex flex-col gap-2">
-      <div role="radiogroup" aria-label={t("approvalMode.label")} className="flex flex-wrap gap-1.5">
-        {APPROVAL_MODES.map((mode) => {
-          const visual = APPROVAL_MODE_VISUALS[mode];
-          const selected = seat.approvalMode === mode;
-          const block = blockFor(mode);
-          return (
-            <button
-              key={mode}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              aria-disabled={block !== null}
-              disabled={block !== null}
-              title={block === null ? t(visual.descriptionKey) : t(block === "read_and_stop_only" ? "approvalMode.blocked.readAndStop" : "approvalMode.blocked.fullControl")}
-              onClick={() => choose(mode)}
-              className={cx(
-                "pcr-badge",
-                toneClass(visual.tone),
-                selected ? "pcr-badge--solid pcr-text-outline" : "pcr-badge--outline",
-                mode === "full_control" && selected && "pcr-chip-hazard",
-                block !== null && "cursor-not-allowed opacity-50",
-              )}
-            >
-              <ShapeGlyph shape={visual.shape} size={12} />
-              {t(visual.labelKey)}
-            </button>
-          );
-        })}
-      </div>
-      {remote && APPROVAL_MODES.some((mode) => blockFor(mode) !== null) ? (
-        <p className="text-[11.5px] leading-snug text-ink-muted">{t("approvalMode.remoteBlocked")}</p>
+      {layout === "chips" ? (
+        <ApprovalModeChips modes={modes} value={seat.approvalMode} label={t("approvalMode.label")} describedBy={effect ? effectId : undefined} blockFor={blockFor} onChoose={choose} onPreview={setPreview} />
+      ) : (
+        <div role="radiogroup" aria-label={t("approvalMode.label")} aria-describedby={effect ? effectId : undefined} onPointerLeave={() => setPreview(null)} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null); }} className="flex min-w-0 flex-col">
+          {modes.map((mode) => {
+            const visual = APPROVAL_MODE_VISUALS[mode];
+            const selected = seat.approvalMode === mode;
+            const block = blockFor(mode);
+            const previewMode = { onPointerEnter: () => setPreview(mode), onFocus: () => setPreview(mode) };
+            return (
+              <button
+                key={mode}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                disabled={block !== null}
+                {...previewMode}
+                onClick={() => choose(mode)}
+                className={cx("pcr-menu-item items-start py-1.5", toneClass(visual.tone), block !== null && "cursor-not-allowed opacity-55")}
+              >
+                <span className="flex h-4 flex-none items-center text-[color:var(--tone-deep)]">
+                  <ShapeGlyph shape={visual.shape} size={13} />
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="text-[13px] text-ink">{t(visual.labelKey)}</span>
+                  {block ? <span className="text-[12px] leading-snug font-normal text-ink-soft">{t(block)}</span> : null}
+                </span>
+                <span className="pcr-menu-check" aria-hidden="true">
+                  {selected ? <Check size={16} strokeWidth={2.6} /> : null}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {effect ? <p id={effectId} className="text-[12px] leading-snug text-ink-muted">{effect}</p> : null}
+      {!trusted && layout === "chips" ? (
+        <p className="text-[11.5px] leading-snug text-ink-muted">{t("approvalMode.needsTrust")}</p>
       ) : null}
       {confirming ? (
         <div role="alertdialog" aria-labelledby={titleId} className={cx("rounded-2xl border-2 border-rose bg-rose/10 p-3", toneClass("rose"))}>
@@ -137,16 +163,6 @@ export function SeatModeControls({ seat, runtime }: SeatModeControlsProps): Reac
           onClick={() => controls.setAwake(!awake)}
         >
           {awake ? t("inspector.sleep") : t("inspector.wake")}
-        </GuildButton>
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          leadingIcon={seat.userPaused ? <Play /> : <Pause />}
-          disabled={!lifecycle}
-          title={lifecycle ? undefined : unsupported}
-          onClick={controls.togglePause}
-        >
-          {seat.userPaused ? t("inspector.resume") : t("inspector.pause")}
         </GuildButton>
         <GuildButton
           size="xs"

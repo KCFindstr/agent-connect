@@ -5,7 +5,9 @@
  *   dusk) exactly like the 2D campus wash,
  * - additive lamp / lantern / screen glow pools bloom at the art's `GLOW_ANCHORS` (warm gold in
  *   Fantasy and Modern, alternating electric cyan / magenta in Cyberpunk) with a soft flicker,
- * - a CSS vignette frames the canvas (below the DOM overlays).
+ * - a CSS vignette frames the canvas (below the DOM overlays),
+ * - where the renderer has a stencil buffer, characters and things you can click (`FOCUS_STENCIL`)
+ *   take a lighter share of the wash in dark looks, so they stay easy to find.
  * Mood and theme changes blend smoothly (instantly under reduced motion).
  */
 import {
@@ -14,9 +16,11 @@ import {
   BufferGeometry,
   Color,
   CustomBlending,
+  EqualStencilFunc,
   Float32BufferAttribute,
   Group,
   Mesh,
+  NotEqualStencilFunc,
   OneFactor,
   ShaderMaterial,
   SrcColorFactor,
@@ -24,18 +28,21 @@ import {
   SpriteMaterial,
   Vector3,
   ZeroFactor,
+  type StencilFunc,
   type Texture,
 } from "three";
 
 import type { GlowPoint } from "./FurnitureLayer";
 import { expSmooth } from "./SpringPhysics";
 import type { CharacterLightSample, GuildTheme, LightingMood, Vec3 } from "./types";
-import { ISO_AZIMUTH, ISO_ELEVATION, setTransparentSortKey, TRANSPARENT_BAND } from "./world3d";
+import { FOCUS_STENCIL, ISO_AZIMUTH, ISO_ELEVATION, setTransparentSortKey, TRANSPARENT_BAND } from "./world3d";
 
 interface MoodLook {
   /** Multiply wash colour and strength over the whole frame. */
   wash: number;
   washAlpha: number;
+  /** Share of the wash taken off characters and things you can click (0 = none, the day looks). */
+  focusLift: number;
   /** Glow pool brightness (0 = lamps off). */
   lamp: number;
   lampColor: number;
@@ -71,21 +78,21 @@ interface CharacterGradeSpec {
 }
 
 const FANTASY_MOODS: Readonly<Record<LightingMood, MoodLook>> = {
-  morning: { wash: 0xfff6e2, washAlpha: 0.04, lamp: 0, lampColor: 0xffc66b, lampColor2: 0xffc66b, vignette: "rgba(166, 114, 40, 0.16)" },
-  afternoon: { wash: 0xffd9a0, washAlpha: 0.2, lamp: 0.12, lampColor: 0xffc66b, lampColor2: 0xffb45a, vignette: "rgba(201, 125, 12, 0.24)" },
-  "lantern-evening": { wash: 0x5e4470, washAlpha: 0.42, lamp: 0.62, lampColor: 0xffb45a, lampColor2: 0xffc66b, vignette: "rgba(24, 14, 20, 0.52)" },
+  morning: { wash: 0xfff6e2, washAlpha: 0.04, focusLift: 0, lamp: 0, lampColor: 0xffc66b, lampColor2: 0xffc66b, vignette: "rgba(166, 114, 40, 0.16)" },
+  afternoon: { wash: 0xffd9a0, washAlpha: 0.2, focusLift: 0, lamp: 0.12, lampColor: 0xffc66b, lampColor2: 0xffb45a, vignette: "rgba(201, 125, 12, 0.24)" },
+  "lantern-evening": { wash: 0x5e4470, washAlpha: 0.42, focusLift: 0.55, lamp: 0.62, lampColor: 0xffb45a, lampColor2: 0xffc66b, vignette: "rgba(24, 14, 20, 0.52)" },
 };
 
 const MODERN_MOODS: Readonly<Record<LightingMood, MoodLook>> = {
-  morning: { wash: 0xf6fbff, washAlpha: 0.03, lamp: 0, lampColor: 0xffe09c, lampColor2: 0xffe09c, vignette: "rgba(23, 33, 51, 0.11)" },
-  afternoon: { wash: 0xffe2b8, washAlpha: 0.16, lamp: 0.1, lampColor: 0xffd178, lampColor2: 0xffd178, vignette: "rgba(35, 50, 75, 0.16)" },
-  "lantern-evening": { wash: 0x2b3f6b, washAlpha: 0.4, lamp: 0.6, lampColor: 0xffcf70, lampColor2: 0xffe09c, vignette: "rgba(9, 14, 26, 0.54)" },
+  morning: { wash: 0xf6fbff, washAlpha: 0.03, focusLift: 0, lamp: 0, lampColor: 0xffe09c, lampColor2: 0xffe09c, vignette: "rgba(23, 33, 51, 0.11)" },
+  afternoon: { wash: 0xffe2b8, washAlpha: 0.16, focusLift: 0, lamp: 0.1, lampColor: 0xffd178, lampColor2: 0xffd178, vignette: "rgba(35, 50, 75, 0.16)" },
+  "lantern-evening": { wash: 0x2b3f6b, washAlpha: 0.4, focusLift: 0.55, lamp: 0.6, lampColor: 0xffcf70, lampColor2: 0xffe09c, vignette: "rgba(9, 14, 26, 0.54)" },
 };
 
 const CYBERPUNK_MOODS: Readonly<Record<LightingMood, MoodLook>> = {
-  morning: { wash: 0xb8f4ff, washAlpha: 0.06, lamp: 0.42, lampColor: 0x00e5ff, lampColor2: 0xff4fa6, vignette: "rgba(6, 10, 24, 0.52)" },
-  afternoon: { wash: 0xe7b8ff, washAlpha: 0.14, lamp: 0.5, lampColor: 0x00e5ff, lampColor2: 0xff4fa6, vignette: "rgba(18, 6, 30, 0.58)" },
-  "lantern-evening": { wash: 0x1d1640, washAlpha: 0.38, lamp: 0.75, lampColor: 0x00f0ff, lampColor2: 0xff3fa0, vignette: "rgba(3, 5, 14, 0.68)" },
+  morning: { wash: 0xb8f4ff, washAlpha: 0.06, focusLift: 0.5, lamp: 0.42, lampColor: 0x00e5ff, lampColor2: 0xff4fa6, vignette: "rgba(6, 10, 24, 0.52)" },
+  afternoon: { wash: 0xe7b8ff, washAlpha: 0.14, focusLift: 0.5, lamp: 0.5, lampColor: 0x00e5ff, lampColor2: 0xff4fa6, vignette: "rgba(18, 6, 30, 0.58)" },
+  "lantern-evening": { wash: 0x1d1640, washAlpha: 0.38, focusLift: 0.55, lamp: 0.75, lampColor: 0x00f0ff, lampColor2: 0xff3fa0, vignette: "rgba(3, 5, 14, 0.68)" },
 };
 
 const MOODS_BY_THEME: Readonly<Record<GuildTheme, Readonly<Record<LightingMood, MoodLook>>>> = {
@@ -174,7 +181,7 @@ const MODERN_CHARACTER_GRADES: Readonly<Record<LightingMood, CharacterGradeSpec>
 
 const CYBERPUNK_CHARACTER_GRADES: Readonly<Record<LightingMood, CharacterGradeSpec>> = {
   morning: {
-    ambient: 0xa2b0dc,
+    ambient: 0xaebce6,
     saturation: 0.95,
     shadowTint: 0x2a1d52,
     shadowStrength: 0.52,
@@ -186,7 +193,7 @@ const CYBERPUNK_CHARACTER_GRADES: Readonly<Record<LightingMood, CharacterGradeSp
     farTintMix: 0.8,
   },
   afternoon: {
-    ambient: 0xaaa8dc,
+    ambient: 0xb4b2e6,
     saturation: 0.95,
     shadowTint: 0x351b59,
     shadowStrength: 0.54,
@@ -198,7 +205,7 @@ const CYBERPUNK_CHARACTER_GRADES: Readonly<Record<LightingMood, CharacterGradeSp
     farTintMix: 0.84,
   },
   "lantern-evening": {
-    ambient: 0x9aa8da,
+    ambient: 0xa8b6e4,
     saturation: 0.93,
     shadowTint: 0x1e1446,
     shadowStrength: 0.58,
@@ -259,12 +266,15 @@ function srgbTriple(hex: number, out: Vector3): Vector3 {
 export class LightingRig {
   readonly root = new Group();
   private readonly wash: Mesh<BufferGeometry, ShaderMaterial>;
+  /** The same wash, lighter, over `FOCUS_STENCIL` pixels (null without a stencil buffer). */
+  private readonly focusWash: Mesh<BufferGeometry, ShaderMaterial> | null;
   private glows: Array<{ sprite: Sprite; phase: number; hue: GlowPoint["hue"]; position: Vec3 }> = [];
   private theme: GuildTheme;
   private mood: LightingMood = "morning";
   private readonly current = {
     wash: new Vector3(1, 1, 1),
     washAlpha: 0,
+    focusLift: 0,
     lamp: 0,
     lampColor: new Color(),
     lampColor2: new Color(),
@@ -293,18 +303,22 @@ export class LightingRig {
   private reduceMotion = false;
   private vignetteEl: HTMLDivElement | null = null;
 
+  /**
+   * `focusStencil`: the renderer has a stencil buffer the art planes mark (see `FOCUS_STENCIL`). Without
+   * one a stencil test always passes, so both washes would stack: the focus wash is then left out.
+   */
   constructor(
     private readonly glowTexture: Texture,
     theme: GuildTheme = "modern",
+    focusStencil = false,
   ) {
     this.theme = theme;
     this.root.name = "campus:lighting";
     // Full-screen multiply wash: rgb' = rgb × factor, alpha untouched (transparent canvas stays clear).
     const geometry = new BufferGeometry();
     geometry.setAttribute("position", new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
-    this.wash = new Mesh(
-      geometry,
-      new ShaderMaterial({
+    const washMesh = (stencilFunc: StencilFunc | null): Mesh<BufferGeometry, ShaderMaterial> => {
+      const material = new ShaderMaterial({
         uniforms: { factor: { value: new Vector3(1, 1, 1) } },
         vertexShader: "void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }",
         fragmentShader: "uniform vec3 factor; void main() { gl_FragColor = vec4(factor, 1.0); }",
@@ -317,12 +331,23 @@ export class LightingRig {
         blendDst: SrcColorFactor,
         blendSrcAlpha: ZeroFactor,
         blendDstAlpha: OneFactor,
-      }),
-    );
-    this.wash.frustumCulled = false;
-    setTransparentSortKey(this.wash, TRANSPARENT_BAND.lightingWash, 0, 0);
-    this.wash.raycast = () => undefined;
-    this.root.add(this.wash);
+      });
+      if (stencilFunc !== null) {
+        // Three.js runs the stencil test only for stencil-writing materials: test, but never write.
+        material.stencilWrite = true;
+        material.stencilWriteMask = 0;
+        material.stencilFunc = stencilFunc;
+        material.stencilRef = FOCUS_STENCIL;
+      }
+      const mesh = new Mesh(geometry, material);
+      mesh.frustumCulled = false;
+      setTransparentSortKey(mesh, TRANSPARENT_BAND.lightingWash, 0, 0);
+      mesh.raycast = () => undefined;
+      this.root.add(mesh);
+      return mesh;
+    };
+    this.wash = washMesh(focusStencil ? NotEqualStencilFunc : null);
+    this.focusWash = focusStencil ? washMesh(EqualStencilFunc) : null;
     this.snapTo(this.activeLook());
   }
 
@@ -592,6 +617,7 @@ export class LightingRig {
     c.lampColor.lerp(this.scratchColor.setHex(look.lampColor), k);
     c.lampColor2.lerp(this.scratchColor.setHex(look.lampColor2), k);
     c.washAlpha = reduceMotion ? look.washAlpha : expSmooth(c.washAlpha, look.washAlpha, BLEND_RATE, dt);
+    c.focusLift = reduceMotion ? look.focusLift : expSmooth(c.focusLift, look.focusLift, BLEND_RATE, dt);
     c.lamp = reduceMotion ? look.lamp : expSmooth(c.lamp, look.lamp, BLEND_RATE, dt);
     c.ambient.lerp(this.scratchColor.setHex(grade.ambient), k);
     c.shadowTint.lerp(this.scratchColor.setHex(grade.shadowTint), k);
@@ -612,6 +638,7 @@ export class LightingRig {
     this.glows = [];
     this.wash.geometry.dispose();
     this.wash.material.dispose();
+    this.focusWash?.material.dispose();
     this.vignetteEl?.remove();
     this.vignetteEl = null;
     this.root.removeFromParent();
@@ -630,6 +657,7 @@ export class LightingRig {
     const c = this.current;
     srgbTriple(look.wash, c.wash);
     c.washAlpha = look.washAlpha;
+    c.focusLift = look.focusLift;
     c.lamp = look.lamp;
     c.lampColor.setHex(look.lampColor);
     c.lampColor2.setHex(look.lampColor2);
@@ -649,18 +677,22 @@ export class LightingRig {
 
   private applyCurrent(flicker: boolean): void {
     const c = this.current;
-    const factor = this.wash.material.uniforms.factor?.value as Vector3 | undefined;
-    if (factor) {
-      // Multiply wash with strength `washAlpha`: 1 − a + a × wash, per channel.
-      factor.set(1 - c.washAlpha + c.washAlpha * c.wash.x, 1 - c.washAlpha + c.washAlpha * c.wash.y, 1 - c.washAlpha + c.washAlpha * c.wash.z);
-    }
-    this.wash.visible = c.washAlpha > 0.002;
+    this.applyWash(this.wash, c.washAlpha);
+    if (this.focusWash) this.applyWash(this.focusWash, c.washAlpha * (1 - c.focusLift));
     for (const glow of this.glows) {
       const f = flicker ? 0.9 + 0.1 * Math.sin(this.time * 7.3 + glow.phase) * Math.sin(this.time * 2.1 + glow.phase) : 1;
       glow.sprite.material.color.copy(glow.hue === "secondary" ? c.lampColor2 : c.lampColor);
       glow.sprite.material.opacity = c.lamp * f;
       glow.sprite.visible = c.lamp > 0.01;
     }
+  }
+
+  /** Multiply wash with strength `alpha`: 1 − a + a × wash, per channel. */
+  private applyWash(mesh: Mesh<BufferGeometry, ShaderMaterial>, alpha: number): void {
+    const wash = this.current.wash;
+    const factor = mesh.material.uniforms.factor?.value as Vector3 | undefined;
+    factor?.set(1 - alpha + alpha * wash.x, 1 - alpha + alpha * wash.y, 1 - alpha + alpha * wash.z);
+    mesh.visible = alpha > 0.002;
   }
 
   private applyVignette(): void {

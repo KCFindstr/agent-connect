@@ -2,14 +2,14 @@
  * Repository folder input with keyboard-friendly local path autocomplete.
  * Combines instant known/recent project paths with optional host directory completions.
  */
-import { Folder, FolderGit2 } from "lucide-react";
+import { Folder, FolderGit2, FolderOpen } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useEffect, useId, useMemo, useState } from "react";
 
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
-import { GuildTextField, cx } from "../../ui";
+import { GuildButton, GuildTextField, cx } from "../../ui";
 import { buildLocalPathSuggestions, readRecentRepoPaths, recordRecentRepoPath } from "./localPathSuggestions";
 
 export interface RepoPathInputProps {
@@ -18,9 +18,11 @@ export interface RepoPathInputProps {
   disabled?: boolean;
   label?: string;
   placeholder?: string;
+  error?: string | null;
+  onBlur?: () => void;
 }
 
-export function RepoPathInput({ value, onChange, disabled = false, label, placeholder }: RepoPathInputProps): ReactElement {
+export function RepoPathInput({ value, onChange, disabled = false, label, placeholder, error = null, onBlur }: RepoPathInputProps): ReactElement {
   const { t } = useI18n();
   const listboxId = useId();
   const ime = useImeGuard();
@@ -28,6 +30,9 @@ export function RepoPathInput({ value, onChange, disabled = false, label, placeh
   const sessionGen = useGuildStore((state) => state.sessionGen);
   const projects = useGuildStore((state) => state.snapshot?.projects);
   const completeLocalPath = useGuildStore((state) => state.completeLocalPath);
+  const canBrowse = useGuildStore((state) => state.capabilities.folderPicker);
+  const pickDirectory = useGuildStore((state) => state.pickDirectory);
+  const [browsing, setBrowsing] = useState(false);
   const [focused, setFocused] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [completion, setCompletion] = useState<{ sessionGen: number; query: string; matches: string[] } | null>(null);
@@ -93,15 +98,28 @@ export function RepoPathInput({ value, onChange, disabled = false, label, placeh
     }
   };
 
+  const browse = async (): Promise<void> => {
+    setBrowsing(true);
+    const path = await pickDirectory();
+    setBrowsing(false);
+    if (path) pick(path);
+  };
+
   return (
     <div className="relative">
       <GuildTextField
+        trailing={canBrowse ? (
+          <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("workspace.path.browse")} title={t("workspace.path.browse")} disabled={disabled || browsing} onClick={() => void browse()}>
+            <FolderOpen />
+          </GuildButton>
+        ) : undefined}
         mono
         disabled={disabled}
         label={label ?? t("projectSetup.repo")}
         placeholder={placeholder ?? t("projectSetup.repoPlaceholder")}
         leadingIcon={<FolderGit2 size={15} />}
         value={value}
+        error={error}
         role="combobox"
         aria-autocomplete="list"
         aria-expanded={showMenu}
@@ -114,6 +132,7 @@ export function RepoPathInput({ value, onChange, disabled = false, label, placeh
         onBlur={() => {
           setFocused(false);
           setActiveIndex(-1);
+          onBlur?.();
         }}
         {...ime.compositionHandlers}
         onKeyDown={handleKeyDown}

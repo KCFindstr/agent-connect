@@ -2,7 +2,7 @@
  * Top-right HUD toolbar rail: uniform Lucide orbs grouped into three theme-crafted clusters.
  *   - Guild Views      : projects, whiteboard, activity feed (optional), build, treasury, roster
  *   - Canvas Controls  : minimap, Zen Mode (H)
- *   - System           : Companion, command palette, settings, language
+ *   - System           : Companion, history search, command palette, settings, language
  * Each cluster is its own wrap unit, so narrow viewports reflow whole clusters instead of loose orbs.
  * Clusters never clip overflow, so count bubbles and the language popover stay fully visible.
  */
@@ -15,6 +15,7 @@ import {
   FolderKanban,
   Hammer,
   Map as MapIcon,
+  Search,
   Settings,
   Smartphone,
   Trophy,
@@ -69,6 +70,7 @@ export function TopRightOrbCluster({
   const ui = useUiStore.getState;
   const activeDevices = useGuildStore((state) => state.companionDevices.filter((device) => device.revokedAt === null).length);
   const whiteboard = useWhiteboardPod();
+  const canSearch = useGuildStore((state) => state.capabilities.historySearch);
 
   return (
     <div role="toolbar" aria-label={t("hud.toolbar")} className="pcr-hud-rail pointer-events-none">
@@ -125,6 +127,7 @@ export function TopRightOrbCluster({
           statusDot={activeDevices > 0}
           onClick={() => ui().setSettingsOpen(true, "companion")}
         />
+        {canSearch ? <HudOrbButton label={`${t("search.title")} (Ctrl+Shift+F)`} icon={Search} aria-keyshortcuts="Control+Shift+F Meta+Shift+F" onClick={() => ui().setSearchOpen(true)} /> : null}
         <HudOrbButton label={`${t("hud.openPalette")} (Ctrl+K)`} icon={Command} aria-keyshortcuts="Control+K Meta+K" onClick={() => ui().setPaletteOpen(true)} />
         <HudOrbButton label={t("hud.openSettings")} icon={Settings} onClick={() => ui().setSettingsOpen(true)} />
         <LanguageMenu />

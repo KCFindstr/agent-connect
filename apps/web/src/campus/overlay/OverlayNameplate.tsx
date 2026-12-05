@@ -240,8 +240,9 @@ export function OverlayNameplate({ item, onSelectSeat, onHoverChange, onFocusCha
 
   const hasUsageOrCrew = usageLine !== null || subagentLabel !== null;
 
+  const modelLabel = stats.modelSlug || t("agents.field.model.default");
   const accessibleParts = [
-    stats.modelSlug,
+    modelLabel,
     statusLine,
     ...(stats.activeSummary ? [stats.activeSummary] : []),
     ...(quotaLine ? [quotaConfidenceTag ? `${quotaLine} (${quotaConfidenceTag})` : quotaLine] : []),
@@ -289,7 +290,7 @@ export function OverlayNameplate({ item, onSelectSeat, onHoverChange, onFocusCha
         </span>
         <span aria-hidden="true" className={cx("size-2 flex-none rounded-full ring-1 ring-ink/30", STATE_DOT[item.stateTone])} />
         <span className="max-w-[6.75rem] flex-none truncate rounded-full border border-gold/55 bg-parchment-elevated/90 px-1.5 py-0.5 font-mono text-[9.5px] font-bold leading-none text-ink-soft">
-          {stats.modelSlug}
+          {modelLabel}
         </span>
       </span>
 

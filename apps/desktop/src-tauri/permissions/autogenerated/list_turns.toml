@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-turns"
+description = "Enables the list_turns command without any pre-configured scope."
+commands.allow = ["list_turns"]
+
+[[permission]]
+identifier = "deny-list-turns"
+description = "Denies the list_turns command without any pre-configured scope."
+commands.deny = ["list_turns"]

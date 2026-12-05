@@ -1,4 +1,5 @@
 export * from "./activity";
+export * from "./chat";
 export * from "./ids";
 export * from "./domain";
 export * from "./runtime";
@@ -8,3 +9,15 @@ export * from "./causal";
 export * from "./ledgers";
 export * from "./policy";
 export * from "./ipc";
+
+export * from "./management";
+
+export * from "./harnessHealth";
+
+export * from "./persona";
+
+export * from "./history";
+export * from "./inspection";
+export * from "./projectActions";
+
+export * from "./review";

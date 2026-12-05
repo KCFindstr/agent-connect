@@ -511,7 +511,7 @@ fn verify_candidate_path_permissions(canonical_target: &Path) -> DriverResult<()
         }
         #[cfg(windows)]
         {
-            verify_windows_path_dacl(&cur)?;
+            verify_windows_path_dacl(&cur).map_err(|_| DriverError::UnsafeDacl)?;
         }
     }
     Ok(())
@@ -707,7 +707,7 @@ pub fn verify_windows_path_dacl(path: &Path) -> DriverResult<()> {
 
 /// Strictly verifies on Windows that `path` has a non-NULL DACL, is owned by the current user
 /// (or `SYSTEM`/`Administrators`), and grants write/modify/delete/`FILE_DELETE_CHILD`/ACL rights
-/// ONLY to the current user SID, `SYSTEM`, or `BUILTIN\Administrators` — rejecting ANY other
+/// ONLY to the current user SID, `SYSTEM`, or `BUILTIN\Administrators` - rejecting ANY other
 /// named local user or group SID (`P0.3`).
 #[cfg(windows)]
 pub fn verify_windows_owner_only_dacl(path: &Path) -> DriverResult<()> {
@@ -1265,22 +1265,19 @@ pub fn discover_binary(
         }
     }
 
-    for candidate in candidates {
-        if !candidate.is_absolute() || !candidate.is_file() {
-            continue;
-        }
-        let unwrapped = unwrap_windows_shim(&candidate, harness).unwrap_or(candidate);
-        if let Ok(resolved) = validate_explicit_executable(&unwrapped, true) {
-            return Ok(resolved);
-        }
-    }
-
-    Err(DriverError::BinaryUnavailable(format!(
-        "no verified native binary found for {harness:?} within approved OS install roots"
-    )))
+    resolve_candidates(candidates, Some(harness), name_for_harness(harness))
 }
 
-/// Resolves a specific ACP vendor binary (`agy`, `gemini`, `opencode`) strictly under trusted roots.
+fn name_for_harness(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::ClaudeCode => "claude",
+        HarnessKind::Acp => "agy",
+        HarnessKind::Byok => "",
+    }
+}
+
+/// Resolves a specific ACP vendor binary strictly under trusted roots.
 pub fn discover_acp_vendor_binary(vendor_binary: &str) -> DriverResult<ResolvedBinary> {
     let trusted_roots = trusted_install_roots();
     let mut candidates = Vec::new();
@@ -1294,16 +1291,49 @@ pub fn discover_acp_vendor_binary(vendor_binary: &str) -> DriverResult<ResolvedB
     if let Some(p) = search_trusted_path(vendor_binary, &trusted_roots) {
         candidates.push(p);
     }
+    resolve_candidates(candidates, None, vendor_binary)
+}
 
-    for candidate in candidates {
-        if let Ok(resolved) = validate_explicit_executable(&candidate, true) {
-            return Ok(resolved);
+fn resolve_candidates(
+    candidates: Vec<PathBuf>,
+    shim_for: Option<HarnessKind>,
+    name: &str,
+) -> DriverResult<ResolvedBinary> {
+    let mut rejected = None;
+    for candidate in candidates
+        .into_iter()
+        .filter(|path| path.is_absolute() && path.is_file())
+    {
+        let path = shim_for
+            .and_then(|harness| unwrap_windows_shim(&candidate, harness))
+            .unwrap_or(candidate);
+        match validate_explicit_executable(&path, true) {
+            Ok(resolved) => return Ok(resolved),
+            Err(error) => rejected = Some(error),
         }
     }
-
-    Err(DriverError::BinaryUnavailable(format!(
-        "ACP vendor binary `{vendor_binary}` not found within approved OS install roots"
-    )))
+    if let Some(rejected) = rejected {
+        return Err(rejected);
+    }
+    // Diagnose an executable outside trusted roots without resolving or running it.
+    if env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .take(512)
+            .any(|dir| {
+                if cfg!(windows) {
+                    dir.join(format!("{name}.exe")).is_file()
+                        || dir.join(format!("{name}.cmd")).is_file()
+                } else {
+                    dir.join(name).is_file()
+                }
+            })
+    }) {
+        return Err(DriverError::BinaryUnavailable(
+            "CLI found outside verified install roots".into(),
+        ));
+    }
+    Err(DriverError::HarnessNotFound)
 }
 
 fn expand_trusted_candidate(raw: &str) -> Option<PathBuf> {

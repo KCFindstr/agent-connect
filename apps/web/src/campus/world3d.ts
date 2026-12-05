@@ -23,6 +23,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   RepeatWrapping,
+  ReplaceStencilOp,
   TubeGeometry,
   Vector2,
   Vector3,
@@ -316,6 +317,19 @@ export function artMaterial(params: MeshBasicMaterialParameters): MeshBasicMater
 /** Alpha threshold of the depth cutout pass (pass 1). */
 export const CUTOUT_ALPHA_TEST = 0.5;
 
+/**
+ * Stencil value of the frontmost art on each pixel: characters and things you can click write
+ * `FOCUS_STENCIL`, every other art plane writes 0, so the mood wash (`LightingRig`) can darken them less.
+ */
+export const FOCUS_STENCIL = 1;
+
+/** Write `ref` into the stencil wherever this art plane wins the depth test. */
+export function setArtStencil(material: Material, ref: number): void {
+  material.stencilWrite = true;
+  material.stencilRef = ref;
+  material.stencilZPass = ReplaceStencilOp;
+}
+
 export interface SpriteArtMaterials {
   /** Pass 1: hard silhouette written into the depth buffer (`alpha >= 0.5`). */
   cutout: MeshBasicMaterial;
@@ -343,19 +357,18 @@ export function spriteArtMaterials(map: Texture, color = 0xffffff): SpriteArtMat
     shader.fragmentShader = `uniform float uEdgeOnly;\n${shader.fragmentShader.replace("#include <map_fragment>", UNMATTE_EDGE_FRAGMENT)}`;
   };
   edge.customProgramCacheKey = () => "acr-unmatte-edge";
-  return {
-    cutout: artMaterial({
-      map,
-      color,
-      alphaTest: CUTOUT_ALPHA_TEST,
-      transparent: false,
-      depthWrite: true,
-      depthTest: true,
-      side: DoubleSide,
-    }),
-    edge,
-    edgeOnlyUniform,
-  };
+  const cutout = artMaterial({
+    map,
+    color,
+    alphaTest: CUTOUT_ALPHA_TEST,
+    transparent: false,
+    depthWrite: true,
+    depthTest: true,
+    side: DoubleSide,
+  });
+  setArtStencil(cutout, 0);
+  setArtStencil(edge, 0);
+  return { cutout, edge, edgeOnlyUniform };
 }
 
 // ── Character grading + 2D rim light ─────────────────────────────────────────
@@ -507,6 +520,8 @@ export function characterMaterials(
   });
   edge.onBeforeCompile = install(edgeOnlyUniform);
   edge.customProgramCacheKey = () => "acr-character-edge";
+  setArtStencil(cutout, FOCUS_STENCIL);
+  setArtStencil(edge, FOCUS_STENCIL);
   return { cutout, edge, edgeOnlyUniform, shade, rimScale };
 }
 
@@ -571,6 +586,15 @@ export class SpriteQuad {
     this.cutout.visible = !translucent;
     this.edgeOnlyUniform.value = translucent ? 0 : 1;
     this.edge.material.opacity = opacity;
+    // A see-through plane leaves the stencil to whatever shows through it.
+    this.edge.material.stencilWrite = !translucent;
+  }
+
+  /** Mark this plane as a character or a thing you can click (lighter mood wash), or clear the mark. */
+  setFocus(focus: boolean): void {
+    const ref = focus ? FOCUS_STENCIL : 0;
+    this.cutout.material.stencilRef = ref;
+    this.edge.material.stencilRef = ref;
   }
 
   setColor(color: number): void {

@@ -14,7 +14,7 @@ export function canInterrupt(runtime: SeatRuntimeSnapshot | null, interruptTurn:
 }
 
 export interface SeatControls {
-  /** `capabilities.seatLifecycle`: Sleep / Wake / Pause / autonomy changes are possible. */
+  /** `capabilities.seatLifecycle`: Sleep / Wake / autonomy changes are possible. */
   lifecycle: boolean;
   /** `capabilities.interruptTurn`: the transport can interrupt at all. */
   interruptSupported: boolean;
@@ -22,23 +22,21 @@ export interface SeatControls {
   interruptible: boolean;
   awake: boolean;
   setAwake: (awake: boolean) => void;
-  togglePause: () => void;
   interrupt: () => void;
 }
 
 export function useSeatControls(seat: SeatInstance, runtime: SeatRuntimeSnapshot | null): SeatControls {
   const capabilities = useGuildStore((state) => state.capabilities);
   const setSeatAwake = useGuildStore((state) => state.setSeatAwake);
-  const toggleSeatPause = useGuildStore((state) => state.toggleSeatPause);
   const interruptSeat = useGuildStore((state) => state.interruptSeat);
   const seatId = seat.seatId;
   return {
     lifecycle: capabilities.seatLifecycle,
     interruptSupported: capabilities.interruptTurn,
     interruptible: canInterrupt(runtime, capabilities.interruptTurn, capabilities.runtimeDetail),
-    awake: runtime?.transport === "connected" || runtime?.transport === "starting",
+    // The desktop daemon reports the explicit sleep setting; other transports only show whether she is running.
+    awake: seat.userAsleep === undefined ? runtime?.transport === "connected" || runtime?.transport === "starting" : !seat.userAsleep,
     setAwake: (awake) => void setSeatAwake(seatId, awake),
-    togglePause: () => void toggleSeatPause(seatId),
     interrupt: () => void interruptSeat(seatId),
   };
 }

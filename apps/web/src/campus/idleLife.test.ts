@@ -15,6 +15,8 @@ import type { GridPoint } from "./types";
 import { createFallbackFurnitureManifest } from "./fallbackManifests";
 import { buildOccupancy, seatPlacementFor } from "./furnitureGeometry";
 import {
+  ERRAND_PAUSE_S,
+  ERRAND_REQUEST_TTL_S,
   IDLE_MAX_WAIT_S,
   IDLE_STROLL_SPEED_MULTIPLIER,
   IdleLifePlanner,
@@ -1197,6 +1199,56 @@ export function runIdleLifeTests(): { passed: number } {
         dDetourClear.waypoints.every((wp) => !(Math.floor(wp.gx) === 2 && Math.floor(wp.gz) === 0)),
       "opening (2,1) immediately routes parked seat home via BFS detour around (2,0)",
     );
+    passed += 1;
+  }
+
+  // Errands: places the agent asked to walk to.
+  {
+    const board: IdleDecorSpot = { objectId: "board", assetId: "board_whiteboard", tile: { gx: 6, gz: 2 }, point: { gx: 6.5, gz: 2.5 }, faceDir: { gx: 1, gz: 0 } };
+    const world: IdleWorldContext = { walkable: makeWorld([]).walkable, blocked: new Set(), spots: [], errandSpots: [board] };
+    const working = baseSeat({ derivedAnimation: "running_turn", hasActiveTurn: true });
+    const idle = new IdleLifePlanner();
+    for (let t = 0; t < 60; t += 1) assert(idle.update(1, [baseSeat()], world, false).get("seat-gemini")?.kind === "none", "errand spots never attract idle strolls");
+
+    const planner = new IdleLifePlanner();
+    planner.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+    const go = planner.update(0.1, [working], world, false).get("seat-gemini");
+    assert(go?.kind === "stroll" && go.objectId === "board" && go.speedMultiplier === 1, "an errand starts during her own turn, at full pace");
+    assert(planner.isOnErrand("seat-gemini") && planner.isActive("seat-gemini"), "errand state");
+    const there = { ...working, pos: { gx: 6.5, gz: 2.5 } };
+    assert(planner.update(ERRAND_PAUSE_S - 1, [there], world, false).get("seat-gemini")?.kind === "stroll", "she stays a while");
+    assert(planner.update(1.5, [there], world, false).get("seat-gemini")?.kind === "return_home", "then walks back by herself");
+    planner.update(0.1, [working], world, false);
+    assert(!planner.isOnErrand("seat-gemini") && planner.update(0.1, [working], world, false).get("seat-gemini")?.kind === "none", "home again, back at work");
+
+    for (const [label, seat, options] of [
+      ["an open approval", { ...working, hasPendingApproval: true }, { reduceMotion: false }],
+      ["work-focused mode", { ...working, autonomyMode: "work_focused" as const }, { reduceMotion: false }],
+      ["a pause", { ...working, userPaused: true }, { reduceMotion: false }],
+      ["reduced motion", working, { reduceMotion: true }],
+      ["wandering turned off", working, { reduceMotion: false, wanderingEnabled: false }],
+      ["build mode", working, { reduceMotion: false, pausedForBuild: true }],
+    ] as const) {
+      const p = new IdleLifePlanner();
+      p.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+      assert(p.update(0.1, [seat], world, options).get("seat-gemini")?.kind !== "stroll", `${label} blocks an errand`);
+      p.update(ERRAND_REQUEST_TTL_S, [seat], world, options);
+      assert(p.update(0.1, [working], world, false).get("seat-gemini")?.kind === "none", `${label}: a blocked errand is dropped, not played late`);
+    }
+
+    const called = new IdleLifePlanner();
+    called.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+    called.update(0.1, [working], world, false);
+    const midway = { ...working, pos: { gx: 4.5, gz: 2.5 } };
+    assert(called.update(0.1, [{ ...midway, hasPendingApproval: true }], world, false).get("seat-gemini")?.kind === "preempt_home", "an approval calls her back");
+    const homeward = new IdleLifePlanner();
+    homeward.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+    homeward.update(0.1, [working], world, false);
+    homeward.requestErrand("seat-gemini", { kind: "home" });
+    assert(homeward.update(0.1, [midway], world, false).get("seat-gemini")?.kind === "return_home", "asking for the desk ends the errand");
+    const lost = new IdleLifePlanner();
+    lost.requestErrand("seat-gemini", { kind: "objects", objectIds: ["nowhere"] });
+    assert(lost.update(0.1, [working], world, false).get("seat-gemini")?.kind === "none", "unknown places do nothing");
     passed += 1;
   }
 

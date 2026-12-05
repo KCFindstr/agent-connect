@@ -6,7 +6,7 @@ import { useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { SeatRelocationStrategy } from "../../services";
-import { findPod, findRuntime, findSeat, isSeatActive, seatsInPod, useGuildStore, useUiStore } from "../../stores";
+import { findPod, findRuntime, findSeat, isSeatActive, useGuildStore, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, PodShapeGlyph, cx } from "../../ui";
 
 interface OptionProps {
@@ -67,10 +67,6 @@ export function SeatMoveConfirmModal(): ReactElement {
   const targetUnavailable = !targetStation || targetWrongPod || targetOccupant !== null;
   const runtime = findRuntime(snapshot, seat?.seatId ?? null);
   const active = seat ? isSeatActive(seat, runtime) : false;
-  const familyTaken =
-    seat && toPod && !toPod.allowMultipleSeatsPerFamily
-      ? seatsInPod(snapshot, toPod.id).some((candidate) => candidate.canonicalModelFamily === seat.canonicalModelFamily)
-      : false;
   const close = (): void => {
     if (busy !== null) return;
     cancelSeatMove();
@@ -121,8 +117,8 @@ export function SeatMoveConfirmModal(): ReactElement {
             icon={UserPlus}
             title={t("dragGuard.summon.title")}
             description={t("dragGuard.summon.description", { name: seat.displayName, from: fromPod.name, to: toPod.name })}
-            note={targetNote ?? (familyTaken ? t("dragGuard.summon.familyTaken", { pod: toPod.name }) : null)}
-            disabled={familyTaken || targetUnavailable}
+            note={targetNote}
+            disabled={targetUnavailable}
             busy={busy !== null}
             onChoose={() => void choose("summon_new")}
           />

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use acr_core::artifact_fs::{read_contained_workspace_artifact, MAX_PINNED_ARTIFACT_BYTES};
-use acr_core::causal::{CausalBranchContext, DebouncePolicy, PodBudgetConfig, WakeDecision};
+use acr_core::causal::CausalBranchContext;
 use acr_core::command_registry::{
     parse_human_slash_input, scan_shell_pre_exec, validate_plugin_namespace,
 };
@@ -122,7 +122,7 @@ fn make_pending_approval(
         chosen: None,
         decided_by: None,
         created_at: now,
-        expires_at: now + Duration::minutes(5),
+        expires_at: Some(now + Duration::minutes(5)),
     }
 }
 
@@ -146,6 +146,7 @@ async fn g1_crash_recovery_indeterminate_writer_lease_and_singleton_lock() {
             .admit_operation(
                 &Principal::Desktop,
                 &OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "g1-req-1".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -155,6 +156,7 @@ async fn g1_crash_recovery_indeterminate_writer_lease_and_singleton_lock() {
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -314,6 +316,7 @@ async fn g2_stale_approval_fencing() {
         .decide_approval(
             &Principal::Desktop,
             ApprovalDecisionRequest {
+                note: None,
                 approval_id: "app-g2".into(),
                 seat_id: "seat-claude-lead".into(),
                 connection_id: "conn-old".into(),
@@ -344,6 +347,7 @@ async fn g2_stale_approval_fencing() {
         .decide_approval(
             &Principal::Desktop,
             ApprovalDecisionRequest {
+                note: None,
                 approval_id: "app-g2".into(),
                 seat_id: "seat-claude-lead".into(),
                 connection_id: "conn-old".into(),
@@ -369,6 +373,7 @@ async fn g2_stale_approval_fencing() {
 async fn g3_os_sleep_reconciliation_and_idempotency() {
     let daemon = seeded_test_daemon().await;
     let req = OperationAdmissionRequest {
+        attachment_ids: Vec::new(),
         client_request_id: "sleep-idemp-1".into(),
         target: DispatchTarget::Seat {
             seat_id: "seat-claude-lead".into(),
@@ -378,6 +383,7 @@ async fn g3_os_sleep_reconciliation_and_idempotency() {
             attributed_context: vec![],
         },
         expected_turn_id: None,
+        mentions: Vec::new(),
     };
 
     let ack1 = daemon
@@ -515,6 +521,7 @@ async fn g4_concurrent_approvals_and_cas_race() {
     let click1 = daemon.decide_approval(
         &Principal::Desktop,
         ApprovalDecisionRequest {
+            note: None,
             approval_id: "app-g4-2".into(),
             seat_id: "seat-gpt-lead".into(),
             connection_id: "conn-g4".into(),
@@ -530,6 +537,7 @@ async fn g4_concurrent_approvals_and_cas_race() {
     let click2 = daemon.decide_approval(
         &Principal::Desktop,
         ApprovalDecisionRequest {
+            note: None,
             approval_id: "app-g4-2".into(),
             seat_id: "seat-gpt-lead".into(),
             connection_id: "conn-g4".into(),
@@ -555,6 +563,7 @@ async fn g4_concurrent_approvals_and_cas_race() {
         .decide_approval(
             &Principal::Desktop,
             ApprovalDecisionRequest {
+                note: None,
                 approval_id: "app-g4-1".into(),
                 seat_id: "seat-gpt-lead".into(),
                 connection_id: "conn-g4".into(),
@@ -693,86 +702,27 @@ async fn g5_injection_corpus_and_anti_gaming() {
     );
 }
 
-/// G6: Cyclic Wake Storm (`A -> B -> C -> A`), Root Wake Cap (6), Pod Spend Cap & Human Preemption.
+/// G6: Project wake defaults, usage accounting and human preemption.
 #[tokio::test]
-async fn g6_cyclic_wake_storm_pod_budget_and_human_preemption() {
+async fn g6_project_wake_defaults_usage_counters_and_human_preemption() {
     let daemon = seeded_test_daemon().await;
     let store = daemon.store();
 
-    let root_id = "root-storm-1".to_string();
-    store.create_causal_root(&root_id, 6).await.unwrap();
-
-    // 1. Cycle `A -> B -> C -> A` degrades cleanly to passive without consuming budget.
-    let cycle_branch = CausalBranchContext {
-        root_id: root_id.clone(),
-        parent_delivery_id: None,
-        branch_ancestors: vec![
-            "seat-claude-lead".into(),
-            "seat-gpt-lead".into(),
-            "seat-gemini-lead".into(),
-        ],
-    };
-    let (cycle_dec, cycle_res) = store
-        .reserve_causal_wake(
-            &cycle_branch,
-            &"seat-claude-lead".into(),
-            DebouncePolicy::default(),
-        )
+    let project = store
+        .get_project(&"proj-starter-guild".into())
         .await
         .unwrap();
-    assert!(matches!(
-        cycle_dec,
-        WakeDecision::DegradeToPassive {
-            code: RejectionCode::CycleDetected,
-            ..
-        }
-    ));
-    assert!(cycle_res.is_none());
-    assert_eq!(store.count_causal_wakes_used(&root_id).await.unwrap(), 0);
+    assert!(project.agent_wakes);
+    assert_eq!(project.agent_turns_per_minute, Some(10));
 
-    // 2. 6-seat fan-out consumes exact cap of 6; 7th wake degrades to BudgetExhausted.
-    let fan_branch = CausalBranchContext {
-        root_id: root_id.clone(),
-        parent_delivery_id: None,
-        branch_ancestors: vec!["seat-claude-lead".into()],
-    };
-    for i in 1..=6 {
-        let target = if i % 2 == 0 {
-            "seat-gpt-lead"
-        } else {
-            "seat-gemini-lead"
-        };
-        let (d, res) = store
-            .reserve_causal_wake(&fan_branch, &target.into(), DebouncePolicy::default())
-            .await
-            .unwrap();
-        assert_eq!(d, WakeDecision::AllowWake);
-        assert_eq!(res.unwrap().wake_sequence, i);
-    }
-    let (seventh, seventh_res) = store
-        .reserve_causal_wake(
-            &fan_branch,
-            &"seat-gpt-lead".into(),
-            DebouncePolicy::default(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        seventh,
-        WakeDecision::DegradeToPassive {
-            code: RejectionCode::BudgetExhausted,
-            ..
-        }
-    ));
-    assert!(seventh_res.is_none());
-
-    // 3. Per-Pod budget pauses Pod when spend threshold is crossed.
+    // 3. Project summary still reports actual spend.
     store
         .record_usage_sample(&UsageSample {
             id: "u-g6".into(),
             seat_id: "seat-claude-lead".into(),
             harness: HarnessKind::ClaudeCode,
             model_slug: "claude-sonnet-4-5".into(),
+            actual_model: None,
             harness_turn_id: "t1".into(),
             child_id: None,
             child_key: String::new(),
@@ -783,21 +733,19 @@ async fn g6_cyclic_wake_storm_pod_budget_and_human_preemption() {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             estimated_cost_usd: Some(12.5),
+            cost_source: acr_core::ledgers::UsageCostSource::Reported,
             is_cumulative: false,
             observed_at: Utc::now(),
         })
         .await
         .unwrap();
-    let budget = store
-        .evaluate_pod_budget(PodBudgetConfig {
-            project_id: "proj-starter-guild".into(),
-            max_turns_per_hour: Some(50),
-            max_tokens_per_hour: Some(500_000),
-            max_spend_usd_per_day: Some(10.0),
-        })
-        .await
+    let snapshot = daemon.campus_snapshot().await.unwrap();
+    let workspace = snapshot
+        .project_workspaces
+        .iter()
+        .find(|workspace| workspace.project_id == "proj-starter-guild")
         .unwrap();
-    assert!(budget.paused_by_budget);
+    assert_eq!(workspace.spend_today_usd, 12.5);
 
     // 4. Human prompts strictly preempt agent wakes in `UnifiedScheduler`.
     let mut mem_budget = acr_core::causal::CausalChainBudget::new("r-sched".into(), None);
@@ -1258,11 +1206,11 @@ async fn g10_cli_version_drift_refusal() {
         conn_gen: 1,
         canonical_cwd: "C:\\repo".into(),
         model_slug: "gpt-5.4".into(),
+        effort: None,
         approval_mode: ApprovalMode::Manual,
         autonomy_mode: AutonomyMode::WorkFocused,
         collaboration_mode: CollaborationMode::GuildSwarm,
         trust_profile: TrustProfile::Untrusted,
-        approved_trust_settings_hash: None,
         resume_binding: None,
         mcp_config_path: None,
         world_skill_dir: None,
@@ -1781,6 +1729,7 @@ async fn p0_01_live_dispatch_worker_executes_queued_operations() {
         .admit_operation(
             &Principal::Desktop,
             OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "p0-01-live-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-gpt-lead".into(),
@@ -1790,6 +1739,7 @@ async fn p0_01_live_dispatch_worker_executes_queued_operations() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -1885,6 +1835,7 @@ async fn p0_02_v1_to_v2_migration_replaces_stale_index_and_triggers() {
             .admit_operation(
                 &Principal::Desktop,
                 &OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: format!("v2-q-{idx}"),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -1894,6 +1845,7 @@ async fn p0_02_v1_to_v2_migration_replaces_stale_index_and_triggers() {
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -2088,6 +2040,7 @@ async fn p0_04_approval_delivery_state_is_honest_and_idempotent() {
         .decide_approval(
             &Principal::Desktop,
             ApprovalDecisionRequest {
+                note: None,
                 approval_id: "app-p0-04".into(),
                 seat_id: "seat-claude-lead".into(),
                 connection_id: "conn-p0-04".into(),
@@ -2107,6 +2060,7 @@ async fn p0_04_approval_delivery_state_is_honest_and_idempotent() {
     assert!(bad_variant.is_err());
 
     let valid_req = ApprovalDecisionRequest {
+        note: None,
         approval_id: "app-p0-04".into(),
         seat_id: "seat-claude-lead".into(),
         connection_id: "conn-p0-04".into(),
@@ -2130,6 +2084,22 @@ async fn p0_04_approval_delivery_state_is_honest_and_idempotent() {
             .await
             .unwrap();
     assert_eq!(del_state, "not_sent");
+    let stored = daemon
+        .get_approval_full_payload(&Principal::Desktop, "app-p0-04")
+        .await
+        .unwrap();
+    assert!(stored.remote_challenge_token.is_empty());
+    assert_eq!(stored.canonical_action_digest, app.canonical_action_digest);
+    let remote = Principal::RemoteDevice {
+        device_id: "decided-payload-device".into(),
+        scopes: vec!["companion:read".into()],
+    };
+    let rejection = daemon
+        .store()
+        .read_approval_full_payload(&remote, "app-p0-04")
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.to_wire_rejection().code, RejectionCode::NotFound);
 
     // Identical retry with same `(principal, clientRequestId)` succeeds idempotently (P0-04).
     daemon
@@ -2590,6 +2560,7 @@ async fn r3_p0_04_approval_retry_mutation_rejected_and_snapshot_hydrated() {
 
     // First decision with `opt-a` commits `not_sent` and returns honest `delivered == false`.
     let req_a = ApprovalDecisionRequest {
+        note: None,
         approval_id: "app-r3-04".into(),
         seat_id: "seat-claude-lead".into(),
         connection_id: "conn-r3-04".into(),
@@ -2671,6 +2642,7 @@ async fn r3_p0_04_approval_retry_mutation_rejected_and_snapshot_hydrated() {
         .decide_approval(
             &Principal::Desktop,
             ApprovalDecisionRequest {
+                note: None,
                 approval_id: "inp-r3-secret".into(),
                 seat_id: "seat-claude-lead".into(),
                 connection_id: "conn-r3-04".into(),
@@ -3137,6 +3109,7 @@ async fn r4_p0_01_resume_cache_miss_no_deadlock_and_pre_send_settle() {
         .admit_operation(
             &Principal::Desktop,
             OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r4-resume-no-deadlock-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-claude-lead".into(),
@@ -3146,6 +3119,7 @@ async fn r4_p0_01_resume_cache_miss_no_deadlock_and_pre_send_settle() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -3179,6 +3153,7 @@ async fn r4_p0_01_resume_cache_miss_no_deadlock_and_pre_send_settle() {
         .admit_operation(
             &Principal::Desktop,
             &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r4-presend-settle-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-gpt-lead".into(),
@@ -3188,6 +3163,7 @@ async fn r4_p0_01_resume_cache_miss_no_deadlock_and_pre_send_settle() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -3363,6 +3339,7 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
     let mut answers = BTreeMap::new();
     answers.insert("q1".to_string(), vec!["staging".to_string()]);
     let bad_req = ApprovalDecisionRequest {
+        note: None,
         approval_id: "appr-r4-questions".into(),
         seat_id: "seat-claude-lead".into(),
         connection_id: "conn-r4".into(),
@@ -3539,7 +3516,58 @@ async fn r4_fe_p0_05_07_08_policy_matrix_p1_09_coord_delete_p1_15_and_p1_18_undo
         "ReadAndStopOnly MUST block remote approval-mode escalation (FE-P0-08)"
     );
 
-    // Raise to AutoWorkspace from Desktop, then Companion downgrading auto_workspace -> manual MUST succeed (204)!
+    // AllowAll still cannot raise a seat mode, even when the project has been reviewed.
+    let repo = dir.join("reviewed");
+    std::fs::create_dir(&repo).unwrap();
+    daemon
+        .update_project(
+            &Principal::Desktop,
+            serde_json::from_value(
+                json!({ "projectId": "proj-starter-guild", "repoPath": repo.to_str().unwrap() }),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let review = daemon
+        .inspect_project_trust(&Principal::Desktop, "proj-starter-guild")
+        .await
+        .unwrap();
+    daemon
+        .set_project_trust(
+            &Principal::Desktop,
+            "proj-starter-guild",
+            Some(&review.settings_hash),
+            true,
+            daemon.daemon_epoch(),
+        )
+        .await
+        .unwrap();
+    settings.remote_approval_policy = RemoteApprovalPolicy::AllowAll;
+    daemon.update_settings(&settings).await.unwrap();
+    let raised = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/seats/seat-claude-lead/approval-mode")
+                .header(header::ORIGIN, origin)
+                .header(header::COOKIE, &cookie)
+                .header("x-acr-csrf", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"clientRequestId":"r4-esc-allow-all","approvalMode":"auto_workspace"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raised.status(), StatusCode::FORBIDDEN);
+    settings.remote_approval_policy = RemoteApprovalPolicy::ReadAndStopOnly;
+    daemon.update_settings(&settings).await.unwrap();
+
+    // Raise from Desktop and verify the Companion downgrade result.
     daemon
         .set_seat_approval_mode(&"seat-claude-lead".into(), ApprovalMode::AutoWorkspace)
         .await
@@ -3565,7 +3593,14 @@ async fn r4_fe_p0_05_07_08_policy_matrix_p1_09_coord_delete_p1_15_and_p1_18_undo
         )
         .await
         .unwrap();
-    assert_eq!(downgrade.status(), StatusCode::NO_CONTENT);
+    assert_eq!(downgrade.status(), StatusCode::OK);
+    let downgrade = axum::body::to_bytes(downgrade.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&downgrade).unwrap(),
+        json!({ "appliesFrom": "now" })
+    );
 
     // 3. FE-P0-07: Live turn interruption endpoint works under ReadAndStopOnly!
     let interrupt = router
@@ -3978,6 +4013,7 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
             rot: 7,
             project_id: None,
             clear_project_id: false,
+            rug_size: None,
         })
         .await
         .expect_err("rot=7 MUST be rejected by MoveObject");
@@ -4013,6 +4049,7 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
             rot: 2,
             project_id: Some("proj-starter-guild".into()),
             clear_project_id: false,
+            rug_size: None,
         })
         .await
         .unwrap();
@@ -4041,7 +4078,7 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
     assert_eq!((undone_move.gx, undone_move.gz, undone_move.rot), (6, 6, 3));
     daemon.undo_last_build_edit().await.unwrap();
 
-    // 4. `update_project` updates metadata, repoPath, budget limits, bumps policyRevision,
+    // 4. `update_project` updates metadata and repoPath, bumps policyRevision,
     //    projects live Git branch + quests + spend into `ProjectWorkspaceSummary`,
     //    and strictly forbids remote `repoPath` edits!
     let updated = daemon
@@ -4054,11 +4091,9 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
                 accent_color: Some("#2563EB".into()),
                 shape_glyph: Some("◆".into()),
                 collaboration_mode: Some(CollaborationMode::HybridIsolated),
-                allow_multiple_seats_per_family: Some(true),
-                max_turns_per_hour: Some(Some(40)),
-                max_tokens_per_hour: Some(Some(250_000)),
-                max_spend_usd_per_day: Some(Some(15.5)),
+                allow_multiple_seats_per_family: Some(false),
                 expected_daemon_epoch: None,
+                ..Default::default()
             },
         )
         .await
@@ -4069,9 +4104,6 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
         CollaborationMode::HybridIsolated
     );
     assert!(updated.allow_multiple_seats_per_family);
-    assert_eq!(updated.max_turns_per_hour, Some(40));
-    assert_eq!(updated.max_tokens_per_hour, Some(250_000));
-    assert_eq!(updated.max_spend_usd_per_day, Some(15.5));
     assert_eq!(updated.policy_revision, 2);
 
     daemon
@@ -4134,7 +4166,7 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
     let notice_zh = daemon.runtime().crash_recovery_notice(Some("shell")).await;
     assert!(notice_zh.contains("shell"));
     assert!(notice_zh.contains("未自动重试"));
-    assert!(!notice_zh.contains('\u{2014}'));
+    assert!(!notice_zh.contains(char::from_u32(8212).unwrap()));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4244,29 +4276,23 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         assert!(err.to_string().contains("obj-corrupt-rot"));
     }
 
-    // ── P1 #7: UpdateProjectRequest Rust round-trip preserves omitted fields vs explicit null clears ──
+    // Old desktop payloads can include retired keys without affecting metadata updates.
     {
-        let patch = UpdateProjectRequest {
-            project_id: "proj-starter-guild".into(),
-            name: Some("Renamed".into()),
-            max_turns_per_hour: Some(None),
-            ..Default::default()
-        };
-        let v = serde_json::to_value(&patch).unwrap();
-        let obj = v.as_object().unwrap();
-        assert!(obj.contains_key("name"));
-        assert_eq!(obj.get("maxTurnsPerHour"), Some(&Value::Null));
-        assert!(
-            !obj.contains_key("repoPath"),
-            "omitted repoPath must not serialize"
-        );
-        assert!(!obj.contains_key("maxTokensPerHour"));
-        assert!(!obj.contains_key("maxSpendUsdPerDay"));
-        let decoded: UpdateProjectRequest = serde_json::from_value(v).unwrap();
+        let patch: UpdateProjectRequest = serde_json::from_value(json!({
+            "projectId": "proj-starter-guild", "name": "Renamed",
+            "maxTurnsPerHour": null, "maxTokensPerHour": 125, "maxSpendUsdPerDay": "legacy"
+        }))
+        .unwrap();
+        let serialized = serde_json::to_value(patch).unwrap();
         assert_eq!(
-            decoded, patch,
-            "UpdateProjectRequest must round-trip losslessly"
+            serialized,
+            json!({"projectId": "proj-starter-guild", "name": "Renamed"})
         );
+        let clear: UpdateProjectRequest = serde_json::from_value(json!({
+            "projectId": "proj-starter-guild", "repoPath": null
+        }))
+        .unwrap();
+        assert_eq!(clear.repo_path, Some(None));
     }
 
     // ── P1 #2, #4, #5, #6, #7, #8, #9, #10, P2 #11, #13, #14, #16, P3 #18 on live seeded daemon ──
@@ -4549,23 +4575,20 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         "escaped gitdir: outside repo must never be read"
     );
 
-    // P1 #4: Persisted project budget caps enforced atomically in admit_operation AND reserve_causal_wake!
-    daemon
-        .update_project(
-            &Principal::Desktop,
-            UpdateProjectRequest {
-                project_id: "proj-starter-guild".into(),
-                max_turns_per_hour: Some(Some(1)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    // Legacy project caps never block desktop admission or causal wake reservation.
+    sqlx::query(
+        "UPDATE projects SET max_turns_per_hour = 1, max_tokens_per_hour = 1,
+                 max_spend_usd_per_day = 0.0 WHERE id = 'proj-starter-guild'",
+    )
+    .execute(daemon.store().pool())
+    .await
+    .unwrap();
     let first_op = daemon
         .store()
         .admit_operation(
             &Principal::Desktop,
             &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r2-budget-turn-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-claude-lead".into(),
@@ -4575,6 +4598,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -4586,6 +4610,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         .admit_operation(
             &Principal::Desktop,
             &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r2-budget-turn-2".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-gpt-lead".into(),
@@ -4595,65 +4620,33 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
-        .expect_err("second turn exceeding maxTurnsPerHour=1 MUST fail with BudgetExhausted");
-    assert_eq!(
-        second_op.to_wire_rejection().code,
-        RejectionCode::BudgetExhausted
-    );
-
-    let root_id = "root-r2-budget-1".to_string();
-    daemon
-        .store()
-        .create_causal_root(&root_id, 6)
-        .await
         .unwrap();
-    let branch = CausalBranchContext {
-        root_id: root_id.clone(),
-        parent_delivery_id: None,
-        branch_ancestors: vec!["seat-claude-lead".into()],
-    };
-    let (wake_dec, wake_res) = daemon
-        .store()
-        .reserve_causal_wake(
-            &branch,
-            &"seat-gemini-lead".into(),
-            DebouncePolicy::default(),
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        wake_dec,
-        WakeDecision::DegradeToPassive {
-            code: RejectionCode::BudgetExhausted,
-            ..
-        }
-    ));
-    assert!(wake_res.is_none());
-    assert_eq!(
+    assert!(!second_op.ack.operation_id.is_empty());
+    for _ in 0..2 {
+        let (claimed, _) = daemon
+            .store()
+            .claim_next_queued_operation()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!([&first_op.ack.operation_id, &second_op.ack.operation_id].contains(&&claimed.op_id));
         daemon
             .store()
-            .count_causal_wakes_used(&root_id)
+            .settle_pre_send_failure(&claimed.op_id)
             .await
-            .unwrap(),
-        0,
-        "budget-rejected wake must not consume causal wake quota"
-    );
+            .unwrap();
+    }
 
-    // Clear turn cap so subsequent operations proceed cleanly.
-    daemon
-        .update_project(
-            &Principal::Desktop,
-            UpdateProjectRequest {
-                project_id: "proj-starter-guild".into(),
-                max_turns_per_hour: Some(None),
-                ..Default::default()
-            },
-        )
+    assert!(daemon
+        .list_causal_chains(&Principal::Desktop, &acr_core::inbox::ChainQuery::default())
         .await
-        .unwrap();
+        .unwrap()
+        .items
+        .is_empty());
 
     // P1 #8 (rotated rugBounds swap w/h) & P1 #9 (missing projectId NotFound + lossless orphaned_at undo)
     let bad_proj_rug = daemon
@@ -4678,10 +4671,15 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
 
     let prior_orphan = Utc::now() - Duration::minutes(15);
     let proj2 = ProjectPod {
+        project_settings: Default::default(),
+        agent_wakes: true,
+        agent_turns_per_minute: Some(10),
         id: "proj-carpet-only".into(),
         name: "Carpet Only".into(),
         repo_path: None,
         repo_trust_hash: None,
+        trusted: false,
+        default_approval_mode: None,
         accent_color: "#0EA5E9".into(),
         shape_glyph: "▲".into(),
         collaboration_mode: CollaborationMode::HybridIsolated,
@@ -4691,9 +4689,6 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         policy_revision: 1,
         orphaned_at: Some(prior_orphan),
         created_at: Utc::now(),
-        max_turns_per_hour: None,
-        max_tokens_per_hour: None,
-        max_spend_usd_per_day: None,
     };
     daemon.store().create_project(&proj2).await.unwrap();
     sqlx::query("UPDATE projects SET orphaned_at = ? WHERE id = ?")
@@ -4739,6 +4734,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
             rot: 1,
             project_id: Some(proj2.id.clone()),
             clear_project_id: false,
+            rug_size: None,
         })
         .await
         .unwrap();
@@ -4782,13 +4778,12 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
     );
 
     // P1 #10: SubagentSteerViaLead preserves relay_child_id through claim_next_queued_operation.
-    // Drain the earlier queued op on seat-claude-lead first so our steer op is next.
-    let _ = daemon.store().claim_next_queued_operation().await.unwrap();
     let steer_op = daemon
         .store()
         .admit_operation(
             &Principal::Desktop,
             &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r2-steer-1".into(),
                 target: DispatchTarget::SubagentSteerViaLead {
                     parent_seat_id: "seat-gpt-lead".into(),
@@ -4799,6 +4794,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -4899,9 +4895,8 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
 
 /// Round 3 Sol regression suite covering ALL 5 R2 P1 blockers + bundled P2/P3 invariants (#113):
 /// 1. Live dispatch worker persists `UsageReported` + `ContextMetricsUpdated`, emits `LedgerUpdated`,
-///    enforces daily spend cap, and routes `CommandCatalogDiscovered` through the reserved-namespace filter.
-/// 2. Codex cumulative watermark frames route on control (`true`), never double-count (`10 -> 20 = 20`),
-///    and 513 max-token rows saturate cleanly without SQLite `i64` SUM overflow.
+///    reports daily spend in the project summary, and routes `CommandCatalogDiscovered` through the reserved-namespace filter.
+/// 2. Codex cumulative watermark frames route on control (`true`) and count `10 -> 20` as 20.
 /// 3. Companion project admin auth rejects bare `["companion:write"]` (403) and allows `project:*` (200).
 /// 4. MCP resolver skips non-native invalid sibling `acr.exe` to select a valid native binary; loaders
 ///    reject missing executables; Codex `ThreadResumeParams` carries `developerInstructions` & `config`.
@@ -4911,7 +4906,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
 ///    `RestoreOrphanedProject` anchor stealing + undo; corrupt non-integer `rot` returns `CoreError::Storage`.
 #[tokio::test]
 async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
-    use acr_core::domain::{ProjectPod, UpdateProjectRequest};
+    use acr_core::domain::ProjectPod;
     use acr_core::sqlite::world::detect_git_branch_safe;
     use acr_daemon::events::DaemonEvent;
     use acr_drivers::fake::FaultProfile;
@@ -4926,7 +4921,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
     cfg.companion.allowed_origin = Some(origin.to_string());
     let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
 
-    // ── 1. P1 #1 + P3: Live dispatch worker persists usage/context, emits LedgerUpdated, enforces spend cap,
+    // ── 1. P1 #1 + P3: Live dispatch worker persists usage/context, emits LedgerUpdated, reports spend,
     //       and routes CommandCatalogDiscovered through reserved-namespace guard! ──
     daemon
         .runtime()
@@ -4943,6 +4938,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
         .admit_operation(
             &Principal::Desktop,
             OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r3-live-usage-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-claude-lead".into(),
@@ -4952,6 +4948,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -5006,52 +5003,15 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
         "spoofed acr:* command from live CommandCatalogDiscovered MUST be stripped"
     );
 
-    // Spend cap ($4.00) must immediately block subsequent admission after live turn reported $5.00!
-    daemon
-        .update_project(
-            &Principal::Desktop,
-            UpdateProjectRequest {
-                project_id: "proj-starter-guild".into(),
-                max_spend_usd_per_day: Some(Some(4.0)),
-                ..Default::default()
-            },
-        )
-        .await
+    let snapshot = daemon.campus_snapshot().await.unwrap();
+    let workspace = snapshot
+        .project_workspaces
+        .iter()
+        .find(|workspace| workspace.project_id == "proj-starter-guild")
         .unwrap();
-    let spend_blocked = daemon
-        .admit_operation(
-            &Principal::Desktop,
-            OperationAdmissionRequest {
-                client_request_id: "r3-live-spend-blocked".into(),
-                target: DispatchTarget::Seat {
-                    seat_id: "seat-claude-lead".into(),
-                },
-                input: PromptInputEnvelope::LiteralPrompt {
-                    text: "should be blocked by daily spend cap".into(),
-                    attributed_context: vec![],
-                },
-                expected_turn_id: None,
-            },
-        )
-        .await
-        .expect_err("live persisted $5.00 spend MUST block admission under $4.00 daily cap");
-    assert_eq!(
-        spend_blocked.to_wire_rejection().code,
-        RejectionCode::BudgetExhausted
-    );
-    daemon
-        .update_project(
-            &Principal::Desktop,
-            UpdateProjectRequest {
-                project_id: "proj-starter-guild".into(),
-                max_spend_usd_per_day: Some(None),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    assert_eq!(workspace.spend_today_usd, 5.0);
 
-    // ── 2. P2: Codex cumulative watermark frames (is_control = true, 10 -> 20 = 20) & i64 SUM overflow safety ──
+    // ── 2. P2: Codex cumulative watermark frames (is_control = true, 10 -> 20 = 20) ──
     {
         let mut codex_state = acr_drivers::codex::wire::CodexNormalizerState::default();
         let fence = acr_core::runtime::SessionFence {
@@ -5101,60 +5061,15 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
             }
         }
         // Seat-claude-lead had 2000 delta tokens; seat-gpt-lead cumulative watermarks 10 -> 20 MUST add only 20 (total 2020, NOT 2030)!
-        let snap = daemon
+        let tokens: i64 = daemon
             .store()
-            .evaluate_pod_budget(PodBudgetConfig {
-                project_id: "proj-starter-guild".into(),
-                max_turns_per_hour: None,
-                max_tokens_per_hour: Some(500_000),
-                max_spend_usd_per_day: None,
-            })
+            .list_usage_samples(20)
             .await
-            .unwrap();
-        assert_eq!(
-            snap.tokens_last_hour, 2020,
-            "cumulative watermarks 10 -> 20 MUST count as 20 (total 2020), never 30"
-        );
-
-        // Overflow safety: 513 samples at MAX_SAFE_JS_INT (9007199254740991) must NOT fail with SQLite integer overflow!
-        let max_safe = acr_core::ids::MAX_SAFE_JS_INT;
-        let now = Utc::now();
-        for i in 0..513 {
-            daemon
-                .store()
-                .record_usage_sample(&UsageSample {
-                    id: format!("u-ovf-{i}"),
-                    seat_id: "seat-gemini-lead".into(),
-                    harness: HarnessKind::Acp,
-                    model_slug: "gemini-2.5-pro".into(),
-                    harness_turn_id: format!("t-ovf-{i}"),
-                    child_id: None,
-                    child_key: String::new(),
-                    source_frame_id: format!("f-ovf-{i}"),
-                    accounting_mode: UsageAccountingMode::Delta,
-                    input_tokens: max_safe,
-                    output_tokens: max_safe,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    estimated_cost_usd: None,
-                    is_cumulative: false,
-                    observed_at: now,
-                })
-                .await
-                .unwrap();
-        }
-        let ovf_snap = daemon
-            .store()
-            .evaluate_pod_budget(PodBudgetConfig {
-                project_id: "proj-starter-guild".into(),
-                max_turns_per_hour: None,
-                max_tokens_per_hour: Some(max_safe),
-                max_spend_usd_per_day: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(ovf_snap.tokens_last_hour, i64::MAX);
-        assert!(ovf_snap.paused_by_budget);
+            .unwrap()
+            .iter()
+            .map(|sample| sample.input_tokens + sample.output_tokens)
+            .sum();
+        assert_eq!(tokens, 2020);
     }
 
     // ── 3. P1 #2: Companion bare `["companion:write"]` REJECTED (403), `project:*` ALLOWED (200) ──
@@ -5391,10 +5306,15 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
             daemon
                 .store()
                 .create_project(&ProjectPod {
+                    project_settings: Default::default(),
+                    agent_wakes: true,
+                    agent_turns_per_minute: Some(10),
                     id: pid.into(),
                     name: name.into(),
                     repo_path: None,
                     repo_trust_hash: None,
+                    trusted: false,
+                    default_approval_mode: None,
                     accent_color: "#22C55E".into(),
                     shape_glyph: "■".into(),
                     collaboration_mode: CollaborationMode::HybridIsolated,
@@ -5404,9 +5324,6 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                     policy_revision: 1,
                     orphaned_at: None,
                     created_at: Utc::now(),
-                    max_turns_per_hour: None,
-                    max_tokens_per_hour: None,
-                    max_spend_usd_per_day: None,
                 })
                 .await
                 .unwrap();
@@ -5556,7 +5473,6 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
 /// 4. `UnassignDeskProject` rejects non-anchor objects (`browser_bay`) without wedging the undo stack.
 #[tokio::test]
 async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
-    use acr_core::domain::UpdateProjectRequest;
     use acr_core::runtime::SessionFence;
     use acr_core::sqlite::world::detect_git_branch_safe;
     use acr_drivers::codex::wire::{
@@ -5565,7 +5481,7 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
     use acr_drivers::manifest::DriverManifest;
     use acr_drivers::protocol::{
         DriverEvent, DriverRequest, DriverResult, EventOrigin, FencedDriverEvent,
-        ProcessTreeTerminationProof, SessionReleaseReceipt, TurnOutcome, VerifiedLaunchPlan,
+        ProcessTreeTerminationProof, TurnOutcome, VerifiedLaunchPlan,
     };
     use acr_drivers::{DriverEventChannels, DriverSession};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5717,15 +5633,6 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
             }
             Ok(())
         }
-        async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-            Ok(SessionReleaseReceipt {
-                connection_id: self.fence.connection_id.clone(),
-                fence: Some(self.fence.clone()),
-                harness_session_id: Some("thr-durable-r4".into()),
-                same_session_resumable: true,
-                released_at: Utc::now(),
-            })
-        }
         async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
             Ok(ProcessTreeTerminationProof {
                 connection_id: self.fence.connection_id.clone(),
@@ -5810,6 +5717,7 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
         .admit_operation(
             &Principal::Desktop,
             OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r4-codex-turn-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-gpt-lead".into(),
@@ -5819,6 +5727,7 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -5862,6 +5771,7 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
         .admit_operation(
             &Principal::Desktop,
             OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r4-codex-turn-2".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-gpt-lead".into(),
@@ -5871,6 +5781,7 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -5925,55 +5836,17 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
         "resumed thread totals 120 -> replay 120 -> 150 MUST total 150, never 270"
     );
 
-    // Hourly budget check with cap 190_031 allows admission; cap 190_030 blocks with BudgetExhausted!
-    let budget_snap = daemon
+    let hour_start = Utc::now() - chrono::Duration::hours(1);
+    let tokens_in_hour: i64 = daemon
         .store()
-        .evaluate_pod_budget(PodBudgetConfig {
-            project_id: "proj-starter-guild".into(),
-            max_turns_per_hour: None,
-            max_tokens_per_hour: Some(190_031),
-            max_spend_usd_per_day: None,
-        })
+        .list_usage_samples(20)
         .await
-        .unwrap();
-    assert_eq!(
-        budget_snap.tokens_last_hour, 190_030,
-        "1h window must charge ONLY 30 in-window lead tokens (plus 190_000 child), excluding 2h-old 120"
-    );
-    assert!(!budget_snap.paused_by_budget);
-
-    daemon
-        .update_project(
-            &Principal::Desktop,
-            UpdateProjectRequest {
-                project_id: "proj-starter-guild".into(),
-                max_tokens_per_hour: Some(Some(190_030)),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let cap_blocked = daemon
-        .admit_operation(
-            &Principal::Desktop,
-            OperationAdmissionRequest {
-                client_request_id: "r4-codex-blocked".into(),
-                target: DispatchTarget::Seat {
-                    seat_id: "seat-gpt-lead".into(),
-                },
-                input: PromptInputEnvelope::LiteralPrompt {
-                    text: "blocked".into(),
-                    attributed_context: vec![],
-                },
-                expected_turn_id: None,
-            },
-        )
-        .await
-        .expect_err("190_030 in-window tokens MUST hit max_tokens_per_hour=190_030");
-    assert_eq!(
-        cap_blocked.to_wire_rejection().code,
-        RejectionCode::BudgetExhausted
-    );
+        .unwrap()
+        .iter()
+        .filter(|sample| sample.observed_at >= hour_start)
+        .map(|sample| sample.input_tokens + sample.output_tokens)
+        .sum();
+    assert_eq!(tokens_in_hour, 190_030);
 
     // Verify lead context fill uses `last.totalTokens` (30) and was NOT overwritten by child (190_000)!
     let ctxs = daemon.store().list_session_contexts().await.unwrap();
@@ -6225,6 +6098,7 @@ async fn sol_review_polish_r5_watermark_codex_prebind_pe_and_git_tests() {
             seat_id: "seat-gpt-lead".into(),
             harness: HarnessKind::Codex,
             model_slug: "gpt-5".into(),
+            actual_model: None,
             harness_turn_id: "t-mix-1".into(),
             child_id: None,
             child_key: String::new(),
@@ -6235,6 +6109,7 @@ async fn sol_review_polish_r5_watermark_codex_prebind_pe_and_git_tests() {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             estimated_cost_usd: None,
+            cost_source: acr_core::ledgers::UsageCostSource::None,
             is_cumulative: true,
             observed_at: now,
         };
@@ -6404,13 +6279,6 @@ async fn sol_review_polish_r5_watermark_codex_prebind_pe_and_git_tests() {
                             .write_all(format!("{}\n", resp).as_bytes())
                             .await
                             .unwrap();
-                    }
-                    "account/rateLimits/read" => {
-                        let resp = json!({ "id": id, "result": {} });
-                        srv_write
-                            .write_all(format!("{}\n", resp).as_bytes())
-                            .await
-                            .unwrap();
                         let _ = done_rx.await;
                         break;
                     }
@@ -6427,15 +6295,16 @@ async fn sol_review_polish_r5_watermark_codex_prebind_pe_and_git_tests() {
             conn_gen: 1,
             canonical_cwd: dir.to_string_lossy().to_string(),
             model_slug: "gpt-5".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             resume_binding: Some(ResumeBinding {
+                claude_fork: None,
                 harness_session_id: "thr-r5-root".into(),
                 canonical_cwd: dir.to_string_lossy().to_string(),
-                trust_settings_hash: String::new(),
+                trust_profile: acr_core::domain::TrustProfile::Untrusted,
             }),
             mcp_config_path: Some(mcp_cfg.to_string_lossy().to_string()),
             world_skill_dir: Some(skill_dir.to_string_lossy().to_string()),
@@ -6722,8 +6591,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
     use acr_drivers::codex::CodexDriver;
     use acr_drivers::manifest::DriverManifest;
     use acr_drivers::protocol::{
-        DriverEvent, DriverRequest, DriverResult, ProcessTreeTerminationProof,
-        SessionReleaseReceipt, VerifiedLaunchPlan,
+        DriverEvent, DriverRequest, DriverResult, ProcessTreeTerminationProof, VerifiedLaunchPlan,
     };
     use acr_drivers::{DriverEventChannels, DriverSession};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -6734,7 +6602,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
     std::fs::create_dir_all(&repo_dir).unwrap();
 
     // ── 1. R7 P1 #1 + P1 #3: 508-event pre-bind startup burst live through `DaemonHandle` / `runtime_manager`
-    //       AND `account/rateLimits/read` normalized strictly AFTER staged pre-bind frames! ──
+    //       AND the next live quota notification follows staged pre-bind frames! ──
     {
         struct CodexBurstDuplexDriver {
             inner: FakeDriver,
@@ -6792,11 +6660,16 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                                     .await;
                                 let _ = server_stdout.flush().await;
                             }
+                            "skills/list" => {
+                                let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                                let _ = server_stdout
+                                    .write_all(format!("{reply}\n").as_bytes())
+                                    .await;
+                                let _ = server_stdout.flush().await;
+                            }
                             "thread/start" | "thread/resume" => {
                                 // Emit 128 pre-bind quota frames (> 508 control events > 128-slot `control_tx`):
-                                // frame 0 sets `shared_bucket_r7` to 100% (exhausted), BEFORE `account/rateLimits/read`
-                                // later reports it recovered at 42%, proving `account/rateLimits/read` normalizes
-                                // strictly AFTER staged pre-bind frames (R7 P1 #3)!
+                                // A live provider notification recovers this bucket after the staged frames.
                                 let pre_exhaust = serde_json::json!({
                                     "method": "account/rateLimits/updated",
                                     "params": {
@@ -6845,10 +6718,10 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                                     .await;
                                 let _ = server_stdout.flush().await;
                             }
-                            "account/rateLimits/read" => {
-                                let resp = serde_json::json!({
-                                    "id": id,
-                                    "result": {
+                            "turn/start" => {
+                                let recovered = serde_json::json!({
+                                    "method": "account/rateLimits/updated",
+                                    "params": {
                                         "rateLimitsByLimitId": {
                                             "shared_bucket_r7": {
                                                 "limitId": "shared_bucket_r7",
@@ -6858,11 +6731,9 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                                     }
                                 });
                                 let _ = server_stdout
-                                    .write_all(format!("{resp}\n").as_bytes())
+                                    .write_all(format!("{recovered}\n").as_bytes())
                                     .await;
                                 let _ = server_stdout.flush().await;
-                            }
-                            "turn/start" => {
                                 let resp = serde_json::json!({
                                     "id": id,
                                     "result": { "turn": { "id": "turn-r7-1" } }
@@ -6935,9 +6806,6 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                     ) -> DriverResult<()> {
                         self.0.send_fenced(expected_fence, request).await
                     }
-                    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-                        self.0.release_for_pty().await
-                    }
                     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
                         let mut proof = self.0.kill_process_tree().await?;
                         proof.process_tree_id = Some("duplex-test-tree-r7".into());
@@ -6972,6 +6840,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r7-live-burst-turn-1".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -6981,6 +6850,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -6988,7 +6858,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
 
         let mut last_op = None;
         let mut completed = false;
-        for _ in 0..80 {
+        for _ in 0..600 {
             if let Ok(op) = daemon.store().get_operation(&ack.operation_id).await {
                 if op.state == OperationState::Completed {
                     completed = true;
@@ -7010,7 +6880,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
         );
 
         // Verify ALL 508+ pre-bind quota records were actually observed & persisted AND
-        // `shared_bucket_r7` reflects the `account/rateLimits/read` value (`0.42`), NOT the
+        // `shared_bucket_r7` reflects the live quota notification (`0.42`) after the
         // earlier pre-bind `1.0` value (R7 P1 #3, R8 P2)!
         let quotas = daemon.store().list_account_quotas().await.unwrap();
         assert!(
@@ -7024,7 +6894,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
             .expect("shared_bucket_r7 quota bucket must be persisted");
         assert!(
             (shared_bucket.utilization.unwrap_or(-1.0) - 0.42).abs() < 1e-6,
-            "account/rateLimits/read (0.42) MUST normalize strictly after staged pre-bind frames (1.0), got {:?}",
+            "live quota notification (0.42) MUST normalize strictly after staged pre-bind frames (1.0), got {:?}",
             shared_bucket.utilization
         );
 
@@ -7067,6 +6937,13 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                         let _ = server_stdout.flush().await;
                     }
                     "initialized" => {}
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
                     "thread/start" => {
                         let _ = server_stdout
                             .write_all(
@@ -7075,15 +6952,6 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                                     serde_json::json!({"id": id, "result": {"thread": {"id": "thr-ovf"}}})
                                 )
                                 .as_bytes(),
-                            )
-                            .await;
-                        let _ = server_stdout.flush().await;
-                    }
-                    "account/rateLimits/read" => {
-                        let _ = server_stdout
-                            .write_all(
-                                format!("{}\n", serde_json::json!({"id": id, "result": {}}))
-                                    .as_bytes(),
                             )
                             .await;
                         let _ = server_stdout.flush().await;
@@ -7129,11 +6997,11 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43200,
@@ -7222,6 +7090,13 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                         let _ = server_stdout.flush().await;
                     }
                     "initialized" => {}
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
                     "thread/start" => {
                         let _ = server_stdout
                             .write_all(
@@ -7233,7 +7108,7 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
                             )
                             .await;
                         let _ = server_stdout.flush().await;
-                        // Drop stdout immediately BEFORE answering `account/rateLimits/read`!
+                        // Drop stdout before the initial thread reply!
                         break;
                     }
                     _ => {}
@@ -7249,11 +7124,11 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43220,
@@ -7356,8 +7231,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
     use acr_drivers::codex::CodexDriver;
     use acr_drivers::manifest::DriverManifest;
     use acr_drivers::protocol::{
-        DriverError, DriverEvent, DriverResult, ProcessTreeTerminationProof, SessionReleaseReceipt,
-        VerifiedLaunchPlan,
+        DriverError, DriverEvent, DriverResult, ProcessTreeTerminationProof, VerifiedLaunchPlan,
     };
     use acr_drivers::{DriverEventChannels, DriverSession};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -7429,6 +7303,13 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                                         )
                                         .as_bytes(),
                                     )
+                                    .await;
+                                let _ = server_stdout.flush().await;
+                            }
+                            "skills/list" => {
+                                let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                                let _ = server_stdout
+                                    .write_all(format!("{reply}\n").as_bytes())
                                     .await;
                                 let _ = server_stdout.flush().await;
                             }
@@ -7574,9 +7455,6 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                     ) -> DriverResult<()> {
                         self.0.send_fenced(expected_fence, request).await
                     }
-                    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-                        self.0.release_for_pty().await
-                    }
                     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
                         let mut proof = self.0.kill_process_tree().await?;
                         proof.process_tree_id = Some("duplex-test-tree-r8".into());
@@ -7610,6 +7488,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r8-corr-turn".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -7620,6 +7499,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -7687,6 +7567,13 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                         let _ = server_stdout.flush().await;
                     }
                     "initialized" => {}
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
                     "thread/start" => {
                         let pre = serde_json::json!({
                             "method": "account/rateLimits/updated",
@@ -7701,15 +7588,9 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                         });
                         let resp =
                             serde_json::json!({"id": id, "result": {"thread": {"id": "thr-ord"}}});
-                        let _ = server_stdout
-                            .write_all(format!("{pre}\n{resp}\n").as_bytes())
-                            .await;
-                        let _ = server_stdout.flush().await;
-                    }
-                    "account/rateLimits/read" => {
-                        let resp = serde_json::json!({
-                            "id": id,
-                            "result": {
+                        let live = serde_json::json!({
+                            "method": "account/rateLimits/updated",
+                            "params": {
                                 "rateLimitsByLimitId": {
                                     "ordered_b": {
                                         "limitId": "ordered_b",
@@ -7719,7 +7600,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                             }
                         });
                         let _ = server_stdout
-                            .write_all(format!("{resp}\n").as_bytes())
+                            .write_all(format!("{pre}\n{resp}\n{live}\n").as_bytes())
                             .await;
                         let _ = server_stdout.flush().await;
                         let _ = done_rx.await;
@@ -7737,11 +7618,11 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43240,
@@ -7767,7 +7648,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
         assert_eq!(observed_utils.len(), 2);
         assert!(
             (observed_utils[0] - 1.0).abs() < 1e-6 && (observed_utils[1] - 0.42).abs() < 1e-6,
-            "staged pre-bind 1.0 MUST be emitted strictly BEFORE account/rateLimits/read 0.42, got {observed_utils:?}"
+            "staged pre-bind 1.0 MUST be emitted strictly BEFORE the next quota notification at 0.42, got {observed_utils:?}"
         );
         let _ = done_tx.send(());
         let _ = session.kill_process_tree().await;
@@ -7798,6 +7679,13 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                         let _ = server_stdout.flush().await;
                     }
                     "initialized" => {}
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
                     "thread/start" => {
                         for i in 0..129usize {
                             let n = serde_json::json!({
@@ -7836,11 +7724,11 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43250,
@@ -7902,6 +7790,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                 };
                 Err(DriverError::PostSpawnFailed {
                     reason: "simulated post-spawn bind failure".into(),
+                    rejection_code: None,
                     termination_proof: proof,
                 })
             }
@@ -7927,6 +7816,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r8-post-spawn-unverified".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -7936,6 +7826,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -7992,6 +7883,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r8-post-spawn-verified".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -8001,6 +7893,7 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -8091,7 +7984,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
     use acr_drivers::process::classify_post_spawn_win_cleanup;
     use acr_drivers::protocol::{
         DriverError, DriverEvent, DriverRequest, DriverResult, ProcessTreeTerminationProof,
-        SessionReleaseReceipt, VerifiedLaunchPlan,
+        VerifiedLaunchPlan,
     };
     use acr_drivers::{DriverEventChannels, DriverSession};
     use std::pin::Pin;
@@ -8131,9 +8024,6 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             request: DriverRequest,
         ) -> DriverResult<()> {
             self.0.send_fenced(expected_fence, request).await
-        }
-        async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-            self.0.release_for_pty().await
         }
         async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
             let mut proof = self.0.kill_process_tree().await?;
@@ -8202,6 +8092,13 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                                         )
                                         .as_bytes(),
                                     )
+                                    .await;
+                                let _ = server_stdout.flush().await;
+                            }
+                            "skills/list" => {
+                                let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                                let _ = server_stdout
+                                    .write_all(format!("{reply}\n").as_bytes())
                                     .await;
                                 let _ = server_stdout.flush().await;
                             }
@@ -8326,6 +8223,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r9-wrong-scope-same-tid".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -8335,6 +8233,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -8366,6 +8265,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r9-codex-review".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -8381,6 +8281,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                         },
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -8445,6 +8346,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                 let perm_mode = match req.approval_mode {
                     ApprovalMode::Manual => "default",
                     ApprovalMode::AutoWorkspace => "acceptEdits",
+                    ApprovalMode::Smart => "auto",
                     ApprovalMode::FullControl => "bypassPermissions",
                 };
                 tokio::spawn(async move {
@@ -8546,6 +8448,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r9-fast-claude-turn".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-claude-lead".into(),
@@ -8555,6 +8458,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -8606,6 +8510,13 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                         let _ = server_stdout.flush().await;
                     }
                     "initialized" => {}
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
                     "thread/start" => {
                         let big_chunk = "B".repeat(1_500_000);
                         for i in 0..3usize {
@@ -8651,11 +8562,11 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43260,
@@ -8716,6 +8627,13 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                         let _ = server_stdout.flush().await;
                     }
                     "initialized" => {}
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
                     "thread/start" => {
                         // 120 pre-bind frames x 2 buckets = 240 AccountQuotaUpdated events (> 128-slot control_tx)
                         for i in 0..120usize {
@@ -8732,13 +8650,6 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
                         }
                         let resp =
                             serde_json::json!({"id": id, "result": {"thread": {"id": "thr-so"}}});
-                        let _ = server_stdout
-                            .write_all(format!("{resp}\n").as_bytes())
-                            .await;
-                        let _ = server_stdout.flush().await;
-                    }
-                    "account/rateLimits/read" => {
-                        let resp = serde_json::json!({"id": id, "result": {}});
                         let _ = server_stdout
                             .write_all(format!("{resp}\n").as_bytes())
                             .await;
@@ -8775,11 +8686,11 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43270,
@@ -8940,12 +8851,12 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             daemon_epoch: 1,
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
-            model_slug: "gemini-3.1-pro".into(),
+            model_slug: String::new(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43280,
@@ -9015,6 +8926,7 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             DriverError::PostSpawnFailed {
                 reason,
                 termination_proof: None,
+                ..
             } => {
                 assert!(reason.contains("WaitForSingleObject timed out"));
             }
@@ -9033,7 +8945,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
     use acr_drivers::codex::CodexDriver;
     use acr_drivers::protocol::{
         DriverError, DriverEvent, DriverRequest, EventOrigin, FencedDriverEvent,
-        ProcessTreeTerminationProof, SessionReleaseReceipt, TurnOutcome,
+        ProcessTreeTerminationProof, TurnOutcome,
     };
     use acr_drivers::transport::estimate_fenced_event_bytes;
     use acr_drivers::{DriverEventChannels, DriverManifest, DriverSession, VerifiedLaunchPlan};
@@ -9132,9 +9044,6 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                 proof.process_tree_id = Some(format!("duplex-reap-{}", proof.connection_id));
             }
             Ok(proof)
-        }
-        async fn release_for_pty(&self) -> Result<SessionReleaseReceipt, DriverError> {
-            self.0.release_for_pty().await
         }
     }
 
@@ -9237,11 +9146,11 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "claude-sonnet-4-6".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43310,
@@ -9259,7 +9168,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             )
             .await
             .unwrap();
-        // Wait briefly for the async `get_usage` probe to flush before arming the flush barrier!
+        // Let initialization traffic clear before arming the flush barrier.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         armed.store(true, Ordering::Release);
 
@@ -9320,6 +9229,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                     "initialize" => {
                         serde_json::json!({"id": id, "result": {"userAgent": "codex-rev/0.167.0"}})
                     }
+                    "skills/list" => serde_json::json!({"id": id, "result": {"data": []}}),
                     "thread/start" => {
                         serde_json::json!({"id": id, "result": {"thread": {"id": "thr-rev-r10"}}})
                     }
@@ -9345,11 +9255,11 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43320,
@@ -9422,6 +9332,13 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                                         )
                                         .as_bytes(),
                                     )
+                                    .await;
+                                let _ = server_stdout.flush().await;
+                            }
+                            "skills/list" => {
+                                let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                                let _ = server_stdout
+                                    .write_all(format!("{reply}\n").as_bytes())
                                     .await;
                                 let _ = server_stdout.flush().await;
                             }
@@ -9550,6 +9467,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r10-codex-compact".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -9565,6 +9483,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                         },
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
@@ -9640,6 +9559,13 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                                     .await;
                                 let _ = server_stdout.flush().await;
                             }
+                            "skills/list" => {
+                                let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                                let _ = server_stdout
+                                    .write_all(format!("{reply}\n").as_bytes())
+                                    .await;
+                                let _ = server_stdout.flush().await;
+                            }
                             "thread/start" => {
                                 // 120 pre-bind frames x 2 buckets = 240 startup quota buckets (> 128-slot control_tx)
                                 for i in 0..120usize {
@@ -9661,30 +9587,6 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                                         format!(
                                             "{}\n",
                                             serde_json::json!({"id": id, "result": {"thread": {"id": "thr-drain-r10"}}})
-                                        )
-                                        .as_bytes(),
-                                    )
-                                    .await;
-                                let _ = server_stdout.flush().await;
-                            }
-                            "skills/extraRoots/set" => {
-                                let _ = server_stdout
-                                    .write_all(
-                                        format!(
-                                            "{}\n",
-                                            serde_json::json!({"id": id, "result": {}})
-                                        )
-                                        .as_bytes(),
-                                    )
-                                    .await;
-                                let _ = server_stdout.flush().await;
-                            }
-                            "account/rateLimits/read" => {
-                                let _ = server_stdout
-                                    .write_all(
-                                        format!(
-                                            "{}\n",
-                                            serde_json::json!({"id": id, "result": {}})
                                         )
                                         .as_bytes(),
                                     )
@@ -9713,6 +9615,18 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                                 let _ = server_stdout.flush().await;
                                 break;
                             }
+                            "skills/extraRoots/set" => {
+                                let _ = server_stdout
+                                    .write_all(
+                                        format!(
+                                            "{}\n",
+                                            serde_json::json!({"id": id, "result": {}})
+                                        )
+                                        .as_bytes(),
+                                    )
+                                    .await;
+                                let _ = server_stdout.flush().await;
+                            }
                             _ => {}
                         }
                     }
@@ -9732,6 +9646,9 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
         }
 
         let daemon = seeded_test_daemon().await;
+        daemon
+            .runtime()
+            .set_startup_drain_limit(std::time::Duration::from_secs(30));
         sqlx::query("UPDATE projects SET repo_path = ? WHERE id = 'proj-starter-guild'")
             .bind(repo_dir.to_string_lossy().as_ref())
             .execute(daemon.store().pool())
@@ -9750,6 +9667,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r10-daemon-startup-drain".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -9759,12 +9677,13 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
             .unwrap();
         let mut settled = None;
-        for _ in 0..100 {
+        for _ in 0..1000 {
             if let Ok(op) = daemon.store().get_operation(&ack.operation_id).await {
                 if op.state.is_terminal() || op.state == OperationState::Indeterminate {
                     settled = Some(op);
@@ -9812,6 +9731,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
                     "initialize" => {
                         serde_json::json!({"id": id, "result": {"userAgent": "codex-fence/0.167.0"}})
                     }
+                    "skills/list" => serde_json::json!({"id": id, "result": {"data": []}}),
                     "thread/start" => {
                         serde_json::json!({"id": id, "result": {"thread": {"id": "thr-fence-r10"}}})
                     }
@@ -9839,11 +9759,11 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43330,
@@ -9942,12 +9862,12 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             daemon_epoch: 1,
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
-            model_slug: "gemini-3.1-pro".into(),
+            model_slug: String::new(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43340,
@@ -10017,6 +9937,7 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             event: DriverEvent::AssistantDelta {
                 turn_id: "t1".into(),
                 child_id: None,
+                item_id: None,
                 text_delta: big_payload,
             },
         };
@@ -10039,7 +9960,7 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
     use acr_drivers::claude::{ClaudeCodeDriver, CLAUDE_PINNED_VERSION};
     use acr_drivers::codex::CodexDriver;
     use acr_drivers::protocol::{
-        DriverError, DriverEvent, DriverRequest, ProcessTreeTerminationProof, SessionReleaseReceipt,
+        DriverError, DriverEvent, DriverRequest, ProcessTreeTerminationProof,
     };
     use acr_drivers::{DriverEventChannels, DriverManifest, DriverSession, VerifiedLaunchPlan};
     use std::future::Future;
@@ -10133,9 +10054,6 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             }
             Ok(proof)
         }
-        async fn release_for_pty(&self) -> Result<SessionReleaseReceipt, DriverError> {
-            self.0.release_for_pty().await
-        }
     }
 
     // ── 1. R11 P1 #4: Codex `/review` rejects generic `result.id`, AND `/compact` ignores a stale
@@ -10162,6 +10080,13 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                                 )
                                 .as_bytes(),
                             )
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
                             .await;
                         let _ = server_stdout.flush().await;
                     }
@@ -10261,11 +10186,11 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43410,
@@ -10395,10 +10320,10 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                             .and_then(|r| r.get("subtype"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        if subtype == "get_usage" {
-                            // Intentionally WITHHOLD `get_usage` response forever!
-                            continue;
-                        }
+                        assert_ne!(
+                            subtype, "get_usage",
+                            "bootstrap must not read provider usage"
+                        );
                         let body = match subtype {
                             "initialize" => serde_json::json!({
                                 "session_id": "claude-sid-r11",
@@ -10478,11 +10403,11 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "claude-sonnet-4-6".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43420,
@@ -10613,7 +10538,33 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                             .and_then(|r| r.get("subtype"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        if subtype == "get_usage" {
+                        let body = match subtype {
+                            "initialize" => serde_json::json!({
+                                "session_id": "claude-sid-r11-sc",
+                                "claude_code_version": CLAUDE_PINNED_VERSION,
+                                "cwd": cwd_sc,
+                                "permissionMode": "default",
+                                "plugins": [],
+                                "commands": []
+                            }),
+                            "mcp_status" => serde_json::json!({
+                                "mcpServers": [{ "name": "acr_world", "status": "connected" }]
+                            }),
+                            _ => serde_json::json!({}),
+                        };
+                        let resp = serde_json::json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success",
+                                "request_id": req_id,
+                                "response": body
+                            }
+                        });
+                        let _ = server_stdout
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                        if subtype == "mcp_status" {
                             if let Some(rx) = fill_rx.take() {
                                 let _ = rx.await;
                             }
@@ -10643,34 +10594,7 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                                 .write_all(format!("{filled_sentinel}\n").as_bytes())
                                 .await;
                             let _ = server_stdout.flush().await;
-                            continue;
                         }
-                        let body = match subtype {
-                            "initialize" => serde_json::json!({
-                                "session_id": "claude-sid-r11-sc",
-                                "claude_code_version": CLAUDE_PINNED_VERSION,
-                                "cwd": cwd_sc,
-                                "permissionMode": "default",
-                                "plugins": [],
-                                "commands": []
-                            }),
-                            "mcp_status" => serde_json::json!({
-                                "mcpServers": [{ "name": "acr_world", "status": "connected" }]
-                            }),
-                            _ => serde_json::json!({}),
-                        };
-                        let resp = serde_json::json!({
-                            "type": "control_response",
-                            "response": {
-                                "subtype": "success",
-                                "request_id": req_id,
-                                "response": body
-                            }
-                        });
-                        let _ = server_stdout
-                            .write_all(format!("{resp}\n").as_bytes())
-                            .await;
-                        let _ = server_stdout.flush().await;
                     }
                     Some("user") => {
                         // Stage `TurnTerminal` behind `TurnAcknowledged`, then emit a post-result
@@ -10708,11 +10632,11 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "claude-sonnet-4-6".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43425,
@@ -10912,12 +10836,12 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             daemon_epoch: 1,
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
-            model_slug: "gemini-3.1-pro".into(),
+            model_slug: String::new(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43430,
@@ -11034,6 +10958,13 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                                     .await;
                                 let _ = server_stdout.flush().await;
                             }
+                            "skills/list" => {
+                                let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                                let _ = server_stdout
+                                    .write_all(format!("{reply}\n").as_bytes())
+                                    .await;
+                                let _ = server_stdout.flush().await;
+                            }
                             "thread/start" => {
                                 // 80 frames x 2 = 160 startup quota buckets (> 128-slot control_tx)
                                 for i in 0..80usize {
@@ -11078,6 +11009,9 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
         }
 
         let daemon = seeded_test_daemon().await;
+        daemon
+            .runtime()
+            .set_startup_drain_limit(std::time::Duration::from_secs(30));
         sqlx::query("UPDATE projects SET repo_path = ? WHERE id = 'proj-starter-guild'")
             .bind(repo_dir.to_string_lossy().as_ref())
             .execute(daemon.store().pool())
@@ -11096,6 +11030,7 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r11-fault-arm-drain".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -11105,12 +11040,13 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
             .unwrap();
         let mut settled = None;
-        for _ in 0..100 {
+        for _ in 0..1000 {
             if let Ok(op) = daemon.store().get_operation(&ack.operation_id).await {
                 if op.state.is_terminal() || op.state == OperationState::Indeterminate {
                     settled = Some(op);
@@ -11217,12 +11153,12 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             daemon_epoch: 1,
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
-            model_slug: "gemini-3.1-pro".into(),
+            model_slug: String::new(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43440,
@@ -11265,7 +11201,7 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
     use acr_drivers::codex::CodexDriver;
     use acr_drivers::protocol::{
         DriverError, DriverEvent, DriverRequest, EventOrigin, FencedDriverEvent,
-        ProcessTreeTerminationProof, SessionReleaseReceipt,
+        ProcessTreeTerminationProof,
     };
     use acr_drivers::{DriverEventChannels, DriverManifest, DriverSession, VerifiedLaunchPlan};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -11305,6 +11241,13 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
                                 )
                                 .as_bytes(),
                             )
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
                             .await;
                         let _ = server_stdout.flush().await;
                     }
@@ -11428,11 +11371,11 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43510,
@@ -11606,6 +11549,13 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
                             .await;
                         let _ = server_stdout.flush().await;
                     }
+                    "skills/list" => {
+                        let reply = serde_json::json!({"id": id, "result": {"data": []}});
+                        let _ = server_stdout
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        let _ = server_stdout.flush().await;
+                    }
                     "thread/start" => {
                         let resp = serde_json::json!({"id": id, "result": {"thread": {"id": "thr-root-chb"}}});
                         let child_spawn = serde_json::json!({
@@ -11657,11 +11607,11 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
             conn_gen: 1,
             canonical_cwd: repo_dir.to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::UserTrusted,
-            approved_trust_settings_hash: None,
             mcp_config_path: None,
             world_skill_dir: None,
             port_base: 43520,
@@ -11814,9 +11764,6 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
                     verified_at: Utc::now(),
                 })
             }
-            async fn release_for_pty(&self) -> Result<SessionReleaseReceipt, DriverError> {
-                Err(DriverError::Unsupported("not used".into()))
-            }
         }
         struct IncompleteStartupFaultDriver {
             inner: FakeDriver,
@@ -11898,16 +11845,23 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
                         _startup_done_tx: startup_done_tx,
                     }),
                     DriverEventChannels {
+                        launch_details: None,
+                        world_tools_available: false,
                         control: control_rx,
                         deltas: delta_rx,
+                        snapshots: tokio::sync::mpsc::channel(1).1,
                         fault: fault_rx,
                         startup_done: startup_done_rx,
+                        delta_loss: std::sync::Arc::default(),
                     },
                 ))
             }
         }
 
         let daemon = seeded_test_daemon().await;
+        daemon
+            .runtime()
+            .set_startup_drain_limit(std::time::Duration::from_secs(30));
         sqlx::query("UPDATE projects SET repo_path = ? WHERE id = 'proj-starter-guild'")
             .bind(repo_dir.to_string_lossy().as_ref())
             .execute(daemon.store().pool())
@@ -11926,6 +11880,7 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
             .admit_operation(
                 &Principal::Desktop,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "r12-oob-incomplete-startup".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-gpt-lead".into(),
@@ -11935,12 +11890,13 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await
             .unwrap();
         let mut settled = None;
-        for _ in 0..100 {
+        for _ in 0..1000 {
             if let Ok(op) = daemon.store().get_operation(&ack.operation_id).await {
                 if op.state.is_terminal() || op.state == OperationState::Indeterminate {
                     settled = Some(op);
@@ -12154,7 +12110,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
 
     // Upgrade v4 -> v5 via `SqliteStore::open`!
     let store = SqliteStore::open(&db_path, false).await.unwrap();
-    // Set project hourly token budget to 125 (120 fits, 130 trips, 240 would prematurely trip!).
+    // Keep a legacy hourly cap in the row through both replay and admission.
     sqlx::query("UPDATE projects SET max_tokens_per_hour = 125 WHERE id = 'proj-v4'")
         .execute(store.pool())
         .await
@@ -12176,6 +12132,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
             seat_id: "seat-v4-codex".into(),
             harness: HarnessKind::Codex,
             model_slug: "gpt-5.4".into(),
+            actual_model: None,
             harness_turn_id: "turn-resumed-1".into(),
             child_id: None,
             child_key: String::new(),
@@ -12186,41 +12143,45 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             estimated_cost_usd: Some(0.12),
+            cost_source: acr_core::ledgers::UsageCostSource::Reported,
             is_cumulative: true,
             observed_at: Utc::now(),
         })
         .await
         .unwrap();
 
-    // Budget cap is 125; total MUST still be 120 (NOT 240), so admission MUST succeed!
+    // A legacy project cap does not affect admission before or after a usage increase.
     let adm_120 = store
         .admit_operation(
             &Principal::Desktop,
             &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r16-v4-budget-check-120".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-v4-codex".into(),
                 },
                 input: PromptInputEnvelope::LiteralPrompt {
-                    text: "still within 125 budget after unchanged 120 replay".into(),
+                    text: "admit after unchanged usage replay".into(),
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await;
     assert!(
         adm_120.is_ok(),
-        "unchanged 120-token replay MUST NOT double-count to 240 and trip 125 budget: {adm_120:?}"
+        "admission after unchanged usage replay: {adm_120:?}"
     );
 
-    // 1B. Advance 120 -> 130 (85 + 45) -> MUST add exactly 10 (total = 130 > 125 budget)!
+    // 1B. Advance 120 -> 130 (85 + 45) -> MUST add exactly 10 (total = 130)!
     store
         .record_usage_sample(&UsageSample {
             id: "v5-advance-130".into(),
             seat_id: "seat-v4-codex".into(),
             harness: HarnessKind::Codex,
             model_slug: "gpt-5.4".into(),
+            actual_model: None,
             harness_turn_id: "turn-resumed-2".into(),
             child_id: None,
             child_key: String::new(),
@@ -12231,6 +12192,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             estimated_cost_usd: Some(0.13),
+            cost_source: acr_core::ledgers::UsageCostSource::Reported,
             is_cumulative: true,
             observed_at: Utc::now(),
         })
@@ -12250,26 +12212,28 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
     assert_eq!(delta_rows[0].input_tokens, 5);
     assert_eq!(delta_rows[0].output_tokens, 5);
 
-    // Budget cap is 125; total is now 120 + 10 = 130 -> admission MUST now be rejected!
+    // The stored cap is below observed usage and admission still succeeds.
     let adm_130 = store
         .admit_operation(
             &Principal::Desktop,
             &OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "r16-v4-budget-check-130".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-v4-codex".into(),
                 },
                 input: PromptInputEnvelope::LiteralPrompt {
-                    text: "should exceed 125 budget at 130 tokens".into(),
+                    text: "admit after usage increases".into(),
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await;
     assert!(
-        adm_130.is_err(),
-        "total 130 tokens (120 legacy + 10 delta) MUST trip 125 token budget"
+        adm_130.is_ok(),
+        "admission must ignore the legacy 125-token cap"
     );
 
     // 1C. R17 P1 cross-epoch v4 -> v5 verification: closed epoch-1 (120) + pre-session (400) +
@@ -12308,6 +12272,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
             seat_id: "seat-v4-ce".into(),
             harness: HarnessKind::Codex,
             model_slug: "gpt-5.4".into(),
+            actual_model: None,
             harness_turn_id: "turn-ce-resumed".into(),
             child_id: None,
             child_key: String::new(),
@@ -12318,6 +12283,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             estimated_cost_usd: Some(0.13),
+            cost_source: acr_core::ledgers::UsageCostSource::Reported,
             is_cumulative: true,
             observed_at: Utc::now(),
         })
@@ -12431,6 +12397,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
                 seat_id: "seat-gpt-lead".into(),
                 harness: HarnessKind::Codex,
                 model_slug: "gpt-5.4".into(),
+                actual_model: None,
                 harness_turn_id: "turn-new-1".into(),
                 child_id: None,
                 child_key: String::new(),
@@ -12441,6 +12408,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 estimated_cost_usd: Some(0.12),
+                cost_source: acr_core::ledgers::UsageCostSource::Reported,
                 is_cumulative: true,
                 observed_at: Utc::now(),
             })
@@ -12465,6 +12433,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
                 seat_id: "seat-gpt-lead".into(),
                 harness: HarnessKind::Codex,
                 model_slug: "gpt-5.4".into(),
+                actual_model: None,
                 harness_turn_id: "turn-new-2".into(),
                 child_id: None,
                 child_key: String::new(),
@@ -12475,6 +12444,7 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 estimated_cost_usd: Some(0.13),
+                cost_source: acr_core::ledgers::UsageCostSource::Reported,
                 is_cumulative: true,
                 observed_at: Utc::now(),
             })
@@ -12496,15 +12466,10 @@ async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Companion contract sync (P1 #4 + P2 #9):
-/// - `GET /api/v1/snapshot` returns authoritative `allowMultipleSeatsPerFamily`,
-///   `maxTurnsPerHour`, `maxTokensPerHour`, `maxSpendUsdPerDay`, and scope-filtered `rugBounds`
-///   for authorized projects, omits out-of-scope projects/carpets, and omits `repoPath`.
-/// - `POST /api/v1/projects/:projectId` echoes updated & explicitly cleared (`null`) caps,
-///   `allowMultipleSeatsPerFamily`, and `rugBounds` in 100% agreement with `GET /api/v1/snapshot`,
-///   while still omitting `repoPath`.
+/// Companion project metadata and rug bounds stay scoped and omit host paths.
+/// Legacy cap keys are accepted on update and omitted from the response.
 #[tokio::test]
-async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
+async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
     use acr_core::domain::{ProjectPod, ProjectRugBounds, UpdateProjectRequest};
     use acr_core::store::CompanionProjectSummary;
 
@@ -12533,31 +12498,32 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
     )
     .unwrap();
 
-    // Configure starter project with local host repoPath, multi-seat, and all 3 budget caps.
+    // Configure starter project with local host repoPath and multi-seat.
     daemon
         .update_project(
             &Principal::Desktop,
             UpdateProjectRequest {
                 project_id: "proj-starter-guild".into(),
                 repo_path: Some(Some(starter_repo.to_string_lossy().to_string())),
-                allow_multiple_seats_per_family: Some(true),
-                max_turns_per_hour: Some(Some(25)),
-                max_tokens_per_hour: Some(Some(150_000)),
-                max_spend_usd_per_day: Some(Some(12.75)),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
 
-    // Create an out-of-scope project with its own repoPath, caps, and quarter-turn rotated carpet (rot=1).
+    // Create an out-of-scope project with its own repoPath and quarter-turn rotated carpet (rot=1).
     daemon
         .store()
         .create_project(&ProjectPod {
+            project_settings: Default::default(),
+            agent_wakes: true,
+            agent_turns_per_minute: Some(10),
             id: "proj-secret-scope".into(),
             name: "Secret Out-Of-Scope Pod".into(),
             repo_path: Some(secret_repo.to_string_lossy().to_string()),
             repo_trust_hash: Some("secret-trust-hash".into()),
+            trusted: false,
+            default_approval_mode: None,
             accent_color: "#DC2626".into(),
             shape_glyph: "■".into(),
             collaboration_mode: CollaborationMode::NativeTeam,
@@ -12567,9 +12533,6 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
             policy_revision: 1,
             orphaned_at: None,
             created_at: Utc::now(),
-            max_turns_per_hour: Some(99),
-            max_tokens_per_hour: Some(999_000),
-            max_spend_usd_per_day: Some(88.5),
         })
         .await
         .unwrap();
@@ -12596,10 +12559,15 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
     daemon
         .store()
         .create_project(&ProjectPod {
+            project_settings: Default::default(),
+            agent_wakes: true,
+            agent_turns_per_minute: Some(10),
             id: "proj-no-carpet".into(),
             name: "No Carpet Pod".into(),
             repo_path: None,
             repo_trust_hash: None,
+            trusted: false,
+            default_approval_mode: None,
             accent_color: "#0EA5E9".into(),
             shape_glyph: "▲".into(),
             collaboration_mode: CollaborationMode::GuildSwarm,
@@ -12609,9 +12577,6 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
             policy_revision: 1,
             orphaned_at: None,
             created_at: Utc::now(),
-            max_turns_per_hour: None,
-            max_tokens_per_hour: None,
-            max_spend_usd_per_day: None,
         })
         .await
         .unwrap();
@@ -12715,9 +12680,9 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
     let p0 = projects[0].as_object().unwrap();
     assert_eq!(p0.get("id"), Some(&json!("proj-starter-guild")));
     assert_eq!(p0.get("allowMultipleSeatsPerFamily"), Some(&json!(true)));
-    assert_eq!(p0.get("maxTurnsPerHour"), Some(&json!(25)));
-    assert_eq!(p0.get("maxTokensPerHour"), Some(&json!(150_000)));
-    assert_eq!(p0.get("maxSpendUsdPerDay"), Some(&json!(12.75)));
+    assert!(!p0.contains_key("maxTurnsPerHour"));
+    assert!(!p0.contains_key("maxTokensPerHour"));
+    assert!(!p0.contains_key("maxSpendUsdPerDay"));
     assert_eq!(
         p0.get("rugBounds"),
         Some(&json!({"gx": 2, "gz": 2, "w": 4, "h": 4}))
@@ -12782,14 +12747,14 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
     let nc_projects = nocarpet_json["projects"].as_array().unwrap();
     assert_eq!(nc_projects.len(), 1);
     let nc0 = nc_projects[0].as_object().unwrap();
-    assert_eq!(nc0.get("allowMultipleSeatsPerFamily"), Some(&json!(false)));
-    assert_eq!(nc0.get("maxTurnsPerHour"), Some(&Value::Null));
-    assert_eq!(nc0.get("maxTokensPerHour"), Some(&Value::Null));
-    assert_eq!(nc0.get("maxSpendUsdPerDay"), Some(&Value::Null));
+    assert_eq!(nc0.get("allowMultipleSeatsPerFamily"), Some(&json!(true)));
+    assert!(!nc0.contains_key("maxTurnsPerHour"));
+    assert!(!nc0.contains_key("maxTokensPerHour"));
+    assert!(!nc0.contains_key("maxSpendUsdPerDay"));
     assert_eq!(nc0.get("rugBounds"), Some(&Value::Null));
     assert!(!nc0.contains_key("repoPath"));
 
-    // 4. POST /api/v1/projects/proj-starter-guild updates caps & multi-seat and echoes all fields + rugBounds.
+    // 4. POST /api/v1/projects/proj-starter-guild accepts and ignores legacy seat and budget fields.
     let post_update = router
         .clone()
         .oneshot(
@@ -12818,11 +12783,12 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
     let pu_obj = post_update_json.as_object().unwrap();
     assert_eq!(
         pu_obj.get("allowMultipleSeatsPerFamily"),
-        Some(&json!(false))
+        Some(&json!(true))
     );
-    assert_eq!(pu_obj.get("maxTurnsPerHour"), Some(&json!(42)));
-    assert_eq!(pu_obj.get("maxTokensPerHour"), Some(&json!(300_000)));
-    assert_eq!(pu_obj.get("maxSpendUsdPerDay"), Some(&json!(22.5)));
+    assert_eq!(pu_obj.get("policyRevision"), p0.get("policyRevision"));
+    assert!(!pu_obj.contains_key("maxTurnsPerHour"));
+    assert!(!pu_obj.contains_key("maxTokensPerHour"));
+    assert!(!pu_obj.contains_key("maxSpendUsdPerDay"));
     assert_eq!(
         pu_obj.get("rugBounds"),
         Some(&json!({"gx": 2, "gz": 2, "w": 4, "h": 4}))
@@ -12830,7 +12796,7 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
     assert!(!pu_obj.contains_key("repoPath"));
     assert!(!pu_obj.contains_key("repoTrustHash"));
 
-    // 5. POST /api/v1/projects/proj-starter-guild explicitly clears caps (`null`) and re-enables multi-seat.
+    // 5. POST /api/v1/projects/proj-starter-guild also accepts legacy null caps.
     let post_clear = router
         .clone()
         .oneshot(
@@ -12861,9 +12827,9 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
         pc_obj.get("allowMultipleSeatsPerFamily"),
         Some(&json!(true))
     );
-    assert_eq!(pc_obj.get("maxTurnsPerHour"), Some(&Value::Null));
-    assert_eq!(pc_obj.get("maxTokensPerHour"), Some(&Value::Null));
-    assert_eq!(pc_obj.get("maxSpendUsdPerDay"), Some(&Value::Null));
+    assert!(!pc_obj.contains_key("maxTurnsPerHour"));
+    assert!(!pc_obj.contains_key("maxTokensPerHour"));
+    assert!(!pc_obj.contains_key("maxSpendUsdPerDay"));
     assert_eq!(
         pc_obj.get("rugBounds"),
         Some(&json!({"gx": 2, "gz": 2, "w": 4, "h": 4}))
@@ -13024,9 +12990,9 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
         .unwrap();
     let desktop_pod_json = serde_json::to_value(&desktop_pod).unwrap();
     let dp_obj = desktop_pod_json.as_object().unwrap();
-    assert_eq!(dp_obj.get("maxTurnsPerHour"), Some(&Value::Null));
-    assert_eq!(dp_obj.get("maxTokensPerHour"), Some(&Value::Null));
-    assert_eq!(dp_obj.get("maxSpendUsdPerDay"), Some(&Value::Null));
+    assert!(!dp_obj.contains_key("maxTurnsPerHour"));
+    assert!(!dp_obj.contains_key("maxTokensPerHour"));
+    assert!(!dp_obj.contains_key("maxSpendUsdPerDay"));
 
     // 10. R3 P1 #3: Under `AllowAll` + `requireStepUpForHighRisk: true`, remote high-risk Allow
     //     MUST fail closed with 403 Forbidden BEFORE consuming the challenge token, while remote
@@ -13142,6 +13108,7 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
                 .header("x-acr-csrf", &sess_starter.csrf_token)
                 .body(Body::from(
                     serde_json::to_string(&ApprovalDecisionRequest {
+                        note: None,
                         approval_id: high_app.approval_id.clone(),
                         seat_id: high_app.seat_id.clone(),
                         connection_id: high_app.connection_id.clone(),
@@ -13199,6 +13166,7 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
                 .header("x-acr-csrf", &sess_starter.csrf_token)
                 .body(Body::from(
                     serde_json::to_string(&ApprovalDecisionRequest {
+                        note: None,
                         approval_id: med_app.approval_id.clone(),
                         seat_id: med_app.seat_id.clone(),
                         connection_id: med_app.connection_id.clone(),
@@ -13234,6 +13202,7 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
                 .header("x-acr-csrf", &sess_starter.csrf_token)
                 .body(Body::from(
                     serde_json::to_string(&ApprovalDecisionRequest {
+                        note: None,
                         approval_id: high_deny_app.approval_id.clone(),
                         seat_id: high_deny_app.seat_id.clone(),
                         connection_id: high_deny_app.connection_id.clone(),
@@ -13273,6 +13242,7 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
                 .header("x-acr-csrf", &sess_starter.csrf_token)
                 .body(Body::from(
                     serde_json::to_string(&ApprovalDecisionRequest {
+                        note: None,
                         approval_id: high_app.approval_id.clone(),
                         seat_id: high_app.seat_id.clone(),
                         connection_id: high_app.connection_id.clone(),
@@ -13314,6 +13284,7 @@ async fn companion_project_summary_caps_multi_seat_and_scoped_rug_bounds() {
         .decide_approval(
             &Principal::Desktop,
             ApprovalDecisionRequest {
+                note: None,
                 approval_id: high_app.approval_id.clone(),
                 seat_id: high_app.seat_id.clone(),
                 connection_id: high_app.connection_id.clone(),
@@ -14139,6 +14110,7 @@ async fn build_batch_single_undo_restores_tiles_objects_and_first_orphan_timesta
                     rot: 2,
                     project_id: None,
                     clear_project_id: true,
+                    rug_size: None,
                 },
                 BuildEditRequest::RestoreOrphanedProject {
                     project_id: project.id.clone(),
@@ -15071,18 +15043,14 @@ async fn activity_ring_is_durable_ordered_bounded_and_redacted() {
     let db = dir.join("guild.sqlite");
     let latest = {
         let store = SqliteStore::open(&db, false).await.unwrap();
-        for n in 0..=ACTIVITY_LOG_MAX_ENTRIES {
-            store
-                .append_activity(
-                    ActivityKind::WhiteboardUpdated,
-                    Some("project-ring".into()),
-                    None,
-                    n.to_string(),
-                    None,
-                )
-                .await
-                .unwrap();
-        }
+        let at = Utc::now();
+        sqlx::query(
+            "WITH RECURSIVE items(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM items WHERE n < ?)
+             INSERT INTO activity_log (id, kind, created_at, created_at_ms, project_id, title)
+             SELECT 'ring-' || n, 'whiteboard_updated', ?, ?, 'project-ring', CAST(n AS TEXT) FROM items",
+        )
+        .bind(ACTIVITY_LOG_MAX_ENTRIES).bind(at.to_rfc3339()).bind(at.timestamp_millis())
+        .execute(store.pool()).await.unwrap();
         let latest = store
             .append_activity(
                 ActivityKind::WhiteboardUpdated,
@@ -15330,6 +15298,73 @@ async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_sco
         decode(get("?limit=1&offset=1", &project_cookie).await.unwrap())
             .await
             .is_empty()
+    );
+
+    let read_history = |uri: &str, cookie: &str| {
+        router.clone().oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let paged = read_history(
+        "/api/v1/activity/page?seatId=seat-gpt-lead&kinds=turn_started&text=First&limit=1",
+        &seat_cookie,
+    )
+    .await
+    .unwrap();
+    assert_eq!(paged.status(), StatusCode::OK);
+    assert_eq!(
+        paged.headers()["x-acr-daemon-epoch"],
+        daemon.daemon_epoch().to_string()
+    );
+    assert_eq!(paged.headers()[header::CACHE_CONTROL], "no-store");
+    let page: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(paged.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page["items"][0]["title"], "First turn");
+    assert!(page["nextCursor"].is_null());
+
+    let range = "from=2000-01-01T00:00:00Z&to=2099-01-01T00:00:00Z";
+    let usage =
+        format!("/api/v1/usage/query?{range}&bucket=day&utcOffsetMinutes=0&groupBy=seat,harness");
+    assert_eq!(
+        read_history(&usage, "invalid").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        read_history(&usage, &seat_cookie).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        read_history(&format!("{usage}&seatId=seat-claude-lead"), &seat_cookie)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let quota =
+        format!("/api/v1/quota/history?{range}&provider=openai&accountId=local&bucket=five_hour");
+    assert_eq!(
+        read_history(&quota, &seat_cookie).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let unscoped = "activity-unscoped".to_owned();
+    store
+        .enroll_device(&unscoped, "Unscoped", &["companion:read".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_history(&quota, &scoped_cookie(&unscoped))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
     );
 
     let (dev_router, token) =
@@ -15887,6 +15922,7 @@ async fn build_batch_undo_restores_seat_object_id_and_whiteboard_object_id_monot
                     rot: 0,
                     project_id: Some(project_id.clone()),
                     clear_project_id: false,
+                    rug_size: None,
                 },
                 BuildEditRequest::RemoveObject {
                     object_id: "obj-whiteboard-unbound".into(),
@@ -15971,6 +16007,7 @@ async fn build_batch_undo_restores_seat_object_id_and_whiteboard_object_id_monot
             rot: 1,
             project_id: Some(project_id.clone()),
             clear_project_id: false,
+            rug_size: None,
         })
         .await
         .unwrap();
@@ -16299,6 +16336,7 @@ async fn build_mode_enforces_layout_bounds_and_export_parity() {
             rot: 0,
             project_id: None,
             clear_project_id: false,
+            rug_size: None,
         })
         .await
         .unwrap_err();
@@ -16324,8 +16362,7 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
     use acr_drivers::claude::{ClaudeCodeDriver, CLAUDE_PINNED_VERSION};
     use acr_drivers::manifest::{DriverManifest, SchemaCompatibility};
     use acr_drivers::protocol::{
-        DriverLaunchRequest, DriverResult, ProcessTreeTerminationProof, SessionReleaseReceipt,
-        VerifiedLaunchPlan,
+        DriverLaunchRequest, DriverResult, ProcessTreeTerminationProof, VerifiedLaunchPlan,
     };
     use acr_drivers::{AgentDriver, DriverEventChannels, DriverSession};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16345,9 +16382,6 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
             req: acr_drivers::protocol::DriverRequest,
         ) -> DriverResult<()> {
             self.0.send_fenced(expected_fence, req).await
-        }
-        async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-            self.0.release_for_pty().await
         }
         async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
             let mut proof = self.0.kill_process_tree().await?;
@@ -16386,6 +16420,7 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
             let perm_mode = match req.approval_mode {
                 ApprovalMode::Manual => "default",
                 ApprovalMode::AutoWorkspace => "acceptEdits",
+                ApprovalMode::Smart => "auto",
                 ApprovalMode::FullControl => "bypassPermissions",
             };
             tokio::spawn(async move {
@@ -16506,6 +16541,7 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
         .admit_operation(
             &Principal::Desktop,
             OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "subagent-opaque-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-claude-lead".into(),
@@ -16515,6 +16551,7 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -16769,6 +16806,7 @@ async fn activity_records_turn_lifecycle_and_deduplicates_approval_decisions() {
         .admit_operation(
             &Principal::Desktop,
             OperationAdmissionRequest {
+                attachment_ids: Vec::new(),
                 client_request_id: "activity-turn-1".into(),
                 target: DispatchTarget::Seat {
                     seat_id: "seat-gpt-lead".into(),
@@ -16778,6 +16816,7 @@ async fn activity_records_turn_lifecycle_and_deduplicates_approval_decisions() {
                     attributed_context: vec![],
                 },
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         )
         .await
@@ -16847,6 +16886,7 @@ async fn activity_records_turn_lifecycle_and_deduplicates_approval_decisions() {
     );
     daemon.store().record_pending_approval(&app).await.unwrap();
     let req = acr_core::policy::ApprovalDecisionRequest {
+        note: None,
         approval_id: "app-act-dedup".into(),
         seat_id: "seat-claude-lead".into(),
         connection_id: "conn-act-app".into(),
@@ -17061,19 +17101,14 @@ async fn round6_p0_p1_p2_vfs_identity_head_range_weak_if_range_and_activity_rowi
     let future_dt = Utc::now() + chrono::Duration::days(10);
     let future_rfc = future_dt.to_rfc3339();
     let future_ms = future_dt.timestamp_millis();
-    for i in 0..acr_core::sqlite::activity::ACTIVITY_LOG_MAX_ENTRIES {
-        sqlx::query(
-            "INSERT INTO activity_log (id, kind, created_at, created_at_ms, project_id, seat_id, title, detail)
-             VALUES (?, 'whiteboard_updated', ?, ?, 'proj-starter-guild', NULL, ?, NULL)",
-        )
-        .bind(format!("future-skew-{i}"))
-        .bind(&future_rfc)
-        .bind(future_ms + i)
-        .bind(format!("Future skewed event {i}"))
-        .execute(store.pool())
-        .await
-        .unwrap();
-    }
+    sqlx::query(
+        "WITH RECURSIVE items(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM items WHERE n + 1 < ?)
+         INSERT INTO activity_log (id, kind, created_at, created_at_ms, project_id, title)
+         SELECT 'future-skew-' || n, 'whiteboard_updated', ?, ? + n, 'proj-starter-guild', 'Future skewed event ' || n
+         FROM items",
+    )
+    .bind(acr_core::sqlite::activity::ACTIVITY_LOG_MAX_ENTRIES).bind(&future_rfc).bind(future_ms)
+    .execute(store.pool()).await.unwrap();
     let fresh_entry = store
         .append_activity(
             ActivityKind::WhiteboardUpdated,

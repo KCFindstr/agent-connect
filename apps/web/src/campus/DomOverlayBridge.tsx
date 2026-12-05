@@ -12,6 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, 
 import { cx } from "../ui";
 import type { OverlayChannel, OverlayFrame } from "./OverlayChannel";
 import { OverlayApprovalSeal } from "./overlay/OverlayApprovalSeal";
+import { OverlayBellTag } from "./overlay/OverlayBellTag";
 import { OverlayEdgeArrow } from "./overlay/OverlayEdgeArrow";
 import { OverlayNameplate } from "./overlay/OverlayNameplate";
 import { OverlayProjectTag } from "./overlay/OverlayProjectTag";
@@ -49,6 +50,7 @@ export interface DomOverlayBridgeProps extends DomOverlayActions {
 /** Stacking: nameplates < badges < bubbles < hovered project dossier & seals < edge arrows. */
 const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
   project_tag: "z-40",
+  bell_tag: "z-10",
   nameplate: "z-10",
   subagent_badge: "z-20",
   bubble: "z-30",
@@ -80,6 +82,8 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
       return (
         <OverlayProjectTag item={item} onOpenProjectShowcase={actions.onOpenProjectShowcase} onHoverChange={actions.onHoverProjectTag} />
       );
+    case "bell_tag":
+      return <OverlayBellTag item={item} />;
   }
 }
 

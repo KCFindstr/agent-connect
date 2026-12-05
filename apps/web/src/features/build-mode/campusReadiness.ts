@@ -21,7 +21,6 @@ const EMPTY_LAYOUT_CONTEXT: DesktopCampusLayoutContext = {
 let desktopCampusStatus: RendererStatus = "booting";
 const listeners = new Set<() => void>();
 let layoutContextProvider: (() => DesktopCampusLayoutContext) | null = null;
-let effectiveFloorTileResolver: ((gx: number, gz: number) => string | null) | null = null;
 
 export function setDesktopCampusStatus(next: RendererStatus): void {
   if (next === desktopCampusStatus) return;
@@ -53,18 +52,6 @@ export function getDesktopCampusLayoutContext(): DesktopCampusLayoutContext {
     manualFloorPoints: live.manualFloorPoints.map((p) => ({ gx: p.gx, gz: p.gz })),
     furnitureManifest: live.furnitureManifest,
   };
-}
-
-/** Register the store's effective floor-tile resolver (snapshot + queued/in-flight brush writes). */
-export function registerEffectiveFloorTileResolver(
-  resolver: ((gx: number, gz: number) => string | null) | null,
-): void {
-  effectiveFloorTileResolver = resolver;
-}
-
-/** Authoritative pending/effective floor tileKind at `(gx, gz)`, or `null` if no pending write exists. */
-export function getEffectiveFloorTileOverride(gx: number, gz: number): string | null {
-  return effectiveFloorTileResolver ? effectiveFloorTileResolver(gx, gz) : null;
 }
 
 function subscribe(listener: () => void): () => void {

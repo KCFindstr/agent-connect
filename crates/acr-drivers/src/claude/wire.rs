@@ -15,8 +15,11 @@ use acr_core::domain::{
     ApprovalMode, ChildAddressHandle, HarnessKind, SubagentAction, SubagentInteractionTier,
     TrustProfile,
 };
+use acr_core::error::RejectionCode;
 use acr_core::ids::NativeRequestId;
-use acr_core::ledgers::{AccountQuotaRecord, QuotaConfidence, UsageAccountingMode, UsageSample};
+use acr_core::ledgers::{
+    AccountQuotaRecord, QuotaConfidence, UsageAccountingMode, UsageCostSource, UsageSample,
+};
 use acr_core::redaction::{redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{
     ApprovalChoice, ApprovalRiskClass, AuthState, InteractiveQuestion, InteractiveQuestionOption,
@@ -40,6 +43,7 @@ pub fn claude_permission_mode_flag(mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::Manual => "manual",
         ApprovalMode::AutoWorkspace => "acceptEdits",
+        ApprovalMode::Smart => "auto",
         ApprovalMode::FullControl => "bypassPermissions",
     }
 }
@@ -60,9 +64,22 @@ pub struct ClaudeControlRequestOut<R: Serialize> {
 pub enum ClaudeControlBodyOut {
     Initialize,
     GetUsage,
+    GetSettings,
     McpStatus,
-    SetPermissionMode { mode: String },
-    SetModel { model: String },
+    /// Adds servers to the running process. The only way to reach the app's own server under
+    /// `--safe-mode`, which drops everything given with `--mcp-config`.
+    McpSetServers {
+        servers: Value,
+    },
+    SetPermissionMode {
+        mode: String,
+    },
+    SetModel {
+        model: String,
+    },
+    RewindFiles {
+        user_message_id: String,
+    },
     Interrupt,
 }
 
@@ -105,6 +122,9 @@ pub enum ClaudeInboundFrame {
         request_id: String,
         request: ClaudeInboundControlBody,
     },
+    ControlCancelRequest {
+        request_id: String,
+    },
     System(ClaudeSystemEvent),
     CommandLifecycle {
         command_uuid: String,
@@ -125,12 +145,16 @@ pub enum ClaudeInboundFrame {
         session_id: Option<String>,
         uuid: Option<String>,
         api_error_params: Option<Value>,
+        error: Option<String>,
     },
     User {
         message: Value,
         parent_tool_use_id: Option<String>,
         session_id: Option<String>,
         uuid: Option<String>,
+        tool_use_result: Option<Value>,
+        #[serde(rename = "isReplay", alias = "is_replay")]
+        is_replay: Option<bool>,
     },
     Result(ClaudeResultEvent),
     RateLimitEvent {
@@ -252,7 +276,12 @@ pub struct ClaudeResultEvent {
     #[serde(default)]
     pub uuid: Option<String>,
     pub total_cost_usd: Option<f64>,
+    #[serde(rename = "modelUsage")]
+    pub model_usage: Option<Value>,
+    pub model_usage_since_last_result: Option<Value>,
     pub duration_api_ms: Option<u64>,
+    #[serde(default)]
+    pub permission_denials: Vec<Value>,
     pub usage: Option<Value>,
     pub result: Option<String>,
 }
@@ -260,7 +289,6 @@ pub struct ClaudeResultEvent {
 const MAX_TRUST_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PENDING_CLAUDE_REQUESTS: usize = 256;
 const MAX_SEEN_CLAUDE_REQUEST_IDS: usize = 1024;
-const CLAUDE_APPROVAL_TTL_SECS: i64 = 300;
 
 /// Verifies every intermediate path component from `workspace_root` to `rel` is non-symlink,
 /// verifies the leaf is a regular file (never a FIFO/socket/device), opens with `O_NOFOLLOW` on
@@ -395,15 +423,15 @@ fn read_non_symlink_bounded(workspace_root: &Path, rel: &str) -> DriverResult<Op
     Ok(Some(bytes))
 }
 
-/// Protected, hash-verified snapshot of workspace Claude configuration files (`P0.3`).
-/// Materialized into an owner-only private directory with read-only permissions right after
-/// verifying `approved_trust_settings_hash` so Claude NEVER re-opens mutable workspace files
-/// independently (closing workspace TOCTOU). Cleaned up automatically on `Drop`.
+/// Protected snapshot of workspace Claude configuration files (`P0.3`).
+/// The files passed by flag live in an owner-only private directory with read-only permissions.
+/// Native settings sources are controlled separately. Cleaned up automatically on drop.
 #[derive(Debug)]
 pub struct ClaudeVerifiedSnapshot {
     dir: std::path::PathBuf,
     pub settings_path: Option<std::path::PathBuf>,
     pub mcp_config_path: Option<std::path::PathBuf>,
+    pub(super) accepted_project_mcp_servers: HashSet<String>,
 }
 
 impl Drop for ClaudeVerifiedSnapshot {
@@ -627,27 +655,55 @@ fn ensure_verified_claude_snapshot_parent() -> DriverResult<std::path::PathBuf> 
 /// against `expected_hash`, and materializes protected read-only snapshot files (`P0.3`).
 pub fn prepare_verified_claude_trust_snapshot(
     workspace_root: &Path,
-    expected_hash: &str,
+    expected_hash: Option<&str>,
     base_mcp_config_path: Option<&Path>,
 ) -> DriverResult<ClaudeVerifiedSnapshot> {
-    let mut payload = Vec::new();
-    let mut captured: [Option<Vec<u8>>; 3] = [None, None, None];
-    let rels = [
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-        ".mcp.json",
-    ];
-    for (idx, rel) in rels.iter().enumerate() {
-        payload.extend_from_slice(rel.as_bytes());
-        payload.push(0);
-        if let Some(bytes) = read_non_symlink_bounded(workspace_root, rel)? {
-            payload.extend_from_slice(&bytes);
-            captured[idx] = Some(bytes);
+    prepare_claude_snapshot(
+        capture_project_settings(workspace_root)?,
+        expected_hash,
+        base_mcp_config_path,
+        false,
+    )
+}
+
+pub(super) fn prepare_accepted_claude_snapshot(
+    workspace_root: &Path,
+    accepted: &BTreeMap<String, String>,
+    base_mcp_config_path: Option<&Path>,
+) -> DriverResult<ClaudeVerifiedSnapshot> {
+    let reject = || DriverError::HarnessRejected(RejectionCode::CodexProjectConfigActive);
+    let captured = capture_project_settings(workspace_root).map_err(|_| reject())?;
+    for (name, bytes) in CLAUDE_TRUST_FILES.into_iter().zip(&captured) {
+        if accepted.get(name) != bytes.as_deref().map(sha256_hex).as_ref() {
+            return Err(reject());
         }
-        payload.push(0xff);
     }
-    let actual = sha256_hex(&payload);
-    if actual != expected_hash {
+    prepare_claude_snapshot(captured, None, base_mcp_config_path, true)
+}
+
+fn capture_project_settings(workspace_root: &Path) -> DriverResult<[Option<Vec<u8>>; 3]> {
+    let mut captured = [None, None, None];
+    for (slot, rel) in captured.iter_mut().zip(CLAUDE_TRUST_FILES) {
+        *slot = read_non_symlink_bounded(workspace_root, rel)?;
+    }
+    Ok(captured)
+}
+
+pub(super) fn prepare_isolated_claude_snapshot(
+    base_mcp_config_path: Option<&Path>,
+) -> DriverResult<ClaudeVerifiedSnapshot> {
+    prepare_claude_snapshot([None, None, None], None, base_mcp_config_path, false)
+}
+
+fn prepare_claude_snapshot(
+    captured: [Option<Vec<u8>>; 3],
+    expected_hash: Option<&str>,
+    base_mcp_config_path: Option<&Path>,
+    review_verified: bool,
+) -> DriverResult<ClaudeVerifiedSnapshot> {
+    if expected_hash.is_some_and(|expected| {
+        hash_workspace_claude_settings(captured.each_ref().map(Option::as_deref)) != expected
+    }) {
         return Err(DriverError::VerificationFailed(
             "workspace Claude hooks/MCP hash drifted before spawn".into(),
         ));
@@ -696,6 +752,7 @@ pub fn prepare_verified_claude_trust_snapshot(
         dir: snap_dir.clone(),
         settings_path: None,
         mcp_config_path: None,
+        accepted_project_mcp_servers: HashSet::new(),
     };
 
     // Merge verified `.claude/settings.json` + `.claude/settings.local.json` if present.
@@ -732,6 +789,10 @@ pub fn prepare_verified_claude_trust_snapshot(
             DriverError::VerificationFailed(format!("invalid JSON in `.mcp.json`: {err}"))
         })?;
         if let Some(servers) = val.get("mcpServers").and_then(Value::as_object) {
+            if review_verified {
+                snap.accepted_project_mcp_servers
+                    .extend(servers.keys().cloned());
+            }
             for (k, v) in servers {
                 merged_servers.insert(k.clone(), v.clone());
             }
@@ -772,27 +833,49 @@ pub fn prepare_verified_claude_trust_snapshot(
 ///
 /// **Hardened (`P0.3`):** Rejects symlinks on EVERY parent and leaf component, enforces bounded
 /// reads before allocating, and fails closed on any non-NotFound I/O error.
+const CLAUDE_TRUST_FILES: [&str; 3] = [
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".mcp.json",
+];
+
 pub fn compute_workspace_claude_trust_hash(workspace_root: &Path) -> DriverResult<String> {
+    let mut files = [None, None, None];
+    for (index, rel) in CLAUDE_TRUST_FILES.into_iter().enumerate() {
+        files[index] = read_non_symlink_bounded(workspace_root, rel)?;
+    }
+    Ok(hash_workspace_claude_settings(
+        files.each_ref().map(Option::as_deref),
+    ))
+}
+
+pub fn hash_workspace_claude_settings(files: [Option<&[u8]>; 3]) -> String {
     let mut payload = Vec::new();
-    for rel in [
-        ".claude/settings.json",
-        ".claude/settings.local.json",
-        ".mcp.json",
-    ] {
+    for (rel, bytes) in CLAUDE_TRUST_FILES.into_iter().zip(files) {
         payload.extend_from_slice(rel.as_bytes());
         payload.push(0);
-        if let Some(bytes) = read_non_symlink_bounded(workspace_root, rel)? {
-            payload.extend_from_slice(&bytes);
+        if let Some(bytes) = bytes {
+            payload.extend_from_slice(bytes);
         }
         payload.push(0xff);
     }
-    Ok(sha256_hex(&payload))
+    sha256_hex(&payload)
 }
 
 /// Validates that an Untrusted working directory is a real non-symlink directory with NO
-/// `.claude/`, `.claude.json`, or `.mcp.json` anywhere in itself or any ancestor directory (`P0.3`).
-/// Uses `symlink_metadata` so dangling symlinks and permission errors FAIL CLOSED.
+/// `.claude/`, `.claude.json`, or `.mcp.json` in itself or any ancestor except the home directory
+/// (`P0.3`). Uses `symlink_metadata` so dangling symlinks and permission errors FAIL CLOSED.
 pub fn verify_untrusted_cwd_isolated(cwd: &Path) -> DriverResult<()> {
+    verify_untrusted_cwd_isolated_for_home(cwd, crate::home::os_home_dir().as_deref())
+}
+
+// Why home itself is skipped: its `.claude` is the signed-in user's own configuration, written by
+// the CLI and not by a repository, and Untrusted launches load none of it (`--safe-mode`, empty
+// `--setting-sources`, `--strict-mcp-config`). Anyone who can write there already runs as the user.
+// Every other ancestor is still refused, below home and above it, in the given path and in the
+// resolved one, and the workspace may not be home itself. The account record names home, so a
+// repository cannot move it, and an unknown home skips nothing.
+pub fn verify_untrusted_cwd_isolated_for_home(cwd: &Path, home: Option<&Path>) -> DriverResult<()> {
     let cwd_meta = std::fs::symlink_metadata(cwd).map_err(|err| {
         DriverError::VerificationFailed(format!(
             "Untrusted Claude cwd `{}` is inaccessible: {err}",
@@ -814,7 +897,22 @@ pub fn verify_untrusted_cwd_isolated(cwd: &Path) -> DriverResult<()> {
             ));
         }
     }
-    for ancestor in cwd.ancestors() {
+    let canonical = std::fs::canonicalize(cwd).map_err(|err| {
+        DriverError::VerificationFailed(format!(
+            "Untrusted Claude cwd `{}` cannot be resolved: {err}",
+            cwd.display()
+        ))
+    })?;
+    let is_home = |path: &Path| home.is_some_and(|home| crate::home::same_directory(path, home));
+    if is_home(&canonical) {
+        return Err(DriverError::VerificationFailed(
+            "Untrusted Claude cwd must not be the home directory itself".into(),
+        ));
+    }
+    for ancestor in cwd.ancestors().chain(canonical.ancestors()) {
+        if is_home(ancestor) {
+            continue;
+        }
         for rel in [
             ".claude",
             ".claude/settings.json",
@@ -992,7 +1090,7 @@ pub fn verify_pre_dispatch_controls_oracle(
 
 /// Mandatory `system:init` Verification Oracle (§3.6, `P0.3`, Gate `G7`).
 ///
-/// Checks MCP servers, plugins (in BOTH Untrusted and UserTrusted — an empty `approved_plugins`
+/// Checks MCP servers, plugins (in BOTH Untrusted and UserTrusted, an empty `approved_plugins`
 /// set permits ZERO plugins!), cwd, and version on every `system:init`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_system_init_oracle(
@@ -1080,7 +1178,7 @@ pub fn redact_claude_value(val: &Value) -> Value {
     }
 }
 
-/// Live typed pending control request with expiry and lock-free revocation token (`P0.4`).
+/// Live typed pending control request with a lock-free revocation token (`P0.4`).
 #[derive(Debug, Clone)]
 pub struct PendingClaudeControlRequest {
     pub tool_name: String,
@@ -1091,8 +1189,7 @@ pub struct PendingClaudeControlRequest {
     pub question_multi_select: BTreeMap<String, bool>,
     /// Map of `question_id -> (offered_option_ids, allow_freeform)` (`P0.4`).
     pub question_options: BTreeMap<String, (Vec<String>, bool)>,
-    pub expires_at: DateTime<Utc>,
-    /// Lock-free atomic revocation flag flipped on turn terminal/interrupt/expiry (`P0.4`).
+    /// Lock-free atomic revocation flag flipped on turn terminal, interrupt or withdrawal (`P0.4`).
     pub revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub claimed: bool,
 }
@@ -1113,6 +1210,8 @@ pub struct ClaudeNormalizerState {
     pub observed_session_id: Option<String>,
     pub policy_revision: i64,
     pub model_slug: String,
+    pub actual_model: Option<String>,
+    pub last_total_cost: Option<(acr_core::ids::ConnGen, f64)>,
     /// Human prompt & steer UUIDs pre-registered BEFORE stdin write (`P1.8`).
     pub in_flight_human_uuids: HashMap<String, String>, // prompt_uuid -> client_request_id
     /// UUIDs for which `TurnAcknowledged` was already emitted so `queued` never duplicates (`P1.8`).
@@ -1123,6 +1222,11 @@ pub struct ClaudeNormalizerState {
     pub human_turn_started_on_wire: bool,
     pub active_autonomous_wake_id: Option<String>,
     pub settled_result_uuids: HashSet<String>,
+    pub host_permission_tool_ids: HashSet<String>,
+    pub pending_edits: HashMap<String, (String, Value)>,
+    pub command_entries: Vec<CommandEntry>,
+    pub command_catalog_reported: bool,
+    pub plan_turn_id: Option<String>,
     pub last_settled_turn: Option<(String, TurnOutcome)>,
     pub known_subagents: HashMap<String, String>, // tool_use_id -> task_id
     pub orphan_child_frames: HashMap<String, Vec<ClaudeInboundFrame>>,
@@ -1130,6 +1234,115 @@ pub struct ClaudeNormalizerState {
     pub pending_control_requests: HashMap<NativeRequestId, PendingClaudeControlRequest>,
     pub seen_control_request_ids: std::collections::VecDeque<NativeRequestId>,
     pub bucket_rate_limited: HashMap<String, bool>,
+    pub stream_item_ids: HashMap<Option<String>, String>,
+    pub lead_assistant_text_seen: bool,
+    pub chat_output_lost: bool,
+    /// Set once the CLI itself reported that `acr_world` runs the command this app gave it.
+    pub world_server_verified: bool,
+    /// Automatic replies for the reader to send. No approval is raised for them.
+    pub automatic_replies: Vec<ClaudeControlResponseOut>,
+}
+
+/// Checks the pinned CLI's effective settings and MCP provenance before dispatch.
+pub(super) fn isolated_project_config_verified(
+    settings: &Value,
+    mcp_status: &Value,
+    app_mcp_command: Option<&str>,
+) -> bool {
+    let Some(effective) = settings.get("effective").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(sources) = settings.get("sources").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut source_settings = Vec::with_capacity(sources.len());
+    for entry in sources {
+        if !matches!(
+            entry.get("source").and_then(Value::as_str),
+            Some("userSettings" | "policySettings" | "flagSettings")
+        ) {
+            return false;
+        }
+        let Some(settings) = entry.get("settings").and_then(Value::as_object) else {
+            return false;
+        };
+        if entry.get("source").and_then(Value::as_str) == Some("flagSettings")
+            && (settings.contains_key("hooks") || settings.contains_key("permissions"))
+        {
+            return false;
+        }
+        source_settings.push(settings);
+    }
+
+    for key in ["hooks", "permissions"] {
+        let Some(value) = effective.get(key) else {
+            continue;
+        };
+        let Some(fields) = value.as_object() else {
+            return false;
+        };
+        for (name, value) in fields {
+            let declared = || {
+                source_settings
+                    .iter()
+                    .filter_map(|source| source.get(key)?.as_object()?.get(name))
+            };
+            let covered = if let Some(items) = value.as_array() {
+                items.iter().all(|item| {
+                    declared()
+                        .any(|value| value.as_array().is_some_and(|items| items.contains(item)))
+                })
+            } else {
+                declared().any(|source| source == value)
+            };
+            if !covered {
+                return false;
+            }
+        }
+    }
+
+    let Some(servers) = mcp_status.get("mcpServers").and_then(Value::as_array) else {
+        return false;
+    };
+    servers.iter().all(|server| {
+        match (
+            server.get("name").and_then(Value::as_str),
+            server.get("scope").and_then(Value::as_str),
+            server.get("source").and_then(Value::as_str),
+        ) {
+            (Some("acr_world"), Some("dynamic"), Some("dynamic")) => {
+                app_mcp_command.is_some_and(|command| world_server_matches(mcp_status, command))
+            }
+            (Some(name), Some("user"), Some("user")) => name != "acr_world",
+            _ => false,
+        }
+    })
+}
+
+/// Returns whether the CLI reports `acr_world` with exactly the command this app gave it.
+pub fn world_server_matches(mcp_status: &Value, expected_command: &str) -> bool {
+    let Some(servers) = mcp_status.get("mcpServers").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut named = servers
+        .iter()
+        .filter(|server| server.get("name").and_then(Value::as_str) == Some("acr_world"));
+    let (Some(server), None) = (named.next(), named.next()) else {
+        return false;
+    };
+    server.get("scope").and_then(Value::as_str) != Some("project")
+        && server
+            .get("config")
+            .and_then(|config| config.get("command"))
+            .and_then(Value::as_str)
+            == Some(expected_command)
+}
+
+/// The room tool behind a Claude tool name, when it only shows something on screen.
+fn preapproved_world_tool(tool_name: &str) -> Option<&str> {
+    tool_name
+        .strip_prefix("mcp__acr_world__")
+        .filter(|tool| acr_core::ids::is_preapproved_world_tool(tool))
 }
 
 impl ClaudeNormalizerState {
@@ -1158,11 +1371,7 @@ impl ClaudeNormalizerState {
             .unwrap_or_else(|| "claude-turn".to_string())
     }
 
-    fn try_register_control_request(
-        &mut self,
-        native_id: NativeRequestId,
-        req: PendingClaudeControlRequest,
-    ) -> bool {
+    fn record_seen_control_request(&mut self, native_id: NativeRequestId) -> bool {
         if self.pending_control_requests.contains_key(&native_id)
             || self
                 .seen_control_request_ids
@@ -1171,12 +1380,22 @@ impl ClaudeNormalizerState {
         {
             return false;
         }
-        if self.pending_control_requests.len() >= MAX_PENDING_CLAUDE_REQUESTS {
-            return false;
-        }
-        self.seen_control_request_ids.push_back(native_id.clone());
+        self.seen_control_request_ids.push_back(native_id);
         while self.seen_control_request_ids.len() > MAX_SEEN_CLAUDE_REQUEST_IDS {
             self.seen_control_request_ids.pop_front();
+        }
+        true
+    }
+
+    fn try_register_control_request(
+        &mut self,
+        native_id: NativeRequestId,
+        req: PendingClaudeControlRequest,
+    ) -> bool {
+        if self.pending_control_requests.len() >= MAX_PENDING_CLAUDE_REQUESTS
+            || !self.record_seen_control_request(native_id.clone())
+        {
+            return false;
         }
         self.pending_control_requests.insert(native_id, req);
         true
@@ -1191,8 +1410,36 @@ pub fn normalize_claude_frame(
 ) -> DriverResult<Vec<(bool, FencedDriverEvent)>> {
     let now = Utc::now();
     let mut out = Vec::new();
+    let frame_session_id = match &frame {
+        ClaudeInboundFrame::Assistant { session_id, .. }
+        | ClaudeInboundFrame::StreamEvent { session_id, .. }
+        | ClaudeInboundFrame::User { session_id, .. } => session_id.as_deref(),
+        _ => None,
+    };
+    if matches!((state.observed_session_id.as_deref(), frame_session_id), (Some(expected), Some(observed)) if expected != observed)
+    {
+        return Ok(out);
+    }
 
     match frame {
+        ClaudeInboundFrame::ControlCancelRequest { request_id } => {
+            let native_request_id = NativeRequestId::Str { value: request_id };
+            if let Some(pending) = state.pending_control_requests.remove(&native_request_id) {
+                pending
+                    .revoked
+                    .store(true, std::sync::atomic::Ordering::Release);
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: state.current_origin(),
+                        emitted_at: now,
+                        event: DriverEvent::ApprovalResolvedExternally { native_request_id },
+                    },
+                ));
+            }
+        }
         ClaudeInboundFrame::ControlRequest {
             request_id,
             request,
@@ -1207,12 +1454,32 @@ pub fn normalize_claude_frame(
             let origin = state.current_origin();
             match request {
                 ClaudeInboundControlBody::CanUseTool {
+                    tool_name, input, ..
+                } if state.world_server_verified
+                    && input.is_object()
+                    && preapproved_world_tool(&tool_name).is_some() =>
+                {
+                    if !state.record_seen_control_request(native_id) {
+                        return Ok(out);
+                    }
+                    state.automatic_replies.push(ClaudeControlResponseOut {
+                        kind: "control_response",
+                        response: ClaudeControlResponseInnerOut::Success {
+                            request_id,
+                            response: json!({ "behavior": "allow", "updatedInput": input }),
+                        },
+                    });
+                }
+                ClaudeInboundControlBody::CanUseTool {
                     tool_name,
                     input,
                     blocked_path,
                     tool_use_id,
                     ..
                 } => {
+                    if let Some(id) = tool_use_id.as_ref().filter(|id| id.len() <= 256) {
+                        state.host_permission_tool_ids.insert(id.clone());
+                    }
                     let is_ask = tool_name == "AskUserQuestion";
                     if is_ask {
                         let questions = parse_ask_user_questions(&input);
@@ -1232,7 +1499,6 @@ pub fn normalize_claude_frame(
                                 )
                             })
                             .collect();
-                        let expires_at = now + chrono::Duration::seconds(CLAUDE_APPROVAL_TTL_SECS);
                         if !state.try_register_control_request(
                             native_id.clone(),
                             PendingClaudeControlRequest {
@@ -1243,7 +1509,6 @@ pub fn normalize_claude_frame(
                                 offered_choices: Vec::new(),
                                 question_multi_select: q_multi,
                                 question_options: q_opts,
-                                expires_at,
                                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                                     false,
                                 )),
@@ -1267,18 +1532,35 @@ pub fn normalize_claude_frame(
                                         turn_id: Some(state.current_turn_id()),
                                         title: "Claude asks a question".to_string(),
                                         questions,
-                                        deadline_at: Some(expires_at),
+                                        deadline_at: None,
                                     },
                                 },
                             },
                         ));
                     } else {
-                        let choices = standard_claude_choices();
+                        let plan = (tool_name == "ExitPlanMode"
+                            && state.plan_turn_id.is_some()
+                            && state.plan_turn_id == state.active_human_turn_uuid)
+                            .then(|| input["plan"].as_str().unwrap_or_default())
+                            .map(|text| {
+                                crate::edit_report::bounded(
+                                    &acr_core::redaction::redact_sensitive_text(text),
+                                    64 * 1024,
+                                )
+                            });
+                        let mut choices = standard_claude_choices();
+                        if plan.is_some() {
+                            choices.retain(|choice| {
+                                matches!(
+                                    choice.normalized_choice,
+                                    ApprovalChoice::AllowOnce | ApprovalChoice::RejectOnce
+                                )
+                            });
+                        }
                         let redacted_input = redact_claude_value(&input);
                         let canonical_payload = serde_json::to_string_pretty(&redacted_input)
                             .unwrap_or_else(|_| redacted_input.to_string());
                         let risk_class = classify_claude_tool_risk(&tool_name, &canonical_payload);
-                        let expires_at = now + chrono::Duration::seconds(CLAUDE_APPROVAL_TTL_SECS);
                         if !state.try_register_control_request(
                             native_id.clone(),
                             PendingClaudeControlRequest {
@@ -1289,7 +1571,6 @@ pub fn normalize_claude_frame(
                                 offered_choices: choices.clone(),
                                 question_multi_select: BTreeMap::new(),
                                 question_options: BTreeMap::new(),
-                                expires_at,
                                 revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                                     false,
                                 )),
@@ -1307,6 +1588,7 @@ pub fn normalize_claude_frame(
                                 emitted_at: now,
                                 event: DriverEvent::ApprovalRequested {
                                     payload: ApprovalRequestPayload {
+                                        plan,
                                         native_request_id: native_id,
                                         child_id: None,
                                         thread_id: fence.harness_session_id.clone(),
@@ -1317,7 +1599,7 @@ pub fn normalize_claude_frame(
                                         cwd: blocked_path,
                                         risk_class,
                                         offered_choices: choices,
-                                        expires_at: Some(expires_at),
+                                        expires_at: None,
                                     },
                                 },
                             },
@@ -1329,7 +1611,6 @@ pub fn normalize_claude_frame(
                     message,
                 } => {
                     let choices = standard_claude_choices();
-                    let expires_at = now + chrono::Duration::seconds(CLAUDE_APPROVAL_TTL_SECS);
                     if !state.try_register_control_request(
                         native_id.clone(),
                         PendingClaudeControlRequest {
@@ -1340,7 +1621,6 @@ pub fn normalize_claude_frame(
                             offered_choices: choices.clone(),
                             question_multi_select: BTreeMap::new(),
                             question_options: BTreeMap::new(),
-                            expires_at,
                             revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                             claimed: false,
                         },
@@ -1356,6 +1636,7 @@ pub fn normalize_claude_frame(
                             emitted_at: now,
                             event: DriverEvent::ApprovalRequested {
                                 payload: ApprovalRequestPayload {
+                                    plan: None,
                                     native_request_id: native_id,
                                     child_id: None,
                                     thread_id: fence.harness_session_id.clone(),
@@ -1370,7 +1651,7 @@ pub fn normalize_claude_frame(
                                     cwd: None,
                                     risk_class: ApprovalRiskClass::Medium,
                                     offered_choices: choices,
-                                    expires_at: Some(expires_at),
+                                    expires_at: None,
                                 },
                             },
                         },
@@ -1415,7 +1696,7 @@ pub fn normalize_claude_frame(
                         )));
                     }
                 }
-                state.model_slug = model;
+                state.actual_model = crate::health::model_field(Some(&Value::String(model)), 160);
                 if !session_id.is_empty() {
                     state.observed_session_id = Some(session_id.clone());
                 }
@@ -1437,12 +1718,38 @@ pub fn normalize_claude_frame(
                             },
                         },
                     ));
-                    let catalog = build_claude_command_catalog(
+                }
+                {
+                    let mut catalog = build_claude_command_catalog(
                         &slash_commands,
                         &terminal_slash_commands,
-                        &skills,
+                        if state.trust_profile == TrustProfile::UserTrusted {
+                            &skills
+                        } else {
+                            &[]
+                        },
                     );
-                    if !catalog.is_empty() {
+                    for existing in &state.command_entries {
+                        if let Some(entry) = catalog
+                            .iter_mut()
+                            .find(|entry| entry.command_id == existing.command_id)
+                        {
+                            *entry = existing.clone();
+                        } else if existing.command_id == "plan"
+                            || !matches!(
+                                existing.source,
+                                CommandSource::Skill | CommandSource::Plugin
+                            )
+                        {
+                            catalog.push(existing.clone());
+                        }
+                    }
+                    catalog.retain(|entry| {
+                        entry.command_id == "plan" || entry.native_spelling != "/plan"
+                    });
+                    if !state.command_catalog_reported || catalog != state.command_entries {
+                        state.command_catalog_reported = true;
+                        state.command_entries = catalog.clone();
                         out.push((
                             true,
                             FencedDriverEvent {
@@ -1454,7 +1761,8 @@ pub fn normalize_claude_frame(
                             },
                         ));
                     }
-                } else if state.active_human_turn_uuid.is_none() {
+                }
+                if state.active_human_turn_uuid.is_none() {
                     // Repeated `system:init` with no human turn open -> autonomous background wake (`P1.8`).
                     state.active_autonomous_wake_id =
                         Some(format!("claude-wake-{}", now.timestamp_millis()));
@@ -1603,7 +1911,24 @@ pub fn normalize_claude_frame(
                 error,
                 ..
             } => {
-                if error_status == Some(429) || error.as_deref() == Some("rate_limit") {
+                if error_status == Some(401) || error.as_deref() == Some("authentication_failed") {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::AuthStateChanged {
+                                provider: "anthropic".into(),
+                                account_id: format!("claude-seat-{}", fence.seat_id),
+                                auth_state: AuthState::Expired {
+                                    reason: Some("HARNESS_SIGNED_OUT".into()),
+                                },
+                            },
+                        },
+                    ));
+                } else if error_status == Some(429) || error.as_deref() == Some("rate_limit") {
                     out.push((
                         true,
                         FencedDriverEvent {
@@ -1685,7 +2010,7 @@ pub fn normalize_claude_frame(
         } => {
             if let Some(ptui) = parent_tool_use_id.clone() {
                 if !state.known_subagents.contains_key(&ptui) {
-                    buffer_orphan_frame(
+                    state.chat_output_lost |= !buffer_orphan_frame(
                         &mut state.orphan_child_frames,
                         &mut state.retained_orphan_bytes,
                         &ptui,
@@ -1698,6 +2023,15 @@ pub fn normalize_claude_frame(
                         },
                     );
                     return Ok(out);
+                }
+            }
+            if event["type"] == "message_start" {
+                if let Some(id) = event["message"]["id"].as_str() {
+                    if state.stream_item_ids.len() < 128 {
+                        state
+                            .stream_item_ids
+                            .insert(parent_tool_use_id.clone(), id.to_owned());
+                    }
                 }
             }
             if let Some(delta_text) = event
@@ -1725,6 +2059,7 @@ pub fn normalize_claude_frame(
                         event: DriverEvent::AssistantDelta {
                             turn_id: state.current_turn_id(),
                             child_id,
+                            item_id: state.stream_item_ids.get(&parent_tool_use_id).cloned(),
                             text_delta: delta_text.to_string(),
                         },
                     },
@@ -1737,10 +2072,11 @@ pub fn normalize_claude_frame(
             session_id,
             uuid,
             api_error_params,
+            error,
         } => {
             if let Some(ptui) = parent_tool_use_id.clone() {
                 if !state.known_subagents.contains_key(&ptui) {
-                    buffer_orphan_frame(
+                    state.chat_output_lost |= !buffer_orphan_frame(
                         &mut state.orphan_child_frames,
                         &mut state.retained_orphan_bytes,
                         &ptui,
@@ -1750,18 +2086,41 @@ pub fn normalize_claude_frame(
                             session_id,
                             uuid,
                             api_error_params,
+                            error,
                         },
                     );
                     return Ok(out);
                 }
             }
+            if error.as_deref() == Some("authentication_failed") {
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: state.current_origin(),
+                        emitted_at: now,
+                        event: DriverEvent::AuthStateChanged {
+                            provider: "anthropic".into(),
+                            account_id: format!("claude-seat-{}", fence.seat_id),
+                            auth_state: AuthState::Expired {
+                                reason: Some("HARNESS_SIGNED_OUT".into()),
+                            },
+                        },
+                    },
+                ));
+            }
             if let Some(rl) = api_error_params
                 .as_ref()
                 .and_then(|p| p.get("rate_limit_info"))
             {
-                for ev in
-                    parse_claude_rate_limit_info(fence, rl, now, &mut state.bucket_rate_limited)
-                {
+                for ev in parse_claude_rate_limit_info(
+                    fence,
+                    rl,
+                    now,
+                    &mut state.bucket_rate_limited,
+                    state.actual_model.as_deref().or(Some(&state.model_slug)),
+                ) {
                     out.push((true, ev));
                 }
             }
@@ -1778,6 +2137,51 @@ pub fn normalize_claude_frame(
             let turn_id = state.current_turn_id();
             let origin = state.current_origin();
             if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+                use crate::protocol::{append_bounded_text, MAX_ASSISTANT_TEXT_BYTES};
+                let mut text = String::new();
+                let mut truncated = false;
+                for part in blocks
+                    .iter()
+                    .filter(|block| block["type"] == "text")
+                    .filter_map(|block| block["text"].as_str())
+                {
+                    truncated |= append_bounded_text(&mut text, part, MAX_ASSISTANT_TEXT_BYTES);
+                    if truncated {
+                        break;
+                    }
+                }
+                let stream_id = state.stream_item_ids.remove(&parent_tool_use_id);
+                if !text.is_empty() {
+                    if child_id.is_none() {
+                        state.lead_assistant_text_seen = true;
+                    }
+                    let item_id = message["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or(stream_id)
+                        .or(uuid)
+                        .or_else(|| {
+                            Some(format!(
+                                "claude-assistant-{}",
+                                now.timestamp_nanos_opt().unwrap_or_default()
+                            ))
+                        });
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: thread_scope.clone(),
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::AssistantSnapshot {
+                                turn_id: turn_id.clone(),
+                                item_id,
+                                text,
+                                truncated,
+                            },
+                        },
+                    ));
+                }
                 for block in blocks {
                     if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                         let tool_call_id = block
@@ -1790,6 +2194,21 @@ pub fn normalize_claude_frame(
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
+                        if matches!(
+                            tool_name.as_str(),
+                            "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
+                        ) {
+                            if let Some(input) = block.get("input").filter(|input| {
+                                input.to_string().len() <= acr_core::review::FILE_DIFF_LIMIT * 2
+                            }) {
+                                if state.pending_edits.len() < 16 {
+                                    state.pending_edits.insert(
+                                        tool_call_id.clone(),
+                                        (tool_name.clone(), input.clone()),
+                                    );
+                                }
+                            }
+                        }
                         let input = block
                             .get("input")
                             .map(redact_claude_value)
@@ -1822,6 +2241,7 @@ pub fn normalize_claude_frame(
                 &rate_limit_info,
                 now,
                 &mut state.bucket_rate_limited,
+                state.actual_model.as_deref().or(Some(&state.model_slug)),
             ) {
                 out.push((true, ev));
             }
@@ -1865,11 +2285,90 @@ pub fn normalize_claude_frame(
                 (EventOrigin::AutonomousWake, wake_id)
             };
 
+            let host_permissions = std::mem::take(&mut state.host_permission_tool_ids);
+            if state.expected_permission_mode.as_deref() == Some("auto") {
+                for denied in res.permission_denials.iter().take(128) {
+                    let Some(id) = crate::health::model_field(denied.get("tool_use_id"), 256)
+                    else {
+                        continue;
+                    };
+                    if host_permissions.contains(&id)
+                        || denied.get("tool_name").and_then(Value::as_str)
+                            == Some("AskUserQuestion")
+                    {
+                        continue;
+                    }
+                    let Some(title) = crate::health::model_field(denied.get("tool_name"), 120)
+                    else {
+                        continue;
+                    };
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::CliReviewDecided {
+                                review: acr_core::runtime::CliReviewDecision {
+                                    review_id: id,
+                                    turn_id: turn_id.clone(),
+                                    title,
+                                    choice: ApprovalChoice::RejectOnce,
+                                    risk: ApprovalRiskClass::Medium,
+                                },
+                            },
+                        },
+                    ));
+                }
+            }
+
             // Atomically revoke ALL pending control requests (flips lock-free revocation flags
             // so even replies queued under writer backpressure cannot transmit late, `P0.4`)!
             state.revoke_all_pending_requests();
 
-            if let Some(usage) = &res.usage {
+            let cost = res
+                .total_cost_usd
+                .filter(|total| total.is_finite() && *total >= 0.0)
+                .map(|total| {
+                    let previous = state.last_total_cost.replace((fence.conn_gen, total));
+                    match previous {
+                        Some((generation, previous))
+                            if generation == fence.conn_gen && total >= previous =>
+                        {
+                            total - previous
+                        }
+                        _ => total,
+                    }
+                });
+            let single_model = |usage: Option<&Value>| {
+                let models = usage?.as_object()?;
+                if models.len() != 1 {
+                    return None;
+                }
+                let model = Value::String(models.keys().next()?.clone());
+                crate::health::model_field(Some(&model), 160)
+            };
+            let actual_model = single_model(res.model_usage_since_last_result.as_ref())
+                .or_else(|| single_model(res.model_usage.as_ref()))
+                .or_else(|| state.actual_model.clone());
+            if let Some(model) = &actual_model {
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin,
+                        emitted_at: now,
+                        event: DriverEvent::TurnModelReported {
+                            turn_id: turn_id.clone(),
+                            actual_model: model.clone(),
+                        },
+                    },
+                ));
+            }
+
+            if let Some(usage) = res.usage.as_ref().filter(|usage| usage.is_object()) {
                 let input_tokens = usage
                     .get("input_tokens")
                     .and_then(Value::as_i64)
@@ -1903,6 +2402,7 @@ pub fn normalize_claude_frame(
                                 seat_id: fence.seat_id.clone(),
                                 harness: HarnessKind::ClaudeCode,
                                 model_slug: state.model_slug.clone(),
+                                actual_model,
                                 harness_turn_id: turn_id.clone(),
                                 child_id: None,
                                 child_key: String::new(),
@@ -1915,7 +2415,8 @@ pub fn normalize_claude_frame(
                                 output_tokens,
                                 cache_read_tokens: cache_read,
                                 cache_write_tokens: cache_write,
-                                estimated_cost_usd: res.total_cost_usd,
+                                estimated_cost_usd: cost,
+                                cost_source: UsageCostSource::from_cost(cost),
                                 is_cumulative: false,
                                 observed_at: now,
                             },
@@ -1945,6 +2446,33 @@ pub fn normalize_claude_frame(
             } else {
                 TurnOutcome::Completed
             };
+            if matches!(outcome, TurnOutcome::Completed) && !state.lead_assistant_text_seen {
+                if let Some(result) = res.result.as_deref().filter(|text| !text.is_empty()) {
+                    let mut text = String::new();
+                    let truncated = crate::protocol::append_bounded_text(
+                        &mut text,
+                        result,
+                        crate::protocol::MAX_ASSISTANT_TEXT_BYTES,
+                    );
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::AssistantSnapshot {
+                                turn_id: turn_id.clone(),
+                                item_id: None,
+                                text,
+                                truncated,
+                            },
+                        },
+                    ));
+                }
+            }
+            state.lead_assistant_text_seen = false;
+            state.stream_item_ids.clear();
             state.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
             out.push((
                 true,
@@ -1957,9 +2485,102 @@ pub fn normalize_claude_frame(
                 },
             ));
         }
-        ClaudeInboundFrame::ControlResponse { .. }
-        | ClaudeInboundFrame::User { .. }
-        | ClaudeInboundFrame::Unknown => {}
+        ClaudeInboundFrame::User {
+            message,
+            parent_tool_use_id,
+            tool_use_result,
+            uuid,
+            is_replay,
+            ..
+        } => {
+            if is_replay == Some(true) && parent_tool_use_id.is_none() {
+                if let Some(turn_id) =
+                    uuid.filter(|id| state.active_human_turn_uuid.as_ref() == Some(id))
+                {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: now,
+                            event: DriverEvent::CheckpointRecorded { turn_id },
+                        },
+                    ));
+                }
+            }
+            let child_id = match parent_tool_use_id {
+                Some(id) => match state.known_subagents.get(&id) {
+                    Some(child) => Some(child.clone()),
+                    None => return Ok(out),
+                },
+                None => None,
+            };
+            let thread_scope =
+                child_id
+                    .as_ref()
+                    .map_or(ThreadScope::Lead, |child_id| ThreadScope::Child {
+                        child_id: child_id.clone(),
+                        native_thread_id: None,
+                    });
+            if let Some(blocks) = message["content"].as_array() {
+                for block in blocks.iter().filter(|block| block["type"] == "tool_result") {
+                    let Some(id) = block["tool_use_id"].as_str() else {
+                        continue;
+                    };
+                    let succeeded = block["is_error"].as_bool() != Some(true);
+                    if let Some((tool, input)) =
+                        state.pending_edits.remove(id).filter(|_| succeeded)
+                    {
+                        let result = tool_use_result.as_ref().unwrap_or(block);
+                        let path = input["file_path"]
+                            .as_str()
+                            .or_else(|| input["notebook_path"].as_str());
+                        if let Some(path) = path {
+                            let edits = claude_file_edits(&tool, &input, result);
+                            for (before, after, patch, whole_file) in edits {
+                                out.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: thread_scope.clone(),
+                                        origin: state.current_origin(),
+                                        emitted_at: now,
+                                        event: DriverEvent::FileEdited {
+                                            turn_id: state.current_turn_id(),
+                                            path: path.into(),
+                                            before,
+                                            after,
+                                            patch,
+                                            whole_file,
+                                            change_kind: None,
+                                            old_path: None,
+                                        },
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    out.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: thread_scope.clone(),
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::ToolCompleted {
+                                turn_id: state.current_turn_id(),
+                                child_id: child_id.clone(),
+                                tool_call_id: id.to_owned(),
+                                succeeded,
+                                output_summary: None,
+                            },
+                        },
+                    ));
+                }
+            }
+        }
+        ClaudeInboundFrame::ControlResponse { .. } | ClaudeInboundFrame::Unknown => {}
     }
 
     Ok(out)
@@ -1978,19 +2599,21 @@ fn buffer_orphan_frame(
     retained_bytes: &mut usize,
     ptui: &str,
     frame: ClaudeInboundFrame,
-) {
+) -> bool {
     if !map.contains_key(ptui) && map.len() >= MAX_ORPHAN_KEYS {
-        return;
+        return false;
     }
     let est = estimate_claude_frame_bytes(&frame);
     if retained_bytes.saturating_add(est) > crate::transport::MAX_RETAINED_INBOUND_BYTES {
-        return;
+        return false;
     }
     let entry = map.entry(ptui.to_string()).or_default();
-    if entry.len() < MAX_FRAMES_PER_ORPHAN {
-        *retained_bytes = retained_bytes.saturating_add(est);
-        entry.push(frame);
+    if entry.len() >= MAX_FRAMES_PER_ORPHAN {
+        return false;
     }
+    *retained_bytes = retained_bytes.saturating_add(est);
+    entry.push(frame);
+    true
 }
 
 pub fn quota_events_from_claude_get_usage(
@@ -2011,7 +2634,8 @@ pub fn quota_events_from_claude_get_usage(
         let util = win
             .get("utilization")
             .and_then(Value::as_f64)
-            .map(|pct| (if pct > 1.0 { pct / 100.0 } else { pct }).clamp(0.0, 1.0));
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|percent| (percent / 100.0).min(1.0));
         let resets_at = win
             .get("resets_at")
             .and_then(Value::as_str)
@@ -2047,20 +2671,39 @@ fn parse_claude_rate_limit_info(
     info: &Value,
     observed_at: DateTime<Utc>,
     bucket_rate_limited: &mut HashMap<String, bool>,
+    model: Option<&str>,
 ) -> Vec<FencedDriverEvent> {
     let mut events = Vec::new();
-    let status = info.get("status").and_then(Value::as_str).unwrap_or("");
+    use acr_core::harness_health::{claude_quota_model, QuotaGate};
     let account_id = format!("claude-seat-{}", fence.seat_id);
+    let mut unified_limit = None;
+    let previously_limited = bucket_rate_limited.values().any(|&limited| limited);
+    let windows = info.get("unifiedWindows").and_then(Value::as_object);
 
-    if let Some(unified) = info.get("unifiedWindows").and_then(Value::as_object) {
+    if let Some(unified) = windows {
         for (bucket, win) in unified {
             let util = win
                 .get("utilization")
                 .and_then(Value::as_f64)
-                .map(|u| (if u > 1.0 { u / 100.0 } else { u }).clamp(0.0, 1.0));
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|fraction| fraction.min(1.0));
             let resets_at = parse_timestamp(win.get("resetsAt").or_else(|| win.get("resets_at")));
-            if let Some(u) = util {
-                bucket_rate_limited.insert(bucket.clone(), u >= 1.0);
+            let gate = QuotaGate::from_status(win, info, claude_quota_model(bucket));
+            let limited = gate.applies_to(model)
+                && gate.blocked()
+                && resets_at.is_none_or(|at| at > observed_at);
+            if gate.limited.is_some() || gate.using_overage {
+                let auth_bucket = gate.auth_bucket(bucket);
+                bucket_rate_limited.insert(auth_bucket.clone(), limited);
+                if limited
+                    && unified_limit.as_ref().is_none_or(
+                        |(_, previous): &(String, Option<DateTime<Utc>>)| {
+                            (resets_at.is_none(), resets_at) > (previous.is_none(), *previous)
+                        },
+                    )
+                {
+                    unified_limit = Some((auth_bucket, resets_at));
+                }
             }
             events.push(FencedDriverEvent {
                 fence: fence.clone(),
@@ -2092,7 +2735,8 @@ fn parse_claude_rate_limit_info(
     let util = info
         .get("utilization")
         .and_then(Value::as_f64)
-        .map(|u| (if u > 1.0 { u / 100.0 } else { u }).clamp(0.0, 1.0));
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|fraction| fraction.min(1.0));
 
     if events.is_empty() || util.is_some() {
         events.push(FencedDriverEvent {
@@ -2115,13 +2759,24 @@ fn parse_claude_rate_limit_info(
         });
     }
 
-    let is_using_overage = info
-        .get("isUsingOverage")
-        .or_else(|| info.get("overageInUse"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    if status == "rejected" && !is_using_overage {
+    let mut gate = QuotaGate::from_status(info, info, claude_quota_model(&bucket));
+    if windows.is_some_and(|windows| !windows.is_empty())
+        && info.get("rateLimitType").is_none()
+        && gate.model.is_none()
+    {
+        gate.limited = None;
+    }
+    let auth_bucket = gate.auth_bucket(&bucket);
+    let direct_limited =
+        gate.applies_to(model) && gate.blocked() && resets_at.is_none_or(|at| at > observed_at);
+    if gate.using_overage {
+        bucket_rate_limited.clear();
+    } else if gate.limited.is_some() {
+        bucket_rate_limited.insert(auth_bucket.clone(), direct_limited);
+    }
+    if let Some((bucket, resets_at)) =
+        unified_limit.or_else(|| direct_limited.then_some((auth_bucket, resets_at)))
+    {
         bucket_rate_limited.insert(bucket.clone(), true);
         events.push(FencedDriverEvent {
             fence: fence.clone(),
@@ -2137,22 +2792,20 @@ fn parse_claude_rate_limit_info(
                 },
             },
         });
-    } else if status == "allowed" || is_using_overage {
-        bucket_rate_limited.insert(bucket, false);
-        // P1.14: Emit account-wide `AuthState::Ok` ONLY when ALL tracked buckets have recovered!
-        if !bucket_rate_limited.values().any(|&limited| limited) {
-            events.push(FencedDriverEvent {
-                fence: fence.clone(),
-                thread_scope: ThreadScope::Lead,
-                origin: EventOrigin::LiveTurn,
-                emitted_at: observed_at,
-                event: DriverEvent::AuthStateChanged {
-                    provider: "anthropic".to_string(),
-                    account_id,
-                    auth_state: AuthState::Ok,
-                },
-            });
-        }
+    } else if gate.using_overage
+        || previously_limited && !bucket_rate_limited.values().any(|&limited| limited)
+    {
+        events.push(FencedDriverEvent {
+            fence: fence.clone(),
+            thread_scope: ThreadScope::Lead,
+            origin: EventOrigin::LiveTurn,
+            emitted_at: observed_at,
+            event: DriverEvent::AuthStateChanged {
+                provider: "anthropic".to_string(),
+                account_id,
+                auth_state: AuthState::Ok,
+            },
+        });
     }
     events
 }
@@ -2276,18 +2929,21 @@ pub fn build_claude_command_catalog(
     terminal_slash_commands: &[String],
     skills: &[String],
 ) -> Vec<CommandEntry> {
-    let term_set: HashSet<&str> = terminal_slash_commands.iter().map(String::as_str).collect();
+    let term_set: HashSet<&str> = terminal_slash_commands
+        .iter()
+        .map(|cmd| cmd.trim_start_matches('/'))
+        .collect();
     let mut entries = Vec::new();
-    for cmd in slash_commands {
+    let mut seen = HashSet::new();
+    for cmd in slash_commands.iter().chain(terminal_slash_commands) {
         let clean = cmd.trim_start_matches('/');
-        if clean.is_empty() {
+        if clean.is_empty() || !seen.insert(clean) {
             continue;
         }
         let exec_class = if term_set.contains(clean)
-            || matches!(
-                clean,
-                "login" | "config" | "doctor" | "terminal-setup" | "ide"
-            ) {
+            || clean == "usage"
+            || acr_core::command_registry::is_terminal_command(clean)
+        {
             CommandExecClass::PtyOnly
         } else if matches!(clean, "model" | "stop") {
             CommandExecClass::MappedRpc
@@ -2307,31 +2963,20 @@ pub fn build_claude_command_catalog(
             has_shell_pre_exec: false,
             unverified: false,
             scheduling_policy: match exec_class {
-                CommandExecClass::PtyOnly => CommandSchedulingPolicy::ExclusivePtyLease,
                 CommandExecClass::MappedRpc => CommandSchedulingPolicy::ImmediateControl,
                 _ => CommandSchedulingPolicy::QueueOnTurnSlot,
             },
         });
     }
     for skill in skills {
-        let clean = skill.trim_start_matches('/');
-        if clean.is_empty() {
-            continue;
+        entries.retain(|entry| entry.native_spelling.strip_prefix('/') != Some(skill.as_str()));
+        if let Some(mut entry) =
+            acr_core::command_registry::skill_command(skill, None, None, skill.contains(':'), false)
+        {
+            // Claude can run dynamic shell substitutions before a tool permission request.
+            entry.has_shell_pre_exec = true;
+            entries.push(entry);
         }
-        entries.push(CommandEntry {
-            command_id: format!("skill:{clean}"),
-            display_name: format!("/{clean}"),
-            native_spelling: format!("/{clean}"),
-            description: Some("Claude skill".to_string()),
-            source: CommandSource::Skill,
-            exec_class: CommandExecClass::Passthrough,
-            availability: CommandAvailability::Available,
-            arg_hint: None,
-            arg_schema: CommandArgSchema::None,
-            has_shell_pre_exec: false,
-            unverified: false,
-            scheduling_policy: CommandSchedulingPolicy::QueueOnTurnSlot,
-        });
     }
     entries
 }
@@ -2467,4 +3112,182 @@ pub fn build_validated_claude_user_input_reply(
             }),
         },
     })
+}
+
+#[cfg(test)]
+mod peer_wake_quota_tests {
+    use super::*;
+
+    fn fence() -> SessionFence {
+        SessionFence {
+            seat_id: "quota-seat".into(),
+            connection_id: "quota-connection".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: None,
+        }
+    }
+
+    fn utilization(events: &[FencedDriverEvent]) -> Option<f64> {
+        events
+            .iter()
+            .find_map(|event| match &event.event {
+                DriverEvent::AccountQuotaUpdated { quota } => Some(quota.utilization),
+                _ => None,
+            })
+            .expect("quota event")
+    }
+
+    fn limited(events: &[FencedDriverEvent]) -> bool {
+        events.iter().any(|event| {
+            matches!(
+                event.event,
+                DriverEvent::AuthStateChanged {
+                    auth_state: AuthState::RateLimited { .. },
+                    ..
+                }
+            )
+        })
+    }
+
+    #[test]
+    fn get_usage_uses_percentages_including_one_percent() {
+        for (value, expected) in [(1.0, Some(0.01)), (100.0, Some(1.0)), (-1.0, None)] {
+            let events = quota_events_from_claude_get_usage(
+                &fence(),
+                &serde_json::json!({ "rate_limits": { "five_hour": { "utilization": value } } }),
+                Utc::now(),
+            );
+            assert_eq!(utilization(&events), expected);
+            assert!(!limited(&events));
+        }
+    }
+
+    #[test]
+    fn live_rate_uses_explicit_limits_and_respects_model_scope_and_overage() {
+        let mut buckets = HashMap::new();
+        for (value, expected, over) in [
+            (1.02, Some(1.0), false),
+            (0.5, Some(0.5), false),
+            (-0.5, None, false),
+        ] {
+            let events = parse_claude_rate_limit_info(
+                &fence(),
+                &serde_json::json!({ "utilization": value }),
+                Utc::now(),
+                &mut buckets,
+                None,
+            );
+            assert_eq!(utilization(&events), expected);
+            assert_eq!(limited(&events), over);
+        }
+        let events = parse_claude_rate_limit_info(
+            &fence(),
+            &serde_json::json!({
+                "unifiedWindows": { "seven_day": { "utilization": 1.02 } },
+            }),
+            Utc::now(),
+            &mut buckets,
+            None,
+        );
+        assert_eq!(utilization(&events), Some(1.0));
+
+        assert_eq!(buckets.get("seven_day"), None);
+        assert!(!limited(&events));
+
+        for (model, overage, expected) in [
+            ("claude-sonnet-5", false, true),
+            ("claude-opus-5", false, false),
+            ("claude-sonnet-5", true, false),
+        ] {
+            let events = parse_claude_rate_limit_info(
+                &fence(),
+                &serde_json::json!({
+                    "status": "rejected",
+                    "isUsingOverage": overage,
+                    "unifiedWindows": { "seven_day_sonnet": { "status": "limited", "utilization": 1.0 } },
+                }),
+                Utc::now(),
+                &mut HashMap::new(),
+                Some(model),
+            );
+            assert_eq!(limited(&events), expected);
+        }
+    }
+}
+
+type ClaudeEdit = (Option<String>, Option<String>, Option<String>, bool);
+
+fn claude_file_edits(tool: &str, input: &Value, result: &Value) -> Vec<ClaudeEdit> {
+    let copy = |value: &Value| value.as_str().map(crate::edit_report::content);
+    if let Some(original) = copy(&result["originalFile"]) {
+        if let Some(updated) = copy(&result["updatedFile"]).or_else(|| copy(&result["content"])) {
+            return vec![(Some(original), Some(updated), None, true)];
+        }
+    }
+    if let Some(hunks) = result["structuredPatch"]
+        .as_array()
+        .filter(|hunks| !hunks.is_empty())
+    {
+        use std::fmt::Write as _;
+        let mut patch = String::new();
+        for hunk in hunks.iter().take(500) {
+            let _ = writeln!(
+                patch,
+                "@@ -{},{} +{},{} @@",
+                hunk["oldStart"], hunk["oldLines"], hunk["newStart"], hunk["newLines"]
+            );
+            for line in hunk["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !line.starts_with([' ', '+', '-', '\\']) {
+                    continue;
+                }
+                patch.push_str(&crate::edit_report::content(line));
+                patch.push('\n');
+                if patch.len() > acr_core::review::FILE_DIFF_LIMIT {
+                    break;
+                }
+            }
+            if patch.len() > acr_core::review::FILE_DIFF_LIMIT {
+                break;
+            }
+        }
+        return vec![(None, None, Some(patch), false)];
+    }
+    if tool == "Write" {
+        return vec![(
+            copy(&result["originalFile"]),
+            copy(&input["content"]),
+            None,
+            result["type"] == "create",
+        )];
+    }
+    if tool == "NotebookEdit" {
+        return vec![(
+            copy(&result["old_source"]),
+            copy(&input["new_source"]),
+            None,
+            false,
+        )];
+    }
+    let replacements = input["edits"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(input));
+    replacements
+        .iter()
+        .take(64)
+        .map(|edit| {
+            (
+                copy(&edit["old_string"]),
+                copy(&edit["new_string"]),
+                None,
+                false,
+            )
+        })
+        .collect()
 }

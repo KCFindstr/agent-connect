@@ -22,8 +22,20 @@ pub(crate) async fn verify_remote_grant_and_scope_tx(
     project_id: Option<&str>,
     seat_id: Option<&str>,
 ) -> CoreResult<()> {
+    verified_remote_scopes_tx(tx, principal, required_action, project_id, seat_id)
+        .await
+        .map(|_| ())
+}
+
+pub(super) async fn verified_remote_scopes_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    principal: &Principal,
+    required_action: &str,
+    project_id: Option<&str>,
+    seat_id: Option<&str>,
+) -> CoreResult<Vec<String>> {
     let Principal::RemoteDevice { device_id, .. } = principal else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let row = sqlx::query(
         "SELECT scopes_json FROM device_grants WHERE device_id = ? AND revoked_at IS NULL",
@@ -114,7 +126,7 @@ pub(crate) async fn verify_remote_grant_and_scope_tx(
         }
     }
 
-    Ok(())
+    Ok(scopes)
 }
 
 /// Pure scope predicate shared by both Companion HTTP routes and the SQLite write transaction (#5):
@@ -351,20 +363,27 @@ impl SqliteStore {
     }
 
     pub async fn load_guild_settings(&self) -> CoreResult<GuildSettings> {
-        let row = sqlx::query("SELECT value FROM daemon_meta WHERE key = 'guild_settings'")
-            .fetch_optional(&self.pool)
+        let mut conn = self
+            .pool
+            .acquire()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        match row {
-            Some(r) => {
-                let raw: String = r.get("value");
-                serde_json::from_str(&raw).map_err(CoreError::Serialization)
-            }
-            None => Ok(GuildSettings::default()),
-        }
+        load_guild_settings_from(&mut conn).await
     }
 
     pub async fn save_guild_settings(&self, settings: &GuildSettings) -> CoreResult<()> {
+        if settings.wake_debounce_seconds > 120 {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "wakeDebounceSeconds must be from 0 to 120",
+            ));
+        }
+        if settings.activity_retention == 0 {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "activityRetention must be at least one entry",
+            ));
+        }
         let now = Utc::now();
         let raw = serde_json::to_string(settings)?;
         sqlx::query(
@@ -396,4 +415,20 @@ fn row_to_device(r: sqlx::sqlite::SqliteRow) -> CoreResult<DeviceGrant> {
         last_seen_at: last_raw.as_deref().map(parse_rfc3339).transpose()?,
         revoked_at: revoked_raw.as_deref().map(parse_rfc3339).transpose()?,
     })
+}
+
+pub(super) async fn load_guild_settings_from(
+    conn: &mut sqlx::SqliteConnection,
+) -> CoreResult<GuildSettings> {
+    let row = sqlx::query("SELECT value FROM daemon_meta WHERE key = 'guild_settings'")
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    match row {
+        Some(r) => {
+            let raw: String = r.get("value");
+            serde_json::from_str(&raw).map_err(CoreError::Serialization)
+        }
+        None => Ok(GuildSettings::default()),
+    }
 }

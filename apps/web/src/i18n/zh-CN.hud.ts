@@ -10,7 +10,7 @@ export const ZH_CN_HUD: Readonly<Record<HudTranslationKey, string>> = {
   "hud.zen.exitLabel": "退出沉浸模式 (H 或 Esc)",
   "hud.zen.toolbar": "沉浸模式控制",
   "hud.zen.pendingApprovals": "{count} 项待批",
-  "hud.zen.pendingApprovalsLabel": "{count} 项待审批 · 退出沉浸模式并查看",
+  "hud.zen.pendingApprovalsLabel": "{count} 项待你处理 · 退出沉浸模式查看",
   "hud.activity": "活动动态",
   "hud.minimap.dragLabel": "公会小地图 · 点击或拖动以平移镜头",
   "hud.minimap.hide": "隐藏小地图",

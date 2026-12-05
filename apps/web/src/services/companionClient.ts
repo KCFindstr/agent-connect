@@ -1,3 +1,5 @@
+import type { ActionRun, HistoryPage, ProjectAction } from "@acr/shared-types";
+import { isActionRun, isActionRunPage, isProjectActionList, isApprovalModeOutcome, isCompanionProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains } from "./wireGuards";
 /**
  * Remote Companion `DaemonClient`: every call goes through the typed `CompanionHttpContract` (path
  * parameters and body presence are enforced at compile time, every response is validated at run time);
@@ -34,9 +36,11 @@ import {
   mergeCompanionProject,
   toCompanionPod,
 } from "./companionSnapshot";
-import { createKeyedCoalescer, dispatchDaemonEvent } from "./daemonEvents";
+import { createChatProjection, chatEntryForUi } from "./chatHistory";
+import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
+import { isActivityPage, isQuotaHistoryPage, isUsagePage, isChatHistoryAround, isSearchPage } from "./historyGuards";
 import { assertValidProjectPatch } from "./projectPatch";
 import { newClientRequestId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
@@ -46,19 +50,25 @@ import type { Guard } from "./wireGuards";
 import {
   cloneValidCompanionWsFrame,
   isActivityEntryList,
+  isPromptAttachment,
+  isAttachmentMime,
   isAdmissionAck,
+  isQueuedPromptList, isUpdateQueuedPromptResult, isCancelQueuedPromptResult, isSteerQueuedPromptResult,
   isApprovalFullPayloadView,
+  isChatHistory,
   isCommandCatalog,
   isCommandInvokeResponse,
   isCompanionProjectSummary,
   isCompanionSnapshot,
+  isCompanionHarnessHealthList,
   isDeviceGrantList,
   isFourLedgers,
   isGuildSettings,
   isInterruptResponse,
+  isRecord,
   isNoContent,
   isRewardEvent,
-  isWhiteboardPost,
+  isWhiteboardPostResult,
   isWhiteboardSnapshot,
   isWhiteboardTask,
 } from "./wireGuards";
@@ -82,6 +92,14 @@ type Wire<T> = [T] extends [void] ? undefined : T;
 type RouteResponse<R extends Route> = Wire<CompanionHttpContract[R]["response"]>;
 type CallArgs<R extends Route> = RouteParams<R> & RouteBody<R> & { query?: URLSearchParams };
 
+function historySearch(values: Record<string, string | number | boolean | readonly string[] | undefined>): URLSearchParams {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined) search.set(key, typeof value === "object" ? value.join(",") : String(value));
+  }
+  return search;
+}
+
 function resolvePath(template: string, params: Readonly<Record<string, string>> | undefined): string {
   return template.replace(/:(\w+)/g, (_match, name: string) => {
     const value = params?.[name];
@@ -96,8 +114,23 @@ const TRANSPORT = "the Remote Companion";
 const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   // Scoped, CSRF-protected `POST /api/v1/seats/:seatId/interrupt` (FE-P0-07).
   interruptTurn: true,
+  agentChains: true,
+  projectActions: true,
+  projectApprovalMode: false,
+  projectActionEdits: false,
+  seatRestore: false,
   seatLifecycle: false,
+  seatModel: false,
+  promptQueue: true,
+  fileMentions: false,
+  seatRewind: false,
+  diffReview: false,
   podCreation: false,
+  chatHistory: true,
+  historySearch: true,
+  promptAttachments: true,
+  promptDropPaths: false,
+  directoryCompletion: false,
   seatRelocation: false,
   whiteboardTaskTransition: false,
   companionAdmin: false,
@@ -105,13 +138,31 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   liveEvents: true,
   commandCompletion: false,
   buildEdit: false,
-  // Scoped, CSRF-protected `POST /api/v1/projects/:projectId` (identity, collaboration, budget caps).
+  // Scoped, CSRF-protected `POST /api/v1/projects/:projectId` (identity and collaboration).
   podSettings: true,
   projectEdit: true,
   // The host repository folder is desktop authority only (P1-13).
   projectRepoPathEdit: false,
-  workspaceTrust: false,
+  workspaceTrust: false,  acceptProjectSettingsChange: false,
+  harnessHealth: true,
+  setupState: false,
+  repositoryInspection: false,
+  projectWorktrees: false,
+  seatPersona: false,
+  folderPicker: false,
   artifactPreview: false,
+  usageQuery: true,
+  turnHistory: false,
+  approvalHistory: false,
+  quotaHistory: false,
+  providerUsage: false,
+  desktopNotifications: false,
+  interfaceScale: false,
+  keepAwake: false,
+  turnTranscript: false,
+  seatBriefing: false,
+  diagnostics: false,
+  approvalModeOutcome: true,
   runtimeDetail: "summary",
 });
 
@@ -129,9 +180,8 @@ function companionUpdateBody(
     ...(request.shapeGlyph !== undefined ? { shapeGlyph: request.shapeGlyph } : {}),
     ...(request.collaborationMode !== undefined ? { collaborationMode: request.collaborationMode } : {}),
     ...(request.allowMultipleSeatsPerFamily !== undefined ? { allowMultipleSeatsPerFamily: request.allowMultipleSeatsPerFamily } : {}),
-    ...(request.maxTurnsPerHour !== undefined ? { maxTurnsPerHour: request.maxTurnsPerHour } : {}),
-    ...(request.maxTokensPerHour !== undefined ? { maxTokensPerHour: request.maxTokensPerHour } : {}),
-    ...(request.maxSpendUsdPerDay !== undefined ? { maxSpendUsdPerDay: request.maxSpendUsdPerDay } : {}),
+    ...(request.agentWakes !== undefined ? { agentWakes: request.agentWakes } : {}),
+    ...(request.agentTurnsPerMinute !== undefined ? { agentTurnsPerMinute: request.agentTurnsPerMinute } : {}),
     ...(expectedDaemonEpoch !== null ? { expectedDaemonEpoch } : {}),
   };
 }
@@ -144,6 +194,7 @@ export function createCompanionClient(): DaemonClient {
   const origin = pinnedCompanionOrigin();
   if (!origin) throw new DaemonClientError("FORBIDDEN", "Remote Companion requires an HTTPS same-origin page");
   const emitter = new ClientEventEmitter();
+  const chat = createChatProjection();
   let socket: WebSocket | null = null;
   /** Monotonic socket generation: callbacks from retired sockets are strictly ignored (P1 #1). */
   let socketGen = 0;
@@ -161,6 +212,15 @@ export function createCompanionClient(): DaemonClient {
   /** Monotonic scope generation bumped on 401/unauthorized, reconnect, dispose, and epoch rollover (P1 #1). */
   let scopeGen = 0;
   let policy: RemoteApprovalPolicy | null = null;
+  let quotaHistoryAvailable = false;
+  let seatModelAvailable = false;
+  let projectApprovalModeAvailable = false;
+  const capabilities = Object.freeze({
+    ...CAPABILITIES,
+    get quotaHistory() { return quotaHistoryAvailable; },
+    get seatModel() { return seatModelAvailable; },
+    get projectApprovalMode() { return projectApprovalModeAvailable; },
+  });
   let needsActivityReconcile = false;
   /** Per-(scopeGen, projectId) FIFO serialization chains so old-scope POSTs never block fresh-scope edits (P1 #1). */
   const projectQueues = new Map<string, Promise<void>>();
@@ -172,6 +232,9 @@ export function createCompanionClient(): DaemonClient {
     lastSnapshot = null;
     lastSnapshotEpoch = null;
     policy = null;
+    quotaHistoryAvailable = false;
+    seatModelAvailable = false;
+    projectApprovalModeAvailable = false;
   };
 
   /** Invalidate refresher + caches and clear scoped store state immediately (P1 #1). */
@@ -182,7 +245,9 @@ export function createCompanionClient(): DaemonClient {
     transientDisconnect = false,
   ): void => {
     scopeGen += 1;
+    chat.resetLive();
     if (clearEpochFloor) {
+      chat.clear();
       acceptedEpochFloor = nextEpoch;
     } else if (nextEpoch !== null) {
       acceptedEpochFloor = Math.max(acceptedEpochFloor ?? 0, nextEpoch);
@@ -208,6 +273,7 @@ export function createCompanionClient(): DaemonClient {
     route: R,
     args: CallArgs<R>,
     validate: Guard<RouteResponse<R>>,
+    expectedDaemonEpoch?: number,
   ): Promise<{ status: number; body: RouteResponse<R> }> {
     const [method, template] = route.split(" ") as [MethodOf<R>, PathOf<R>];
     const { params, body, query } = args as {
@@ -218,8 +284,15 @@ export function createCompanionClient(): DaemonClient {
     const basePath = resolvePath(template, params);
     const queryString = query?.toString() ?? "";
     const path = queryString ? `${basePath}?${queryString}` : basePath;
-    return companionRequest({ method, path, body, validate });
+    return companionRequest({ method, path, body, validate, expectedDaemonEpoch });
   }
+
+  const queueEpoch = (): number => {
+    if (disposed || unauthorized || lastSnapshotEpoch === null) {
+      throw new DaemonClientError("CONFLICT", "A current daemon snapshot is required");
+    }
+    return lastSnapshotEpoch;
+  };
 
   const send = async <R extends Route>(route: R, args: CallArgs<R>, validate: Guard<RouteResponse<R>>): Promise<RouteResponse<R>> =>
     (await call(route, args, validate)).body;
@@ -270,6 +343,9 @@ export function createCompanionClient(): DaemonClient {
     }
 
     lastSnapshotEpoch = raw.daemonEpoch;
+    quotaHistoryAvailable = raw.quotaHistoryAvailable === true;
+    seatModelAvailable = raw.seatModel === true;
+    projectApprovalModeAvailable = raw.projectApprovalMode === true;
     const adapted = adaptCompanionSnapshot(raw);
     const prev = lastSnapshot;
     const incomingIds = new Set(adapted.projects.map((pod) => pod.id));
@@ -343,6 +419,7 @@ export function createCompanionClient(): DaemonClient {
       .catch(() => undefined);
   });
   const sinks = {
+    shouldShowChat: chat.shouldPublish,
     refreshSnapshot: refresher.refresh,
     refreshWhiteboard: (projectId: string) => refreshWhiteboard(projectId),
     refreshLedgers: () => refreshLedgers("ledgers"),
@@ -385,7 +462,7 @@ export function createCompanionClient(): DaemonClient {
   const handleFrame = (frame: CompanionWsEvent, stable: () => void): void => {
     switch (frame.kind) {
       case "hello": {
-        // Reject any `hello` below the highest accepted epoch floor so a late socket cannot rewind state (P1 #1).
+        // Reject a `hello` below the highest accepted epoch floor so a late socket cannot rewind state (P1 #1).
         const floor = acceptedEpochFloor;
         if (floor !== null && frame.daemonEpoch < floor) {
           retireSocket();
@@ -406,12 +483,19 @@ export function createCompanionClient(): DaemonClient {
         }
         needsActivityReconcile = true;
         refresher.refresh();
+        refreshChat("history");
         return;
       }
       case "snapshot_refresh":
         refresher.refresh();
+        refreshChat("history");
         return;
       case "daemon_event":
+        if (frame.event.kind === "harness_health_updated" || frame.event.kind === "harness_launch_rejected") return;
+        {
+          const fence = fencedEventEpoch(frame.event);
+          if (fence !== null && fence !== acceptedEpochFloor) return;
+        }
         dispatchDaemonEvent(frame.event, emitter, sinks);
         return;
       case "heartbeat":
@@ -454,7 +538,7 @@ export function createCompanionClient(): DaemonClient {
     } catch (error) {
       return Promise.reject(error);
     }
-    // Require a locally confirmed current-scope daemon epoch at ENQUEUE time and validate any supplied epoch (P1 #4).
+    // Require a locally confirmed current-scope daemon epoch at ENQUEUE time and validate the supplied epoch (P1 #4).
     const confirmedEpoch = lastSnapshotEpoch;
     if (disposed || unauthorized || confirmedEpoch === null) {
       return Promise.reject(
@@ -573,6 +657,28 @@ export function createCompanionClient(): DaemonClient {
     };
   }
 
+  const readChatHistory = async (expectedDaemonEpoch: number) => {
+    const generation = scopeGen;
+    const page = await send("GET /api/v1/chat/history", {
+      query: new URLSearchParams({ expectedDaemonEpoch: String(expectedDaemonEpoch) }),
+    }, isChatHistory);
+    if (disposed || unauthorized || generation !== scopeGen || expectedDaemonEpoch !== page.daemonEpoch) {
+      throw new DaemonClientError("CONFLICT", "Chat history was superseded by a newer session or epoch");
+    }
+    return page;
+  };
+
+  const refreshChat = createKeyedCoalescer(() => {
+    if (acceptedEpochFloor === null) return;
+    void readChatHistory(acceptedEpochFloor).then((page) => {
+      for (const { threadKey, entries } of page.threads) {
+        for (const entry of entries) {
+          if (chat.shouldPublish(entry)) emitter.emit({ kind: "chat_upsert", threadKey, entry: chatEntryForUi(entry) });
+        }
+      }
+    }).catch(() => undefined);
+  });
+
   const fetchGuardedSnapshot = async (): Promise<CampusSnapshot> => {
     const accepted = await refresher.fetchNow();
     if (
@@ -587,9 +693,36 @@ export function createCompanionClient(): DaemonClient {
     return lastSnapshot;
   };
 
+  const attachmentCall = async <T>(
+    method: "GET" | "POST", path: string, validate: Guard<T>,
+    attachment?: { name: string; bytes: Uint8Array }, attachmentResponse = false,
+  ): Promise<T> => {
+    const expectedDaemonEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
+    const generation = scopeGen;
+    const { body } = await companionRequest({
+      method, path, validate, attachment, attachmentResponse, expectedDaemonEpoch,
+    });
+    if (disposed || unauthorized || generation !== scopeGen) {
+      throw new DaemonClientError("CONFLICT", "Attachment request was superseded by a newer session or epoch");
+    }
+    return body;
+  };
+
+  const readHistory = async <R extends Route>(
+    route: R, args: CallArgs<R>, guard: Guard<RouteResponse<R>>,
+  ): Promise<RouteResponse<R>> => {
+    const expectedEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
+    const generation = scopeGen;
+    const { body: result } = await call(route, args, guard, expectedEpoch);
+    if (disposed || unauthorized || generation !== scopeGen) {
+      throw new DaemonClientError("CONFLICT", "Companion history was superseded by a newer session or epoch");
+    }
+    return result;
+  };
+
   return {
     mode: "companion",
-    capabilities: CAPABILITIES,
+    capabilities,
     getCampusSnapshot: fetchGuardedSnapshot,
     getSeatRuntime: async (seatId) => {
       const snapshot = await fetchGuardedSnapshot();
@@ -597,9 +730,13 @@ export function createCompanionClient(): DaemonClient {
     },
     listCommands: (seatId) => send("GET /api/v1/seats/:seatId/commands", { params: { seatId } }, isCommandCatalog),
     completeCommand: () => unsupported(TRANSPORT, "Command argument completion"),
-    invokeCommand: (request) =>
-      send("POST /api/v1/seats/:seatId/commands/invoke", { params: { seatId: request.targetSeatId }, body: request }, isCommandInvokeResponse),
-    admitOperation: (request) => send("POST /api/v1/operations", { body: request }, isAdmissionAck),
+    invokeCommand: (request) => {
+      chat.rememberCommand(request.clientRequestId);
+      return send("POST /api/v1/seats/:seatId/commands/invoke", { params: { seatId: request.targetSeatId }, body: request }, isCommandInvokeResponse);
+    },
+    admitOperation: (request) => {
+      return send("POST /api/v1/operations", { body: request }, isAdmissionAck);
+    },
     getApprovalPayload: (approvalId) =>
       send("GET /api/v1/approvals/:approvalId/payload", { params: { approvalId } }, isApprovalFullPayloadView),
     decideApproval: async (request): Promise<ApprovalDeliveryOutcome> => {
@@ -613,17 +750,70 @@ export function createCompanionClient(): DaemonClient {
     setSeatApprovalMode: async (seatId, approvalMode) => {
       const current: ApprovalMode | undefined = lastSnapshot?.seats.find((seat) => seat.seatId === seatId)?.approvalMode;
       if (current === undefined) throw new DaemonClientError("NOT_FOUND", `Unknown seat ${seatId}`);
-      if (remoteApprovalModeBlock(policy, current, approvalMode) !== null) {
-        throw new DaemonClientError("POLICY_DENIED", "The remote approval policy only allows tightening this seat's approval mode");
+      if (remoteApprovalModeBlock(current, approvalMode) !== null) {
+        throw new DaemonClientError("POLICY_DENIED", "Only the desktop can raise an approval mode");
       }
-      await send(
+      return send(
         "POST /api/v1/seats/:seatId/approval-mode",
         { params: { seatId }, body: { clientRequestId: newClientRequestId(), approvalMode } },
-        isNoContent,
+        isApprovalModeOutcome,
       );
     },
+    setProjectApprovalMode: async (projectId, mode) => {
+      const expectedDaemonEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
+      const generation = scopeGen;
+      if (!projectApprovalModeAvailable) return unsupported(TRANSPORT, "Project approval mode");
+      const { body: result } = await call(
+        "POST /api/v1/projects/:projectId/approval-mode",
+        { params: { projectId }, body: { mode, expectedDaemonEpoch } },
+        isCompanionProjectApprovalModeOutcome,
+        expectedDaemonEpoch,
+      );
+      if (disposed || unauthorized || generation !== scopeGen || lastSnapshotEpoch !== expectedDaemonEpoch) {
+        throw new DaemonClientError("CONFLICT", "Project approval mode response was superseded by a newer session or epoch");
+      }
+      if (result.pod.id !== projectId || result.pod.defaultApprovalMode !== mode) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Companion answered for a different project or approval mode");
+      }
+      // As `updateProject` does: a snapshot fetched before this change must not show the old mode again.
+      const cached = lastSnapshot?.projects.find((pod) => pod.id === projectId);
+      const merged = cached ? mergeCompanionProject(cached, result.pod) : toCompanionPod(result.pod, lastSnapshot?.generatedAt ?? new Date().toISOString());
+      if (result.pod.policyRevision >= (highestProjectRevision.get(projectId) ?? -1)) {
+        highestProjectRevision.set(projectId, result.pod.policyRevision);
+        if (lastSnapshot) lastSnapshot = { ...lastSnapshot, projects: lastSnapshot.projects.map((pod) => (pod.id === merged.id ? merged : pod)) };
+      }
+      refresher.refresh();
+      return { ...result, pod: merged };
+    },
     setSeatAutonomyMode: () => unsupported(TRANSPORT, "Autonomy mode"),
-    setSeatPaused: () => unsupported(TRANSPORT, "Seat pause"),
+    setSeatModel: async (seatId, modelId, effort) => {
+      const expectedDaemonEpoch = queueEpoch();
+      await send("POST /api/v1/seats/:seatId/model", { params: { seatId },
+        body: { expectedDaemonEpoch, modelId, effort } }, isNoContent);
+    },
+    listQueuedPrompts: async (seatId) => {
+      const generation = scopeGen;
+      const expectedDaemonEpoch = queueEpoch();
+      const { body } = await call("GET /api/v1/seats/:seatId/prompt-queue", { params: { seatId } },
+        isQueuedPromptList, expectedDaemonEpoch);
+      if (generation !== scopeGen || expectedDaemonEpoch !== queueEpoch() || body.some((item) => item.seatId !== seatId)) {
+        throw new DaemonClientError("CONFLICT", "The queue response does not match the current seat or daemon session");
+      }
+      return body;
+    },
+    updateQueuedPrompt: async (request) => send("POST /api/v1/prompt-queue/update",
+      { body: { expectedDaemonEpoch: queueEpoch(), request } }, isUpdateQueuedPromptResult),
+    cancelQueuedPrompt: async (operationId) => send("POST /api/v1/prompt-queue/:operationId/cancel",
+      { params: { operationId }, body: { expectedDaemonEpoch: queueEpoch() } }, isCancelQueuedPromptResult),
+    steerQueuedPrompt: async (operationId) => send("POST /api/v1/prompt-queue/:operationId/steer",
+      { params: { operationId }, body: { expectedDaemonEpoch: queueEpoch() } }, isSteerQueuedPromptResult),
+    listRewindPoints: () => unsupported(TRANSPORT, "Seat rewind"),
+    rewindSeat: () => unsupported(TRANSPORT, "Seat rewind"),
+    listTurnChanges: () => unsupported(TRANSPORT, "File change review"),
+    getTurnFileDiff: () => unsupported(TRANSPORT, "File change review"),
+    getWorkingTreeChanges: () => unsupported(TRANSPORT, "File change review"),
+    getWorkingTreeFileDiff: () => unsupported(TRANSPORT, "File change review"),
+    searchProjectFiles: () => unsupported(TRANSPORT, "Project file search"),
     setSeatAwake: () => unsupported(TRANSPORT, "Seat sleep / wake"),
     interruptTurn: ({ seatId, threadScope, expectedTurnId, clientRequestId }) =>
       send(
@@ -639,19 +829,98 @@ export function createCompanionClient(): DaemonClient {
         isInterruptResponse,
       ),
     setPodCollaborationMode: (projectId, collaborationMode) => updateProject({ projectId, collaborationMode }).then(() => undefined),
-    setPodAllowMultipleSeats: (projectId, allow) =>
-      updateProject({ projectId, allowMultipleSeatsPerFamily: allow }).then(() => undefined),
     updateProject,
+    createSeat: () => unsupported(TRANSPORT, "Seat creation"),
+    updateSeat: () => unsupported(TRANSPORT, "Seat configuration"),
+    retireSeat: () => unsupported(TRANSPORT, "Seat retirement"),
+    probeHarnesses: async () => {
+      const health = await send("GET /api/v1/harnesses", {}, isCompanionHarnessHealthList);
+      return health.map((item) => ({ ...item, displayPath: null, quota: [] }));
+    },
+    getSetupState: () => unsupported(TRANSPORT, "Setup state"),
+    setSetupState: () => unsupported(TRANSPORT, "Setup state"),
+    getHarnessSignInCommand: async () => null,
+    inspectRepository: () => unsupported(TRANSPORT, "Repository inspection"),
+    listProjectWorktrees: () => unsupported(TRANSPORT, "Worktrees"),
+    setSeatPersona: () => unsupported(TRANSPORT, "Personas"),
+    pickDirectory: () => unsupported(TRANSPORT, "Folder dialog"),
+    removeWorktree: () => unsupported(TRANSPORT, "Worktrees"),
+    listSeatPresets: () => unsupported(TRANSPORT, "Seat presets"),
+    createSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),
+    updateSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),
+    deleteSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),
+    inspectProjectTrust: () => unsupported(TRANSPORT, "Workspace trust inspection"),
     setProjectTrust: () => unsupported(TRANSPORT, "Workspace trust"),
+    acceptProjectSettingsChange: () => unsupported(TRANSPORT, "project settings acceptance"),
     getWhiteboardSnapshot: (projectId) => send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot),
     postWhiteboardMessage: ({ projectId, ...body }) =>
-      send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPost),
+      send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPostResult),
     createWhiteboardTask: ({ projectId, ...body }) =>
       send("POST /api/v1/projects/:projectId/whiteboard/tasks", { params: { projectId }, body }, isWhiteboardTask),
     transitionWhiteboardTask: () => unsupported(TRANSPORT, "Quest transitions"),
     awardReward: (args) => send("POST /api/v1/rewards", { body: args }, isRewardEvent),
     getFourLedgers: () => send("GET /api/v1/ledgers", {}, isFourLedgers),
     listRewardEvents: () => Promise.resolve([]),
+    pickPromptFiles: () => unsupported(TRANSPORT, "Native file selection"),
+    takeDroppedPromptFiles: () => unsupported(TRANSPORT, "Native file drop paths"),
+    addPromptAttachment: (file) => attachmentCall("POST", "/api/v1/attachments", isPromptAttachment, file),
+    removePromptAttachment: (id) =>
+      attachmentCall("POST", "/api/v1/attachments/" + encodeURIComponent(id) + "/remove", isNoContent),
+    readPromptAttachment: (id) => attachmentCall(
+      "GET", "/api/v1/attachments/" + encodeURIComponent(id),
+      (item): item is { mime: string; bytes: Uint8Array } =>
+        isRecord(item) && isAttachmentMime(item.mime) && item.bytes instanceof Uint8Array &&
+        item.bytes.length <= 25 * 1024 * 1024, undefined, true,
+    ),
+    openPromptAttachment: () => unsupported(TRANSPORT, "Opening a local file"),
+    searchHistory: (query) =>
+      readHistory("GET /api/v1/history/search", { query: historySearch({ ...query }) }, isSearchPage),
+    chatHistoryAround: async (query) => {
+      const result = await readHistory("GET /api/v1/chat/history/around", { query: historySearch({ ...query }) }, isChatHistoryAround);
+      if (result.entries.length && (!result.entries.some((entry) => entry.id === query.entryId) ||
+          result.entries.some((entry) => entry.threadKey !== query.threadKey))) {
+        throw new DaemonClientError("CONFLICT", "Chat history window did not match the requested entry");
+      }
+      return { entries: result.entries.map(chatEntryForUi) };
+    },
+    queryUsage: (query) =>
+      readHistory("GET /api/v1/usage/query", { query: historySearch({ ...query }) }, isUsagePage),
+    listProjectActions: (projectId) =>
+      readHistory("GET /api/v1/projects/:projectId/actions", { params: { projectId } },
+        (value): value is ProjectAction[] =>
+          isProjectActionList(value) && value.every((action) => action.projectId === projectId)),
+    saveProjectAction: () => unsupported(TRANSPORT, "Saving quests"),
+    deleteProjectAction: () => unsupported(TRANSPORT, "Deleting quests"),
+    reorderProjectActions: () => unsupported(TRANSPORT, "Reordering quests"),
+    runProjectAction: async (run) =>
+      readHistory("POST /api/v1/project-actions/run", { body: { run, expectedDaemonEpoch: queueEpoch() } },
+        (value): value is ActionRun => isActionRun(value) && value.actionId === run.id),
+    stopProjectActionRun: async (runId) =>
+      readHistory("POST /api/v1/project-action-runs/:runId/stop",
+        { params: { runId }, body: { expectedDaemonEpoch: queueEpoch() } }, isNoContent),
+    listProjectActionRuns: (query) =>
+      readHistory("GET /api/v1/project-actions/runs", { query: historySearch({ ...query }) },
+        (value): value is HistoryPage<ActionRun> =>
+          isActionRunPage(value) && value.items.every((run) => run.actionId === query.actionId)),
+    listRetiredSeats: () => unsupported(TRANSPORT, "Retired agents"),
+    restoreSeat: () => unsupported(TRANSPORT, "Restoring agents"),
+    listCausalChains: (query) =>
+      readHistory("GET /api/v1/causal-chains", { query: historySearch({ ...query }) }, isCausalChainPage),
+    stopCausalChain: (rootId) =>
+      readHistory("POST /api/v1/causal-chains/:rootId/stop", { params: { rootId } }, isCausalChain),
+    stopAllCausalChains: (projectId) =>
+      readHistory("POST /api/v1/causal-chains/stop-all", { body: { projectId } }, isStoppedChains),
+    listActivityPage: (query) =>
+      readHistory("GET /api/v1/activity/page", { query: historySearch({ ...query }) }, isActivityPage),
+    listQuotaHistory: (query) =>
+      readHistory("GET /api/v1/quota/history", { query: historySearch({ ...query }) }, isQuotaHistoryPage),
+    listTurns: () => unsupported(TRANSPORT, "Turn history"),
+    turnStats: () => unsupported(TRANSPORT, "Turn statistics"),
+    listApprovalHistory: () => unsupported(TRANSPORT, "Approval history"),
+    readProviderUsage: () => unsupported(TRANSPORT, "Provider usage"),
+    getSeatBriefing: () => unsupported(TRANSPORT, "Seat briefing"),
+    getDiagnostics: () => unsupported(TRANSPORT, "Diagnostics"),
+    readTurnTranscript: () => unsupported(TRANSPORT, "Turn transcript"),
     listActivity: async (options?: ListActivityOptions) => {
       const query = new URLSearchParams();
       if (options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0) {
@@ -677,16 +946,20 @@ export function createCompanionClient(): DaemonClient {
     applyBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
     undoBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
     createProjectPod: () => unsupported(TRANSPORT, "Project Pod creation"),
+    abandonProjectPod: () => unsupported(TRANSPORT, "Project Pod abandonment"),
     relocateSeat: () => unsupported(TRANSPORT, "Seat relocation"),
+    showDesktopNotification: () => unsupported(TRANSPORT, "Desktop notifications"),
+    setInterfaceScale: () => unsupported(TRANSPORT, "Native interface scale"),
     getSettings: () => send("GET /api/v1/settings", {}, isGuildSettings),
     updateSettings: () => unsupported(TRANSPORT, "Settings changes"),
     listDevices: () => send("GET /api/v1/devices", {}, isDeviceGrantList),
     revokeDevice: () => unsupported(TRANSPORT, "Device revocation"),
-    listStandingGrants: () => Promise.resolve([]),
-    revokeStandingGrant: () => unsupported(TRANSPORT, "Standing grant revocation"),
     setCompanionPassphrase: () => unsupported(TRANSPORT, "Companion passphrase administration"),
     createPairingChallenge: () => unsupported(TRANSPORT, "Device pairing challenges"),
-    getChatThreads: () => Promise.resolve({}),
+    getChatThreads: async () => {
+      const expectedDaemonEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
+      return chat.project(await readChatHistory(expectedDaemonEpoch));
+    },
     openPreviewWebview: () => unsupported(TRANSPORT, "Preview webviews"),
     closePreviewWebview: () => unsupported(TRANSPORT, "Preview webviews"),
     subscribe: (listener) => {
@@ -701,7 +974,7 @@ export function createCompanionClient(): DaemonClient {
       shouldMaintainSocket = true;
       attempt = 0;
       clearTimer();
-      // Retire any socket from the previous grant/cookie before opening a fresh connection (P1 #1).
+      // Retire the socket from the previous grant/cookie before opening a fresh connection (P1 #1).
       retireSocket();
       invalidateScope(null, true);
       setState("reconnecting");

@@ -3,8 +3,12 @@
  * Mode axial facing badge.
  */
 export const enShowcase = {
+  "showcase.projectSettings.changed": "Project settings changed. Agents run with these settings off.",
+  "showcase.projectSettings.unreadable": "Project settings could not be read. Agents run with these settings off.",
+  "showcase.projectSettings.accept": "Use new settings",
+  "showcase.projectSettings.stale": "The project settings files changed again.",
   // ── Project Showcase ─────────────────────────────────────────
-  "showcase.subtitle": "Every guild project, its crew, and its budgets",
+  "showcase.subtitle": "Every guild project and its crew",
   "showcase.operation": "Project editing",
   "showcase.selector": "Guild projects",
   "showcase.archived": "Archived",
@@ -24,7 +28,7 @@ export const enShowcase = {
   "showcase.hero.worktrees": "{count} active worktrees",
   "showcase.hero.worktreesUnknown": "Worktrees on desktop",
   "showcase.hero.quests": "{count} open quests",
-  "showcase.hero.approvals": "{count} pending approvals",
+  "showcase.hero.approvals": "{count} waiting on you",
   "showcase.hero.carpet": "Carpet {w} × {h}",
   "showcase.hero.summaryNote": "Remote summary: branch and worktree details appear on the desktop app.",
 
@@ -39,19 +43,23 @@ export const enShowcase = {
   "showcase.identity.nameInvalid": "Project name must be a single line without control characters.",
 
   // ── Workspace budgets ────────────────────────────────────────
-  "showcase.budgets.title": "Workspace budgets",
-  "showcase.budgets.description": "Live usage against this project's caps. Leave a cap blank for no limit.",
-  "showcase.budgets.turns": "Hourly turns",
-  "showcase.budgets.tokens": "Hourly tokens",
-  "showcase.budgets.spend": "Daily spend",
-  "showcase.budgets.cap": "{metric} cap",
-  "showcase.budgets.ofCap": "{value} / {cap}",
-  "showcase.budgets.invalid": "Use a positive number, or leave it blank for no cap.",
+  "showcase.usage.title": "Usage",
+  "showcase.usage.more": "All statistics",
+  "showcase.worktrees.title": "Separate worktrees",
+  "showcase.worktrees.description": "Copies of the repository made so agents can write at the same time without touching each other's files.",
+  "showcase.worktrees.owner": "Made for {name}",
+  "showcase.worktrees.ownerGone": "an agent that was retired",
+  "showcase.worktrees.inUse": "In use",
+  "showcase.worktrees.missing": "Folder is gone",
+  "showcase.worktrees.dirty": "Uncommitted changes",
+  "showcase.worktrees.commits": "Commits only here: {count}",
+  "showcase.worktrees.remove": "Remove",
+  "showcase.worktrees.removeRisky": "Remove anyway",
+  "showcase.worktrees.ask": "Remove this folder? Its branch stays in the repository.",
+  "showcase.worktrees.askRisky": "This folder holds work that may exist nowhere else. Removing it deletes uncommitted changes for good. Commits stay on the branch.",
+  "showcase.worktrees.removed": "Worktree {branch} removed",
+  "showcase.worktrees.removedKeptBranch": "Worktree removed, branch {branch} kept",
   "showcase.budgets.unknown": "Unknown",
-  "showcase.budgets.clear": "Clear cap",
-  "showcase.budgets.clearing": "Will clear cap",
-  "showcase.budgets.save": "Save caps",
-  "showcase.budgets.saved": "Budget caps saved",
 
   // ── Seated agents ────────────────────────────────────────────
   "showcase.roster.title": "Seated agents",
@@ -69,7 +77,7 @@ export const enShowcase = {
   "showcase.queue.hide": "Hide merge queue",
 
   // ── Command palette & Project Carpet ─────────────────────────
-  "cmdk.action.showcase": "Manage projects, budgets & seated agents",
+  "cmdk.action.showcase": "Manage projects & seated agents",
   "projectSetup.carpetLabel": "{name} · Project Carpet",
 
   // ── Build Mode axial facing (0=SE, 1=SW, 2=NW, 3=NE) ─────────
@@ -91,5 +99,14 @@ export const enShowcase = {
   "workspace.trust.needsRepo": "Add a repository folder first",
   "workspace.trust.unavailable": "Workspace trust can only be changed on the desktop app.",
   "workspace.path.suggestions": "Local folder suggestions",
-  "projectSetup.trustNow": "Trust this workspace",
+  "workspace.path.browse": "Choose a folder",
+  "projectSetup.trustNow": "Review and trust this folder next",
+  "showcase.permissions.title": "Agent permissions",
+  "showcase.permissions.description": "Every agent in this project runs in this mode, and new agents start in it.",
+  "showcase.permissions.full_control": "No sandbox. Never waits for permission; questions still reach you.",
+  "showcase.permissions.others": "{count} agents here use another mode.",
+  "showcase.permissions.others.one": "{count} agent here uses another mode.",
+  "showcase.permissions.applyAll": "Apply to all",
+  "showcase.permissions.confirm":
+    "Every agent in {name} will run any command without your permission and without a sandbox, including deletes and network calls. Questions still reach you. Only for folders you trust.",
 } as const;

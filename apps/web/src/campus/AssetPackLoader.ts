@@ -527,6 +527,7 @@ export class AssetPackLoader {
         if (!variant) continue;
         add(variant.file, variant.width, variant.height, accent);
       }
+      if (character.cup) add(character.cup.file, character.cup.width, character.cup.height, accent);
     }
     return map;
   }

@@ -1,0 +1,71 @@
+use chrono::Utc;
+
+use crate::error::{CoreError, CoreResult, RejectionCode};
+use crate::harness_health::{SetupState, SetupStatePatch};
+
+use super::SqliteStore;
+
+const SELECT_SETUP: &str = "SELECT value FROM daemon_meta WHERE key = 'setup_state'";
+
+fn decode(saved: Option<String>) -> CoreResult<SetupState> {
+    saved
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map(|saved| saved.unwrap_or_default())
+        .map_err(|_| CoreError::Storage("invalid persisted setup state".into()))
+}
+
+impl SqliteStore {
+    pub async fn load_setup_state(&self) -> CoreResult<SetupState> {
+        let saved = sqlx::query_scalar(SELECT_SETUP)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?;
+        decode(saved)
+    }
+
+    pub async fn patch_setup_state(&self, patch: SetupStatePatch) -> CoreResult<SetupState> {
+        if patch
+            .last_step
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|step| {
+                step.is_empty()
+                    || step.len() > 32
+                    || !step
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            })
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "lastStep must be a slug of at most 32 characters",
+            ));
+        }
+        let storage = |err: sqlx::Error| CoreError::Storage(err.to_string());
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let saved = sqlx::query_scalar(SELECT_SETUP)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage)?;
+        let mut state = decode(saved)?;
+        if let Some(completed_at) = patch.completed_at {
+            state.completed_at = completed_at;
+        }
+        if let Some(last_step) = patch.last_step {
+            state.last_step = last_step;
+        }
+        let now = Utc::now();
+        sqlx::query("INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
+            VALUES ('setup_state', ?, ?, ?) ON CONFLICT (key) DO UPDATE SET
+            value = excluded.value, updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms")
+            .bind(serde_json::to_string(&state)?).bind(now.to_rfc3339()).bind(now.timestamp_millis())
+            .execute(&mut *tx).await.map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
+        Ok(state)
+    }
+}

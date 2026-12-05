@@ -1,11 +1,19 @@
 import type { TranslationDictionary } from "./types";
 import { ZH_CN_ACTIVITY } from "./zh-CN.activity";
+import { zhCNActions } from "./zh-CN.actions";
+import { zhCNAgents } from "./zh-CN.agents";
 import { zhCNDemo } from "./zh-CN.demo";
 import { zhCNGameplay } from "./zh-CN.gameplay";
+import { zhCNChains } from "./zh-CN.chains";
+import { zhCNComposer } from "./zh-CN.composer";
+import { zhCNHistory } from "./zh-CN.history";
+import { zhCNInspect } from "./zh-CN.inspect";
 import { ZH_CN_HUD } from "./zh-CN.hud";
 import { zhCNModals } from "./zh-CN.modals";
+import { zhCNPersona } from "./zh-CN.persona";
 import { zhCNSettings } from "./zh-CN.settings";
 import { zhCNReview } from "./zh-CN.review";
+import { zhCNSetup } from "./zh-CN.setup";
 import { zhCNShowcase } from "./zh-CN.showcase";
 
 /** 简体中文词典：必须与英文词典的键完全一致（由 TypeScript 强制校验）。 */
@@ -16,7 +24,10 @@ export const zhCN: TranslationDictionary = {
 
   // ── Common ───────────────────────────────────────────────────
   "common.close": "关闭",
+  "common.maximize": "铺满窗口",
+  "common.restoreSize": "还原大小",
   "common.cancel": "取消",
+  "common.refresh": "刷新",
   "common.confirm": "确认",
   "common.save": "保存",
   "common.apply": "应用",
@@ -37,7 +48,7 @@ export const zhCN: TranslationDictionary = {
 
   // ── HUD ──────────────────────────────────────────────────────
   "hud.guildCoins": "公会金币",
-  "hud.pendingApprovals": "{count} 项待审批",
+  "hud.pendingApprovals": "{count} 项待你处理",
   "hud.seatsActive": "{active}/{total} 位伙伴活跃中",
   "hud.daemon.connected": "公会小屋已连接",
   "hud.daemon.reconnecting": "正在重新连接公会小屋…",
@@ -65,7 +76,7 @@ export const zhCN: TranslationDictionary = {
   "campus.state.idle_sleeping": "打盹中",
   "campus.state.ready_hot": "待命",
   "campus.state.running_turn": "工作中",
-  "campus.state.awaiting_approval": "等待你的批准",
+  "campus.state.awaiting_approval": "受阻",
   "campus.station.coding_desk": "编程书桌",
   "campus.station.browser_bay": "浏览器工作台",
   "campus.station.drawing_corner": "绘画角",
@@ -77,7 +88,7 @@ export const zhCN: TranslationDictionary = {
   "campus.canvasLabel": "2.5D 公会小屋地图。拖动或右键拖动以平移，滚轮或双指缩放，WASD 或方向键移动镜头。",
   "campus.renderer.contextLost": "正在重新绘制公会小屋…",
   "campus.renderer.failed": "无法启动公会画布：当前设备不支持 WebGL。",
-  "campus.overlay.openApprovals": "{name}：{count} 项待审批 · 打开审批",
+  "campus.overlay.openApprovals": "{name}：{count} 项待你处理 · 打开审批",
   "campus.overlay.panTo": "移动镜头到 {name}",
   "campus.overlay.mentioned": "被提及",
   "campus.overlay.inspect": "查看 {name}",
@@ -85,7 +96,6 @@ export const zhCN: TranslationDictionary = {
   "campus.overlay.preview": "实时预览",
   "campus.projectTag.open": "在项目展厅中打开 {name}",
   "campus.projectTag.seats": "活跃席位：{count}",
-  "campus.projectTag.pending": "待审批：{count}",
   "campus.projectTag.crew": "{active}/{total} 活跃",
   "campus.projectTag.seated": "{count} 位就座",
   "campus.projectTag.seatedOne": "1 位就座",
@@ -95,14 +105,10 @@ export const zhCN: TranslationDictionary = {
   "campus.projectTag.worktreeOne": "1 个工作树",
   "campus.projectTag.quests": "{count} 个任务",
   "campus.projectTag.questOne": "1 个任务",
-  "campus.projectTag.awaitingSeal": "{count} 项待盖章",
+  "campus.projectTag.awaitingSeal": "{count} 项待你处理",
   "campus.projectTag.spendToday": "今日 {spent}",
-  "campus.projectTag.spendOfCap": "今日 {spent} / {cap}",
-  "campus.projectTag.spendCapOnly": "每日上限 {cap}",
   "campus.projectTag.turnsThisHour": "本小时 {used} 轮",
   "campus.projectTag.turnOne": "本小时 1 轮",
-  "campus.projectTag.turnsOfCap": "本小时 {used}/{cap} 轮",
-  "campus.projectTag.turnsCapOnly": "每小时上限 {cap} 轮",
   "campus.projectTag.manageCue": "点击管理项目",
   "campus.nameplate.underMinute": "不足 1 分钟",
   "campus.nameplate.minutes": "{count} 分钟",
@@ -113,8 +119,8 @@ export const zhCN: TranslationDictionary = {
   "campus.nameplate.quotaResets": "额度 {bucket}：剩余 {pct}% · {time}后重置",
   "campus.nameplate.quotaUnavailable": "额度 {bucket}：暂无数据",
   "campus.nameplate.context": "上下文：{pct}% · {used} / {limit}",
-  "campus.nameplate.usageWithCost": "{tokens} tok · {cost}",
-  "campus.nameplate.usageTokens": "{tokens} tok",
+  "campus.nameplate.usageWithCost": "{tokens} Token · {cost}",
+  "campus.nameplate.usageTokens": "{tokens} Token",
   "campus.nameplate.subagentOne": "1 个子代理",
   "campus.nameplate.subagents": "{count} 个子代理",
 
@@ -123,8 +129,7 @@ export const zhCN: TranslationDictionary = {
   "seat.role.worker": "队员",
   "seat.trust.untrusted": "未信任的工作区",
   "seat.trust.user_trusted": "已信任的工作区",
-  "seat.paused": "已暂停",
-  "seat.keepWarm": "保持预热",
+  "seat.paused": "已停止",
   "seat.portraitLabel": "{name} · {state}",
   "seat.transport.stopped": "已停止",
   "seat.transport.starting": "正在醒来…",
@@ -148,9 +153,7 @@ export const zhCN: TranslationDictionary = {
   "inspector.field.trust": "信任等级",
   "inspector.field.activeTool": "当前工具",
   "inspector.field.writerLease": "写入租约",
-  "inspector.pause": "暂停席位",
-  "inspector.resume": "恢复席位",
-  "inspector.interrupt": "中断本轮",
+  "inspector.interrupt": "停止",
   "inspector.partyEmpty": "目前没有派出的小队成员。",
   "inspector.tier.approval_and_cancel": "仅可审批与取消",
   "inspector.tier.direct_native_thread": "可直接对话",
@@ -195,9 +198,15 @@ export const zhCN: TranslationDictionary = {
   "approvalMode.manual.description": "每次工具调用都要等你点头。",
   "approvalMode.auto_workspace": "工作区自动",
   "approvalMode.auto_workspace.description": "工作区内的修改自动执行；超出范围的操作会先询问你。",
+  "approvalMode.smart": "智能审批",
+  "approvalMode.smart.description": "常规操作由 CLI 自带的审查器放行，其余的再来问你。",
+  "approvalMode.smart.cli_version": "需要更新的 CLI 版本。",
+  "approvalMode.smart.model": "所选模型没有智能审批。",
+  "approvalMode.smart.account": "当前账户不含智能审批。",
+  "approvalMode.smart.not_offered": "此 CLI 没有智能审批。",
   "approvalMode.full_control": "完全控制",
-  "approvalMode.full_control.description": "所有操作都不再询问。仅限可信且已沙盒化的工作区使用。",
-  "approvalMode.full_control.warning": "完全控制模式下，这位伙伴可以不经询问执行任何命令。",
+  "approvalMode.full_control.description": "从不等待许可，提问仍会送达。",
+  "approvalMode.full_control.warning": "完全控制模式下，这位伙伴无需你的许可即可执行任何命令。",
 
   // ── Autonomy modes ───────────────────────────────────────────
   "autonomyMode.label": "小屋自主度",
@@ -250,6 +259,8 @@ export const zhCN: TranslationDictionary = {
   "build.category.carpets": "地毯",
   "build.category.floors": "地板",
   "build.tileHint": "点击或拖动铺设地板 · Esc 停止",
+  "build.carpetHint": "拖动画出任意大小的地毯 · 点击放置小地毯 · Esc 取消",
+  "build.carpetMovingHint": "正在移动地毯 · 点击放下 · 拖动画出新的大小 · Esc 取消",
   "build.item.prop_sofa": "休闲沙发",
   "build.item.prop_coffee_bar": "咖啡吧台",
   "build.item.prop_arcade": "街机机台",
@@ -330,11 +341,9 @@ export const zhCN: TranslationDictionary = {
   "ledgers.totalRewards": "收到的点心",
   "ledgers.averageRating": "平均评分",
   "ledgers.lastRewarded": "上次投喂：{time}",
-  "ledgers.podBudget": "小队预算",
   "ledgers.turnsThisHour": "本小时轮次",
   "ledgers.tokensThisHour": "本小时 Token",
   "ledgers.spendToday": "今日花费",
-  "ledgers.pausedByBudget": "已暂停：达到小队预算上限",
 
   // ── Settings ─────────────────────────────────────────────────
   "settings.title": "公会小屋设置",
@@ -395,7 +404,7 @@ export const zhCN: TranslationDictionary = {
   "palette.terminalHandoff": "在终端中打开",
   "palette.source.claude": "Claude Code",
   "palette.source.codex": "Codex",
-  "palette.source.acp": "ACP",
+  "palette.source.acp": "Antigravity",
   "palette.source.guild": "公会",
   "palette.source.skill": "技能",
   "palette.source.plugin": "插件",
@@ -441,7 +450,15 @@ export const zhCN: TranslationDictionary = {
   ...zhCNGameplay,
   ...ZH_CN_HUD,
   ...zhCNModals,
+  ...zhCNActions,
+  ...zhCNAgents,
+  ...zhCNChains,
+  ...zhCNComposer,
+  ...zhCNHistory,
+  ...zhCNInspect,
+  ...zhCNPersona,
   ...zhCNSettings,
   ...zhCNReview,
+  ...zhCNSetup,
   ...zhCNShowcase,
 };

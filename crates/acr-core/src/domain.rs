@@ -27,14 +27,46 @@ pub enum CollaborationMode {
     HybridIsolated,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsksQuestions {
+    Native,
+    PlanOnly,
+    None,
+}
+
+impl HarnessKind {
+    pub fn asks_questions(self) -> AsksQuestions {
+        match self {
+            Self::ClaudeCode => AsksQuestions::Native,
+            Self::Codex => AsksQuestions::PlanOnly,
+            Self::Acp | Self::Byok => AsksQuestions::None,
+        }
+    }
+}
+
 /// Per-seat approval mode (§3.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
     #[default]
     Manual,
     AutoWorkspace,
+    Smart,
     FullControl,
+}
+
+impl ApprovalMode {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Manual => 0,
+            Self::AutoWorkspace => 1,
+            Self::Smart => 2,
+            Self::FullControl => 3,
+        }
+    }
 }
 
 /// Per-seat world autonomy mode (§6.3).
@@ -56,7 +88,7 @@ pub enum SeatRole {
     Worker,
 }
 
-/// Durable seat lifecycle independent of PixiJS visual animation state (P1-10).
+/// Durable seat lifecycle independent of visual animation state (P1-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SeatLifecycleState {
@@ -184,30 +216,73 @@ pub struct TownObject {
     pub metadata: Map<String, Value>,
 }
 
+fn default_agent_wakes() -> bool {
+    true
+}
+
+fn default_agent_turn_rate() -> Option<u32> {
+    Some(10)
+}
+
 /// Project Pod domain record (`projects`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectPod {
+    #[serde(default)]
+    pub project_settings: ProjectSettings,
     pub id: ProjectId,
     pub name: String,
     pub repo_path: Option<String>,
     pub repo_trust_hash: Option<String>,
+    #[serde(default)]
+    pub trusted: bool,
+    pub default_approval_mode: Option<ApprovalMode>,
+    #[serde(default = "default_agent_wakes")]
+    pub agent_wakes: bool,
+    #[serde(default = "default_agent_turn_rate")]
+    pub agent_turns_per_minute: Option<u32>,
     pub accent_color: String,
     /// Accessible shape/monogram pairing with accent_color (§8.3).
     pub shape_glyph: String,
     pub collaboration_mode: CollaborationMode,
+    /// Deprecated compatibility field. Always true for projects from the current schema.
     pub allow_multiple_seats_per_family: bool,
     pub coordinator_seat_id: Option<SeatId>,
     pub whiteboard_object_id: Option<ObjectId>,
     pub policy_revision: PolicyRevision,
     pub orphaned_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
-    #[serde(default)]
-    pub max_turns_per_hour: Option<u32>,
-    #[serde(default)]
-    pub max_tokens_per_hour: Option<i64>,
-    #[serde(default)]
-    pub max_spend_usd_per_day: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectPodDraft {
+    pub name: String,
+    pub repo_path: String,
+    pub accent_color: String,
+    pub shape_glyph: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::domain::deserialize_present"
+    )]
+    pub collaboration_mode: Option<CollaborationMode>,
+}
+
+pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProjectPodRequest {
+    pub client_request_id: String,
+    pub expected_daemon_epoch: i64,
+    pub draft: ProjectPodDraft,
 }
 
 /// Grid footprint of a Project Carpet (`rug_pod`) on the continuous Guildhouse floor.
@@ -240,8 +315,8 @@ pub struct ProjectWorkspaceSummary {
     pub turns_this_hour: u32,
 }
 
-/// Partial metadata & budget update payload for `update_project`.
-/// For nullable fields (`repo_path`, `max_*`), omitted key -> `None` (unchanged),
+/// Partial project update payload for `update_project`.
+/// For nullable fields (`repo_path`, `agent_turns_per_minute`), omitted key -> `None` (unchanged),
 /// explicit JSON `null` -> `Some(None)` (clear), and value -> `Some(Some(val))`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -261,32 +336,25 @@ pub struct UpdateProjectRequest {
     pub shape_glyph: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaboration_mode: Option<CollaborationMode>,
+    /// Deprecated compatibility field. Accepted and ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_multiple_seats_per_family: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_wakes: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_double_option"
     )]
-    pub max_turns_per_hour: Option<Option<u32>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub max_tokens_per_hour: Option<Option<i64>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub max_spend_usd_per_day: Option<Option<f64>>,
+    pub agent_turns_per_minute: Option<Option<u32>>,
     /// Optional daemon boot epoch fence; if supplied and != active epoch, rejects with Conflict (R4 P1 #2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_daemon_epoch: Option<crate::ids::DaemonEpoch>,
 }
 
-fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
@@ -322,6 +390,8 @@ pub struct AgentPreset {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatInstance {
+    #[serde(default)]
+    pub smart_approval: crate::approval_modes::SmartApproval,
     pub seat_id: SeatId,
     pub project_id: ProjectId,
     pub preset_id: PresetId,
@@ -329,6 +399,8 @@ pub struct SeatInstance {
     pub harness: HarnessKind,
     pub canonical_model_family: String,
     pub model_slug: String,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub seat_role: SeatRole,
     pub lifecycle_state: SeatLifecycleState,
     pub role_monogram: Option<String>,
@@ -336,8 +408,11 @@ pub struct SeatInstance {
     pub approval_mode: ApprovalMode,
     pub autonomy_mode: AutonomyMode,
     pub trust_profile: TrustProfile,
+    /// Stored for compatibility. Each turn launches its own CLI, so this has no effect.
     pub keep_warm: bool,
     pub user_paused: bool,
+    #[serde(default)]
+    pub user_asleep: bool,
 }
 
 /// Live summary of an active native subagent or teammate attached to a Seat.
@@ -357,4 +432,21 @@ pub struct SubagentSummary {
     pub status_label: String,
     pub active_tool: Option<String>,
     pub pending_approval_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSettingsState {
+    #[default]
+    None,
+    Accepted,
+    Changed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSettings {
+    pub state: ProjectSettingsState,
+    pub files: Vec<String>,
+    pub current_hash: Option<String>,
 }

@@ -1,4 +1,4 @@
-/** Recent diffs from this seat's threads + the pod's pinned artifacts with inline preview. */
+/** What this agent changed (per file, by turn or uncommitted) + the pod's pinned artifacts with inline preview. */
 import type { SeatInstance, WhiteboardArtifact } from "@acr/shared-types";
 import { Copy, Eye, EyeOff, FileCode2, Pin } from "lucide-react";
 import type { ReactElement } from "react";
@@ -12,6 +12,7 @@ import { ArtifactPreviewBox } from "../shared/artifactPreview";
 import { copyToClipboard } from "../shared/clipboard";
 import { DiffBlock, diffStats } from "../shared/DiffBlock";
 import { formatBytes, useFormatters } from "../shared/format";
+import { ChangesSection } from "./ChangesSection";
 
 function BreakablePath({ path }: { path: string }): ReactElement {
   const segments = path.split("/");
@@ -84,6 +85,7 @@ export function ArtifactsTab({ seat }: ArtifactsTabProps): ReactElement {
   const { t } = useI18n();
   const chatByThread = useGuildStore((state) => state.chatByThread);
   const board = useGuildStore((state) => state.whiteboardsByProject[seat.projectId]);
+  const reviewing = useGuildStore((state) => state.capabilities.diffReview);
   const diffs = useMemo(() => {
     const ownThreads = Object.entries(chatByThread).filter(
       ([key]) => key === seat.seatId || key.startsWith(`child:${seat.seatId}:`),
@@ -95,12 +97,13 @@ export function ArtifactsTab({ seat }: ArtifactsTabProps): ReactElement {
   }, [chatByThread, seat.seatId]);
   const artifacts = board?.artifacts ?? [];
 
-  if (diffs.length === 0 && artifacts.length === 0) {
+  if (!reviewing && diffs.length === 0 && artifacts.length === 0) {
     return <p className="py-10 text-center text-[13px] text-ink-muted">{t("artifacts.empty")}</p>;
   }
 
   return (
     <div className="flex flex-col gap-4">
+      {reviewing ? <ChangesSection seat={seat} /> : null}
       {artifacts.length > 0 ? (
         <section className="flex flex-col gap-2">
           <h3 className="pcr-display text-[13px] text-ink-soft">{t("artifacts.pinned")}</h3>
@@ -111,7 +114,7 @@ export function ArtifactsTab({ seat }: ArtifactsTabProps): ReactElement {
           </ul>
         </section>
       ) : null}
-      {diffs.length > 0 ? (
+      {!reviewing && diffs.length > 0 ? (
         <section className="flex flex-col gap-2">
           <h3 className="pcr-display text-[13px] text-ink-soft">{t("artifacts.diffs")}</h3>
           {diffs.map((diff) => {

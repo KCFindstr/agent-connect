@@ -48,6 +48,82 @@ function smoothstep(e0: number, e1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+// ── requested emotes ────────────────────────────────────────────────────────
+
+/** One-shot performances an agent can ask for (`cheer` reuses the celebration). */
+export const RIG_EMOTES = ["wave", "nod", "sparkle", "coffee", "happy", "focused", "think", "cheer"] as const;
+export type RigEmote = (typeof RIG_EMOTES)[number];
+export type TimedRigEmote = Exclude<RigEmote, "cheer">;
+
+export const EMOTE_DURATION_S: Readonly<Record<TimedRigEmote, number>> = {
+  wave: 2.4,
+  nod: 1.5,
+  sparkle: 2.2,
+  coffee: 4.6,
+  happy: 3.5,
+  focused: 3.5,
+  think: 3.2,
+};
+
+const EMOTE_EXPRESSION: Readonly<Record<TimedRigEmote, "happy" | "focused" | null>> = {
+  wave: "happy",
+  nod: null,
+  sparkle: "happy",
+  coffee: null,
+  happy: "happy",
+  focused: "focused",
+  think: "focused",
+};
+
+/** Plays one requested emote at a time; a new request replaces the running one. */
+export class EmotePlayer {
+  active: TimedRigEmote | null = null;
+  /** 0..1 progress through `active`. */
+  progress = 0;
+  /** Remaining speaking time (s): a light head bob while a line is on screen. */
+  talkLeft = 0;
+
+  play(emote: TimedRigEmote): void {
+    this.active = emote;
+    this.progress = 0;
+  }
+
+  talk(seconds: number): void {
+    if (Number.isFinite(seconds)) this.talkLeft = Math.min(Math.max(this.talkLeft, seconds), 12);
+  }
+
+  cancel(): void {
+    this.active = null;
+    this.progress = 0;
+    this.talkLeft = 0;
+  }
+
+  update(dt: number): void {
+    this.talkLeft = Math.max(0, this.talkLeft - dt);
+    if (!this.active) return;
+    this.progress += dt / EMOTE_DURATION_S[this.active];
+    if (this.progress >= 1) {
+      this.active = null;
+      this.progress = 0;
+    }
+  }
+
+  /** Smooth 0..1..0 envelope of `emote` (0 unless it is playing). */
+  weight(emote: TimedRigEmote): number {
+    if (this.active !== emote) return 0;
+    return smoothstep(0, 0.16, this.progress) * (1 - smoothstep(0.82, 1, this.progress));
+  }
+
+  /** Fades in and out with the spoken line. */
+  get talkWeight(): number {
+    return Math.min(1, this.talkLeft / 0.4);
+  }
+
+  get expression(): "happy" | "focused" | null {
+    return this.active ? EMOTE_EXPRESSION[this.active] : null;
+  }
+}
+
 // ── idle gestures ───────────────────────────────────────────────────────────
 
 /** Gestures the scheduler can play (`wingStretch` and `nod` come from their own timers). */
@@ -85,6 +161,8 @@ export class IdleGestureScheduler {
   started = 0;
   private wait: number;
   private wingWait: number;
+  /** Calibration harness: no gesture starts on its own. */
+  private held = false;
   private readonly rng: SeededRandom;
 
   constructor(
@@ -125,6 +203,7 @@ export class IdleGestureScheduler {
       }
       return;
     }
+    if (this.held) return;
     if (ctx.sleeping) {
       this.wait -= dt;
       if (this.wait <= 0) this.start("nod");
@@ -145,6 +224,14 @@ export class IdleGestureScheduler {
       }
     }
     if (this.wait <= 0) this.start(this.pick(ctx));
+  }
+
+  /** Calibration harness only: stop gestures starting on their own, then play `kind` (if given) toward side +1. */
+  holdForCalibration(kind: IdleGestureId | null): void {
+    this.held = true;
+    if (!kind) return;
+    this.start(kind);
+    this.side = 1;
   }
 
   private start(kind: IdleGestureId): void {

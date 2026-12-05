@@ -14,7 +14,10 @@ export interface TurnStep {
   animation?: DerivedAnimationState;
   hint?: SeatActivityHint | null;
   exchange?: { fromSeatId: SeatId; toSeatId: SeatId };
+  mention?: { fromSeatId: SeatId; toSeatId: SeatId; preview: string };
   chime?: "complete" | "mention";
+  /** Says one of the persona's own sample lines, as a real agent would through `world_speak`. */
+  speak?: "happy";
   /** Seat whose runtime the animation / hint applies to (defaults to the replying seat). */
   seatId?: SeatId;
 }
@@ -91,7 +94,7 @@ export function scriptPromptReply(ctx: ReplyContext): TurnStep[] {
   steps.push(...workSteps(ctx, locale));
   for (const mention of ctx.mentions) steps.push(...scriptMentionHandoff(ctx.seat, mention, ctx.text, locale));
   steps.push(
-    { delayMs: 1100, entries: [agentMessage(ctx.seat.seatId, ctx.speaker, translate(locale, "demo.reply.final", { quoted: quoteOf(ctx.text) }))], chime: "complete" },
+    { delayMs: 1100, entries: [agentMessage(ctx.seat.seatId, ctx.speaker, translate(locale, "demo.reply.final", { quoted: quoteOf(ctx.text) }))], chime: "complete", speak: "happy" },
     { delayMs: 600, animation: "ready_hot", hint: null },
   );
   return steps;
@@ -108,6 +111,7 @@ function scriptMentionHandoff(from: SeatInstance, to: SeatInstance, text: string
       hint: { text: translate(locale, "demo.reply.mentionNeedsMe", { name: from.displayName }), toolLabel: null },
       threadKey: to.seatId,
       entries: [exchangeEntry("from", from.seatId, to.seatId, from.displayName, "ask", ask)],
+      mention: { fromSeatId: from.seatId, toSeatId: to.seatId, preview: text },
       chime: "mention",
     },
     {

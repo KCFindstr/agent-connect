@@ -47,6 +47,9 @@ export type { GuildModalProps, GuildModalSize } from "./GuildModal";
 export { GuildPanel } from "./GuildPanel";
 export type { GuildPanelPadding, GuildPanelProps, GuildPanelVariant } from "./GuildPanel";
 
+export { GuildPopover, placePopover } from "./GuildPopover";
+export type { GuildPopoverProps, PopoverPlacement } from "./GuildPopover";
+
 export { GuildRibbonHeader } from "./GuildRibbonHeader";
 export type { GuildRibbonHeaderProps } from "./GuildRibbonHeader";
 

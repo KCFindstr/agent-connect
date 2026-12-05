@@ -1,0 +1,76 @@
+import type { ApprovalMode, HarnessKind, SmartApproval } from "./domain";
+import type { IsoTimestamp } from "./ids";
+
+import type { AttachmentSupport } from "./policy";
+
+export type HarnessInstallState = "ready" | "untested_version" | "signed_out" | "outdated" | "handshake_failed" | "blocked" | "missing";
+export type HarnessAuth = "signed_in" | "signed_out" | "unknown";
+
+export interface HarnessQuotaWindow {
+  label: string;
+  usedPercent: number | null;
+  windowMinutes: number | null;
+  resetsAt: IsoTimestamp | null;
+}
+
+export interface HarnessModelOption {
+  smartApproval?: SmartApproval;
+  id: string;
+  label: string;
+  isDefault: boolean;
+  efforts: string[];
+  defaultEffort: string | null;
+  description: string | null;
+  attachmentSupport?: AttachmentSupport;
+  inputs: ("text" | "image" | "audio" | "video" | "pdf")[] | null;
+}
+
+export interface ApprovalModeEffect {
+  asksFor: ("edit" | "command" | "network" | "outside_workspace")[];
+  sandbox: "read_only" | "workspace" | "none" | "cli_default";
+  network: boolean;
+  reviewer: "user" | "cli";
+}
+
+export type WindowsSandbox = "ready" | "missing" | "unknown" | "not_applicable";
+
+export interface HarnessHealth {
+  approvalModeEffects?: Record<ApprovalMode, ApprovalModeEffect>;
+  smartApproval?: SmartApproval;
+  projectFilesIsolated?: boolean;
+  windowsSandbox?: WindowsSandbox;
+  harness: HarnessKind;
+  displayName: string;
+  state: HarnessInstallState;
+  version: string | null;
+  testedVersion: string | null;
+  minimumVersion: string | null;
+  displayPath: string | null;
+  auth: HarnessAuth;
+  accountLabel: string | null;
+  quota: HarnessQuotaWindow[];
+  models: HarnessModelOption[];
+  attachmentSupport?: AttachmentSupport;
+  modelChange?: "next_turn" | "new_session";
+  reasonCode: string | null;
+  checkedAt: IsoTimestamp;
+}
+
+export type CompanionHarnessHealth = Omit<HarnessHealth, "displayPath" | "quota">;
+export type HarnessSignInCommand = "codex login" | "claude auth login" | "agy acp --login";
+
+export interface SetupState {
+  completedAt: IsoTimestamp | null;
+  lastStep: string | null;
+}
+
+export type SetupStatePatch = Partial<SetupState>;
+
+export interface RepositoryInspection {
+  isGit: boolean;
+  branch: string | null;
+  /** Null when the status could not be read within the limits (a very large or shared repository). */
+  dirty: boolean | null;
+  remoteHost: string | null;
+  displayName: string;
+}

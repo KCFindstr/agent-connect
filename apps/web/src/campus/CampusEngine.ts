@@ -35,20 +35,24 @@ import { advanceFrameDeadline, maxPixelRatioFor, shouldRenderFrame, simulationSt
 import { FurnitureLayer, type PodTablePlacement } from "./FurnitureLayer";
 import {
   buildOccupancy,
+  carpetAt,
   draftRugFootprint,
   placementCells,
   resolveItemSpec,
+  RUG_MAX_SPAN,
   rugBounds,
   seatPlacementFor,
   validatePlacement,
 } from "./furnitureGeometry";
 import { DEFAULT_HOVER_TIP_DELAY_MS, HoverCardController, clampHoverTipDelayMs } from "./hoverTiming";
-import { collectIdleDecorSpots } from "./idleLife";
+import { emoteForEmotion, emoteFromName, resolveErrandTarget, type SeatCampusAction } from "./agentActions";
+import { collectErrandSpots, collectIdleDecorSpots } from "./idleLife";
 import { InputRouter } from "./InputRouter";
 import {
   DEFAULT_ISO,
   boundsContainTile,
   cellKey,
+  cellsOfBounds,
   computeOffscreenEdgeArrow,
   createIsoProjection,
   isPointInViewport,
@@ -78,6 +82,7 @@ import {
   EMPTY_CAMPUS_SELECTION,
   type AssetLoadReport,
   type BuildModeState,
+  type BellTagOverlayItem,
   type BuildPlacementDraft,
   type BuildPlacementPreview,
   type CampusActionCallbacks,
@@ -297,6 +302,8 @@ export class CampusEngine {
   private tileBrushLastTile: { gx: number; gz: number } | null = null;
   private tileBrushCapNotified = false;
   private readonly tileBrushStroke = new Map<string, TownTile>();
+  /** A Project Carpet being drawn by dragging: the tile the press began on, and whether the pointer has left it. */
+  private rugDraw: { anchor: { gx: number; gz: number }; dragged: boolean } | null = null;
   private lastPointer: Vec2 | null = null;
   private hoverSignature = "";
   private rightInsetPx = 0;
@@ -331,6 +338,8 @@ export class CampusEngine {
   private rugHoverPodId: ProjectId | null = null;
   private tagHoverPodId: ProjectId | null = null;
   private hoveredPodId: ProjectId | null = null;
+  /** Quest Bell under the pointer (outside Build Mode): shows which project's quests it rings. */
+  private hoveredBellId: ObjectId | null = null;
   private readonly podHover = new HoverCardController<ProjectId>();
   /** Character hover/focus sources: 3D character billboard, DOM nameplate pointer hover, and keyboard focus. */
   private rigHoverSeatId: SeatId | null = null;
@@ -400,6 +409,8 @@ export class CampusEngine {
       renderer = new WebGLRenderer({
         antialias: this.graphicsQuality !== "eco",
         alpha: true,
+        // Characters and things you can click mark the stencil so the dark mood wash spares them a little.
+        stencil: true,
         powerPreference: "default",
       });
     } catch (error) {
@@ -689,6 +700,10 @@ export class CampusEngine {
         this.cancelTileBrush();
       }
     }
+    if (this.rugDraw && !this.isRugDraft()) {
+      this.input?.cancel();
+      this.rugDraw = null;
+    }
     this.layers?.tileMap.setBuildMode(state.enabled);
     this.layers?.characters.setIdlePausedForBuild(state.enabled, this.reduceMotion);
     this.layers?.furniture.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
@@ -708,8 +723,10 @@ export class CampusEngine {
       this.rigHoverSeatId !== null ||
       this.plateHoverSeatId !== null ||
       this.focusSeatId !== null ||
-      this.seatHover.hasWork;
+      this.seatHover.hasWork ||
+      this.hoveredBellId !== null;
     this.hoverSignature = "";
+    this.setHoveredBell(null);
     this.layers?.furniture.setHover(null);
     this.clearPodHover();
     this.clearSeatHover();
@@ -813,6 +830,29 @@ export class CampusEngine {
   triggerCelebration(seatId: SeatId): void {
     this.markRenderDirty(true);
     this.layers?.characters.triggerCelebration(seatId);
+  }
+
+  /** Perform what an agent asked for: an emote, a walk, or the face and head bob of a spoken line. */
+  performSeatAction(action: SeatCampusAction): void {
+    const characters = this.layers?.characters;
+    if (!characters) return;
+    this.markRenderDirty(true);
+    switch (action.kind) {
+      case "emote":
+        characters.playEmote(action.seatId, emoteFromName(action.emote));
+        return;
+      case "move": {
+        const target = this.index ? resolveErrandTarget(action.target, action.seatId, this.index.seats, this.index.objects) : null;
+        if (target) characters.requestErrand(action.seatId, target);
+        return;
+      }
+      case "talk": {
+        characters.talkFor(action.seatId, action.seconds);
+        const emote = emoteForEmotion(action.emotion);
+        if (emote) characters.playEmote(action.seatId, emote);
+        return;
+      }
+    }
   }
 
   focusSeat(seatId: SeatId, rightInsetPx: number = this.rightInsetPx): boolean {
@@ -1039,6 +1079,7 @@ export class CampusEngine {
       this.externalDragCleanup !== null ||
       this.objectDragId !== null ||
       this.tileBrushActive ||
+      this.rugDraw !== null ||
       (this.layers?.characters.isDragging ?? false)
     );
   }
@@ -1054,6 +1095,7 @@ export class CampusEngine {
     this.clearExternalDropPreview();
     this.input?.cancel();
     this.resetTileBrushState(true);
+    this.rugDraw = null;
     if (this.dragCompat) this.endCharacterDrag();
   }
 
@@ -1255,6 +1297,9 @@ export class CampusEngine {
       case "trigger_celebration":
         this.triggerCelebration(command.seatId);
         return;
+      case "seat_action":
+        this.performSeatAction(command.action);
+        return;
       case "set_mention_target":
         this.setMentionTarget(command.target);
         return;
@@ -1282,7 +1327,7 @@ export class CampusEngine {
       dash: this.loader.utilityTexture("dash"),
       sparkle: this.loader.utilityTexture("sparkle"),
     });
-    const lighting = new LightingRig(this.loader.utilityTexture("glow"), this.guildTheme);
+    const lighting = new LightingRig(this.loader.utilityTexture("glow"), this.guildTheme, this.hasStencil());
     passes.backdrop.add(tileMap.floorRoot);
     passes.walls.add(tileMap.wallRoot);
     passes.decals.add(furnitureLayer.decalRoot, characters.groundRoot, fx.groundRoot);
@@ -1355,7 +1400,7 @@ export class CampusEngine {
     });
     const { passes } = layers;
     if (rebuildLighting) {
-      lighting = new LightingRig(this.loader.utilityTexture("glow"), this.guildTheme);
+      lighting = new LightingRig(this.loader.utilityTexture("glow"), this.guildTheme, this.hasStencil());
       if (this.host) this.vignetteCleanup = lighting.attachVignette(this.host);
       lighting.setMood(this.mood, true);
     }
@@ -1373,6 +1418,7 @@ export class CampusEngine {
 
     tileMap.setTiles(this.index.tiles, this.index.bounds);
     if (this.tileBrushStroke.size > 0) tileMap.setPreviewTiles(this.tileBrushStroke);
+    furnitureLayer.setFocusObjects(this.interactiveObjectIds());
     furnitureLayer.setObjects(this.index.objects, this.podTables);
     tileMap.setPods(this.podLayouts, (id) => furnitureLayer.getObjectCenter(id));
     furnitureLayer.setSelectedObject(this.scene.selection.objectId);
@@ -1405,6 +1451,7 @@ export class CampusEngine {
     this.podTables = this.podLayouts.flatMap((p) => (p.tableTile ? [{ projectId: p.projectId, tile: p.tableTile }] : []));
 
     const tilesChanged = layers.tileMap.setTiles(this.index.tiles, this.index.bounds);
+    layers.furniture.setFocusObjects(this.interactiveObjectIds());
     layers.furniture.setObjects(this.index.objects, this.podTables);
     this.applyViewportCulling(layers);
     const podsChanged = layers.tileMap.setPods(this.podLayouts, (id) => layers.furniture.getObjectCenter(id));
@@ -1426,6 +1473,7 @@ export class CampusEngine {
       walkable: this.index.walkable,
       blocked: blockedKeys,
       spots: collectIdleDecorSpots(this.index.objects, furniture, this.index.walkable, blockedKeys),
+      errandSpots: collectErrandSpots(this.index.objects, furniture, this.index.walkable, blockedKeys),
     });
     layers.characters.sync(this.index, homes, this.walkOnDrop);
     // P2-2: If the snapshot removed the seat currently being dragged, cancel the full gesture cleanly.
@@ -1461,6 +1509,8 @@ export class CampusEngine {
   private refreshOverlayItems(): void {
     const selection = this.scene.selection;
     const items = buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId, this.hoveredSeatId);
+    const bellTag = this.bellTagItem();
+    if (bellTag) items.push(bellTag);
     this.overlay.setItems(items.filter((item) => {
       if (item.kind === "bubble") return this.showSpeechBubbles;
       if (item.kind !== "nameplate" || this.showNameplates === "always") return true;
@@ -2000,6 +2050,21 @@ export class CampusEngine {
     layers.passes.world.updateMatrixWorld();
   }
 
+  /** The drawing buffer really has a stencil (the lighter focus wash depends on it). */
+  private hasStencil(): boolean {
+    return this.renderer?.getContext().getContextAttributes()?.stencil === true;
+  }
+
+  /** Furniture a click does something with: seated desks, project whiteboards and Quest Bells. */
+  private interactiveObjectIds(): Set<ObjectId> {
+    const ids = new Set<ObjectId>();
+    for (const seat of this.index.seats) if (seat.seatObjectId) ids.add(seat.seatObjectId);
+    for (const obj of this.index.objects) {
+      if (obj.kind === "quest_bell" || (obj.kind === "guild_whiteboard" && obj.projectId)) ids.add(obj.id);
+    }
+    return ids;
+  }
+
   /** Backdrop → walls → (clear depth) → decals → depth-sorted world (see the module doc). */
   private renderPasses(renderer: WebGLRenderer, passes: RenderPasses): void {
     const camera = this.camera.sync();
@@ -2076,6 +2141,12 @@ export class CampusEngine {
     for (const item of this.overlay.getItems()) {
       if (item.kind === "project_tag") {
         this.placeProjectTag(item.key, item.projectId, viewport);
+        continue;
+      }
+      if (item.kind === "bell_tag") {
+        // Under the bell's base, like a character's nameplate.
+        const center = layers.furniture.getObjectCenter(item.objectId);
+        place(item.key, center ? { x: center.gx, y: 0, z: center.gz } : null, 0, 12);
         continue;
       }
       if (item.kind === "subagent_badge") {
@@ -2226,6 +2297,7 @@ export class CampusEngine {
             midScreen,
             viewport,
             rightInsetPx: this.rightInsetPx,
+            raisedHandSide: layers.characters.getLeadRig(item.seatId)?.raisedHandSide,
             isPointOccluded: (sx, sy) => this.isAnchorOccluded(sx, sy, ownerPlaneDepthSum, item.seatId),
           });
           if (finalPos) this.writeAnchor(item.key, finalPos.x, finalPos.y, true, 0);
@@ -2306,7 +2378,8 @@ export class CampusEngine {
       isInteractive: () => this.status === "ready",
       hitTest: (sx, sy) => this.hitTestScreen(sx, sy),
       isBuildPlacing: () => this.status === "ready" && this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
-      isTileBrushing: () => this.status === "ready" && this.build.enabled && this.isTileBrushDraft() && this.objectDragId === null,
+      isTileBrushing: () =>
+        this.status === "ready" && this.build.enabled && (this.isTileBrushDraft() || this.isRugDraft()) && this.objectDragId === null,
       reduceMotion: () => this.reduceMotion,
       onPointerDown: () => this.clearHoverState(),
       onCameraGestureMove: () => this.markRenderDirty(true),
@@ -2315,9 +2388,11 @@ export class CampusEngine {
       onDragStart: (hit, sx, sy) => this.handleDragStart(hit, sx, sy),
       onDragMove: (sx, sy, vx) => this.handleDragMove(sx, sy, vx),
       onDragEnd: (sx, sy, cancelled) => this.handleDragEnd(sx, sy, cancelled),
-      onTileBrushStart: (sx, sy) => this.handleTileBrushStart(sx, sy),
-      onTileBrushMove: (sx, sy) => this.handleTileBrushMove(sx, sy),
-      onTileBrushEnd: (sx, sy, cancelled) => this.handleTileBrushEnd(sx, sy, cancelled),
+      // A carpet draft draws its rectangle with the same press-drag-release stroke as the floor brush.
+      onTileBrushStart: (sx, sy) => (this.isRugDraft() ? this.handleRugDrawStart(sx, sy) : this.handleTileBrushStart(sx, sy)),
+      onTileBrushMove: (sx, sy) => (this.rugDraw ? this.handleRugDrawMove(sx, sy) : this.handleTileBrushMove(sx, sy)),
+      onTileBrushEnd: (sx, sy, cancelled) =>
+        this.rugDraw ? this.handleRugDrawEnd(sx, sy, cancelled) : this.handleTileBrushEnd(sx, sy, cancelled),
       onBuildMove: (sx, sy) => {
         if (this.status !== "ready") return;
         this.lastPointer = { x: sx, y: sy };
@@ -2392,7 +2467,33 @@ export class CampusEngine {
         }
       }
     }
+    this.setHoveredBell(
+      !this.build.enabled && !this.isHoverBlocked() && hit?.kind === "object" && this.index.objectsById.get(hit.objectId)?.kind === "quest_bell"
+        ? hit.objectId
+        : null,
+    );
     this.callbacks.onHoverChange?.(hit);
+  }
+
+  private setHoveredBell(objectId: ObjectId | null): void {
+    if (objectId === this.hoveredBellId) return;
+    this.hoveredBellId = objectId;
+    this.refreshOverlayItems();
+  }
+
+  /** The hovered bell's label: the live project of the carpet under it. */
+  private bellTagItem(): BellTagOverlayItem | null {
+    const bell = this.hoveredBellId ? this.index.objectsById.get(this.hoveredBellId) : undefined;
+    if (!bell) return null;
+    const projectId = carpetAt(this.index.objects, bell.gx, bell.gz)?.projectId ?? null;
+    const pod = projectId ? this.index.podsById.get(projectId) : undefined;
+    const live = pod && pod.orphanedAt === null ? pod : null;
+    return {
+      key: `bell:${bell.id}`,
+      kind: "bell_tag",
+      objectId: bell.id,
+      project: live ? { name: live.name, accentColor: live.accentColor, shapeGlyph: live.shapeGlyph } : null,
+    };
   }
 
   private handleClick(hit: CampusHitResult | null, sx: number, sy: number): void {
@@ -2702,6 +2803,70 @@ export class CampusEngine {
     return this.activeDraft()?.mode === "tile";
   }
 
+  private isRugDraft(): boolean {
+    const draft = this.activeDraft();
+    return draft !== null && draft.mode !== "tile" && draft.stationKind === "rug_pod";
+  }
+
+  private handleRugDrawStart(sx: number, sy: number): boolean {
+    if (this.status !== "ready" || this.hasActiveDrag()) return false;
+    const ground = this.camera.screenToGround(sx, sy);
+    this.rugDraw = { anchor: { gx: Math.floor(ground.gx), gz: Math.floor(ground.gz) }, dragged: false };
+    this.lastPointer = { x: sx, y: sy };
+    this.updateBuildPreview(sx, sy);
+    return true;
+  }
+
+  private handleRugDrawMove(sx: number, sy: number): void {
+    if (!this.rugDraw || this.status !== "ready") return;
+    this.lastPointer = { x: sx, y: sy };
+    this.updateBuildPreview(sx, sy);
+  }
+
+  private handleRugDrawEnd(sx: number, sy: number, cancelled: boolean): void {
+    if (!this.rugDraw) return;
+    const inside = this.isLocalInsideViewport(sx, sy);
+    const live = !cancelled && inside && this.status === "ready" && this.isRugDraft();
+    if (live) this.updateBuildPreview(sx, sy);
+    const preview = this.buildPreview;
+    this.rugDraw = null;
+    if (live && preview?.valid) this.callbacks.onBuildPlace?.(preview);
+    if (inside && !cancelled) {
+      this.lastPointer = { x: sx, y: sy };
+      this.updateBuildPreview(sx, sy);
+    } else {
+      this.lastPointer = null;
+      this.setBuildPreview(null);
+    }
+  }
+
+  /** The rectangle being drawn from the press tile to `tile`, as a carpet corner and rot-0 size; null until the pointer leaves the press tile. */
+  private drawnRug(tile: { gx: number; gz: number }, rot: number): { gx: number; gz: number; w: number; h: number } | null {
+    const draw = this.rugDraw;
+    if (!draw) return null;
+    if (!draw.dragged && tile.gx === draw.anchor.gx && tile.gz === draw.anchor.gz) return null;
+    draw.dragged = true;
+    const span = (from: number, to: number): [number, number] =>
+      to >= from ? [from, Math.min(to, from + RUG_MAX_SPAN - 1)] : [Math.max(to, from - RUG_MAX_SPAN + 1), from];
+    const [x0, x1] = span(draw.anchor.gx, tile.gx);
+    const [z0, z1] = span(draw.anchor.gz, tile.gz);
+    const spanX = x1 - x0 + 1;
+    const spanZ = z1 - z0 + 1;
+    // Stored sizes are rot-0 (`rugBounds` swaps them back for quarter turns).
+    const quarterTurn = normalizeRot(rot) % 2 === 1;
+    return { gx: x0, gz: z0, w: quarterTurn ? spanZ : spanX, h: quarterTurn ? spanX : spanZ };
+  }
+
+  /** Cells under every other Project Carpet: carpets may touch but never overlap, so each tile belongs to one project. */
+  private carpetOccupancy(furniture: FurnitureManifest, excludeObjectId: ObjectId | null): Map<string, ObjectId> {
+    const occupancy = new Map<string, ObjectId>();
+    for (const object of this.index.objects) {
+      if (object.kind !== "rug_pod" || object.id === excludeObjectId) continue;
+      for (const cell of cellsOfBounds(rugBounds(object, furniture))) occupancy.set(cellKey(cell.gx, cell.gz), object.id);
+    }
+    return occupancy;
+  }
+
   private resetTileBrushState(hideGhost: boolean): void {
     const hadStroke = this.tileBrushActive || this.tileBrushStroke.size > 0;
     this.tileBrushActive = false;
@@ -2870,33 +3035,38 @@ export class CampusEngine {
     }
     const item = resolveItemSpec(pack.furniture, draft.stationKind, draft.assetId);
     const moving = draft.movingObjectId ? this.index.objectsById.get(draft.movingObjectId) : undefined;
-    const draftMetadata: Record<string, unknown> =
-      moving?.metadata ??
-      (draft.stationKind === "rug_pod" ? { ...draftRugFootprint(pack.furniture) } : {});
+    const drawn = draft.stationKind === "rug_pod" ? this.drawnRug(tile, draft.rot) : null;
+    const corner = drawn ?? tile;
+    const draftMetadata: Record<string, unknown> = drawn
+      ? { w: drawn.w, h: drawn.h }
+      : (moving?.metadata ?? (draft.stationKind === "rug_pod" ? { ...draftRugFootprint(pack.furniture) } : {}));
     const cells = placementCells(pack.furniture, {
       kind: draft.stationKind,
       assetId: draft.assetId,
-      gx: tile.gx,
-      gz: tile.gz,
+      gx: corner.gx,
+      gz: corner.gz,
       rot: draft.rot,
       metadata: draftMetadata,
     });
-    // Project Carpets lie under furniture: they neither block nor get blocked by it.
+    // Project Carpets lie under furniture: they neither block nor get blocked by it, only by other carpets.
     const occupancy =
-      draft.stationKind === "rug_pod" ? new Map<string, ObjectId>() : this.furnitureOccupancy(pack.furniture, draft.movingObjectId);
+      draft.stationKind === "rug_pod"
+        ? this.carpetOccupancy(pack.furniture, draft.movingObjectId)
+        : this.furnitureOccupancy(pack.furniture, draft.movingObjectId);
     const { valid, blockedReason } = validatePlacement(cells, occupancy, this.index.walkable);
     const pod = this.podLayouts.find((p) => boundsContainTile(p.rug, tile.gx + 0.5, tile.gz + 0.5)) ?? null;
     const preview: BuildPlacementPreview = {
       assetId: item?.id ?? draft.assetId,
       stationKind: draft.stationKind,
-      gx: tile.gx,
-      gz: tile.gz,
+      gx: corner.gx,
+      gz: corner.gz,
       rot: draft.rot,
       cells,
       valid,
       blockedReason,
       snappedProjectId: pod?.projectId ?? null,
       movingObjectId: draft.movingObjectId,
+      ...(drawn ? { rugSize: { w: drawn.w, h: drawn.h } } : {}),
     };
     let snap: GhostPodSnap | null = null;
     if (pod) {

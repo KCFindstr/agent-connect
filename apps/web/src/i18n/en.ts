@@ -1,10 +1,18 @@
 import { EN_ACTIVITY } from "./en.activity";
+import { enActions } from "./en.actions";
+import { enAgents } from "./en.agents";
 import { enDemo } from "./en.demo";
 import { enGameplay } from "./en.gameplay";
+import { enChains } from "./en.chains";
+import { enComposer } from "./en.composer";
+import { enHistory } from "./en.history";
+import { enInspect } from "./en.inspect";
 import { EN_HUD } from "./en.hud";
 import { enModals } from "./en.modals";
+import { enPersona } from "./en.persona";
 import { enSettings } from "./en.settings";
 import { enReview } from "./en.review";
+import { enSetup } from "./en.setup";
 import { enShowcase } from "./en.showcase";
 
 /**
@@ -19,6 +27,8 @@ export const en = {
 
   // ── Common ───────────────────────────────────────────────────
   "common.close": "Close",
+  "common.maximize": "Fill the window",
+  "common.restoreSize": "Restore size",
   "common.cancel": "Cancel",
   "common.confirm": "Confirm",
   "common.save": "Save",
@@ -34,13 +44,14 @@ export const en = {
   "common.dismiss": "Dismiss",
   "common.more": "More",
   "common.copy": "Copy",
+  "common.refresh": "Refresh",
   "common.copied": "Copied!",
   "common.resizePanel": "Resize panel",
   "common.percent": "{value}%",
 
   // ── HUD ──────────────────────────────────────────────────────
   "hud.guildCoins": "Guild Coins",
-  "hud.pendingApprovals": "{count} awaiting approval",
+  "hud.pendingApprovals": "{count} waiting on you",
   "hud.seatsActive": "{active}/{total} companions active",
   "hud.daemon.connected": "Guildhouse online",
   "hud.daemon.reconnecting": "Reconnecting to the guildhouse…",
@@ -68,7 +79,7 @@ export const en = {
   "campus.state.idle_sleeping": "Napping",
   "campus.state.ready_hot": "Ready",
   "campus.state.running_turn": "Working",
-  "campus.state.awaiting_approval": "Needs your approval",
+  "campus.state.awaiting_approval": "Blocked",
   "campus.station.coding_desk": "Coding Desk",
   "campus.station.browser_bay": "Browser Bay",
   "campus.station.drawing_corner": "Drawing Corner",
@@ -81,7 +92,7 @@ export const en = {
     "2.5D Guildhouse campus. Drag or right-drag to pan, scroll or pinch to zoom, WASD or arrow keys to move the camera.",
   "campus.renderer.contextLost": "Repainting the guildhouse…",
   "campus.renderer.failed": "The campus canvas couldn't start: WebGL is unavailable on this device.",
-  "campus.overlay.openApprovals": "{name}: {count} awaiting approval · open Approvals",
+  "campus.overlay.openApprovals": "{name}: {count} waiting on you · open Approvals",
   "campus.overlay.panTo": "Pan to {name}",
   "campus.overlay.mentioned": "Mentioned",
   "campus.overlay.inspect": "Inspect {name}",
@@ -89,7 +100,6 @@ export const en = {
   "campus.overlay.preview": "Live preview",
   "campus.projectTag.open": "Open {name} in the Project Showcase",
   "campus.projectTag.seats": "Active seats: {count}",
-  "campus.projectTag.pending": "Awaiting approval: {count}",
   "campus.projectTag.crew": "{active}/{total} active",
   "campus.projectTag.seated": "{count} seated",
   "campus.projectTag.seatedOne": "1 seated",
@@ -99,14 +109,10 @@ export const en = {
   "campus.projectTag.worktreeOne": "1 worktree",
   "campus.projectTag.quests": "{count} quests",
   "campus.projectTag.questOne": "1 quest",
-  "campus.projectTag.awaitingSeal": "{count} awaiting seal",
+  "campus.projectTag.awaitingSeal": "{count} waiting on you",
   "campus.projectTag.spendToday": "{spent} today",
-  "campus.projectTag.spendOfCap": "{spent} / {cap} today",
-  "campus.projectTag.spendCapOnly": "Cap {cap}/day",
   "campus.projectTag.turnsThisHour": "{used} turns/hr",
   "campus.projectTag.turnOne": "1 turn/hr",
-  "campus.projectTag.turnsOfCap": "{used}/{cap} turns/hr",
-  "campus.projectTag.turnsCapOnly": "Cap {cap} turns/hr",
   "campus.projectTag.manageCue": "Click to manage project",
   "campus.nameplate.underMinute": "<1m",
   "campus.nameplate.minutes": "{count}m",
@@ -127,8 +133,7 @@ export const en = {
   "seat.role.worker": "Worker",
   "seat.trust.untrusted": "Untrusted workspace",
   "seat.trust.user_trusted": "Trusted workspace",
-  "seat.paused": "Paused",
-  "seat.keepWarm": "Keep warm",
+  "seat.paused": "Stopped",
   "seat.portraitLabel": "{name} · {state}",
   "seat.transport.stopped": "Stopped",
   "seat.transport.starting": "Waking up…",
@@ -152,9 +157,7 @@ export const en = {
   "inspector.field.trust": "Trust",
   "inspector.field.activeTool": "Active tool",
   "inspector.field.writerLease": "Writer lease",
-  "inspector.pause": "Pause seat",
-  "inspector.resume": "Resume seat",
-  "inspector.interrupt": "Interrupt turn",
+  "inspector.interrupt": "Stop",
   "inspector.partyEmpty": "No party members dispatched right now.",
   "inspector.tier.approval_and_cancel": "Approve & cancel only",
   "inspector.tier.direct_native_thread": "Direct thread",
@@ -202,11 +205,15 @@ export const en = {
   "approvalMode.auto_workspace": "Auto Workspace",
   "approvalMode.auto_workspace.description":
     "Edits inside the workspace run on their own; anything beyond asks first.",
+  "approvalMode.smart": "Smart",
+  "approvalMode.smart.description": "The CLI's own reviewer clears routine requests; you are asked about the rest.",
+  "approvalMode.smart.cli_version": "Needs a newer version of this CLI.",
+  "approvalMode.smart.model": "The chosen model has no Smart mode.",
+  "approvalMode.smart.account": "This account does not include Smart mode.",
+  "approvalMode.smart.not_offered": "This CLI has no Smart mode.",
   "approvalMode.full_control": "Full Control",
-  "approvalMode.full_control.description":
-    "Runs everything without asking. Only for trusted, sandboxed workspaces.",
-  "approvalMode.full_control.warning":
-    "Full Control lets this companion run any command without asking you.",
+  "approvalMode.full_control.description": "Never waits for permission. Questions still reach you.",
+  "approvalMode.full_control.warning": "Full Control lets this companion run any command without your permission.",
 
   // ── Autonomy modes ───────────────────────────────────────────
   "autonomyMode.label": "Guildhouse autonomy",
@@ -260,6 +267,8 @@ export const en = {
   "build.category.carpets": "Carpets",
   "build.category.floors": "Floors",
   "build.tileHint": "Click or drag to paint floor tiles · Esc to stop",
+  "build.carpetHint": "Drag to draw a carpet of any size · click for a small one · Esc to cancel",
+  "build.carpetMovingHint": "Moving the carpet · click to drop it · drag to draw a new size · Esc to cancel",
   "build.item.prop_sofa": "Lounge Sofa",
   "build.item.prop_coffee_bar": "Coffee Bar",
   "build.item.prop_arcade": "Arcade Cabinet",
@@ -340,11 +349,9 @@ export const en = {
   "ledgers.totalRewards": "Treats received",
   "ledgers.averageRating": "Average rating",
   "ledgers.lastRewarded": "Last treated {time}",
-  "ledgers.podBudget": "Pod budget",
   "ledgers.turnsThisHour": "Turns this hour",
   "ledgers.tokensThisHour": "Tokens this hour",
   "ledgers.spendToday": "Spend today",
-  "ledgers.pausedByBudget": "Paused: pod budget reached",
 
   // ── Settings ─────────────────────────────────────────────────
   "settings.title": "Guildhouse Settings",
@@ -406,7 +413,7 @@ export const en = {
   "palette.terminalHandoff": "Opens in terminal",
   "palette.source.claude": "Claude Code",
   "palette.source.codex": "Codex",
-  "palette.source.acp": "ACP",
+  "palette.source.acp": "Antigravity",
   "palette.source.guild": "Guild",
   "palette.source.skill": "Skill",
   "palette.source.plugin": "Plugin",
@@ -452,7 +459,15 @@ export const en = {
   ...enGameplay,
   ...EN_HUD,
   ...enModals,
+  ...enActions,
+  ...enAgents,
+  ...enChains,
+  ...enComposer,
+  ...enHistory,
+  ...enInspect,
+  ...enPersona,
   ...enSettings,
   ...enReview,
+  ...enSetup,
   ...enShowcase,
 } as const satisfies Readonly<Record<string, string>>;

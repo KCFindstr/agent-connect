@@ -8,6 +8,9 @@ use crate::ids::{ProjectId, SeatId};
 pub enum ActivityKind {
     TurnStarted,
     TurnCompleted,
+    AgentWakeStarted,
+    AgentWakeWaiting,
+    SeatNotice,
     ApprovalRequested,
     ApprovalResolved,
     SubagentSpawned,

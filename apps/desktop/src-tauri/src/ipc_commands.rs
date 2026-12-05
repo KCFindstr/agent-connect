@@ -1,25 +1,42 @@
 use acr_core::activity::ActivityEntry;
+use acr_core::attachments::{PickedPromptFiles, PromptFilesTarget};
 use acr_core::commands::{
     CommandCatalog, CommandInvokeRequest, CommandInvokeResponse, CompletionCandidate,
     PromptInputEnvelope,
 };
 use acr_core::domain::{
-    ApprovalMode, ChildAddressHandle, CollaborationMode, DispatchTarget, ProjectPod,
-    UpdateProjectRequest,
+    ApprovalMode, ChildAddressHandle, CollaborationMode, CreateProjectPodRequest, DispatchTarget,
+    ProjectPod, UpdateProjectRequest,
 };
 use acr_core::error::CoreRejection;
+use acr_core::history::*;
 use acr_core::ids::{CatalogRevision, ProjectId, SeatId, TaskId};
+use acr_core::ledgers::AccountQuotaRecord;
 use acr_core::ledgers::{RewardEvent, SnackType};
+use acr_core::policy::ApprovalFullPayloadView;
 use acr_core::policy::{
     ApprovalDecisionRequest, OperationAdmissionAck, OperationAdmissionRequest, Principal,
 };
+use acr_core::project_actions::{
+    ActionRun, ProjectAction, ProjectActionRunsQuery, RunProjectAction, SaveProjectAction,
+};
+use acr_core::review::*;
 use acr_core::runtime::{SeatRuntimeSnapshot, ThreadScope};
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
 use acr_core::store::CampusSnapshot;
-use acr_core::whiteboard::{WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus};
+use acr_core::whiteboard::{WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus};
 use acr_daemon::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
 use serde::{Deserialize, Serialize};
 use tauri::State;
+
+use acr_core::domain::{AutonomyMode, SeatInstance};
+use acr_core::ids::DaemonEpoch;
+use acr_core::management::{
+    CreateSeatPresetDraft, CreateSeatRequest, ProjectTrustInspection, RestoreSeatRequest,
+    SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest,
+};
+use acr_core::policy::{DeviceGrant, PromptQueueOutcome, QueuedPrompt, UpdateQueuedPrompt};
+use acr_daemon::file_mentions::{ProjectFiles, SearchProjectFiles};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +75,17 @@ pub async fn get_campus_snapshot(
 ) -> Result<CampusSnapshot, CoreRejection> {
     daemon
         .campus_snapshot()
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_chat_history(
+    daemon: State<'_, DaemonHandle>,
+    request: acr_core::sqlite::chat::ChatHistoryRequest,
+) -> Result<acr_core::sqlite::chat::ChatHistoryPage, CoreRejection> {
+    daemon
+        .get_chat_history(&Principal::Desktop, request)
         .await
         .map_err(|e| e.to_wire_rejection())
 }
@@ -137,6 +165,7 @@ pub async fn submit_prompt(
         },
     };
     let request = OperationAdmissionRequest {
+        attachment_ids: Vec::new(),
         client_request_id: payload.client_request_id,
         target,
         input: PromptInputEnvelope::LiteralPrompt {
@@ -144,6 +173,7 @@ pub async fn submit_prompt(
             attributed_context: Vec::new(),
         },
         expected_turn_id: None,
+        mentions: Vec::new(),
     };
     daemon
         .admit_operation(&Principal::Desktop, request)
@@ -177,11 +207,33 @@ pub async fn set_seat_approval_mode(
     daemon: State<'_, DaemonHandle>,
     seat_id: SeatId,
     approval_mode: ApprovalMode,
-) -> Result<(), CoreRejection> {
+) -> Result<acr_core::policy::ApprovalModeOutcome, CoreRejection> {
     daemon
         .set_seat_approval_mode(&seat_id, approval_mode)
         .await
         .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn set_project_approval_mode(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    mode: serde_json::Value,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<acr_core::policy::ProjectApprovalModeOutcome, CoreRejection> {
+    let mode: Option<ApprovalMode> = serde_json::from_value(mode).map_err(|_| CoreRejection {
+        code: acr_core::error::RejectionCode::InvalidInput,
+        message: "mode must be an approval mode or null".into(),
+    })?;
+    daemon
+        .set_project_approval_mode(
+            &Principal::Desktop,
+            &project_id,
+            mode,
+            expected_daemon_epoch,
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
 }
 
 #[tauri::command]
@@ -194,6 +246,39 @@ pub async fn set_pod_collaboration_mode(
         .set_pod_collaboration_mode(&project_id, collaboration_mode)
         .await
         .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn create_project_pod(
+    daemon: State<'_, DaemonHandle>,
+    request: CreateProjectPodRequest,
+) -> Result<ProjectPod, CoreRejection> {
+    daemon
+        .create_project_pod(request)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn abandon_project_pod(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    expected_daemon_epoch: i64,
+) -> Result<(), CoreRejection> {
+    daemon
+        .abandon_project_pod(&project_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn complete_local_path(prefix: String) -> Result<Vec<String>, CoreRejection> {
+    tokio::task::spawn_blocking(move || crate::path_completion::complete(&prefix))
+        .await
+        .map_err(|_| {
+            acr_core::error::CoreError::Storage("path completion worker failed".into())
+                .to_wire_rejection()
+        })
 }
 
 #[tauri::command]
@@ -225,7 +310,7 @@ pub async fn post_whiteboard_message(
     author_label: String,
     content_md: String,
     mention_seat_ids: Vec<SeatId>,
-) -> Result<WhiteboardPost, CoreRejection> {
+) -> Result<WhiteboardPostResult, CoreRejection> {
     daemon
         .post_human_whiteboard_message(&project_id, &author_label, &content_md, &mention_seat_ids)
         .await
@@ -396,4 +481,885 @@ pub async fn list_activity(
         .list_activity(&Principal::Desktop, limit, project_id.as_deref())
         .await
         .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn set_seat_autonomy_mode(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    autonomy_mode: AutonomyMode,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .set_seat_autonomy_mode(
+            &Principal::Desktop,
+            &seat_id,
+            autonomy_mode,
+            expected_daemon_epoch,
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_queued_prompts(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+) -> Result<Vec<QueuedPrompt>, CoreRejection> {
+    daemon
+        .list_queued_prompts(&Principal::Desktop, &seat_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn update_queued_prompt(
+    daemon: State<'_, DaemonHandle>,
+    request: UpdateQueuedPrompt,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<serde_json::Value, CoreRejection> {
+    let outcome = daemon
+        .update_queued_prompt(&Principal::Desktop, request, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())?;
+    Ok(serde_json::json!({ "outcome": outcome }))
+}
+
+#[tauri::command]
+pub async fn cancel_queued_prompt(
+    daemon: State<'_, DaemonHandle>,
+    operation_id: String,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<serde_json::Value, CoreRejection> {
+    let outcome = daemon
+        .cancel_queued_prompt(&Principal::Desktop, &operation_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())?;
+    Ok(serde_json::json!({ "outcome": outcome }))
+}
+
+#[tauri::command]
+pub async fn steer_queued_prompt(
+    daemon: State<'_, DaemonHandle>,
+    operation_id: String,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<serde_json::Value, CoreRejection> {
+    let outcome: PromptQueueOutcome = daemon
+        .steer_queued_prompt(&Principal::Desktop, &operation_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())?;
+    Ok(serde_json::json!({ "outcome": outcome }))
+}
+
+#[tauri::command]
+pub async fn list_rewind_points(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+) -> Result<Vec<RewindPoint>, CoreRejection> {
+    daemon
+        .list_rewind_points(&Principal::Desktop, &seat_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn rewind_seat(
+    daemon: State<'_, DaemonHandle>,
+    request: RewindRequest,
+) -> Result<RewindResult, CoreRejection> {
+    daemon
+        .rewind_seat(&Principal::Desktop, request)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_turn_changes(
+    daemon: State<'_, DaemonHandle>,
+    query: TurnChangesQuery,
+) -> Result<Vec<TurnChangeSet>, CoreRejection> {
+    daemon
+        .list_turn_changes(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_turn_file_diff(
+    daemon: State<'_, DaemonHandle>,
+    query: TurnFileDiffQuery,
+) -> Result<FileDiff, CoreRejection> {
+    daemon
+        .get_turn_file_diff(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_working_tree_changes(
+    daemon: State<'_, DaemonHandle>,
+    query: WorkingTreeQuery,
+) -> Result<WorkingTreeChanges, CoreRejection> {
+    daemon
+        .get_working_tree_changes(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_working_tree_file_diff(
+    daemon: State<'_, DaemonHandle>,
+    query: WorkingTreeFileQuery,
+) -> Result<FileDiff, CoreRejection> {
+    daemon
+        .get_working_tree_file_diff(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn search_project_files(
+    daemon: State<'_, DaemonHandle>,
+    request: SearchProjectFiles,
+) -> Result<ProjectFiles, CoreRejection> {
+    daemon
+        .search_project_files(&Principal::Desktop, request)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn set_seat_awake(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    awake: bool,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .set_seat_awake(&Principal::Desktop, &seat_id, awake, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn create_seat(
+    daemon: State<'_, DaemonHandle>,
+    request: CreateSeatRequest,
+) -> Result<SeatInstance, CoreRejection> {
+    daemon
+        .create_seat(&Principal::Desktop, request)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn update_seat(
+    daemon: State<'_, DaemonHandle>,
+    request: UpdateSeatRequest,
+) -> Result<SeatInstance, CoreRejection> {
+    daemon
+        .update_seat(&Principal::Desktop, request)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn retire_seat(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<SeatInstance, CoreRejection> {
+    daemon
+        .retire_seat(&Principal::Desktop, &seat_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn relocate_seat(
+    daemon: State<'_, DaemonHandle>,
+    request: SeatRelocationRequest,
+) -> Result<SeatInstance, CoreRejection> {
+    daemon
+        .relocate_seat(&Principal::Desktop, request)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_seat_presets(
+    daemon: State<'_, DaemonHandle>,
+) -> Result<Vec<SeatPreset>, CoreRejection> {
+    daemon
+        .list_seat_presets(&Principal::Desktop)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn create_seat_preset(
+    daemon: State<'_, DaemonHandle>,
+    draft: CreateSeatPresetDraft,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<SeatPreset, CoreRejection> {
+    daemon
+        .create_seat_preset(&Principal::Desktop, draft, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn update_seat_preset(
+    daemon: State<'_, DaemonHandle>,
+    preset_id: String,
+    draft: SeatPresetDraft,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<SeatPreset, CoreRejection> {
+    daemon
+        .update_seat_preset(
+            &Principal::Desktop,
+            &preset_id,
+            draft,
+            expected_daemon_epoch,
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn delete_seat_preset(
+    daemon: State<'_, DaemonHandle>,
+    preset_id: String,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .delete_seat_preset(&Principal::Desktop, &preset_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn inspect_project_trust(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+) -> Result<ProjectTrustInspection, CoreRejection> {
+    daemon
+        .inspect_project_trust(&Principal::Desktop, &project_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn accept_project_settings_change(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    expected_hash: String,
+) -> Result<ProjectPod, CoreRejection> {
+    daemon
+        .accept_project_settings_change(&Principal::Desktop, &project_id, &expected_hash)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn set_project_trust(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    expected_hash: Option<String>,
+    trusted: bool,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<ProjectPod, CoreRejection> {
+    daemon
+        .set_project_trust(
+            &Principal::Desktop,
+            &project_id,
+            expected_hash.as_deref(),
+            trusted,
+            expected_daemon_epoch,
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn probe_harnesses(
+    daemon: State<'_, DaemonHandle>,
+    refresh: bool,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<Vec<acr_core::harness_health::HarnessHealth>, CoreRejection> {
+    daemon
+        .probe_harnesses(&Principal::Desktop, refresh, expected_daemon_epoch)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_setup_state(
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<acr_core::harness_health::SetupState, CoreRejection> {
+    daemon
+        .get_setup_state(&Principal::Desktop, expected_daemon_epoch)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn set_setup_state(
+    daemon: State<'_, DaemonHandle>,
+    patch: acr_core::harness_health::SetupStatePatch,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<acr_core::harness_health::SetupState, CoreRejection> {
+    daemon
+        .set_setup_state(&Principal::Desktop, patch, expected_daemon_epoch)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub fn get_harness_sign_in_command(harness: acr_core::domain::HarnessKind) -> Option<&'static str> {
+    acr_core::harness_health::harness_sign_in_command(harness)
+}
+
+#[tauri::command]
+pub async fn inspect_repository(
+    path: String,
+) -> Result<acr_daemon::repository_inspection::RepositoryInspection, CoreRejection> {
+    acr_daemon::repository_inspection::inspect_repository(&path)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_project_worktrees(
+    daemon: State<'_, DaemonHandle>,
+    project_id: String,
+) -> Result<Vec<acr_daemon::workspaces::ProjectWorktree>, CoreRejection> {
+    daemon
+        .list_project_worktrees(&Principal::Desktop, &project_id)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn set_seat_persona(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    expected_revision: i64,
+    persona: Option<acr_core::persona::SeatPersona>,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<acr_core::persona::SeatPersonaRecord, CoreRejection> {
+    daemon
+        .set_seat_persona(
+            &Principal::Desktop,
+            &seat_id,
+            expected_revision,
+            persona,
+            expected_daemon_epoch,
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+/// The typed request includes the contents token from the worktree listing.
+#[tauri::command]
+pub async fn remove_worktree(
+    daemon: State<'_, DaemonHandle>,
+    request: acr_daemon::workspaces::RemoveWorktreeRequest,
+) -> Result<acr_daemon::workspaces::RemoveWorktreeOutcome, CoreRejection> {
+    daemon
+        .remove_worktree(&Principal::Desktop, request)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_devices(
+    daemon: State<'_, DaemonHandle>,
+) -> Result<Vec<DeviceGrant>, CoreRejection> {
+    daemon
+        .list_managed_devices(&Principal::Desktop)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn revoke_device(
+    daemon: State<'_, DaemonHandle>,
+    device_id: String,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .revoke_device(&Principal::Desktop, &device_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn query_usage(
+    daemon: State<'_, DaemonHandle>,
+    query: UsageQuery,
+) -> Result<HistoryPage<UsageRow>, CoreRejection> {
+    daemon
+        .query_usage(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_turns(
+    daemon: State<'_, DaemonHandle>,
+    query: TurnQuery,
+) -> Result<HistoryPage<TurnRow>, CoreRejection> {
+    daemon
+        .list_turns(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn turn_stats(
+    daemon: State<'_, DaemonHandle>,
+    query: TurnQuery,
+) -> Result<TurnStats, CoreRejection> {
+    daemon
+        .turn_stats(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_approval_history(
+    daemon: State<'_, DaemonHandle>,
+    query: ApprovalHistoryQuery,
+) -> Result<HistoryPage<ApprovalHistoryRow>, CoreRejection> {
+    daemon
+        .list_approval_history(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_activity_page(
+    daemon: State<'_, DaemonHandle>,
+    query: ActivityPageQuery,
+) -> Result<HistoryPage<ActivityEntry>, CoreRejection> {
+    daemon
+        .list_activity_page(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_quota_history(
+    daemon: State<'_, DaemonHandle>,
+    query: QuotaHistoryQuery,
+) -> Result<HistoryPage<AccountQuotaRecord>, CoreRejection> {
+    daemon
+        .list_quota_history(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn read_provider_usage(
+    daemon: State<'_, DaemonHandle>,
+    query: ProviderUsageQuery,
+) -> Result<ProviderUsage, CoreRejection> {
+    daemon
+        .read_provider_usage(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_approval_full_payload(
+    daemon: State<'_, DaemonHandle>,
+    approval_id: String,
+) -> Result<ApprovalFullPayloadView, CoreRejection> {
+    daemon
+        .get_approval_full_payload(&Principal::Desktop, &approval_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_diagnostics(
+    daemon: State<'_, DaemonHandle>,
+    app: tauri::AppHandle,
+) -> Result<acr_daemon::diagnostics::AppDiagnostics, CoreRejection> {
+    daemon
+        .get_diagnostics(&Principal::Desktop, &app.package_info().version.to_string())
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn get_seat_briefing(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+) -> Result<acr_core::briefing::SeatBriefing, CoreRejection> {
+    daemon
+        .get_seat_briefing(&Principal::Desktop, &seat_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn read_turn_transcript(
+    daemon: State<'_, DaemonHandle>,
+    query: acr_core::transcript::TurnTranscriptQuery,
+) -> Result<acr_core::transcript::TurnTranscript, CoreRejection> {
+    daemon
+        .read_turn_transcript(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_causal_chains(
+    daemon: State<'_, DaemonHandle>,
+    query: acr_core::inbox::ChainQuery,
+) -> Result<acr_core::history::HistoryPage<acr_core::inbox::CausalChain>, CoreRejection> {
+    daemon
+        .list_causal_chains(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn stop_causal_chain(
+    daemon: State<'_, DaemonHandle>,
+    root_id: String,
+) -> Result<acr_core::inbox::CausalChain, CoreRejection> {
+    daemon
+        .stop_causal_chain(&Principal::Desktop, &root_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn stop_all_causal_chains(
+    daemon: State<'_, DaemonHandle>,
+    project_id: Option<String>,
+) -> Result<acr_core::inbox::StoppedChains, CoreRejection> {
+    daemon
+        .stop_all_causal_chains(&Principal::Desktop, project_id.as_deref())
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn search_history(
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    query: SearchQuery,
+) -> Result<SearchPage, CoreRejection> {
+    daemon
+        .search_history(&Principal::Desktop, expected_daemon_epoch, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn chat_history_around(
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    query: ChatHistoryAroundQuery,
+) -> Result<ChatHistoryAroundResult, CoreRejection> {
+    daemon
+        .store()
+        .chat_history_around(&Principal::Desktop, expected_daemon_epoch, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+fn attachment_rejection() -> CoreRejection {
+    acr_core::attachments::unreadable().to_wire_rejection()
+}
+
+fn require_main_prompt_window(
+    window: &tauri::WebviewWindow,
+    daemon: &DaemonHandle,
+    epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    use acr_core::error::{CoreError, RejectionCode};
+
+    if window.label() != "main" {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "Only the main window may collect prompt files",
+        )
+        .to_wire_rejection());
+    }
+    if epoch != daemon.daemon_epoch() {
+        return Err(
+            CoreError::rejected(RejectionCode::Conflict, "Stale daemon epoch").to_wire_rejection(),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn pick_prompt_files(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    target: Option<PromptFilesTarget>,
+) -> Result<PickedPromptFiles, CoreRejection> {
+    use tauri_plugin_dialog::DialogExt;
+
+    require_main_prompt_window(&window, &daemon, expected_daemon_epoch)?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .pick_files(move |paths| {
+            let _ = sender.send(paths);
+        });
+    let paths = receiver
+        .await
+        .map_err(|_| attachment_rejection())?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| path.into_path().map_err(|_| attachment_rejection()))
+        .collect::<Result<Vec<_>, _>>()?;
+    daemon
+        .collect_prompt_files(
+            &Principal::Desktop,
+            expected_daemon_epoch,
+            target.as_ref(),
+            paths,
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn take_dropped_prompt_files(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    inbox: State<'_, crate::prompt_drop::DropInbox>,
+    expected_daemon_epoch: DaemonEpoch,
+    drop_id: String,
+    target: Option<PromptFilesTarget>,
+) -> Result<PickedPromptFiles, CoreRejection> {
+    require_main_prompt_window(&window, &daemon, expected_daemon_epoch)?;
+    let paths = inbox
+        .take(&drop_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())?;
+    daemon
+        .collect_prompt_files(
+            &Principal::Desktop,
+            expected_daemon_epoch,
+            target.as_ref(),
+            paths,
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn take_dropped_prompt_files(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    drop_id: String,
+    target: Option<PromptFilesTarget>,
+) -> Result<PickedPromptFiles, CoreRejection> {
+    require_main_prompt_window(&window, &daemon, expected_daemon_epoch)?;
+    let _ = (drop_id, target);
+    Err(acr_core::error::CoreError::rejected(
+        acr_core::error::RejectionCode::InvalidInput,
+        "Native prompt drop paths require Windows",
+    )
+    .to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn add_prompt_attachment(
+    daemon: State<'_, DaemonHandle>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<acr_core::policy::PromptAttachment, CoreRejection> {
+    use tauri::ipc::InvokeBody;
+
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err(attachment_rejection());
+    };
+    if bytes.len() > acr_core::attachments::FILE_LIMIT {
+        return Err(acr_core::attachments::too_large().to_wire_rejection());
+    }
+    let name = request
+        .headers()
+        .get("x-acr-attachment-name")
+        .and_then(|header| header.to_str().ok())
+        .ok_or_else(attachment_rejection)?;
+    let name = acr_daemon::prompt_attachments::decode_attachment_name(name)
+        .map_err(|error| error.to_wire_rejection())?;
+    let epoch = request
+        .headers()
+        .get("x-acr-daemon-epoch")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|epoch| epoch.parse().ok())
+        .ok_or_else(attachment_rejection)?;
+    daemon
+        .add_prompt_attachment(&Principal::Desktop, epoch, &name, bytes.clone())
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn remove_prompt_attachment(
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    attachment_id: String,
+) -> Result<(), CoreRejection> {
+    daemon
+        .remove_prompt_attachment(&Principal::Desktop, expected_daemon_epoch, &attachment_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn read_prompt_attachment(
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    attachment_id: String,
+) -> Result<tauri::ipc::Response, CoreRejection> {
+    let (file, bytes) = daemon
+        .read_prompt_attachment(&Principal::Desktop, expected_daemon_epoch, &attachment_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())?;
+    let mut payload = Vec::with_capacity(2 + file.mime.len() + bytes.len());
+    payload.extend_from_slice(&(file.mime.len() as u16).to_be_bytes());
+    payload.extend_from_slice(file.mime.as_bytes());
+    payload.extend_from_slice(&bytes);
+    Ok(tauri::ipc::Response::new(payload))
+}
+
+#[tauri::command]
+pub async fn open_prompt_attachment(
+    daemon: State<'_, DaemonHandle>,
+    expected_daemon_epoch: DaemonEpoch,
+    attachment_id: String,
+) -> Result<(), CoreRejection> {
+    daemon
+        .open_prompt_attachment(expected_daemon_epoch, &attachment_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_project_actions(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+) -> Result<Vec<ProjectAction>, CoreRejection> {
+    daemon
+        .list_project_actions(&Principal::Desktop, &project_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn save_project_action(
+    daemon: State<'_, DaemonHandle>,
+    action: SaveProjectAction,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<ProjectAction, CoreRejection> {
+    daemon
+        .save_project_action(&Principal::Desktop, action, expected_daemon_epoch)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn delete_project_action(
+    daemon: State<'_, DaemonHandle>,
+    id: String,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .delete_project_action(&Principal::Desktop, &id, expected_daemon_epoch)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn reorder_project_actions(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    ids: Vec<String>,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .reorder_project_actions(
+            &Principal::Desktop,
+            &project_id,
+            &ids,
+            expected_daemon_epoch,
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn run_project_action(
+    daemon: State<'_, DaemonHandle>,
+    run: RunProjectAction,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<ActionRun, CoreRejection> {
+    daemon
+        .run_project_action(&Principal::Desktop, run, expected_daemon_epoch)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn stop_project_action_run(
+    daemon: State<'_, DaemonHandle>,
+    run_id: String,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .stop_project_action_run(&Principal::Desktop, &run_id, expected_daemon_epoch)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_project_action_runs(
+    daemon: State<'_, DaemonHandle>,
+    query: ProjectActionRunsQuery,
+) -> Result<HistoryPage<ActionRun>, CoreRejection> {
+    daemon
+        .list_project_action_runs(&Principal::Desktop, query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn list_retired_seats(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+) -> Result<Vec<SeatInstance>, CoreRejection> {
+    daemon
+        .list_retired_seats(&Principal::Desktop, &project_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn restore_seat(
+    daemon: State<'_, DaemonHandle>,
+    request: RestoreSeatRequest,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<SeatInstance, CoreRejection> {
+    daemon
+        .restore_seat(&Principal::Desktop, request, expected_daemon_epoch)
+        .await
+        .map_err(|error| error.to_wire_rejection())
 }

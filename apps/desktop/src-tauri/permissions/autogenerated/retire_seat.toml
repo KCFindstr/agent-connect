@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-retire-seat"
+description = "Enables the retire_seat command without any pre-configured scope."
+commands.allow = ["retire_seat"]
+
+[[permission]]
+identifier = "deny-retire-seat"
+description = "Denies the retire_seat command without any pre-configured scope."
+commands.deny = ["retire_seat"]

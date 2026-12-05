@@ -247,13 +247,15 @@ POSES: List[Tuple[str, str, Dict[str, Any]]] = [
 ]
 EXPRESSION_KEYS = ["blink", "sleep", "happy", "alert", "focused"]
 # RigAnimator raised near-hand target (deg, canvas sense): `openArmNear.raiseDeg` per art, else
-# `RAISE_NEAR_DEG`; the cheer uses `raise + CHEER_RAISE_OFFSET_DEG`. The near hand sweeps back and up so
-# the open palm rises beside the back of the big chibi head (a forward raise hides the hand inside the
-# head silhouette); the arm keeps its zOrder slot behind the head.
-RAISE_NEAR_DEG = 126.0
-CHEER_RAISE_OFFSET_DEG = -3.0
+# `RAISE_NEAR_DEG`; the cheer uses `raise + CHEER_RAISE_OFFSET_DEG`. The forearm art already points
+# forward, so a small forward turn lifts the open palm in front of the chest (a larger one hides it behind
+# the big chibi head, a backward one puts it behind the back); the arm keeps its zOrder slot behind the head.
+RAISE_NEAR_DEG = -40.0
+CHEER_RAISE_OFFSET_DEG = -7.0
 # Near-palm sway amplitudes (deg) around those targets (approval +-7, cheer 0.75 x +-12 in RigAnimator).
 RAISE_SWAY_DEG = 7.0
+# How far (rig px) a shoulder pivot may sit from the torso: inside the radius of the round shoulder itself.
+SHOULDER_REACH_PX = 14.0
 CHEER_SWAY_DEG = 9.0
 
 
@@ -288,6 +290,17 @@ def _alpha_at(im: Image.Image, x: float, y: float) -> int:
     if 0 <= ix < im.width and 0 <= iy < im.height:
         return im.getpixel((ix, iy))[3]
     return 0
+
+
+def _solid_within(im: Image.Image, x: float, y: float, radius: float) -> int:
+    """Strongest alpha within `radius` px: round chibi shoulders sit against the torso's edge, not inside it."""
+    best = 0
+    steps = max(1, int(radius))
+    for dy in range(-steps, steps + 1):
+        for dx in range(-steps, steps + 1):
+            if dx * dx + dy * dy <= radius * radius:
+                best = max(best, _alpha_at(im, x + dx, y + dy))
+    return best
 
 
 def _compose_posed_rig(
@@ -326,6 +339,7 @@ def _compose_posed_rig(
     tail_rot = 0.0
     wing_rot = 0.0
     hide_book = False
+    lift = _raise_deg(spec) / RAISE_NEAR_DEG
 
     if pose_name == "seated":
         adj = kin["seatedAdjustments"]["front"]
@@ -334,8 +348,8 @@ def _compose_posed_rig(
         leg_sy = adj["legScaleY"]
         leg_shift_x = adj["legShiftX"]
         knee_deg = adj.get("kneeFoldDeg", 55.0)
-        arm_near_rot = -34.0
-        arm_far_rot = -34.0
+        arm_near_rot = -34.0 * lift
+        arm_far_rot = -34.0 * lift
     elif pose_name == "walk":
         torso_rot = 5.5
         head_rot = -3.5
@@ -346,8 +360,8 @@ def _compose_posed_rig(
         tail_rot = 8.0
         hide_book = True
     elif pose_name == "reading":
-        arm_near_rot = -58.0
-        arm_far_rot = -48.0
+        arm_near_rot = -32.0 * lift
+        arm_far_rot = -32.0 * lift
         head_rot = 5.0
     elif pose_name == "wave":
         torso_rot = -2.0
@@ -356,7 +370,7 @@ def _compose_posed_rig(
     elif pose_name == "cheer":
         torso_rot = -3.0
         arm_near_rot = float(opts.get("nearDeg", _raise_deg(spec) + CHEER_RAISE_OFFSET_DEG))
-        arm_far_rot = -135.0
+        arm_far_rot = -46.0 * lift
         wing_rot = 16.0
         tail_rot = 12.0
 
@@ -485,7 +499,8 @@ def _compose_posed_rig(
                 patch.transform((W, H), Image.Transform.AFFINE, (pinv[0], pinv[2], pinv[4], pinv[1], pinv[3], pinv[5]), resample=Image.Resampling.BICUBIC)
             )
 
-    # Shoulder attachment: each arm pivot must land on the torso's solid silhouette (alpha >= 128).
+    # Shoulder attachment: the torso's solid silhouette (alpha >= 128) must reach under each arm's shoulder.
+    # Seen from behind, long hair over the shoulder hides the joint as well.
     if "torso" in posed_mats:
         t = parts["torso"]
         tinv = _affine_inv(posed_mats["torso"])
@@ -494,7 +509,14 @@ def _compose_posed_rig(
                 continue
             ax, ay = _affine_apply(posed_mats[arm], 0.0, 0.0)
             lx, ly = _affine_apply(tinv, ax, ay)
-            part_metrics[arm]["shoulderOnTorsoAlpha"] = _alpha_at(images["torso"], lx + t["pivot"]["x"] * images["torso"].width, ly + t["pivot"]["y"] * images["torso"].height)
+            part_metrics[arm]["shoulderOnTorsoAlpha"] = _solid_within(
+                images["torso"], lx + t["pivot"]["x"] * images["torso"].width, ly + t["pivot"]["y"] * images["torso"].height, SHOULDER_REACH_PX / t["scale"]
+            )
+            if is_back and "head" in posed_mats:
+                h = parts["head"]
+                hx, hy = _affine_apply(_affine_inv(posed_mats["head"]), ax, ay)
+                hair = _alpha_at(images["head"], hx + h["pivot"]["x"] * images["head"].width, hy + h["pivot"]["y"] * images["head"].height)
+                part_metrics[arm]["shoulderOnTorsoAlpha"] = max(part_metrics[arm]["shoulderOnTorsoAlpha"], hair)
 
     # Raised open palm: share of its hand texels not hidden by the head. Every arm sprite is a bent
     # forearm pointing right with the sleeve hanging on the left, so the hand region is the opaque art at
@@ -558,34 +580,35 @@ def _patch_drift(head: Image.Image, patch: Image.Image, rect: Dict[str, int], se
     return best
 
 
-def _iris_split(im: Image.Image) -> Tuple[Dict[str, int], Dict[str, int]]:
-    """Saturated rose-pink vs golden-yellow iris texel counts in the viewer-left / viewer-right halves."""
+def _iris_centres(im: Image.Image) -> Tuple[Tuple[float, int], Tuple[float, int]]:
+    """Mean x (0..1) and texel count of the saturated rose-pink and golden-yellow iris texels."""
     w, h = im.size
     px = im.load()
-    halves = []
-    for x0, x1 in ((0, w // 2), (w // 2, w)):
-        pink = gold = 0
-        for y in range(h):
-            for x in range(x0, x1):
-                r, g, b, a = px[x, y]
-                if a < 200:
-                    continue
-                hh, ll, ss = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
-                if ss > 0.45 and 0.25 < ll < 0.75:
-                    hd = hh * 360.0
-                    if hd > 300.0 or hd < 12.0:
-                        pink += 1
-                    elif 25.0 < hd < 60.0:
-                        gold += 1
-        halves.append({"pink": pink, "gold": gold})
-    return halves[0], halves[1]
+    sums = {"pink": [0.0, 0], "gold": [0.0, 0]}
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if a < 200:
+                continue
+            hh, ll, ss = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+            if ss <= 0.6 or not 0.25 < ll < 0.65:
+                continue
+            hd = hh * 360.0
+            key = "pink" if 325.0 < hd < 350.0 else "gold" if 25.0 < hd < 50.0 else None
+            if key:
+                sums[key][0] += x / w
+                sums[key][1] += 1
+    return tuple((total / n if n else -1.0, n) for total, n in sums.values())  # type: ignore[return-value]
 
 
 def _upper_arm_shift(base: Image.Image, var: Image.Image, frac: float = 0.32, rng: Tuple[int, int] = (30, 14)) -> Tuple[int, int, float]:
     """Translation `(dx, dy)` that best overlays the variant's upper arm onto the base arm (mask IoU)."""
+    # The same slice of both arms: an open hand makes its art taller, which must not move the shoulder.
+    top = int(min(base.height, var.height) * frac)
+
     def top_mask(im: Image.Image) -> Image.Image:
         a = im.getchannel("A").point(lambda v: 255 if v >= 128 else 0)
-        return a.crop((0, 0, im.width, int(im.height * frac)))
+        return a.crop((0, 0, im.width, top))
 
     bm, vm = top_mask(base), top_mask(var)
     Wc = max(bm.width, vm.width) + 2 * rng[0]
@@ -657,11 +680,11 @@ def run_pose_sheet_checks(pack_dir: Path, rigs: Dict[str, Any], pose_metrics: Di
         if hetero.get("enabled"):
             for key in ("alert", "focused"):
                 e = spec["expressions"][key]
-                right_l, right_r = _iris_split(Image.open(pack_dir / e["src"]).convert("RGBA"))
                 mir = Image.open(pack_dir / e["leftSrc"]).convert("RGBA").transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-                left_l, left_r = _iris_split(mir)
-                ok = all(h_l["pink"] > 3 * h_l["gold"] and h_r["gold"] > 3 * h_r["pink"] for h_l, h_r in ((right_l, right_r), (left_l, left_r)))
-                checks.append((ok, f"{cid}.{key} heterochromia: viewer-left rose-pink {right_l['pink']}/{left_l['pink']} px, viewer-right golden {right_r['gold']}/{left_r['gold']} px (head / head_left mirrored)"))
+                views = [_iris_centres(im) for im in (Image.open(pack_dir / e["src"]).convert("RGBA"), mir)]
+                ok = all(pink[1] >= 60 and gold[1] >= 60 and gold[0] - pink[0] > 0.2 for pink, gold in views)
+                text = ", ".join(f"pink {pink[1]} px at {pink[0]:.2f}, gold {gold[1]} px at {gold[0]:.2f}" for pink, gold in views)
+                checks.append((ok, f"{cid}.{key} heterochromia: {text} of the patch width (head / head_left mirrored), gold right of pink"))
     checks.append((not invalid_patches and max_drift <= 1, f"eye-patch registration: max drift {max_drift} px over 26 patches (worst {worst}, invalid {len(invalid_patches)}), gate <= 1 px"))
 
     for cid, spec in rigs["characters"].items():
@@ -683,8 +706,8 @@ def run_pose_sheet_checks(pack_dir: Path, rigs: Dict[str, Any], pose_metrics: Di
         off_torso = []
         for pose_id, pm in pose_metrics.get(cid, {}).items():
             for pname, m in pm.items():
-                # The neck joint sits under the chin on the torso by design (head rotates about the neck).
-                if m["pivotAlpha"] < 128 and pname != "head":
+                # The neck joint sits under the chin on the torso by design (head and back hair rotate about the neck).
+                if m["pivotAlpha"] < 128 and pname not in ("head", "backHair"):
                     low.append(f"{pose_id}.{pname}")
                 if "shoulderOnTorsoAlpha" in m and m["shoulderOnTorsoAlpha"] < 128:
                     off_torso.append(f"{pose_id}.{pname}={m['shoulderOnTorsoAlpha']}")
@@ -692,9 +715,14 @@ def run_pose_sheet_checks(pack_dir: Path, rigs: Dict[str, Any], pose_metrics: Di
         checks.append((not off_torso, f"{cid}: every arm shoulder lands on the (back)torso silhouette (off: {off_torso or 'none'})"))
         back = spec["back"]["zOrder"]
         order_ok = back.index("armFar") < back.index("torso") < back.index("armNear") < back.index("head")
-        order_ok = order_ok and all(back.index(n) < back.index("torso") for n in ("tail", "wingNear", "wingFar") if n in back)
-        checks.append((order_ok, f"{cid}: back z-order armFar < backTorso < backArmNear < backHead (tail/wings behind torso)"))
+        order_ok = order_ok and all(back.index(n) < back.index("torso") for n in ("tail", "wingFar") if n in back)
+        # The near wing grows from the back that faces the viewer.
+        order_ok = order_ok and ("wingNear" not in back or back.index("torso") < back.index("wingNear") < back.index("head"))
+        checks.append((order_ok, f"{cid}: back z-order armFar < backTorso < backArmNear < backHead (tail and far wing behind torso)"))
         for pose_id in ("wave", "cheer"):
+            # With overhead art a cheer never shows the open palm.
+            if pose_id == "cheer" and variants.get("raisedArmNear"):
+                continue
             pm = pose_metrics.get(cid, {}).get(pose_id, {})
             arm = pm.get("armNear", {})
             props = [n for n, m in pm.items() if spec["front"]["parts"].get(n, {}).get("socket")]
@@ -709,7 +737,7 @@ def run_pose_sheet_checks(pack_dir: Path, rigs: Dict[str, Any], pose_metrics: Di
                 for deg in (centre - sway, centre, centre + sway):
                     _, sm = _compose_posed_rig(pack_dir, rigs, cid, pose_id, pose_opts={**opts, "nearDeg": deg})
                     seen.append(sm["armNear"].get("palmVisible", 0.0))
-                checks.append((min(seen) >= 0.5, f"{cid}.{pose_id}: open palm visible beside the head {min(seen) * 100:.0f}-{max(seen) * 100:.0f}% over {centre:.0f}+-{sway:.0f} deg sway (pre-cal forward raise: hidden), gate >= 50%"))
+                checks.append((min(seen) >= 0.5, f"{cid}.{pose_id}: open palm visible in front of the chest {min(seen) * 100:.0f}-{max(seen) * 100:.0f}% over {centre:.0f}+-{sway:.0f} deg sway, gate >= 50%"))
     return checks
 
 

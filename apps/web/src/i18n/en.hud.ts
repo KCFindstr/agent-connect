@@ -9,7 +9,7 @@ export const EN_HUD = {
   "hud.zen.exitLabel": "Exit Zen Mode (H or Esc)",
   "hud.zen.toolbar": "Zen Mode controls",
   "hud.zen.pendingApprovals": "{count} pending",
-  "hud.zen.pendingApprovalsLabel": "{count} awaiting approval · exit Zen Mode and review",
+  "hud.zen.pendingApprovalsLabel": "{count} waiting on you · exit Zen Mode to review",
   "hud.activity": "Activity feed",
   "hud.minimap.dragLabel": "Campus minimap · click or drag to pan the camera",
   "hud.minimap.hide": "Hide minimap",

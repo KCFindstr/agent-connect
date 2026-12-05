@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-seat-preset"
+description = "Enables the update_seat_preset command without any pre-configured scope."
+commands.allow = ["update_seat_preset"]
+
+[[permission]]
+identifier = "deny-update-seat-preset"
+description = "Denies the update_seat_preset command without any pre-configured scope."
+commands.deny = ["update_seat_preset"]

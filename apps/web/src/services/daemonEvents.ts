@@ -3,12 +3,14 @@
  * client events. Snapshot-affecting events only *request* a refresh; the sinks coalesce bursts, so
  * ten `seat_runtime_updated` frames cost one or two fetches, never ten.
  */
-import type { DaemonEvent, ProjectId } from "@acr/shared-types";
+import type { ChatWireEntry, DaemonEvent, ProjectId } from "@acr/shared-types";
 
+import { chatEntryForUi } from "./chatHistory";
 import type { ClientEventEmitter } from "./emitter";
 import { cloneValidDaemonEvent } from "./wireGuards";
 
 export interface DaemonEventSinks {
+  shouldShowChat?: (entry: ChatWireEntry) => boolean;
   /** Coalesced, epoch-fenced snapshot refresh. */
   refreshSnapshot: () => void;
   refreshWhiteboard: (projectId: ProjectId) => void;
@@ -19,6 +21,30 @@ export function dispatchDaemonEvent(rawEvent: DaemonEvent, emitter: ClientEventE
   const event = cloneValidDaemonEvent(rawEvent);
   if (!event) return;
   switch (event.kind) {
+    case "command_catalog_updated":
+    case "turn_changes_updated":
+    case "seat_rewound":
+    case "project_actions_updated":
+    case "project_action_run_updated":
+    case "causal_chain_updated":
+    case "causal_chain_long":
+    case "turn_policy_interrupted":
+    case "harness_launch_rejected":
+    case "harness_health_updated":
+    case "prompt_queue_updated":
+      emitter.emit(event);
+      return;
+    case "seat_notice":
+      emitter.emit(event);
+      if (event.code === "project_settings_changed") sinks.refreshSnapshot();
+      return;
+    case "chat_upsert":
+      for (const entry of event.entries) {
+        if (sinks.shouldShowChat?.(entry) !== false) {
+          emitter.emit({ kind: "chat_upsert", threadKey: event.threadKey, entry: chatEntryForUi(entry) });
+        }
+      }
+      return;
     case "campus_updated":
     case "seat_runtime_updated":
     case "approval_requested":
@@ -27,7 +53,17 @@ export function dispatchDaemonEvent(rawEvent: DaemonEvent, emitter: ClientEventE
       sinks.refreshSnapshot();
       return;
     case "seat_speech_bubble":
-      emitter.emit({ kind: "activity", seatId: event.seatId, hint: event.text ? { text: event.text, toolLabel: null } : null });
+      emitter.emit({ kind: "agent_speech", seatId: event.seatId, text: event.text.trim() || null, emotion: event.emotion });
+      return;
+    case "seat_emote":
+      emitter.emit({ kind: "agent_emote", seatId: event.seatId, emote: event.emote });
+      return;
+    case "seat_move_requested":
+      emitter.emit({ kind: "agent_move", seatId: event.seatId, target: event.target });
+      return;
+    case "agent_message_sent":
+      emitter.emit({ kind: "agent_message", fromSeatId: event.fromSeatId ?? "human", toSeatId: event.toSeatId, mode: event.mode, preview: event.preview,
+        inboxId: event.inboxId, inboxState: event.inboxState, rootId: event.rootId });
       return;
     case "whiteboard_updated":
       sinks.refreshWhiteboard(event.projectId);
@@ -47,10 +83,30 @@ export function dispatchDaemonEvent(rawEvent: DaemonEvent, emitter: ClientEventE
     case "daemon_draining":
       emitter.emit({ kind: "connection", state: "reconnecting" });
       return;
+  }
+}
+
+/** Whether an event only counts while the daemon that sent it is the confirmed one. */
+export function fencedEventEpoch(event: DaemonEvent): number | null {
+  switch (event.kind) {
+    case "chat_upsert":
+    case "command_catalog_updated":
+    case "turn_changes_updated":
+    case "seat_rewound":
+    case "project_actions_updated":
+    case "project_action_run_updated":
+    case "prompt_queue_updated":
+    case "seat_notice":
+    case "turn_policy_interrupted":
+    case "harness_health_updated":
+    case "harness_launch_rejected":
+    case "seat_speech_bubble":
     case "seat_emote":
     case "seat_move_requested":
-      // Ambient choreography is owned by the campus engine; nothing to project here yet.
-      return;
+    case "agent_message_sent":
+      return event.daemonEpoch;
+    default:
+      return null;
   }
 }
 

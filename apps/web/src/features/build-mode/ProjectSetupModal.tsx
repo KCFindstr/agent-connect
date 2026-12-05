@@ -14,6 +14,7 @@ import { useI18n } from "../../i18n";
 import type { ProjectPodDraft } from "../../services";
 import { isValidProjectName } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
+import { useTrustReview } from "../../stores/trustReviewStore";
 import { GuildButton, GuildModal, GuildTextField, GuildToggle, PodShapeGlyph } from "../../ui";
 import { CollaborationModeOptions } from "../shared/CollaborationModeOptions";
 import { recordRecentRepoPath } from "../shared/localPathSuggestions";
@@ -99,11 +100,13 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
   const pods = projects ?? [];
   const defaultMode = useGuildStore((state) => state.settings?.defaultCollaborationMode ?? "guild_swarm");
   const foundProjectPod = useGuildStore((state) => state.foundProjectPod);
-  const setProjectTrust = useGuildStore((state) => state.setProjectTrust);
+  const openTrustReview = useTrustReview((state) => state.open);
   const abandonPendingFounding = useGuildStore((state) => state.abandonPendingFounding);
   const pendingFoundedPod = useGuildStore((state) => state.pendingFoundedPod);
   const clearProjectFoundingDraft = useUiStore((state) => state.clearProjectFoundingDraft);
   const canFound = useGuildStore((state) => state.capabilities.podCreation && state.capabilities.buildEdit);
+  /** Only the demo world has no disk: a real pod needs a repository folder for its agents to work in. */
+  const repoRequired = useGuildStore((state) => state.transportMode !== "demo");
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
   const retryPod = pendingFoundedPod?.draftId === draftId ? pendingFoundedPod.pod : null;
   const [name, setName] = useState(() => retryPod?.name ?? "");
@@ -113,7 +116,9 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
   const [shape, setShape] = useState<string>(() => retryPod?.shapeGlyph ?? (POD_SHAPES.find((kind) => !pods.some((pod) => pod.shapeGlyph === kind)) ?? "circle"));
   const [mode, setMode] = useState<CollaborationMode>(() => retryPod?.collaborationMode ?? defaultMode);
   const [submitting, setSubmitting] = useState(false);
+  const [abandoning, setAbandoning] = useState(false);
   const [touched, setTouched] = useState(false);
+  const [repoTouched, setRepoTouched] = useState(false);
   const ime = useImeGuard();
   const trimmedName = name.trim();
   const nameError =
@@ -123,12 +128,16 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
         ? t("showcase.identity.nameInvalid")
         : null;
   const selectedRepoPath = retryPod ? retryPod.repoPath : repoPath.trim() || null;
+  const repoMissing = repoRequired && !selectedRepoPath;
+  const repoError = repoMissing && repoTouched ? t("projectSetup.repoRequired") : null;
   const draft: ProjectPodDraft = { name: trimmedName || t("projectSetup.namePlaceholder"), repoPath: selectedRepoPath, accentColor: accent, shapeGlyph: shape, collaborationMode: mode };
 
   const submit = async (): Promise<void> => {
     setTouched(true);
-    if (!canFound || !campusReady || !trimmedName || !isValidProjectName(name) || !tryAcquireLock()) return;
+    setRepoTouched(true);
+    if (!canFound || !campusReady || !trimmedName || repoMissing || !isValidProjectName(name) || !tryAcquireLock()) return;
     setSubmitting(true);
+    let reviewPodId: string | null = null;
     try {
       const result = await foundProjectPod({ ...draft, name }, preview, draftId);
       if (result?.pod.repoPath) {
@@ -139,13 +148,14 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
           ? useGuildStore.getState().snapshot?.projects.find(({ id }) => id === result.pod.id)
           : result.pod;
         if (pod && projectSetupTrustMatches(pod, retryPod)) {
-          await setProjectTrust(pod.id, true, retryPod?.repoPath ?? undefined);
+          reviewPodId = pod.id;
         }
       }
       if (result?.placed) {
         clearProjectFoundingDraft();
         useUiStore.getState().setBuildDraft(null);
         onClose();
+        if (reviewPodId !== null) openTrustReview(reviewPodId);
       }
     } finally {
       setSubmitting(false);
@@ -153,11 +163,17 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
     }
   };
 
-  const abandonAndClose = (): void => {
-    if (locked) return;
-    abandonPendingFounding();
-    clearProjectFoundingDraft();
-    onClose();
+  const abandonAndClose = async (): Promise<void> => {
+    if (!tryAcquireLock()) return;
+    setAbandoning(true);
+    try {
+      if (!(await abandonPendingFounding())) return;
+      clearProjectFoundingDraft();
+      onClose();
+    } finally {
+      setAbandoning(false);
+      releaseLock();
+    }
   };
 
   return (
@@ -177,6 +193,8 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
         value={retryPod ? retryPod.repoPath ?? "" : repoPath}
         onChange={setRepoPath}
         disabled={retryPod !== null || locked}
+        error={repoError}
+        onBlur={() => setRepoTouched(true)}
       />
       {canTrust && selectedRepoPath ? (
         <GuildToggle
@@ -200,14 +218,14 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
       )}
       <div className="flex justify-end gap-2">
         {retryPod ? (
-          <GuildButton variant="ghost" disabled={locked} onClick={abandonAndClose}>
-            {t("common.dismiss")}
+          <GuildButton variant="ghost" loading={abandoning} disabled={locked && !abandoning} onClick={() => void abandonAndClose()}>
+            {t("projectSetup.abandon")}
           </GuildButton>
         ) : null}
         <GuildButton variant="ghost" disabled={locked} onClick={onClose}>
           {t("common.cancel")}
         </GuildButton>
-        <GuildButton type="submit" variant="gold" leadingIcon={<Sparkles />} loading={submitting} disabled={!canFound || !campusReady || locked || nameError !== null}>
+        <GuildButton type="submit" variant="gold" leadingIcon={<Sparkles />} loading={submitting} disabled={!canFound || !campusReady || locked || nameError !== null || repoError !== null}>
           {retryPod ? t("common.retry") : t("projectSetup.submit")}
         </GuildButton>
       </div>

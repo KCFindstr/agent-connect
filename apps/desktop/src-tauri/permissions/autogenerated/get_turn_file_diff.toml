@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-turn-file-diff"
+description = "Enables the get_turn_file_diff command without any pre-configured scope."
+commands.allow = ["get_turn_file_diff"]
+
+[[permission]]
+identifier = "deny-get-turn-file-diff"
+description = "Denies the get_turn_file_diff command without any pre-configured scope."
+commands.deny = ["get_turn_file_diff"]

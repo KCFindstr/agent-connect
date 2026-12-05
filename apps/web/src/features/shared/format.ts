@@ -87,3 +87,19 @@ export function shortHash(hash: string, head = 8, tail = 4): string {
 export function humanizeId(value: string): string {
   return value.replace(/_/g, " ");
 }
+
+/** `850` → `0.9s`, `83_000` → `1m 23s`, `7_500_000` → `2h 5m` (narrow units of the locale). */
+export function formatDuration(locale: string, milliseconds: number | null): string {
+  if (milliseconds === null || !Number.isFinite(milliseconds)) return "-";
+  const unit = (value: number, name: "second" | "minute" | "hour" | "day", digits = 0): string =>
+    new Intl.NumberFormat(locale, { style: "unit", unit: name, unitDisplay: "narrow", maximumFractionDigits: digits }).format(value);
+  const ms = Math.max(0, milliseconds);
+  if (ms < 9_950) return unit(ms / 1000, "second", 1);
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return unit(seconds, "second");
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return [unit(minutes, "minute"), ...(seconds % 60 > 0 ? [unit(seconds % 60, "second")] : [])].join(" ");
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return [unit(hours, "hour"), ...(minutes % 60 > 0 ? [unit(minutes % 60, "minute")] : [])].join(" ");
+  return [unit(Math.floor(hours / 24), "day"), ...(hours % 24 > 0 ? [unit(hours % 24, "hour")] : [])].join(" ");
+}

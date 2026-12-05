@@ -9,11 +9,17 @@ pub mod byok;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
+mod edit_report;
 pub mod fake;
+pub mod health;
+pub mod home;
+mod launch_inspection;
 pub mod manifest;
 pub mod ndjson;
 pub mod process;
+pub mod process_identity;
 pub mod protocol;
+mod provider_usage;
 pub mod registry;
 pub mod trait_def;
 pub mod transport;
@@ -33,11 +39,11 @@ pub use manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
 pub use protocol::{
     ApprovalRequestPayload, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
-    ReconcileScope, ResumeBinding, SessionReleaseReceipt, SubagentEvent, TurnOutcome,
-    UserInputRequestPayload, VerifiedLaunchPlan,
+    ReconcileScope, ResumeBinding, SubagentEvent, TurnOutcome, UserInputRequestPayload,
+    VerifiedLaunchPlan,
 };
 pub use registry::DriverRegistry;
-pub use trait_def::{AgentDriver, DriverEventChannels, DriverSession};
+pub use trait_def::{AgentDriver, DriverEventChannels, DriverSession, PromptFile};
 
 /// Atomically registers all 4 built-in production harness drivers (`CodexDriver`,
 /// `ClaudeCodeDriver`, `GenericAcpDriver` for Antigravity ACP, and fail-closed `ByokApiDriver`)
@@ -79,11 +85,11 @@ mod tests {
             conn_gen: 1,
             canonical_cwd: "C:\\repo".into(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::Untrusted,
-            approved_trust_settings_hash: None,
             resume_binding: None,
             mcp_config_path: None,
             world_skill_dir: None,

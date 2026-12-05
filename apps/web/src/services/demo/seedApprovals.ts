@@ -18,7 +18,6 @@ import {
   SEAT_CLAUDE,
   SEAT_GPT,
   isoAgo,
-  isoIn,
   pseudoSha256,
   utf8ByteLength,
 } from "./constants";
@@ -123,7 +122,7 @@ export function seedToolApproval(locale: Locale = "en"): ApprovalRecord {
     chosen: null,
     decidedBy: null,
     createdAt: isoAgo(2 * MINUTE_MS),
-    expiresAt: isoIn(28 * MINUTE_MS),
+    expiresAt: null,
   };
 }
 
@@ -158,7 +157,7 @@ export function seedQuestionApproval(locale: Locale = "en"): ApprovalRecord {
     chosen: null,
     decidedBy: null,
     createdAt: isoAgo(5 * MINUTE_MS),
-    expiresAt: isoIn(55 * MINUTE_MS),
+    expiresAt: null,
   };
 }
 

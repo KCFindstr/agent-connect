@@ -146,6 +146,7 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
           size="sm"
           iconOnly
           aria-label={t("whiteboard.composer.post")}
+          title={t(enterToSend ? "whiteboard.composer.post.enter" : "whiteboard.composer.post.ctrlEnter")}
           loading={busy}
           disabled={!value.trim()}
           onClick={() => void submit()}
@@ -153,9 +154,6 @@ export function WhiteboardComposer({ projectId }: { projectId: ProjectId }): Rea
           <SendHorizontal />
         </GuildButton>
       </div>
-      <p className="px-1 text-[11px] text-ink-muted">
-        {t(enterToSend ? "whiteboard.composer.hint" : "whiteboard.composer.hint.ctrlEnter")}
-      </p>
     </div>
   );
 }

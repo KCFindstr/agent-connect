@@ -55,7 +55,7 @@ pub async fn run_stdio_mcp_shim(
     let mut ipc_client: Option<LocalIpcClientStream> = None;
 
     // Consume one-time bootstrap nonce strictly from MCP server env block if provided (G8).
-    // Fail closed if `run/daemon.pid` is missing/invalid — NEVER send bootstrap nonce to an
+    // Fail closed if `run/daemon.pid` is missing/invalid - NEVER send bootstrap nonce to an
     // unverified server PID (P0-08).
     let expected_pid = std::fs::read_to_string(config.data_dir.join("run").join("daemon.pid"))
         .ok()
@@ -87,7 +87,11 @@ pub async fn run_stdio_mcp_shim(
     let mut stdout = io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut state = LifecycleState::Uninitialized;
-    let frozen_manifest = frozen_world_tool_manifest();
+    let mut frozen_manifest = frozen_world_tool_manifest();
+    if ipc_client.is_none() || std::env::var("ACR_MCP_FALLBACK_QUESTIONS").as_deref() != Ok("1") {
+        frozen_manifest
+            .retain(|tool| tool.get("name").and_then(Value::as_str) != Some("world_ask_user"));
+    }
     let mut buf = Vec::with_capacity(4096);
 
     loop {

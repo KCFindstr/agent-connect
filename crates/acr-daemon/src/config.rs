@@ -46,6 +46,14 @@ impl IpcEndpoint {
     }
 }
 
+/// Secret storage backend selected by the daemon's Rust constructors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SecretVaultKind {
+    #[default]
+    OsKeychain,
+    Memory,
+}
+
 /// Top-level runtime configuration for the Rust Core Daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +64,9 @@ pub struct DaemonConfig {
     pub database_path: PathBuf,
     /// In-memory SQLite mode strictly for automated M0/unit tests.
     pub in_memory_db: bool,
+    /// Programmatic secret storage selection. Serialized configs use the OS keychain default.
+    #[serde(skip)]
+    pub secret_vault: SecretVaultKind,
     /// Seed welcoming starter Guildhouse campus when database is empty.
     pub seed_starter_campus: bool,
     /// Absolute out-of-repo managed worktrees root (`~/.agent-connect/worktrees/`).
@@ -138,13 +149,22 @@ impl DaemonConfig {
         }
     }
 
-    /// Creates a validated in-memory test configuration rooted in the OS temp directory.
+    pub(crate) fn effective_secret_vault(&self) -> SecretVaultKind {
+        if self.in_memory_db {
+            SecretVaultKind::Memory
+        } else {
+            self.secret_vault
+        }
+    }
+
+    /// Creates a test configuration rooted in the OS temp directory with a memory vault.
     pub fn for_testing() -> Self {
         let base = std::env::temp_dir().join("agent-connect-test");
         Self {
             data_dir: base.clone(),
             database_path: base.join("guild.sqlite"),
             in_memory_db: true,
+            secret_vault: SecretVaultKind::Memory,
             seed_starter_campus: false,
             worktrees_dir: base.join("worktrees"),
             blobs_dir: base.join("blobs"),
@@ -169,6 +189,7 @@ impl Default for DaemonConfig {
             data_dir,
             database_path,
             in_memory_db: false,
+            secret_vault: SecretVaultKind::OsKeychain,
             seed_starter_campus: true,
             worktrees_dir,
             blobs_dir,
@@ -198,4 +219,41 @@ fn default_absolute_data_dir() -> PathBuf {
     std::env::current_dir()
         .unwrap_or_else(|_| std::env::temp_dir())
         .join(".agent-connect")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DaemonConfig, SecretVaultKind};
+
+    #[test]
+    fn secret_vault_selection_is_independent_of_database_for_tests() {
+        let mut production = DaemonConfig::default();
+        assert_eq!(production.secret_vault, SecretVaultKind::OsKeychain);
+        assert_eq!(
+            production.effective_secret_vault(),
+            SecretVaultKind::OsKeychain
+        );
+        production.in_memory_db = true;
+        assert_eq!(production.effective_secret_vault(), SecretVaultKind::Memory);
+
+        let mut testing = DaemonConfig::for_testing();
+        assert_eq!(testing.secret_vault, SecretVaultKind::Memory);
+        assert_eq!(testing.effective_secret_vault(), SecretVaultKind::Memory);
+        testing.in_memory_db = false;
+        assert_eq!(testing.secret_vault, SecretVaultKind::Memory);
+        assert_eq!(testing.effective_secret_vault(), SecretVaultKind::Memory);
+    }
+
+    #[test]
+    fn serialized_config_cannot_select_secret_vault() {
+        let mut config = DaemonConfig::for_testing();
+        config.in_memory_db = false;
+        let mut serialized = serde_json::to_value(config).unwrap();
+        assert!(serialized.get("secretVault").is_none());
+        serialized["secretVault"] = serde_json::json!("Memory");
+
+        let loaded: DaemonConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(loaded.secret_vault, SecretVaultKind::OsKeychain);
+        assert_eq!(loaded.effective_secret_vault(), SecretVaultKind::OsKeychain);
+    }
 }

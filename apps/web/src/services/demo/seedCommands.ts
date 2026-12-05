@@ -42,7 +42,7 @@ function cmd(
     hasShellPreExec: options.shellPreExec ?? false,
     unverified: options.unverified ?? false,
     schedulingPolicy:
-      execClass === "pty_only" ? "exclusive_pty_lease" : execClass === "mapped_rpc" ? "immediate_control" : "queue_on_turn_slot",
+      execClass === "mapped_rpc" ? "immediate_control" : "queue_on_turn_slot",
   };
 }
 
@@ -72,8 +72,6 @@ function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntr
       cmd("claude.cost", "/cost", "claude", "mapped_rpc", "available", { description: t("demo.cmd.claude.cost.desc") }),
       cmd("claude.agents", "/agents", "claude", "passthrough", "available", { description: t("demo.cmd.claude.agents.desc") }),
       cmd("claude.mcp", "/mcp", "claude", "passthrough", "cached_offline", { description: t("demo.cmd.claude.mcp.desc"), unverified: true }),
-      cmd("claude.config", "/config", "claude", "pty_only", "desktop_only", { description: t("demo.cmd.claude.config.desc") }),
-      cmd("claude.login", "/login", "claude", "blocked", "unavailable", { description: t("demo.cmd.claude.login.desc") }),
       cmd("skill.frontend-design", "/frontend-design", "skill", "passthrough", "available", {
         description: t("demo.cmd.skill.frontend.desc"),
         unverified: true,
@@ -93,8 +91,6 @@ function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntr
         argHint: t("demo.cmd.codex.model.hint"),
       }),
       cmd("codex.approvals", "/approvals", "codex", "mapped_rpc", "available", { description: t("demo.cmd.codex.approvals.desc") }),
-      cmd("codex.init", "/init", "codex", "pty_only", "desktop_only", { description: t("demo.cmd.codex.init.desc") }),
-      cmd("codex.logout", "/logout", "codex", "blocked", "unavailable", { description: t("demo.cmd.codex.logout.desc") }),
     ],
     acp: [
       cmd("acp.memory", "/memory", "acp", "passthrough", "available", {
@@ -108,8 +104,6 @@ function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntr
         unverified: true,
       }),
       cmd("acp.stats", "/stats", "acp", "mapped_rpc", "available", { description: t("demo.cmd.acp.stats.desc") }),
-      cmd("acp.theme", "/theme", "acp", "pty_only", "desktop_only", { description: t("demo.cmd.acp.theme.desc") }),
-      cmd("acp.auth", "/auth", "acp", "blocked", "unavailable", { description: t("demo.cmd.acp.auth.desc") }),
     ],
     byok: [],
   };

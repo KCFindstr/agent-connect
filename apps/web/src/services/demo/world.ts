@@ -1,6 +1,6 @@
 /** Mutable in-memory world backing the local sandbox (fresh deep copies of every seed). */
 import type {
-  ActivityEntry,
+  ActivityWireEntry,
   CampusSnapshot,
   CommandCatalog,
   DeviceGrant,
@@ -8,7 +8,6 @@ import type {
   ProjectPod,
   RewardEvent,
   SeatId,
-  StandingGrant,
 } from "@acr/shared-types";
 
 import type { Locale } from "../../i18n";
@@ -21,7 +20,7 @@ import { relocalizeDemoActivity, seedDemoActivity } from "./activity";
 import { seedObjects, seedProjects, seedSeats, seedTiles } from "./seedCampus";
 import { seedChatThreads } from "./seedChat";
 import { seedCommandCatalogs } from "./seedCommands";
-import { seedDevices, seedLedgers, seedRewardEvents, seedStandingGrants } from "./seedLedgers";
+import { seedDevices, seedLedgers, seedRewardEvents } from "./seedLedgers";
 import { seedRuntimes } from "./seedRuntimes";
 import { seedWhiteboards } from "./seedWhiteboard";
 
@@ -43,10 +42,9 @@ export interface DemoWorld {
   whiteboards: Record<ProjectId, WhiteboardSnapshot>;
   ledgers: FourLedgersSnapshot;
   rewardEvents: RewardEvent[];
-  activity: ActivityEntry[];
+  activity: ActivityWireEntry[];
   settings: GuildSettings;
   devices: DeviceGrant[];
-  grants: StandingGrant[];
   undoStack: BuildUndoEntry[];
   /** Prior `orphanedAt` timestamps per `undoId` so Demo undo restores exact project orphan state (P2 #4). */
   undoOrphanedSnapshots: Map<string, Readonly<Record<ProjectId, string | null>>>;
@@ -66,8 +64,9 @@ export const DEMO_SETTINGS: GuildSettings = {
   defaultCollaborationMode: "guild_swarm",
   remoteApprovalPolicy: "low_and_medium_only",
   allowWorldLookScreenshots: false,
-  wakeDebounceSeconds: 30,
-  defaultCausalWakeBudget: 6,
+  wakeDebounceSeconds: 5,
+  activityRetention: 20_000,
+  usageRetentionDays: 0,
 };
 
 /** Seeded branches for the starter pods; freshly founded pods start on `main`. */
@@ -106,6 +105,8 @@ export function createDemoWorld(locale: Locale = useLocaleStore.getState().local
       projects: seedProjects(locale),
       seats: seedSeats(locale),
       runtimes: seedRuntimes(locale),
+      seatPersonas: {},
+      healthProblems: [],
       generatedAt: nowIso(),
     },
     chat: seedChatThreads(locale),
@@ -116,7 +117,6 @@ export function createDemoWorld(locale: Locale = useLocaleStore.getState().local
     activity: seedDemoActivity(locale),
     settings: { ...DEMO_SETTINGS, locale },
     devices: seedDevices(locale),
-    grants: seedStandingGrants(),
     undoStack: [],
     undoOrphanedSnapshots: new Map(),
     issuedChallenges: new Map(),

@@ -1,6 +1,7 @@
 /** Prompts, native `/` commands, `@mention` spotlight, and the campus effect queues. */
 import type { CommandInvokeResponse } from "@acr/shared-types";
 
+import { rejectionMessage } from "../../services/errors";
 import { translateCurrent } from "../../i18n";
 import type { ChatTone } from "../../services";
 import {
@@ -11,20 +12,19 @@ import {
   humanMessage,
   newClientRequestId,
   parseMentions,
-  playChime,
   randomId,
   seatThreadKey,
   threadKeyForTarget,
 } from "../../services";
 import { pushToast } from "../../ui";
-import { findRuntime, findSeat, originSeatForTarget } from "../selectors";
+import { findSeat, originSeatForTarget } from "../selectors";
 import type { GuildGet, GuildSet } from "./support";
 import { captureScopeOrigin, getClient, isScopeOriginActive, reportError, upsertThreadEntry } from "./support";
 import type { GuildChatActions, PaperAirplaneRequest } from "./types";
+import { playSound } from "../soundChoices";
 
 const RESULT_TONE: Readonly<Record<CommandInvokeResponse["kind"], ChatTone>> = {
   dispatched: "info",
-  terminal_handoff: "warning",
   guild_result: "success",
   rejected: "danger",
 };
@@ -37,19 +37,17 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
     switch (response.kind) {
       case "dispatched":
         return translateCurrent("composer.result.dispatched", { name: seatName });
-      case "terminal_handoff":
-        return translateCurrent("composer.result.terminal");
       case "guild_result":
         return response.message;
       case "rejected":
-        return translateCurrent("composer.result.rejected", { code: response.code, reason: response.reason });
+        return translateCurrent("composer.result.rejected", { code: response.code, reason: rejectionMessage({ code: response.code, message: response.reason }, seatName) });
     }
   };
 
   return {
-    submitPrompt: async (target, text) => {
+    submitPrompt: async (target, text, extras = {}, attachments = []) => {
       const trimmed = text.trim();
-      if (!trimmed) return false;
+      if (!trimmed && (extras.attachmentIds?.length ?? 0) === 0) return false;
       const { snapshot } = get();
       const origin = captureScopeOrigin(get);
       const originCredGen = getCompanionCredGen();
@@ -59,8 +57,9 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       }
       const threadKey = threadKeyForTarget(target);
       const originSeat = originSeatForTarget(snapshot, target);
-      const wasBusy = findRuntime(snapshot, originSeat)?.activeOperation != null;
-      const optimistic = humanMessage(trimmed, "sending");
+      const agent = findSeat(snapshot, originSeat)?.displayName;
+      const clientRequestId = newClientRequestId();
+      const optimistic = { ...humanMessage(trimmed, "sending"), clientRequestId, ...(attachments.length > 0 ? { attachments } : {}) };
       upsert(threadKey, optimistic);
       const directory = buildMentionDirectory(snapshot.seats, snapshot.projects);
       const planes: PaperAirplaneRequest[] = parseMentions(trimmed, directory)
@@ -68,9 +67,9 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         .map((seat) => ({ id: randomId("plane"), fromSeatId: originSeat ?? seat.seatId, toSeatId: seat.seatId }));
       if (planes.length > 0) {
         set((state) => ({ pendingPaperAirplanes: [...state.pendingPaperAirplanes, ...planes] }));
-        playChime("mention");
+        playSound("mention");
       } else {
-        playChime("send");
+        playSound("send");
       }
       const canReconcileSurvivingEntry = (): boolean => {
         if (getClient() !== origin.client || get().connectionState === "unauthorized") return false;
@@ -79,19 +78,20 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       };
       try {
         const ack = await origin.client.admitOperation({
-          clientRequestId: newClientRequestId(),
+          clientRequestId,
           target,
           input: { kind: "literal_prompt", text: trimmed, attributedContext: [] },
           expectedTurnId: null,
+          ...extras,
         });
         // Reconcile within the exact scope OR for a surviving entry across a same-credential reset (R10 P2 #4).
         if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return false;
-        upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : wasBusy ? "queued" : "delivered" });
+        upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : ack.delivery === "queued" ? "queued" : "delivered" });
         return ack.accepted;
       } catch (error) {
         if (isScopeOriginActive(get, origin)) {
           upsert(threadKey, { ...optimistic, delivery: "failed" });
-          reportError(error);
+          reportError(error, agent);
           return false;
         }
         if (canReconcileSurvivingEntry()) {
@@ -110,7 +110,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       const threadKey = seatThreadKey(seatId);
       const label = `${command.nativeSpelling}${args.trim() ? ` ${args.trim()}` : ""}`;
       upsert(threadKey, humanMessage(label, "delivered"));
-      playChime("send");
+      playSound("send");
       try {
         const response = await origin.client.invokeCommand({
           targetSeatId: seatId,
@@ -123,11 +123,8 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         });
         if (!isScopeOriginActive(get, origin)) return null;
         upsert(threadKey, commandResultEntry(label, describeResponse(seat.displayName, response), RESULT_TONE[response.kind]));
-        if (response.kind === "terminal_handoff") {
-          set((state) => ({ terminalLeases: { ...state.terminalLeases, [seatId]: response.lease } }));
-        }
         if (response.kind === "rejected") {
-          pushToast({ tone: "warning", title: label, message: response.reason });
+          pushToast({ tone: "warning", title: label, message: rejectionMessage({ code: response.code, message: response.reason }, seat.displayName) });
           if (response.code === "STALE_CATALOG") void get().refreshCommandCatalog(seatId);
         }
         return response;

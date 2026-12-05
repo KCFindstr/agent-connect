@@ -1,13 +1,14 @@
 /**
  * 1-click hand-offs for the selected project: Project-Talk (Chief of Staff), the Guild Whiteboard,
- * and the Pod Integrator merge queue (live counts, a jump into Project-Talk, or the queue inline).
+ * its saved actions, and the Pod Integrator merge queue (live counts, a jump into Project-Talk, or the queue inline).
  */
 import type { ProjectPod } from "@acr/shared-types";
-import { ArrowRight, ChevronDown, ChevronUp, GitMerge, MessagesSquare } from "lucide-react";
+import { ArrowRight, Bell, ChevronDown, ChevronUp, GitMerge, MessagesSquare } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { useGuildStore } from "../../stores";
 import type { JewelTone } from "../../ui";
 import { GuildAssetIcon, GuildBadge, GuildButton, cx, toneClass } from "../../ui";
 import { IntegratorQueueCard } from "../project-talk";
@@ -55,21 +56,24 @@ export interface ProjectActionBarProps {
   metrics: ProjectMetrics;
   onProjectTalk: () => void;
   onWhiteboard: () => void;
+  onActions: () => void;
 }
 
-export function ProjectActionBar({ pod, metrics, onProjectTalk, onWhiteboard }: ProjectActionBarProps): ReactElement {
+export function ProjectActionBar({ pod, metrics, onProjectTalk, onWhiteboard, onActions }: ProjectActionBarProps): ReactElement {
   const { t } = useI18n();
   const queuePanelId = useId();
   const [queueOpen, setQueueOpen] = useState(false);
   const { mergeQueueCount, conflictCount } = metrics;
+  const hasActions = useGuildStore((state) => state.capabilities.projectActions) && pod.orphanedAt === null;
 
   return (
     <section aria-label={t("showcase.actions.title")} className="flex flex-col gap-2">
       <div className="grid gap-2 md:grid-cols-3">
         <ActionTile tone="sky" icon={<MessagesSquare size={18} />} title={t("projectTalk.title")} hint={t("showcase.actions.projectTalkHint")} onClick={onProjectTalk} />
         <ActionTile tone="gold" icon={<GuildAssetIcon name="quest" size={22} />} title={t("hud.whiteboard")} hint={t("cmdk.action.whiteboard")} onClick={onWhiteboard} />
-        <div className={cx(TILE_FRAME, toneClass("lavender"), "flex-col gap-2")}>
-          <div className="flex items-center gap-3">
+        {hasActions ? <ActionTile tone="mint" icon={<Bell size={18} />} title={t("actions.title")} hint={t("actions.hint")} onClick={onActions} /> : null}
+        <div className={cx(TILE_FRAME, toneClass("lavender"), "flex-col gap-2", hasActions && "md:col-span-3 md:flex-row md:items-center")}>
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             <TileIcon>
               <GitMerge size={18} />
             </TileIcon>

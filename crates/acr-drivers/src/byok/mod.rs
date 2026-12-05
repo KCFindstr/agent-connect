@@ -37,9 +37,9 @@ use crate::ndjson::compose_literal_prompt;
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
-    SessionReleaseReceipt, TurnOutcome, VerifiedLaunchPlan,
+    TurnOutcome, VerifiedLaunchPlan,
 };
-use crate::trait_def::{AgentDriver, DriverEventChannels, DriverSession};
+use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::CONTROL_SEND_TIMEOUT;
 
 use self::sse::{parse_vendor_sse_event, ByokVendor, SseFrameParser};
@@ -53,7 +53,7 @@ const BYOK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 ///
 /// Security invariant (`P0.7`): `get_api_key_for_origin` binds credential lookup to the exact
 /// normalized target origin (`scheme://host[:port]`). By default, `get_api_key(vendor)` is ONLY
-/// returned for the vendor's official default HTTPS origin — custom override URLs NEVER silently
+/// returned for the vendor's official default HTTPS origin, custom override URLs NEVER silently
 /// receive official vendor API keys unless explicitly bound via `with_origin_key` / custom override!
 pub trait ByokSecretProvider: Send + Sync {
     fn get_api_key(&self, vendor: ByokVendor) -> Option<RedactedSecret>;
@@ -278,7 +278,6 @@ impl ByokApiDriver {
                     supports_session_load: false,
                     supports_session_resume: false,
                     supports_native_slash_commands: false,
-                    supports_pty_handoff: false,
                     supports_rate_limit_events: false,
                     default_subagent_tier: SubagentInteractionTier::ApprovalAndCancel,
                 },
@@ -388,7 +387,7 @@ impl AgentDriver for ByokApiDriver {
             .clone();
 
         let (control_tx, control_rx) = mpsc::channel(64);
-        let (delta_tx, delta_rx) = mpsc::channel(256);
+        let (delta_tx, display) = DriverDeltaSender::channel(256);
 
         let vendor = infer_byok_vendor(&plan.request.model_slug);
         let base_url = self.base_url_overrides.get(&vendor).cloned();
@@ -443,7 +442,13 @@ impl AgentDriver for ByokApiDriver {
 
         Ok((
             Box::new(session),
-            DriverEventChannels::without_fault(control_rx, delta_rx),
+            DriverEventChannels {
+                launch_details: None,
+                world_tools_available: false,
+                delta_loss: display.loss,
+                snapshots: display.snapshots,
+                ..DriverEventChannels::without_fault(control_rx, display.deltas)
+            },
         ))
     }
 }
@@ -469,11 +474,11 @@ struct ByokSession {
     base_url: Option<String>,
     client: reqwest::Client,
     control_tx: mpsc::Sender<FencedDriverEvent>,
-    delta_tx: mpsc::Sender<FencedDriverEvent>,
+    delta_tx: DriverDeltaSender,
     closed: Arc<AtomicBool>,
     /// Serializes `StartTurn` acceptance (ack+start) against `InterruptTurn`/`Shutdown` (`P1.12`).
     lifecycle_lock: Arc<Mutex<()>>,
-    /// Short-lived slot lock — NEVER held across `.await` control-channel sends (`P1.12`)!
+    /// Short-lived slot lock, NEVER held across `.await` control-channel sends (`P1.12`)!
     slot_state: Arc<Mutex<ByokSlotState>>,
 }
 
@@ -831,20 +836,6 @@ impl DriverSession for ByokSession {
         Ok(())
     }
 
-    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-        self.closed.store(true, Ordering::SeqCst);
-        let _ = self
-            .abort_and_settle_active_turn(None, TurnOutcome::Interrupted)
-            .await;
-        Ok(SessionReleaseReceipt {
-            connection_id: self.fence.connection_id.clone(),
-            fence: Some(self.fence.clone()),
-            harness_session_id: self.fence.harness_session_id.clone(),
-            same_session_resumable: false,
-            released_at: Utc::now(),
-        })
-    }
-
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
         self.closed.store(true, Ordering::SeqCst);
         let _ = self
@@ -891,7 +882,7 @@ async fn stream_byok_request(
     fence: &SessionFence,
     thread_scope: &ThreadScope,
     turn_id: &str,
-    delta_tx: &mpsc::Sender<FencedDriverEvent>,
+    delta_tx: &DriverDeltaSender,
 ) -> TurnOutcome {
     let authorized_base = base_url
         .unwrap_or_else(|| default_vendor_base_url(vendor))
@@ -1036,7 +1027,7 @@ async fn stream_byok_request(
                 anthropic_stop_reason = Some(sr);
             }
             if let Some(delta) = parsed.delta {
-                let _ = delta_tx.try_send(FencedDriverEvent {
+                delta_tx.send(FencedDriverEvent {
                     fence: fence.clone(),
                     thread_scope: thread_scope.clone(),
                     origin: EventOrigin::LiveTurn,
@@ -1044,6 +1035,7 @@ async fn stream_byok_request(
                     event: DriverEvent::AssistantDelta {
                         turn_id: turn_id.to_string(),
                         child_id: None,
+                        item_id: None,
                         text_delta: delta,
                     },
                 });
@@ -1110,11 +1102,11 @@ mod tests {
             conn_gen: 1,
             canonical_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             model_slug: "gpt-5.4".into(),
+            effort: None,
             approval_mode: ApprovalMode::Manual,
             autonomy_mode: AutonomyMode::WorkFocused,
             collaboration_mode: CollaborationMode::GuildSwarm,
             trust_profile: TrustProfile::Untrusted,
-            approved_trust_settings_hash: None,
             resume_binding: None,
             mcp_config_path: None,
             world_skill_dir: None,

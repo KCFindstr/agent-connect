@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-harness-sign-in-command"
+description = "Enables the get_harness_sign_in_command command without any pre-configured scope."
+commands.allow = ["get_harness_sign_in_command"]
+
+[[permission]]
+identifier = "deny-get-harness-sign-in-command"
+description = "Denies the get_harness_sign_in_command command without any pre-configured scope."
+commands.deny = ["get_harness_sign_in_command"]

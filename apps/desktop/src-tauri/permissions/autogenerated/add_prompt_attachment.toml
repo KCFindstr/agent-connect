@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-prompt-attachment"
+description = "Enables the add_prompt_attachment command without any pre-configured scope."
+commands.allow = ["add_prompt_attachment"]
+
+[[permission]]
+identifier = "deny-add-prompt-attachment"
+description = "Denies the add_prompt_attachment command without any pre-configured scope."
+commands.deny = ["add_prompt_attachment"]

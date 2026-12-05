@@ -1,49 +1,29 @@
-/**
- * Harness discovery (Codex · Claude Code · Antigravity ACP · BYOK), per-project Workspace Trust
- * controls, and the opt-in `world_look` screenshot policy.
- */
+/** CLI health and setup, per-project Workspace Trust controls, and the opt-in `world_look` screenshot policy. */
 import type { HarnessKind, ProjectPod, SeatInstance, TrustProfile } from "@acr/shared-types";
-import { Camera, PlugZap, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Camera, PlugZap, ShieldAlert, ShieldCheck, WandSparkles } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { findRuntime, liveSeats, useGuildStore } from "../../stores";
-import type { ToneName } from "../../ui";
-import { GuildBadge, GuildButton, GuildToggle, PodShapeGlyph, ShapeGlyph, cx, pushToast, toneClass } from "../../ui";
+import { findRuntime, liveSeats, useGuildStore, useUiStore } from "../../stores";
+import { useSetupWizard } from "../../stores/setupWizardStore";
+import { useTrustReview } from "../../stores/trustReviewStore";
+import { GuildBadge, GuildButton, GuildToggle, PodShapeGlyph, ShapeGlyph, cx, pushToast } from "../../ui";
+import { HarnessHealthList, MANAGED_HARNESSES } from "../harness";
+import { isProjectTrusted } from "../shared/projectTrust";
 import { SettingsSection } from "./SettingsSection";
+import { ThisComputerSection } from "./ThisComputerSection";
 
-const HARNESSES: readonly HarnessKind[] = ["codex", "claude_code", "acp", "byok"];
-
-type DiscoveryState = "connected" | "detected" | "missing";
-
-const STATE_TONE: Readonly<Record<DiscoveryState, ToneName>> = { connected: "mint", detected: "gold", missing: "neutral" };
-
-function HarnessCard({ harness, seats, connected }: { harness: HarnessKind; seats: readonly SeatInstance[]; connected: number }): ReactElement {
+function SeatCount({ harness, seats }: { harness: HarnessKind; seats: readonly SeatInstance[] }): ReactElement | null {
   const { t } = useI18n();
-  const state: DiscoveryState = connected > 0 ? "connected" : seats.length > 0 ? "detected" : "missing";
-  const models = [...new Set(seats.map((seat) => seat.modelSlug))];
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const own = seats.filter((seat) => seat.harness === harness);
+  if (own.length === 0) return null;
+  const connected = own.filter((seat) => findRuntime(snapshot, seat.seatId)?.transport === "connected").length;
   return (
-    <li className={cx("flex flex-col gap-1.5 rounded-2xl border-2 bg-parchment-elevated p-3", toneClass(STATE_TONE[state]), state === "missing" ? "border-gold/30" : "border-[var(--tone)]/70")}>
-      <div className="flex items-center gap-2">
-        <PlugZap size={16} aria-hidden="true" className="flex-none text-ink-soft" />
-        <span className="pcr-display min-w-0 flex-1 truncate text-[14px] text-ink">{t(`settings.harness.name.${harness}`)}</span>
-        <GuildBadge size="sm" tone={STATE_TONE[state]} shape={state === "connected" ? "circle" : state === "detected" ? "diamond" : "square"}>
-          {t(`settings.harness.state.${state}`)}
-        </GuildBadge>
-      </div>
-      <p className="text-[12px] leading-snug text-ink-muted">{t(`settings.harness.description.${harness}`)}</p>
-      <div className="flex flex-wrap gap-1">
-        <GuildBadge size="sm" tone="neutral" variant="outline">
-          {seats.length === 1
-            ? t("settings.harness.seatOne", { connected })
-            : t("settings.harness.seats", { count: seats.length, connected })}
-        </GuildBadge>
-        {models.map((model) => (
-          <GuildBadge key={model} size="sm" tone="sky" variant="outline" className="font-mono">{model}</GuildBadge>
-        ))}
-      </div>
-    </li>
+    <p className="text-[12.5px] leading-snug text-ink-muted">
+      {own.length === 1 ? t("settings.harness.seatOne", { connected }) : t("settings.harness.seats", { count: own.length, connected })}
+    </p>
   );
 }
 
@@ -72,44 +52,53 @@ export function HarnessesTrustTab(): ReactElement {
   const allowWorldLook = useGuildStore((state) => state.settings?.allowWorldLookScreenshots ?? false);
   const hasSettings = useGuildStore((state) => state.settings !== null);
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
+  const canSetUp = useGuildStore((state) => state.capabilities.setupState);
   const updateSettings = useGuildStore((state) => state.updateSettings);
-  const setProjectTrust = useGuildStore((state) => state.setProjectTrust);
+  const revokeProjectTrust = useGuildStore((state) => state.revokeProjectTrust);
+  const openTrustReview = useTrustReview((state) => state.open);
   const [busyPodId, setBusyPodId] = useState<string | null>(null);
   const seats = useMemo(() => liveSeats(snapshot), [snapshot]);
+  const harnesses = useMemo<readonly HarnessKind[]>(() => (seats.some((seat) => seat.harness === "byok") ? [...MANAGED_HARNESSES, "byok"] : MANAGED_HARNESSES), [seats]);
   const pods = useMemo(() => (snapshot?.projects ?? []).filter((pod) => pod.orphanedAt === null), [snapshot]);
+
+  const runSetup = (): void => {
+    useUiStore.getState().setSettingsOpen(false);
+    void useSetupWizard.getState().start();
+  };
 
   const togglePodTrust = async (pod: ProjectPod, nextTrusted: boolean): Promise<void> => {
     if (!canTrust || busyPodId !== null) return;
-    if (nextTrusted && !pod.repoPath) return;
-    setBusyPodId(pod.id);
-    const updated = await setProjectTrust(pod.id, nextTrusted);
-    setBusyPodId(null);
-    if (updated) {
-      pushToast({
-        tone: "success",
-        title: t(nextTrusted ? "workspace.trust.trustedToast" : "workspace.trust.untrustedToast"),
-      });
+    if (nextTrusted) {
+      if (pod.repoPath) openTrustReview(pod.id);
+      return;
     }
+    setBusyPodId(pod.id);
+    const updated = await revokeProjectTrust(pod.id);
+    setBusyPodId(null);
+    if (updated) pushToast({ tone: "success", title: t("workspace.trust.untrustedToast") });
   };
 
   return (
     <div className="flex flex-col gap-3">
-      <SettingsSection title={t("settings.harness.title")} icon={<PlugZap size={16} />}>
-        <ul className="grid gap-2 sm:grid-cols-2">
-          {HARNESSES.map((harness) => {
-            const own = seats.filter((seat) => seat.harness === harness);
-            const connected = own.filter((seat) => findRuntime(snapshot, seat.seatId)?.transport === "connected").length;
-            return <HarnessCard key={harness} harness={harness} seats={own} connected={connected} />;
-          })}
-        </ul>
+      <SettingsSection
+        title={t("settings.harness.title")}
+        icon={<PlugZap size={16} />}
+        actions={
+          canSetUp ? (
+            <GuildButton size="xs" variant="gold" leadingIcon={<WandSparkles />} title={t("setup.run.description")} onClick={runSetup}>
+              {t("setup.run")}
+            </GuildButton>
+          ) : undefined
+        }
+      >
+        <HarnessHealthList harnesses={harnesses} footerFor={(harness) => <SeatCount harness={harness} seats={seats} />} />
       </SettingsSection>
       <SettingsSection title={t("settings.trust.title")} icon={<ShieldCheck size={16} />}>
         <TrustRow trust="untrusted" count={seats.filter((seat) => seat.trustProfile === "untrusted").length} />
         <TrustRow trust="user_trusted" count={seats.filter((seat) => seat.trustProfile === "user_trusted").length} />
         <ul className="flex flex-col gap-1.5">
           {pods.map((pod) => {
-            const podSeats = seats.filter((seat) => seat.projectId === pod.id);
-            const trusted = pod.repoTrustHash !== null || (podSeats.length > 0 && podSeats.every((seat) => seat.trustProfile === "user_trusted"));
+            const trusted = isProjectTrusted(pod);
             return (
               <li key={pod.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-parchment-elevated px-2.5 py-1.5">
                 <PodShapeGlyph pod={pod} size={18} showName className="min-w-0" />
@@ -134,6 +123,7 @@ export function HarnessesTrustTab(): ReactElement {
           })}
         </ul>
       </SettingsSection>
+      <ThisComputerSection />
       <SettingsSection title={t("settings.worldLook")} icon={<Camera size={16} />}>
         <GuildToggle
           tone="lavender"

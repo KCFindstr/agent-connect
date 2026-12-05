@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::RejectionCode;
-use crate::ids::{DeliveryId, ProjectId, RootCausalId, SeatId};
+use crate::ids::{DeliveryId, RootCausalId, SeatId};
 
 /// Per-branch causal lineage carried on every outbox wake evaluation (P1-7).
 /// Separating `branch_ancestors` from the root-wide `wakes_used` ensures sibling
@@ -15,20 +15,17 @@ pub struct CausalBranchContext {
     pub branch_ancestors: Vec<SeatId>,
 }
 
-/// Server-owned causal-chain wake budget preventing `A -> B -> C -> A` wake storms (§6.4, P1-7).
+/// Legacy in-memory scheduler lineage. Durable agent wakes use the project token bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CausalChainBudget {
     pub root_id: RootCausalId,
-    pub max_wakes: u32,
     pub wakes_used: u32,
     pub visited_seats: Vec<SeatId>,
     pub created_at: DateTime<Utc>,
 }
 
 impl CausalChainBudget {
-    pub const DEFAULT_MAX_WAKES: u32 = 6;
-
     pub fn new(root_id: RootCausalId, origin_seat: Option<SeatId>) -> Self {
         let mut visited_seats = Vec::new();
         if let Some(seat) = origin_seat {
@@ -36,7 +33,6 @@ impl CausalChainBudget {
         }
         Self {
             root_id,
-            max_wakes: Self::DEFAULT_MAX_WAKES,
             wakes_used: 0,
             visited_seats,
             created_at: Utc::now(),
@@ -59,22 +55,7 @@ impl CausalChainBudget {
                 ),
             };
         }
-        if branch.branch_ancestors.iter().any(|s| s == target_seat_id) {
-            return WakeDecision::DegradeToPassive {
-                code: RejectionCode::CycleDetected,
-                reason: format!("seat `{target_seat_id}` already visited on causal branch"),
-            };
-        }
-        if self.wakes_used >= self.max_wakes {
-            return WakeDecision::DegradeToPassive {
-                code: RejectionCode::BudgetExhausted,
-                reason: format!(
-                    "causal chain `{}` reached max wakes ({})",
-                    self.root_id, self.max_wakes
-                ),
-            };
-        }
-        self.wakes_used += 1;
+        self.wakes_used = self.wakes_used.saturating_add(1);
         if !self.visited_seats.iter().any(|s| s == target_seat_id) {
             self.visited_seats.push(target_seat_id.to_string());
         }
@@ -113,28 +94,6 @@ pub struct DebouncePolicy {
 
 impl Default for DebouncePolicy {
     fn default() -> Self {
-        Self { window_seconds: 30 }
+        Self { window_seconds: 5 }
     }
-}
-
-/// Per-Pod resource & cost protection budgets (§6.4, P1-14 safe integer bounds).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PodBudgetConfig {
-    pub project_id: ProjectId,
-    pub max_turns_per_hour: Option<u32>,
-    pub max_tokens_per_hour: Option<i64>,
-    pub max_spend_usd_per_day: Option<f64>,
-}
-
-/// Live consumption telemetry for a Project Pod's budget meter.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PodBudgetSnapshot {
-    pub project_id: ProjectId,
-    pub turns_last_hour: u32,
-    pub tokens_last_hour: i64,
-    pub spend_usd_today: f64,
-    pub paused_by_budget: bool,
-    pub config: PodBudgetConfig,
 }

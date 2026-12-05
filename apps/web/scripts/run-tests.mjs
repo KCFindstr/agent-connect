@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
@@ -60,6 +61,60 @@ try {
   const minimapRes = minimapMod.runMinimapMathTests();
   console.log(`PASS minimapMath.test.ts (${minimapRes.passed} groups)`);
 
+  const agentsMod = await server.ssrLoadModule("/src/features/agents/agentManagement.test.ts");
+  console.log(`PASS agentManagement.test.ts (${agentsMod.runAgentManagementTests().passed} groups)`);
+
+  const usageMod = await server.ssrLoadModule("/src/features/stats/usageMath.test.ts");
+  console.log(`PASS usageMath.test.ts (${usageMod.runUsageMathTests().passed} groups)`);
+
+  const historyMod = await server.ssrLoadModule("/src/features/stats/historyMath.test.ts");
+  console.log(`PASS historyMath.test.ts (${(await historyMod.runHistoryMathTests()).passed} groups)`);
+
+  const noticeMod = await server.ssrLoadModule("/src/features/notices/noticeDiff.test.ts");
+  console.log(`PASS noticeDiff.test.ts (${noticeMod.runNoticeDiffTests().passed} groups)`);
+
+  const chainMod = await server.ssrLoadModule("/src/features/chains/chainMath.test.ts");
+  console.log(`PASS chainMath.test.ts (${chainMod.runChainMathTests().passed} groups)`);
+
+  const attachmentMod = await server.ssrLoadModule("/src/features/inspector/composer/attachmentModel.test.ts");
+  console.log(`PASS attachmentModel.test.ts (${attachmentMod.runAttachmentModelTests().passed} groups)`);
+
+  const undoMod = await server.ssrLoadModule("/src/features/inspector/undoModel.test.tsx");
+  console.log(`PASS undoModel.test.tsx (${undoMod.runUndoModelTests().passed} groups)`);
+
+  const agentCapMod = await server.ssrLoadModule("/src/services/demo/projectAgentCap.test.ts");
+  console.log(`PASS projectAgentCap.test.ts (${agentCapMod.runProjectAgentCapTests().passed} groups)`);
+
+  const planNoteMod = await server.ssrLoadModule("/src/features/inspector/approvals/planNote.test.ts");
+  console.log(`PASS planNote.test.ts (${(await planNoteMod.runPlanNoteTests()).passed} groups)`);
+
+  const projectApprovalMod = await server.ssrLoadModule("/src/features/project-showcase/projectApproval.test.ts");
+  console.log(`PASS projectApproval.test.ts (${projectApprovalMod.runProjectApprovalTests().passed} groups)`);
+
+  const actionMod = await server.ssrLoadModule("/src/features/actions/actionModel.test.ts");
+  console.log(`PASS actionModel.test.ts (${actionMod.runActionModelTests().passed} groups)`);
+
+  const setupMod = await server.ssrLoadModule("/src/features/setup/setupModel.test.ts");
+  console.log(`PASS setupModel.test.ts (${setupMod.runSetupTests().passed} groups)`);
+
+  const wizardMod = await server.ssrLoadModule("/src/stores/setupWizardStore.test.ts");
+  console.log(`PASS setupWizardStore.test.ts (${(await wizardMod.runSetupWizardTests()).passed} groups)`);
+
+  const restoreMod = await server.ssrLoadModule("/src/features/agents/restoreSeat.test.ts");
+  console.log(`PASS restoreSeat.test.ts (${(await restoreMod.runRestoreSeatTests()).passed} groups)`);
+  const projectApprovalStoreMod = await server.ssrLoadModule("/src/features/project-showcase/projectApprovalStore.test.ts");
+  console.log(`PASS projectApprovalStore.test.ts (${(await projectApprovalStoreMod.runProjectApprovalStoreTests()).passed} groups)`);
+
+  // Last of the store suites: it rolls the daemon epoch over.
+  const shownEditsMod = await server.ssrLoadModule("/src/features/build-mode/shownEdits.test.ts");
+  console.log(`PASS shownEdits.test.ts (${(await shownEditsMod.runShownEditTests()).passed} groups)`);
+
+  const quotaSeatMod = await server.ssrLoadModule("/src/stores/quotaForSeat.test.ts");
+  console.log(`PASS quotaForSeat.test.ts (${quotaSeatMod.runQuotaForSeatTests().passed} groups)`);
+
+  const chatHistoryMod = await server.ssrLoadModule("/src/services/chatHistory.test.ts");
+  console.log(`PASS chatHistory.test.ts (${chatHistoryMod.runChatHistoryTests()} groups)`);
+
   const ambientMod = await server.ssrLoadModule("/src/services/ambientAudio.test.ts");
   const ambientRes = ambientMod.runAmbientAudioTests();
   console.log(`PASS ambientAudio.test.ts (${ambientRes.passed} groups)`);
@@ -76,6 +131,10 @@ try {
   const tileMapRes = tileMapMod.runTileMapLayerTests();
   console.log(`PASS tileMapLayer.test.ts (${tileMapRes.passed} groups)`);
 
+  const personaMod = await server.ssrLoadModule("/src/persona/persona.test.ts");
+  const personaRes = personaMod.runPersonaTests();
+  console.log(`PASS persona.test.ts (${personaRes.passed} groups)`);
+
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const enKeys = Object.keys(en);
   const zhKeys = Object.keys(zhCN);
@@ -90,6 +149,21 @@ try {
     }
   }
   console.log(`PASS i18n parity (${enKeys.length}/${zhKeys.length} keys & placeholders)`);
+
+  // `Token` is never translated in Chinese copy, and always keeps its capitalised English spelling.
+  const bannedTokenWords = /令牌|词元|代币/;
+  for (const [key, text] of Object.entries(zhCN)) {
+    if (bannedTokenWords.test(text)) throw new Error(`zh-CN ${key} translates "Token": ${text}`);
+    if (/tok(?:ens?)?/.test(text.replace(/\{\w+\}/g, ""))) throw new Error(`zh-CN ${key} must spell it "Token": ${text}`);
+  }
+  let scanned = 0;
+  for (const entry of readdirSync(path.join(webRoot, "src"), { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !/\.(?:ts|tsx|json)$/.test(entry.name)) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    scanned += 1;
+    if (bannedTokenWords.test(readFileSync(file, "utf8"))) throw new Error(`${path.relative(webRoot, file)} translates "Token" in Chinese copy`);
+  }
+  console.log(`PASS zh-CN Token wording (${zhKeys.length} strings, ${scanned} source files)`);
 } finally {
   await server.close();
 }

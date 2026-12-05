@@ -12,7 +12,24 @@ use crate::ledgers::{
     UsageSample,
 };
 
+use crate::runtime::{SessionFence, ThreadScope};
+
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
+
+const QUOTA_HISTORY_INSERT: &str = "
+    INSERT INTO quota_history (provider, account_id, limit_bucket, utilization, resets_at,
+        observed_at, observed_at_ms, source, confidence)
+    SELECT q.provider, q.account_id, q.limit_bucket, q.utilization, q.resets_at,
+        q.observed_at, q.observed_at_ms, q.source, q.confidence
+    FROM account_quotas q LEFT JOIN quota_history last ON last.history_id = (
+        SELECT h.history_id FROM quota_history h WHERE h.provider = q.provider
+            AND h.account_id = q.account_id AND h.limit_bucket = q.limit_bucket
+        ORDER BY h.observed_at_ms DESC, h.history_id DESC LIMIT 1
+    )
+    WHERE q.provider = ? AND q.account_id = ? AND q.limit_bucket = ?
+        AND (last.history_id IS NULL OR q.observed_at_ms - last.observed_at_ms >= 1800000
+            OR (q.utilization IS NULL) != (last.utilization IS NULL)
+            OR ABS(q.utilization - last.utilization) >= 0.004999999999)";
 
 pub(super) fn check_deadline(deadline: Option<tokio::time::Instant>) -> CoreResult<()> {
     if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
@@ -101,6 +118,14 @@ pub(super) async fn begin_tx_owned(
     Ok(tx)
 }
 
+pub(super) fn quota_account<'a>(provider: &str, account_id: &'a str) -> &'a str {
+    match provider {
+        "openai-codex" if account_id.starts_with("codex-seat-") => "local",
+        "anthropic" if account_id.starts_with("claude-seat-") => "local",
+        _ => account_id,
+    }
+}
+
 impl SqliteStore {
     /// Ledger 1: Upserts a provider account quota window (`five_hour`, `seven_day`, etc.).
     pub async fn upsert_account_quota(&self, record: &AccountQuotaRecord) -> CoreResult<()> {
@@ -119,7 +144,8 @@ impl SqliteStore {
         on_committed: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> CoreResult<()> {
         let pool = self.pool.clone();
-        let record = record.clone();
+        let mut record = record.clone();
+        record.account_id = quota_account(&record.provider, &record.account_id).to_owned();
         run_bounded_store_write(&self.startup_write_gate, deadline, on_committed, move || async move {
             let resets_at = record.resets_at.map(|t| t.to_rfc3339());
             let resets_at_ms = record.resets_at.map(|t| t.timestamp_millis());
@@ -137,7 +163,8 @@ impl SqliteStore {
                    source = excluded.source,
                    observed_at = excluded.observed_at,
                    observed_at_ms = excluded.observed_at_ms,
-                   confidence = excluded.confidence",
+                   confidence = excluded.confidence
+                 WHERE excluded.observed_at_ms >= account_quotas.observed_at_ms",
             )
             .bind(&record.provider)
             .bind(&record.account_id)
@@ -153,9 +180,24 @@ impl SqliteStore {
                 let _ = tx.rollback().await;
                 return Err(err);
             }
-            if let Err(e) = q.execute(&mut *tx).await {
-                let _ = tx.rollback().await;
-                return Err(CoreError::Storage(e.to_string()));
+            let affected = match q.execute(&mut *tx).await {
+                Ok(result) => result.rows_affected(),
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(CoreError::Storage(error.to_string()));
+                }
+            };
+            if affected != 0 {
+                let history = sqlx::query(QUOTA_HISTORY_INSERT)
+                    .bind(&record.provider).bind(&record.account_id).bind(&record.limit_bucket);
+                if let Err(err) = check_deadline(deadline) {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+                if let Err(error) = history.execute(&mut *tx).await {
+                    let _ = tx.rollback().await;
+                    return Err(CoreError::Storage(error.to_string()));
+                }
             }
             if let Err(err) = check_deadline(deadline) {
                 let _ = tx.rollback().await;
@@ -199,7 +241,7 @@ impl SqliteStore {
 
     /// Ledger 2: Records a deduplicated usage sample respecting `Delta` vs `CumulativeWatermark` (P1-11).
     pub async fn record_usage_sample(&self, sample: &UsageSample) -> CoreResult<()> {
-        self.record_usage_sample_before_deadline(sample, None, None)
+        self.record_usage_sample_before_deadline(sample, None, None, None)
             .await
     }
 
@@ -211,11 +253,13 @@ impl SqliteStore {
     pub async fn record_usage_sample_before_deadline(
         &self,
         sample: &UsageSample,
+        connection_id: Option<&str>,
         deadline: Option<tokio::time::Instant>,
         on_committed: Option<Box<dyn FnOnce() + Send + 'static>>,
     ) -> CoreResult<()> {
         let pool = self.pool.clone();
         let sample = sample.clone();
+        let connection_id = connection_id.map(str::to_owned);
         run_bounded_store_write(&self.startup_write_gate, deadline, on_committed, move || async move {
             let child_key = if sample.child_key.is_empty() {
                 sample.child_id.clone().unwrap_or_default()
@@ -237,13 +281,15 @@ impl SqliteStore {
                     };
                     let mut tx = begin_tx_owned(&pool, deadline).await?;
                     let q = sqlx::query(
-                        "INSERT OR IGNORE INTO usage_samples (id, seat_id, harness, model_slug, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT OR IGNORE INTO usage_samples (id, seat_id, harness, model_slug, actual_model, connection_id, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(&sample.id)
                     .bind(&sample.seat_id)
                     .bind(&harness_str)
                     .bind(&sample.model_slug)
+                    .bind(&sample.actual_model)
+                    .bind(&connection_id)
                     .bind(safe_turn)
                     .bind(&child_key)
                     .bind(&sample.source_frame_id)
@@ -467,8 +513,8 @@ impl SqliteStore {
                         sample.seat_id, child_key, sample.source_frame_id
                     );
                     let q_wm = sqlx::query(
-                        "INSERT INTO usage_samples (id, seat_id, harness, model_slug, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
-                         VALUES (?, ?, ?, ?, '__watermark__', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        "INSERT INTO usage_samples (id, seat_id, harness, model_slug, actual_model, connection_id, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
+                         VALUES (?, ?, ?, ?, ?, ?, '__watermark__', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                          ON CONFLICT(seat_id, harness_turn_id, child_key, source_frame_id) DO UPDATE SET
                            input_tokens = MAX(input_tokens, excluded.input_tokens),
                            output_tokens = MAX(output_tokens, excluded.output_tokens),
@@ -486,6 +532,8 @@ impl SqliteStore {
                     .bind(&sample.seat_id)
                     .bind(&harness_str)
                     .bind(&sample.model_slug)
+                    .bind(&sample.actual_model)
+                    .bind(&connection_id)
                     .bind(&child_key)
                     .bind(&sample.source_frame_id)
                     .bind(&mode_str)
@@ -521,13 +569,15 @@ impl SqliteStore {
                             sample.harness_turn_id.clone()
                         };
                         let q_inc = sqlx::query(
-                            "INSERT INTO usage_samples (id, seat_id, harness, model_slug, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, 'delta', ?, ?, ?, ?, ?, ?, ?)",
+                            "INSERT INTO usage_samples (id, seat_id, harness, model_slug, actual_model, connection_id, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'delta', ?, ?, ?, ?, ?, ?, ?)",
                         )
                         .bind(&inc_id)
                         .bind(&sample.seat_id)
                         .bind(&harness_str)
                         .bind(&sample.model_slug)
+                    .bind(&sample.actual_model)
+                    .bind(&connection_id)
                         .bind(&inc_turn)
                         .bind(&child_key)
                         .bind(&inc_frame)
@@ -562,12 +612,62 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn record_turn_model(
+        &self,
+        fence: &SessionFence,
+        scope: &ThreadScope,
+        turn_id: &str,
+        actual_model: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> CoreResult<()> {
+        let pool = self.pool.clone();
+        let fence = fence.clone();
+        let thread_key = scope.storage_key();
+        let turn_id = turn_id.to_owned();
+        let actual_model = actual_model.to_owned();
+        run_bounded_store_write(&self.startup_write_gate, deadline, None, move || async move {
+            let mut tx = begin_tx_owned(&pool, deadline).await?;
+            let query = sqlx::query(
+                "INSERT INTO turn_models (connection_id, target_thread_key, harness_turn_id, actual_model)
+                 SELECT connection_id, ?, ?, ? FROM harness_sessions
+                 WHERE connection_id = ? AND seat_id = ? AND daemon_epoch = ?
+                   AND conn_gen = ? AND closed_at IS NULL
+                 ON CONFLICT(connection_id, target_thread_key, harness_turn_id)
+                 DO UPDATE SET actual_model = excluded.actual_model",
+            )
+            .bind(thread_key)
+            .bind(turn_id)
+            .bind(actual_model)
+            .bind(&fence.connection_id)
+            .bind(&fence.seat_id)
+            .bind(fence.daemon_epoch)
+            .bind(fence.conn_gen);
+            if let Err(err) = check_deadline(deadline) {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+            if let Err(err) = query.execute(&mut *tx).await {
+                let _ = tx.rollback().await;
+                return Err(CoreError::Storage(err.to_string()));
+            }
+            if let Err(err) = check_deadline(deadline) {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+            tx.commit().await.map_err(|err| CoreError::Storage(err.to_string()))
+        })
+        .await
+    }
+
     pub async fn list_usage_samples(&self, limit: u32) -> CoreResult<Vec<UsageSample>> {
         let rows = sqlx::query(
-            "SELECT id, seat_id, harness, model_slug, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at
-             FROM usage_samples
-             WHERE harness_turn_id != '__watermark__'
-             ORDER BY observed_at_ms DESC LIMIT ?",
+            "SELECT u.*, COALESCE(u.actual_model, m.actual_model) AS reported_model
+             FROM usage_samples u
+             LEFT JOIN turn_models m ON m.connection_id = u.connection_id
+               AND m.harness_turn_id = u.harness_turn_id
+               AND m.target_thread_key = CASE WHEN u.child_key = '' THEN 'lead' ELSE 'child:' || u.child_key END
+             WHERE u.harness_turn_id != '__watermark__'
+             ORDER BY u.observed_at_ms DESC LIMIT ?",
         )
         .bind(i64::from(limit.clamp(1, 500)))
         .fetch_all(&self.pool)
@@ -586,6 +686,7 @@ impl SqliteStore {
                 seat_id: r.get("seat_id"),
                 harness: parse_enum(&h_raw)?,
                 model_slug: r.get("model_slug"),
+                actual_model: r.get("reported_model"),
                 harness_turn_id: r.get("harness_turn_id"),
                 child_id: if child_key.is_empty() {
                     None
@@ -600,6 +701,7 @@ impl SqliteStore {
                 cache_read_tokens: r.get("cache_read_tokens"),
                 cache_write_tokens: r.get("cache_write_tokens"),
                 estimated_cost_usd: r.get("estimated_cost_usd"),
+                cost_source: parse_enum(r.get("cost_source"))?,
                 is_cumulative: mode == UsageAccountingMode::CumulativeWatermark,
                 observed_at: parse_rfc3339(&obs_raw)?,
             });

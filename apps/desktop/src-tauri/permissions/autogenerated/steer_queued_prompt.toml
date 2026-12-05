@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-steer-queued-prompt"
+description = "Enables the steer_queued_prompt command without any pre-configured scope."
+commands.allow = ["steer_queued_prompt"]
+
+[[permission]]
+identifier = "deny-steer-queued-prompt"
+description = "Denies the steer_queued_prompt command without any pre-configured scope."
+commands.deny = ["steer_queued_prompt"]

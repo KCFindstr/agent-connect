@@ -1,6 +1,6 @@
 /** Shared seat and pod picker for composer mentions and Quick Prompt targets. */
 import type { ProjectPod, SeatInstance } from "@acr/shared-types";
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { useLayoutEffect, useRef } from "react";
 
 import { useI18n } from "../../i18n";
@@ -22,6 +22,8 @@ interface TargetSuggestionsProps<T extends TargetSuggestion> {
   activeIndex: number;
   onHover: (index: number, item: T | null) => void;
   onPick: (item: T) => void;
+  /** More options after the items; they continue the same numbering. */
+  children?: ReactNode;
 }
 
 export function TargetSuggestions<T extends TargetSuggestion>({
@@ -31,6 +33,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
   activeIndex,
   onHover,
   onPick,
+  children,
 }: TargetSuggestionsProps<T>): ReactElement {
   const { t } = useI18n();
   const { compact } = useFormatters();
@@ -58,7 +61,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
         {items.map((item, index) => {
           const { seat, pod, key, label } = item;
           const runtime = seat ? findRuntime(snapshot, seat.seatId) : null;
-          const asleep = seat?.userPaused || runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
+          const asleep = runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
           return (
             <li
               key={key}
@@ -79,7 +82,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
                   family={seat.canonicalModelFamily}
                   name={seat.displayName}
                   seatRole={seat.seatRole}
-                  animationState={seat.userPaused ? "idle_sleeping" : (runtime?.derivedAnimation ?? null)}
+                  animationState={runtime?.derivedAnimation ?? null}
                   size={34}
                   showCrown={false}
                   framed={false}
@@ -104,6 +107,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
             </li>
           );
         })}
+        {children}
       </ul>
     </div>
   );

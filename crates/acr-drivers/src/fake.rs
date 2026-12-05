@@ -18,9 +18,9 @@ use crate::ndjson::sanitize_outbound_text;
 use crate::protocol::{
     ApprovalRequestPayload, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
-    ReconcileScope, SessionReleaseReceipt, TurnOutcome, VerifiedLaunchPlan,
+    ReconcileScope, TurnOutcome, VerifiedLaunchPlan,
 };
-use crate::trait_def::{AgentDriver, DriverEventChannels, DriverSession};
+use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 
 /// Chaos/fault-injection scenario profiles for M0 Contract Lab gates (`G1`–`G5`, `G10`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -34,6 +34,8 @@ pub enum FaultProfile {
     DropPipeMidTurn,
     /// `G4`: Emit two concurrent approvals (`Int(0)` and `Str("req-b")`) that must resolve out-of-order.
     EmitConcurrentApprovals,
+    /// One request has a provider deadline while a second has no deadline.
+    EmitApprovalDeadline,
     /// `G4`: Emit duplicate `TurnAcknowledged` and `AssistantDelta` frames to verify idempotency.
     DuplicateEvents,
     /// `G5`: Echo hostile injection corpus (`/guild:`, `!rm`, fake `control_response`, bidi chars)
@@ -42,6 +44,11 @@ pub enum FaultProfile {
     /// Emit `CommandCatalogDiscovered` (with both spoofed `acr:` and legitimate entries),
     /// `UsageReported` ($5.00), and `ContextMetricsUpdated` on the reliable control channel before `TurnTerminal`.
     EmitUsageAndCatalog,
+    /// Overflow the display lane while emitting interleaved lead, child, tool and diff events.
+    EmitChatBurst {
+        final_snapshot: bool,
+        wait_for_interrupt: bool,
+    },
 }
 
 /// Deterministic in-memory fake driver with fault injection for M0 contract & chaos tests.
@@ -72,7 +79,6 @@ impl FakeDriver {
                     supports_session_load: true,
                     supports_session_resume: true,
                     supports_native_slash_commands: true,
-                    supports_pty_handoff: true,
                     supports_rate_limit_events: true,
                     default_subagent_tier: SubagentInteractionTier::DirectNativeThread,
                 },
@@ -108,12 +114,23 @@ struct FakeSession {
     fence: SessionFence,
     fault_profile: FaultProfile,
     control_tx: mpsc::Sender<FencedDriverEvent>,
-    delta_tx: mpsc::Sender<FencedDriverEvent>,
+    delta_tx: DriverDeltaSender,
     state: Arc<Mutex<FakeSessionState>>,
 }
 
 #[async_trait]
 impl DriverSession for FakeSession {
+    fn prompt_steer_options(&self) -> acr_core::runtime::PromptSteerOptions {
+        acr_core::runtime::PromptSteerOptions {
+            supported: true,
+            files: false,
+        }
+    }
+
+    fn can_downgrade_live(&self, _previous: acr_core::domain::ApprovalMode) -> bool {
+        true
+    }
+
     fn fence(&self) -> &SessionFence {
         &self.fence
     }
@@ -221,7 +238,9 @@ impl DriverSession for FakeSession {
                             })
                             .await;
                     }
-                    FaultProfile::EmitConcurrentApprovals => {
+                    FaultProfile::EmitConcurrentApprovals | FaultProfile::EmitApprovalDeadline => {
+                        let with_deadline =
+                            matches!(self.fault_profile, FaultProfile::EmitApprovalDeadline);
                         let req_a = NativeRequestId::Int { value: 0 };
                         let req_b = NativeRequestId::Str {
                             value: "req-b".to_string(),
@@ -249,6 +268,9 @@ impl DriverSession for FakeSession {
                             (req_a, "Approve file write", "write src/lib.rs"),
                             (req_b, "Approve test command", "cargo test"),
                         ] {
+                            let expires_at = (with_deadline
+                                && matches!(nid, NativeRequestId::Int { .. }))
+                            .then(|| Utc::now() + chrono::Duration::milliseconds(100));
                             let _ = self
                                 .control_tx
                                 .send(FencedDriverEvent {
@@ -258,6 +280,7 @@ impl DriverSession for FakeSession {
                                     emitted_at: Utc::now(),
                                     event: DriverEvent::ApprovalRequested {
                                         payload: ApprovalRequestPayload {
+                                            plan: None,
                                             native_request_id: nid,
                                             child_id: None,
                                             thread_id: self.fence.harness_session_id.clone(),
@@ -279,7 +302,7 @@ impl DriverSession for FakeSession {
                                                     label: "Decline".into(),
                                                 },
                                             ],
-                                            expires_at: None,
+                                            expires_at,
                                         },
                                     },
                                 })
@@ -339,20 +362,18 @@ impl DriverSession for FakeSession {
                                 },
                             })
                             .await;
-                        let _ = self
-                            .delta_tx
-                            .send(FencedDriverEvent {
-                                fence: self.fence.clone(),
-                                thread_scope: target_thread.clone(),
-                                origin: EventOrigin::LiveTurn,
-                                emitted_at: Utc::now(),
-                                event: DriverEvent::AssistantDelta {
-                                    turn_id: turn_id.clone(),
-                                    child_id: None,
-                                    text_delta: hostile,
-                                },
-                            })
-                            .await;
+                        self.delta_tx.send(FencedDriverEvent {
+                            fence: self.fence.clone(),
+                            thread_scope: target_thread.clone(),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::AssistantDelta {
+                                turn_id: turn_id.clone(),
+                                child_id: None,
+                                item_id: None,
+                                text_delta: hostile,
+                            },
+                        });
                         let _ = self
                             .control_tx
                             .send(FencedDriverEvent {
@@ -385,7 +406,7 @@ impl DriverSession for FakeSession {
                                 },
                             })
                             .await;
-                        let _ = self.delta_tx.try_send(FencedDriverEvent {
+                        self.delta_tx.send(FencedDriverEvent {
                             fence: self.fence.clone(),
                             thread_scope: target_thread.clone(),
                             origin: EventOrigin::LiveTurn,
@@ -393,6 +414,7 @@ impl DriverSession for FakeSession {
                             event: DriverEvent::AssistantDelta {
                                 turn_id: turn_id.clone(),
                                 child_id: None,
+                                item_id: None,
                                 text_delta: format!("ack:{clean_prompt}"),
                             },
                         });
@@ -409,6 +431,142 @@ impl DriverSession for FakeSession {
                                 },
                             })
                             .await;
+                    }
+                    FaultProfile::EmitChatBurst {
+                        final_snapshot,
+                        wait_for_interrupt,
+                    } => {
+                        if !wait_for_interrupt {
+                            st.active_turn_id = None;
+                        }
+                        drop(st);
+                        let envelope = |thread_scope, event| FencedDriverEvent {
+                            fence: self.fence.clone(),
+                            thread_scope,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event,
+                        };
+                        let lead = &target_thread;
+                        self.control_tx
+                            .send(envelope(
+                                lead.clone(),
+                                DriverEvent::TurnAcknowledged {
+                                    client_request_id: Some(client_request_id),
+                                    turn_id: turn_id.clone(),
+                                    queued: false,
+                                },
+                            ))
+                            .await
+                            .map_err(|_| DriverError::Closed)?;
+                        let child = ThreadScope::Child {
+                            child_id: "helper".into(),
+                            native_thread_id: None,
+                        };
+                        self.delta_tx.send(envelope(lead.clone(), DriverEvent::ToolStarted {
+                            turn_id: turn_id.clone(), child_id: None, tool_call_id: "tool-1".into(), tool_name: "Check".into(),
+                            input: serde_json::json!({ "password": "hidden-password", "target": "workspace" }),
+                        }));
+                        self.delta_tx.send(envelope(
+                            child.clone(),
+                            DriverEvent::AssistantDelta {
+                                turn_id: "child-turn".into(),
+                                child_id: Some("helper".into()),
+                                item_id: None,
+                                text_delta: "Child reply".into(),
+                            },
+                        ));
+                        self.delta_tx.send(envelope(
+                            lead.clone(),
+                            DriverEvent::ToolCompleted {
+                                turn_id: turn_id.clone(),
+                                child_id: None,
+                                tool_call_id: "tool-1".into(),
+                                succeeded: true,
+                                output_summary: Some("Tool output ghp_test_secret".into()),
+                            },
+                        ));
+                        self.delta_tx.send(envelope(
+                            lead.clone(),
+                            DriverEvent::DiffUpdated {
+                                turn_id: turn_id.clone(),
+                                unified_diff: "diff --git a/file b/file\n+new line\n-old line"
+                                    .into(),
+                            },
+                        ));
+                        let mut stale = envelope(
+                            lead.clone(),
+                            DriverEvent::AssistantDelta {
+                                turn_id: turn_id.clone(),
+                                child_id: None,
+                                item_id: None,
+                                text_delta: "STALE FENCE".into(),
+                            },
+                        );
+                        stale.fence.conn_gen += 1;
+                        self.delta_tx.send(stale);
+                        for _ in 0..512 {
+                            self.delta_tx.send(envelope(
+                                lead.clone(),
+                                DriverEvent::AssistantDelta {
+                                    turn_id: turn_id.clone(),
+                                    child_id: None,
+                                    item_id: None,
+                                    text_delta: "word ".into(),
+                                },
+                            ));
+                        }
+                        self.control_tx
+                            .send(envelope(
+                                child.clone(),
+                                DriverEvent::AssistantSnapshot {
+                                    turn_id: "child-turn".into(),
+                                    item_id: None,
+                                    text: "Child reply".into(),
+                                    truncated: false,
+                                },
+                            ))
+                            .await
+                            .map_err(|_| DriverError::Closed)?;
+                        self.control_tx
+                            .send(envelope(
+                                child,
+                                DriverEvent::TurnTerminal {
+                                    turn_id: "child-turn".into(),
+                                    outcome: TurnOutcome::Completed,
+                                },
+                            ))
+                            .await
+                            .map_err(|_| DriverError::Closed)?;
+                        if *final_snapshot {
+                            self.control_tx
+                                .send(envelope(
+                                    lead.clone(),
+                                    DriverEvent::AssistantSnapshot {
+                                        turn_id: turn_id.clone(),
+                                        item_id: None,
+                                        text: format!(
+                                            "{} final ghp_test_secret",
+                                            "word ".repeat(512)
+                                        ),
+                                        truncated: false,
+                                    },
+                                ))
+                                .await
+                                .map_err(|_| DriverError::Closed)?;
+                        }
+                        if !wait_for_interrupt {
+                            self.control_tx
+                                .send(envelope(
+                                    target_thread,
+                                    DriverEvent::TurnTerminal {
+                                        turn_id,
+                                        outcome: TurnOutcome::Completed,
+                                    },
+                                ))
+                                .await
+                                .map_err(|_| DriverError::Closed)?;
+                        }
                     }
                     FaultProfile::EmitUsageAndCatalog => {
                         st.active_turn_id = None;
@@ -488,6 +646,7 @@ impl DriverSession for FakeSession {
                                         seat_id: self.fence.seat_id.clone(),
                                         harness: HarnessKind::ClaudeCode,
                                         model_slug: "claude-sonnet-4-5".into(),
+                                        actual_model: Some("claude-sonnet-4-5".into()),
                                         harness_turn_id: turn_id.clone(),
                                         child_id: None,
                                         child_key: String::new(),
@@ -499,6 +658,7 @@ impl DriverSession for FakeSession {
                                         cache_read_tokens: 0,
                                         cache_write_tokens: 0,
                                         estimated_cost_usd: Some(5.0),
+                                        cost_source: acr_core::ledgers::UsageCostSource::Reported,
                                         is_cumulative: false,
                                         observed_at: now,
                                     },
@@ -559,7 +719,7 @@ impl DriverSession for FakeSession {
                         active: st.active_turn_id.clone(),
                     });
                 }
-                let _ = self.delta_tx.try_send(FencedDriverEvent {
+                self.delta_tx.send(FencedDriverEvent {
                     fence: self.fence.clone(),
                     thread_scope: target_thread,
                     origin: EventOrigin::LiveTurn,
@@ -567,6 +727,7 @@ impl DriverSession for FakeSession {
                     event: DriverEvent::AssistantDelta {
                         turn_id: expected_turn_id,
                         child_id: None,
+                        item_id: None,
                         text_delta: format!("steered:{}", sanitize_outbound_text(&input_text)),
                     },
                 });
@@ -705,16 +866,6 @@ impl DriverSession for FakeSession {
         Ok(())
     }
 
-    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-        Ok(SessionReleaseReceipt {
-            connection_id: self.fence.connection_id.clone(),
-            fence: Some(self.fence.clone()),
-            harness_session_id: self.fence.harness_session_id.clone(),
-            same_session_resumable: true,
-            released_at: Utc::now(),
-        })
-    }
-
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
         self.state.lock().await.process_tree_dead = true;
         Ok(ProcessTreeTerminationProof {
@@ -729,6 +880,13 @@ impl DriverSession for FakeSession {
 
 #[async_trait]
 impl AgentDriver for FakeDriver {
+    async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
+        use acr_core::harness_health::{HarnessAuth, HarnessHealth, HarnessInstallState};
+        let mut health = HarnessHealth::new(self.manifest.harness, HarnessInstallState::Ready);
+        health.auth = HarnessAuth::SignedIn;
+        health
+    }
+
     fn manifest(&self) -> &DriverManifest {
         &self.manifest
     }
@@ -780,7 +938,7 @@ impl AgentDriver for FakeDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let (control_tx, control_rx) = mpsc::channel(64);
-        let (delta_tx, delta_rx) = mpsc::channel(256);
+        let (delta_tx, display) = DriverDeltaSender::channel(256);
         let fence = SessionFence {
             connection_id: plan.request.connection_id.clone(),
             seat_id: plan.request.seat_id.clone(),
@@ -820,7 +978,11 @@ impl AgentDriver for FakeDriver {
                     process_tree_dead: false,
                 })),
             }),
-            DriverEventChannels::without_fault(control_rx, delta_rx),
+            DriverEventChannels {
+                delta_loss: display.loss,
+                snapshots: display.snapshots,
+                ..DriverEventChannels::without_fault(control_rx, display.deltas)
+            },
         ))
     }
 }

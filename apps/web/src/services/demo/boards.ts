@@ -1,5 +1,5 @@
 /** Sandbox Whiteboard quests/posts and Guild Master rewards (Ledger 4). */
-import type { ModelCareerView, RewardEvent, WhiteboardPost, WhiteboardTask } from "@acr/shared-types";
+import type { ModelCareerView, RewardEvent, SeatId, WhiteboardPost, WhiteboardPostResult, WhiteboardTask } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
 import { agentMessage } from "../chatFactory";
@@ -13,7 +13,7 @@ import type {
   TransitionWhiteboardTaskArgs,
   WhiteboardSnapshot,
 } from "../types";
-import { nowIso } from "./constants";
+import { POD_CORE, SEAT_GPT, nowIso } from "./constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./context";
 import { cloneOut } from "./world";
 
@@ -28,11 +28,15 @@ function emitBoard(ctx: SandboxContext, board: WhiteboardSnapshot): void {
   ctx.emitter.emit({ kind: "whiteboard", snapshot: cloneOut(board) });
 }
 
+function worldPeers(ctx: SandboxContext, projectId: string, seatId: SeatId): SeatId[] {
+  return ctx.world.snapshot.seats.filter((seat) => seat.projectId === projectId && seat.seatId !== seatId).map((seat) => seat.seatId);
+}
+
 function nextSeq(board: WhiteboardSnapshot): number {
   return Math.max(0, ...board.guildPosts.map((post) => post.seq), ...board.nativeProjectionPosts.map((post) => post.seq)) + 1;
 }
 
-export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMessageArgs): WhiteboardPost {
+export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMessageArgs): WhiteboardPostResult {
   const board = demoWhiteboard(ctx, args.projectId);
   const post: WhiteboardPost = {
     postId: randomId("post"),
@@ -48,9 +52,11 @@ export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMess
     rootCausalId: randomId("root"),
     createdAt: nowIso(),
   };
-  emitBoard(ctx, { ...board, guildPosts: [...board.guildPosts, post] });
+  const undelivered: WhiteboardPostResult["undelivered"] = args.projectId === POD_CORE ? args.mentionSeatIds.filter((id) => id === SEAT_GPT) : [];
+  emitBoard(ctx, { ...board, guildPosts: [...board.guildPosts, { ...post, undelivered }] });
   const pod = ctx.world.snapshot.projects.find((candidate) => candidate.id === args.projectId);
   for (const seatId of args.mentionSeatIds) {
+    if (undelivered.includes(seatId)) continue;
     const seat = requireSeat(ctx, seatId);
     wakeSeatIfSleeping(ctx, seatId);
     if (pod?.coordinatorSeatId && pod.coordinatorSeatId !== seatId) {
@@ -65,14 +71,15 @@ export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMess
         authorSeatId: seatId,
         authorLabel: seat.displayName,
         contentMd: translateCurrent("demo.reply.whiteboardAck", { seq: post.seq }),
-        mentionSeatIds: [],
+        mentionSeatIds: post.contentMd.includes("demo: board mentions")
+          ? worldPeers(ctx, post.projectId, seatId) : [],
         createdAt: nowIso(),
       };
       emitBoard(ctx, { ...current, guildPosts: [...current.guildPosts, reply] });
       ctx.emitter.emit({ kind: "chime", chime: "mention" });
     });
   }
-  return post;
+  return { ...post, undelivered };
 }
 
 export function createDemoTask(ctx: SandboxContext, args: CreateWhiteboardTaskArgs): WhiteboardTask {

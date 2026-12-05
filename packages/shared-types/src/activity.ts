@@ -3,6 +3,8 @@ import type { IsoTimestamp, ProjectId, SeatId } from "./ids";
 export type ActivityKind =
   | "turn_started"
   | "turn_completed"
+  | "agent_wake_started"
+  | "agent_wake_waiting"
   | "approval_requested"
   | "approval_resolved"
   | "subagent_spawned"
@@ -20,3 +22,6 @@ export interface ActivityEntry {
   title: string;
   detail: string | null;
 }
+
+export type ActivityWireKind = ActivityKind | "seat_notice";
+export type ActivityWireEntry = ActivityEntry | (Omit<ActivityEntry, "kind"> & { kind: "seat_notice" });

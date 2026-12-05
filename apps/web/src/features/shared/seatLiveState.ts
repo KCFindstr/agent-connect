@@ -43,11 +43,12 @@ export function seatLiveState(
   child: SubagentSummary | null,
   fullDetail: boolean,
 ): SeatLiveState {
-  if (seat.userPaused) return "paused";
   if (child) return child.pendingApprovalCount > 0 ? "waiting_approval" : "running";
   const animation = runtime?.derivedAnimation ?? "idle_sleeping";
   if (animation === "awaiting_approval") return "waiting_approval";
   if (animation === "running_turn") return "running";
+  if (seat.userPaused) return "paused";
+  if (seat.userAsleep) return "sleeping";
   if (!fullDetail) return "unknown";
   return animation === "ready_hot" ? "idle" : "sleeping";
 }

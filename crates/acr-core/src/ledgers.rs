@@ -30,6 +30,24 @@ pub enum UsageAccountingMode {
     CumulativeWatermark,
 }
 
+/// Provenance of a usage sample's USD amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCostSource {
+    Reported,
+    None,
+}
+
+impl UsageCostSource {
+    pub fn from_cost(cost_usd: Option<f64>) -> Self {
+        if cost_usd.is_some() {
+            Self::Reported
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// Ledger 1: Provider Account Quota record (`account_quotas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,7 +70,10 @@ pub struct UsageSample {
     pub id: String,
     pub seat_id: SeatId,
     pub harness: HarnessKind,
+    /// Requested model, retained under its original wire name.
     pub model_slug: String,
+    #[serde(default)]
+    pub actual_model: Option<String>,
     pub harness_turn_id: String,
     pub child_id: Option<String>,
     /// Canonical non-null child key (`""` for root turn, explicit child ID for subagents).
@@ -64,7 +85,9 @@ pub struct UsageSample {
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    /// Provider-reported USD, retained under its original wire name.
     pub estimated_cost_usd: Option<f64>,
+    pub cost_source: UsageCostSource,
     pub is_cumulative: bool,
     pub observed_at: DateTime<Utc>,
 }

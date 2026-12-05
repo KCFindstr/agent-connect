@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-prompt-attachment"
+description = "Enables the read_prompt_attachment command without any pre-configured scope."
+commands.allow = ["read_prompt_attachment"]
+
+[[permission]]
+identifier = "deny-read-prompt-attachment"
+description = "Denies the read_prompt_attachment command without any pre-configured scope."
+commands.deny = ["read_prompt_attachment"]

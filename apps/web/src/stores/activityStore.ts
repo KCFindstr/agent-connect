@@ -3,7 +3,7 @@
  * Holds the newest-first, deduplicated, 200-entry capped timeline alongside drawer visibility,
  * unread badge count, and category / Project Pod filters.
  */
-import type { ActivityEntry, ProjectId } from "@acr/shared-types";
+import type { ActivityWireEntry, ProjectId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import {
@@ -30,7 +30,7 @@ export interface ActivityPushOptions {
 }
 
 export interface ActivityState {
-  entries: ActivityEntry[];
+  entries: ActivityWireEntry[];
   open: boolean;
   loading: boolean;
   hydrated: boolean;
@@ -51,7 +51,7 @@ export interface ActivityActions {
   reconcile: (client: DaemonClient, options?: ActivityHydrateOptions) => Promise<void>;
   /** Retire in-flight requests across a transient same-credential disconnect without losing baseline or unread count. */
   fenceScope: () => void;
-  pushEntry: (entry: ActivityEntry, options?: ActivityPushOptions) => void;
+  pushEntry: (entry: ActivityWireEntry, options?: ActivityPushOptions) => void;
   reset: () => void;
 }
 

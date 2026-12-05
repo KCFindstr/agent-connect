@@ -46,7 +46,6 @@ pub enum CommandSchedulingPolicy {
     #[default]
     QueueOnTurnSlot,
     ImmediateControl,
-    ExclusivePtyLease,
 }
 
 /// Typed argument contract for a command entry (P1-5).
@@ -169,30 +168,6 @@ pub enum PromptInputEnvelope {
     },
 }
 
-/// Exclusive PTY session handoff lifecycle state owned by the daemon (P1-6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PtyHandoffState {
-    AwaitingTerminalBoundary,
-    ReadyToAttach,
-    ActivePty,
-    Reconciling,
-    Completed,
-    Aborted,
-}
-
-/// Opaque desktop-only PTY handoff lease (never exposes raw `argv` / host `cwd` spawn recipe, P1-6).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalHandoffLease {
-    pub lease_id: String,
-    pub seat_id: SeatId,
-    pub command_id: String,
-    pub state: PtyHandoffState,
-    pub same_session_supported: bool,
-    pub expires_at: DateTime<Utc>,
-}
-
 /// Outcome of `commands/invoke` (P0-7: `rename_all_fields = "camelCase"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -202,7 +177,6 @@ pub struct TerminalHandoffLease {
 )]
 pub enum CommandInvokeResponse {
     Dispatched { operation_id: OperationId },
-    TerminalHandoff { lease: TerminalHandoffLease },
     GuildResult { message: String },
     Rejected { code: RejectionCode, reason: String },
 }

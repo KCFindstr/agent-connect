@@ -145,8 +145,9 @@ export function resolveRigFamily(modelFamily: string, rigs: RigManifest): string
 
 export function seatAnimationState(index: SceneIndex, seatId: SeatId): DerivedAnimationState {
   const seat = index.seatsById.get(seatId);
-  if (seat?.userPaused) return "idle_sleeping";
-  return index.runtimesBySeat.get(seatId)?.derivedAnimation ?? "idle_sleeping";
+  const state = index.runtimesBySeat.get(seatId)?.derivedAnimation ?? "idle_sleeping";
+  // Sleep never hides a running turn or a waiting approval.
+  return seat?.userAsleep && state === "ready_hot" ? "idle_sleeping" : state;
 }
 
 // ── Project Pods ────────────────────────────────────────────────────────────

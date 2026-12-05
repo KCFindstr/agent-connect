@@ -2,6 +2,7 @@
 import type {
   ApprovalDecisionRequest,
   ApprovalId,
+  ApprovalModeOutcome,
   ClientRequestId,
   RejectionCode,
   SeatId,
@@ -16,9 +17,7 @@ import {
   getCompanionCredGen,
   getDemoRequireStepUp,
   newClientRequestId,
-  patchRuntime,
   patchSeat,
-  playChime,
   remoteApprovalModeBlock,
   remoteApproveBlock,
   removeApproval,
@@ -42,6 +41,7 @@ import {
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
 import { captureScopeOrigin, getClient, isScopeOriginActive, mergeRewardEvents, reportError, upsertThreadEntry } from "./support";
 import type { ApprovalDecisionInput, GuildSeatActions } from "./types";
+import { playSound } from "../soundChoices";
 
 /** Failures after which the daemon state is known; anything else is ambiguous (maybe persisted). */
 const DEFINITIVE_REJECTIONS: ReadonlySet<RejectionCode> = new Set<RejectionCode>([
@@ -132,6 +132,21 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       return true;
     } catch {
       return false;
+    }
+  };
+
+  /** Seat and preset management: one authoritative refresh after a change, `null` when it was refused. */
+  const manageSeats = async <T>(call: (client: ScopeOrigin["client"]) => Promise<T>, refresh = true): Promise<T | null> => {
+    if (!capable("seatLifecycle", translateCurrent("agents.manage"))) return null;
+    const origin = captureScopeOrigin(get);
+    try {
+      const result = await call(origin.client);
+      if (!isScopeOriginActive(get, origin)) return null;
+      if (refresh) await refreshAuthoritative(origin);
+      return result;
+    } catch (error) {
+      if (isScopeOriginActive(get, origin)) reportError(error);
+      return null;
     }
   };
 
@@ -226,6 +241,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
           // The challenge marks a remote decision: the desktop never presents one.
           remoteChallengeToken: remote ? (view?.remoteChallengeToken ?? null) : null,
           clientRequestId,
+          ...(decision.note && decision.choice === "reject_once" ? { note: decision.note } : {}),
         };
         if (!isScopeOriginActive(get, origin)) return null;
         const current = get().snapshot;
@@ -242,7 +258,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
           }
           if (!isScopeOriginActive(get, origin)) return null;
           if (outcome === "delivered") {
-            playChime(isAllowChoice(decision.choice) ? "approve" : "deny");
+            playSound(isAllowChoice(decision.choice) ? "approve" : "deny");
           } else {
             pushToast({ tone: "info", title: translateCurrent("approvals.pendingDelivery"), message: approval.title });
             await refreshAuthoritative(origin);
@@ -272,12 +288,18 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       const state = get();
       const seat = findSeat(state.snapshot, seatId);
       if (!seat) return;
-      const effectivePolicy = selectConfirmedRemotePolicy(state);
-      if (state.transportMode === "companion" && remoteApprovalModeBlock(effectivePolicy, seat.approvalMode, mode)) {
-        reportError(new DaemonClientError("POLICY_DENIED", translateCurrent("approvalMode.remoteBlocked")));
+      if (state.transportMode === "companion" && remoteApprovalModeBlock(seat.approvalMode, mode)) {
+        reportError(new DaemonClientError("POLICY_DENIED", translateCurrent("approvalMode.blocked.remote")));
         return;
       }
-      await optimisticSeat(seatId, { approvalMode: mode }, (client) => client.setSeatApprovalMode(seatId, mode));
+      const result: { outcome?: ApprovalModeOutcome } = {};
+      const applied = await optimisticSeat(seatId, { approvalMode: mode }, async (client) => {
+        result.outcome = await client.setSeatApprovalMode(seatId, mode);
+      });
+      // A stopped turn is announced by `turn_policy_interrupted`; only the deferred case needs a word here.
+      if (applied && result.outcome?.appliesFrom === "next_turn") {
+        pushToast({ tone: "info", title: translateCurrent("approvalMode.nextTurn", { name: seat.displayName }) });
+      }
     },
 
     setSeatAutonomyMode: async (seatId, mode) => {
@@ -285,28 +307,9 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       await optimisticSeat(seatId, { autonomyMode: mode }, (client) => client.setSeatAutonomyMode(seatId, mode));
     },
 
-    toggleSeatPause: async (seatId) => {
-      const seat = findSeat(get().snapshot, seatId);
-      if (!seat || !capable("seatLifecycle", translateCurrent("inspector.pause"))) return;
-      const paused = !seat.userPaused;
-      const ok = await optimisticSeat(seatId, { userPaused: paused }, (client) =>
-        client.setSeatPaused(seatId, { clientRequestId: newClientRequestId(), paused }),
-      );
-      const current = get().snapshot;
-      const runtime = findRuntime(current, seatId);
-      // Mirror the seat flag onto the runtime axis only when the mutation stuck.
-      if (ok && current && runtime && runtime.userPaused !== paused) {
-        set({ snapshot: patchRuntime(current, seatId, (value) => ({ ...value, userPaused: paused })) });
-      }
-    },
-
     setSeatAwake: async (seatId, awake) => {
       if (!capable("seatLifecycle", translateCurrent(awake ? "inspector.wake" : "inspector.sleep"))) return;
-      try {
-        await getClient().setSeatAwake(seatId, awake);
-      } catch (error) {
-        reportError(error);
-      }
+      await optimisticSeat(seatId, { userAsleep: !awake }, (client) => client.setSeatAwake(seatId, awake));
     },
 
     interruptSeat: async (seatId) => {
@@ -363,7 +366,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
         // Keep seat burst / chime / refresh gated to the exact originating scope (R12 P2 #1).
         if (!exactScope) return event;
         fireRewardBurst({ snackType: event.snackType, amount: event.amount, recipientName: seat?.displayName ?? null });
-        playChime("reward");
+        playSound("reward");
         if (origin.client.mode !== "demo") void get().refreshLedgers();
         return event;
       } catch (error) {
@@ -403,8 +406,59 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
         const entry = systemMessage(translateCurrent(key, { pod: pod?.name ?? request.targetProjectId }));
         set((state) => ({ chatByThread: upsertThreadEntry(state.chatByThread, seatThreadKey(seat.seatId), entry) }));
       }
-      playChime("complete");
+      playSound("complete");
       return true;
     },
+
+    createSeat: async (draft, clientRequestId) => {
+      const seat = await manageSeats((client) => client.createSeat(draft, clientRequestId));
+      if (seat) playSound("complete");
+      return seat;
+    },
+    updateSeat: (seatId, patch) => manageSeats((client) => client.updateSeat(seatId, patch)),
+    retireSeat: async (seatId) => (await manageSeats((client) => client.retireSeat(seatId))) !== null,
+    listRetiredSeats: async (projectId) =>
+      get().capabilities.seatRestore ? manageSeats((client) => client.listRetiredSeats(projectId), false) : null,
+    restoreSeat: async (request) => {
+      if (!get().capabilities.seatRestore) return null;
+      const seat = await manageSeats((client) => client.restoreSeat(request));
+      if (seat) playSound("complete");
+      return seat;
+    },
+    setSeatPersona: async (seatId, expectedRevision, persona) => {
+      if (!get().capabilities.seatPersona) return false;
+      const origin = captureScopeOrigin(get);
+      try {
+        const record = await origin.client.setSeatPersona(seatId, expectedRevision, persona);
+        const current = get().snapshot;
+        if (!isScopeOriginActive(get, origin) || !current) return false;
+        if ((current.seatPersonas?.[seatId]?.revision ?? 0) < record.revision) {
+          set({ snapshot: { ...current, seatPersonas: { ...current.seatPersonas, [seatId]: record } } });
+        }
+        return true;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) {
+          reportError(error);
+          await refreshAuthoritative(origin);
+        }
+        return false;
+      }
+    },
+    pickDirectory: async () => {
+      if (!get().capabilities.folderPicker) return null;
+      const origin = captureScopeOrigin(get);
+      try {
+        const path = await origin.client.pickDirectory();
+        return isScopeOriginActive(get, origin) ? path : null;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) reportError(error);
+        return null;
+      }
+    },
+    listSeatPresets: () => manageSeats((client) => client.listSeatPresets(), false),
+    createSeatPreset: (draft) => manageSeats((client) => client.createSeatPreset(draft), false),
+    updateSeatPreset: (presetId, draft) => manageSeats((client) => client.updateSeatPreset(presetId, draft), false),
+    deleteSeatPreset: async (presetId) =>
+      (await manageSeats((client) => client.deleteSeatPreset(presetId).then(() => true), false)) !== null,
   };
 }

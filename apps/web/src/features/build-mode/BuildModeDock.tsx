@@ -379,6 +379,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   const movingLabel = moving ? t(catalogItemFor(moving.assetId)?.labelKey ?? `campus.station.${moving.kind}`) : null;
   const sendsToStorage = moving !== null && isProjectAnchorKind(moving.kind) && moving.projectId !== null;
   const isTileBrush = draft?.mode === "tile";
+  const isCarpet = !isTileBrush && draft?.stationKind === "rug_pod";
 
   const pick = (item: BuildCatalogItem): void => {
     if (!canMutate) return;
@@ -589,10 +590,14 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   };
 
   const hintText = moving
-    ? t("build.movingHint", { item: movingLabel ?? "" })
+    ? isCarpet
+      ? t("build.carpetMovingHint")
+      : t("build.movingHint", { item: movingLabel ?? "" })
     : isTileBrush
       ? t("build.tileHint")
-      : t("build.hint");
+      : isCarpet
+        ? t("build.carpetHint")
+        : t("build.hint");
 
   return (
     <GuildPanel

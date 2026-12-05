@@ -13,6 +13,7 @@
  *   immediately when a manual floor companion lands on the next tile) and restricts goal exemption
  *   strictly to the seat's own walkable chair cell (stopping at the nearest safe walkable cell if
  *   home is void or occupied by another seat).
+ * - An errand (a place the agent asked to walk to) uses the same routing, and may run during a turn.
  */
 import type {
   AutonomyMode,
@@ -33,6 +34,10 @@ export const IDLE_MIN_WAIT_S = 10;
 export const IDLE_MAX_WAIT_S = 18;
 export const IDLE_MIN_PAUSE_S = 6;
 export const IDLE_MAX_PAUSE_S = 11;
+/** How long a character stays at a place she walked to on an errand. */
+export const ERRAND_PAUSE_S = 8;
+/** An errand that cannot start (approval open, building, dragged) is dropped after this long. */
+export const ERRAND_REQUEST_TTL_S = 6;
 export const WAYPOINT_CENTER_EPSILON = 0.03;
 const ARRIVAL_EPSILON_TILES = 0.14;
 const MAX_BFS_VISITED = 8192;
@@ -69,6 +74,8 @@ export interface IdleWorldContext {
   /** Solid furniture & Guild Table footprint cell keys (`cellKey(gx, gz)`). */
   blocked: ReadonlySet<string>;
   spots: readonly IdleDecorSpot[];
+  /** Standing spots beside every other object: errand destinations, never picked for idle strolls. */
+  errandSpots?: readonly IdleDecorSpot[];
 }
 
 export interface IdleSeatInput {
@@ -145,7 +152,12 @@ interface SeatStrollState {
   visitsThisTrip: number;
   /** Remaining tile path (starts with current/anchor tile and ends at destination tile). */
   path: GridCoord[];
+  /** This trip is an errand the agent asked for. */
+  errand?: boolean;
 }
+
+/** Where an errand goes: beside one of these objects, or back to the seat's own place. */
+export type ErrandTarget = { kind: "objects"; objectIds: readonly ObjectId[] } | { kind: "home" };
 
 function hashSeatStep(seatId: string, step: number): number {
   let h = 2166136261 ^ Math.imul(step + 1, 2654435761);
@@ -168,13 +180,13 @@ export function nextIdlePauseS(seatId: SeatId, step: number): number {
   return IDLE_MIN_PAUSE_S + unitInterval(seatId, step + 97) * (IDLE_MAX_PAUSE_S - IDLE_MIN_PAUSE_S);
 }
 
-/** Strict eligibility gate for cozy idle strolling. */
-export function isSeatIdleEligible(seat: IdleSeatInput, reduceMotion: boolean): boolean {
+/** Strict eligibility gate for cozy idle strolling. An errand may also run during the agent's own turn. */
+export function isSeatIdleEligible(seat: IdleSeatInput, reduceMotion: boolean, errand = false): boolean {
   if (reduceMotion) return false;
   if (seat.autonomyMode !== "living") return false;
   if (seat.lifecycleState === "retired" || seat.userPaused) return false;
-  if (seat.derivedAnimation !== "ready_hot") return false;
-  if (seat.hasActiveTurn || seat.hasPendingApproval) return false;
+  if (seat.derivedAnimation !== "ready_hot" && !(errand && seat.derivedAnimation === "running_turn")) return false;
+  if ((seat.hasActiveTurn && !errand) || seat.hasPendingApproval) return false;
   if (seat.hasManualFloorOverride || seat.isDragging) return false;
   return true;
 }
@@ -465,9 +477,27 @@ export function collectIdleDecorSpots(
   walkable: ReadonlySet<string>,
   blocked: ReadonlySet<string>,
 ): IdleDecorSpot[] {
+  return collectSpots(objects.filter((obj) => IDLE_LOUNGE_ASSET_IDS.has(obj.assetId)), furniture, walkable, blocked);
+}
+
+/** Same, for every object idle strolls ignore (desks, whiteboards, shelves): errand destinations. */
+export function collectErrandSpots(
+  objects: readonly TownObject[],
+  furniture: FurnitureManifest,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+): IdleDecorSpot[] {
+  return collectSpots(objects.filter((obj) => !IDLE_LOUNGE_ASSET_IDS.has(obj.assetId) && obj.kind !== "rug_pod"), furniture, walkable, blocked);
+}
+
+function collectSpots(
+  objects: readonly TownObject[],
+  furniture: FurnitureManifest,
+  walkable: ReadonlySet<string>,
+  blocked: ReadonlySet<string>,
+): IdleDecorSpot[] {
   const spots: IdleDecorSpot[] = [];
   for (const obj of objects) {
-    if (!IDLE_LOUNGE_ASSET_IDS.has(obj.assetId)) continue;
     const cells = decorCellsOf(obj, furniture);
     if (cells.length === 0) continue;
     const cx = cells.reduce((sum, c) => sum + c.gx + 0.5, 0) / cells.length;
@@ -610,6 +640,18 @@ function trimAndValidatePath(
 
 export class IdleLifePlanner {
   private readonly states = new Map<SeatId, SeatStrollState>();
+  private readonly errands = new Map<SeatId, { target: ErrandTarget; ttlS: number }>();
+
+  /** The agent asked to walk somewhere; the next eligible update starts the trip. */
+  requestErrand(seatId: SeatId, target: ErrandTarget): void {
+    this.errands.set(seatId, { target, ttlS: ERRAND_REQUEST_TTL_S });
+  }
+
+  /** True while the current trip (or the walk back from it) is an errand. */
+  isOnErrand(seatId: SeatId): boolean {
+    const state = this.states.get(seatId);
+    return state?.errand === true && (state.phase === "visiting" || state.phase === "returning");
+  }
 
   /** True while the seat is actively strolling to a decor spot or casually strolling back to its desk. */
   isActive(seatId: SeatId): boolean {
@@ -662,6 +704,7 @@ export class IdleLifePlanner {
 
   /** Immediately clear any active stroll or return state for a seat (e.g. on drag start or station change). */
   cancelSeat(seatId: SeatId): void {
+    this.errands.delete(seatId);
     const existing = this.states.get(seatId);
     if (!existing) return;
     existing.phase = "at_home";
@@ -675,6 +718,7 @@ export class IdleLifePlanner {
   /** Remove all tracked seat states. */
   clear(): void {
     this.states.clear();
+    this.errands.clear();
   }
 
   /** Advance idle stroll timers and emit per-seat BFS-routed, transit-arbitrated locomotion directives. */
@@ -701,7 +745,7 @@ export class IdleLifePlanner {
       const currentTile = cellKey(Math.floor(seat.pos.gx), Math.floor(seat.pos.gz));
       seatCurrentTiles.set(seat.seatId, currentTile);
       const st = this.states.get(seat.seatId);
-      if (st?.phase === "visiting" && st.spot && isSeatIdleEligible(seat, globalSuspended)) {
+      if (st?.phase === "visiting" && st.spot && isSeatIdleEligible(seat, globalSuspended, st.errand)) {
         reservedSpotBySeat.set(seat.seatId, cellKey(st.spot.tile.gx, st.spot.tile.gz));
       } else if (st?.phase === "preempted_returning" && st.path.length > 0) {
         const dest = st.path[st.path.length - 1]!;
@@ -712,8 +756,15 @@ export class IdleLifePlanner {
     for (const seatId of [...this.states.keys()]) {
       if (!aliveIds.has(seatId)) this.states.delete(seatId);
     }
+    for (const [seatId, errand] of this.errands) {
+      errand.ttlS -= dt;
+      if (errand.ttlS <= 0 || !aliveIds.has(seatId)) this.errands.delete(seatId);
+    }
 
-    const spotLookup = new Set<string>(world.spots.map((s) => `${s.objectId}@${cellKey(s.tile.gx, s.tile.gz)}`));
+    const errandSpots = world.errandSpots ?? [];
+    const spotLookup = new Set<string>();
+    for (const s of world.spots) spotLookup.add(`${s.objectId}@${cellKey(s.tile.gx, s.tile.gz)}`);
+    for (const s of errandSpots) spotLookup.add(`${s.objectId}@${cellKey(s.tile.gx, s.tile.gz)}`);
 
     const claimNextCellForPath = (seatId: SeatId, path: readonly GridCoord[], currentKey: string): void => {
       const next = path.length > 1 ? path[1]! : path[0];
@@ -842,7 +893,37 @@ export class IdleLifePlanner {
         claimedTransitBySeat,
       );
 
-      if (!isSeatIdleEligible(seat, globalSuspended)) {
+      const errand = this.errands.get(seat.seatId);
+      if (errand && isSeatIdleEligible(seat, globalSuspended, true)) {
+        this.errands.delete(seat.seatId);
+        if (errand.target.kind === "home") {
+          if (state.phase === "visiting") {
+            reservedSpotBySeat.delete(seat.seatId);
+            state.phase = "returning";
+            state.spot = null;
+            state.path = [];
+            state.visitsThisTrip = 0;
+            state.step += 1;
+          }
+          state.errand = state.phase === "returning";
+        } else {
+          const wanted = new Set<ObjectId>(errand.target.objectIds);
+          const picked = this.pickReachableSpot(seat.seatId, state.step, null, currentTile, world, seatBlocked, (spot) => wanted.has(spot.objectId));
+          if (picked) {
+            reservedSpotBySeat.set(seat.seatId, cellKey(picked.spot.tile.gx, picked.spot.tile.gz));
+            state.phase = "visiting";
+            state.spot = picked.spot;
+            state.path = picked.path;
+            state.lastObjectId = picked.spot.objectId;
+            state.visitsThisTrip = 2;
+            state.timerS = ERRAND_PAUSE_S;
+            state.step += 1;
+            state.errand = true;
+          }
+        }
+      }
+
+      if (!isSeatIdleEligible(seat, globalSuspended, state.errand && state.phase !== "at_home" && state.phase !== "preempted_returning")) {
         const wasStrolling = state.phase === "visiting" || state.phase === "returning";
         const wasPreemptedReturning = state.phase === "preempted_returning";
 
@@ -1082,8 +1163,10 @@ export class IdleLifePlanner {
       if (state.phase === "preempted_returning") {
         state.phase = "returning";
       }
+      const speedMultiplier = state.errand ? 1 : IDLE_STROLL_SPEED_MULTIPLIER;
 
       if (state.phase === "at_home") {
+        state.errand = false;
         state.timerS -= dt;
         if (state.timerS > 0) {
           directives.set(seat.seatId, { kind: "none" });
@@ -1176,7 +1259,7 @@ export class IdleLifePlanner {
               faceDir: spot.faceDir,
               objectId: spot.objectId,
               tileKey,
-              speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+              speedMultiplier,
             });
             continue;
           }
@@ -1197,7 +1280,7 @@ export class IdleLifePlanner {
             kind: "return_home",
             waypoints: resolved.waypoints,
             snap: resolved.snap,
-            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+            speedMultiplier,
           });
           continue;
         }
@@ -1216,7 +1299,7 @@ export class IdleLifePlanner {
             faceDir: spot.faceDir,
             objectId: spot.objectId,
             tileKey,
-            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+            speedMultiplier,
           });
           continue;
         }
@@ -1244,7 +1327,7 @@ export class IdleLifePlanner {
             faceDir: nextPick.spot.faceDir,
             objectId: nextPick.spot.objectId,
             tileKey: nextKey,
-            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+            speedMultiplier,
           });
         } else {
           state.phase = "returning";
@@ -1259,7 +1342,7 @@ export class IdleLifePlanner {
             kind: "return_home",
             waypoints: resolved.waypoints,
             snap: resolved.snap,
-            speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+            speedMultiplier,
           });
         }
         continue;
@@ -1296,7 +1379,7 @@ export class IdleLifePlanner {
         kind: "return_home",
         waypoints: resolved.waypoints,
         snap: resolved.snap,
-        speedMultiplier: IDLE_STROLL_SPEED_MULTIPLIER,
+        speedMultiplier,
       });
     }
 
@@ -1311,12 +1394,15 @@ export class IdleLifePlanner {
     startTile: GridCoord,
     world: IdleWorldContext,
     seatBlocked: ReadonlySet<string>,
+    /** Errand destinations: pick among these spots (errand spots included) instead of the stroll list. */
+    errandFilter?: (spot: IdleDecorSpot) => boolean,
   ): { spot: IdleDecorSpot; path: GridCoord[] } | null {
     const startKey = cellKey(startTile.gx, startTile.gz);
     const reach = computeIdleReachabilityMap(startTile, world.walkable, seatBlocked, true);
     const reachableSpots: IdleDecorSpot[] = [];
+    const candidates = errandFilter ? [...world.spots, ...(world.errandSpots ?? [])].filter(errandFilter) : world.spots;
 
-    for (const spot of world.spots) {
+    for (const spot of candidates) {
       const key = cellKey(spot.tile.gx, spot.tile.gz);
       if (key === startKey) continue;
       if (!reach.parent.has(key)) continue;
@@ -1326,7 +1412,8 @@ export class IdleLifePlanner {
 
     const distinct = lastObjectId ? reachableSpots.filter((spot) => spot.objectId !== lastObjectId) : reachableSpots;
     const pool = distinct.length > 0 ? distinct : reachableSpots;
-    const chosen = pool[hashSeatStep(seatId, step) % pool.length];
+    const near = (spot: IdleDecorSpot): number => Math.abs(spot.tile.gx - startTile.gx) + Math.abs(spot.tile.gz - startTile.gz);
+    const chosen = errandFilter ? pool.reduce((best, spot) => (near(spot) < near(best) ? spot : best)) : pool[hashSeatStep(seatId, step) % pool.length];
     if (!chosen) return null;
 
     const path = reconstructReachabilityPath(reach, cellKey(chosen.tile.gx, chosen.tile.gz));

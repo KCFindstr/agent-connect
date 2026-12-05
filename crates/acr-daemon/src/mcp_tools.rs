@@ -15,14 +15,14 @@ use acr_core::activity::ActivityKind;
 use acr_core::artifact_fs::{
     content_addressed_blob_path, read_contained_workspace_artifact, MAX_PINNED_ARTIFACT_BYTES,
 };
-use acr_core::causal::{CausalBranchContext, DebouncePolicy, WakeDecision};
-use acr_core::domain::{AutonomyMode, CollaborationMode, SeatRole};
+use acr_core::domain::{AutonomyMode, CollaborationMode, SeatLifecycleState, SeatRole};
 use acr_core::error::CoreResult;
 use acr_core::ids::SeatId;
+use acr_core::inbox::InboxKind;
 use acr_core::policy::Principal;
 use acr_core::redaction::strip_bidi_overrides;
 use acr_core::sqlite::SqliteStore;
-use acr_core::whiteboard::{ArtifactProvenance, MessageMode, WhiteboardTaskStatus};
+use acr_core::whiteboard::{ArtifactProvenance, WhiteboardTaskStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -30,6 +30,7 @@ use tokio::sync::broadcast;
 
 use crate::activity::record_and_broadcast_activity;
 use crate::events::DaemonEvent;
+use crate::world_room::{walk_target, RoomAction, RoomLimits, EMOTES, EMOTIONS};
 
 /// Outcome of invoking an `acr_world` MCP tool (always includes human/model text + structured JSON).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +61,12 @@ impl McpToolOutcome {
             text_content,
             structured_content: obj,
         }
+    }
+
+    pub fn plain(message: &str) -> Self {
+        let mut result = Self::ok(json!({ "result": message }));
+        result.text_content = message.to_owned();
+        result
     }
 
     pub fn denied(reason: &str, retry_hint: &str) -> Self {
@@ -117,7 +124,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string" },
-                    "emotion": { "type": "string", "enum": ["neutral", "happy", "focused", "thinking", "celebrate"] }
+                    "emotion": { "type": "string", "enum": EMOTIONS }
                 },
                 "required": ["text"]
             }),
@@ -128,14 +135,14 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "emote": { "type": "string", "enum": ["wave", "sparkle", "nod", "cheer", "coffee"] }
+                    "emote": { "type": "string", "enum": EMOTES }
                 },
                 "required": ["emote"]
             }),
         ),
         tool_def(
             "world_move_to",
-            "Walk to a station or landmark in Living mode.",
+            "Walk in Living mode: desk (your own), a station kind or object id of this project, or the seat id of a teammate in it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -146,18 +153,27 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_message_agent",
-            "Send a message to another seat (same-project within causal budgets; cross-project requires a one-shot grant).",
+            "Send a same-project peer message. Use ask for a question, answer to reply, handoff to pass work, and notify when no reply is needed. Messages longer than 4000 characters are truncated.",
             json!({
                 "type": "object",
                 "properties": {
                     "to_seat_id": { "type": "string" },
                     "message": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["notify", "ask", "handoff"] },
-                    "root_id": { "type": "string" },
-                    "grant_id": { "type": "string" }
+                    "mode": { "type": "string", "enum": ["notify", "ask", "handoff", "answer"] },
+                    "root_id": { "type": "string" }
                 },
                 "required": ["to_seat_id", "message", "mode"]
             }),
+        ),
+        tool_def(
+            "world_ask_user",
+            "Ask the person a non-secret question. The answer arrives as a new message.",
+            json!({ "type": "object", "properties": {
+                "question": { "type": "string", "maxLength": 480 },
+                "options": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 120 } },
+                "multiSelect": { "type": "boolean" },
+                "allowFreeform": { "type": "boolean" }
+            }, "required": ["question"], "additionalProperties": false }),
         ),
         tool_def(
             "world_get_my_stats",
@@ -242,6 +258,58 @@ pub fn frozen_tool_schema_hash() -> String {
     hex::encode(hasher.finalize())
 }
 
+fn parse_world_question(
+    args: &Map<String, Value>,
+) -> Option<acr_core::runtime::InteractiveQuestion> {
+    use acr_core::runtime::{InteractiveQuestion, InteractiveQuestionOption};
+    let text = |value: &Value, limit: usize| {
+        let raw = value.as_str()?.trim();
+        let clean = acr_core::sqlite::inbox::clean_peer_text(raw, limit);
+        (!clean.is_empty() && clean == raw).then_some(clean)
+    };
+    if args.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "question" | "options" | "multiSelect" | "allowFreeform"
+        )
+    }) {
+        return None;
+    }
+    let prompt = text(args.get("question")?, 480)?;
+    let mut options = Vec::new();
+    if let Some(raw) = args.get("options") {
+        let raw = raw.as_array().filter(|items| items.len() <= 8)?;
+        for choice in raw {
+            let label = text(choice, 120)?;
+            if options
+                .iter()
+                .any(|option: &InteractiveQuestionOption| option.label == label)
+            {
+                return None;
+            }
+            options.push(InteractiveQuestionOption {
+                id: label.clone(),
+                label,
+                description: None,
+            });
+        }
+    }
+    let bool_arg = |name, fallback| args.get(name).map_or(Some(fallback), Value::as_bool);
+    let multi_select = bool_arg("multiSelect", false)?;
+    let allow_freeform = bool_arg("allowFreeform", options.is_empty())?;
+    if options.is_empty() && !allow_freeform {
+        return None;
+    }
+    Some(InteractiveQuestion {
+        question_id: "question".into(),
+        prompt,
+        options,
+        multi_select,
+        allow_freeform,
+        is_secret: false,
+    })
+}
+
 fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
     debug_assert!(format!("mcp__acr_world__{name}").len() < 64);
     json!({
@@ -256,7 +324,8 @@ pub struct WorldToolHandler {
     store: SqliteStore,
     blobs_dir: std::path::PathBuf,
     events_tx: broadcast::Sender<DaemonEvent>,
-    speak_rate: Mutex<HashMap<SeatId, Instant>>,
+    room_limits: RoomLimits,
+    dispatch_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     look_screenshot_rate: Mutex<HashMap<SeatId, Instant>>,
 }
 
@@ -270,9 +339,35 @@ impl WorldToolHandler {
             store,
             blobs_dir,
             events_tx,
-            speak_rate: Mutex::new(HashMap::new()),
+            room_limits: RoomLimits::default(),
+            dispatch_notify: None,
             look_screenshot_rate: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_dispatch_notify(
+        mut self,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.dispatch_notify = Some(notify);
+        self
+    }
+
+    fn notify_inbox(&self) {
+        if let Some(notify) = &self.dispatch_notify {
+            notify.notify_one();
+        }
+    }
+
+    fn over_room_limit(&self, seat_id: &str, action: RoomAction) -> Option<McpToolOutcome> {
+        let wait = self
+            .room_limits
+            .take(seat_id, action, Instant::now())
+            .err()?;
+        Some(McpToolOutcome::denied(
+            "rate_limited",
+            &format!("wait_{wait}s"),
+        ))
     }
 
     pub async fn handle_call(
@@ -345,13 +440,17 @@ impl WorldToolHandler {
                     .list_seats()
                     .await?
                     .into_iter()
-                    .filter(|s| s.project_id == seat.project_id && s.seat_id != seat.seat_id)
+                    .filter(|s| {
+                        s.project_id == seat.project_id
+                            && s.seat_id != seat.seat_id
+                            && s.lifecycle_state == SeatLifecycleState::Active
+                    })
                     .map(|s| {
                         json!({
                             "seatId": s.seat_id,
                             "displayName": s.display_name,
                             "role": s.seat_role,
-                            "paused": s.user_paused
+                            "stopped": s.user_paused
                         })
                     })
                     .collect();
@@ -376,7 +475,8 @@ impl WorldToolHandler {
                     .get("scope")
                     .and_then(Value::as_str)
                     .unwrap_or("project");
-                let seats = self.store.list_seats().await?;
+                let mut seats = self.store.list_seats().await?;
+                seats.retain(|s| s.lifecycle_state == SeatLifecycleState::Active);
                 if scope == "campus" {
                     // Anonymized availability only for cross-project peers (§6.3).
                     let anon: Vec<Value> = seats
@@ -411,56 +511,72 @@ impl WorldToolHandler {
                 }
             }
             "world_speak" => {
-                if !check_rate_limit(&self.speak_rate, seat_id, Duration::from_secs(10)) {
-                    return Ok(McpToolOutcome::denied(
-                        "rate_limited",
-                        "wait_10s_between_bubbles",
-                    ));
+                let text = room_text(args.get("text").and_then(Value::as_str), 240);
+                if text.is_empty() {
+                    return Ok(McpToolOutcome::denied("empty_text", "say_something"));
                 }
-                let text = args
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(strip_bidi_overrides)
-                    .unwrap_or_default();
+                if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Speak) {
+                    return Ok(denied);
+                }
                 let emotion = args
                     .get("emotion")
                     .and_then(Value::as_str)
+                    .filter(|emotion| EMOTIONS.contains(emotion))
                     .map(ToString::to_string);
                 let _ = self.events_tx.send(DaemonEvent::SeatSpeechBubble {
+                    daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
-                    text: text.chars().take(240).collect(),
+                    text,
                     emotion,
                 });
                 Ok(McpToolOutcome::ok(json!({ "spoken": true })))
             }
             "world_emote" => {
-                if !check_rate_limit(&self.speak_rate, seat_id, Duration::from_secs(10)) {
-                    return Ok(McpToolOutcome::denied("rate_limited", "wait_10s"));
-                }
-                let emote = args
+                let Some(emote) = args
                     .get("emote")
                     .and_then(Value::as_str)
-                    .unwrap_or("nod")
-                    .to_string();
+                    .filter(|emote| EMOTES.contains(emote))
+                    .map(ToString::to_string)
+                else {
+                    return Ok(McpToolOutcome::denied("unknown_emote", &EMOTES.join(", ")));
+                };
+                if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Emote) {
+                    return Ok(denied);
+                }
                 let _ = self.events_tx.send(DaemonEvent::SeatEmote {
+                    daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
                     emote: emote.clone(),
                 });
                 Ok(McpToolOutcome::ok(json!({ "emote": emote })))
             }
             "world_move_to" => {
+                let Some(target) = args.get("target").and_then(Value::as_str) else {
+                    return Ok(McpToolOutcome::denied(
+                        "invalid_arguments",
+                        "target must be a string",
+                    ));
+                };
                 if seat.autonomy_mode != AutonomyMode::Living {
                     return Ok(McpToolOutcome::denied(
                         "work_focused_mode",
                         "ask_guild_master_to_enable_living_mode",
                     ));
                 }
-                let target = args
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .unwrap_or("desk")
-                    .to_string();
+                let target = match walk_target(
+                    &seat,
+                    &self.store.list_seats().await?,
+                    &self.store.list_objects().await?,
+                    target,
+                ) {
+                    Ok(target) => target,
+                    Err(valid) => return Ok(McpToolOutcome::denied("unknown_target", &valid)),
+                };
+                if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Move) {
+                    return Ok(denied);
+                }
                 let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
+                    daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
                     target: target.clone(),
                 });
@@ -484,26 +600,65 @@ impl WorldToolHandler {
                     Ok(McpToolOutcome::ok(json!({ "leaderboard": careers })))
                 }
             }
+            "world_ask_user" => {
+                if seat.harness.asks_questions() == acr_core::domain::AsksQuestions::Native {
+                    return Ok(McpToolOutcome::denied(
+                        "native_questions_available",
+                        "use the native question tool",
+                    ));
+                }
+                let Some(question) = parse_world_question(args) else {
+                    return Ok(McpToolOutcome::denied(
+                        "invalid_arguments",
+                        "use short text and options without secrets",
+                    ));
+                };
+                if let Some(denied) = self.over_room_limit(seat_id, RoomAction::AskUser) {
+                    return Ok(denied);
+                }
+                let approval_id = self
+                    .store
+                    .record_world_question(seat_id, connection_id, vec![question])
+                    .await?;
+                let _ = self.events_tx.send(DaemonEvent::ApprovalRequested {
+                    approval_id,
+                    seat_id: seat_id.clone(),
+                    title: "Agent asks a question".into(),
+                });
+                Ok(McpToolOutcome::plain(
+                    "Asked. The answer arrives as a message.",
+                ))
+            }
             "world_message_agent" => {
-                let to_seat_id = args
+                let target_id = args
                     .get("to_seat_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let message = args
+                    .unwrap_or_default();
+                let text = args
                     .get("message")
                     .and_then(Value::as_str)
-                    .map(strip_bidi_overrides)
                     .unwrap_or_default();
-                let mode_str = args.get("mode").and_then(Value::as_str).unwrap_or("notify");
-                let mode: MessageMode = match mode_str {
-                    "ask" => MessageMode::Ask,
-                    "handoff" => MessageMode::Handoff,
-                    _ => MessageMode::Notify,
+                let (preview, truncated) = acr_core::sqlite::inbox::prepare_peer_message(text);
+                if preview.is_empty() || target_id == seat.seat_id {
+                    return Ok(McpToolOutcome::denied(
+                        "invalid_arguments",
+                        "send a message to another seat",
+                    ));
+                }
+                let mode = match args.get("mode").and_then(Value::as_str) {
+                    Some("ask") => InboxKind::Ask,
+                    Some("handoff") => InboxKind::Handoff,
+                    Some("answer") => InboxKind::Answer,
+                    Some("notify") | None => InboxKind::Notify,
+                    _ => {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_arguments",
+                            "use notify, ask, handoff or answer",
+                        ))
+                    }
                 };
-
-                let target_seat = match self.store.get_seat(&to_seat_id).await {
-                    Ok(s) => s,
+                let target = match self.store.get_seat(target_id).await {
+                    Ok(target) => target,
                     Err(_) => {
                         return Ok(McpToolOutcome::denied(
                             "target_not_found",
@@ -511,102 +666,56 @@ impl WorldToolHandler {
                         ))
                     }
                 };
-
-                // Confused-deputy defense (§6.5): cross-project requires one-shot atomic grant!
-                if target_seat.project_id != seat.project_id {
-                    let Some(grant_id) = args.get("grant_id").and_then(Value::as_str) else {
-                        return Ok(McpToolOutcome::denied(
-                            "cross_project_denied",
-                            "ask_guild_master_for_one_shot_cross_project_grant",
-                        ));
-                    };
-                    let mut hasher = Sha256::new();
-                    hasher.update(message.as_bytes());
-                    let digest = hex::encode(hasher.finalize());
-                    if self
-                        .store
-                        .consume_cross_project_grant(
-                            &grant_id.to_string(),
-                            &seat.seat_id,
-                            &target_seat.seat_id,
-                            "world_message_agent",
-                            &digest,
-                            project.policy_revision,
-                        )
-                        .await
-                        .is_err()
-                    {
-                        return Ok(McpToolOutcome::denied(
-                            "cross_project_grant_invalid",
-                            "request_fresh_one_shot_grant",
-                        ));
-                    }
+                if target.project_id != seat.project_id {
+                    return Ok(McpToolOutcome::plain(
+                        "Messages can only be sent within the same project.",
+                    ));
                 }
-
-                // Causal wake budget check for `ask` / `handoff` (§6.4, G6).
-                let mut wake_status = "passive_notify".to_string();
-                if matches!(mode, MessageMode::Ask | MessageMode::Handoff) {
-                    if let Some(root_id) = args.get("root_id").and_then(Value::as_str) {
-                        let branch = CausalBranchContext {
-                            root_id: root_id.to_string(),
-                            parent_delivery_id: None,
-                            branch_ancestors: vec![seat.seat_id.clone()],
-                        };
-                        let (decision, _) = self
-                            .store
-                            .reserve_causal_wake(
-                                &branch,
-                                &target_seat.seat_id,
-                                DebouncePolicy::default(),
-                            )
-                            .await?;
-                        match decision {
-                            WakeDecision::AllowWake => wake_status = "wake_reserved".to_string(),
-                            WakeDecision::DegradeToPassive { reason, .. } => {
-                                wake_status = format!("degraded_to_passive:{reason}");
-                            }
-                        }
-                    } else {
-                        // Agent without server-minted root_id cannot mint a new wake root (§6.4).
-                        wake_status = "passive_only_no_root_id".to_string();
-                    }
-                }
-
-                // Persist the inter-agent delivery durably before reporting `delivered: true` (P1-06).
-                let delivery_post = self
+                let written = self
                     .store
-                    .post_guild_message(
-                        &target_seat.project_id,
-                        Some(&seat.seat_id),
+                    .post_inbox_board_message(
+                        &principal,
+                        &project.id,
                         &seat.display_name,
-                        &format!("[dm -> {}] {}", target_seat.display_name, message),
-                        std::slice::from_ref(&target_seat.seat_id),
-                        args.get("root_id")
-                            .and_then(Value::as_str)
-                            .map(|s| s.to_string())
-                            .as_ref(),
+                        text,
+                        std::slice::from_ref(&target.seat_id),
+                        mode,
                     )
-                    .await?;
+                    .await;
+                let post = match written {
+                    Ok(Some((post, _))) => post,
+                    Ok(None) => return Ok(McpToolOutcome::plain("inbox full, try again later")),
+                    Err(acr_core::error::CoreError::Rejected {
+                        code: acr_core::error::RejectionCode::Forbidden,
+                        ..
+                    }) => {
+                        return Ok(McpToolOutcome::denied(
+                            "active_turn_required",
+                            "send the peer message during a turn",
+                        ));
+                    }
+                    Err(acr_core::error::CoreError::Rejected {
+                        code: acr_core::error::RejectionCode::CrossProjectDenied,
+                        ..
+                    }) => {
+                        return Ok(McpToolOutcome::plain(
+                            "Messages can only be sent within the same project.",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+                self.notify_inbox();
                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
-                    project_id: target_seat.project_id.clone(),
+                    project_id: project.id.clone(),
                 });
-
-                record_and_broadcast_activity(
-                    &self.store,
-                    &self.events_tx,
-                    ActivityKind::WhiteboardUpdated,
-                    Some(&target_seat.project_id),
-                    Some(&target_seat.seat_id),
-                    "Agent message delivered",
-                    None,
-                )
-                .await;
                 Ok(McpToolOutcome::ok(json!({
-                    "delivered": true,
-                    "deliveryPostId": delivery_post.post_id,
-                    "toSeatId": target_seat.seat_id,
+                    "delivered": false,
+                    "deliveryPostId": post.post_id,
+                    "toSeatId": target.seat_id,
                     "mode": mode,
-                    "wakeStatus": wake_status
+                    "wakeStatus": "pending",
+                    "truncated": truncated,
+                    "limit": acr_core::sqlite::inbox::PEER_MESSAGE_LIMIT
                 })))
             }
             "board_read" | "board_post" | "board_claim_task" | "board_update_task"
@@ -649,6 +758,7 @@ impl WorldToolHandler {
                             .store
                             .read_guild_board_deltas(&project.id, &seat.seat_id, cursor, 30)
                             .await?;
+                        self.notify_inbox();
                         Ok(McpToolOutcome::ok(serde_json::to_value(page)?))
                     }
                     "board_post" => {
@@ -667,21 +777,21 @@ impl WorldToolHandler {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let root_id = args
-                            .get("root_id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
-                        let post = self
+                        let Some((post, _items)) = self
                             .store
-                            .post_guild_message(
+                            .post_inbox_board_message(
+                                &principal,
                                 &project.id,
-                                Some(&seat.seat_id),
                                 &seat.display_name,
                                 &msg,
                                 &mentions,
-                                root_id.as_ref(),
+                                InboxKind::Mention,
                             )
-                            .await?;
+                            .await?
+                        else {
+                            return Ok(McpToolOutcome::plain("inbox full, try again later"));
+                        };
+                        self.notify_inbox();
                         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                             project_id: project.id.clone(),
                         });
@@ -990,6 +1100,14 @@ impl WorldToolHandler {
             _ => Ok(McpToolOutcome::denied("unknown_tool", "call_tools_list")),
         }
     }
+}
+
+/// One line for the room: no controls, no invisible or direction characters, bounded.
+fn room_text(raw: Option<&str>, max: usize) -> String {
+    acr_core::persona::single_line(raw.unwrap_or_default())
+        .chars()
+        .take(max)
+        .collect()
 }
 
 fn check_rate_limit(

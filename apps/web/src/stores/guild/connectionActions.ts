@@ -7,7 +7,7 @@
  */
 import type { CampusSnapshot, CommandCatalog, GuildSettings, ProjectId, SeatId } from "@acr/shared-types";
 
-import { isLocale, useLocaleStore } from "../../i18n";
+import { isLocale, translateCurrent, useLocaleStore } from "../../i18n";
 import type {
   CompanionPodFieldState,
   DaemonClient,
@@ -19,14 +19,20 @@ import type {
 import {
   connectDaemonClient,
   nextResourceGen,
-  playChime,
   randomId,
+  seatThreadKey,
+  systemMessage,
   toDaemonClientError,
 } from "../../services";
+import { seatNoticeText } from "../../services/seatNotices";
+import { pushToast } from "../../ui";
 import { useActivityStore } from "../activityStore";
+import { useAgentPresence } from "../agentPresenceStore";
 import { flushPendingLocale } from "../localeActions";
+import { launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
-import { collectPendingApprovals, countPendingApprovals } from "../selectors";
+import { collectPendingApprovals, countPendingApprovals, findSeat } from "../selectors";
+import type { BuildOverlay } from "./buildOverlay";
 import type { GuildGet, GuildSet } from "./support";
 import {
   captureScopeOrigin,
@@ -38,12 +44,14 @@ import {
   mergeThreads,
   reportError,
   resetResourceApplyFences,
+  retainWhiteboardDelivery,
   settle,
   tryClaimLedgerApply,
   tryClaimWhiteboardApply,
   upsertThreadEntry,
 } from "./support";
 import type { GuildConnectionActions } from "./types";
+import { playSound } from "../soundChoices";
 
 let inflightHydration: Promise<void> | null = null;
 
@@ -64,7 +72,7 @@ async function settleEach<K extends string, V>(keys: readonly K[], load: (key: K
   return record;
 }
 
-export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConnectionActions {
+export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverlay: BuildOverlay): GuildConnectionActions {
   /** Highest confirmed `policyRevision` per project for the active `(clientSession, transport, daemonEpoch)` (P1 #1). */
   const highestProjectRevision = new Map<ProjectId, number>();
   let activeSessionGen = 0;
@@ -109,31 +117,34 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       hydrationWaiters.add(onWake);
     });
 
-  const scopedCacheReset = () => ({
-    snapshot: null,
-    confirmedEpoch: null,
-    orphanedProjects: [],
-    remoteApprovalPolicy: null,
-    requireStepUpForHighRisk: null,
-    companionPodFields: {},
-    approvalPayloads: {},
-    whiteboardsByProject: {},
-    ledgers: null,
-    settings: null,
-    confirmedSettings: null,
-    commandCatalogsBySeat: {},
-    companionDevices: [],
-    standingGrants: [],
-    buildHistory: [],
-    redoStack: [],
-    savingProjectCounts: {},
-  });
+  /** Leaving a scope also forgets the room edits shown ahead of its daemon. */
+  const scopedCacheReset = () => {
+    buildOverlay.clear();
+    return {
+      snapshot: null,
+      confirmedEpoch: null,
+      orphanedProjects: [],
+      remoteApprovalPolicy: null,
+      requireStepUpForHighRisk: null,
+      companionPodFields: {},
+      approvalPayloads: {},
+      whiteboardsByProject: {},
+      ledgers: null,
+      settings: null,
+      confirmedSettings: null,
+      commandCatalogsBySeat: {},
+      companionDevices: [],
+      buildHistory: [],
+      redoStack: [],
+      buildSfx: null,
+      savingProjectCounts: {},
+    };
+  };
 
   /** Credential-boundary clear: wipes cached prompts, terminal leases, speech bubbles, and local reward tail (R11 P2 #2). */
   const credentialBoundaryReset = () => ({
     ...scopedCacheReset(),
     chatByThread: {},
-    terminalLeases: {},
     activityHints: {},
     localRewardEvents: [],
   });
@@ -212,6 +223,9 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       return pod;
     });
     const snapshot: CampusSnapshot = { ...incoming, projects: fencedProjects };
+    // Room edits still on their way to the daemon stay shown on top of what it sent.
+    if (scopeChanged || epochChanged) buildOverlay.clear();
+    const shown = buildOverlay.rebase(snapshot);
 
     const previousPending = countPendingApprovals(current);
     const pendingIds = new Set(collectPendingApprovals(snapshot).map((approval) => approval.approvalId));
@@ -236,7 +250,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
             : state.companionPodFields;
       return {
         ...(epochChanged ? { sessionGen: activeSessionGen, buildHistory: [], redoStack: [] } : {}),
-        snapshot,
+        snapshot: shown,
         confirmedEpoch: snapshot.daemonEpoch,
         approvalPayloads,
         companionPodFields,
@@ -248,11 +262,10 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
               confirmedSettings: null,
               commandCatalogsBySeat: {},
               companionDevices: [],
-              standingGrants: [],
               savingProjectCounts: {},
             }
           : {}),
-        orphanedProjects: snapshot.projects.filter((pod) => pod.orphanedAt !== null),
+        orphanedProjects: shown.projects.filter((pod) => pod.orphanedAt !== null),
         ...policyPatch,
       };
     });
@@ -262,7 +275,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       }
       wakeHydrationWaiters();
     }
-    if (get().hydration === "ready" && countPendingApprovals(snapshot) > previousPending) playChime("approval");
+    if (get().hydration === "ready" && countPendingApprovals(snapshot) > previousPending) playSound("approval");
   };
 
   const refetchSnapshot = async (): Promise<void> => {
@@ -385,6 +398,39 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       case "snapshot_stale":
         void settle(get().hydration === "ready" ? refetchSnapshot() : Promise.resolve(), undefined);
         return;
+      case "harness_health_updated":
+        if (event.daemonEpoch === get().confirmedEpoch) useHarnessHealth.getState().apply(event.health);
+        return;
+      case "seat_notice":
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        applyClientEvent({
+          kind: "chat_upsert", threadKey: seatThreadKey(event.seatId),
+          entry: systemMessage(seatNoticeText(translateCurrent, event.code, event.details)),
+        });
+        return;
+      case "harness_launch_rejected": {
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        const agent = findSeat(get().snapshot, event.seatId)?.displayName ?? event.seatId;
+        const message = launchRejectionText(event.rejection, agent);
+        useHarnessHealth.getState().reject(event.seatId, event.rejection);
+        if (event.rejection.code === "OWN_WRITER_LEASE_HELD") {
+          applyClientEvent({ kind: "chat_upsert", threadKey: seatThreadKey(event.seatId), entry: systemMessage(message) });
+        }
+        pushToast({
+          tone: "danger",
+          title: translateCurrent("harness.launch.title", { name: agent }),
+          message,
+        });
+        return;
+      }
+      case "turn_policy_interrupted":
+        if (event.daemonEpoch !== get().confirmedEpoch) return;
+        pushToast({
+          tone: "warning",
+          title: translateCurrent("approvalMode.turnStopped", { name: findSeat(get().snapshot, event.seatId)?.displayName ?? event.seatId }),
+          message: translateCurrent(event.reason === "workspace_untrusted" ? "approvalMode.turnStopped.untrusted" : "approvalMode.turnStopped.stricter"),
+        });
+        return;
       case "connection":
         if (event.state === "unauthorized") {
           retireHydrationRuns();
@@ -410,7 +456,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
         const dispatchGen = event.dispatchGen ?? nextResourceGen();
         if (!tryClaimWhiteboardApply(event.snapshot.projectId, dispatchGen)) return;
         set((state) => ({
-          whiteboardsByProject: { ...state.whiteboardsByProject, [event.snapshot.projectId]: event.snapshot },
+          whiteboardsByProject: { ...state.whiteboardsByProject, [event.snapshot.projectId]: retainWhiteboardDelivery(event.snapshot, state.whiteboardsByProject[event.snapshot.projectId]) },
         }));
         return;
       }
@@ -441,8 +487,25 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
           ],
         }));
         return;
+      case "agent_speech":
+        useAgentPresence.getState().speak(event.seatId, event.text ?? "", event.emotion);
+        return;
+      case "agent_emote":
+        useAgentPresence.getState().act({ kind: "emote", seatId: event.seatId, emote: event.emote });
+        return;
+      case "agent_move":
+        useAgentPresence.getState().act({ kind: "move", seatId: event.seatId, target: event.target });
+        return;
+      case "agent_message": {
+        if (event.inboxState !== undefined && event.inboxState !== "pending") return;
+        const presence = useAgentPresence.getState();
+        const to = findSeat(get().snapshot, event.toSeatId);
+        if (event.preview && to && !presence.speech[event.fromSeatId]) presence.speak(event.fromSeatId, `@${to.displayName} ${event.preview}`, null);
+        applyClientEvent({ kind: "agent_exchange", fromSeatId: event.fromSeatId, toSeatId: event.toSeatId });
+        return;
+      }
       case "chime":
-        playChime(event.chime);
+        playSound(event.chime);
         return;
       case "activity_logged": {
         const state = get();
@@ -476,13 +539,12 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
       get().confirmedEpoch === originEpoch;
     startedSecondaryKey = key;
     const ledgerDispatchGen = nextResourceGen();
-    const [chat, settings, ledgers, rewardEvents, companionDevices, standingGrants] = await Promise.all([
+    const [chat, settings, ledgers, rewardEvents, companionDevices] = await Promise.all([
       settle(client.getChatThreads(), {}),
       settle(client.getSettings(), null),
       settle(client.getFourLedgers(), null),
       settle(client.listRewardEvents(), []),
       settle(client.listDevices(), []),
-      settle(client.listStandingGrants(), []),
     ]);
     if (!isCurrent()) return;
     // Reconcile Stage 2 against the latest same-epoch roster so removed IDs are discarded and added IDs are fetched (R12 P2 #2).
@@ -531,7 +593,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
         if (!currentProjectIds.has(projectId)) continue;
         const dispatchGen = boardDispatchGen.get(projectId) ?? nextResourceGen();
         if (tryClaimWhiteboardApply(projectId, dispatchGen)) {
-          mergedWhiteboards[projectId] = fetchedBoard;
+          mergedWhiteboards[projectId] = retainWhiteboardDelivery(fetchedBoard, mergedWhiteboards[projectId]);
         }
       }
       const mergedRewards = mergeRewardEvents(rewardEvents, state.localRewardEvents);
@@ -550,7 +612,6 @@ export function createConnectionActions(set: GuildSet, get: GuildGet): GuildConn
           client.mode === "companion" ? state.remoteApprovalPolicy : (settings?.remoteApprovalPolicy ?? null),
         ledgers: nextLedgers,
         companionDevices,
-        standingGrants,
         commandCatalogsBySeat: mergedCatalogs,
         whiteboardsByProject: mergedWhiteboards,
         hydration: "ready",

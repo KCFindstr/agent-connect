@@ -1,0 +1,170 @@
+/** Setup step: which project, what it is called, and the folder its agents work in. */
+import type { ProjectPod, RepositoryInspection } from "@acr/shared-types";
+import { Check, Plus } from "lucide-react";
+import type { ReactElement } from "react";
+import { useEffect, useState } from "react";
+
+import { useImeGuard } from "../../hooks";
+import { useI18n } from "../../i18n";
+import { isValidProjectName } from "../../services";
+import { useGuildStore } from "../../stores";
+import { getClient } from "../../stores/guild/support";
+import { useSetupWizard } from "../../stores/setupWizardStore";
+import { GuildButton, GuildTextField, PodShapeGlyph, cx, pushToast } from "../../ui";
+import { beginProjectCarpetPlacement } from "../build-mode";
+import { RepoPathInput } from "../shared/RepoPathInput";
+import { recordRecentRepoPath } from "../shared/localPathSuggestions";
+import { POD_NAME_MAX_LENGTH } from "../shared/podIdentityPalette";
+import { StepFrame, StepNote } from "./StepFrame";
+import { activePods, repositoryNote } from "./setupModel";
+
+const INSPECT_DELAY_MS = 350;
+
+type Inspection = { path: string; result: RepositoryInspection | null };
+
+function RepositoryLine({ path }: { path: string }): ReactElement | null {
+  const { t } = useI18n();
+  const [inspection, setInspection] = useState<Inspection | null>(null);
+
+  useEffect(() => {
+    if (path === "") return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      getClient()
+        .inspectRepository(path)
+        .then((result) => {
+          if (!cancelled) setInspection({ path, result });
+        })
+        .catch(() => {
+          if (!cancelled) setInspection({ path, result: null });
+        });
+    }, INSPECT_DELAY_MS);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [path]);
+
+  if (path === "" || inspection?.path !== path) return null;
+  if (inspection.result === null) return <p role="status" className="text-[13px] font-bold leading-snug text-rose-deep">{t("setup.project.unreadable")}</p>;
+  return (
+    <p role="status" className="text-[13px] leading-snug text-ink-soft">
+      {repositoryNote(inspection.result).map(({ key, params, tone }) => (
+        <span key={key} className={cx("me-2", tone === "warn" && "font-bold text-ink")}>
+          {t(key, params)}
+        </span>
+      ))}
+    </p>
+  );
+}
+
+/** Remounts per project, so switching projects never mixes drafts. */
+function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boolean) => void }): ReactElement {
+  const { t } = useI18n();
+  const ime = useImeGuard();
+  const updateProject = useGuildStore((state) => state.updateProject);
+  const canEditPath = useGuildStore((state) => state.capabilities.projectRepoPathEdit);
+  const demo = useGuildStore((state) => state.transportMode === "demo");
+  const [name, setName] = useState(pod.name);
+  const [path, setPath] = useState(pod.repoPath ?? "");
+  const [busy, setBusy] = useState(false);
+  const nextPath = path.trim() === "" ? null : path.trim();
+  const nameOk = name.trim() !== "" && isValidProjectName(name);
+  const dirty = name.trim() !== pod.name || nextPath !== pod.repoPath;
+
+  useEffect(() => {
+    onDirty(dirty);
+    return () => onDirty(false);
+  }, [dirty, onDirty]);
+
+  const save = async (): Promise<void> => {
+    if (!dirty || !nameOk || busy) return;
+    setBusy(true);
+    const updated = await updateProject({
+      projectId: pod.id,
+      ...(name.trim() === pod.name ? {} : { name: name.trim() }),
+      ...(nextPath === pod.repoPath || !canEditPath ? {} : { repoPath: nextPath }),
+    });
+    setBusy(false);
+    if (!updated) return;
+    if (updated.repoPath) recordRecentRepoPath(updated.repoPath, demo);
+    pushToast({ tone: "success", title: t("setup.project.saved") });
+  };
+
+  return (
+    <form className="flex min-w-0 flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void save())}>
+      <GuildTextField label={t("setup.project.name")} value={name} maxLength={POD_NAME_MAX_LENGTH} onValueChange={setName} error={nameOk ? null : t("showcase.identity.nameInvalid")} />
+      <RepoPathInput label={t("setup.project.folder")} value={path} onChange={setPath} disabled={!canEditPath || busy} />
+      <RepositoryLine path={path.trim()} />
+      <GuildButton type="submit" size="sm" variant="gold" leadingIcon={<Check />} className="self-start" loading={busy} disabled={!dirty || !nameOk || busy}>
+        {t("setup.project.save")}
+      </GuildButton>
+    </form>
+  );
+}
+
+export function ProjectStep({ onDirty }: { onDirty: (dirty: boolean) => void }): ReactElement {
+  const { t } = useI18n();
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const canFound = useGuildStore((state) => state.capabilities.podCreation && state.capabilities.buildEdit);
+  const projectId = useSetupWizard((state) => state.projectId);
+  const chooseProject = useSetupWizard((state) => state.chooseProject);
+  const leaveForProject = useSetupWizard((state) => state.leaveForProject);
+  const pods = activePods(snapshot);
+  const pod = pods.find(({ id }) => id === projectId) ?? null;
+
+  return (
+    <StepFrame heading={t("setup.project.heading")} body={t("setup.project.body")}>
+      {pods.length === 0 ? <StepNote>{t("setup.project.none")}</StepNote> : null}
+      <div className="grid min-w-0 gap-5 md:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
+        <div className="flex min-w-0 flex-col gap-2">
+          <ul role="radiogroup" aria-label={t("setup.step.project")} className="flex min-w-0 flex-col gap-1.5">
+            {pods.map((candidate) => {
+              const selected = candidate.id === projectId;
+              return (
+                <li key={candidate.id} className="min-w-0">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => chooseProject(candidate.id)}
+                    className={cx(
+                      "flex w-full min-w-0 items-center gap-2.5 rounded-xl px-3 py-2 text-start outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40",
+                      selected ? "bg-parchment-elevated shadow-md" : "bg-vellum/50 hover:bg-vellum",
+                    )}
+                  >
+                    <PodShapeGlyph pod={candidate} size={22} />
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="pcr-display truncate text-[14px] text-ink">{candidate.name}</span>
+                      <span className={cx("truncate text-[12px] text-ink-muted", candidate.repoPath && "font-mono")} title={candidate.repoPath ?? undefined}>
+                        {candidate.repoPath ?? t("setup.project.noFolder")}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {canFound ? (
+            <>
+              <GuildButton
+                size="sm"
+                variant="ghost"
+                leadingIcon={<Plus />}
+                className="self-start"
+                onClick={() => {
+                  leaveForProject();
+                  beginProjectCarpetPlacement();
+                }}
+              >
+                {t("setup.project.new")}
+              </GuildButton>
+              <p className="text-[12px] leading-snug text-ink-muted">{t("setup.project.newHint")}</p>
+            </>
+          ) : null}
+        </div>
+        {pod ? <ProjectForm key={pod.id} pod={pod} onDirty={onDirty} /> : null}
+      </div>
+    </StepFrame>
+  );
+}

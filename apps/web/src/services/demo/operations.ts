@@ -7,7 +7,6 @@ import type {
   CompletionCandidate,
   DispatchTarget,
   InteractiveQuestion,
-  OperationAdmissionAck,
   OperationAdmissionRequest,
   OperationKind,
   PendingRequestResolution,
@@ -23,7 +22,8 @@ import { randomId } from "../requestId";
 import { findApproval, patchRuntime, removeApproval } from "../snapshotPatch";
 import { threadKeyForTarget } from "../threadKeys";
 import type { CompleteCommandArgs } from "../types";
-import { DEMO_EPOCH, MINUTE_MS, isoIn, nowIso } from "./constants";
+import { demoAttachmentSupport } from "./attachments";
+import { DEMO_EPOCH, nowIso } from "./constants";
 import { findChild, mentionDirectory, recordUsage, requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./context";
 import { scriptApprovalOutcome, scriptProjectTalkReply, scriptPromptReply } from "./scriptedTurns";
 
@@ -35,9 +35,9 @@ function targetSeat(ctx: SandboxContext, target: DispatchTarget): SeatInstance {
   if (target.kind === "seat") return requireSeat(ctx, target.seatId);
   if (target.kind === "project_talk") {
     const pod = ctx.world.snapshot.projects.find((candidate) => candidate.id === target.projectId);
-    const coordinator = ctx.world.snapshot.seats.find(
-      (seat) => seat.seatId === pod?.coordinatorSeatId || (seat.projectId === target.projectId && seat.seatRole === "lead"),
-    );
+    const active = ctx.world.snapshot.seats.filter((seat) => seat.projectId === target.projectId && seat.lifecycleState !== "retired");
+    const coordinator = active.find((seat) => seat.seatId === pod?.coordinatorSeatId) ??
+      active.find((seat) => seat.seatRole === "lead");
     if (!coordinator) throw new DaemonClientError("NOT_FOUND", translateCurrent("projectTalk.noCoordinator"));
     return coordinator;
   }
@@ -54,6 +54,8 @@ const OPERATION_KIND: Readonly<Record<DispatchTarget["kind"], OperationKind>> = 
 function markActive(ctx: SandboxContext, seat: SeatInstance, opId: string, request: OperationAdmissionRequest, text: string): void {
   ctx.world.snapshot = patchRuntime(ctx.world.snapshot, seat.seatId, (runtime) => ({
     ...runtime,
+    promptOptions: { steer: { supported: true, files: seat.harness !== "claude_code" }, attachments: demoAttachmentSupport(seat.harness) },
+    modelChange: runtime.modelChange ?? "next_turn",
     activeOperation: {
       opId,
       seatId: seat.seatId,
@@ -71,28 +73,20 @@ function markActive(ctx: SandboxContext, seat: SeatInstance, opId: string, reque
   }));
 }
 
-export function admitDemoOperation(ctx: SandboxContext, request: OperationAdmissionRequest): OperationAdmissionAck {
-  const deduplicated = ctx.seenRequests.has(request.clientRequestId);
-  const ack: OperationAdmissionAck = {
-    accepted: true,
-    deduplicated,
-    operationId: `op-${request.clientRequestId}`,
-    clientRequestId: request.clientRequestId,
-    rootCausalId: `root-${request.clientRequestId}`,
-  };
-  if (deduplicated) return ack;
-  ctx.seenRequests.add(request.clientRequestId);
+const TERMINAL_COMMAND_ID = /^(?:(claude|codex|acp)[.:](login|logout|auth|config|doctor|terminal-setup|ide|color|focus|reload-plugins)|claude[.:]usage)$/;
+const TERMINAL_COMMAND_REASON = "This command runs only in the CLI's own terminal.";
+
+export function startDemoOperation(ctx: SandboxContext, request: OperationAdmissionRequest, operationId: string, mentionText?: string): void {
+  if (request.input.kind === "registry_command" && TERMINAL_COMMAND_ID.test(request.input.request.commandId)) {
+    throw new DaemonClientError("POLICY_DENIED", TERMINAL_COMMAND_REASON);
+  }
   const seat = targetSeat(ctx, request.target);
   const threadKey = threadKeyForTarget(request.target);
   const text = promptText(request);
-  if (seat.userPaused) {
-    ctx.scheduler.after(200, () => ctx.scheduler.upsertChat(threadKey, systemMessage(translateCurrent("demo.sys.paused", { name: seat.displayName }))));
-    return ack;
-  }
   wakeSeatIfSleeping(ctx, seat.seatId);
-  markActive(ctx, seat, ack.operationId, request, text);
+  markActive(ctx, seat, operationId, request, text);
   ctx.scheduler.emitSnapshot();
-  const mentions = parseMentions(text, mentionDirectory(ctx)).filter((mentioned) => mentioned.seatId !== seat.seatId);
+  const mentions = parseMentions(mentionText ?? text, mentionDirectory(ctx)).filter((mentioned) => mentioned.seatId !== seat.seatId);
   mentions.forEach((mentioned) => wakeSeatIfSleeping(ctx, mentioned.seatId));
   const target = request.target;
   if (target.kind === "project_talk") {
@@ -111,8 +105,7 @@ export function admitDemoOperation(ctx: SandboxContext, request: OperationAdmiss
       threadKey,
     );
   }
-  ctx.scheduler.after(5200, () => recordUsage(ctx, seat, target.kind === "seat" || target.kind === "project_talk" ? null : target.childId));
-  return ack;
+  ctx.scheduler.after(5200, () => recordUsage(ctx, seat, target.kind === "seat" || target.kind === "project_talk" ? null : target.childId), seat.seatId);
 }
 
 const MODEL_SLUGS = ["gpt-5.5-codex", "gpt-5.5-codex-mini", "o5-pro"];
@@ -128,29 +121,20 @@ export function completeDemoCommand(ctx: SandboxContext, args: CompleteCommandAr
 
 export function invokeDemoCommand(ctx: SandboxContext, request: CommandInvokeRequest): CommandInvokeResponse {
   const catalog = ctx.world.catalogs[request.targetSeatId];
-  const entry = catalog?.entries.find((candidate) => candidate.commandId === request.commandId);
-  if (!catalog || !entry) return { kind: "rejected", code: "NOT_FOUND", reason: "Unknown command" };
+  if (!catalog) return { kind: "rejected", code: "NOT_FOUND", reason: "Unknown command" };
   if (request.catalogRevision !== catalog.catalogRevision) {
     return { kind: "rejected", code: "STALE_CATALOG", reason: `Catalog moved to revision ${catalog.catalogRevision}` };
   }
+  if (TERMINAL_COMMAND_ID.test(request.commandId)) {
+    return { kind: "rejected", code: "POLICY_DENIED", reason: TERMINAL_COMMAND_REASON };
+  }
+  const entry = catalog.entries.find((candidate) => candidate.commandId === request.commandId);
+  if (!entry) return { kind: "rejected", code: "NOT_FOUND", reason: "Unknown command" };
   if (entry.execClass === "blocked" || entry.availability === "unavailable") {
     return { kind: "rejected", code: "POLICY_DENIED", reason: entry.description ?? "Blocked by guild policy" };
   }
   const seat = requireSeat(ctx, request.targetSeatId);
   const label = `${entry.nativeSpelling}${request.args ? ` ${request.args}` : ""}`;
-  if (entry.execClass === "pty_only") {
-    return {
-      kind: "terminal_handoff",
-      lease: {
-        leaseId: randomId("lease"),
-        seatId: seat.seatId,
-        commandId: entry.commandId,
-        state: "ready_to_attach",
-        sameSessionSupported: seat.harness !== "acp",
-        expiresAt: isoIn(5 * MINUTE_MS),
-      },
-    };
-  }
   if (entry.execClass === "guild_reimplemented") {
     return { kind: "guild_result", message: translateCurrent("demo.sys.guildCmdHandled", { label }) };
   }
@@ -182,8 +166,7 @@ function describeResolution(questions: readonly InteractiveQuestion[], resolutio
 }
 
 /**
- * Mirrors the daemon's decision checks: digest binding, the request's `allowedChoices`, and — for
- * remote decisions presenting a server challenge — bound single-use challenge verification plus the
+ * Mirrors the daemon's decision checks: digest binding, the request's `allowedChoices`, and bound single-use challenge verification for remote decisions presenting a server challenge, plus the
  * guild's `remoteApprovalPolicy`, so `read_and_stop_only` can never carry an Allow or an answer.
  */
 function assertDecisionAllowed(ctx: SandboxContext, approval: ApprovalRecord, request: ApprovalDecisionRequest): void {

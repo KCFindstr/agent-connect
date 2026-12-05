@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-take-dropped-prompt-files"
+description = "Enables the take_dropped_prompt_files command without any pre-configured scope."
+commands.allow = ["take_dropped_prompt_files"]
+
+[[permission]]
+identifier = "deny-take-dropped-prompt-files"
+description = "Denies the take_dropped_prompt_files command without any pre-configured scope."
+commands.deny = ["take_dropped_prompt_files"]

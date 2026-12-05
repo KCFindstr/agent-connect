@@ -1,0 +1,693 @@
+use std::collections::{BTreeMap, HashMap};
+
+use acr_core::domain::SeatInstance;
+use acr_core::redaction::redact_json_map;
+use acr_core::runtime::{OperationKind, OperationRecord, SessionFence, ThreadScope};
+use acr_core::sqlite::chat::{
+    bounded_chat_text, ChatContent, ChatEntry, ChatTurnStatus, CHAT_IDENTIFIER_BYTES,
+    CHAT_TEXT_BYTES,
+};
+use acr_core::sqlite::SqliteStore;
+use acr_drivers::protocol::{
+    append_bounded_text, DriverEvent, EventOrigin, FencedDriverEvent, TurnOutcome,
+};
+use chrono::Utc;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::events::DaemonEvent;
+
+const MAX_ENTRIES: usize = 128;
+const MAX_ITEMS: usize = 32;
+const MAX_EARLY_EVENTS: usize = 512;
+const MAX_EARLY_BYTES: usize = 512 * 1024;
+
+#[derive(PartialEq, Eq)]
+enum EntryKey {
+    Assistant,
+    Tool(String),
+    Diff,
+    Plan,
+}
+
+struct TextPart {
+    item_id: Option<String>,
+    text: String,
+    final_item: bool,
+    truncated: bool,
+}
+
+#[derive(Default)]
+struct AssistantText {
+    parts: Vec<TextPart>,
+    full: Option<(String, bool)>,
+    bounded: bool,
+}
+
+impl AssistantText {
+    fn apply(&mut self, item_id: Option<String>, text: &str, snapshot: bool, truncated: bool) {
+        if snapshot && item_id.is_none() {
+            let mut bounded = String::new();
+            let truncated = append_bounded_text(&mut bounded, text, CHAT_TEXT_BYTES) || truncated;
+            self.full = Some((bounded, truncated));
+            self.parts.clear();
+            return;
+        }
+        if self.full.is_some() {
+            return;
+        }
+        if snapshot
+            && item_id.is_some()
+            && self.parts.len() == 1
+            && self.parts[0].item_id.is_none()
+            && text.starts_with(&self.parts[0].text)
+        {
+            self.parts.clear();
+        }
+        let index = match self.parts.iter().position(|part| part.item_id == item_id) {
+            Some(index) => index,
+            None if self.parts.len() < MAX_ITEMS => {
+                self.parts.push(TextPart {
+                    item_id,
+                    text: String::new(),
+                    final_item: false,
+                    truncated: false,
+                });
+                self.parts.len() - 1
+            }
+            None => {
+                self.bounded = true;
+                return;
+            }
+        };
+        let used_elsewhere: usize = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(part_index, _)| *part_index != index)
+            .map(|(_, part)| part.text.len())
+            .sum();
+        let part = &mut self.parts[index];
+        if snapshot {
+            part.text.clear();
+            part.truncated = truncated;
+            part.final_item = true;
+        } else if part.final_item {
+            return;
+        }
+        part.truncated |= append_bounded_text(
+            &mut part.text,
+            text,
+            CHAT_TEXT_BYTES.saturating_sub(used_elsewhere),
+        );
+    }
+
+    fn render(&self, loss: bool, streaming: bool) -> (String, bool) {
+        if let Some((text, truncated)) = &self.full {
+            return (redact_assistant(text, *truncated), *truncated);
+        }
+        let mut text = String::new();
+        let mut truncated = loss || self.bounded;
+        for part in &self.parts {
+            if !text.is_empty() && part.item_id.is_some() {
+                truncated |= append_bounded_text(&mut text, "\n\n", CHAT_TEXT_BYTES);
+            }
+            truncated |=
+                part.truncated | append_bounded_text(&mut text, &part.text, CHAT_TEXT_BYTES);
+        }
+        // The next delta may finish a secret. Avoid exposing a partial credential as a live token.
+        let hide_tail = self
+            .parts
+            .last()
+            .is_some_and(|part| part.truncated || (!part.final_item && (streaming || loss)));
+        (redact_assistant(&text, hide_tail), truncated)
+    }
+}
+
+fn redact_assistant(text: &str, hide_tail: bool) -> String {
+    let visible = if hide_tail && !text.ends_with(char::is_whitespace) {
+        &text[..text.rfind(char::is_whitespace).unwrap_or(0)]
+    } else {
+        text
+    };
+    bounded_chat_text(visible, CHAT_TEXT_BYTES).0
+}
+
+struct CapturedEntry {
+    key: EntryKey,
+    entry: ChatEntry,
+    assistant: AssistantText,
+    dirty: bool,
+}
+
+pub(crate) struct ChatCapture {
+    fence: SessionFence,
+    project_id: String,
+    lead_thread: String,
+    author_label: String,
+    target: ThreadScope,
+    entries: Vec<CapturedEntry>,
+    child_names: HashMap<String, String>,
+    early: Vec<FencedDriverEvent>,
+    early_bytes: usize,
+    loss: bool,
+    writer: mpsc::Sender<Vec<ChatEntry>>,
+    write_task: JoinHandle<()>,
+    review: HashMap<String, crate::turn_changes::PendingChanges>,
+    review_store: SqliteStore,
+    review_events: broadcast::Sender<DaemonEvent>,
+    cwd: std::path::PathBuf,
+    operation_id: String,
+}
+
+pub(crate) fn broadcast_entry(
+    events: &broadcast::Sender<DaemonEvent>,
+    daemon_epoch: i64,
+    entry: ChatEntry,
+) {
+    let _ = events.send(DaemonEvent::ChatUpsert {
+        daemon_epoch,
+        thread_key: entry.thread_key.clone(),
+        entries: vec![entry],
+    });
+}
+
+impl ChatCapture {
+    pub(crate) fn new(
+        store: SqliteStore,
+        events: broadcast::Sender<DaemonEvent>,
+        fence: SessionFence,
+        seat: &SeatInstance,
+        op: &OperationRecord,
+        cwd: &str,
+    ) -> Self {
+        let review_store = store.clone();
+        let review_events = events.clone();
+        let (writer, mut batches) = mpsc::channel::<Vec<ChatEntry>>(1);
+        let operation_id = op.op_id.clone();
+        let epoch = fence.daemon_epoch;
+        let write_task = tokio::spawn(async move {
+            while let Some(mut batch) = batches.recv().await {
+                match store.write_chat_batch(&operation_id, &mut batch).await {
+                    Ok(()) => {
+                        let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
+                        for entry in batch {
+                            threads
+                                .entry(entry.thread_key.clone())
+                                .or_default()
+                                .push(entry);
+                        }
+                        for (thread_key, entries) in threads {
+                            let _ = events.send(DaemonEvent::ChatUpsert {
+                                daemon_epoch: epoch,
+                                thread_key,
+                                entries,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %operation_id, "chat batch persistence failed")
+                    }
+                }
+            }
+        });
+        let lead_thread = if op.kind == OperationKind::ProjectTalk {
+            format!("pod:{}", seat.project_id)
+        } else {
+            seat.seat_id.clone()
+        };
+        Self {
+            fence,
+            project_id: seat.project_id.clone(),
+            lead_thread,
+            author_label: bounded_chat_text(&seat.display_name, CHAT_IDENTIFIER_BYTES).0,
+            target: op.target_thread.clone(),
+            entries: Vec::new(),
+            child_names: HashMap::new(),
+            early: Vec::new(),
+            early_bytes: 0,
+            loss: false,
+            writer,
+            write_task,
+            review: HashMap::new(),
+            review_store,
+            review_events,
+            cwd: cwd.into(),
+            operation_id: op.op_id.clone(),
+        }
+    }
+
+    pub(crate) fn matches_fence(&self, event: &FencedDriverEvent) -> bool {
+        event.fence.daemon_epoch == self.fence.daemon_epoch
+            && event.fence.seat_id == self.fence.seat_id
+            && event.fence.connection_id == self.fence.connection_id
+            && event.fence.conn_gen == self.fence.conn_gen
+    }
+
+    pub(crate) fn name_child(&mut self, child_id: &str, nickname: &str) {
+        if valid_id(child_id) && self.child_names.len() < MAX_ENTRIES {
+            self.child_names.insert(
+                child_id.to_owned(),
+                bounded_chat_text(nickname, CHAT_IDENTIFIER_BYTES).0,
+            );
+        }
+    }
+
+    pub(crate) fn note_loss(&mut self) {
+        if !self.loss {
+            self.loss = true;
+            for captured in &mut self.entries {
+                captured.dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn acknowledge(&mut self, turn_id: &str) {
+        for event in std::mem::take(&mut self.early) {
+            self.ingest(event, Some(turn_id));
+        }
+        self.early_bytes = 0;
+    }
+
+    fn thread_key(&self, scope: &ThreadScope, origin: EventOrigin) -> String {
+        match scope {
+            ThreadScope::Lead if origin == EventOrigin::LiveTurn => self.lead_thread.clone(),
+            ThreadScope::Lead => self.fence.seat_id.clone(),
+            ThreadScope::Child { child_id, .. } => {
+                format!("child:{}:{child_id}", self.fence.seat_id)
+            }
+        }
+    }
+
+    pub(crate) fn ingest(&mut self, envelope: FencedDriverEvent, active_turn: Option<&str>) {
+        if !self.matches_fence(&envelope)
+            || !matches!(
+                envelope.origin,
+                EventOrigin::LiveTurn | EventOrigin::AutonomousWake
+            )
+        {
+            return;
+        }
+        let turn_id = match &envelope.event {
+            DriverEvent::AssistantDelta { turn_id, .. }
+            | DriverEvent::AssistantSnapshot { turn_id, .. }
+            | DriverEvent::ToolStarted { turn_id, .. }
+            | DriverEvent::ToolCompleted { turn_id, .. }
+            | DriverEvent::DiffUpdated { turn_id, .. }
+            | DriverEvent::FileEdited { turn_id, .. }
+            | DriverEvent::PlanUpdated { turn_id, .. } => turn_id.clone(),
+            _ => return,
+        };
+        if !valid_id(&turn_id)
+            || matches!(&envelope.thread_scope, ThreadScope::Child { child_id, .. } if !valid_id(child_id))
+        {
+            self.note_loss();
+            return;
+        }
+        let target = same_thread(&self.target, &envelope.thread_scope);
+        if envelope.origin == EventOrigin::LiveTurn {
+            if target && active_turn.is_none() {
+                let bytes = acr_drivers::transport::estimate_fenced_event_bytes(&envelope);
+                if self.early.len() < MAX_EARLY_EVENTS
+                    && self.early_bytes.saturating_add(bytes) <= MAX_EARLY_BYTES
+                {
+                    self.early_bytes += bytes;
+                    self.early.push(envelope);
+                } else {
+                    self.note_loss();
+                }
+                return;
+            }
+            if (target && active_turn != Some(turn_id.as_str()))
+                || (!target && matches!(envelope.thread_scope, ThreadScope::Lead))
+            {
+                return;
+            }
+        }
+        let mut thread_key = self.thread_key(&envelope.thread_scope, envelope.origin);
+        if matches!(
+            envelope.event,
+            DriverEvent::DiffUpdated { .. } | DriverEvent::FileEdited { .. }
+        ) {
+            if (!target && active_turn != Some(turn_id.as_str()))
+                || self.review.len() >= 8 && !self.review.contains_key(&turn_id)
+            {
+                return;
+            }
+            if !target
+                && self.target == ThreadScope::Lead
+                && envelope.origin == EventOrigin::LiveTurn
+            {
+                thread_key.clone_from(&self.lead_thread);
+            }
+            self.review
+                .entry(turn_id.clone())
+                .or_default()
+                .record(&envelope.event);
+        }
+        let key = match &envelope.event {
+            DriverEvent::ToolStarted { tool_call_id, .. }
+            | DriverEvent::ToolCompleted { tool_call_id, .. } => {
+                // Native tool IDs are only used within this session, never serialized to the UI.
+                if !valid_id(tool_call_id) {
+                    self.note_loss();
+                    return;
+                }
+                EntryKey::Tool(tool_call_id.clone())
+            }
+            DriverEvent::DiffUpdated { .. } | DriverEvent::FileEdited { .. } => EntryKey::Diff,
+            DriverEvent::PlanUpdated { .. } => EntryKey::Plan,
+            _ => EntryKey::Assistant,
+        };
+        let index = match self.entries.iter().position(|captured| {
+            captured.key == key
+                && captured.entry.thread_key == thread_key
+                && captured.entry.turn_id == turn_id
+        }) {
+            Some(index) => index,
+            None if self.entries.len() < MAX_ENTRIES => {
+                let content = match key {
+                    EntryKey::Assistant => {
+                        let name = match &envelope.thread_scope {
+                            ThreadScope::Child { child_id, .. } => {
+                                self.child_names.get(child_id).unwrap_or(&self.author_label)
+                            }
+                            ThreadScope::Lead => &self.author_label,
+                        };
+                        ChatContent::Assistant {
+                            text: String::new(),
+                            author_label: name.clone(),
+                        }
+                    }
+                    EntryKey::Diff => ChatContent::Diff {
+                        summary: String::new(),
+                    },
+                    EntryKey::Plan => ChatContent::Plan {
+                        text: String::new(),
+                    },
+                    EntryKey::Tool(_) => ChatContent::ToolCall {
+                        tool_name: "Tool".into(),
+                        input: String::new(),
+                        output: None,
+                        succeeded: None,
+                    },
+                };
+                self.entries.push(CapturedEntry {
+                    key,
+                    assistant: AssistantText::default(),
+                    dirty: true,
+                    entry: ChatEntry {
+                        rewound_at: None,
+                        attachments: Vec::new(),
+                        id: Uuid::new_v4().to_string(),
+                        seq: 0,
+                        seat_id: self.fence.seat_id.clone(),
+                        project_id: self.project_id.clone(),
+                        thread_key,
+                        turn_id,
+                        created_at: envelope.emitted_at,
+                        updated_at: envelope.emitted_at,
+                        turn_status: ChatTurnStatus::Streaming,
+                        truncated: false,
+                        content,
+                    },
+                });
+                self.entries.len() - 1
+            }
+            None => {
+                self.note_loss();
+                return;
+            }
+        };
+        let captured = &mut self.entries[index];
+        captured.dirty = true;
+        captured.entry.updated_at = captured.entry.updated_at.max(envelope.emitted_at);
+        match (envelope.event, &mut captured.entry.content) {
+            (
+                DriverEvent::AssistantDelta {
+                    item_id,
+                    text_delta,
+                    ..
+                },
+                ChatContent::Assistant { .. },
+            ) => {
+                captured.assistant.apply(
+                    item_id.filter(|id| valid_id(id)),
+                    &text_delta,
+                    false,
+                    false,
+                );
+            }
+            (
+                DriverEvent::AssistantSnapshot {
+                    item_id,
+                    text,
+                    truncated,
+                    ..
+                },
+                ChatContent::Assistant { .. },
+            ) => {
+                if item_id.as_ref().is_some_and(|id| !valid_id(id)) {
+                    captured.assistant.bounded = true;
+                } else {
+                    captured.assistant.apply(item_id, &text, true, truncated);
+                }
+            }
+            (
+                DriverEvent::ToolStarted {
+                    tool_name, input, ..
+                },
+                ChatContent::ToolCall {
+                    tool_name: name,
+                    input: saved,
+                    ..
+                },
+            ) => {
+                let (tool_name, name_truncated) =
+                    bounded_chat_text(&tool_name, CHAT_IDENTIFIER_BYTES);
+                *name = tool_name;
+                let wrapper = serde_json::Map::from_iter([("input".into(), input)]);
+                let safe = redact_json_map(&wrapper);
+                let (input, trimmed) =
+                    bounded_chat_text(&safe["input"].to_string(), CHAT_TEXT_BYTES);
+                *saved = input;
+                captured.entry.truncated |= trimmed || name_truncated;
+            }
+            (
+                DriverEvent::ToolCompleted {
+                    succeeded,
+                    output_summary,
+                    ..
+                },
+                ChatContent::ToolCall {
+                    succeeded: result,
+                    output,
+                    ..
+                },
+            ) => {
+                *result = Some(succeeded);
+                if let Some(summary) = output_summary {
+                    let (summary, trimmed) = bounded_chat_text(&summary, CHAT_TEXT_BYTES);
+                    *output = Some(summary);
+                    captured.entry.truncated |= trimmed;
+                }
+            }
+            (DriverEvent::PlanUpdated { text, .. }, ChatContent::Plan { text: saved }) => {
+                let (text, truncated) = bounded_chat_text(&text, 64 * 1024);
+                *saved = text;
+                captured.entry.truncated |= truncated;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn settle_turn(
+        &mut self,
+        scope: &ThreadScope,
+        origin: EventOrigin,
+        turn_id: &str,
+        outcome: &TurnOutcome,
+    ) {
+        let thread_key = self.thread_key(scope, origin);
+        let status = match outcome {
+            TurnOutcome::Completed => ChatTurnStatus::Completed,
+            TurnOutcome::Interrupted | TurnOutcome::Cancelled => ChatTurnStatus::Interrupted,
+            TurnOutcome::Failed { .. } => ChatTurnStatus::Failed,
+        };
+        for captured in &mut self.entries {
+            if captured.entry.thread_key == thread_key && captured.entry.turn_id == turn_id {
+                settle(captured, status);
+            }
+        }
+    }
+
+    pub(crate) fn flush_live(&mut self) {
+        let Ok(slot) = self.writer.try_reserve() else {
+            return;
+        };
+        let batch = snapshot_entries(&mut self.entries, self.loss, false);
+        if !batch.is_empty() {
+            slot.send(batch);
+        }
+    }
+
+    pub(crate) async fn finish(mut self, status: ChatTurnStatus, turn_id: Option<&str>) {
+        if self.loss {
+            if let Some(turn_id) = turn_id {
+                let target_scope = self.target.clone();
+                let thread = self.thread_key(&target_scope, EventOrigin::LiveTurn);
+                if !self.entries.iter().any(|c| {
+                    c.key == EntryKey::Assistant
+                        && c.entry.turn_id == turn_id
+                        && c.entry.thread_key == thread
+                }) {
+                    self.ingest(
+                        FencedDriverEvent {
+                            fence: self.fence.clone(),
+                            thread_scope: target_scope,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::AssistantDelta {
+                                turn_id: turn_id.to_owned(),
+                                child_id: None,
+                                item_id: None,
+                                text_delta: String::new(),
+                            },
+                        },
+                        Some(turn_id),
+                    );
+                }
+            }
+        }
+        for captured in &mut self.entries {
+            if captured.entry.turn_status == ChatTurnStatus::Streaming {
+                let is_target = Some(captured.entry.turn_id.as_str()) == turn_id
+                    && captured.entry.thread_key
+                        == match &self.target {
+                            ThreadScope::Lead => self.lead_thread.clone(),
+                            ThreadScope::Child { child_id, .. } => {
+                                format!("child:{}:{child_id}", self.fence.seat_id)
+                            }
+                        };
+                settle(
+                    captured,
+                    if is_target || status == ChatTurnStatus::Interrupted {
+                        status
+                    } else {
+                        ChatTurnStatus::Indeterminate
+                    },
+                );
+            }
+        }
+        for (turn_id, pending) in std::mem::take(&mut self.review) {
+            let cwd = self.cwd.clone();
+            let Ok(changes) = tokio::task::spawn_blocking(move || pending.build(&cwd)).await else {
+                continue;
+            };
+            if changes.is_empty() {
+                self.entries
+                    .retain(|entry| entry.key != EntryKey::Diff || entry.entry.turn_id != turn_id);
+                continue;
+            }
+            let summary = changes.summary();
+            match self
+                .review_store
+                .store_turn_changes(&self.operation_id, &turn_id, &changes.into_files())
+                .await
+            {
+                Ok(()) => {
+                    for captured in self
+                        .entries
+                        .iter_mut()
+                        .filter(|entry| entry.entry.turn_id == turn_id)
+                    {
+                        if let ChatContent::Diff { summary: text } = &mut captured.entry.content {
+                            text.clone_from(&summary);
+                        }
+                    }
+                    let _ = self.review_events.send(DaemonEvent::TurnChangesUpdated {
+                        daemon_epoch: self.fence.daemon_epoch,
+                        seat_id: self.fence.seat_id.clone(),
+                        turn_id,
+                    });
+                }
+                Err(error) => {
+                    self.entries.retain(|entry| {
+                        entry.key != EntryKey::Diff || entry.entry.turn_id != turn_id
+                    });
+                    tracing::warn!(%error, "turn changes persistence failed");
+                }
+            }
+        }
+        let batch = snapshot_entries(&mut self.entries, self.loss, true);
+        if !batch.is_empty() {
+            let _ = self.writer.send(batch).await;
+        }
+        drop(self.writer);
+        let _ = self.write_task.await;
+    }
+}
+
+fn same_thread(a: &ThreadScope, b: &ThreadScope) -> bool {
+    match (a, b) {
+        (ThreadScope::Lead, ThreadScope::Lead) => true,
+        (ThreadScope::Child { child_id: a, .. }, ThreadScope::Child { child_id: b, .. }) => a == b,
+        _ => false,
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= CHAT_IDENTIFIER_BYTES && !id.chars().any(char::is_control)
+}
+
+fn settle(captured: &mut CapturedEntry, status: ChatTurnStatus) {
+    captured.entry.turn_status = status;
+    captured.entry.updated_at = Utc::now().max(captured.entry.updated_at);
+    captured.dirty = true;
+}
+
+fn snapshot_entries(entries: &mut [CapturedEntry], loss: bool, all: bool) -> Vec<ChatEntry> {
+    entries
+        .iter_mut()
+        .filter(|entry| all || entry.dirty && entry.key != EntryKey::Diff)
+        .map(|captured| {
+            captured.dirty = false;
+            let mut entry = captured.entry.clone();
+            if let ChatContent::Assistant { text, .. } = &mut entry.content {
+                let (rendered, truncated) = captured.assistant.render(
+                    loss || entry.turn_status == ChatTurnStatus::Indeterminate,
+                    entry.turn_status == ChatTurnStatus::Streaming,
+                );
+                *text = rendered;
+                entry.truncated = truncated;
+            } else {
+                entry.truncated |= loss;
+            }
+            entry
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assistant_items_reconcile_and_utf8_bounds_mark_loss() {
+        let mut assistant = AssistantText::default();
+        assistant.apply(Some("first".into()), "prefix ", false, false);
+        assistant.apply(Some("first".into()), "prefix and first result", true, false);
+        assistant.apply(Some("second".into()), "second result", true, false);
+        assert_eq!(
+            assistant.render(false, false),
+            ("prefix and first result\n\nsecond result".into(), false)
+        );
+        assert!(assistant.render(true, false).1);
+        assistant.apply(None, &"abc ? ".repeat(CHAT_TEXT_BYTES), true, false);
+        let (text, truncated) = assistant.render(false, false);
+        assert!(truncated);
+        assert!(text.len() <= CHAT_TEXT_BYTES);
+        assert!(text.starts_with("abc ? abc"));
+    }
+}

@@ -3,11 +3,14 @@
 use chrono::Utc;
 use sqlx::Row;
 
+use crate::approval_modes::SmartApproval;
 use crate::domain::{
-    AgentPreset, ApprovalMode, AutonomyMode, HarnessKind, SeatInstance, TrustProfile,
+    AgentPreset, ApprovalMode, AutonomyMode, HarnessKind, ProjectPod, SeatInstance,
+    SeatLifecycleState, SeatRole, TrustProfile,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ConnGen, ConnectionId, SeatId};
+use crate::policy::{Principal, ProjectApprovalModeSkip, RemoteApprovalPolicy};
 
 use super::{enum_str, parse_enum, SqliteStore};
 
@@ -87,7 +90,7 @@ pub(crate) async fn list_seats_tx(
     conn: &mut sqlx::SqliteConnection,
 ) -> CoreResult<Vec<SeatInstance>> {
     let rows = sqlx::query(
-        "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused
+        "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep
          FROM seat_instances ORDER BY seat_id",
     )
     .fetch_all(&mut *conn)
@@ -95,42 +98,298 @@ pub(crate) async fn list_seats_tx(
     .map_err(|e| CoreError::Storage(e.to_string()))?;
 
     let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let harness_raw: String = r.get("harness");
-        let role_raw: String = r.get("seat_role");
-        let life_raw: String = r.get("lifecycle_state");
-        let app_raw: String = r.get("approval_mode");
-        let auto_raw: String = r.get("autonomy_mode");
-        let trust_raw: String = r.get("trust_profile");
-        let keep_warm: i64 = r.get("keep_warm");
-        let user_paused: i64 = r.get("user_paused");
-        out.push(SeatInstance {
-            seat_id: r.get("seat_id"),
-            project_id: r.get("project_id"),
-            preset_id: r.get("preset_id"),
-            display_name: r.get("display_name"),
-            harness: parse_enum(&harness_raw)?,
-            canonical_model_family: r.get("canonical_model_family"),
-            model_slug: r.get("model_slug"),
-            seat_role: parse_enum(&role_raw)?,
-            lifecycle_state: parse_enum(&life_raw)?,
-            role_monogram: r.get("role_monogram"),
-            seat_object_id: r.get("seat_object_id"),
-            approval_mode: parse_enum(&app_raw)?,
-            autonomy_mode: parse_enum(&auto_raw)?,
-            trust_profile: parse_enum(&trust_raw)?,
-            keep_warm: keep_warm != 0,
-            user_paused: user_paused != 0,
-        });
+    for row in rows {
+        out.push(row_to_seat(&row)?);
     }
     Ok(out)
+}
+
+pub(super) async fn get_seat_tx(
+    conn: &mut sqlx::SqliteConnection,
+    seat_id: &str,
+) -> CoreResult<SeatInstance> {
+    let r = sqlx::query(
+            "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep
+             FROM seat_instances WHERE seat_id = ?",
+        )
+        .bind(seat_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("seat `{seat_id}`")))?;
+
+    row_to_seat(&r)
+}
+
+fn row_to_seat(r: &sqlx::sqlite::SqliteRow) -> CoreResult<SeatInstance> {
+    let harness_raw: String = r.get("harness");
+    let role_raw: String = r.get("seat_role");
+    let life_raw: String = r.get("lifecycle_state");
+    let app_raw: String = r.get("approval_mode");
+    let auto_raw: String = r.get("autonomy_mode");
+    let trust_raw: String = r.get("trust_profile");
+    let keep_warm: i64 = r.get("keep_warm");
+    let user_paused: i64 = r.get("user_paused");
+    Ok(SeatInstance {
+        smart_approval: Default::default(),
+        seat_id: r.get("seat_id"),
+        project_id: r.get("project_id"),
+        preset_id: r.get("preset_id"),
+        display_name: r.get("display_name"),
+        harness: parse_enum(&harness_raw)?,
+        canonical_model_family: r.get("canonical_model_family"),
+        model_slug: r.get("model_slug"),
+        effort: r.get("effort"),
+        seat_role: parse_enum(&role_raw)?,
+        lifecycle_state: parse_enum(&life_raw)?,
+        role_monogram: r.get("role_monogram"),
+        seat_object_id: r.get("seat_object_id"),
+        approval_mode: parse_enum(&app_raw)?,
+        autonomy_mode: parse_enum(&auto_raw)?,
+        trust_profile: parse_enum(&trust_raw)?,
+        keep_warm: keep_warm != 0,
+        user_paused: user_paused != 0,
+        user_asleep: r.get::<i64, _>("user_asleep") != 0,
+    })
+}
+
+fn seat_storage_error(e: sqlx::Error) -> CoreError {
+    CoreError::Storage(e.to_string())
+}
+
+pub(super) fn require_mode_trust(profile: TrustProfile, mode: ApprovalMode) -> CoreResult<()> {
+    if profile == TrustProfile::Untrusted && mode != ApprovalMode::Manual {
+        return Err(CoreError::rejected(
+            RejectionCode::WorkspaceUntrusted,
+            "untrusted workspace requires manual approval mode",
+        ));
+    }
+    Ok(())
+}
+
+pub struct ProjectSeatApprovalChange {
+    pub seat_id: SeatId,
+    pub previous_mode: ApprovalMode,
+    pub approval_mode: ApprovalMode,
+    pub skipped: Option<ProjectApprovalModeSkip>,
+}
+
+async fn require_remote_project_mode(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    trust: TrustProfile,
+    current: Option<ApprovalMode>,
+    requested: Option<ApprovalMode>,
+) -> CoreResult<()> {
+    let raises = match (current, requested) {
+        (current, Some(mode)) => mode.rank() > current.unwrap_or_default().rank(),
+        (Some(current), None) if trust == TrustProfile::UserTrusted => {
+            // Clearing can restore a higher creation default even though existing seats stay unchanged.
+            let defaults = super::devices::load_guild_settings_from(tx).await?;
+            let preset_modes: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT default_approval_mode FROM agent_presets WHERE deleted_at IS NULL",
+            )
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(seat_storage_error)?;
+            let mut max = defaults.default_approval_mode.rank();
+            for preset_mode in preset_modes {
+                max = max.max(parse_enum::<ApprovalMode>(&preset_mode)?.rank());
+            }
+            max > current.rank()
+        }
+        (_, None) => false,
+    };
+    if raises {
+        return Err(CoreError::rejected(
+            RejectionCode::PolicyDenied,
+            "Companion cannot raise a project approval mode",
+        ));
+    }
+    Ok(())
+}
+
+async fn set_seat_approval_mode_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    principal: &Principal,
+    seat: &SeatInstance,
+    project_trust: TrustProfile,
+    mode: ApprovalMode,
+    project_wide: bool,
+) -> CoreResult<Option<ProjectApprovalModeSkip>> {
+    if !project_wide {
+        super::devices::verify_remote_grant_and_scope_tx(
+            tx,
+            principal,
+            "companion:write",
+            Some(&seat.project_id),
+            Some(&seat.seat_id),
+        )
+        .await?;
+    }
+    if principal.is_remote() && mode == seat.approval_mode {
+        return Ok(None);
+    }
+    require_mode_trust(project_trust, mode)?;
+    if let Err(error) = require_mode_trust(seat.trust_profile, mode) {
+        return if project_wide {
+            Ok(Some(ProjectApprovalModeSkip::Untrusted))
+        } else {
+            Err(error)
+        };
+    }
+    if principal.is_remote() {
+        if mode.rank() > seat.approval_mode.rank() {
+            return if project_wide {
+                Ok(Some(ProjectApprovalModeSkip::RemoteRaise))
+            } else {
+                Err(CoreError::rejected(
+                    RejectionCode::PolicyDenied,
+                    "Companion cannot raise a seat approval mode",
+                ))
+            };
+        }
+        // Read the live policy in the mutation transaction (FE-P0-08, P1-11).
+        let settings_raw: Option<String> =
+            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'guild_settings'")
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(seat_storage_error)?;
+        let remote_policy = settings_raw
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<crate::settings::GuildSettings>(value).ok())
+            .map(|settings| settings.remote_approval_policy)
+            .unwrap_or(RemoteApprovalPolicy::LowAndMediumOnly);
+        if remote_policy != RemoteApprovalPolicy::AllowAll && mode == ApprovalMode::FullControl {
+            return Err(CoreError::rejected(
+                RejectionCode::PolicyDenied,
+                "switching a seat to full_control remotely requires RemoteApprovalPolicy::AllowAll",
+            ));
+        }
+    }
+
+    sqlx::query("UPDATE seat_instances SET approval_mode = ? WHERE seat_id = ?")
+        .bind(enum_str(&mode)?)
+        .bind(&seat.seat_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(seat_storage_error)?;
+    Ok(None)
+}
+
+pub(super) fn seat_limit_error(error: sqlx::Error) -> CoreError {
+    if error
+        .as_database_error()
+        .is_some_and(|error| error.message() == "project_active_agent_cap")
+    {
+        let cap = crate::management::MAX_ACTIVE_AGENTS_PER_PROJECT;
+        CoreError::rejected(
+            RejectionCode::PolicyDenied,
+            format!("This project already has {cap} agents."),
+        )
+    } else {
+        CoreError::Storage(error.to_string())
+    }
+}
+
+pub(super) async fn role_for_project(
+    conn: &mut sqlx::SqliteConnection,
+    project_id: &str,
+    family: &str,
+    requested: SeatRole,
+) -> CoreResult<SeatRole> {
+    if requested == SeatRole::Worker {
+        return Ok(requested);
+    }
+    let has_lead: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM seat_instances WHERE project_id = ?
+         AND canonical_model_family = ? AND seat_role = 'lead' AND lifecycle_state = 'active')",
+    )
+    .bind(project_id)
+    .bind(family)
+    .fetch_one(conn)
+    .await
+    .map_err(seat_storage_error)?;
+    Ok(if has_lead {
+        SeatRole::Worker
+    } else {
+        requested
+    })
+}
+
+pub(super) async fn promote_worker_after_departure(
+    conn: &mut sqlx::SqliteConnection,
+    departed: &SeatInstance,
+) -> CoreResult<Option<SeatInstance>> {
+    if departed.lifecycle_state != SeatLifecycleState::Active
+        || departed.seat_role != SeatRole::Lead
+    {
+        return Ok(None);
+    }
+    let promoted: Option<String> = sqlx::query_scalar(
+        "UPDATE seat_instances SET seat_role = 'lead'
+         WHERE rowid = (SELECT rowid FROM seat_instances
+             WHERE project_id = ? AND canonical_model_family = ?
+               AND lifecycle_state = 'active' AND seat_role = 'worker'
+             ORDER BY rowid LIMIT 1)
+         RETURNING seat_id",
+    )
+    .bind(&departed.project_id)
+    .bind(&departed.canonical_model_family)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(seat_storage_error)?;
+    match promoted {
+        Some(id) => Ok(Some(get_seat_tx(conn, &id).await?)),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn insert_seat_tx(
+    conn: &mut sqlx::SqliteConnection,
+    seat: &mut SeatInstance,
+) -> CoreResult<()> {
+    if seat.lifecycle_state == SeatLifecycleState::Active {
+        seat.seat_role = role_for_project(
+            conn,
+            &seat.project_id,
+            &seat.canonical_model_family,
+            seat.seat_role,
+        )
+        .await?;
+    }
+    sqlx::query(
+            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&seat.seat_id)
+        .bind(&seat.project_id)
+        .bind(&seat.preset_id)
+        .bind(&seat.display_name)
+        .bind(enum_str(&seat.harness)?)
+        .bind(&seat.canonical_model_family)
+        .bind(&seat.model_slug)
+        .bind(&seat.effort)
+        .bind(enum_str(&seat.seat_role)?)
+        .bind(enum_str(&seat.lifecycle_state)?)
+        .bind(&seat.role_monogram)
+        .bind(&seat.seat_object_id)
+        .bind(enum_str(&seat.approval_mode)?)
+        .bind(enum_str(&seat.autonomy_mode)?)
+        .bind(enum_str(&seat.trust_profile)?)
+        .bind(i64::from(seat.keep_warm))
+        .bind(i64::from(seat.user_paused))
+        .bind(i64::from(seat.user_asleep))
+        .execute(conn)
+        .await
+        .map_err(seat_limit_error)?;
+    Ok(())
 }
 
 impl SqliteStore {
     pub async fn list_presets(&self) -> CoreResult<Vec<AgentPreset>> {
         let rows = sqlx::query(
             "SELECT id, name, harness, canonical_model_family, model_slug, default_approval_mode, default_autonomy_mode, character_skin_id, system_prompt_override
-             FROM agent_presets ORDER BY id",
+             FROM agent_presets WHERE deleted_at IS NULL ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await
@@ -166,42 +425,8 @@ impl SqliteStore {
     }
 
     pub async fn get_seat(&self, seat_id: &str) -> CoreResult<SeatInstance> {
-        let r = sqlx::query(
-            "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused
-             FROM seat_instances WHERE seat_id = ?",
-        )
-        .bind(seat_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?
-        .ok_or_else(|| CoreError::NotFound(format!("seat `{seat_id}`")))?;
-
-        let harness_raw: String = r.get("harness");
-        let role_raw: String = r.get("seat_role");
-        let life_raw: String = r.get("lifecycle_state");
-        let app_raw: String = r.get("approval_mode");
-        let auto_raw: String = r.get("autonomy_mode");
-        let trust_raw: String = r.get("trust_profile");
-        let keep_warm: i64 = r.get("keep_warm");
-        let user_paused: i64 = r.get("user_paused");
-        Ok(SeatInstance {
-            seat_id: r.get("seat_id"),
-            project_id: r.get("project_id"),
-            preset_id: r.get("preset_id"),
-            display_name: r.get("display_name"),
-            harness: parse_enum(&harness_raw)?,
-            canonical_model_family: r.get("canonical_model_family"),
-            model_slug: r.get("model_slug"),
-            seat_role: parse_enum(&role_raw)?,
-            lifecycle_state: parse_enum(&life_raw)?,
-            role_monogram: r.get("role_monogram"),
-            seat_object_id: r.get("seat_object_id"),
-            approval_mode: parse_enum(&app_raw)?,
-            autonomy_mode: parse_enum(&auto_raw)?,
-            trust_profile: parse_enum(&trust_raw)?,
-            keep_warm: keep_warm != 0,
-            user_paused: user_paused != 0,
-        })
+        let mut conn = self.pool.acquire().await.map_err(seat_storage_error)?;
+        get_seat_tx(&mut conn, seat_id).await
     }
 
     /// Distinguishes an active worktree from an inactive/quarantined worktree or no binding (P0-09).
@@ -241,40 +466,17 @@ impl SqliteStore {
     }
 
     pub async fn create_seat(&self, seat: &SeatInstance) -> CoreResult<()> {
-        sqlx::query(
-            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&seat.seat_id)
-        .bind(&seat.project_id)
-        .bind(&seat.preset_id)
-        .bind(&seat.display_name)
-        .bind(enum_str(&seat.harness)?)
-        .bind(&seat.canonical_model_family)
-        .bind(&seat.model_slug)
-        .bind(enum_str(&seat.seat_role)?)
-        .bind(enum_str(&seat.lifecycle_state)?)
-        .bind(&seat.role_monogram)
-        .bind(&seat.seat_object_id)
-        .bind(enum_str(&seat.approval_mode)?)
-        .bind(enum_str(&seat.autonomy_mode)?)
-        .bind(enum_str(&seat.trust_profile)?)
-        .bind(i64::from(seat.keep_warm))
-        .bind(i64::from(seat.user_paused))
-        .execute(&self.pool)
-        .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("worker seats require")
-                || msg.contains("maximum 3 active seats")
-                || msg.contains("idx_unique_active_lead_per_family_project")
-            {
-                CoreError::rejected(RejectionCode::PolicyDenied, msg)
-            } else {
-                CoreError::Storage(msg)
-            }
-        })?;
-        Ok(())
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(seat_storage_error)?;
+        require_mode_trust(seat.trust_profile, seat.approval_mode)?;
+        let trust = super::management::project_trust_profile(&mut tx, &seat.project_id).await?;
+        require_mode_trust(trust, seat.approval_mode)?;
+        let mut seat = seat.clone();
+        insert_seat_tx(&mut tx, &mut seat).await?;
+        tx.commit().await.map_err(seat_storage_error)
     }
 
     pub async fn retire_seat(&self, seat_id: &SeatId) -> CoreResult<()> {
@@ -288,6 +490,7 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let seat = get_seat_tx(&mut tx, seat_id).await?;
         let res =
             sqlx::query("UPDATE seat_instances SET lifecycle_state = 'retired' WHERE seat_id = ?")
                 .bind(seat_id)
@@ -297,6 +500,7 @@ impl SqliteStore {
         if res.rows_affected() == 0 {
             return Err(CoreError::NotFound(format!("seat `{seat_id}`")));
         }
+        promote_worker_after_departure(&mut tx, &seat).await?;
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -310,6 +514,7 @@ impl SqliteStore {
     ) -> CoreResult<()> {
         self.set_seat_approval_mode_authorized(&crate::policy::Principal::Desktop, seat_id, mode)
             .await
+            .map(|_| ())
     }
 
     /// Transactionally verifies remote grant/scope + live `RemoteApprovalPolicy` no-escalation
@@ -319,89 +524,119 @@ impl SqliteStore {
         principal: &crate::policy::Principal,
         seat_id: &SeatId,
         mode: ApprovalMode,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<ApprovalMode> {
+        if !matches!(
+            principal,
+            Principal::Desktop | Principal::RemoteDevice { .. }
+        ) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "seat approval mode requires desktop or Companion authority",
+            ));
+        }
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        let seat_row =
-            sqlx::query("SELECT project_id, approval_mode FROM seat_instances WHERE seat_id = ?")
-                .bind(seat_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?
-                .ok_or_else(|| CoreError::NotFound(format!("seat `{seat_id}`")))?;
+        let seat = get_seat_tx(&mut tx, seat_id).await?;
+        if seat.lifecycle_state != SeatLifecycleState::Active {
+            return Err(CoreError::NotFound(format!("seat `{seat_id}`")));
+        }
+        let project_trust =
+            super::management::project_trust_profile(&mut tx, &seat.project_id).await?;
+        set_seat_approval_mode_tx(&mut tx, principal, &seat, project_trust, mode, false).await?;
+        tx.commit().await.map_err(seat_storage_error)?;
+        Ok(seat.approval_mode)
+    }
 
-        let project_id: String = seat_row
-            .try_get("project_id")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let current_mode_raw: String = seat_row
-            .try_get("approval_mode")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let current_mode: ApprovalMode = parse_enum(&current_mode_raw)?;
-
-        super::devices::verify_remote_grant_and_scope_tx(
+    pub async fn set_project_approval_mode(
+        &self,
+        principal: &Principal,
+        project_id: &str,
+        mode: Option<ApprovalMode>,
+        smart: impl Fn(&SeatInstance) -> SmartApproval,
+    ) -> CoreResult<(ProjectPod, Vec<ProjectSeatApprovalChange>)> {
+        if !matches!(
+            principal,
+            Principal::Desktop | Principal::RemoteDevice { .. }
+        ) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "project approval mode requires desktop or Companion authority",
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(seat_storage_error)?;
+        let scopes = super::devices::verified_remote_scopes_tx(
             &mut tx,
             principal,
             "companion:write",
-            Some(&project_id),
-            Some(seat_id),
+            None,
+            None,
         )
         .await?;
-
+        if scopes
+            .iter()
+            .any(|scope| scope.starts_with("project:") || scope.starts_with("seat:"))
+        {
+            super::devices::verify_project_admin_scopes(&scopes, project_id)?;
+        }
+        let mut project = super::world::get_project_tx(&mut tx, project_id).await?;
+        let trust = super::management::trust_from_review_hash(project.repo_trust_hash.as_deref());
+        if let Some(mode) = mode {
+            require_mode_trust(trust, mode)?;
+        }
         if principal.is_remote() {
-            // Read live persisted RemoteApprovalPolicy INSIDE the mutation transaction (FE-P0-08, P1-11).
-            let settings_raw: Option<String> =
-                sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'guild_settings'")
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let remote_policy = settings_raw
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<crate::settings::GuildSettings>(s).ok())
-                .map(|g| g.remote_approval_policy)
-                .unwrap_or(crate::policy::RemoteApprovalPolicy::LowAndMediumOnly);
-
-            let rank = |m: ApprovalMode| -> u8 {
-                match m {
-                    ApprovalMode::Manual => 0,
-                    ApprovalMode::AutoWorkspace => 1,
-                    ApprovalMode::FullControl => 2,
-                }
-            };
-            let is_escalation = rank(mode) > rank(current_mode);
-            match remote_policy {
-                crate::policy::RemoteApprovalPolicy::ReadAndStopOnly if is_escalation => {
-                    return Err(CoreError::rejected(
-                        RejectionCode::PolicyDenied,
-                        "remote approval policy `read_and_stop_only` prohibits escalating seat approval mode",
-                    ));
-                }
-                crate::policy::RemoteApprovalPolicy::LowAndMediumOnly
-                    if mode == ApprovalMode::FullControl =>
-                {
-                    return Err(CoreError::rejected(
-                        RejectionCode::PolicyDenied,
-                        "switching a seat to full_control remotely requires RemoteApprovalPolicy::AllowAll",
-                    ));
-                }
-                _ => {}
-            }
+            require_remote_project_mode(&mut tx, trust, project.default_approval_mode, mode)
+                .await?;
         }
 
-        sqlx::query("UPDATE seat_instances SET approval_mode = ? WHERE seat_id = ?")
-            .bind(enum_str(&mode)?)
-            .bind(seat_id)
+        sqlx::query("UPDATE projects SET default_approval_mode = ?, policy_revision = policy_revision + 1 WHERE id = ?")
+            .bind(mode.as_ref().map(enum_str).transpose()?)
+            .bind(project_id)
             .execute(&mut *tx)
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        tx.commit()
+            .map_err(seat_storage_error)?;
+        let mut seats = Vec::new();
+        if let Some(mode) = mode {
+            let rows = sqlx::query(
+                "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep
+                 FROM seat_instances WHERE project_id = ? AND lifecycle_state = 'active' ORDER BY seat_id",
+            )
+            .bind(project_id)
+            .fetch_all(&mut *tx)
             .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
+            .map_err(seat_storage_error)?;
+            for row in rows {
+                let seat = row_to_seat(&row)?;
+                let mode = if mode == ApprovalMode::Smart {
+                    smart(&seat).resolve_mode(mode)
+                } else {
+                    mode
+                };
+                let skipped =
+                    set_seat_approval_mode_tx(&mut tx, principal, &seat, trust, mode, true).await?;
+                seats.push(ProjectSeatApprovalChange {
+                    seat_id: seat.seat_id,
+                    previous_mode: seat.approval_mode,
+                    approval_mode: if skipped.is_some() {
+                        seat.approval_mode
+                    } else {
+                        mode
+                    },
+                    skipped,
+                });
+            }
+        }
+        project.default_approval_mode = mode;
+        project.policy_revision += 1;
+        tx.commit().await.map_err(seat_storage_error)?;
+        Ok((project, seats))
     }
 
     pub async fn set_seat_autonomy_mode(
@@ -411,19 +646,6 @@ impl SqliteStore {
     ) -> CoreResult<()> {
         let res = sqlx::query("UPDATE seat_instances SET autonomy_mode = ? WHERE seat_id = ?")
             .bind(enum_str(&mode)?)
-            .bind(seat_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if res.rows_affected() == 0 {
-            return Err(CoreError::NotFound(format!("seat `{seat_id}`")));
-        }
-        Ok(())
-    }
-
-    pub async fn set_seat_paused(&self, seat_id: &SeatId, paused: bool) -> CoreResult<()> {
-        let res = sqlx::query("UPDATE seat_instances SET user_paused = ? WHERE seat_id = ?")
-            .bind(i64::from(paused))
             .bind(seat_id)
             .execute(&self.pool)
             .await
@@ -498,7 +720,7 @@ impl SqliteStore {
 
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
@@ -531,6 +753,27 @@ impl SqliteStore {
             return Err(CoreError::rejected(
                 RejectionCode::StaleConnGen,
                 "worktree lease acquisition requires a live open harness session for this seat and epoch",
+            ));
+        }
+
+        let own_unverified_lease: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM worktree_bindings
+                WHERE seat_id = ? AND lease_holder_connection_id IS NOT NULL
+                  AND process_tree_verified_dead = 0
+                  AND (lease_holder_connection_id != ? OR COALESCE(process_tree_id, '') != ?)
+            )",
+        )
+        .bind(seat_id)
+        .bind(connection_id)
+        .bind(tree_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if own_unverified_lease {
+            return Err(CoreError::rejected(
+                RejectionCode::OwnWriterLeaseHeld,
+                "This agent's last process may still be running in this folder. Nothing was sent.",
             ));
         }
 
@@ -577,10 +820,13 @@ impl SqliteStore {
         .await
         .map_err(|e| {
             let msg = e.to_string();
-            if msg.contains("worktree_bindings.worktree_path") || msg.contains("writer lease") {
-                CoreError::rejected(RejectionCode::WriterLeaseHeld, msg)
-            } else {
-                CoreError::Storage(msg)
+            match e.as_database_error() {
+                Some(db) if db.is_unique_violation()
+                    && db.message() == "UNIQUE constraint failed: worktree_bindings.worktree_path" =>
+                {
+                    CoreError::rejected(RejectionCode::WriterLeaseHeld, msg)
+                }
+                _ => CoreError::Storage(msg),
             }
         })?;
 
@@ -769,14 +1015,14 @@ impl SqliteStore {
         .await
     }
 
-    /// Loads the most recent durable `(harness_session_id, canonical_cwd, trust_settings_hash)`
+    /// Loads the most recent durable `(harness_session_id, canonical_cwd, trust_profile)`
     /// for a seat so verified resume bindings survive daemon restarts (P0-01).
     pub async fn load_latest_resume_tuple(
         &self,
         seat_id: &SeatId,
-    ) -> CoreResult<Option<(String, String, Option<String>)>> {
+    ) -> CoreResult<Option<(String, String, TrustProfile)>> {
         let row = sqlx::query(
-            "SELECT harness_session_id, canonical_cwd, trust_settings_hash
+            "SELECT harness_session_id, canonical_cwd, trust_profile
              FROM harness_sessions
              WHERE seat_id = ? AND harness_session_id IS NOT NULL AND length(trim(harness_session_id)) > 0
              ORDER BY created_at_ms DESC, conn_gen DESC
@@ -795,10 +1041,10 @@ impl SqliteStore {
         let cwd: String = r
             .try_get("canonical_cwd")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let hash: Option<String> = r
-            .try_get("trust_settings_hash")
+        let profile: String = r
+            .try_get("trust_profile")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(Some((sid, cwd, hash)))
+        Ok(Some((sid, cwd, parse_enum(&profile)?)))
     }
 
     pub async fn close_harness_session(&self, connection_id: &ConnectionId) -> CoreResult<()> {
@@ -814,7 +1060,7 @@ impl SqliteStore {
 
     /// Strict call-time live fence verification for an authenticated `SeatMcp` connection (P0-08).
     /// Requires a live, open `harness_sessions` row matching `(connection_id, seat_id, daemon_epoch, conn_gen)`
-    /// AND an active seat — fails closed if the session row is missing or closed!
+    /// AND an active seat - fails closed if the session row is missing or closed!
     pub async fn verify_seat_mcp_fence(
         &self,
         seat_id: &SeatId,

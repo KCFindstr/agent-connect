@@ -14,10 +14,13 @@ import { Suspense, lazy, useEffect, useMemo, useRef } from "react";
 import { ModalLayer } from "./app/ModalLayer";
 import type { CampusCanvasHandle } from "./campus/CampusCanvas";
 import { CompanionUnlockGate } from "./features/companion";
+import { useDesktopNotices } from "./features/notices";
 import type { CanvasActions } from "./features/palette";
 import { useCommandPaletteHotkey } from "./features/palette";
+import { useInterfaceScale } from "./features/settings/useInterfaceScale";
 import { isDesktopViewport, useViewport } from "./hooks";
 import { DesignSystemPreview } from "./preview/DesignSystemPreview";
+import { usePersonaSync } from "./persona";
 import { useGuildStore, useUiStore } from "./stores";
 import { GuildToastStack, RewardBurstOverlay } from "./ui";
 
@@ -51,6 +54,9 @@ function GuildApp(): ReactElement {
   const lockPreview = useUiStore((state) => state.companionLockPreview);
   const { canvasRef, canvas } = useCanvasActions();
   useCommandPaletteHotkey();
+  usePersonaSync();
+  useDesktopNotices();
+  useInterfaceScale();
 
   useEffect(() => {
     void hydrate();

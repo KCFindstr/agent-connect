@@ -124,7 +124,7 @@ function coreWhiteboard(locale: Locale): WhiteboardSnapshot {
     projectId: POD_CORE,
     hasPhysicalWhiteboard: true,
     guildPosts: [
-      post(POD_CORE, 1, "guild", null, t("demo.wb.author.guildMaster"), t("demo.wb.core.post1"), 3 * HOUR_MS),
+      { ...post(POD_CORE, 1, "guild", null, t("demo.wb.author.guildMaster"), t("demo.wb.core.post1"), 3 * HOUR_MS, [SEAT_GPT]), undelivered: [SEAT_GPT] },
       post(POD_CORE, 2, "guild", SEAT_CLAUDE, "Claude", t("demo.wb.core.post2"), 40 * MINUTE_MS, [SEAT_GPT]),
       post(POD_CORE, 3, "guild", SEAT_GEMINI, "Gemini", t("demo.wb.core.post3"), 12 * MINUTE_MS),
     ],

@@ -11,6 +11,7 @@ use acr_core::activity::ActivityEntry;
 use acr_core::commands::{CommandCatalog, CommandInvokeRequest, CommandInvokeResponse};
 use acr_core::domain::{CollaborationMode, ProjectPod, UpdateProjectRequest};
 use acr_core::error::{CoreError, CoreRejection, CoreResult, RejectionCode};
+use acr_core::history::*;
 use acr_core::ids::{DeviceId, ProjectId, SeatId};
 use acr_core::ledgers::{RewardEvent, SnackType};
 use acr_core::policy::{
@@ -20,7 +21,7 @@ use acr_core::policy::{
 use acr_core::runtime::ThreadScope;
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
 use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot, CompanionProjectSummary};
-use acr_core::whiteboard::{WhiteboardPost, WhiteboardTask};
+use acr_core::whiteboard::{WhiteboardPostResult, WhiteboardTask};
 use async_trait::async_trait;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -36,6 +37,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+
+use acr_core::project_actions::{
+    ActionRun, ProjectAction, ProjectActionRunsQuery, RunProjectAction,
+};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, Mutex};
@@ -281,14 +287,13 @@ pub struct CompanionUpdateProjectBody {
     pub shape_glyph: Option<String>,
     #[serde(default)]
     pub collaboration_mode: Option<CollaborationMode>,
+    /// Deprecated compatibility field. Accepted and ignored.
     #[serde(default)]
     pub allow_multiple_seats_per_family: Option<bool>,
+    #[serde(default)]
+    pub agent_wakes: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
-    pub max_turns_per_hour: Option<Option<u32>>,
-    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
-    pub max_tokens_per_hour: Option<Option<i64>>,
-    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
-    pub max_spend_usd_per_day: Option<Option<f64>>,
+    pub agent_turns_per_minute: Option<Option<u32>>,
     #[serde(default)]
     pub expected_daemon_epoch: Option<acr_core::ids::DaemonEpoch>,
 }
@@ -313,9 +318,8 @@ impl CompanionUpdateProjectBody {
             shape_glyph: self.shape_glyph,
             collaboration_mode: self.collaboration_mode,
             allow_multiple_seats_per_family: self.allow_multiple_seats_per_family,
-            max_turns_per_hour: self.max_turns_per_hour,
-            max_tokens_per_hour: self.max_tokens_per_hour,
-            max_spend_usd_per_day: self.max_spend_usd_per_day,
+            agent_wakes: self.agent_wakes,
+            agent_turns_per_minute: self.agent_turns_per_minute,
             expected_daemon_epoch: self.expected_daemon_epoch,
         }
     }
@@ -461,10 +465,52 @@ async fn event_permitted_for_scope_live(
     proj_allow: Option<&[String]>,
     seat_allow: Option<&[String]>,
 ) -> bool {
+    if matches!(
+        event,
+        DaemonEvent::HarnessHealthUpdated { .. } | DaemonEvent::HarnessLaunchRejected { .. }
+    ) {
+        return false;
+    }
+    if let DaemonEvent::ChatUpsert { entries, .. } = event {
+        let Some(first) = entries.first() else {
+            return false;
+        };
+        return entries
+            .iter()
+            .all(|entry| entry.seat_id == first.seat_id && entry.project_id == first.project_id)
+            && proj_allow.is_none_or(|allowed| allowed.contains(&first.project_id))
+            && seat_allow.is_none_or(|allowed| allowed.contains(&first.seat_id))
+            && store
+                .get_seat(&first.seat_id)
+                .await
+                .is_ok_and(|seat| seat.project_id == first.project_id);
+    }
+    let chain_project = match event {
+        DaemonEvent::CausalChainUpdated { chain, .. } => Some(&chain.project_id),
+        DaemonEvent::CausalChainLong { project_id, .. } => Some(project_id),
+        _ => None,
+    };
+    if let Some(project_id) = chain_project {
+        return seat_allow.is_none()
+            && proj_allow.is_none_or(|allowed| allowed.contains(project_id));
+    }
     if proj_allow.is_none() && seat_allow.is_none() {
         return true;
     }
     match event {
+        DaemonEvent::CausalChainUpdated { .. } | DaemonEvent::CausalChainLong { .. } => false,
+        DaemonEvent::SeatNotice {
+            seat_id,
+            project_id,
+            ..
+        } => {
+            seat_allow.is_none_or(|allowed| allowed.contains(seat_id))
+                && proj_allow.is_none_or(|allowed| allowed.contains(project_id))
+                && store
+                    .get_seat(seat_id)
+                    .await
+                    .is_ok_and(|seat| seat.project_id == *project_id)
+        }
         DaemonEvent::ActivityLogged { entry, .. } => {
             // Strict null-scope exclusion: any scoped remote Companion token (project: and/or seat:)
             // must ONLY receive activity rows attributed to BOTH a non-null project and non-null seat.
@@ -483,12 +529,30 @@ async fn event_permitted_for_scope_live(
             }
             true
         }
-        DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
+        DaemonEvent::AgentMessageSent {
+            from_seat_id,
+            to_seat_id,
+            ..
+        } => {
+            let mut visible = true;
+            for seat_id in from_seat_id.iter().chain(std::iter::once(to_seat_id)) {
+                visible &= seat_allow.is_none_or(|allowed| allowed.iter().any(|s| s == seat_id))
+                    && match (proj_allow, store.get_seat(seat_id).await) {
+                        (None, _) => true,
+                        (Some(allowed), Ok(seat)) => allowed.iter().any(|p| p == &seat.project_id),
+                        (Some(_), Err(_)) => false,
+                    };
+            }
+            visible
+        }
+        DaemonEvent::PromptQueueUpdated { seat_id, .. }
+        | DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
         | DaemonEvent::SeatSpeechBubble { seat_id, .. }
         | DaemonEvent::SeatEmote { seat_id, .. }
         | DaemonEvent::SeatMoveRequested { seat_id, .. }
         | DaemonEvent::ApprovalRequested { seat_id, .. }
-        | DaemonEvent::ApprovalResolved { seat_id, .. } => {
+        | DaemonEvent::ApprovalResolved { seat_id, .. }
+        | DaemonEvent::TurnPolicyInterrupted { seat_id, .. } => {
             if let Some(allowed) = seat_allow {
                 if !allowed.iter().any(|s| s == seat_id) {
                     return false;
@@ -503,7 +567,11 @@ async fn event_permitted_for_scope_live(
                 true
             }
         }
-        DaemonEvent::WhiteboardUpdated { project_id } => {
+        DaemonEvent::ProjectActionRunUpdated { run, .. } => {
+            proj_allow.is_none_or(|allowed| allowed.contains(&run.project_id))
+        }
+        DaemonEvent::ProjectActionsUpdated { project_id, .. }
+        | DaemonEvent::WhiteboardUpdated { project_id } => {
             if let Some(allowed) = proj_allow {
                 if !allowed.iter().any(|p| p == project_id) {
                     return false;
@@ -521,9 +589,24 @@ async fn event_permitted_for_scope_live(
                 true
             }
         }
-        DaemonEvent::CampusUpdated { .. }
+        DaemonEvent::ChatUpsert { .. }
+        | DaemonEvent::CampusUpdated { .. }
         | DaemonEvent::LedgerUpdated { .. }
         | DaemonEvent::DaemonDraining => true,
+        DaemonEvent::CommandCatalogUpdated { seat_id, .. } => {
+            seat_allow.is_none_or(|allowed| allowed.contains(seat_id))
+                && match proj_allow {
+                    None => true,
+                    Some(allowed) => store
+                        .get_seat(seat_id)
+                        .await
+                        .is_ok_and(|seat| allowed.contains(&seat.project_id)),
+                }
+        }
+        DaemonEvent::TurnChangesUpdated { .. }
+        | DaemonEvent::SeatRewound { .. }
+        | DaemonEvent::HarnessHealthUpdated { .. }
+        | DaemonEvent::HarnessLaunchRejected { .. } => false,
     }
 }
 
@@ -1554,7 +1637,68 @@ pub fn build_companion_router(
         .route("/api/v1/auth/enroll", post(enroll_device_handler))
         .route("/api/v1/snapshot", get(snapshot_handler))
         .route("/api/v1/activity", get(get_activity_handler))
+        .route("/api/v1/activity/page", get(get_activity_page_handler))
+        .route("/api/v1/causal-chains", get(list_causal_chains_handler))
+        .route(
+            "/api/v1/projects/{project_id}/actions",
+            get(list_project_actions_handler),
+        )
+        .route(
+            "/api/v1/project-actions/run",
+            post(run_project_action_handler),
+        )
+        .route(
+            "/api/v1/project-actions/runs",
+            get(list_project_action_runs_handler),
+        )
+        .route(
+            "/api/v1/project-action-runs/{run_id}/stop",
+            post(stop_project_action_run_handler),
+        )
+        .route(
+            "/api/v1/causal-chains/{root_id}/stop",
+            post(stop_causal_chain_handler),
+        )
+        .route(
+            "/api/v1/causal-chains/stop-all",
+            post(stop_all_causal_chains_handler),
+        )
+        .route("/api/v1/chat/history", get(get_chat_history_handler))
+        .route("/api/v1/history/search", get(search_history_handler))
+        .route("/api/v1/attachments", post(add_attachment_handler))
+        .route(
+            "/api/v1/attachments/{attachmentId}",
+            get(read_attachment_handler),
+        )
+        .route(
+            "/api/v1/attachments/{attachmentId}/remove",
+            post(remove_attachment_handler),
+        )
+        .route(
+            "/api/v1/chat/history/around",
+            get(chat_history_around_handler),
+        )
         .route("/api/v1/operations", post(admit_operation_handler))
+        .route(
+            "/api/v1/seats/{seat_id}/model",
+            post(set_seat_model_handler),
+        )
+        .route(
+            "/api/v1/seats/{seat_id}/prompt-queue",
+            get(list_prompt_queue_handler),
+        )
+        .route(
+            "/api/v1/prompt-queue/update",
+            post(update_prompt_queue_handler),
+        )
+        .route(
+            "/api/v1/prompt-queue/{operation_id}/cancel",
+            post(cancel_prompt_queue_handler),
+        )
+        .route(
+            "/api/v1/prompt-queue/{operation_id}/steer",
+            post(steer_prompt_queue_handler),
+        )
         .route(
             "/api/v1/seats/{seat_id}/commands",
             get(list_commands_handler),
@@ -1584,6 +1728,10 @@ pub fn build_companion_router(
             post(update_project_handler),
         )
         .route(
+            "/api/v1/projects/{project_id}/approval-mode",
+            post(set_project_approval_mode_handler),
+        )
+        .route(
             "/api/v1/projects/{project_id}/whiteboard",
             get(get_whiteboard_handler),
         )
@@ -1597,7 +1745,10 @@ pub fn build_companion_router(
         )
         .route("/api/v1/rewards", post(award_reward_handler))
         .route("/api/v1/ledgers", get(get_ledgers_handler))
+        .route("/api/v1/usage/query", get(get_usage_query_handler))
+        .route("/api/v1/quota/history", get(get_quota_history_handler))
         .route("/api/v1/settings", get(get_settings_handler))
+        .route("/api/v1/harnesses", get(get_harness_health_handler))
         .route("/api/v1/devices", get(list_devices_handler))
         .route("/api/v1/ws", get(ws_readonly_handler))
         // Reserve `/api` and unmatched `/api/*` paths to return JSON 404 rather than falling
@@ -1824,6 +1975,14 @@ pub fn build_dev_http_router_with_token(
         .route("/api/v1/dev/ws-ticket", post(dev_issue_ws_ticket_handler))
         .route("/api/v1/snapshot", get(dev_snapshot_handler))
         .route("/api/v1/activity", get(dev_get_activity_handler))
+        .route("/api/v1/activity/page", get(dev_get_activity_page_handler))
+        .route("/api/v1/history/{command}", post(dev_history_handler))
+        .route("/api/v1/chat/history", get(dev_get_chat_history_handler))
+        .route("/api/v1/history/search", get(dev_search_history_handler))
+        .route(
+            "/api/v1/chat/history/around",
+            get(dev_chat_history_around_handler),
+        )
         .route("/api/v1/operations", post(dev_admit_operation_handler))
         .route(
             "/api/v1/approvals/{approval_id}/decide",
@@ -1846,6 +2005,7 @@ pub fn build_dev_http_router_with_token(
         .route("/api/v1/rewards", post(dev_award_reward_handler))
         .route("/api/v1/ledgers", get(dev_get_ledgers_handler))
         .route("/api/v1/settings", get(dev_get_settings_handler))
+        .route("/api/v1/harnesses", get(dev_get_harness_health_handler))
         .route("/api/v1/ws", get(dev_ws_handler));
 
     let pack_mounts = if let Some(ref assets_dir) = static_assets {
@@ -1974,9 +2134,14 @@ fn map_error_response(err: CoreError) -> (StatusCode, Json<CoreRejection>) {
         | RejectionCode::PolicyDenied
         | RejectionCode::UnavailableOnRemote
         | RejectionCode::CrossProjectDenied
-        | RejectionCode::UntrustedWorkspace => StatusCode::FORBIDDEN,
+        | RejectionCode::UntrustedWorkspace
+        | RejectionCode::WorkspaceUntrusted
+        | RejectionCode::CodexProjectConfigActive => StatusCode::FORBIDDEN,
         RejectionCode::NotFound => StatusCode::NOT_FOUND,
-        RejectionCode::InvalidInput => StatusCode::BAD_REQUEST,
+        RejectionCode::InvalidInput
+        | RejectionCode::AttachmentUnreadable
+        | RejectionCode::TooManyAttachments => StatusCode::BAD_REQUEST,
+        RejectionCode::AttachmentTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         RejectionCode::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::CONFLICT,
     };
@@ -2062,6 +2227,523 @@ struct ActivityQuery {
     limit: Option<u32>,
     offset: Option<u32>,
     project_id: Option<String>,
+}
+
+type HistoryHttpError = (StatusCode, Json<CoreRejection>);
+type ActivityPageResponse = Result<(HeaderMap, Json<HistoryPage<ActivityEntry>>), HistoryHttpError>;
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivityPageHttpQuery {
+    limit: Option<u32>,
+    cursor: Option<String>,
+    project_id: Option<String>,
+    seat_id: Option<String>,
+    kinds: Option<String>,
+    text: Option<String>,
+}
+
+fn activity_page_query(
+    query: Result<Query<ActivityPageHttpQuery>, QueryRejection>,
+) -> CoreResult<ActivityPageQuery> {
+    let Query(query) = query.map_err(|_| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid activity page query parameters",
+        )
+    })?;
+    let kinds = query
+        .kinds
+        .as_deref()
+        .map(|kinds| {
+            if kinds.is_empty() {
+                return Ok(Vec::new());
+            }
+            if kinds.len() > 1024 {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "too many activity kinds",
+                ));
+            }
+            kinds
+                .split(',')
+                .map(|kind| {
+                    serde_json::from_value(Value::String(kind.to_owned())).map_err(|_| {
+                        CoreError::rejected(RejectionCode::InvalidInput, "unknown activity kind")
+                    })
+                })
+                .collect()
+        })
+        .transpose()?;
+    Ok(ActivityPageQuery {
+        project_id: query.project_id,
+        seat_id: query.seat_id,
+        kinds,
+        text: query.text,
+        limit: query.limit,
+        cursor: query.cursor,
+    })
+}
+
+fn history_headers(daemon_epoch: acr_core::ids::DaemonEpoch) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(epoch) = HeaderValue::from_str(&daemon_epoch.to_string()) {
+        headers.insert("x-acr-daemon-epoch", epoch);
+    }
+    headers
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UsageHttpQuery {
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+    bucket: UsageBucket,
+    utc_offset_minutes: i32,
+    group_by: Option<String>,
+    project_id: Option<String>,
+    seat_id: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+async fn get_usage_query_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<UsageHttpQuery>, QueryRejection>,
+) -> Result<(HeaderMap, Json<HistoryPage<UsageRow>>), HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let Query(query) = query.map_err(|_| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid usage query parameters",
+        ))
+    })?;
+    let group_by = match query.group_by.as_deref() {
+        Some(group) if group.len() > 128 => {
+            return Err(map_error_response(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "invalid usage group dimensions",
+            )))
+        }
+        Some(group) if !group.is_empty() => group
+            .split(',')
+            .map(|key| serde_json::from_value(Value::String(key.into())))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                map_error_response(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "invalid usage group dimensions",
+                ))
+            })?,
+        _ => Vec::new(),
+    };
+    let query = UsageQuery {
+        from: query.from,
+        to: query.to,
+        bucket: query.bucket,
+        utc_offset_minutes: query.utc_offset_minutes,
+        group_by,
+        project_id: query.project_id,
+        seat_id: query.seat_id,
+        limit: query.limit,
+        cursor: query.cursor,
+    };
+    let page = state
+        .daemon
+        .query_usage(&principal, &query)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(page)))
+}
+
+async fn list_project_actions_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<(HeaderMap, Json<Vec<ProjectAction>>), HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    let actions = state
+        .daemon
+        .list_project_actions(&principal, &project_id)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(actions)))
+}
+
+async fn list_project_action_runs_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<ProjectActionRunsQuery>, QueryRejection>,
+) -> Result<(HeaderMap, Json<HistoryPage<ActionRun>>), HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    let Query(query) = query.map_err(|_| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "Invalid quest run history query",
+        ))
+    })?;
+    let runs = state
+        .daemon
+        .list_project_action_runs(&principal, query)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(runs)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RunActionBody {
+    run: RunProjectAction,
+    expected_daemon_epoch: acr_core::ids::DaemonEpoch,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StopActionBody {
+    expected_daemon_epoch: acr_core::ids::DaemonEpoch,
+}
+
+async fn authorize_action_write(
+    state: &CompanionState,
+    headers: &HeaderMap,
+) -> Result<Principal, HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    Ok(principal)
+}
+
+async fn run_project_action_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<RunActionBody>,
+) -> Result<(HeaderMap, Json<ActionRun>), HistoryHttpError> {
+    let principal = authorize_action_write(&state, &headers).await?;
+    let run = state
+        .daemon
+        .run_project_action(&principal, body.run, body.expected_daemon_epoch)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(run)))
+}
+
+async fn stop_project_action_run_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Json(body): Json<StopActionBody>,
+) -> Result<(StatusCode, HeaderMap), HistoryHttpError> {
+    let principal = authorize_action_write(&state, &headers).await?;
+    state
+        .daemon
+        .stop_project_action_run(&principal, &run_id, body.expected_daemon_epoch)
+        .await
+        .map_err(map_error_response)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        history_headers(state.daemon.daemon_epoch()),
+    ))
+}
+
+async fn list_causal_chains_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<acr_core::inbox::ChainQuery>, QueryRejection>,
+) -> Result<(HeaderMap, Json<HistoryPage<acr_core::inbox::CausalChain>>), HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let Query(query) = query.map_err(|_| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid causal chain query",
+        ))
+    })?;
+    let chains = state
+        .daemon
+        .list_causal_chains(&principal, &query)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(chains)))
+}
+
+async fn authenticate_chain_stop(
+    state: &CompanionState,
+    headers: &HeaderMap,
+) -> Result<Principal, HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(headers)
+        .await
+        .map_err(map_error_response)?;
+    if require_scope(&principal, "companion:write").is_err() {
+        require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    }
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    Ok(principal)
+}
+
+async fn stop_causal_chain_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(root): Path<String>,
+) -> Result<(HeaderMap, Json<acr_core::inbox::CausalChain>), HistoryHttpError> {
+    let principal = authenticate_chain_stop(&state, &headers).await?;
+    let chain = state
+        .daemon
+        .stop_causal_chain(&principal, &root)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(chain)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StopAllChainsBody {
+    project_id: Option<ProjectId>,
+}
+
+async fn stop_all_causal_chains_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<StopAllChainsBody>,
+) -> Result<(HeaderMap, Json<acr_core::inbox::StoppedChains>), HistoryHttpError> {
+    let principal = authenticate_chain_stop(&state, &headers).await?;
+    let result = state
+        .daemon
+        .stop_all_causal_chains(&principal, body.project_id.as_deref())
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(result)))
+}
+
+async fn get_quota_history_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<QuotaHistoryQuery>, QueryRejection>,
+) -> Result<
+    (
+        HeaderMap,
+        Json<HistoryPage<acr_core::ledgers::AccountQuotaRecord>>,
+    ),
+    HistoryHttpError,
+> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let Query(query) = query.map_err(|_| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid quota query parameters",
+        ))
+    })?;
+    let page = state
+        .daemon
+        .list_quota_history(&principal, &query)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(page)))
+}
+
+async fn get_activity_page_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<ActivityPageHttpQuery>, QueryRejection>,
+) -> ActivityPageResponse {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let query = activity_page_query(query).map_err(map_error_response)?;
+    let page = state
+        .daemon
+        .list_activity_page(&principal, &query)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(page)))
+}
+
+async fn dev_get_activity_page_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    query: Result<Query<ActivityPageHttpQuery>, QueryRejection>,
+) -> ActivityPageResponse {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    let query = activity_page_query(query).map_err(map_error_response)?;
+    let page = state
+        .daemon
+        .list_activity_page(&Principal::Desktop, &query)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(page)))
+}
+
+async fn dev_history_handler(
+    State(state): State<DevHttpState>,
+    Path(command): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<(HeaderMap, Json<Value>), HistoryHttpError> {
+    state
+        .verify_mutation(&headers)
+        .map_err(map_error_response)?;
+    let daemon = &state.daemon;
+    let desktop = &Principal::Desktop;
+    macro_rules! read {
+        ($method:ident, $query:ty) => {{
+            let query: $query = parse_history_body(body)?;
+            serde_json::to_value(
+                daemon
+                    .$method(desktop, &query)
+                    .await
+                    .map_err(map_error_response)?,
+            )
+        }};
+    }
+    let payload = match command.as_str() {
+        "query_usage" => read!(query_usage, UsageQuery),
+        "list_turns" => read!(list_turns, TurnQuery),
+        "turn_stats" => read!(turn_stats, TurnQuery),
+        "list_approval_history" => read!(list_approval_history, ApprovalHistoryQuery),
+        "list_quota_history" => read!(list_quota_history, QuotaHistoryQuery),
+        "read_provider_usage" => read!(read_provider_usage, ProviderUsageQuery),
+        "get_approval_full_payload" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct PayloadQuery {
+                approval_id: String,
+            }
+            let query: PayloadQuery = parse_history_body(body)?;
+            serde_json::to_value(
+                daemon
+                    .get_approval_full_payload(desktop, &query.approval_id)
+                    .await
+                    .map_err(map_error_response)?,
+            )
+        }
+        _ => {
+            return Err(map_error_response(CoreError::rejected(
+                RejectionCode::NotFound,
+                "unknown history query",
+            )))
+        }
+    }
+    .map_err(|error| map_error_response(error.into()))?;
+    Ok((history_headers(state.daemon.daemon_epoch()), Json(payload)))
+}
+
+fn parse_history_body<T: serde::de::DeserializeOwned>(body: Value) -> Result<T, HistoryHttpError> {
+    serde_json::from_value(body).map_err(|_| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid history query parameters",
+        ))
+    })
+}
+
+type ChatQuery = Result<Query<acr_core::sqlite::chat::ChatHistoryRequest>, QueryRejection>;
+type ChatResponse = Result<
+    (HeaderMap, Json<acr_core::sqlite::chat::ChatHistoryPage>),
+    (StatusCode, Json<CoreRejection>),
+>;
+
+fn redact_companion_chat(entry: &mut acr_core::sqlite::chat::ChatEntry) {
+    if let acr_core::sqlite::chat::ChatContent::ToolCall { input, output, .. } = &mut entry.content
+    {
+        input.clear();
+        *output = None;
+    }
+}
+
+async fn serve_chat_history(
+    daemon: &DaemonHandle,
+    principal: &Principal,
+    query: ChatQuery,
+) -> ChatResponse {
+    let Query(request) = query.map_err(|_| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid chat history query parameters",
+        ))
+    })?;
+    let mut page = daemon
+        .get_chat_history(principal, request)
+        .await
+        .map_err(map_error_response)?;
+    if principal.is_remote() {
+        for entry in page
+            .threads
+            .iter_mut()
+            .flat_map(|thread| &mut thread.entries)
+        {
+            redact_companion_chat(entry);
+        }
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((headers, Json(page)))
+}
+
+async fn get_chat_history_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: ChatQuery,
+) -> ChatResponse {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    serve_chat_history(&state.daemon, &principal, query).await
+}
+
+async fn dev_get_chat_history_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    query: ChatQuery,
+) -> ChatResponse {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    serve_chat_history(&state.daemon, &Principal::Desktop, query).await
 }
 
 async fn get_activity_handler(
@@ -2211,6 +2893,117 @@ async fn list_commands_handler(
     Ok(Json(catalog))
 }
 
+type QueueHttpError = (StatusCode, Json<CoreRejection>);
+
+async fn queue_writer(
+    state: &CompanionState,
+    headers: &HeaderMap,
+) -> Result<Principal, QueueHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    Ok(principal)
+}
+
+async fn set_seat_model_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+    Json(request): Json<acr_core::policy::SetSeatModelRequest>,
+) -> Result<StatusCode, QueueHttpError> {
+    let principal = queue_writer(&state, &headers).await?;
+    state
+        .daemon
+        .set_seat_model(&principal, &seat_id, request)
+        .await
+        .map_err(map_error_response)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_prompt_queue_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(seat_id): Path<String>,
+) -> Result<Json<Vec<acr_core::policy::QueuedPrompt>>, QueueHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    state
+        .daemon
+        .list_queued_prompts(&principal, &seat_id)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PromptQueueUpdateBody {
+    expected_daemon_epoch: acr_core::ids::DaemonEpoch,
+    request: acr_core::policy::UpdateQueuedPrompt,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PromptQueueEpoch {
+    expected_daemon_epoch: acr_core::ids::DaemonEpoch,
+}
+
+async fn update_prompt_queue_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Json(body): Json<PromptQueueUpdateBody>,
+) -> Result<Json<serde_json::Value>, QueueHttpError> {
+    let principal = queue_writer(&state, &headers).await?;
+    let outcome = state
+        .daemon
+        .update_queued_prompt(&principal, body.request, body.expected_daemon_epoch)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(serde_json::json!({ "outcome": outcome })))
+}
+
+async fn cancel_prompt_queue_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(operation_id): Path<String>,
+    Json(body): Json<PromptQueueEpoch>,
+) -> Result<Json<serde_json::Value>, QueueHttpError> {
+    let principal = queue_writer(&state, &headers).await?;
+    let outcome = state
+        .daemon
+        .cancel_queued_prompt(&principal, &operation_id, body.expected_daemon_epoch)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(serde_json::json!({ "outcome": outcome })))
+}
+
+async fn steer_prompt_queue_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(operation_id): Path<String>,
+    Json(body): Json<PromptQueueEpoch>,
+) -> Result<Json<serde_json::Value>, QueueHttpError> {
+    let principal = queue_writer(&state, &headers).await?;
+    let outcome = state
+        .daemon
+        .steer_queued_prompt(&principal, &operation_id, body.expected_daemon_epoch)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(serde_json::json!({ "outcome": outcome })))
+}
+
 async fn invoke_command_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -2319,7 +3112,7 @@ async fn set_seat_approval_mode_handler(
     headers: HeaderMap,
     Path(seat_id): Path<String>,
     Json(body): Json<SetSeatApprovalModeRequest>,
-) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+) -> Result<Json<acr_core::policy::ApprovalModeOutcome>, (StatusCode, Json<CoreRejection>)> {
     let principal = state
         .auth
         .authenticate_device(&headers)
@@ -2337,7 +3130,7 @@ async fn set_seat_approval_mode_handler(
         .daemon
         .set_seat_approval_mode_authorized(&principal, &seat_id, body.approval_mode)
         .await
-        .map(|()| StatusCode::NO_CONTENT)
+        .map(Json)
         .map_err(map_error_response)
 }
 
@@ -2430,6 +3223,56 @@ async fn decide_approval_handler(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetProjectApprovalModeBody {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    mode: Option<acr_core::domain::ApprovalMode>,
+    expected_daemon_epoch: acr_core::ids::DaemonEpoch,
+}
+
+async fn set_project_approval_mode_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<SetProjectApprovalModeBody>,
+) -> Result<
+    (
+        HeaderMap,
+        Json<acr_core::policy::ProjectApprovalModeOutcome<CompanionProjectSummary>>,
+    ),
+    (StatusCode, Json<CoreRejection>),
+> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let result = state
+        .daemon
+        .set_project_approval_mode(
+            &principal,
+            &project_id,
+            body.mode,
+            body.expected_daemon_epoch,
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok((
+        history_headers(state.daemon.daemon_epoch()),
+        Json(acr_core::policy::ProjectApprovalModeOutcome {
+            pod: CompanionProjectSummary::from_project_pod(result.pod, None),
+            seats: result.seats,
+        }),
+    ))
+}
+
 async fn update_project_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -2485,7 +3328,7 @@ async fn post_whiteboard_handler(
     headers: HeaderMap,
     Path(project_id): Path<ProjectId>,
     Json(body): Json<WhiteboardPostRequest>,
-) -> Result<(StatusCode, Json<WhiteboardPost>), (StatusCode, Json<CoreRejection>)> {
+) -> Result<(StatusCode, Json<WhiteboardPostResult>), (StatusCode, Json<CoreRejection>)> {
     let principal = state
         .auth
         .authenticate_device(&headers)
@@ -2633,6 +3476,75 @@ async fn get_ledgers_handler(
     Ok(Json(ledgers))
 }
 
+async fn get_harness_health_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    let (projects, seats) = crate::state::extract_resource_scopes(&principal);
+    if projects.is_none() && seats.is_none() {
+        return public_harness_health(&state.daemon).await;
+    }
+    // Scoped model pickers need the catalogue for the harnesses of seats they can already see.
+    // Account diagnostics remain restricted to unrestricted campus grants.
+    let scoped = state
+        .daemon
+        .store()
+        .load_companion_snapshot_scoped(projects.as_deref(), seats.as_deref())
+        .await
+        .map_err(map_error_response)?;
+    let harnesses = scoped
+        .seats
+        .into_iter()
+        .map(|seat| seat.seat.harness)
+        .collect::<std::collections::HashSet<_>>();
+    state
+        .daemon
+        .read_harness_health(false)
+        .await
+        .into_iter()
+        .filter(|health| harnesses.contains(&health.harness))
+        .map(|mut health| {
+            health.account_label = None;
+            health.auth = Default::default();
+            health.reason_code = None;
+            companion_harness_health(health)
+        })
+        .collect::<CoreResult<Vec<_>>>()
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn public_harness_health(
+    daemon: &DaemonHandle,
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, Json<CoreRejection>)> {
+    daemon
+        .read_harness_health(false)
+        .await
+        .into_iter()
+        .map(companion_harness_health)
+        .collect::<CoreResult<Vec<_>>>()
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+fn companion_harness_health(
+    item: acr_core::harness_health::HarnessHealth,
+) -> CoreResult<serde_json::Value> {
+    let mut value = serde_json::to_value(item)?;
+    let fields = value
+        .as_object_mut()
+        .ok_or_else(|| CoreError::Storage("invalid health record".into()))?;
+    fields.remove("displayPath");
+    fields.remove("quota");
+    Ok(value)
+}
+
 async fn get_settings_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -2740,6 +3652,7 @@ async fn ws_readonly_handler(
         )));
     }
     let (proj_allow, seat_allow) = crate::state::extract_resource_scopes(&principal);
+    let action_run_owner = seat_allow.as_ref().map(|_| principal.canonical_id());
     let store = state.daemon.store().clone();
     let shutdown_rx = state.daemon.subscribe_shutdown();
     let events_rx = state.daemon.subscribe_events();
@@ -2760,6 +3673,7 @@ async fn ws_readonly_handler(
                 seat_allow,
                 Some(session_expires_at),
                 Some(ws_permit),
+                action_run_owner,
             )
         }))
 }
@@ -2776,6 +3690,7 @@ async fn handle_readonly_ws(
     seat_allow: Option<Vec<String>>,
     session_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     _ws_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    action_run_owner: Option<String>,
 ) {
     let expiry_sleep = async move {
         match session_expires_at {
@@ -2849,7 +3764,14 @@ async fn handle_readonly_ws(
             }
             ev = events_rx.recv() => {
                 let payload_opt = match ev {
-                    Ok(event) => {
+                    Ok(mut event) => {
+                        if let (Some(owner), DaemonEvent::ProjectActionRunUpdated { run, .. }) =
+                            (&action_run_owner, &event)
+                        {
+                            if !store.project_action_run_owned_by(&run.run_id, owner).await {
+                                continue;
+                            }
+                        }
                         if !event_permitted_for_scope_live(
                             &store,
                             &event,
@@ -2859,6 +3781,11 @@ async fn handle_readonly_ws(
                         .await
                         {
                             continue;
+                        }
+                        if revoke_rx.is_some() {
+                            if let DaemonEvent::ChatUpsert { entries, .. } = &mut event {
+                                for entry in entries { redact_companion_chat(entry); }
+                            }
                         }
                         serde_json::to_string(&CompanionWsEvent::DaemonEvent { event }).ok()
                     }
@@ -3112,7 +4039,7 @@ async fn dev_post_whiteboard_handler(
     headers: HeaderMap,
     Path(project_id): Path<ProjectId>,
     Json(body): Json<WhiteboardPostRequest>,
-) -> Result<(StatusCode, Json<WhiteboardPost>), (StatusCode, Json<CoreRejection>)> {
+) -> Result<(StatusCode, Json<WhiteboardPostResult>), (StatusCode, Json<CoreRejection>)> {
     state
         .verify_mutation(&headers)
         .map_err(map_error_response)?;
@@ -3197,6 +4124,16 @@ async fn dev_get_ledgers_handler(
         .map_err(map_error_response)
 }
 
+async fn dev_get_harness_health_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, Json<CoreRejection>)> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    public_harness_health(&state.daemon).await
+}
+
 async fn dev_get_settings_handler(
     State(state): State<DevHttpState>,
     headers: HeaderMap,
@@ -3260,6 +4197,7 @@ async fn dev_ws_handler(
                 events_rx,
                 None,
                 shutdown_rx,
+                None,
                 None,
                 None,
                 None,
@@ -3383,4 +4321,390 @@ mod asset_pack_tests {
 
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+mod chat_scope_tests {
+    use super::*;
+    use acr_core::sqlite::chat::{ChatContent, ChatEntry, ChatTurnStatus};
+
+    #[tokio::test]
+    async fn companion_health_never_delivers_desktop_paths_or_quota() {
+        use acr_core::harness_health::{HarnessHealth, HarnessInstallState, HarnessQuotaWindow};
+        let store = acr_core::sqlite::SqliteStore::open(std::path::Path::new("unused"), true)
+            .await
+            .unwrap();
+        let mut health = HarnessHealth::new(
+            acr_core::domain::HarnessKind::Codex,
+            HarnessInstallState::Ready,
+        );
+        health.display_path = Some("~/.local/bin/codex".into());
+        health.quota.push(HarnessQuotaWindow {
+            gate: Default::default(),
+            label: "primary".into(),
+            used_percent: Some(99.0),
+            window_minutes: None,
+            resets_at: None,
+        });
+        let event = DaemonEvent::HarnessHealthUpdated {
+            daemon_epoch: store.daemon_epoch(),
+            health: vec![health.clone()],
+        };
+        assert!(!event_permitted_for_scope_live(&store, &event, None, None).await);
+        let public = companion_harness_health(health).unwrap();
+        assert_eq!(public["harness"], "codex");
+        assert!(public.get("displayPath").is_none());
+        assert!(public.get("quota").is_none());
+    }
+
+    #[tokio::test]
+    async fn companion_chat_push_requires_both_live_resource_scopes() {
+        let store = acr_core::sqlite::SqliteStore::open(std::path::Path::new("unused"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let now = chrono::Utc::now();
+        let mut entry = ChatEntry {
+            rewound_at: None,
+            attachments: Vec::new(),
+            id: "chat-1".into(),
+            seq: 1,
+            seat_id: "seat-gpt-lead".into(),
+            project_id: "proj-starter-guild".into(),
+            thread_key: "seat-gpt-lead".into(),
+            turn_id: "turn-1".into(),
+            created_at: now,
+            updated_at: now,
+            turn_status: ChatTurnStatus::Completed,
+            truncated: false,
+            content: ChatContent::ToolCall {
+                tool_name: "Tool".into(),
+                input: "local input".into(),
+                output: Some("local output".into()),
+                succeeded: Some(true),
+            },
+        };
+        let event = |entry: ChatEntry| DaemonEvent::ChatUpsert {
+            daemon_epoch: store.daemon_epoch(),
+            thread_key: entry.thread_key.clone(),
+            entries: vec![entry],
+        };
+        let projects = ["proj-starter-guild".into()];
+        let allowed = ["seat-gpt-lead".into()];
+        let denied = ["seat-claude-lead".into()];
+        assert!(
+            event_permitted_for_scope_live(
+                &store,
+                &event(entry.clone()),
+                Some(&projects),
+                Some(&allowed)
+            )
+            .await
+        );
+        assert!(
+            !event_permitted_for_scope_live(
+                &store,
+                &event(entry.clone()),
+                Some(&projects),
+                Some(&denied)
+            )
+            .await
+        );
+        entry.project_id = "old-project".into();
+        assert!(
+            !event_permitted_for_scope_live(&store, &event(entry.clone()), None, Some(&allowed))
+                .await
+        );
+        redact_companion_chat(&mut entry);
+        assert!(
+            matches!(entry.content, ChatContent::ToolCall { input, output: None, succeeded: Some(true), .. } if input.is_empty())
+        );
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SearchHttpQuery {
+    query: String,
+    project_id: Option<String>,
+    seat_id: Option<String>,
+    kinds: Option<String>,
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+type HistoryHttp<T> = Result<(HeaderMap, Json<T>), HistoryHttpError>;
+
+fn parse_history_query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, HistoryHttpError> {
+    query.map(|Query(query)| query).map_err(|_| {
+        map_error_response(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid history query parameters",
+        ))
+    })
+}
+
+async fn serve_history_search(
+    daemon: &DaemonHandle,
+    principal: &Principal,
+    query: Result<Query<SearchHttpQuery>, QueryRejection>,
+) -> HistoryHttp<SearchPage> {
+    let query = parse_history_query(query)?;
+    let kinds = query
+        .kinds
+        .map(|kinds| {
+            kinds
+                .split(',')
+                .filter(|_| !kinds.is_empty())
+                .map(|kind| serde_json::from_value(Value::String(kind.to_owned())))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(|_| {
+            map_error_response(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "unknown history search kind",
+            ))
+        })?;
+    let epoch = daemon.daemon_epoch();
+    let page = daemon
+        .search_history(
+            principal,
+            epoch,
+            &SearchQuery {
+                query: query.query,
+                project_id: query.project_id,
+                seat_id: query.seat_id,
+                kinds,
+                cursor: query.cursor,
+                limit: query.limit,
+            },
+        )
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(epoch), Json(page)))
+}
+
+async fn search_history_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<SearchHttpQuery>, QueryRejection>,
+) -> HistoryHttp<SearchPage> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    serve_history_search(&state.daemon, &principal, query).await
+}
+
+async fn dev_search_history_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    query: Result<Query<SearchHttpQuery>, QueryRejection>,
+) -> HistoryHttp<SearchPage> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    serve_history_search(&state.daemon, &Principal::Desktop, query).await
+}
+
+async fn serve_chat_history_around(
+    daemon: &DaemonHandle,
+    principal: &Principal,
+    query: Result<Query<ChatHistoryAroundQuery>, QueryRejection>,
+) -> HistoryHttp<ChatHistoryAroundResult> {
+    let epoch = daemon.daemon_epoch();
+    let mut result = daemon
+        .store()
+        .chat_history_around(principal, epoch, &parse_history_query(query)?)
+        .await
+        .map_err(map_error_response)?;
+    if principal.is_remote() {
+        result.entries.iter_mut().for_each(redact_companion_chat);
+    }
+    Ok((history_headers(epoch), Json(result)))
+}
+
+async fn chat_history_around_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    query: Result<Query<ChatHistoryAroundQuery>, QueryRejection>,
+) -> HistoryHttp<ChatHistoryAroundResult> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    serve_chat_history_around(&state.daemon, &principal, query).await
+}
+
+async fn dev_chat_history_around_handler(
+    State(state): State<DevHttpState>,
+    headers: HeaderMap,
+    query: Result<Query<ChatHistoryAroundQuery>, QueryRejection>,
+) -> HistoryHttp<ChatHistoryAroundResult> {
+    state
+        .verify_authenticated_read(&headers, None)
+        .map_err(map_error_response)?;
+    serve_chat_history_around(&state.daemon, &Principal::Desktop, query).await
+}
+
+async fn add_attachment_handler(
+    State(state): State<CompanionState>,
+    request: Request,
+) -> HistoryHttp<acr_core::policy::PromptAttachment> {
+    use acr_core::attachments::{too_large, unreadable, REMOTE_FILE_LIMIT};
+    let headers = request.headers();
+    let principal = state
+        .auth
+        .authenticate_device(headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let epoch = attachment_http_epoch(headers).map_err(map_error_response)?;
+    state
+        .daemon
+        .check_prompt_queue_epoch(epoch)
+        .map_err(map_error_response)?;
+    let store = &state.daemon.attachment_store;
+    if !store.throttle_upload(&principal).await {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(
+                CoreError::rejected(
+                    RejectionCode::ServiceUnavailable,
+                    "Attachment upload rate limit reached",
+                )
+                .to_wire_rejection(),
+            ),
+        ));
+    }
+    let _slot = store.upload_slots.try_acquire().map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(
+                CoreError::rejected(
+                    RejectionCode::ServiceUnavailable,
+                    "Attachment uploads are busy",
+                )
+                .to_wire_rejection(),
+            ),
+        )
+    })?;
+    if headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        != Some("application/octet-stream")
+    {
+        return Err(map_error_response(unreadable()));
+    }
+    let name = headers
+        .get("x-acr-attachment-name")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| map_error_response(unreadable()))?;
+    let name =
+        crate::prompt_attachments::decode_attachment_name(name).map_err(map_error_response)?;
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        axum::body::to_bytes(request.into_body(), REMOTE_FILE_LIMIT),
+    )
+    .await
+    .map_err(|_| map_error_response(unreadable()))?
+    .map_err(|error| {
+        if std::error::Error::source(&error)
+            .is_some_and(|source| source.to_string().contains("length limit exceeded"))
+        {
+            map_error_response(too_large())
+        } else {
+            map_error_response(unreadable())
+        }
+    })?;
+    let result = state
+        .daemon
+        .add_prompt_attachment(&principal, epoch, &name, bytes.to_vec())
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(epoch), Json(result)))
+}
+
+fn attachment_http_epoch(headers: &HeaderMap) -> CoreResult<acr_core::ids::DaemonEpoch> {
+    headers
+        .get("x-acr-daemon-epoch")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Attachment request requires the daemon epoch",
+            )
+        })
+}
+
+async fn read_attachment_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    let epoch = state.daemon.daemon_epoch();
+    let (file, bytes) = state
+        .daemon
+        .read_prompt_attachment(&principal, epoch, &id)
+        .await
+        .map_err(map_error_response)?;
+    let mut headers = history_headers(epoch);
+    let mime = HeaderValue::from_str(&file.mime)
+        .map_err(|_| map_error_response(acr_core::attachments::unreadable()))?;
+    headers.insert("x-acr-attachment-mime", mime.clone());
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if file.kind == acr_core::policy::AttachmentKind::Image {
+        headers.insert(CONTENT_TYPE, mime);
+    } else {
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert(
+            axum::http::header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+    Ok((headers, bytes).into_response())
+}
+
+async fn remove_attachment_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, StatusCode), HistoryHttpError> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let epoch = attachment_http_epoch(&headers).map_err(map_error_response)?;
+    state
+        .daemon
+        .remove_prompt_attachment(&principal, epoch, &id)
+        .await
+        .map_err(map_error_response)?;
+    Ok((history_headers(epoch), StatusCode::NO_CONTENT))
 }

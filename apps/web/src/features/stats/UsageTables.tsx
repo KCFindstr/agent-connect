@@ -1,11 +1,11 @@
-/** Ledger 2 tables: per-seat efficiency breakdown and the de-duplicated `UsageSample` rows. */
-import type { SeatInstance, UsageSample } from "@acr/shared-types";
+/** Ledger 2 tables: the split by agent, project, model, CLI or subagent, and the single records. */
+import type { HarnessKind, ProjectPod, SeatInstance, UsageSample } from "@acr/shared-types";
 import type { ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
-import { CharacterPortraitFrame, GuildBadge, GuildGaugeBar, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
-import type { SeatEfficiency } from "./usageMath";
+import type { UsageGroup, UsageSlice } from "./usageMath";
 
 function Th({ children, end = false }: { children: ReactNode; end?: boolean }): ReactElement {
   return <th scope="col" className={cx("px-2 py-1.5 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase", end ? "text-end" : "text-start")}>{children}</th>;
@@ -15,66 +15,71 @@ function Td({ children, end = false, mono = false }: { children: ReactNode; end?
   return <td className={cx("px-2 py-1.5 align-middle text-[12.5px] text-ink", end && "pcr-tabular text-end", mono && "font-mono")}>{children}</td>;
 }
 
-export function SeatEfficiencyTable({ rows, seatsById }: { rows: readonly SeatEfficiency[]; seatsById: ReadonlyMap<string, SeatInstance> }): ReactElement {
+interface SliceContext {
+  group: UsageGroup;
+  seatsById: ReadonlyMap<string, SeatInstance>;
+  projects: readonly ProjectPod[];
+}
+
+function SliceName({ slice, group, seatsById, projects }: SliceContext & { slice: UsageSlice }): ReactElement {
+  const { t } = useI18n();
+  if (group === "project") {
+    const pod = projects.find(({ id }) => id === slice.key);
+    return pod ? <PodShapeGlyph pod={pod} size={18} showName className="font-bold" /> : <span className="font-bold">{t("stats.usage.noProject")}</span>;
+  }
+  if (group === "harness") return <span className="font-bold">{t(`settings.harness.name.${slice.key as HarnessKind}`)}</span>;
+  if (group === "model") return <span className="font-mono text-[12.5px] font-bold">{slice.key || t("agents.field.model.default")}</span>;
+  const seat = slice.seatId === null ? undefined : seatsById.get(slice.seatId);
+  const below = group === "child" ? slice.key.slice(slice.key.indexOf("|") + 1) : slice.models.join(", ") || t("agents.field.model.default");
+  return (
+    <span className="flex min-w-0 items-center gap-2">
+      <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? below} name={seat?.displayName ?? slice.key} seatRole={seat?.seatRole} size={28} showCrown={false} framed={false} />
+      <span className="min-w-0">
+        <span className="block truncate font-bold">{seat?.displayName ?? slice.seatId ?? slice.key}</span>
+        <span className="block max-w-[16rem] truncate font-mono text-[11.5px] text-ink-muted" title={below}>{below}</span>
+      </span>
+    </span>
+  );
+}
+
+export function UsageSliceTable({ slices, ...context }: SliceContext & { slices: readonly UsageSlice[] }): ReactElement {
   const { t, locale } = useI18n();
   const { compact } = useFormatters();
+  const percent = (ratio: number): string => t("common.percent", { value: Math.round(Math.min(1, Math.max(0, ratio)) * 100) });
   return (
     <div className="pcr-scroll overflow-x-auto">
-      <table className="w-full min-w-[560px] border-collapse">
-        <caption className="sr-only">{t("stats.usage.perSeat")}</caption>
+      <table className="w-full min-w-[640px] border-collapse">
+        <caption className="sr-only">{t(`stats.usage.by.${context.group}`)}</caption>
         <thead className="border-b-2 border-gold/40">
           <tr>
-            <Th>{t("stats.usage.seat")}</Th>
+            <Th>{t(`stats.usage.by.${context.group}`)}</Th>
+            <Th>{t("stats.usage.share")}</Th>
+            <Th end>{t("stats.usage.column.turns")}</Th>
             <Th end>{t("ledgers.inputTokens")}</Th>
             <Th end>{t("ledgers.outputTokens")}</Th>
-            <Th>{t("stats.usage.cacheHit")}</Th>
-            <Th end>{t("ledgers.estimatedCost")}</Th>
-            <Th end>{t("stats.usage.perKOutput")}</Th>
+            <Th end>{t("stats.usage.cacheHit")}</Th>
+            <Th end>{t("stats.usage.reportedCost")}</Th>
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => {
-            const seat = seatsById.get(row.seatId);
-            const cacheHit =
-              row.cacheHitRatio !== null && Number.isFinite(row.cacheHitRatio)
-                ? Math.min(1, Math.max(0, row.cacheHitRatio))
-                : null;
-            const cacheHitText = cacheHit === null ? "-" : t("common.percent", { value: Math.round(cacheHit * 100) });
-            return (
-              <tr key={row.seatId} className="border-b border-gold/20 last:border-b-0">
-                <Td>
-                  <span className="flex min-w-0 items-center gap-2">
-                    <CharacterPortraitFrame family={seat?.canonicalModelFamily ?? row.modelSlug} name={seat?.displayName ?? row.seatId} seatRole={seat?.seatRole} size={28} showCrown={false} framed={false} />
-                    <span className="min-w-0">
-                      <span className="block truncate font-bold">{seat?.displayName ?? row.seatId}</span>
-                      <span className="block truncate font-mono text-[11px] text-ink-muted">{row.modelSlug}</span>
-                    </span>
+          {slices.map((slice) => (
+            <tr key={slice.key} className="border-b border-gold/20 last:border-b-0">
+              <Td><SliceName slice={slice} {...context} /></Td>
+              <Td>
+                <span className="flex items-center gap-2">
+                  <span aria-hidden="true" className="h-2 w-20 flex-none overflow-hidden rounded-full bg-sky/15">
+                    <span className="block h-full rounded-full bg-sky-deep" style={{ width: `${slice.share * 100}%` }} />
                   </span>
-                </Td>
-                <Td end>{compact(row.totals.input)}</Td>
-                <Td end>{compact(row.totals.output)}</Td>
-                <Td>
-                  <div className="flex items-center gap-2">
-                    <GuildGaugeBar
-                      size="sm"
-                      tone="mint"
-                      thresholds={null}
-                      value={cacheHit}
-                      label={t("stats.usage.cacheHit")}
-                      showReadout={false}
-                      aria-label={`${t("stats.usage.cacheHit")}: ${cacheHitText}`}
-                      className="min-w-20 flex-1"
-                    />
-                    <span className="pcr-tabular w-9 flex-none text-end text-[11.5px] font-bold text-ink-soft">
-                      {cacheHitText}
-                    </span>
-                  </div>
-                </Td>
-                <Td end>{row.totals.unpriced > 0 && row.totals.costUsd === 0 ? "-" : formatUsd(locale, row.totals.costUsd)}</Td>
-                <Td end>{formatUsd(locale, row.costPerKOutput, 3)}</Td>
-              </tr>
-            );
-          })}
+                  <span className="pcr-tabular w-9 text-end text-[12px] font-bold text-ink-soft">{percent(slice.share)}</span>
+                </span>
+              </Td>
+              <Td end>{slice.totals.turns}</Td>
+              <Td end>{compact(slice.totals.input)}</Td>
+              <Td end>{compact(slice.totals.output)}</Td>
+              <Td end>{slice.cacheHitRatio === null ? "-" : percent(slice.cacheHitRatio)}</Td>
+              <Td end>{formatUsd(locale, slice.costUsd)}</Td>
+            </tr>
+          ))}
         </tbody>
       </table>
     </div>

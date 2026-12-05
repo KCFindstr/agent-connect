@@ -19,6 +19,7 @@ import type {
 } from "@acr/shared-types";
 
 import type { FourLedgersSnapshot } from "../services";
+import type { SeatCampusAction } from "./agentActions";
 
 export type { GuildTheme, LightingMood } from "../ui";
 
@@ -120,6 +121,12 @@ export interface RigPartSpec {
   farTint: boolean;
   /** Hide the part when the walk blend weight exceeds this value (Claude's book). */
   hideWhenWalkWeightGt: number | null;
+  /** Arms only: relaxed shoulder angle (deg) of this art (`null` = engine default). */
+  restDeg: number | null;
+  /** Arms only: relaxed elbow turn (deg, positive unbends a forearm drawn forward) of this art. */
+  restBendDeg: number | null;
+  /** Arms only: added to the arm while it works or plays (deg, positive keeps the hand further below the chin). */
+  workDeg: number | null;
   /** Optional subdivided-mesh deformer (absent = rigid quad). */
   deform: RigDeformSpec | null;
 }
@@ -231,8 +238,21 @@ export interface RigExpressionOverlaySpec {
 
 export type RigExpressionMap = Readonly<Partial<Record<RigExpressionKey, RigExpressionOverlaySpec>>>;
 
-/** Optional arm art variants: back-view arms and the open-palm raised near arm. */
-export type RigArmVariantKey = "backArmNear" | "backArmFar" | "openArmNear";
+/**
+ * Optional arm art variants: back-view arms, the open-palm near arm, overhead arms for each view, and
+ * the near arm bent to the mouth.
+ */
+export type RigArmVariantKey =
+  | "backArmNear"
+  | "backArmFar"
+  | "openArmNear"
+  | "raisedArmNear"
+  | "raisedArmFar"
+  | "raisedBackArmNear"
+  | "raisedBackArmFar"
+  | "mouthArm"
+  | "sipArm"
+  | "holdArm";
 
 export interface RigArmVariantSpec {
   file: string;
@@ -242,10 +262,37 @@ export interface RigArmVariantSpec {
   /** Override of the base arm's part scale (`null` = keep). */
   scale: number | null;
   /**
-   * `openArmNear` only: raised-hand shoulder angle (deg, canvas sense, positive = back and up), calibrated
-   * per art so the open palm rises beside the head clear of the face (`null` = engine default).
+   * Shoulder angle (deg, canvas sense) of the fully raised pose. `openArmNear`: negative = forward and up,
+   * so the palm lifts in front of the chest clear of the face. Overhead and mouth art: the turn applied to
+   * the drawn pose (`null` = engine default).
    */
   raiseDeg: number | null;
+  /** Shoulder offset override (`null` = the base arm's offset). */
+  offset: Vec2 | null;
+  /**
+   * Hand centre (normalized texture px). `mouthArm`: where a held cup goes. The cup arms (`holdArm`, `sipArm`) draw
+   * their own cup beyond the fingers; there it marks the hand on the handle.
+   */
+  hand: Vec2 | null;
+  /**
+   * Part of the near arm's art that draws in front of the head: `mouthArm` and the cup arms right of this x,
+   * `raisedArmNear` above this y (normalized). The rest stays under the hair, so the shoulder joins the body.
+   */
+  frontFrom: number | null;
+  /** Front-view lifted art: draw the whole arm in front of the head (ignored when `frontFrom` splits it). */
+  inFront: boolean;
+}
+
+/** A cup held in the near hand while sipping. */
+export interface RigCupSpec {
+  file: string;
+  width: number;
+  height: number;
+  scale: number;
+  /** Where the fingers hold it (normalized texture px). */
+  grip: Vec2;
+  /** Fist position on the hanging `armNear` art (normalized texture px). */
+  fist: Vec2;
 }
 
 export type RigArmVariantMap = Readonly<Partial<Record<RigArmVariantKey, RigArmVariantSpec>>>;
@@ -299,6 +346,7 @@ export interface RigCharacterSpec {
   expressions: RigExpressionMap;
   /** Arm art variants (empty until the Phase 4 sprites land). */
   armVariants: RigArmVariantMap;
+  cup: RigCupSpec | null;
 }
 
 /** `[t, value]` keyframes over one normalized cycle. */
@@ -556,6 +604,8 @@ export interface SeatActivityHint {
   toolLabel?: string | null;
   /** Multi-line hover mini-preview (Browser/CUA bay, station output…). */
   previewLines?: readonly string[];
+  /** Set when the character herself says this; `accent` is her own colour. */
+  speech?: { accent: string | null };
 }
 
 export interface CampusSceneState {
@@ -603,6 +653,8 @@ export interface BuildPlacementPreview {
   movingObjectId: ObjectId | null;
   /** `"tile"` when painting a floor tile brush instead of placing an object. */
   mode?: BuildDraftMode;
+  /** Set when a Project Carpet was drawn by dragging: its new rot-0 size (a move then resizes it). */
+  rugSize?: { w: number; h: number };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -793,6 +845,8 @@ export interface BubbleOverlayItem extends SeatOverlayItemBase {
   stationKind: StationKind | null;
   objectId: ObjectId | null;
   previewLines: readonly string[];
+  /** The character's own words (`null` for activity text). */
+  speech: { accent: string | null } | null;
 }
 
 export interface ApprovalSealOverlayItem extends SeatOverlayItemBase {
@@ -845,10 +899,15 @@ export interface ProjectTagOverlayItem extends OverlayItemBase {
   pendingApprovalCount: number;
   /** `null` when workspace usage summary is unavailable. */
   spendTodayUsd: number | null;
-  maxSpendUsdPerDay: number | null;
   /** `null` when workspace usage summary is unavailable. */
   turnsThisHour: number | null;
-  maxTurnsPerHour: number | null;
+}
+
+/** Label under a hovered Quest Bell: the project of the carpet it stands on (`null` on bare floor). */
+export interface BellTagOverlayItem extends OverlayItemBase {
+  kind: "bell_tag";
+  objectId: ObjectId;
+  project: { name: string; accentColor: string; shapeGlyph: string } | null;
 }
 
 export type ProjectedOverlayItem =
@@ -857,7 +916,8 @@ export type ProjectedOverlayItem =
   | ApprovalSealOverlayItem
   | EdgeArrowOverlayItem
   | SubagentBadgeOverlayItem
-  | ProjectTagOverlayItem;
+  | ProjectTagOverlayItem
+  | BellTagOverlayItem;
 
 export type OverlayItemKind = ProjectedOverlayItem["kind"];
 
@@ -912,4 +972,5 @@ export type CampusEngineCommand =
   | { kind: "go_to_bookmark"; id: string }
   | { kind: "launch_paper_airplane"; fromSeatId: SeatId; toSeatId: SeatId }
   | { kind: "trigger_celebration"; seatId: SeatId }
+  | { kind: "seat_action"; action: SeatCampusAction }
   | { kind: "set_mention_target"; target: MentionSpotlightTarget | null };

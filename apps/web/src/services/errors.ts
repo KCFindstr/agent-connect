@@ -1,5 +1,7 @@
 import type { CoreRejection, RejectionCode } from "@acr/shared-types";
 
+import { translateCurrent } from "../i18n";
+
 /**
  * Exhaustive by construction: adding a `RejectionCode` to `@acr/shared-types` without listing it here
  * (or listing a code that no longer exists) is a compile error.
@@ -17,22 +19,47 @@ const REJECTION_CODE_TABLE: Readonly<Record<RejectionCode, true>> = {
   WORK_FOCUSED_MODE: true,
   CROSS_PROJECT_DENIED: true,
   UNTRUSTED_WORKSPACE: true,
+  workspace_untrusted: true,
+  CODEX_PROJECT_CONFIG_ACTIVE: true,
+  APPROVAL_MODE_DOWNGRADED: true,
+  WORKSPACE_UNREADABLE: true,
   WRITER_LEASE_HELD: true,
+  OWN_WRITER_LEASE_HELD: true,
+  WORKTREE_LIMIT: true,
+  QUEUE_FULL: true,
+  attachment_too_large: true,
+  too_many_attachments: true,
+  attachment_unreadable: true,
+  attachment_store_full: true,
+  files_not_steerable: true,
   INVALID_STATE_TRANSITION: true,
   INVALID_INPUT: true,
   IDEMPOTENCY_CONFLICT: true,
+  DUPLICATE_REPO_PATH: true,
+  STALE_TRUST_HASH: true,
+  REVIEW_LIMIT_EXCEEDED: true,
+  BELOW_MINIMUM: true,
+  INVALID_CLI_VERSION: true,
+  HANDSHAKE_FAILED: true,
+  HARNESS_SIGNED_OUT: true,
+  UNSUPPORTED_MODEL: true,
+  model_not_available: true,
+  indeterminate: true,
   UNAUTHORIZED: true,
   FORBIDDEN: true,
   SERVICE_UNAVAILABLE: true,
   NOT_FOUND: true,
   CONFLICT: true,
+  REVISION_CONFLICT: true,
+  INVALID_PERSONA: true,
+  SEAT_NOT_FOUND: true,
 };
 
 export function isRejectionCode(value: unknown): value is RejectionCode {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(REJECTION_CODE_TABLE, value);
 }
 
-/** Typed failure from any transport, carrying the daemon's canonical `RejectionCode`. */
+/** Typed transport failure, carrying the daemon's canonical `RejectionCode`. */
 export class DaemonClientError extends Error implements CoreRejection {
   readonly code: RejectionCode;
 
@@ -62,4 +89,12 @@ export function unsupported(transport: string, operation: string): Promise<never
   return Promise.reject(
     new DaemonClientError("SERVICE_UNAVAILABLE", `${operation} is not exposed over ${transport} yet`),
   );
+}
+
+const EXPLAINED_CODES = ["WORKTREE_LIMIT", "QUEUE_FULL", "REVISION_CONFLICT", "INVALID_PERSONA", "SEAT_NOT_FOUND", "WORKSPACE_UNREADABLE", "model_not_available", "UNSUPPORTED_MODEL"] as const;
+
+export function rejectionMessage({ code, message }: CoreRejection, agent = translateCurrent("history.agent")): string {
+  const localized = EXPLAINED_CODES.find((known) => known === code);
+  const key = localized === "UNSUPPORTED_MODEL" ? "model_not_available" : localized;
+  return key ? translateCurrent(`errors.code.${key}`, { agent }) : message;
 }

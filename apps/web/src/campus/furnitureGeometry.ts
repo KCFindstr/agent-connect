@@ -13,7 +13,7 @@
 import type { GridCoord, ObjectId, StationKind, TownObject } from "@acr/shared-types";
 
 import { STATION_ITEM_BY_KIND } from "./constants";
-import { cellKey, cellsOfBounds, footprintCells, normalizeRot, rotOffset } from "./IsoMath";
+import { boundsContainTile, cellKey, cellsOfBounds, footprintCells, normalizeRot, rotOffset } from "./IsoMath";
 import type {
   BuildBlockedReason,
   ChairDrawOrder,
@@ -255,7 +255,7 @@ const DEFAULT_STORED_RUG_FOOTPRINT: FootprintSpec = Object.freeze({ w: 4, h: 4 }
 /** Fresh Build Mode draft fallback when the pack manifest omits a `rug_pod` footprint. */
 const DEFAULT_DRAFT_RUG_FOOTPRINT: FootprintSpec = Object.freeze({ w: 2, h: 2 });
 /** Same span limit as the daemon's `ProjectWorkspaceSummary.rugBounds`. */
-const RUG_MAX_SPAN = 32;
+export const RUG_MAX_SPAN = 32;
 
 /** The pack's Project Carpet art (`tiles.rug_pod`, else its first `rug` tile). */
 export function rugTileSpec(furniture: FurnitureManifest): TileSpec | null {
@@ -281,6 +281,19 @@ export function rugBounds(
   _furniture: FurnitureManifest,
   fallback: FootprintSpec = DEFAULT_STORED_RUG_FOOTPRINT,
 ): GridBounds {
+  return carpetBounds(rug, fallback);
+}
+
+/** The Project Carpet lying under tile `(gx, gz)` (the latest placed one where older layouts overlap), else null. */
+export function carpetAt(objects: readonly TownObject[], gx: number, gz: number): TownObject | null {
+  let found: TownObject | null = null;
+  for (const object of objects) {
+    if (object.kind === "rug_pod" && boundsContainTile(carpetBounds(object, DEFAULT_STORED_RUG_FOOTPRINT), gx + 0.5, gz + 0.5)) found = object;
+  }
+  return found;
+}
+
+function carpetBounds(rug: Pick<TownObject, "gx" | "gz" | "rot" | "metadata">, fallback: FootprintSpec): GridBounds {
   const w = rugSpan(rug.metadata, "w", "width") ?? fallback.w;
   const h = rugSpan(rug.metadata, "h", "height") ?? fallback.h;
   const quarterTurn = normalizeRot(rug.rot) % 2 === 1;

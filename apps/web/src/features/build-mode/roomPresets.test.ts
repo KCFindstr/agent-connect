@@ -17,7 +17,7 @@ import { computePodLayouts, computeSeatHome, indexScene } from "../../campus/sce
 import { applyDemoBuildEdit } from "../../services/demo/buildEdits";
 import { seedObjects, seedProjects, seedSeats, seedTiles } from "../../services/demo/seedCampus";
 import type { DemoWorld } from "../../services/demo/world";
-import { FloorWriteTracker, ScopedSerialQueue, fetchPostCommitSnapshot } from "../../stores/guild/buildActions";
+import { ScopedSerialQueue, fetchPostCommitSnapshot } from "../../stores/guild/buildActions";
 import { createBuildModeSessionFence } from "./BuildModeDock";
 import { projectSetupTrustMatches } from "./ProjectSetupModal";
 import { BUILD_CATALOG, catalogItemsForCategory, isAllowedFloorTileKind } from "./buildCatalog";
@@ -900,7 +900,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 16. Round 3 P1-1, P1-2, P1-3, P2-3: Session fence rerender safety, floor tracker scope/failed-refresh,
+  // 16. Round 3 P1-1, P1-3, P2-3: Session fence rerender safety,
   // void-crossing brush stroke interpolation, & geometry-pack alignment on manifest fallback.
   {
     // (a) P1-1: Session fence stays valid across rerenders (`setBusyLayout(true)`) and invalidates on Build Mode exit/unmount.
@@ -912,29 +912,6 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     // Simulate exiting Build Mode (even if re-entered later):
     fence.invalidate();
     assert(!fence.isCurrent(origin), "Build Mode exit/unmount invalidates pending async import session");
-
-    // (b) P1-2: FloorWriteTracker binds overrides to `(client, session, epoch)` and preserves committed state on failed refresh.
-    const tracker = new FloorWriteTracker();
-    const snapA = makeDemoSnapshot();
-    const snapB = makeDemoSnapshot();
-    const scopeA = "1:1:1";
-    const scopeB = "2:2:1";
-    const stoneMap = new Map([["0,0", "tile_stone" as const]]);
-    const w1 = tracker.enqueue(scopeA, stoneMap);
-    assert(tracker.overrideFor("0,0", { scopeKey: scopeA, snapshot: snapA }) === "tile_stone", "queued stone override visible in scopeA");
-    assert(tracker.overrideFor("0,0", { scopeKey: scopeB, snapshot: snapB }) === null, "scopeA override never leaks across client switch into scopeB");
-    // Simulate commit succeeded on daemon but snapshot refresh failed -> preserve committed stone until new snapshot arrives!
-    tracker.recordCommittedUnrefreshed(w1, scopeA, snapA, stoneMap);
-    tracker.complete(w1);
-    assert(
-      tracker.overrideFor("0,0", { scopeKey: scopeA, snapshot: snapA }) === "tile_stone",
-      "failed post-commit refresh preserves committed stone override against stale snapshot",
-    );
-    // Once a newer authoritative snapshot replaces snapA, committed override prunes cleanly:
-    assert(
-      tracker.overrideFor("0,0", { scopeKey: scopeA, snapshot: snapB }) === null,
-      "newer authoritative snapshot reconciles & prunes committed override",
-    );
 
     // (c) P1-3: Void-crossing brush stroke `(0,0) -> void(0,2) -> (2,2)` advances origin on void and NEVER paints chord `(1,1)`!
     const donutWalkable = new Set<string>([

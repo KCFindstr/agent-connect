@@ -1,3 +1,5 @@
+import type { DaemonEvent } from "@acr/shared-types";
+
 /** Stable identifiers + time helpers shared by every demo-sandbox seed module. */
 export const DEMO_EPOCH = 7;
 
@@ -63,3 +65,12 @@ export function pseudoSha256(seed: string): string {
   }
   return out;
 }
+
+export const DEMO_PROJECT_SETTINGS_FILES = [".codex/config.toml", ".claude/settings.json"];
+
+type DemoSeatNotice = Pick<Extract<DaemonEvent, { kind: "seat_notice" }>, "code" | "details">;
+export const DEMO_SEAT_NOTICES: readonly DemoSeatNotice[] = [
+  { code: "smart_unavailable", details: { reason: "model" } },
+  { code: "project_settings_changed", details: { files: DEMO_PROJECT_SETTINGS_FILES } },
+  { code: "codex_read_only_sandbox", details: {} },
+];

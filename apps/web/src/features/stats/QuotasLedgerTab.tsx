@@ -1,5 +1,5 @@
-/** Ledger 1: Provider Account Quotas (5h / 7d windows) with confidence badges and reset countdowns. */
-import type { AccountQuotaRecord } from "@acr/shared-types";
+/** Ledger 1: account limits (5 hours, 7 days and the like) with their reset, trend and forecast, and what each CLI reports about its account. */
+import type { AccountQuotaRecord, HarnessKind } from "@acr/shared-types";
 import { Hourglass } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
@@ -10,6 +10,12 @@ import { GuildBadge, GuildGaugeBar, GuildPanel } from "../../ui";
 import { useFormatters } from "../shared/format";
 import { formatCountdown, splitCountdownDays, useNow } from "../shared/useNow";
 import { CONFIDENCE_VISUALS, providerName } from "./ledgerMeta";
+import { ProviderUsageSection } from "./ProviderUsageSection";
+import { QuotaTrend } from "./QuotaTrend";
+import { harnessOfProvider, mergeQuotaWindows, quotaProvider, windowLabel } from "./quotaMath";
+
+/** The order the CLIs appear in. */
+const HARNESSES: readonly HarnessKind[] = ["claude_code", "codex", "acp"];
 
 function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }): ReactElement {
   const { t } = useI18n();
@@ -28,7 +34,7 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
   return (
     <li className="flex flex-col gap-1.5 rounded-2xl border-2 border-gold/40 bg-parchment-elevated px-3 py-2">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="pcr-display text-[13px] text-ink">{t("stats.quota.window", { bucket: record.limitBucket })}</span>
+        <span className="pcr-display text-[13px] text-ink">{windowLabel(t, record.limitBucket)}</span>
         <GuildBadge size="sm" tone={visual.tone} shape={visual.shape}>
           {t(visual.labelKey)}
         </GuildBadge>
@@ -45,12 +51,13 @@ function QuotaRow({ record, now }: { record: AccountQuotaRecord; now: number }):
       </div>
       <GuildGaugeBar
         value={value}
-        label={record.accountId}
+        aria-label={windowLabel(t, record.limitBucket)}
         valueText={value === null ? t("ledgers.confidence.unavailable") : t("ledgers.quotaUsed", { value: Math.round(value * 100) })}
         segments={10}
         dimmed={visual.dimmed}
         tone="sky"
       />
+      <QuotaTrend record={record} />
       <p className="text-[11px] text-ink-muted">{t("stats.quota.observed", { source: record.source, time: relative(record.observedAt) })}</p>
     </li>
   );
@@ -60,25 +67,42 @@ export function QuotasLedgerTab(): ReactElement {
   const { t } = useI18n();
   const now = useNow(1000);
   const records = useGuildStore((state) => state.ledgers?.accountQuotas);
-  const byProvider = useMemo(() => {
+  const seats = useGuildStore((state) => state.snapshot?.seats);
+  const readable = useGuildStore((state) => state.capabilities.providerUsage);
+  const panels = useMemo(() => {
     const groups = new Map<string, AccountQuotaRecord[]>();
-    for (const record of records ?? []) groups.set(record.provider, [...(groups.get(record.provider) ?? []), record]);
-    for (const group of groups.values()) group.sort((a, b) => a.limitBucket.localeCompare(b.limitBucket, undefined, { numeric: true }));
-    return [...groups.entries()];
-  }, [records]);
+    for (const record of mergeQuotaWindows(records ?? [])) {
+      const provider = quotaProvider(record.provider);
+      groups.set(provider, [...(groups.get(provider) ?? []), record]);
+    }
+    const known = [...groups.entries()].map(([provider, group]) => ({ key: provider, harness: harnessOfProvider(provider), provider, group }));
+    const used = readable ? HARNESSES.filter((harness) => seats?.some((seat) => seat.harness === harness) && !known.some((panel) => panel.harness === harness)) : [];
+    const rank = (harness: HarnessKind | null): number => (harness === null ? HARNESSES.length : HARNESSES.indexOf(harness));
+    return [...known, ...used.map((harness) => ({ key: harness, harness, provider: harness, group: [] as AccountQuotaRecord[] }))].sort((a, b) => rank(a.harness) - rank(b.harness));
+  }, [records, seats, readable]);
 
-  if (byProvider.length === 0) return <p className="py-10 text-center text-[13px] text-ink-muted">{t("stats.quota.empty")}</p>;
+  if (panels.length === 0) return <p className="py-10 text-center text-[13px] text-ink-muted">{t("stats.quota.empty")}</p>;
 
+  // Two stacks instead of grid rows, so a short panel leaves no hole beside a tall one.
   return (
-    <div className="grid gap-3 md:grid-cols-2">
-      {byProvider.map(([provider, group]) => (
-        <GuildPanel key={provider} variant="vellum" padding="sm" flourishes={false} title={providerName(provider)} headingLevel={3}>
-          <ul className="flex flex-col gap-2">
-            {group.map((record) => (
-              <QuotaRow key={`${record.accountId}:${record.limitBucket}`} record={record} now={now} />
-            ))}
-          </ul>
-        </GuildPanel>
+    <div className="grid items-start gap-3 md:grid-cols-2">
+      {[0, 1].map((side) => (
+        <div key={side} className="flex min-w-0 flex-col gap-3 empty:hidden">
+          {panels.filter((_, index) => index % 2 === side).map(({ key, harness, provider, group }) => (
+            <GuildPanel key={key} variant="vellum" padding="sm" flourishes={false} title={harness ? t(`settings.harness.name.${harness}`) : providerName(provider)} headingLevel={3} bodyClassName="flex min-w-0 flex-col gap-2">
+              {group.length > 0 ? (
+                <ul className="flex flex-col gap-2">
+                  {group.map((record) => (
+                    <QuotaRow key={`${record.accountId}:${record.limitBucket}`} record={record} now={now} />
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-[12.5px] text-ink-muted">{t("stats.quota.noneForCli")}</p>
+              )}
+              {readable && harness ? <ProviderUsageSection harness={harness} /> : null}
+            </GuildPanel>
+          ))}
+        </div>
       ))}
     </div>
   );

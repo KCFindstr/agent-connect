@@ -52,9 +52,9 @@ export function seatsInPod(snapshot: CampusSnapshot | null, projectId: ProjectId
   return liveSeats(snapshot).filter((seat) => seat.projectId === projectId);
 }
 
-/** A seat counts as active while its transport is up and it is not paused. */
+/** A seat counts as active while its transport is up and it is neither stopped nor asleep. */
 export function isSeatActive(seat: SeatInstance, runtime: SeatRuntimeSnapshot | null): boolean {
-  return !seat.userPaused && runtime?.transport === "connected";
+  return !seat.userPaused && !seat.userAsleep && runtime?.transport === "connected";
 }
 
 export function activeSeatCounts(snapshot: CampusSnapshot | null, projectId?: ProjectId): { active: number; total: number } {
@@ -176,8 +176,9 @@ function isFiveHourBucket(bucket: string): boolean {
  * Ledger-1 quota match for a seat.
  *   1. Matches driver canonical provider names (including `"openai-codex"` + `"openai"` for Codex).
  *   2. Prefers exact seat-scoped `accountId` records (`*-seat-<seatId>`).
- *   3. Counts ALL distinct accounts across the provider before fallback (never hides ambiguity).
- *   4. Never attributes another seat's seat-scoped quota (`*-seat-<otherSeatId>`) or fans out an
+ *   3. Uses the account this computer is signed in to (`local`), which all agents of one CLI share.
+ *   4. Counts ALL distinct accounts across the provider before fallback (never hides ambiguity).
+ *   5. Never attributes another seat's seat-scoped quota (`*-seat-<otherSeatId>`) or fans out an
  *      unscoped provider record across multiple same-provider seats without explicit binding.
  */
 export type SeatQuotaMatch =
@@ -212,16 +213,20 @@ export function quotaForSeat(
   const ownSeatRecords = records.filter((record) => seatScopedOwner(record.accountId) === seat.seatId);
   if (ownSeatRecords.length > 0) return pickWindow(ownSeatRecords);
 
-  // 2. Count ALL distinct account IDs across the provider before considering unscoped fallback.
+  // 2. The account this computer is signed in to: one per CLI, shared by every agent that runs it.
+  const local = records.filter((record) => record.accountId === "local");
+  if (local.length > 0) return pickWindow(local);
+
+  // 3. Count ALL distinct account IDs across the provider before considering unscoped fallback.
   const allAccountIds = [...new Set(records.map((record) => record.accountId))].sort();
   if (allAccountIds.length === 0) return { kind: "unmatched" };
   if (allAccountIds.length > 1) return { kind: "ambiguous", accountIds: allAccountIds };
 
-  // 3. Never attribute another seat's seat-scoped quota to this seat.
+  // 4. Never attribute another seat's seat-scoped quota to this seat.
   const soleAccountId = allAccountIds[0]!;
   if (seatScopedOwner(soleAccountId) !== null) return { kind: "unmatched" };
 
-  // 4. Only fall back to an unscoped provider record when at most one live seat shares this harness.
+  // 5. Only fall back to an unscoped provider record when at most one live seat shares this harness.
   if (allSeats !== undefined) {
     const sameProviderSeatCount = allSeats.filter(
       (candidate) => candidate.lifecycleState !== "retired" && candidate.harness === seat.harness,

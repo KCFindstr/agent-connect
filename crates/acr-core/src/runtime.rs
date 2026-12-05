@@ -126,7 +126,6 @@ pub enum OperationKind {
     ProjectTalk,
     SubagentDirectTurn,
     SubagentRelaySteer,
-    PtyHandoff,
 }
 
 /// Durable operation record (`operations`, P0-1 & P0-2).
@@ -218,6 +217,10 @@ pub enum PendingRequestPayload {
         canonical_action_digest: String,
         cwd: Option<String>,
         risk_class: ApprovalRiskClass,
+        offered_choices: Vec<OfferedApprovalChoice>,
+    },
+    Plan {
+        plan: String,
         offered_choices: Vec<OfferedApprovalChoice>,
     },
     UserInputQuestions {
@@ -336,7 +339,7 @@ pub struct ApprovalRecord {
     pub chosen: Option<ApprovalChoice>,
     pub decided_by: Option<String>,
     pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for ApprovalRecord {
@@ -414,7 +417,7 @@ pub enum AuthState {
     Unknown,
 }
 
-/// Derived 4-label animation view state strictly for PixiJS visuals (§5.1).
+/// Derived 4-label campus animation state (§5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DerivedAnimationState {
@@ -422,6 +425,61 @@ pub enum DerivedAnimationState {
     ReadyHot,
     RunningTurn,
     AwaitingApproval,
+}
+
+/// Where a seat works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    /// The project's own folder.
+    Repository,
+    /// A Git worktree this app created beside it.
+    Worktree,
+    /// A folder this app made for a project without one.
+    AppFolder,
+}
+
+/// The seat's workspace as shown to people. A Companion never receives `display_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatWorkspaceView {
+    pub kind: WorkspaceKind,
+    pub display_path: Option<String>,
+    pub branch: Option<String>,
+    /// 1 for the prompt that starts next once the folder is free, `None` when nothing waits.
+    pub queue_position: Option<u32>,
+    /// The seat that works in the folder now, while this one waits.
+    pub waiting_for_seat_id: Option<SeatId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelChange {
+    #[default]
+    NextTurn,
+    NewSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptOptions {
+    pub steer: PromptSteerOptions,
+    pub attachments:
+        Option<std::collections::BTreeMap<crate::policy::AttachmentKind, AttachmentMode>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSteerOptions {
+    pub supported: bool,
+    pub files: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentMode {
+    Native,
+    Path,
+    None,
 }
 
 /// Complete 5-axis runtime snapshot for one Seat sent to Desktop UI.
@@ -433,6 +491,12 @@ pub struct SeatRuntimeSnapshot {
     pub binding: SessionBindingState,
     pub fence: SessionFence,
     pub user_paused: bool,
+    #[serde(default)]
+    pub prompt_options: Option<PromptOptions>,
+    #[serde(default)]
+    pub rewind: Option<crate::review::RewindSupport>,
+    #[serde(default)]
+    pub model_change: ModelChange,
     pub active_operation: Option<OperationRecord>,
     pub pending_approvals: Vec<ApprovalRecord>,
     pub writer_lease: Option<WorkspaceWriterLease>,
@@ -440,10 +504,13 @@ pub struct SeatRuntimeSnapshot {
     pub subagents: Vec<SubagentSummary>,
     pub derived_animation: DerivedAnimationState,
     pub updated_at: DateTime<Utc>,
+    /// Filled in when a snapshot is read.
+    #[serde(default)]
+    pub workspace: Option<SeatWorkspaceView>,
 }
 
 impl SeatRuntimeSnapshot {
-    /// Derives the 4-state PixiJS visual animation label from the 5 orthogonal axes.
+    /// Derives the 4-state campus animation label from the 5 orthogonal axes.
     pub fn compute_derived_animation(
         transport: TransportState,
         active_operation: Option<&OperationRecord>,
@@ -468,4 +535,14 @@ impl SeatRuntimeSnapshot {
             | TransportState::Faulted => DerivedAnimationState::IdleSleeping,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliReviewDecision {
+    pub review_id: String,
+    pub turn_id: String,
+    pub title: String,
+    pub choice: ApprovalChoice,
+    pub risk: ApprovalRiskClass,
 }

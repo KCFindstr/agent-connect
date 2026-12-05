@@ -3,12 +3,13 @@
  * filter, and the human post composer. In `native_team` mode the pane is the read-only Native Board
  * View: the banner explains it and the Guild composer is not offered (P1-10).
  */
-import type { ProjectPod, SeatInstance, WhiteboardPost } from "@acr/shared-types";
+import type { ProjectPod, SeatInstance } from "@acr/shared-types";
 import { LockKeyhole, Radio } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
+import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import { useGuildStore } from "../../stores";
@@ -22,9 +23,10 @@ import { WhiteboardComposer } from "./WhiteboardComposer";
 
 type ChannelFilter = "all" | "guild" | "native";
 
-function PostCard({ post, author, seatsById }: { post: WhiteboardPost; author: SeatInstance | null; seatsById: ReadonlyMap<string, SeatInstance> }): ReactElement {
-  const { t } = useI18n();
+function PostCard({ post, author, seatsById }: { post: WhiteboardFeedPost; author: SeatInstance | null; seatsById: ReadonlyMap<string, SeatInstance> }): ReactElement {
+  const { t, locale } = useI18n();
   const { relative } = useFormatters();
+  const undelivered = post.undelivered?.map((id) => seatsById.get(id)?.displayName ?? id) ?? [];
   const native = post.channel === "native_projection";
   return (
     <li
@@ -58,6 +60,11 @@ function PostCard({ post, author, seatsById }: { post: WhiteboardPost; author: S
           </span>
         </header>
         <MarkdownLite text={post.contentMd} className="text-[13px] leading-relaxed text-ink" />
+        {undelivered.length > 0 ? (
+          <p role="status" className="text-[12px] leading-snug text-rose-deep">
+            {t("whiteboard.undelivered", { agents: new Intl.ListFormat(locale).format(undelivered) })}
+          </p>
+        ) : null}
         {post.mentionSeatIds.length > 0 ? (
           <ul aria-label={t("whiteboard.mentions")} className="flex flex-wrap gap-1">
             {post.mentionSeatIds.map((seatId) => (

@@ -1,6 +1,6 @@
 /**
  * Remote Companion: transport, daemon-held (Argon2id) passphrase, daemon-issued QR + 6-digit device
- * pairing, paired devices, the remote approval policy, and standing grants. Each card states whether
+ * pairing, paired devices, and the remote approval policy. Each card states whether
  * it talks to the daemon, is simulated by the Demo Sandbox, or is desktop-only on this connection.
  */
 import type { ReactElement } from "react";
@@ -12,7 +12,6 @@ import { ApprovalPolicyCard } from "./companion/ApprovalPolicyCard";
 import { DevicesCard } from "./companion/DevicesCard";
 import { PairingCard } from "./companion/PairingCard";
 import { PassphraseCard } from "./companion/PassphraseCard";
-import { StandingGrantsCard } from "./companion/StandingGrantsCard";
 import { TransportModeCard } from "./companion/TransportModeCard";
 
 export function RemoteCompanionTab(): ReactElement {
@@ -34,7 +33,6 @@ export function RemoteCompanionTab(): ReactElement {
       </div>
       <ApprovalPolicyCard />
       <DevicesCard />
-      <StandingGrantsCard />
     </div>
   );
 }

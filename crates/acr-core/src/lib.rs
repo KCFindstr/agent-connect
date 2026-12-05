@@ -4,22 +4,33 @@
 //! and desktop shell APIs. The `sqlite` feature enables `SqliteStore` for `acr-daemon` and `acr-cli`.
 
 pub mod activity;
+pub mod approval_modes;
 pub mod artifact_fs;
+pub mod attachments;
+pub mod briefing;
 pub mod causal;
 pub mod command_registry;
 pub mod commands;
 pub mod domain;
 pub mod error;
+pub mod harness_health;
+pub mod history;
 pub mod ids;
+pub mod inbox;
 pub mod ledgers;
+pub mod management;
+pub mod persona;
 pub mod policy;
+pub mod project_actions;
 pub mod prompt_templates;
 pub mod redaction;
+pub mod review;
 pub mod runtime;
 pub mod settings;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod store;
+pub mod transcript;
 pub(crate) mod unicode_nfd;
 pub mod whiteboard;
 
@@ -31,9 +42,8 @@ mod tests {
     use crate::causal::{CausalBranchContext, CausalChainBudget, WakeDecision};
     use crate::command_registry::{
         classify_command, parse_human_slash_input, scan_shell_pre_exec, validate_plugin_namespace,
-        PtyLeaseManager,
     };
-    use crate::commands::{CommandExecClass, CommandInvokeResponse, PtyHandoffState};
+    use crate::commands::{CommandExecClass, CommandInvokeResponse};
     use crate::domain::HarnessKind;
     use crate::ids::{
         validate_safe_non_negative, validate_single_component_id, NativeRequestId, RedactedSecret,
@@ -106,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn causal_budget_reserves_and_detects_branch_cycles() {
+    fn legacy_scheduler_lineage_allows_repeated_seats() {
         let mut budget = CausalChainBudget::new("root-1".into(), Some("seat-a".into()));
         let branch = CausalBranchContext {
             root_id: "root-1".into(),
@@ -120,12 +130,12 @@ mod tests {
         assert_eq!(budget.wakes_used, 1);
 
         let cycle = budget.try_reserve_wake(&branch, "seat-a");
-        assert!(matches!(cycle, WakeDecision::DegradeToPassive { .. }));
-        assert_eq!(budget.wakes_used, 1);
+        assert_eq!(cycle, WakeDecision::AllowWake);
+        assert_eq!(budget.wakes_used, 2);
     }
 
     #[test]
-    fn command_registry_scanner_parser_and_pty_lease() {
+    fn command_registry_scanner_parser_and_terminal_classification() {
         assert_eq!(
             parse_human_slash_input("/g reward 50", false),
             Some(("/guild:reward".into(), "50".into()))
@@ -146,23 +156,6 @@ mod tests {
         assert!(!unverified);
         let (cls2, _, _) = classify_command(HarnessKind::ClaudeCode, "/doctor", true);
         assert_eq!(cls2, CommandExecClass::PtyOnly);
-
-        let mut pty = PtyLeaseManager::new();
-        let lease = pty
-            .request_lease("l1".into(), "s1".into(), "doctor".into(), true, 120)
-            .unwrap();
-        assert_eq!(lease.state, PtyHandoffState::AwaitingTerminalBoundary);
-        assert!(pty
-            .request_lease("l2".into(), "s1".into(), "login".into(), true, 120)
-            .is_err());
-        pty.transition_lease("l1", PtyHandoffState::ReadyToAttach)
-            .unwrap();
-        pty.transition_lease("l1", PtyHandoffState::ActivePty)
-            .unwrap();
-        pty.transition_lease("l1", PtyHandoffState::Reconciling)
-            .unwrap();
-        pty.transition_lease("l1", PtyHandoffState::Completed)
-            .unwrap();
     }
 
     #[test]

@@ -1,10 +1,11 @@
 /** Scrolling chat timeline that keeps the newest entry in view (unless something else owns the scroll). */
-import type { ReactElement, RefCallback, RefObject } from "react";
+import type { ReactElement, ReactNode, RefCallback, RefObject } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry } from "../../services";
+import { chatEntryKey } from "../../services/chatHistory";
 import { cx } from "../../ui";
 import { ChatEntryCard } from "./ChatEntryCard";
 
@@ -15,6 +16,8 @@ export interface ChatTimelineProps {
   holdScroll?: boolean;
   /** Shared pre-insertion near-bottom flag owned by the thread wrapper (P2 #4). */
   nearBottomRef?: RefObject<boolean>;
+  /** Small actions shown with an entry (undo beside a prompt, review beside changes). */
+  renderActions?: (entry: ChatEntry) => ReactNode;
   className?: string;
 }
 
@@ -57,7 +60,7 @@ export function useScrollerNearBottom(): { nearBottomRef: RefObject<boolean>; at
   return { nearBottomRef, attachRef };
 }
 
-export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBottomRef: sharedNearBottom, className }: ChatTimelineProps): ReactElement {
+export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBottomRef: sharedNearBottom, renderActions, className }: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -72,7 +75,7 @@ export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBott
   );
   const lastScrolledIdRef = useRef<string | null>(null);
   const last = entries.at(-1);
-  const lastId = last?.id ?? null;
+  const lastId = last ? chatEntryKey(last) : null;
 
   useEffect(() => {
     if (!lastId || holdScroll) return;
@@ -93,7 +96,7 @@ export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBott
       {entries.length === 0 ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
       ) : (
-        entries.map((entry) => <ChatEntryCard key={entry.id} entry={entry} />)
+        entries.map((entry) => <ChatEntryCard key={chatEntryKey(entry)} entry={entry} actions={renderActions?.(entry)} />)
       )}
     </div>
   );

@@ -14,8 +14,7 @@
 //!   fail-closed resume (`session/resume` -> `session/load` with replay quarantine -> error),
 //!   shared `transport.rs` + `spawn_with_duplex`, short-lived dispatch permit, single lead op
 //!   slot + mid-turn steering without clobbering `active_turn_id`, shared cancel path with
-//!   `InterruptSettled`, strict `acr_world`-only MCP loading, and draining PTY release gated on
-//!   `supports_close()`.
+//!   `InterruptSettled`, strict `acr_world`-only MCP loading, and native session close.
 
 pub mod wire;
 
@@ -36,7 +35,7 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::discovery::{
-    discover_acp_vendor_binary, probe_cli_version, qualify_observed_schema_hash_for_vendor,
+    discover_acp_vendor_binary, qualify_observed_schema_hash_for_vendor,
     validate_explicit_executable, verify_vendor_artifact_identity, ResolvedBinary, SemVer,
     VersionPolicy,
 };
@@ -46,9 +45,9 @@ use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, Super
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
-    SessionReleaseReceipt, TurnOutcome, VerifiedLaunchPlan,
+    TurnOutcome, VerifiedLaunchPlan,
 };
-use crate::trait_def::{AgentDriver, DriverEventChannels, DriverSession};
+use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
     spawn_ndjson_reader, spawn_ndjson_reader_cancellable, teardown_supervised_transport,
@@ -57,9 +56,10 @@ use crate::transport::{
 };
 
 use self::wire::{
-    build_acp_permission_cancelled_reply, build_acp_permission_selected_reply, normalize_acp_frame,
-    resolve_acp_permission_option, AcpInboundFrame, AcpInitializeResult, AcpNormalizerState,
-    AcpNotification, AcpRequest, AcpRequestId,
+    acp_prompt_usage, acp_reported_model, build_acp_permission_cancelled_reply,
+    build_acp_permission_selected_reply, normalize_acp_frame, resolve_acp_permission_option,
+    AcpInboundFrame, AcpInitializeResult, AcpNormalizerState, AcpNotification, AcpRequest,
+    AcpRequestId,
 };
 
 pub const AGY_PINNED_VERSION: &str = "1.5.15";
@@ -126,6 +126,7 @@ pub struct GenericAcpDriver {
     vendor: AcpVendor,
     manifest: DriverManifest,
     version_policy: VersionPolicy,
+    live_probe: crate::health::LiveProbeCache,
     executable_override: Option<PathBuf>,
 }
 
@@ -144,7 +145,7 @@ impl GenericAcpDriver {
                     "Antigravity ACP (agy acp)",
                     AGY_PINNED_VERSION,
                     AGY_SCHEMA_HASH,
-                    SemVer::new(1, 5, 0),
+                    SemVer::new(1, 5, 15),
                     (1, 5),
                 ),
                 AcpVendor::GeminiCli => (
@@ -186,7 +187,6 @@ impl GenericAcpDriver {
                     supports_session_load: false,
                     supports_session_resume: vendor == AcpVendor::Antigravity,
                     supports_native_slash_commands: true,
-                    supports_pty_handoff: false,
                     supports_rate_limit_events: false,
                     default_subagent_tier: SubagentInteractionTier::SteerViaLead,
                 },
@@ -198,6 +198,7 @@ impl GenericAcpDriver {
                 allowed_prerelease_prefix: None,
             },
             executable_override: None,
+            live_probe: Default::default(),
         }
     }
 
@@ -221,21 +222,69 @@ impl GenericAcpDriver {
         Ok(resolved)
     }
 
-    /// Safe zero-token live probe that spawns `agy.exe acp --stdio`, runs `initialize` +
-    /// `session/new` (in temp dir, zero prompts sent), validates `protocolVersion == 1`, and
-    /// terminates the supervised process tree cleanly.
+    /// Initializes the installed CLI in an empty temporary home without sending a model turn.
     pub async fn probe_live_handshake(&self) -> DriverResult<(AcpInitializeResult, String)> {
         let resolved = self.resolve_executable()?;
-        let cwd = std::env::temp_dir();
-        let args = self.vendor.base_args();
-        let mut proc = spawn_supervised_stdio(
-            "acp-probe".to_string(),
-            &resolved.canonical_path,
-            &args,
-            &cwd,
-            4992,
-            &BTreeMap::new(),
-        )?;
+        let (init, session, _) = self.probe_at(&resolved, true, false).await?;
+        Ok((init, session))
+    }
+
+    fn probe(&self) -> crate::health::HarnessProbe<'_> {
+        let observe_schema: fn(&str) -> String = match self.vendor {
+            AcpVendor::Antigravity => |banner| {
+                qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("agy"), banner)
+            },
+            AcpVendor::GeminiCli => |banner| {
+                qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("gemini"), banner)
+            },
+            AcpVendor::OpenCode => |banner| {
+                qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("opencode"), banner)
+            },
+        };
+        crate::health::HarnessProbe {
+            manifest: &self.manifest,
+            policy: &self.version_policy,
+            cache: &self.live_probe,
+            observe_schema,
+        }
+    }
+
+    async fn probe_at(
+        &self,
+        resolved: &ResolvedBinary,
+        isolated: bool,
+        usage_requested: bool,
+    ) -> DriverResult<(AcpInitializeResult, String, crate::health::ProbeDetails)> {
+        let workspace = crate::health::ProbeWorkspace::new()?;
+        let cwd = &workspace.0;
+        let mut args = self.vendor.base_args();
+        if self.vendor == AcpVendor::Antigravity {
+            args.extend([
+                "--include-default-customizations=false".into(),
+                "--disable-telemetry".into(),
+            ]);
+            if isolated {
+                args.extend(["--app-data-dir".into(), cwd.to_string_lossy().into_owned()]);
+            }
+        }
+        let mut proc = if isolated {
+            crate::process::spawn_isolated_handshake(
+                "acp-probe".into(),
+                &resolved.canonical_path,
+                &args,
+                cwd,
+                4992,
+            )?
+        } else {
+            spawn_supervised_stdio(
+                "acp-probe".into(),
+                &resolved.canonical_path,
+                &args,
+                cwd,
+                4992,
+                &BTreeMap::new(),
+            )?
+        };
 
         let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
         let pending: PendingRpcTable<AcpRequestId> = PendingRpcTable::default();
@@ -250,6 +299,7 @@ impl GenericAcpDriver {
                     if let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(&line) {
                         if let (Some(id), None) = (frame.id, frame.method) {
                             let res = match frame.error {
+                                Some(err) if err.code == -32000 => Err(DriverError::AuthRequired),
                                 Some(err) => Err(DriverError::Protocol(format!(
                                     "acp rpc error {}: {}",
                                     err.code, err.message
@@ -270,6 +320,11 @@ impl GenericAcpDriver {
             },
         );
 
+        let _tasks = crate::health::ProbeTasks([
+            reader_task.abort_handle(),
+            writer_task.abort_handle(),
+            proc.stderr_task.abort_handle(),
+        ]);
         let result = async {
             let init_val = call_rpc_with_timeout(
                 &writer,
@@ -290,7 +345,20 @@ impl GenericAcpDriver {
                 DriverError::Protocol(format!("invalid ACP initialize result: {err}"))
             })?;
             init.validate()?;
+            if self.vendor == AcpVendor::Antigravity
+                && (!is_agy_initialize(&init)
+                    || !init.supports_resume()
+                    || !init.supports_agy_system_prompt_append()
+                    || !init.supports_agy_prompt_steering())
+            {
+                return Err(DriverError::Protocol(
+                    "Antigravity initialize missing required capability or identity".into(),
+                ));
+            }
 
+            if isolated {
+                return Ok((init, String::new(), Value::Null));
+            }
             let sess_val = call_rpc_with_timeout(
                 &writer,
                 &pending,
@@ -312,20 +380,57 @@ impl GenericAcpDriver {
             let session_id = sess_val
                 .get("sessionId")
                 .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| DriverError::Protocol("ACP session/new missing sessionId".into()))?
                 .to_string();
-            Ok((init, session_id))
+            Ok((init, session_id, sess_val))
         }
         .await;
 
-        let _ = proc
+        let proof = proc
             .tree_guard
             .terminate_and_verify(&mut proc.child, None)
             .await;
-        reader_task.abort();
-        writer_task.abort();
-        proc.stderr_task.abort();
-        result
+        if cfg!(windows) && !proof.verified_dead {
+            return Err(DriverError::VerificationFailed(
+                "probe process tree did not confirm termination".into(),
+            ));
+        }
+        let (init, session_id, session) = result?;
+        let verified_account = acp_probe_details(&session, None).auth
+            == acr_core::harness_health::HarnessAuth::SignedIn;
+        let usage = if usage_requested
+            && !isolated
+            && self.vendor == AcpVendor::Antigravity
+            && verified_account
+        {
+            crate::health::read_probe_json(resolved, cwd, &["usage", "--json"]).await
+        } else {
+            None
+        };
+        let mut details = acp_probe_details(&session, usage.as_ref());
+        details.acp_attachment_capabilities = acp_attachment_capabilities(&init);
+        if usage_requested && verified_account {
+            let mut snapshot = acr_core::history::ProviderUsage::empty(
+                HarnessKind::Acp,
+                Some("TOKEN_HISTORY_UNAVAILABLE".into()),
+            );
+            snapshot.windows = details
+                .quota
+                .iter()
+                .filter(|window| crate::provider_usage::safe_name(&window.label))
+                .take(64)
+                .map(|window| acr_core::history::ProviderUsageWindow {
+                    bucket: window.label.clone(),
+                    utilization: window.used_percent.map(|used| (used / 100.0).min(1.0)),
+                    resets_at: window.resets_at,
+                    window_minutes: window.window_minutes,
+                    confidence: acr_core::ledgers::QuotaConfidence::Authoritative,
+                })
+                .collect();
+            details.provider_usage = Some(snapshot);
+        }
+        Ok((init, session_id, details))
     }
 
     /// Spawns a live `AcpSession` over arbitrary `AsyncRead`/`AsyncWrite` duplex streams (`P1.16`).
@@ -346,7 +451,7 @@ impl GenericAcpDriver {
         const MAX_PRE_BIND_EVENTS: usize = 256;
 
         let (control_tx, control_rx) = mpsc::channel(128);
-        let (delta_tx, delta_rx) = mpsc::channel(512);
+        let (delta_tx, display) = DriverDeltaSender::channel(512);
         let (fault_tx, fault_rx) = watch::channel::<Option<String>>(None);
         let (startup_done_tx, startup_done_rx) = watch::channel(false);
         let (reader_cancel_tx, reader_cancel_rx) = watch::channel(false);
@@ -410,6 +515,8 @@ impl GenericAcpDriver {
         let bound_worktree_root = PathBuf::from(&request.canonical_cwd);
         let normalizer = Arc::new(Mutex::new(AcpNormalizerState {
             approval_mode: request.approval_mode,
+            trusted_commands: request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
+            requested_model: request.model_slug.clone(),
             vendor_uses_usage_for_wake_completion: self.vendor == AcpVendor::Antigravity,
             bound_worktree_root: Some(bound_worktree_root),
             ..Default::default()
@@ -578,7 +685,30 @@ impl GenericAcpDriver {
                         }
                         let res = match frame.error {
                             Some(err) => {
-                                Err(DriverError::Protocol(format!("acp rpc error {}", err.code)))
+                                if err.code == -32000
+                                    && err.message.eq_ignore_ascii_case("Authentication required")
+                                {
+                                    Err(DriverError::AuthRequired)
+                                } else if [
+                                    "no active turn",
+                                    "no active prompt",
+                                    "turn has already ended",
+                                ]
+                                .iter()
+                                .any(|message| err.message.to_ascii_lowercase().contains(message))
+                                {
+                                    Err(DriverError::StaleTurn {
+                                        expected: String::new(),
+                                        active: None,
+                                    })
+                                } else if err.code == -32000 {
+                                    Err(DriverError::AuthRequired)
+                                } else {
+                                    Err(DriverError::Protocol(format!(
+                                        "acp rpc error {}",
+                                        err.code
+                                    )))
+                                }
                             }
                             None => Ok(frame.result.unwrap_or(Value::Null)),
                         };
@@ -588,6 +718,25 @@ impl GenericAcpDriver {
                     let fence_snap = reader_fence.lock().await.clone();
                     let captured_policy_epoch = reader_policy_epoch.load(Ordering::Acquire);
                     let captured_turn_epoch = reader_turn_epoch.load(Ordering::Acquire);
+                    if frame.method.as_deref() == Some("session/update") {
+                        let command_bytes = frame
+                            .params
+                            .as_ref()
+                            .and_then(|params| params.pointer("/update/availableCommands"))
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|command| command["name"].as_str())
+                            .fold(0usize, |total, name| {
+                                total.saturating_add(name.len().saturating_mul(3))
+                            });
+                        if command_bytes > crate::transport::MAX_RETAINED_INBOUND_BYTES {
+                            return Err(DriverError::ControlBackpressure(format!(
+                                "ACP command catalog exceeded budget ({} bytes)",
+                                crate::transport::MAX_RETAINED_INBOUND_BYTES,
+                            )));
+                        }
+                    }
                     let norm_out = {
                         let mut norm = reader_norm.lock().await;
                         if norm.quarantining_load_replay {
@@ -774,15 +923,7 @@ impl GenericAcpDriver {
         // P0.1: Verify exact anchored Antigravity ACP server identity on handshake (`agentInfo.name`)
         // so a masquerading server cannot pass qualification via loose substring or bare version!
         if self.vendor == AcpVendor::Antigravity {
-            let is_agy = init
-                .agent_info
-                .as_ref()
-                .map(|info| {
-                    let n = info.name.trim();
-                    n == "Antigravity ACP Server" || n == "Antigravity"
-                })
-                .unwrap_or(false);
-            if !is_agy {
+            if !is_agy_initialize(&init) {
                 abort_bootstrap(
                     &writer,
                     &pending_rpcs,
@@ -800,7 +941,6 @@ impl GenericAcpDriver {
 
         let steers_with_prompt = init.supports_agy_prompt_steering();
         let supports_close = init.supports_close();
-        let supports_resume_or_load = init.supports_resume() || init.supports_load();
         let mcp_servers = match load_mcp_servers_for_acp(request.mcp_config_path.as_deref()) {
             Ok(v) => v,
             Err(err) => {
@@ -815,14 +955,26 @@ impl GenericAcpDriver {
                 return Err(err);
             }
         };
+        normalizer.lock().await.world_server_offered = mcp_servers
+            .as_array()
+            .is_some_and(|servers| !servers.is_empty());
+        // A new session of an agent that takes no system prompt gets the app's guide with its
+        // first prompt.
+        let mut first_prompt_guide = None;
 
         // 2. Open or resume ACP session (`P1.9`):
         //    - Validate `resume.canonical_cwd == request.canonical_cwd` before resuming.
         //    - NEVER pre-bind `bound_session_id` before provider resume succeeds!
         //    - Verify returned `sessionId` matches requested resume sessionId if echoed.
         //    - On `session/load`, fail closed if replay never settles quiet within the 2s bound!
-        let session_id = if let Some(resume) = &request.resume_binding {
-            if resume.canonical_cwd != request.canonical_cwd {
+        let (session_id, mut config_options, mut actual_model, mut mode_state) = if let Some(
+            resume,
+        ) =
+            &request.resume_binding
+        {
+            if resume.canonical_cwd != request.canonical_cwd
+                || resume.trust_profile != request.trust_profile
+            {
                 abort_bootstrap(
                     &writer,
                     &pending_rpcs,
@@ -887,7 +1039,16 @@ impl GenericAcpDriver {
                     }
                 }
                 normalizer.lock().await.bound_session_id = Some(resume.harness_session_id.clone());
-                resume.harness_session_id.clone()
+                (
+                    resume.harness_session_id.clone(),
+                    resp_val
+                        .get("configOptions")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    acp_reported_model(&resp_val),
+                    resp_val.get("modes").cloned().unwrap_or_default(),
+                )
             } else if init.supports_load() {
                 {
                     let mut norm = normalizer.lock().await;
@@ -977,7 +1138,16 @@ impl GenericAcpDriver {
                             .into(),
                     ));
                 }
-                resume.harness_session_id.clone()
+                (
+                    resume.harness_session_id.clone(),
+                    resp_val
+                        .get("configOptions")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    acp_reported_model(&resp_val),
+                    resp_val.get("modes").cloned().unwrap_or_default(),
+                )
             } else {
                 abort_bootstrap(
                     &writer,
@@ -996,21 +1166,30 @@ impl GenericAcpDriver {
                 "cwd": request.canonical_cwd,
                 "mcpServers": mcp_servers,
             });
-            if init.supports_agy_system_prompt_append() {
-                if let Some(world_dir) = &request.world_skill_dir {
-                    let prompt_path = PathBuf::from(world_dir).join("world_prompt.txt");
-                    if let Ok(prompt_txt) = std::fs::read_to_string(prompt_path) {
-                        if let Some(obj) = new_params.as_object_mut() {
-                            obj.insert(
-                                "_meta".to_string(),
-                                json!({
-                                    "antigravity": {
-                                        "systemPrompt": { "append": prompt_txt }
-                                    }
-                                }),
-                            );
-                        }
-                    }
+            let guide = match crate::codex::load_world_prompt_instructions(
+                request.world_skill_dir.as_deref(),
+            ) {
+                Ok(guide) => guide,
+                Err(err) => {
+                    abort_bootstrap(
+                        &writer,
+                        &pending_rpcs,
+                        process_handles,
+                        reader_task,
+                        writer_task,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            if let Some(guide) = guide {
+                if !init.supports_agy_system_prompt_append() {
+                    first_prompt_guide = Some(guide);
+                } else if let Some(obj) = new_params.as_object_mut() {
+                    obj.insert(
+                        "_meta".to_string(),
+                        json!({ "antigravity": { "systemPrompt": { "append": guide } } }),
+                    );
                 }
             }
             let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
@@ -1059,15 +1238,154 @@ impl GenericAcpDriver {
                     "ACP session/new missing sessionId".into(),
                 ));
             };
-            sid.to_string()
+            (
+                sid.to_string(),
+                resp.get("configOptions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                acp_reported_model(&resp),
+                resp.get("modes").cloned().unwrap_or_default(),
+            )
         };
 
+        let requested_options = [
+            (
+                "model",
+                (!request.model_slug.is_empty()).then_some(request.model_slug.as_str()),
+            ),
+            ("thought_level", request.effort.as_deref()),
+        ];
+        for (category, value) in requested_options
+            .into_iter()
+            .filter_map(|(category, value)| value.map(|value| (category, value)))
+        {
+            let option = config_options
+                .iter()
+                .find(|option| option.get("category").and_then(Value::as_str) == Some(category));
+            let config_id = if category == "model" && self.vendor == AcpVendor::Antigravity {
+                option
+                    .and_then(|option| option.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("model")
+            } else {
+                let Some(option) = option else { continue };
+                let Some(id) = option.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if option.get("currentValue").and_then(Value::as_str) == Some(value)
+                    || !option
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .is_some_and(|choices| {
+                            choices.iter().any(|choice| {
+                                choice.get("value").and_then(Value::as_str) == Some(value)
+                            })
+                        })
+                {
+                    continue;
+                }
+                id
+            };
+            let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
+            let config_result = call_rpc_with_timeout(
+                &writer,
+                &pending_rpcs,
+                rid.clone(),
+                &AcpRequest {
+                    jsonrpc: "2.0",
+                    id: rid,
+                    method: "session/set_config_option",
+                    params: json!({ "sessionId": session_id, "configId": config_id, "value": value }),
+                },
+                ACP_RPC_TIMEOUT,
+                false,
+                "session/set_config_option",
+            ).await;
+            match config_result {
+                Ok(result) => {
+                    if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
+                        config_options.clone_from(options);
+                    }
+                    if category == "model" {
+                        actual_model = acp_reported_model(&result);
+                        if let Some(modes) = result.get("modes") {
+                            mode_state = modes.clone();
+                        }
+                    }
+                }
+                Err(err) => {
+                    abort_bootstrap(
+                        &writer,
+                        &pending_rpcs,
+                        process_handles,
+                        reader_task,
+                        writer_task,
+                    )
+                    .await;
+                    return Err(
+                        if category == "model" && matches!(err, DriverError::Protocol(_)) {
+                            DriverError::HarnessRejected(
+                                acr_core::error::RejectionCode::UnsupportedModel,
+                            )
+                        } else {
+                            err
+                        },
+                    );
+                }
+            }
+        }
+
+        let plan_supported = mode_state["availableModes"]
+            .as_array()
+            .is_some_and(|modes| modes.iter().any(|mode| mode["id"] == "plan"));
+        let mut smart_approval = acp_smart_approval(&mode_state);
+        let native_mode = mode_state.get("currentModeId").and_then(Value::as_str);
+        let desired = if request.approval_mode == ApprovalMode::Smart && smart_approval.available {
+            Some("auto")
+        } else if native_mode.is_some_and(|mode| mode != "default") {
+            Some("default")
+        } else {
+            None
+        };
+        if let Some(mode) = desired.filter(|mode| native_mode != Some(*mode)) {
+            if let Err(err) =
+                set_acp_native_mode(&writer, &pending_rpcs, &next_id, &session_id, mode).await
+            {
+                if mode == "auto"
+                    && matches!(err, DriverError::Protocol(_))
+                    && native_mode == Some("default")
+                {
+                    smart_approval = acr_core::approval_modes::SmartApproval::unavailable(
+                        acr_core::approval_modes::SmartUnavailableReason::Account,
+                    );
+                } else {
+                    abort_bootstrap(
+                        &writer,
+                        &pending_rpcs,
+                        process_handles,
+                        reader_task,
+                        writer_task,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
+        if request.approval_mode == ApprovalMode::Smart && !smart_approval.available {
+            normalizer.lock().await.approval_mode = ApprovalMode::AutoWorkspace;
+        }
         let bound_fence = SessionFence {
             harness_session_id: Some(session_id.clone()),
             ..base_fence
         };
         {
-            normalizer.lock().await.bound_session_id = Some(session_id.clone());
+            let mut norm = normalizer.lock().await;
+            norm.bound_session_id = Some(session_id.clone());
+            norm.review_plan_supported = plan_supported;
+            norm.trusted_commands =
+                request.trust_profile == acr_core::domain::TrustProfile::UserTrusted;
+            norm.actual_model = actual_model;
             *fence_shared.lock().await = bound_fence.clone();
         }
 
@@ -1104,10 +1422,32 @@ impl GenericAcpDriver {
                         },
                     })
                     .map_err(|_| DriverError::Closed)?;
+                if plan_supported {
+                    control_tx
+                        .try_send(FencedDriverEvent {
+                            fence: bound_fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::CommandCatalogDiscovered {
+                                entries: vec![acr_core::command_registry::native_plan_command(
+                                    true,
+                                )],
+                            },
+                        })
+                        .map_err(|_| DriverError::Closed)?;
+                }
                 let buffered: Vec<(bool, FencedDriverEvent)> = std::mem::take(&mut g.events)
                     .into_iter()
                     .map(|(is_ctrl, mut ev)| {
                         ev.fence = bound_fence.clone();
+                        if let DriverEvent::CommandCatalogDiscovered { entries } = &mut ev.event {
+                            if plan_supported
+                                && !entries.iter().any(|entry| entry.command_id == "plan")
+                            {
+                                entries.push(acr_core::command_registry::native_plan_command(true));
+                            }
+                        }
                         (is_ctrl, ev)
                     })
                     .collect();
@@ -1146,8 +1486,11 @@ impl GenericAcpDriver {
             fence: bound_fence,
             session_id,
             steers_with_prompt,
+            attachment_caps: acp_attachment_capabilities(&init),
+            resource_links: init.prompt_capability("resourceLink"),
+            canonical_cwd: request.canonical_cwd.clone(),
             supports_close,
-            supports_resume_or_load,
+            first_prompt_guide: std::sync::Mutex::new(first_prompt_guide),
             dispatch_permit: Arc::new(Mutex::new(())),
             policy_epoch,
             turn_epoch,
@@ -1171,10 +1514,17 @@ impl GenericAcpDriver {
         Ok((
             Box::new(session),
             DriverEventChannels {
+                launch_details: Some(acr_core::briefing::DriverLaunchDetails {
+                    smart_approval,
+                    ..Default::default()
+                }),
+                world_tools_available: request.mcp_config_path.is_some(),
                 control: control_rx,
-                deltas: delta_rx,
+                deltas: display.deltas,
+                snapshots: display.snapshots,
                 fault: fault_rx,
                 startup_done: startup_done_rx,
+                delta_loss: display.loss,
             },
         ))
     }
@@ -1249,13 +1599,49 @@ impl AgentDriver for GenericAcpDriver {
 
     async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
         let resolved = self.resolve_executable()?;
-        let banner = probe_cli_version(&resolved).await?;
-        let observed_schema = qualify_observed_schema_hash_for_vendor(
-            HarnessKind::Acp,
-            Some(self.vendor.binary_name()),
-            &banner,
-        );
-        Ok(self.version_policy.evaluate(&banner, &observed_schema))
+        self.probe()
+            .compatibility(&resolved, || async {
+                Ok(self.probe_at(&resolved, false, false).await?.2)
+            })
+            .await
+    }
+
+    async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
+        self.probe()
+            .health(self.resolve_executable(), |resolved| async move {
+                Ok(self.probe_at(&resolved, false, false).await?.2)
+            })
+            .await
+    }
+
+    async fn read_provider_usage(&self) -> acr_core::history::ProviderUsage {
+        use acr_core::history::ProviderUsage;
+        let unavailable = |note: &str| ProviderUsage::empty(HarnessKind::Acp, Some(note.into()));
+        if self.vendor != AcpVendor::Antigravity {
+            return unavailable("PROVIDER_USAGE_UNAVAILABLE");
+        }
+        let Ok(binary) = self.resolve_executable() else {
+            return unavailable("DRIVER_UNAVAILABLE");
+        };
+        match self.probe_at(&binary, false, true).await {
+            Ok((_, _, details)) => details
+                .provider_usage
+                .unwrap_or_else(|| unavailable("ACCOUNT_NOT_VERIFIED")),
+            Err(DriverError::AuthRequired) => unavailable("HARNESS_SIGNED_OUT"),
+            Err(_) => unavailable("PROVIDER_USAGE_UNAVAILABLE"),
+        }
+    }
+
+    fn preview_launch(
+        &self,
+        request: &DriverLaunchRequest,
+    ) -> acr_core::briefing::DriverLaunchDetails {
+        let executable = self
+            .resolve_executable()
+            .ok()
+            .map(|path| path.canonical_path.to_string_lossy().into_owned());
+        let args = self.vendor.base_args_for_mode(request.approval_mode);
+        acp_launch_details(self.vendor, request, executable.as_deref(), &args, None)
     }
 
     async fn prepare_launch(
@@ -1263,54 +1649,24 @@ impl AgentDriver for GenericAcpDriver {
         request: DriverLaunchRequest,
     ) -> DriverResult<VerifiedLaunchPlan> {
         let resolved = self.resolve_executable()?;
-        let banner = probe_cli_version(&resolved).await?;
-        let observed_schema = qualify_observed_schema_hash_for_vendor(
-            HarnessKind::Acp,
-            Some(self.vendor.binary_name()),
-            &banner,
-        );
-        let compat = self.version_policy.evaluate(&banner, &observed_schema);
-        match compat {
-            SchemaCompatibility::Verified {
-                cli_version,
-                schema_hash,
-            } => {
-                let policy_revision = derive_launch_policy_revision(&request);
-                Ok(VerifiedLaunchPlan::new_verified(
-                    self.manifest.driver_id.clone(),
-                    resolved.path.to_string_lossy().into_owned(),
-                    Some(resolved.canonical_path.to_string_lossy().into_owned()),
-                    Some(resolved.sha256),
-                    cli_version,
-                    schema_hash,
-                    self.manifest.capabilities.clone(),
-                    request,
-                    policy_revision,
-                ))
-            }
-            SchemaCompatibility::ReadOnlyDrift {
-                cli_version,
-                reason,
-                ..
-            } => Err(DriverError::SchemaDrift {
-                // P0.7: Store parsed semver or static tag, never raw untrusted banner text.
-                cli_version: SemVer::parse_from_banner(&cli_version)
-                    .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
-                    .unwrap_or_else(|| "unrecognized".to_string()),
-                reason,
-            }),
-            SchemaCompatibility::Refused {
-                cli_version,
-                reason,
-            } => Err(DriverError::SchemaDrift {
-                cli_version: cli_version
-                    .as_deref()
-                    .and_then(SemVer::parse_from_banner)
-                    .map(|v| format!("{}.{}.{}", v.major, v.minor, v.patch))
-                    .unwrap_or_else(|| "unrecognized".to_string()),
-                reason,
-            }),
-        }
+        let (cli_version, schema_hash) = self
+            .probe()
+            .qualify(&resolved, || async {
+                Ok(self.probe_at(&resolved, false, false).await?.2)
+            })
+            .await?;
+        let policy_revision = derive_launch_policy_revision(&request);
+        Ok(VerifiedLaunchPlan::new_verified(
+            self.manifest.driver_id.clone(),
+            resolved.path.to_string_lossy().into_owned(),
+            Some(resolved.canonical_path.to_string_lossy().into_owned()),
+            Some(resolved.sha256),
+            cli_version,
+            schema_hash,
+            self.manifest.capabilities.clone(),
+            request,
+            policy_revision,
+        ))
     }
 
     async fn spawn_session(
@@ -1333,6 +1689,13 @@ impl AgentDriver for GenericAcpDriver {
             &plan.request.env_allowlist,
         )?;
 
+        let mut launch_details = acp_launch_details(
+            self.vendor,
+            &plan.request,
+            exe_path.to_str(),
+            &args,
+            Some(proc.environment_names),
+        );
         let proof_sink = Arc::new(std::sync::Mutex::new(None));
         let handles = AcpProcessHandles {
             child: proc.child,
@@ -1354,11 +1717,18 @@ impl AgentDriver for GenericAcpDriver {
             )
             .await
         {
-            Ok(pair) => Ok(pair),
+            Ok((session, mut channels)) => {
+                if let Some(bootstrap) = channels.launch_details.take() {
+                    launch_details.smart_approval = bootstrap.smart_approval;
+                }
+                channels.launch_details = Some(launch_details);
+                Ok((session, channels))
+            }
             Err(err) => {
                 let proof = proof_sink.lock().unwrap_or_else(|e| e.into_inner()).take();
                 Err(DriverError::PostSpawnFailed {
                     reason: err.to_string(),
+                    rejection_code: None,
                     termination_proof: proof,
                 })
             }
@@ -1373,8 +1743,12 @@ struct AcpSession {
     fence: SessionFence,
     session_id: String,
     steers_with_prompt: bool,
+    attachment_caps: acr_core::attachments::AcpAttachmentCapabilities,
+    resource_links: bool,
+    canonical_cwd: String,
     supports_close: bool,
-    supports_resume_or_load: bool,
+    /// The app's guide, still to be sent with the first prompt of this session.
+    first_prompt_guide: std::sync::Mutex<Option<String>>,
     /// Single cutover gate serializing prompt enqueue, `session/cancel`, and `SetApprovalMode` (`P0.6`).
     dispatch_permit: Arc<Mutex<()>>,
     /// Atomic policy epoch incremented on `SetApprovalMode` to revoke queued reader auto-grants (`P0.6`).
@@ -1386,7 +1760,7 @@ struct AcpSession {
     normalizer: Arc<Mutex<AcpNormalizerState>>,
     next_id: Arc<AtomicI64>,
     control_tx: mpsc::Sender<FencedDriverEvent>,
-    delta_tx: mpsc::Sender<FencedDriverEvent>,
+    delta_tx: DriverDeltaSender,
     pub_queue: BoundedEventPublisher,
     fault_tx: watch::Sender<Option<String>>,
     _startup_done_tx: watch::Sender<bool>,
@@ -1421,11 +1795,36 @@ impl AcpSession {
     }
 
     /// Dispatches a lead `session/prompt` reserving the single lead turn slot (`P1.10`).
+    fn prompt_blocks(
+        &self,
+        mut text: String,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
+    ) -> DriverResult<Vec<Value>> {
+        if !self.resource_links {
+            crate::trait_def::append_file_mentions(&mut text, mentions);
+        }
+        let native = acp_attachment_blocks(&mut text, files, self.attachment_caps)?;
+        let mut blocks = vec![json!({ "type": "text", "text": text })];
+        if self.resource_links {
+            blocks.extend(mentions.iter().map(|mention| {
+                let path = std::path::Path::new(&self.canonical_cwd).join(&mention.path);
+                json!({ "type": "resource_link", "uri": attachment_uri(&path), "name": mention.path })
+            }));
+        }
+        blocks.extend(native);
+        Ok(blocks)
+    }
+
     async fn dispatch_lead_prompt(
         &self,
         client_request_id: String,
         text: String,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
+        plan: bool,
     ) -> DriverResult<()> {
+        let mut blocks = self.prompt_blocks(text, mentions, files)?;
         let turn_id = client_request_id.clone();
         let rpc_id = self.next_rpc_id();
 
@@ -1445,8 +1844,25 @@ impl AcpSession {
                     )));
                 }
                 norm.active_turn_id = Some(turn_id.clone());
+                norm.review_plan_active = plan;
             }
 
+            if plan {
+                if let Err(error) = set_acp_native_mode(
+                    &self.writer,
+                    &self.pending_rpcs,
+                    &self.next_id,
+                    &self.session_id,
+                    "plan",
+                )
+                .await
+                {
+                    let mut norm = self.normalizer.lock().await;
+                    norm.active_turn_id = None;
+                    norm.review_plan_active = false;
+                    return Err(error);
+                }
+            }
             let rx = match self.pending_rpcs.insert(rpc_id.clone()).await {
                 Ok(r) => r,
                 Err(err) => {
@@ -1455,6 +1871,25 @@ impl AcpSession {
                 }
             };
 
+            let guide = self
+                .first_prompt_guide
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+            if let Some(guide) = guide.as_ref().filter(|_| {
+                !blocks[0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with('/'))
+            }) {
+                let text = blocks[0]["text"].as_str().unwrap_or_default();
+                blocks[0]["text"] = json!(format!(
+                    "=== Campus guide ===
+{guide}
+=== End of guide ===
+
+{text}"
+                ));
+            }
             if let Err(err) = self
                 .writer
                 .send_json(&AcpRequest {
@@ -1463,13 +1898,19 @@ impl AcpSession {
                     method: "session/prompt",
                     params: json!({
                         "sessionId": self.session_id,
-                        "prompt": [{ "type": "text", "text": text }],
+                        "prompt": blocks,
                     }),
                 })
                 .await
             {
                 self.pending_rpcs.remove(&rpc_id).await;
                 self.normalizer.lock().await.active_turn_id = None;
+                if guide.is_some() {
+                    *self
+                        .first_prompt_guide
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner()) = guide;
+                }
                 return Err(err);
             }
             rx
@@ -1500,27 +1941,54 @@ impl AcpSession {
         let turn_epoch = Arc::clone(&self.turn_epoch);
         let writer_timeout_fence = self.writer.clone();
         let pending_cleanup = self.pending_rpcs.clone();
+        let next = self.next_id.clone();
+        let session_id = self.session_id.clone();
         tokio::spawn(async move {
             // P1.10: Bound lead `session/prompt` waiter lifetime and qualify exact ACP `stopReason`!
             let mut timed_out = false;
+            let mut reported_events = Vec::new();
             let outcome = match tokio::time::timeout(ACP_LEAD_PROMPT_TIMEOUT, rx).await {
-                Ok(Ok(Ok(val))) => match val.get("stopReason").and_then(Value::as_str) {
-                    Some("end_turn" | "max_tokens" | "stop_sequence" | "refusal" | "tool_use") => {
-                        TurnOutcome::Completed
+                Ok(Ok(Ok(val))) => {
+                    let norm = normalizer.lock().await;
+                    let actual_model =
+                        acp_reported_model(&val).or_else(|| norm.actual_model.clone());
+                    if let Some(model) = &actual_model {
+                        reported_events.push(DriverEvent::TurnModelReported {
+                            turn_id: turn_id.clone(),
+                            actual_model: model.clone(),
+                        });
                     }
-                    Some("cancelled") => TurnOutcome::Cancelled,
-                    Some("error" | "failed") => TurnOutcome::Failed {
-                        error_message: "ACP session/prompt reported error stopReason".to_string(),
-                    },
-                    Some(other) => TurnOutcome::Failed {
-                        error_message: format!(
-                            "ACP session/prompt returned unrecognized stopReason `{other}`"
-                        ),
-                    },
-                    None => TurnOutcome::Failed {
-                        error_message: "ACP session/prompt response missing stopReason".to_string(),
-                    },
-                },
+                    if let Some(sample) = acp_prompt_usage(
+                        &fence,
+                        &turn_id,
+                        &rpc_id,
+                        norm.requested_model.clone(),
+                        actual_model,
+                        &val,
+                        Utc::now(),
+                    ) {
+                        reported_events.push(DriverEvent::UsageReported { sample });
+                    }
+                    match val.get("stopReason").and_then(Value::as_str) {
+                        Some(
+                            "end_turn" | "max_tokens" | "stop_sequence" | "refusal" | "tool_use",
+                        ) => TurnOutcome::Completed,
+                        Some("cancelled") => TurnOutcome::Cancelled,
+                        Some("error" | "failed") => TurnOutcome::Failed {
+                            error_message: "ACP session/prompt reported error stopReason"
+                                .to_string(),
+                        },
+                        Some(other) => TurnOutcome::Failed {
+                            error_message: format!(
+                                "ACP session/prompt returned unrecognized stopReason `{other}`"
+                            ),
+                        },
+                        None => TurnOutcome::Failed {
+                            error_message: "ACP session/prompt response missing stopReason"
+                                .to_string(),
+                        },
+                    }
+                }
                 Ok(Ok(Err(err))) => TurnOutcome::Failed {
                     error_message: err.to_string(),
                 },
@@ -1536,6 +2004,25 @@ impl AcpSession {
                     }
                 }
             };
+            if plan && !timed_out {
+                let mode = if normalizer.lock().await.approval_mode == ApprovalMode::Smart {
+                    "auto"
+                } else {
+                    "default"
+                };
+                if set_acp_native_mode(
+                    &writer_timeout_fence,
+                    &pending_cleanup,
+                    &next,
+                    &session_id,
+                    mode,
+                )
+                .await
+                .is_err()
+                {
+                    writer_timeout_fence.close();
+                }
+            }
             turn_epoch.fetch_add(1, Ordering::SeqCst);
             {
                 let mut norm = normalizer.lock().await;
@@ -1543,31 +2030,37 @@ impl AcpSession {
                     norm.active_turn_id = None;
                     norm.cancel_in_progress = false;
                 }
+                norm.review_plan_active = false;
+                norm.pending_file_diffs.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
                 norm.revoke_all_pending_permissions();
             }
             turn_settled.notify_waiters();
-            if let Err(err) = emit_fenced_event(
-                &control_tx,
-                &delta_tx,
-                true,
-                FencedDriverEvent {
-                    fence: fence.clone(),
-                    thread_scope: ThreadScope::Lead,
-                    origin: EventOrigin::LiveTurn,
-                    emitted_at: Utc::now(),
-                    event: DriverEvent::TurnTerminal { turn_id, outcome },
-                },
-            )
-            .await
-            {
-                let reason = format!("ACP TurnTerminal control emit faulted: {err}");
-                pub_queue.mark_faulted();
-                let _ = reader_cancel_tx.send(true);
-                writer_timeout_fence.close();
-                pending_cleanup.fail_all(&reason).await;
-                emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
-                let _ = fault_tx.send(Some(reason));
+            reported_events.push(DriverEvent::TurnTerminal { turn_id, outcome });
+            for event in reported_events {
+                let result = emit_fenced_event(
+                    &control_tx,
+                    &delta_tx,
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at: Utc::now(),
+                        event,
+                    },
+                )
+                .await;
+                if let Err(err) = result {
+                    let reason = format!("ACP TurnTerminal control emit faulted: {err}");
+                    pub_queue.mark_faulted();
+                    let _ = reader_cancel_tx.send(true);
+                    writer_timeout_fence.close();
+                    pending_cleanup.fail_all(&reason).await;
+                    emit_fault_bounded(&control_tx, fence.clone(), reason.clone(), true).await;
+                    let _ = fault_tx.send(Some(reason));
+                    break;
+                }
             }
             if timed_out {
                 let reason =
@@ -1591,7 +2084,11 @@ impl AcpSession {
         &self,
         expected_turn_id: &str,
         text: String,
+        mentions: &[acr_core::policy::FileMention],
+        confirm: bool,
+        files: &[crate::PromptFile],
     ) -> DriverResult<()> {
+        let blocks = self.prompt_blocks(text, mentions, files)?;
         let rpc_id = self.next_rpc_id();
         let rx = {
             let _permit = self.dispatch_permit.lock().await;
@@ -1620,7 +2117,7 @@ impl AcpSession {
                     method: "session/prompt",
                     params: json!({
                         "sessionId": self.session_id,
-                        "prompt": [{ "type": "text", "text": text }],
+                        "prompt": blocks,
                     }),
                 })
                 .await
@@ -1631,14 +2128,59 @@ impl AcpSession {
             rx
         };
 
+        let (completion, verified) = tokio::sync::oneshot::channel();
         let pending_cleanup = self.pending_rpcs.clone();
         let writer_timeout_fence = self.writer.clone();
         let fence = self.fence.clone();
         let control_tx = self.control_tx.clone();
+        let delta_tx = self.delta_tx.clone();
+        let normalizer = self.normalizer.clone();
+        let turn_id = expected_turn_id.to_owned();
         tokio::spawn(async move {
             match tokio::time::timeout(Duration::from_secs(60), rx).await {
-                Ok(Ok(Ok(_))) => {}
+                Ok(Ok(Ok(result))) => {
+                    let _ = completion.send(Ok(()));
+                    let (requested_model, actual_model) = {
+                        let norm = normalizer.lock().await;
+                        (norm.requested_model.clone(), norm.actual_model.clone())
+                    };
+                    let observed_at = Utc::now();
+                    let actual_model = acp_reported_model(&result).or(actual_model);
+                    if let Some(sample) = acp_prompt_usage(
+                        &fence,
+                        &turn_id,
+                        &rpc_id,
+                        requested_model,
+                        actual_model,
+                        &result,
+                        observed_at,
+                    ) {
+                        let event = FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: observed_at,
+                            event: DriverEvent::UsageReported { sample },
+                        };
+                        if let Err(err) =
+                            emit_fenced_event(&control_tx, &delta_tx, true, event).await
+                        {
+                            writer_timeout_fence.close();
+                            emit_fault_bounded(
+                                &control_tx,
+                                fence,
+                                format!("ACP usage delivery failed: {err}"),
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                }
                 Ok(Ok(Err(err))) => {
+                    if confirm {
+                        let _ = completion.send(Err(err));
+                        return;
+                    }
                     emit_fault_bounded(
                         &control_tx,
                         fence,
@@ -1663,6 +2205,9 @@ impl AcpSession {
                 }
             }
         });
+        if confirm {
+            verified.await.map_err(|_| DriverError::Closed)??;
+        }
         Ok(())
     }
 
@@ -1792,14 +2337,100 @@ impl AcpSession {
 
 #[async_trait]
 impl DriverSession for AcpSession {
+    fn can_downgrade_live(&self, previous: acr_core::domain::ApprovalMode) -> bool {
+        !matches!(previous, ApprovalMode::FullControl | ApprovalMode::Smart)
+    }
+
+    async fn reported_model(&self) -> Option<String> {
+        self.normalizer.lock().await.actual_model.clone()
+    }
     fn fence(&self) -> &SessionFence {
         &self.fence
+    }
+
+    fn prompt_steer_options(&self) -> acr_core::runtime::PromptSteerOptions {
+        acr_core::runtime::PromptSteerOptions {
+            supported: self.steers_with_prompt,
+            files: self.steers_with_prompt && self.attachment_caps.image,
+        }
+    }
+
+    fn prompt_attachment_support(&self) -> Option<acr_core::attachments::AttachmentSupport> {
+        Some(self.attachment_caps.support())
+    }
+
+    async fn send_queued_steer(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+    ) -> DriverResult<()> {
+        self.send_queued_steer_with_files(expected_fence, request, mentions, &[])
+            .await
+    }
+
+    async fn send_queued_steer_with_files(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
+    ) -> DriverResult<()> {
+        if expected_fence != &self.fence {
+            return Err(DriverError::FenceMismatch(
+                "ACP queue steer fence changed".into(),
+            ));
+        }
+        let DriverRequest::SteerTurn {
+            expected_turn_id,
+            input_text,
+            target_thread: ThreadScope::Lead,
+            ..
+        } = request
+        else {
+            return Err(DriverError::Unsupported(
+                "ACP queue steer requires a lead turn".into(),
+            ));
+        };
+        if !self.steers_with_prompt {
+            return Err(DriverError::Unsupported(
+                "ACP agent does not advertise mid-turn prompt steering".into(),
+            ));
+        }
+        self.dispatch_steer_prompt(
+            &expected_turn_id,
+            compose_literal_prompt(&input_text, None),
+            mentions,
+            true,
+            files,
+        )
+        .await
     }
 
     async fn send_fenced(
         &self,
         expected_fence: &SessionFence,
         request: DriverRequest,
+    ) -> DriverResult<()> {
+        self.send_prompt_fenced(expected_fence, request, &[]).await
+    }
+
+    async fn send_prompt_fenced(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+    ) -> DriverResult<()> {
+        self.send_prompt_with_files(expected_fence, request, mentions, &[])
+            .await
+    }
+
+    async fn send_prompt_with_files(
+        &self,
+        expected_fence: &SessionFence,
+        request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
     ) -> DriverResult<()> {
         if expected_fence != &self.fence {
             return Err(DriverError::FenceMismatch(format!(
@@ -1822,7 +2453,8 @@ impl DriverSession for AcpSession {
                     ));
                 }
                 let text = compose_literal_prompt(&prompt_text, attributed_context.as_deref());
-                self.dispatch_lead_prompt(client_request_id, text).await?;
+                self.dispatch_lead_prompt(client_request_id, text, mentions, files, false)
+                    .await?;
             }
             DriverRequest::SteerTurn {
                 expected_turn_id,
@@ -1844,6 +2476,9 @@ impl DriverSession for AcpSession {
                 self.dispatch_steer_prompt(
                     &expected_turn_id,
                     compose_literal_prompt(&input_text, None),
+                    mentions,
+                    false,
+                    files,
                 )
                 .await?;
             }
@@ -1861,9 +2496,44 @@ impl DriverSession for AcpSession {
                 args,
                 client_request_id,
             } => match command_id.as_str() {
+                "plan" => {
+                    if !self.normalizer.lock().await.review_plan_supported || args.trim().is_empty()
+                    {
+                        return Err(DriverError::Unsupported(
+                            "ACP did not advertise plan mode or no task was provided".into(),
+                        ));
+                    }
+                    self.dispatch_lead_prompt(
+                        client_request_id,
+                        compose_literal_prompt(&args, None),
+                        mentions,
+                        files,
+                        true,
+                    )
+                    .await?;
+                }
+                key if acr_core::command_registry::skill_name(key).is_some() => {
+                    if !self.normalizer.lock().await.native_commands.contains(key) {
+                        return Err(DriverError::Unsupported(
+                            "Skill is absent from the current ACP catalog".into(),
+                        ));
+                    }
+                    let name = acr_core::command_registry::skill_name(key).unwrap_or_default();
+                    self.dispatch_lead_prompt(
+                        client_request_id,
+                        format!(
+                            "/{name} {}",
+                            acr_core::redaction::strip_bidi_overrides(&args)
+                        ),
+                        mentions,
+                        files,
+                        false,
+                    )
+                    .await?;
+                }
                 "acp:model" | "/model" => {
                     let rid = self.next_rpc_id();
-                    call_rpc_with_timeout(
+                    let result = call_rpc_with_timeout(
                         &self.writer,
                         &self.pending_rpcs,
                         rid.clone(),
@@ -1882,6 +2552,9 @@ impl DriverSession for AcpSession {
                         "session/set_config_option",
                     )
                     .await?;
+                    let mut norm = self.normalizer.lock().await;
+                    norm.requested_model = args.trim().to_owned();
+                    norm.actual_model = acp_reported_model(&result);
                 }
                 "acp:stop" | "/stop" => {
                     self.cancel_active_turn(Some(client_request_id), None, ThreadScope::Lead)
@@ -1897,23 +2570,11 @@ impl DriverSession for AcpSession {
                 native_request_id,
                 choice_id,
                 choice,
+                ..
             } => {
                 // P0.4: Check expiry, claim with RAII drop guard, and authorize AT THE WRITER BOUNDARY!
-                let (selected_option, revoked_flag, expires_at) = {
+                let (selected_option, revoked_flag) = {
                     let mut norm = self.normalizer.lock().await;
-                    let expired = norm
-                        .pending_permissions
-                        .get(&native_request_id)
-                        .map(|p| Utc::now() > p.expires_at)
-                        .unwrap_or(false);
-                    if expired {
-                        if let Some(p) = norm.pending_permissions.remove(&native_request_id) {
-                            p.revoked.store(true, Ordering::Release);
-                        }
-                        return Err(DriverError::ApprovalRejected(
-                            "ACP permission request expired".into(),
-                        ));
-                    }
                     let Some(pending) = norm.pending_permissions.get_mut(&native_request_id) else {
                         return Err(DriverError::ApprovalRejected(format!(
                             "unknown or already-resolved ACP permission {:?}",
@@ -1929,7 +2590,7 @@ impl DriverSession for AcpSession {
                     let resolved =
                         resolve_acp_permission_option(pending, choice_id.as_deref(), choice)?;
                     pending.claimed = true;
-                    (resolved, Arc::clone(&pending.revoked), pending.expires_at)
+                    (resolved, Arc::clone(&pending.revoked))
                 };
 
                 let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
@@ -1951,11 +2612,6 @@ impl DriverSession for AcpSession {
                         if revoked_flag.load(Ordering::Acquire) {
                             return Err(DriverError::ApprovalRejected(
                                 "ACP permission invalidated before OS pipe write".into(),
-                            ));
-                        }
-                        if Utc::now() > expires_at {
-                            return Err(DriverError::ApprovalRejected(
-                                "ACP permission expired before OS pipe write".into(),
                             ));
                         }
                         Ok(())
@@ -1985,15 +2641,61 @@ impl DriverSession for AcpSession {
                     }
                 }
             }
-            DriverRequest::SubmitUserInput { .. } => {
-                return Err(DriverError::Unsupported(
-                    "ACP generic session does not support standalone SubmitUserInput".into(),
-                ));
+            DriverRequest::SubmitUserInput {
+                native_request_id,
+                answers,
+                ..
+            } => {
+                use acr_core::runtime::ApprovalChoice;
+                let (choice_id, choice) = {
+                    let norm = self.normalizer.lock().await;
+                    let pending = norm
+                        .pending_permissions
+                        .get(&native_request_id)
+                        .filter(|request| request.is_question)
+                        .ok_or_else(|| {
+                            DriverError::ApprovalRejected("no matching ACP question".into())
+                        })?;
+                    let answer = answers
+                        .get("question")
+                        .filter(|values| values.len() == 1 && answers.len() == 1)
+                        .and_then(|values| values.first());
+                    let option = answer
+                        .and_then(|answer| {
+                            pending
+                                .options
+                                .iter()
+                                .find(|option| option.option_id == *answer)
+                        })
+                        .ok_or_else(|| {
+                            DriverError::InvalidApprovalChoice(
+                                "choose one offered ACP question option".into(),
+                            )
+                        })?;
+                    let choice = match option.kind.as_str() {
+                        "allow_once" => ApprovalChoice::AllowOnce,
+                        "allow_always" => ApprovalChoice::AllowAlways,
+                        "reject_always" => ApprovalChoice::RejectAlways,
+                        _ => ApprovalChoice::RejectOnce,
+                    };
+                    (Some(option.option_id.clone()), choice)
+                };
+                return self
+                    .send_fenced(
+                        expected_fence,
+                        DriverRequest::ResolveApproval {
+                            native_request_id,
+                            choice_id,
+                            choice,
+                            note: None,
+                        },
+                    )
+                    .await;
             }
             DriverRequest::SetApprovalMode { approval_mode } => {
                 // P0.6: Hold ONE single cutover gate (`dispatch_permit`).
                 // If Antigravity ACP was launched in `FullControl` WITHOUT `--sandbox`, NEVER
-                // claim restricted sandbox cutover in-place — fence dispatch & steer, cancel any
+                // claim restricted sandbox cutover in-place, fence dispatch & steer, cancel any
                 // active turn, and fail closed requiring a sandboxed relaunch!
                 let _permit = self.dispatch_permit.lock().await;
                 if self.vendor == AcpVendor::Antigravity
@@ -2096,43 +2798,6 @@ impl DriverSession for AcpSession {
             }
         }
         Ok(())
-    }
-
-    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-        self.writer.enter_draining();
-        // P1.7: Only certify `same_session_resumable = true` when agent advertises AND completes
-        // `session/close` cleanly, supports resume/load, AND writer-tree death is verified!
-        let closed_cleanly = if self.supports_close {
-            let rid = self.next_rpc_id();
-            call_rpc_with_timeout(
-                &self.writer,
-                &self.pending_rpcs,
-                rid.clone(),
-                &AcpRequest {
-                    jsonrpc: "2.0",
-                    id: rid,
-                    method: "session/close",
-                    params: json!({ "sessionId": self.session_id }),
-                },
-                Duration::from_secs(5),
-                true,
-                "session/close",
-            )
-            .await
-            .is_ok()
-        } else {
-            false
-        };
-        let proof = self.kill_process_tree().await?;
-        Ok(SessionReleaseReceipt {
-            connection_id: self.fence.connection_id.clone(),
-            fence: Some(self.fence.clone()),
-            harness_session_id: Some(self.session_id.clone()),
-            same_session_resumable: closed_cleanly
-                && proof.verified_dead
-                && self.supports_resume_or_load,
-            released_at: Utc::now(),
-        })
     }
 
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
@@ -2282,4 +2947,478 @@ pub fn load_mcp_servers_for_acp(mcp_config_path: Option<&str>) -> DriverResult<V
         }));
     }
     Ok(Value::Array(servers))
+}
+
+fn is_agy_initialize(init: &AcpInitializeResult) -> bool {
+    init.agent_info
+        .as_ref()
+        .is_some_and(|info| matches!(info.name.trim(), "Antigravity ACP Server" | "Antigravity"))
+}
+
+/// A session that opens does not prove an account: the agent may open one before sign-in. Only a
+/// named plan, a usage window or an account in the session reply does.
+fn acp_launch_details(
+    vendor: AcpVendor,
+    request: &DriverLaunchRequest,
+    executable: Option<&str>,
+    args: &[String],
+    environment: Option<Vec<String>>,
+) -> acr_core::briefing::DriverLaunchDetails {
+    let settings = BTreeMap::from([(
+        "approvalHandler".into(),
+        "session/request_permission".into(),
+    )]);
+    let sandbox = (vendor == AcpVendor::Antigravity).then_some(
+        if args.iter().any(|arg| arg == "--sandbox") {
+            "enabled"
+        } else {
+            "disabled"
+        },
+    );
+    crate::launch_inspection::build_details(
+        executable,
+        args,
+        environment,
+        request,
+        settings,
+        sandbox,
+    )
+}
+
+fn acp_smart_approval(modes: &Value) -> acr_core::approval_modes::SmartApproval {
+    use acr_core::approval_modes::{SmartApproval, SmartUnavailableReason};
+    match modes.get("availableModes").and_then(Value::as_array) {
+        Some(modes)
+            if modes
+                .iter()
+                .any(|mode| mode.get("id").and_then(Value::as_str) == Some("auto")) =>
+        {
+            SmartApproval::AVAILABLE
+        }
+        Some(_) => SmartApproval::unavailable(SmartUnavailableReason::Account),
+        None => SmartApproval::default(),
+    }
+}
+
+async fn set_acp_native_mode(
+    writer: &NdjsonWriterHandle,
+    pending: &PendingRpcTable<AcpRequestId>,
+    next: &AtomicI64,
+    session: &str,
+    mode: &str,
+) -> DriverResult<Value> {
+    let id = AcpRequestId::Int(next.fetch_add(1, Ordering::Relaxed));
+    call_rpc_with_timeout(
+        writer,
+        pending,
+        id.clone(),
+        &AcpRequest {
+            jsonrpc: "2.0",
+            id,
+            method: "session/set_mode",
+            params: json!({"sessionId": session, "modeId": mode}),
+        },
+        ACP_RPC_TIMEOUT,
+        false,
+        "session/set_mode",
+    )
+    .await
+}
+
+fn acp_probe_details(session: &Value, usage: Option<&Value>) -> crate::health::ProbeDetails {
+    use crate::health::{model_field, model_option, plan_label};
+    use acr_core::harness_health::HarnessAuth;
+
+    let options = session
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let effort_option = options
+        .iter()
+        .find(|option| option.get("category").and_then(Value::as_str) == Some("thought_level"));
+    let efforts = effort_option
+        .and_then(|option| option.get("options"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(16)
+        .filter_map(|value| model_field(value.get("value"), 80))
+        .collect::<Vec<_>>();
+    let models = options
+        .iter()
+        .find(|option| option.get("category").and_then(Value::as_str) == Some("model"))
+        .map(|model| {
+            let is_default = model.get("currentValue").and_then(Value::as_str);
+            model
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|choice| {
+                    choice
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(std::slice::from_ref(choice))
+                })
+                .take(64)
+                .filter_map(|choice| {
+                    let value = choice.get("value").and_then(Value::as_str);
+                    let current = value.is_some() && value == is_default;
+                    let levels = choice
+                        .get("supportedEffortLevels")
+                        .and_then(Value::as_array)
+                        .map(|levels| {
+                            levels
+                                .iter()
+                                .take(16)
+                                .filter_map(|level| model_field(Some(level), 80))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| if current { efforts.clone() } else { Vec::new() });
+                    let mut model = model_option(choice, "value", "name", current, levels)?;
+                    if current && model.default_effort.is_none() {
+                        model.default_effort = model_field(
+                            effort_option.and_then(|option| {
+                                option
+                                    .get("defaultValue")
+                                    .or_else(|| option.get("currentValue"))
+                            }),
+                            80,
+                        );
+                    }
+                    Some(model)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let account_label = usage
+        .and_then(|value| value.get("plan"))
+        .and_then(Value::as_str)
+        .and_then(|plan| plan_label("Google AI", plan));
+    let quota = agy_quota(usage);
+    let named_account = session
+        .pointer("/_meta/account")
+        .or_else(|| session.get("account"))
+        .or_else(|| usage.and_then(|value| value.get("account")))
+        .is_some_and(|account| match account {
+            Value::String(name) => !name.trim().is_empty(),
+            Value::Object(fields) => !fields.is_empty(),
+            _ => false,
+        });
+    let shows_account = named_account || account_label.is_some() || !quota.is_empty();
+    crate::health::ProbeDetails {
+        smart_approval: acp_smart_approval(session.get("modes").unwrap_or(&Value::Null)),
+        auth: if shows_account {
+            HarnessAuth::SignedIn
+        } else {
+            HarnessAuth::Unknown
+        },
+        account_label,
+        quota,
+        models,
+        provider_usage: None,
+        ..Default::default()
+    }
+}
+
+fn agy_quota(usage: Option<&Value>) -> Vec<acr_core::harness_health::HarnessQuotaWindow> {
+    use acr_core::harness_health::HarnessQuotaWindow;
+
+    usage
+        .and_then(|value| value.pointer("/command/data/groups"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(16)
+        .flat_map(|group| {
+            group
+                .get("buckets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(16)
+        })
+        .enumerate()
+        .filter_map(|(index, bucket)| {
+            let remaining = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .filter(|fraction| (0.0..=1.0).contains(fraction));
+            let resets_at = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .filter(|at| at.timestamp() > 0)
+                .map(|at| at.with_timezone(&Utc));
+            if remaining.is_none() && resets_at.is_none() {
+                return None;
+            }
+            let label = crate::health::model_field(bucket.get("id"), 80)
+                .filter(|label| {
+                    label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+                })
+                .unwrap_or_else(|| format!("window_{}", index + 1));
+            let window_minutes = match bucket.get("window").and_then(Value::as_str) {
+                Some("5h") => Some(300),
+                Some("weekly") => Some(10080),
+                _ => None,
+            };
+            Some(HarnessQuotaWindow {
+                gate: acr_core::harness_health::QuotaGate::from_status(bucket, bucket, None),
+                label,
+                used_percent: remaining.map(|fraction| 100.0 * (1.0 - fraction)),
+                window_minutes,
+                resets_at,
+            })
+        })
+        .take(16)
+        .collect()
+}
+
+#[cfg(test)]
+mod quota_probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_alone_is_not_a_signed_in_account() {
+        use acr_core::harness_health::HarnessAuth;
+
+        let opened = json!({"sessionId":"s1","configOptions":[]});
+        assert_eq!(acp_probe_details(&opened, None).auth, HarnessAuth::Unknown);
+        for usage in [
+            json!({}),
+            json!({"plan":"mystery"}),
+            json!({"command":{"data":{"groups":[]}}}),
+            json!({"account":{}}),
+        ] {
+            assert_eq!(
+                acp_probe_details(&opened, Some(&usage)).auth,
+                HarnessAuth::Unknown,
+                "{usage}"
+            );
+        }
+        for usage in [
+            json!({"plan":"pro"}),
+            json!({"account":{"id":"a"}}),
+            json!({"command":{"data":{"groups":[{"buckets":[
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.75}
+            ]}]}}}),
+        ] {
+            assert_eq!(
+                acp_probe_details(&opened, Some(&usage)).auth,
+                HarnessAuth::SignedIn,
+                "{usage}"
+            );
+        }
+    }
+
+    #[test]
+    fn agy_usage_windows_use_remaining_fraction_and_ignore_placeholder_resets() {
+        let usage = json!({"num_turns":0,"command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.75,"reset_time":"2026-12-03T12:00:00Z"},
+            {"id":"3p-weekly","window":"weekly","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"},
+            {"id":"unknown","remaining_fraction":2.0}
+        ]}]}}});
+        let quota = agy_quota(Some(&usage));
+        assert_eq!(quota.len(), 2);
+        assert_eq!(
+            (
+                quota[0].label.as_str(),
+                quota[0].used_percent,
+                quota[0].window_minutes
+            ),
+            ("gemini-5h", Some(25.0), Some(300))
+        );
+        assert!(quota[0].resets_at.is_some());
+        assert_eq!(
+            (
+                quota[1].used_percent,
+                quota[1].window_minutes,
+                quota[1].resets_at
+            ),
+            (Some(0.0), Some(10080), None)
+        );
+    }
+}
+
+fn acp_attachment_capabilities(
+    init: &wire::AcpInitializeResult,
+) -> acr_core::attachments::AcpAttachmentCapabilities {
+    acr_core::attachments::AcpAttachmentCapabilities {
+        image: init.prompt_capability("image"),
+        audio: init.prompt_capability("audio"),
+        embedded: init.prompt_capability("embeddedContext")
+            || init.prompt_capability("embedded_context"),
+        links: init.prompt_capability("resourceLink") || init.prompt_capability("resource_link"),
+    }
+}
+
+fn attachment_uri(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let (prefix, path) = if let Some(unc) = path.strip_prefix("//?/UNC/").or_else(|| {
+        path.strip_prefix("//")
+            .filter(|path| !path.starts_with("?/"))
+    }) {
+        ("file://", unc)
+    } else {
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        (
+            if path.starts_with('/') {
+                "file://"
+            } else {
+                "file:///"
+            },
+            path,
+        )
+    };
+    let mut uri = prefix.to_owned();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            uri.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
+
+fn acp_attachment_blocks(
+    text: &mut String,
+    files: &[crate::PromptFile],
+    caps: acr_core::attachments::AcpAttachmentCapabilities,
+) -> DriverResult<Vec<Value>> {
+    use acr_core::attachments::{HandedOver, FILE_LIMIT};
+    use acr_core::policy::AttachmentKind;
+    use base64::Engine as _;
+
+    let mut blocks = Vec::new();
+    for attachment in files {
+        let file = &attachment.file;
+        if attachment.handed_over != HandedOver::Native {
+            crate::trait_def::append_attachment_path(text, attachment);
+            continue;
+        }
+        let mime = file.mime.as_str();
+        let uri = attachment_uri(&attachment.path);
+        let native_type = match file.kind {
+            AttachmentKind::Image if caps.image => Some("image"),
+            AttachmentKind::Audio if caps.audio => Some("audio"),
+            AttachmentKind::Video | AttachmentKind::Pdf | AttachmentKind::Text if caps.embedded => {
+                Some("resource")
+            }
+            _ => None,
+        };
+        if let Some(kind) = native_type {
+            let bytes = acr_core::artifact_fs::read_no_follow_bounded(&attachment.path, FILE_LIMIT)
+                .map_err(|_| {
+                    DriverError::VerificationFailed("staged attachment could not be read".into())
+                })?;
+            if bytes.len() as u64 != file.size_bytes {
+                return Err(DriverError::VerificationFailed(
+                    "staged attachment size changed".into(),
+                ));
+            }
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            blocks.push(if kind == "resource" {
+                json!({"type": "resource", "resource": {"uri": uri, "mimeType": mime, "blob": data}})
+            } else {
+                json!({"type": kind, "mimeType": mime, "data": data})
+            });
+        } else if caps.links {
+            blocks.push(
+                json!({"type": "resource_link", "uri": uri, "name": file.name, "mimeType": mime}),
+            );
+        } else {
+            crate::trait_def::append_attachment_path(text, attachment);
+        }
+    }
+    Ok(blocks)
+}
+
+#[cfg(test)]
+mod attachment_frame_tests {
+    use super::*;
+    use crate::trait_def::attachment_fixture::TempDir;
+    use acr_core::attachments::{AcpAttachmentCapabilities, HandedOver};
+
+    #[test]
+    fn acp_negotiates_exact_native_and_fallback_blocks() {
+        let dir = TempDir::create();
+        let files = [
+            dir.file("one.gif", b"GIF89a", HandedOver::Native),
+            dir.file("sound.wav", b"RIFF\0\0\0\0WAVE", HandedOver::Native),
+            dir.file("report.pdf", b"%PDF-1.5", HandedOver::Native),
+            dir.file("notes.txt", b"notes", HandedOver::Path),
+        ];
+        let caps = AcpAttachmentCapabilities {
+            image: true,
+            audio: true,
+            embedded: true,
+            links: false,
+        };
+        let mut text = String::new();
+        let blocks = acp_attachment_blocks(&mut text, &files, caps).unwrap();
+        assert_eq!(
+            blocks,
+            [
+                json!({"type":"image","mimeType":"image/gif","data":"R0lGODlh"}),
+                json!({"type":"audio","mimeType":"audio/wav","data":"UklGRgAAAABXQVZF"}),
+                json!({"type":"resource","resource":{"uri":attachment_uri(&files[2].path),
+                "mimeType":"application/pdf","blob":"JVBERi0xLjU="}}),
+            ]
+        );
+        assert_eq!(
+            text,
+            format!(
+                "\nAttachment: notes.txt, text/plain, {}",
+                files[3].path.display()
+            )
+        );
+        let mut text = String::new();
+        assert_eq!(
+            acp_attachment_blocks(
+                &mut text,
+                &files[..1],
+                AcpAttachmentCapabilities {
+                    links: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            [
+                json!({"type":"resource_link","uri":attachment_uri(&files[0].path),
+            "name":"one.gif","mimeType":"image/gif"})
+            ]
+        );
+        assert!(text.is_empty());
+        let blocks =
+            acp_attachment_blocks(&mut text, &files[..1], AcpAttachmentCapabilities::default())
+                .unwrap();
+        assert!(blocks.is_empty());
+        assert_eq!(
+            text,
+            format!(
+                "\nAttachment: one.gif, image/gif, {}",
+                files[0].path.display()
+            )
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn resource_link_uris_keep_unc_authority() {
+    assert_eq!(
+        attachment_uri(std::path::Path::new(r"\\?\UNC\server\share\a b")),
+        "file://server/share/a%20b"
+    );
+    assert_eq!(
+        attachment_uri(std::path::Path::new(r"\\?\C:\files\a b")),
+        "file:///C:/files/a%20b"
+    );
 }

@@ -1,0 +1,1087 @@
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use acr_core::artifact_fs::PinnedContainmentRoot;
+use acr_core::error::{CoreError, CoreResult, RejectionCode};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+
+const MAX_METADATA: u64 = 16 * 1024 * 1024;
+const STATUS_OUTPUT: u64 = 1024 * 1024;
+const STATUS_PATH_LIMIT: usize = 5000;
+/// Inside the 6 second limit of the whole inspection, so a slow status still leaves the rest.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryInspection {
+    pub is_git: bool,
+    pub branch: Option<String>,
+    /// `None` when the status could not be read within the limits.
+    pub dirty: Option<bool>,
+    pub remote_host: Option<String>,
+    pub display_name: String,
+    #[serde(skip)]
+    contents_token: Option<String>,
+}
+
+fn invalid() -> CoreError {
+    CoreError::rejected(
+        RejectionCode::InvalidInput,
+        "repository path or Git metadata could not be inspected safely",
+    )
+}
+
+fn unavailable() -> CoreError {
+    CoreError::rejected(
+        RejectionCode::ServiceUnavailable,
+        "bounded local Git inspection failed",
+    )
+}
+
+fn local_path(input: &Path) -> CoreResult<PathBuf> {
+    let text = input.to_string_lossy();
+    if !input.is_absolute() || text.starts_with(r"\\") && !text.starts_with(r"\\?\") {
+        return Err(invalid());
+    }
+    #[cfg(windows)]
+    if !matches!(input.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err(invalid());
+    }
+    let canonical = fs::canonicalize(input).map_err(|_| invalid())?;
+    #[cfg(windows)]
+    if !matches!(canonical.components().next(), Some(std::path::Component::Prefix(prefix))
+        if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err(invalid());
+    }
+    Ok(canonical)
+}
+
+/// Git adds forward slashes to the paths it is given, which the verbatim prefix does not allow.
+fn for_git(path: &Path) -> CoreResult<PathBuf> {
+    acr_core::artifact_fs::normalize_windows_verbatim_prefix(path).map_err(|_| invalid())
+}
+
+/// Joins a path Git wrote. Windows does not resolve `..` behind its verbatim prefix.
+pub(crate) fn resolve(base: &Path, target: &str) -> PathBuf {
+    let target = Path::new(target);
+    if target.is_absolute() {
+        return target.to_path_buf();
+    }
+    let mut path = base.to_path_buf();
+    for part in target.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => path.push(other),
+        }
+    }
+    path
+}
+
+fn read(root: &Path, relative: &str) -> CoreResult<Option<Vec<u8>>> {
+    match fs::symlink_metadata(root.join(relative)) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid()),
+    }
+    let root = PinnedContainmentRoot::open(root).map_err(|_| invalid())?;
+    let parts: Vec<_> = relative.split('/').map(str::to_owned).collect();
+    let (file, _) = root
+        .open_contained_regular_file(&parts)
+        .map_err(|_| invalid())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_METADATA + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.len() as u64 > MAX_METADATA {
+        return Err(invalid());
+    }
+    Ok(Some(bytes))
+}
+
+fn text(bytes: &[u8]) -> CoreResult<&str> {
+    std::str::from_utf8(bytes)
+        .map(str::trim)
+        .map_err(|_| invalid())
+}
+
+fn clean_ref(reference: &str) -> bool {
+    reference.starts_with("refs/")
+        && reference.len() <= 512
+        && !reference.contains("..")
+        && !reference
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || "~^:?*[\\@".contains(ch))
+        && reference
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+fn valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn head_oid(git_dir: &Path, common_dir: &Path, head: &str) -> CoreResult<Option<String>> {
+    let Some(reference) = head.strip_prefix("ref: ") else {
+        return valid_oid(head)
+            .then(|| Some(head.to_owned()))
+            .ok_or_else(invalid);
+    };
+    if !clean_ref(reference) {
+        return Err(invalid());
+    }
+    let loose = read(common_dir, reference)?.or(read(git_dir, reference)?);
+    if let Some(loose) = loose {
+        let oid = text(&loose)?;
+        return valid_oid(oid)
+            .then(|| Some(oid.to_owned()))
+            .ok_or_else(invalid);
+    }
+    let packed = read(common_dir, "packed-refs")?.unwrap_or_default();
+    Ok(text(&packed)?
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(oid, name)| *name == reference && valid_oid(oid))
+        .map(|(oid, _)| oid.to_owned()))
+}
+
+pub(crate) struct Scratch(PathBuf);
+
+impl Scratch {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn new() -> CoreResult<Self> {
+        let dir = std::env::temp_dir().join(format!("acr-repo-inspect-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).map_err(|_| unavailable())?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn git_binary() -> CoreResult<PathBuf> {
+    let roots = acr_drivers::discovery::trusted_install_roots();
+    let candidate =
+        acr_drivers::discovery::search_trusted_path("git", &roots).ok_or_else(unavailable)?;
+    acr_drivers::discovery::validate_explicit_executable(&candidate, true)
+        .map(|exe| exe.canonical_path)
+        .map_err(|_| unavailable())
+}
+
+fn git_command(exe: &Path, scratch: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .current_dir(scratch)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", scratch.join("no-global-config"))
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .arg("-c")
+        .arg(format!(
+            "core.hooksPath={}",
+            scratch.join("disabled-hooks").display()
+        ))
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+        command.creation_flags(0x08000000);
+    }
+    command
+}
+
+enum GitOutput {
+    Finished(bool, Vec<u8>),
+    TooLong,
+}
+
+pub(crate) async fn run_git(
+    command: tokio::process::Command,
+    limit: u64,
+) -> CoreResult<(bool, Vec<u8>)> {
+    match run_git_bounded(command, limit).await? {
+        GitOutput::Finished(ok, bytes) => Ok((ok, bytes)),
+        GitOutput::TooLong => Err(unavailable()),
+    }
+}
+
+async fn run_git_bounded(
+    mut command: tokio::process::Command,
+    limit: u64,
+) -> CoreResult<GitOutput> {
+    let mut child = command.spawn().map_err(|_| unavailable())?;
+    let mut stdout = child.stdout.take().ok_or_else(unavailable)?.take(limit + 1);
+    let mut bytes = Vec::new();
+    stdout
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| unavailable())?;
+    if bytes.len() as u64 > limit {
+        return Ok(GitOutput::TooLong);
+    }
+    let status = child.wait().await.map_err(|_| unavailable())?;
+    Ok(GitOutput::Finished(status.success(), bytes))
+}
+
+fn remote_host(url: &str) -> Option<String> {
+    let host = if let Some((scheme, location)) = url.split_once("://") {
+        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+            return None;
+        }
+        let authority = location.split(['/', '?', '#']).next()?;
+        let host_port = authority.rsplit('@').next()?;
+        if host_port.starts_with('[') {
+            let (host, port) = host_port.split_once(']')?;
+            if !port.is_empty()
+                && !port
+                    .strip_prefix(':')
+                    .is_some_and(|p| p.parse::<u16>().is_ok())
+            {
+                return None;
+            }
+            return host
+                .strip_prefix('[')?
+                .parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(|host| host.to_string());
+        }
+        host_port.split(':').next()?
+    } else {
+        let (host, location) = url.split_once(':')?;
+        if host.len() <= 1 || location.contains('\\') {
+            return None;
+        }
+        host.rsplit('@').next()?
+    };
+    (!host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)))
+    .then(|| host.to_ascii_lowercase())
+}
+
+pub(crate) async fn list_project_files(root: &Path) -> CoreResult<Option<(Vec<u8>, bool)>> {
+    let root = root.to_string_lossy().into_owned();
+    let prepared = tokio::task::spawn_blocking(move || prepare(&root))
+        .await
+        .map_err(|_| unavailable())??;
+    let Some(PreparedGit {
+        scratch,
+        workspace,
+        objects,
+        exe,
+        ..
+    }) = prepared.git
+    else {
+        return Ok(None);
+    };
+    let Some(objects) = objects else {
+        return Err(unavailable());
+    };
+    let mut command = git_command(&exe, scratch.path());
+    command
+        .arg("--no-pager")
+        .arg("--git-dir")
+        .arg(scratch.path())
+        .arg("--work-tree")
+        .arg(for_git(&workspace)?)
+        .env("GIT_OBJECT_DIRECTORY", for_git(&objects)?)
+        .args(["ls-files", "-co", "--exclude-standard", "-z"]);
+    file_catalog_output(run_git_bounded(command, 32 * 1024 * 1024).await?)
+}
+
+fn file_catalog_output(output: GitOutput) -> CoreResult<Option<(Vec<u8>, bool)>> {
+    match output {
+        GitOutput::Finished(true, bytes) => Ok(Some((bytes, false))),
+        GitOutput::TooLong => Ok(None),
+        GitOutput::Finished(false, _) => Err(unavailable()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_git_file_list_selects_folder_walk() {
+    assert!(file_catalog_output(GitOutput::TooLong).unwrap().is_none());
+}
+
+pub async fn inspect_repository(input: &str) -> CoreResult<RepositoryInspection> {
+    inspect_bounded(input, STATUS_TIMEOUT, false).await
+}
+
+pub(crate) async fn inspect_worktree_status(input: &str) -> (Option<bool>, Option<String>) {
+    match inspect_bounded(input, STATUS_TIMEOUT, true).await {
+        Ok(status) if status.is_git => (status.dirty, status.contents_token),
+        _ => (None, None),
+    }
+}
+
+async fn inspect_bounded(
+    input: &str,
+    status_timeout: Duration,
+    include_token: bool,
+) -> CoreResult<RepositoryInspection> {
+    if input.len() > 4096 || input.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let input = input.to_owned();
+    tokio::time::timeout(Duration::from_secs(6), async move {
+        let prepared = tokio::task::spawn_blocking(move || prepare(&input))
+            .await
+            .map_err(|_| unavailable())??;
+        let Some(PreparedGit {
+            scratch,
+            workspace,
+            objects,
+            exe,
+            config,
+            ..
+        }) = prepared.git
+        else {
+            return Ok(prepared.result);
+        };
+        let mut result = prepared.result;
+        let mut command = git_command(&exe, &scratch.0);
+        if config {
+            let mut config_command = git_command(&exe, &scratch.0);
+            config_command.args([
+                "config",
+                "--file",
+                "source-config",
+                "--no-includes",
+                "-z",
+                "--get-regexp",
+                r"^(remote\.origin\.url|core\.(autocrlf|eol|filemode|ignorecase|symlinks))$",
+            ]);
+            if let Ok((true, output)) = run_git(config_command, 16 * 1024).await {
+                for entry in output.split(|&byte| byte == 0) {
+                    let Ok(entry) = std::str::from_utf8(entry) else {
+                        continue;
+                    };
+                    let Some((key, value)) = entry.split_once('\n') else {
+                        continue;
+                    };
+                    match key {
+                        "remote.origin.url" => result.remote_host = remote_host(value),
+                        "core.autocrlf" if matches!(value, "true" | "false" | "input") => {
+                            command.arg("-c").arg(format!("{key}={value}"));
+                        }
+                        "core.eol" if matches!(value, "lf" | "crlf" | "native") => {
+                            command.arg("-c").arg(format!("{key}={value}"));
+                        }
+                        "core.filemode" | "core.ignorecase" | "core.symlinks"
+                            if matches!(value, "true" | "false") =>
+                        {
+                            command.arg("-c").arg(format!("{key}={value}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let Some(objects) = objects else {
+            return Ok(result);
+        };
+        command
+            .arg("--git-dir")
+            .arg(&scratch.0)
+            .arg("--work-tree")
+            .arg(for_git(&workspace)?)
+            .env("GIT_OBJECT_DIRECTORY", for_git(&objects)?)
+            .args(["status", "--porcelain=v1", "--ignore-submodules=all"]);
+        if include_token {
+            command.args(["-z", "--untracked-files=all"]);
+        } else {
+            command.arg("--untracked-files=normal");
+        }
+        let status =
+            tokio::time::timeout(status_timeout, run_git_bounded(command, STATUS_OUTPUT)).await;
+        result.dirty = match status {
+            Ok(Ok(GitOutput::Finished(true, output))) => {
+                let dirty = !output.is_empty();
+                if include_token {
+                    result.contents_token =
+                        tokio::task::spawn_blocking(move || contents_token(&workspace, &output))
+                            .await
+                            .ok()
+                            .flatten();
+                }
+                Some(dirty)
+            }
+            // Any listed change is a change, however long the list.
+            Ok(Ok(GitOutput::TooLong)) => Some(true),
+            _ => None,
+        };
+        Ok(result)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+fn contents_token(workspace: &Path, status: &[u8]) -> Option<String> {
+    let mut digest = Sha256::new();
+    digest.update(status);
+    if status.is_empty() {
+        return Some(hex::encode(digest.finalize()));
+    }
+    let mut entries = status.strip_suffix(b"\0")?.split(|&byte| byte == 0);
+    let mut paths = 0;
+    while let Some(entry) = entries.next() {
+        let [x, y, b' ', name @ ..] = entry else {
+            return None;
+        };
+        let original = if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            Some(entries.next()?)
+        } else {
+            None
+        };
+        for name in std::iter::once(name).chain(original) {
+            paths += 1;
+            if paths > STATUS_PATH_LIMIT {
+                return None;
+            }
+            #[cfg(unix)]
+            let relative =
+                Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name));
+            #[cfg(not(unix))]
+            let relative = Path::new(std::str::from_utf8(name).ok()?);
+            if name.is_empty()
+                || !relative
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            match workspace.join(relative).symlink_metadata() {
+                Ok(meta) => {
+                    let modified = meta.modified().ok()?;
+                    let nanos = match modified.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(duration) => duration.as_nanos() as i128,
+                        Err(err) => -(err.duration().as_nanos() as i128),
+                    };
+                    digest.update([1]);
+                    digest.update(meta.len().to_le_bytes());
+                    digest.update(nanos.to_le_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => digest.update([0]),
+                Err(_) => return None,
+            }
+        }
+    }
+    Some(hex::encode(digest.finalize()))
+}
+
+struct Prepared {
+    result: RepositoryInspection,
+    git: Option<PreparedGit>,
+}
+
+struct PreparedGit {
+    scratch: Scratch,
+    workspace: PathBuf,
+    /// Absent when the status cannot be read inside the isolation rules (object alternates, or an
+    /// index over the metadata limit). The other fields are still reported.
+    objects: Option<PathBuf>,
+    exe: PathBuf,
+    config: bool,
+    has_head: bool,
+}
+
+fn prepare(input: &str) -> CoreResult<Prepared> {
+    let directory = local_path(Path::new(input))?;
+    if !directory.is_dir() {
+        return Err(invalid());
+    }
+    let marker = directory.join(".git");
+    let mut result = RepositoryInspection {
+        is_git: false,
+        branch: None,
+        dirty: Some(false),
+        contents_token: None,
+        remote_host: None,
+        display_name: directory
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(160)
+            .collect(),
+    };
+    let marker_type = match fs::symlink_metadata(&marker) {
+        Ok(meta) => meta.file_type(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Prepared { result, git: None })
+        }
+        Err(_) => return Err(invalid()),
+    };
+    let git_dir = if marker_type.is_dir() {
+        PinnedContainmentRoot::open(&directory)
+            .map_err(|_| invalid())?
+            .open_child_dir(".git")
+            .map_err(|_| invalid())?;
+        marker
+    } else {
+        let content = read(&directory, ".git")?.ok_or_else(invalid)?;
+        let target = text(&content)?
+            .strip_prefix("gitdir: ")
+            .ok_or_else(invalid)?;
+        local_path(&resolve(&directory, target))?
+    };
+    let common_dir = match read(&git_dir, "commondir")? {
+        Some(relative) => local_path(&resolve(&git_dir, text(&relative)?))?,
+        None => git_dir.clone(),
+    };
+    let objects = local_path(&common_dir.join("objects"))?;
+    let has_alternates = match fs::symlink_metadata(objects.join("info/alternates")) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(invalid()),
+    };
+    let index_too_large =
+        fs::symlink_metadata(git_dir.join("index")).is_ok_and(|meta| meta.len() > MAX_METADATA);
+    let bounded = !has_alternates && !index_too_large;
+    let head_bytes = read(&git_dir, "HEAD")?.ok_or_else(invalid)?;
+    let head = text(&head_bytes)?;
+    let oid = head_oid(&git_dir, &common_dir, head)?;
+    result.is_git = true;
+    result.dirty = None;
+    result.branch = head.strip_prefix("ref: refs/heads/").map(str::to_owned);
+    let scratch = Scratch::new()?;
+    let write = |name: &str, bytes: &[u8]| {
+        fs::write(scratch.0.join(name), bytes).map_err(|_| unavailable())
+    };
+    fs::create_dir_all(scratch.0.join("refs")).map_err(|_| unavailable())?;
+    fs::create_dir(scratch.0.join("objects")).map_err(|_| unavailable())?;
+    write("HEAD", oid.as_deref().unwrap_or(head).as_bytes())?;
+    if let Some(excludes) = read(&common_dir, "info/exclude")? {
+        fs::create_dir(scratch.0.join("info")).map_err(|_| unavailable())?;
+        write("info/exclude", &excludes)?;
+    }
+    let config = read(&common_dir, "config")?;
+    let sha256 = oid.as_ref().is_some_and(|oid| oid.len() == 64);
+    write(
+        "config",
+        if sha256 {
+            b"[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat=sha256\n"
+        } else {
+            b"[core]\nrepositoryformatversion=0\n"
+        },
+    )?;
+    if bounded {
+        if let Some(index) = read(&git_dir, "index")? {
+            write("index", &index)?;
+        }
+    }
+    if let Some(config) = &config {
+        write("source-config", config)?;
+    }
+    // Git receives only a new config and bounded read-only snapshots of metadata.
+    Ok(Prepared {
+        result,
+        git: Some(PreparedGit {
+            scratch,
+            workspace: directory,
+            objects: bounded.then_some(objects),
+            exe: git_binary()?,
+            config: config.is_some(),
+            has_head: oid.is_some(),
+        }),
+    })
+}
+
+async fn safe_core_config(git: &PreparedGit) -> Vec<String> {
+    if !git.config {
+        return Vec::new();
+    }
+    let mut command = git_command(&git.exe, git.scratch.path());
+    command.args([
+        "config",
+        "--file",
+        "source-config",
+        "--no-includes",
+        "-z",
+        "--get-regexp",
+        r"^core\.(autocrlf|eol|filemode|ignorecase|symlinks)$",
+    ]);
+    let Ok(Ok((true, output))) =
+        tokio::time::timeout(Duration::from_secs(1), run_git(command, 16 * 1024)).await
+    else {
+        return Vec::new();
+    };
+    output
+        .split(|&byte| byte == 0)
+        .filter_map(|entry| {
+            let (key, value) = std::str::from_utf8(entry).ok()?.split_once('\n')?;
+            let safe = match key {
+                "core.autocrlf" => matches!(value, "true" | "false" | "input"),
+                "core.eol" => matches!(value, "lf" | "crlf" | "native"),
+                "core.filemode" | "core.ignorecase" | "core.symlinks" => {
+                    matches!(value, "true" | "false")
+                }
+                _ => false,
+            };
+            safe.then(|| format!("{key}={value}"))
+        })
+        .collect()
+}
+
+pub(crate) struct ReviewGit {
+    git: PreparedGit,
+    branch: Option<String>,
+    config: Vec<String>,
+}
+
+impl ReviewGit {
+    pub(crate) async fn open(folder: PathBuf) -> CoreResult<Option<Self>> {
+        let prepared = tokio::task::spawn_blocking(move || {
+            let input = folder.to_str().ok_or_else(invalid)?;
+            prepare(input)
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let Some(git) = prepared.git else {
+            return Ok(None);
+        };
+        let config = safe_core_config(&git).await;
+        Ok(Some(Self {
+            git,
+            branch: prepared.result.branch,
+            config,
+        }))
+    }
+
+    fn command(&self) -> CoreResult<tokio::process::Command> {
+        let git = &self.git;
+        let objects = git.objects.as_ref().ok_or_else(unavailable)?;
+        let mut command = git_command(&git.exe, git.scratch.path());
+        for entry in &self.config {
+            command.arg("-c").arg(entry);
+        }
+        command
+            .args(["--no-pager", "--no-optional-locks", "--literal-pathspecs"])
+            .arg("--git-dir")
+            .arg(git.scratch.path())
+            .arg("--work-tree")
+            .arg(for_git(&git.workspace)?)
+            .env("GIT_OBJECT_DIRECTORY", for_git(objects)?);
+        Ok(command)
+    }
+
+    async fn output(
+        &self,
+        command: tokio::process::Command,
+        bytes: u64,
+    ) -> CoreResult<Option<Vec<u8>>> {
+        match tokio::time::timeout(Duration::from_secs(2), run_git_bounded(command, bytes)).await {
+            Ok(Ok(GitOutput::Finished(true, data))) => Ok(Some(data)),
+            Ok(Ok(GitOutput::TooLong)) => Ok(None),
+            _ => Err(unavailable()),
+        }
+    }
+
+    async fn status(&self) -> CoreResult<Option<Vec<u8>>> {
+        let mut command = self.command()?;
+        command.args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ]);
+        self.output(command, 1024 * 1024).await
+    }
+
+    fn diff_command(&self) -> CoreResult<tokio::process::Command> {
+        let mut command = self.command()?;
+        command.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--no-color",
+            "--find-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]);
+        if !self.git.has_head {
+            command.arg("--cached");
+        }
+        Ok(command)
+    }
+
+    pub(crate) async fn changes(&self) -> CoreResult<acr_core::review::WorkingTreeChanges> {
+        use acr_core::review::{WorkingTreeChanges, WorkingTreeStatus};
+        let mut result = WorkingTreeChanges {
+            git: true,
+            branch: self.branch.clone(),
+            files: Vec::new(),
+            truncated: false,
+        };
+        if self.git.objects.is_none() {
+            result.truncated = true;
+            return Ok(result);
+        }
+        let mut diff = self.diff_command()?;
+        diff.arg("--numstat").arg("-z");
+        if self.git.has_head {
+            diff.arg("HEAD");
+        }
+        let (status, stats) = tokio::try_join!(self.status(), self.output(diff, 1024 * 1024))?;
+        let Some(status) = status else {
+            result.truncated = true;
+            return Ok(result);
+        };
+        result.files = parse_review_status(&status);
+        if let Some(stats) = stats {
+            apply_numstat(&mut result.files, &stats);
+        } else {
+            result.truncated = true;
+        }
+        if result.files.len() > 500 {
+            result.files.truncate(500);
+            result.truncated = true;
+        }
+        let root = self.git.workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut read_budget = acr_core::review::TURN_DIFF_LIMIT;
+            for file in &mut result.files {
+                if file.status == WorkingTreeStatus::Untracked {
+                    if read_budget < acr_core::review::FILE_DIFF_LIMIT {
+                        result.truncated = true;
+                        break;
+                    }
+                    if let Ok(content) = crate::review::untracked_content(&root, &file.path) {
+                        let (added, binary, diff) =
+                            crate::review::untracked_diff(&file.path, content.as_deref());
+                        read_budget =
+                            read_budget.saturating_sub(content.as_ref().map_or(0, Vec::len));
+                        file.additions = added;
+                        file.binary = binary;
+                        result.truncated |= diff.truncated;
+                    }
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|_| unavailable())
+    }
+
+    pub(crate) async fn file_diff(&self, path: &str) -> CoreResult<acr_core::review::FileDiff> {
+        use acr_core::review::{FileDiff, WorkingTreeStatus, FILE_DIFF_LIMIT};
+        let status = self.status().await?.ok_or_else(unavailable)?;
+        let file = parse_review_status(&status)
+            .into_iter()
+            .find(|file| file.path == path)
+            .ok_or_else(crate::review::file_not_found)?;
+        if file.status == WorkingTreeStatus::Untracked {
+            let root = self.git.workspace.clone();
+            return tokio::task::spawn_blocking(move || {
+                let content = crate::review::untracked_content(&root, &file.path)?;
+                Ok(crate::review::untracked_diff(&file.path, content.as_deref()).2)
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        }
+        let mut command = self.diff_command()?;
+        command.args(["--unified=3", "--patch"]);
+        if self.git.has_head {
+            command.arg("HEAD");
+        }
+        command.arg("--").arg(&file.path);
+        if let Some(old_path) = &file.old_path {
+            command.arg(old_path);
+        }
+        Ok(match self.output(command, FILE_DIFF_LIMIT as u64).await? {
+            Some(bytes) => FileDiff::bound(
+                String::from_utf8_lossy(&bytes).into_owned(),
+                FILE_DIFF_LIMIT,
+            ),
+            None => FileDiff {
+                diff: String::new(),
+                truncated: true,
+                pruned: false,
+            },
+        })
+    }
+}
+
+fn parse_review_status(bytes: &[u8]) -> Vec<acr_core::review::WorkingTreeFile> {
+    use acr_core::review::{WorkingTreeFile, WorkingTreeStatus::*};
+    let mut rows = Vec::new();
+    let mut parts = bytes.split(|byte| *byte == 0);
+    while let Some(record) = parts.next().filter(|part| part.len() >= 4) {
+        let code = &record[..2];
+        let rename = code.contains(&b'R') || code.contains(&b'C');
+        let old_path = if rename {
+            parts.next().and_then(|p| std::str::from_utf8(p).ok())
+        } else {
+            None
+        };
+        let Ok(path) = std::str::from_utf8(&record[3..]) else {
+            continue;
+        };
+        if crate::file_mentions::path_segments(path).is_err()
+            || old_path.is_some_and(|old| crate::file_mentions::path_segments(old).is_err())
+        {
+            continue;
+        }
+        let status = match code {
+            b"??" => Untracked,
+            b"DD" | b"AA" | b"AU" | b"UD" | b"UA" | b"DU" | b"UU" => Conflicted,
+            _ if rename => Renamed,
+            _ if code.contains(&b'D') => Deleted,
+            _ if code.contains(&b'A') => Added,
+            _ => Modified,
+        };
+        rows.push(WorkingTreeFile {
+            path: path.into(),
+            old_path: old_path.map(str::to_owned),
+            status,
+            additions: 0,
+            deletions: 0,
+            binary: false,
+        });
+    }
+    rows
+}
+
+fn apply_numstat(files: &mut [acr_core::review::WorkingTreeFile], bytes: &[u8]) {
+    let mut by_path = files
+        .iter_mut()
+        .map(|file| (file.path.clone(), file))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut records = bytes.split(|byte| *byte == 0);
+    while let Some(record) = records.next() {
+        let Ok(record) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let mut parts = record.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            let _ = records.next();
+            records
+                .next()
+                .and_then(|path| std::str::from_utf8(path).ok())
+                .unwrap_or("")
+        } else {
+            path
+        };
+        if let Some(file) = by_path.get_mut(path) {
+            file.binary = added == "-" || removed == "-";
+            file.additions = added.parse().unwrap_or_default();
+            file.deletions = removed.parse().unwrap_or_default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    #[test]
+    fn worktree_status_token_counts_renames_and_bounds_the_number_of_paths() {
+        let root = super::Scratch::new().unwrap();
+        let path = root.path();
+        let status = b"R  new name\0old name\0";
+        std::fs::write(path.join("new name"), "file").unwrap();
+        let token = super::contents_token(path, status).unwrap();
+        std::fs::write(path.join("old name"), "recreated source path").unwrap();
+        assert_ne!(super::contents_token(path, status).unwrap(), token);
+        let too_many = b"?? absent\0".repeat(super::STATUS_PATH_LIMIT + 1);
+        assert_eq!(super::contents_token(path, &too_many), None);
+    }
+    use super::*;
+
+    #[tokio::test]
+    async fn review_uses_an_isolated_repository_and_never_refreshes_the_user_index() {
+        let root = Scratch::new().unwrap();
+        let workspace = root.path().join("review");
+        std::fs::create_dir(&workspace).unwrap();
+        let exe = git_binary().unwrap();
+        let mut init = git_command(&exe, root.path());
+        init.args(["init", "--initial-branch=main"]).arg(&workspace);
+        assert!(run_git(init, 4096).await.unwrap().0);
+        std::fs::write(workspace.join("untracked.txt"), "alpha\nbeta\n").unwrap();
+        let before = std::fs::read(workspace.join(".git/config")).unwrap();
+        std::fs::OpenOptions::new().append(true).open(workspace.join(".git/config")).unwrap()
+            .write_all(b"\n[diff]\nexternal = path-that-must-never-execute\n[core]\nfsmonitor = path-that-must-never-execute\n").unwrap();
+        let git = ReviewGit::open(workspace.clone()).await.unwrap().unwrap();
+        let changes = git.changes().await.unwrap();
+        assert!(changes.git);
+        assert_eq!(changes.files.len(), 1);
+        assert_eq!(
+            changes.files[0].status,
+            acr_core::review::WorkingTreeStatus::Untracked
+        );
+        assert_eq!(changes.files[0].additions, 2);
+        assert!(git
+            .file_diff("untracked.txt")
+            .await
+            .unwrap()
+            .diff
+            .contains("+beta"));
+        assert!(git.file_diff("../outside").await.is_err());
+        assert!(!workspace.join(".git/index").exists());
+        assert!(std::fs::read(workspace.join(".git/config"))
+            .unwrap()
+            .starts_with(&before));
+    }
+
+    #[test]
+    fn origin_never_returns_userinfo_path_port_or_credentials() {
+        assert_eq!(
+            remote_host("https://user:secret@Example.COM:443/private"),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            remote_host("git@example.com:private/repo"),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            remote_host("ssh://git@[2001:db8::1]:22/private"),
+            Some("2001:db8::1".into())
+        );
+        assert_eq!(remote_host("file:///tmp/repo"), None);
+        assert_eq!(remote_host(r"C:\private\repo"), None);
+    }
+
+    #[tokio::test]
+    async fn repository_status_uses_isolated_config_and_reports_untracked_files() {
+        let exe = git_binary()
+            .expect("verified Git installation required for repository inspection fixture");
+        let scratch = Scratch::new().unwrap();
+        let workspace = scratch.0.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let empty = inspect_repository(workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(!empty.is_git);
+        let mut init = git_command(&exe, &scratch.0);
+        init.args(["init", "--initial-branch=main"]).arg(&workspace);
+        assert!(run_git(init, 4096).await.unwrap().0);
+        let clean = inspect_repository(workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(clean.is_git);
+        assert_eq!(clean.dirty, Some(false));
+        assert_eq!(clean.branch.as_deref(), Some("main"));
+        fs::write(workspace.join("tracked.txt"), "fixture").unwrap();
+        for args in [&["add", "."][..], &["commit", "--quiet", "-m", "first"][..]] {
+            let mut step = git_command(&exe, &scratch.0);
+            step.arg("-C")
+                .arg(&workspace)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.test"])
+                .args(args);
+            assert!(run_git(step, 4096).await.unwrap().0);
+        }
+        let committed = inspect_repository(workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(committed.dirty, Some(false));
+        fs::write(workspace.join("tracked.txt"), "changed fixture").unwrap();
+        let changed = inspect_repository(workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(changed.dirty, Some(true));
+        fs::write(workspace.join("tracked.txt"), "fixture").unwrap();
+        fs::write(workspace.join("untracked.txt"), "fixture").unwrap();
+        let mut origin = git_command(&exe, &scratch.0);
+        origin.arg("-C").arg(&workspace).args([
+            "config",
+            "--local",
+            "remote.origin.url",
+            "https://user:secret@example.test/private",
+        ]);
+        assert!(run_git(origin, 4096).await.unwrap().0);
+        let dirty = inspect_repository(workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dirty.dirty, Some(true));
+        assert_eq!(dirty.remote_host.as_deref(), Some("example.test"));
+        assert_eq!(dirty.display_name, "workspace");
+
+        let unbounded = |inspection: &RepositoryInspection| {
+            inspection.is_git
+                && inspection.dirty.is_none()
+                && inspection.branch.as_deref() == Some("main")
+                && inspection.remote_host.as_deref() == Some("example.test")
+                && inspection.display_name == "workspace"
+        };
+        let slow = inspect_bounded(workspace.to_str().unwrap(), Duration::ZERO, false)
+            .await
+            .unwrap();
+        assert!(unbounded(&slow), "a slow status leaves the rest: {slow:?}");
+
+        let alternates = workspace.join(".git/objects/info/alternates");
+        fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+        fs::write(&alternates, "C:/elsewhere\n").unwrap();
+        let shared = inspect_repository(workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(unbounded(&shared), "alternates leave the rest: {shared:?}");
+        fs::remove_file(&alternates).unwrap();
+
+        let index = fs::File::create(workspace.join(".git/index")).unwrap();
+        index.set_len(MAX_METADATA + 1).unwrap();
+        drop(index);
+        let large = inspect_repository(workspace.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            unbounded(&large),
+            "a large index leaves the rest: {large:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn more_changes_than_the_output_limit_still_count_as_changes() {
+        let exe = git_binary()
+            .expect("verified Git installation required for repository inspection fixture");
+        let scratch = Scratch::new().unwrap();
+        fs::write(scratch.0.join("a"), "1").unwrap();
+        let mut init = git_command(&exe, &scratch.0);
+        init.args(["init", "--initial-branch=main"]).arg(&scratch.0);
+        assert!(run_git(init, 4096).await.unwrap().0);
+        let mut status = git_command(&exe, &scratch.0);
+        status.args(["status", "--porcelain=v1"]);
+        assert!(matches!(
+            run_git_bounded(status, 1).await.unwrap(),
+            GitOutput::TooLong
+        ));
+    }
+}

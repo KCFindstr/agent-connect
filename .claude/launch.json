@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "web-demo",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": ["--filter", "@acr/web", "exec", "vite", "--port", "1421", "--strictPort"],
+      "port": 1421
+    }
+  ]
+}

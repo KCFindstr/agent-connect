@@ -19,6 +19,7 @@ pub const FROZEN_WORLD_TOOL_NAMES: &[&str] = &[
     "world_emote",
     "world_move_to",
     "world_message_agent",
+    "world_ask_user",
     "world_get_my_stats",
     "world_get_leaderboard",
     "board_read",
@@ -31,6 +32,29 @@ pub const FROZEN_WORLD_TOOL_NAMES: &[&str] = &[
 /// Returns whether `tool_name` is an exact member of the frozen `acr_world` MCP tool manifest.
 pub fn is_frozen_world_tool(tool_name: &str) -> bool {
     FROZEN_WORLD_TOOL_NAMES.contains(&tool_name)
+}
+
+/// Tools the driver may approve on the verified application server. Server-side scope,
+/// autonomy, collaboration and workspace checks still apply.
+pub const PREAPPROVED_WORLD_TOOL_NAMES: &[&str] = &[
+    "world_get_self",
+    "world_look",
+    "world_list_agents",
+    "world_speak",
+    "world_emote",
+    "world_move_to",
+    "board_read",
+    "board_post",
+    "board_claim_task",
+    "board_update_task",
+    "board_pin_artifact",
+    "world_message_agent",
+    "world_ask_user",
+];
+
+/// Returns whether `tool_name` is one of the [`PREAPPROVED_WORLD_TOOL_NAMES`].
+pub fn is_preapproved_world_tool(tool_name: &str) -> bool {
+    PREAPPROVED_WORLD_TOOL_NAMES.contains(&tool_name)
 }
 
 /// Maximum exact integer representable in JavaScript IEEE-754 doubles (`2^53 - 1`).

@@ -2,10 +2,14 @@
 import type { ProjectId, RewardEvent } from "@acr/shared-types";
 import type { StoreApi } from "zustand";
 
+import type { WhiteboardSnapshot } from "../../services/types";
+import { chatEntryKey } from "../../services/chatHistory";
+import { rejectionMessage } from "../../services/errors";
 import { translateCurrent } from "../../i18n";
 import type { ChatEntry, ChatThreadKey, ChatThreads, DaemonClient, DaemonClientListener } from "../../services";
-import { DaemonClientError, playChime, toDaemonClientError } from "../../services";
+import { DaemonClientError, toDaemonClientError } from "../../services";
 import { pushToast } from "../../ui";
+import { playSound } from "../soundChoices";
 import type { GuildStore } from "./types";
 
 export type GuildSet = StoreApi<GuildStore>["setState"];
@@ -91,14 +95,14 @@ export function tryClaimLedgerApply(dispatchGen: number): boolean {
 }
 
 /** Toast + soft error chime for a failed daemon call. */
-export function reportError(error: unknown): void {
+export function reportError(error: unknown, agent?: string): void {
   const typed = toDaemonClientError(error);
   pushToast({
     tone: typed.code === "SERVICE_UNAVAILABLE" ? "warning" : "danger",
     title: translateCurrent("errors.title", { code: typed.code }),
-    message: typed.message,
+    message: rejectionMessage(typed, agent),
   });
-  playChime("error");
+  playSound("error");
 }
 
 /** Resolve to `fallback` instead of rejecting (optional hydrate surfaces). */
@@ -106,11 +110,17 @@ export function settle<T>(promise: Promise<T>, fallback: T): Promise<T> {
   return promise.catch(() => fallback);
 }
 
-/** Insert or replace (by `id`) a chat entry immutably. */
+function reconcileEntry(old: ChatEntry, next: ChatEntry): ChatEntry {
+  if (old.turnId !== undefined && next.turnId === undefined) return old;
+  return next.attachments === undefined && old.attachments !== undefined ? { ...next, attachments: old.attachments } : next;
+}
+
+/** Insert or replace a chat entry, including daemon copies of local prompts. */
 export function upsertThreadEntry(threads: ChatThreads, threadKey: ChatThreadKey, entry: ChatEntry): ChatThreads {
   const thread = threads[threadKey] ?? [];
-  const index = thread.findIndex((existing) => existing.id === entry.id);
-  const next = index >= 0 ? thread.map((existing, i) => (i === index ? entry : existing)) : [...thread, entry];
+  const key = chatEntryKey(entry);
+  const index = thread.findIndex((existing) => existing.id === entry.id || chatEntryKey(existing) === key);
+  const next = index >= 0 ? thread.map((existing, i) => (i === index ? reconcileEntry(existing, entry) : existing)) : [...thread, entry];
   return { ...threads, [threadKey]: next };
 }
 
@@ -137,9 +147,13 @@ export function markSendingAsUnknown(threads: ChatThreads): ChatThreads {
 export function mergeThreads(base: ChatThreads, extra: ChatThreads): ChatThreads {
   const merged: ChatThreads = { ...base };
   for (const [key, entries] of Object.entries(extra)) {
-    const seen = new Set((merged[key] ?? []).map((entry) => entry.id));
-    const combined = [...(merged[key] ?? []), ...entries.filter((entry) => !seen.has(entry.id))];
-    merged[key] = combined.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const combined = new Map((merged[key] ?? []).map((entry) => [chatEntryKey(entry), entry]));
+    for (const entry of entries) {
+      const entryKey = chatEntryKey(entry);
+      const current = combined.get(entryKey);
+      combined.set(entryKey, current === undefined ? entry : reconcileEntry(entry, current));
+    }
+    merged[key] = [...combined.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
   return merged;
 }
@@ -166,4 +180,17 @@ export function mergeRewardEvents(
     merged.push(event);
   }
   return merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+/** Post replies report delivery failures. Keep them on the post across board refreshes. */
+export function retainWhiteboardDelivery(board: WhiteboardSnapshot, previous?: WhiteboardSnapshot): WhiteboardSnapshot {
+  const failures = new Map(previous?.guildPosts.filter((post) => post.undelivered?.length).map((post) => [post.postId, post.undelivered]));
+  if (failures.size === 0) return board;
+  return {
+    ...board,
+    guildPosts: board.guildPosts.map((post) => {
+      const undelivered = failures.get(post.postId);
+      return post.undelivered === undefined && undelivered ? { ...post, undelivered } : post;
+    }),
+  };
 }

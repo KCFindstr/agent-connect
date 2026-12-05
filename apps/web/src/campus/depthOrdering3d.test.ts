@@ -490,6 +490,18 @@ export function runDepthOrdering3dTests(): { passed: number } {
       `${label}: full seal box must stay inside [0,${usableW}]x[0,${h}] (got ${pos.x},${pos.y})`,
     );
   };
+  // The seal goes to the side away from the raised hand.
+  for (const side of [1, -1] as const) {
+    const seal = resolveApprovalSealAnchor({
+      headScreen: { x: 400, y: 200 },
+      midScreen: { x: 400, y: 250 },
+      viewport: { width: 800, height: 600 },
+      rightInsetPx: 0,
+      raisedHandSide: side,
+      isPointOccluded: () => false,
+    });
+    assert(seal?.x === 400 - 38 * side, `seal avoids the raised hand on side ${side} (got ${seal?.x})`);
+  }
   // Right-edge repro (500px viewport, lead at x=490): right (+38 -> 528) clips, must flip left (452, 234).
   const edgeSeal = resolveApprovalSealAnchor({
     headScreen: { x: 490, y: 200 },

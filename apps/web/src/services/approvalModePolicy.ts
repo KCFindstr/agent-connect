@@ -5,18 +5,12 @@
  * (and every question answer) on the desktop, `low_and_medium_only` keeps high-risk Allows there.
  * Deny / Cancel are never blocked.
  *
- * Approval-mode transitions (P0-08):
- *
- *   policy                │ tighten / same │ manual→auto_workspace │ →full_control
- *   ──────────────────────┼────────────────┼───────────────────────┼──────────────
- *   allow_all             │ ✓              │ ✓                     │ ✓
- *   low_and_medium_only   │ ✓              │ ✓                     │ ✗
- *   read_and_stop_only    │ ✓              │ ✗                     │ ✗
+ * Approval modes: a remote device may keep or tighten a mode under every policy. Raising one
+ * happens at the desktop, which is never remote.
  *
  * An unknown policy (scoped devices may not read settings) fails closed as `read_and_stop_only`.
- * The desktop itself is never remote and is not subject to this matrix.
  */
-import type { ApprovalMode, ApprovalRiskClass, RemoteApprovalPolicy } from "@acr/shared-types";
+import type { ApprovalMode, ApprovalRiskClass, RemoteApprovalPolicy, SmartApproval } from "@acr/shared-types";
 
 import type { TranslationKey } from "../i18n";
 
@@ -63,28 +57,22 @@ export function setDemoRequireStepUp(enabled: boolean): void {
 const MODE_RANK: Readonly<Record<ApprovalMode, number>> = {
   manual: 0,
   auto_workspace: 1,
-  full_control: 2,
+  smart: 2,
+  full_control: 3,
 };
 
-export type RemoteModeBlock = "read_and_stop_only" | "full_control_desktop_only";
+export type RemoteModeBlock = "desktop_only";
 
 /** Why a remote device may not move `from → to`, or `null` when the transition is allowed. */
-export function remoteApprovalModeBlock(
-  policy: RemoteApprovalPolicy | null,
-  from: ApprovalMode,
-  to: ApprovalMode,
-): RemoteModeBlock | null {
-  if (MODE_RANK[to] <= MODE_RANK[from]) return null;
-  const effective = policy ?? "read_and_stop_only";
-  if (effective === "read_and_stop_only") return "read_and_stop_only";
-  if (effective === "low_and_medium_only" && to === "full_control") return "full_control_desktop_only";
-  return null;
+export function remoteApprovalModeBlock(from: ApprovalMode, to: ApprovalMode): RemoteModeBlock | null {
+  return MODE_RANK[to] > MODE_RANK[from] ? "desktop_only" : null;
 }
 
-export function isRemoteApprovalModeTransitionAllowed(
-  policy: RemoteApprovalPolicy | null,
-  from: ApprovalMode,
-  to: ApprovalMode,
-): boolean {
-  return remoteApprovalModeBlock(policy, from, to) === null;
+export function isRemoteApprovalModeTransitionAllowed(from: ApprovalMode, to: ApprovalMode): boolean {
+  return remoteApprovalModeBlock(from, to) === null;
+}
+
+/** The mode an agent gets when its project asks for `mode`: Auto Workspace where its CLI has no Smart. */
+export function seatModeFor(mode: ApprovalMode, smart: SmartApproval | null | undefined): ApprovalMode {
+  return mode === "smart" && smart?.available !== true ? "auto_workspace" : mode;
 }

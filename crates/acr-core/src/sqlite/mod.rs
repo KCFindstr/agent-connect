@@ -3,18 +3,34 @@
 pub mod activity;
 pub mod approvals;
 pub mod causal;
+pub mod chat;
 pub mod devices;
 pub mod diagnostics;
+mod history;
+pub mod inbox;
 pub mod ledgers;
+mod management;
 pub mod operations;
+pub mod personas;
+pub mod project_actions;
+pub mod prompt_attachments;
+pub mod prompt_queue;
+pub mod retention;
+pub mod review;
+mod search;
 pub mod seats;
+mod setup;
+pub mod transcript;
 #[cfg(unix)]
 pub(crate) mod unix_files;
 mod vfs;
 pub mod whiteboard;
+pub mod workspaces;
 pub mod world;
 
+pub use personas::PersonaDelivery;
 pub use seats::{OsReapMechanism, SeatWorkspaceLookup, VerifiedProcessTreeDeath};
+pub use workspaces::{ManagedWorktree, SeatWorkspaceRow};
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -430,7 +446,7 @@ impl SqliteStore {
         // or statement failure can NEVER leave half-applied DDL (P0-02).
         for migration in MIGRATIONS {
             if migration.version > current_ver {
-                if migration.version == 5 {
+                if matches!(migration.version, 5 | 20) {
                     apply_table_rebuild_migration(&pool, migration).await?;
                     continue;
                 }
@@ -479,6 +495,8 @@ impl SqliteStore {
             store
                 .mark_prior_epoch_ops_indeterminate(daemon_epoch)
                 .await?;
+            Self::recover_chat(&store.pool, daemon_epoch).await?;
+            store.interrupt_prior_project_action_runs().await?;
         }
 
         Ok(store)
@@ -545,7 +563,7 @@ impl SqliteStore {
             let created_at_ms = proj.created_at.timestamp_millis();
             sqlx::query(
                 "INSERT INTO projects (id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
             )
             .bind(&proj.id)
             .bind(&proj.name)
@@ -554,7 +572,6 @@ impl SqliteStore {
             .bind(&proj.accent_color)
             .bind(&proj.shape_glyph)
             .bind(enum_str(&proj.collaboration_mode)?)
-            .bind(i64::from(proj.allow_multiple_seats_per_family))
             .bind(proj.policy_revision)
             .bind(&created_at)
             .bind(created_at_ms)
@@ -584,7 +601,7 @@ impl SqliteStore {
 
         for preset in &seed.presets {
             sqlx::query(
-                "INSERT INTO agent_presets (id, name, harness, canonical_model_family, model_slug, default_approval_mode, default_autonomy_mode, character_skin_id, system_prompt_override)
+                "INSERT OR IGNORE INTO agent_presets (id, name, harness, canonical_model_family, model_slug, default_approval_mode, default_autonomy_mode, character_skin_id, system_prompt_override)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&preset.id)
@@ -740,13 +757,16 @@ async fn apply_table_rebuild_migration(
 
     conn.execute("PRAGMA foreign_keys = OFF;")
         .await
-        .map_err(|e| CoreError::Storage(format!("failed disabling foreign_keys for v5: {e}")))?;
+        .map_err(|e| {
+            CoreError::Storage(format!(
+                "failed disabling foreign_keys for table rebuild: {e}"
+            ))
+        })?;
 
     let result: CoreResult<()> = async {
-        let mut tx = conn
-            .begin()
-            .await
-            .map_err(|e| CoreError::Storage(format!("failed starting v5 migration tx: {e}")))?;
+        let mut tx = conn.begin().await.map_err(|e| {
+            CoreError::Storage(format!("failed starting table rebuild migration tx: {e}"))
+        })?;
         if let Err(e) = sqlx::raw_sql(migration.sql).execute(&mut *tx).await {
             let _ = tx.rollback().await;
             return Err(CoreError::Storage(format!(
@@ -1057,9 +1077,232 @@ async fn open_verified_disk_pool(
 }
 
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
+mod usage_accounting_tests;
+
+#[cfg(test)]
 mod vfs_guard_tests {
     use super::*;
     use sqlx::Connection;
+
+    #[tokio::test]
+    async fn migration_29_repairs_duplicate_leads_and_backs_up_old_roster() {
+        let dir = std::env::temp_dir().join(format!("acr-be15-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        let store = SqliteStore::open(&db, false).await.unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        sqlx::raw_sql(
+            "ALTER TABLE projects DROP COLUMN default_approval_mode;
+             DROP TRIGGER trg_project_active_agent_cap_insert;
+             DROP TRIGGER trg_project_active_agent_cap_update;
+             DROP INDEX idx_active_seats_by_project;
+             DROP INDEX idx_unique_active_lead_per_family_project;
+             UPDATE projects SET allow_multiple_seats_per_family = 0;
+             INSERT INTO seat_instances
+                (seat_id, project_id, preset_id, display_name, harness, canonical_model_family,
+                 model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode)
+             SELECT 'duplicate-claude', project_id, preset_id, display_name, harness,
+                canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode,
+                autonomy_mode FROM seat_instances WHERE seat_id = 'seat-claude-lead';",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        persist_schema_version_tx(&mut tx, 28).await.unwrap();
+        tx.commit().await.unwrap();
+        store.close().await;
+        drop(store);
+
+        let store = SqliteStore::open_for_maintenance(&db).await.unwrap();
+        let roles: Vec<(String, String)> = sqlx::query_as(
+            "SELECT seat_id, seat_role FROM seat_instances
+             WHERE canonical_model_family = 'claude' ORDER BY rowid",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            roles,
+            vec![
+                ("seat-claude-lead".into(), "lead".into()),
+                ("duplicate-claude".into(), "worker".into()),
+            ]
+        );
+        let flag: bool = sqlx::query_scalar("SELECT allow_multiple_seats_per_family FROM projects")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert!(flag);
+        let project = store
+            .get_project(&"proj-starter-guild".into())
+            .await
+            .unwrap();
+        assert_eq!(project.default_approval_mode, None);
+        let invalid_mode = sqlx::query("UPDATE projects SET default_approval_mode = 'unsupported'")
+            .execute(store.pool())
+            .await;
+        assert!(invalid_mode.is_err());
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .contains("v28.pre-migration")));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn migrations_22_and_23_preserve_current_data_and_update_settings_storage() {
+        let dir = std::env::temp_dir().join(format!("acr-be8-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        let store = SqliteStore::open(&db, false).await.unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        let table_name = "CREATE TABLE IF NOT EXISTS standing_grants";
+        let (_, definition) = crate::store::MIGRATION_0001_INIT_SQL
+            .split_once(table_name)
+            .unwrap();
+        sqlx::raw_sql(&format!("{table_name}{definition}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO standing_grants (grant_id, project_id, canonical_workspace_path,
+                command_pattern, created_at, created_at_ms, expires_at, expires_at_ms)
+             VALUES ('old', 'proj-starter-guild', 'work', 'git status', '2026-01-01', 0, '2099-01-01', 4102444800000)",
+        ).execute(&mut *tx).await.unwrap();
+        for (provider, bucket) in [
+            ("openai-codex", "by_id:codex:primary"),
+            ("openai-codex", "five_hour"),
+            ("other", "by_id:mine"),
+        ] {
+            sqlx::query(
+                "INSERT INTO account_quotas (provider, account_id, limit_bucket, source, observed_at, observed_at_ms, confidence)
+                 VALUES (?, 'local', ?, 'fixture', '2026-01-01', 0, 'authoritative')",
+            ).bind(provider).bind(bucket).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("ALTER TABLE projects RENAME COLUMN project_settings_accepted TO codex_settings_accepted")
+            .execute(&mut *tx).await.unwrap();
+        let fingerprint = serde_json::json!({".codex/config.toml": "fixture-hash"}).to_string();
+        sqlx::query(
+            "UPDATE projects SET codex_settings_accepted = ? WHERE id = 'proj-starter-guild'",
+        )
+        .bind(&fingerprint)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let old_receipt = serde_json::json!([
+            "codex_project_settings_changed",
+            "proj-starter-guild",
+            "",
+            "fixture"
+        ])
+        .to_string();
+        sqlx::query("INSERT INTO seat_notice_receipts VALUES (?, 123)")
+            .bind(old_receipt)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "ALTER TABLE projects DROP COLUMN default_approval_mode;
+             DROP TRIGGER trg_project_active_agent_cap_insert;
+             DROP TRIGGER trg_project_active_agent_cap_update;
+             DROP INDEX idx_active_seats_by_project;
+             DROP INDEX idx_unique_active_lead_per_family_project;
+             DROP TABLE turn_file_changes;
+             DROP TABLE seat_cli_catalogs;
+             DROP TABLE claude_rewind_resume;
+             DROP INDEX operations_review_order;
+             ALTER TABLE operations DROP COLUMN rewound_at;
+             ALTER TABLE operations DROP COLUMN rewound_conversation;
+             ALTER TABLE operations DROP COLUMN checkpoint_uuid;
+             DROP TABLE project_action_runs;
+             DROP TABLE project_actions;
+             ALTER TABLE operations DROP COLUMN steered_into_operation_id;
+             DROP TABLE operation_attachments;
+             DROP TABLE prompt_attachments;
+             DROP TABLE prompt_attachment_blobs;
+             ALTER TABLE operations DROP COLUMN admission_attachments;
+             DROP INDEX messages_search_order;
+             DROP INDEX activity_turn_search_order;
+             DROP INDEX whiteboard_search_order;
+             DROP INDEX quests_search_order;
+             DROP INDEX inbox_search_order;
+             DROP INDEX operations_prompt_queue;
+             ALTER TABLE operations DROP COLUMN queue_revision;
+             ALTER TABLE operations DROP COLUMN queue_priority;
+             ALTER TABLE operations DROP COLUMN queue_claimed_epoch;
+             ALTER TABLE operations DROP COLUMN admission_queue_position;
+             ALTER TABLE operations DROP COLUMN stop_request_id;
+             ALTER TABLE projects DROP COLUMN file_search_path;
+             ALTER TABLE projects DROP COLUMN file_search_identity;",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        persist_schema_version_tx(&mut tx, 21).await.unwrap();
+        tx.commit().await.unwrap();
+        store.close().await;
+        drop(store);
+
+        let store = SqliteStore::open_for_maintenance(&db).await.unwrap();
+        assert_eq!(
+            read_existing_schema_version(store.pool()).await.unwrap(),
+            Some(SCHEMA_VERSION)
+        );
+        let accepted: String = sqlx::query_scalar(
+            "SELECT project_settings_accepted FROM projects WHERE id = 'proj-starter-guild'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(accepted, fingerprint);
+        let receipt: (String, i64) =
+            sqlx::query_as("SELECT receipt_key, recorded_at_ms FROM seat_notice_receipts")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            receipt,
+            (
+                serde_json::json!([
+                    "project_settings_changed",
+                    "proj-starter-guild",
+                    "",
+                    "fixture"
+                ])
+                .to_string(),
+                123
+            )
+        );
+        let buckets: Vec<(String, String)> = sqlx::query_as(
+            "SELECT provider, limit_bucket FROM account_quotas ORDER BY provider, limit_bucket",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            buckets,
+            [
+                ("openai-codex".into(), "five_hour".into()),
+                ("other".into(), "by_id:mine".into())
+            ]
+        );
+        let table: Option<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE name = 'standing_grants'")
+                .fetch_optional(store.pool())
+                .await
+                .unwrap();
+        assert!(table.is_none());
+        store.close().await;
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn rejects_links_installed_after_vfs_registration() {

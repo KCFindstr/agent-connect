@@ -8,8 +8,8 @@ import { useEffect } from "react";
 
 import type { CampusCanvasHandle } from "../../campus";
 import { disposeAmbientAudio, syncAmbientScene } from "../../services/ambientAudio";
-import { disposeChimes, getChimeConfig, playChime } from "../../services/audioChimes";
-import { useGuildStore, useUiStore } from "../../stores";
+import { disposeChimes, getChimeConfig } from "../../services/audioChimes";
+import { playBuildSound, useAgentPresence, useGuildStore, useUiStore } from "../../stores";
 
 export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle | null>): void {
   useEffect(() => {
@@ -31,7 +31,7 @@ export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle |
       if (!hasUserInteracted) return;
       const cfg = getChimeConfig();
       if (cfg.muted || cfg.volume <= 0) return;
-      playChime(kind);
+      playBuildSound(kind);
     };
 
     const drain = (): void => {
@@ -47,26 +47,25 @@ export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle |
     };
     drain();
 
+    // Speech, emotes and walks the agents asked for through `acr_world`.
+    const drainAgentActions = (): void => {
+      const canvas = canvasRef.current;
+      if (!canvas || useAgentPresence.getState().queue.length === 0) return;
+      for (const action of useAgentPresence.getState().takeActions()) canvas.dispatch({ kind: "seat_action", action });
+    };
+    drainAgentActions();
+    const unsubPresence = useAgentPresence.subscribe((state, previous) => {
+      if (state.queue !== previous.queue) drainAgentActions();
+    });
+
     const initialUi = useUiStore.getState();
     syncAmbientScene(initialUi.guildTheme, initialUi.lightingMood);
 
     const unsubGuild = useGuildStore.subscribe((state, previous) => {
       if (state.pendingPaperAirplanes !== previous.pendingPaperAirplanes || state.pendingCelebrations !== previous.pendingCelebrations) drain();
 
-      // Tactile Build Mode micro-SFX strictly on locally committed build history entries.
-      if (state.buildHistory.length > previous.buildHistory.length) {
-        const latest = state.buildHistory.at(-1)?.[0];
-        if (latest) {
-          const { edit } = latest;
-          if (edit.kind === "move_object") {
-            const priorObject = previous.snapshot?.objects.find((obj) => obj.id === edit.objectId);
-            const rotatedInPlace = priorObject !== undefined && priorObject.gx === edit.gx && priorObject.gz === edit.gz && priorObject.rot !== edit.rot;
-            playTactileSfx(rotatedInPlace ? "build_rotate" : "build_place");
-          } else if (edit.kind === "place_object" || edit.kind === "set_tile" || edit.kind === "batch") {
-            playTactileSfx("build_place");
-          }
-        }
-      }
+      // Build Mode micro-SFX play when a room edit shows, which is before the daemon answers.
+      if (state.buildSfx && state.buildSfx !== previous.buildSfx) playTactileSfx(state.buildSfx.kind);
     });
 
     const unsubUi = useUiStore.subscribe((state, previous) => {
@@ -99,6 +98,7 @@ export function useCampusEffectsBridge(canvasRef: RefObject<CampusCanvasHandle |
         window.removeEventListener("keydown", markInteracted, true);
       }
       unsubGuild();
+      unsubPresence();
       unsubUi();
       disposeChimes();
       disposeAmbientAudio();

@@ -1623,6 +1623,31 @@ impl PinnedContainmentRoot {
         }
     }
 
+    /// Returns the identity of this pinned directory without reopening its pathname.
+    pub fn identity(&self) -> CoreResult<FileIdentity> {
+        #[cfg(windows)]
+        let identity = file_identity_from_handle(&self.root_handle);
+        #[cfg(unix)]
+        let identity = {
+            use std::os::fd::AsRawFd;
+            file_identity_from_fd(self.root_fd.as_raw_fd())
+        };
+        identity.map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
+    /// Returns the identity of a regular file opened below this pinned directory.
+    pub fn contained_file_identity(&self, segments: &[String]) -> CoreResult<FileIdentity> {
+        let (file, _) = self.open_contained_regular_file(segments)?;
+        #[cfg(windows)]
+        let identity = file_identity_from_handle(&file);
+        #[cfg(unix)]
+        let identity = {
+            use std::os::fd::AsRawFd;
+            file_identity_from_fd(file.as_raw_fd())
+        };
+        identity.map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
     /// Opens a direct child directory strictly relative to this pinned handle without following
     /// symlinks or reparse points, returning a new pinned root handle for that child.
     pub fn open_child_dir(&self, child_name: &str) -> CoreResult<Self> {
@@ -1937,6 +1962,42 @@ impl PinnedContainmentRoot {
     /// by pathname) and returns `Ok(true)` if ANY entry (directory, file, symlink, or junction)
     /// has a name whose ASCII-lowercased form starts with `prefix_ascii_lower`.
     pub fn has_any_child_with_prefix(&self, prefix_ascii_lower: &str) -> CoreResult<bool> {
+        self.visit_children(|name| {
+            name.get(..prefix_ascii_lower.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix_ascii_lower.as_bytes()))
+        })
+    }
+
+    /// Lists a bounded number of direct children without reopening the directory by path.
+    pub fn child_names_bounded(&self, max_entries: usize) -> CoreResult<Vec<String>> {
+        let mut names = Vec::new();
+        let mut invalid_filename = false;
+        let exceeded = self.visit_children(|name| {
+            let Ok(name) = std::str::from_utf8(name) else {
+                invalid_filename = true;
+                return true;
+            };
+            if names.len() >= max_entries {
+                return true;
+            }
+            names.push(name.to_owned());
+            false
+        })?;
+        if exceeded {
+            return Err(CoreError::rejected(
+                if invalid_filename {
+                    RejectionCode::InvalidInput
+                } else {
+                    RejectionCode::ReviewLimitExceeded
+                },
+                "workspace directory exceeds the review limit or contains an invalid filename",
+            ));
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    fn visit_children(&self, mut visit: impl FnMut(&[u8]) -> bool) -> CoreResult<bool> {
         #[cfg(windows)]
         {
             use std::ffi::c_void;
@@ -2028,12 +2089,7 @@ impl PinnedContainmentRoot {
                             wide.push(u16::from_le_bytes([lo, hi]));
                         }
                         let entry_name = String::from_utf16_lossy(&wide);
-                        if entry_name != "."
-                            && entry_name != ".."
-                            && entry_name
-                                .to_ascii_lowercase()
-                                .starts_with(prefix_ascii_lower)
-                        {
+                        if entry_name != "." && entry_name != ".." && visit(entry_name.as_bytes()) {
                             return Ok(true);
                         }
                     }
@@ -2050,10 +2106,16 @@ impl PinnedContainmentRoot {
             use std::ffi::CStr;
             use std::os::unix::io::AsRawFd;
 
-            let dup_fd = unsafe { libc::fcntl(self.root_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            let dup_fd = unsafe {
+                libc::openat(
+                    self.root_fd.as_raw_fd(),
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
             if dup_fd < 0 {
                 return Err(CoreError::Storage(format!(
-                    "fcntl(F_DUPFD_CLOEXEC) failed scanning pinned root: {}",
+                    "openat failed scanning pinned root: {}",
                     std::io::Error::last_os_error()
                 )));
             }
@@ -2067,7 +2129,6 @@ impl PinnedContainmentRoot {
                     "fdopendir failed scanning pinned root: {err}"
                 )));
             }
-            let prefix_bytes = prefix_ascii_lower.as_bytes();
             let mut found = false;
             let mut read_err: Option<std::io::Error> = None;
             loop {
@@ -2109,9 +2170,7 @@ impl PinnedContainmentRoot {
                 if name_bytes == b"." || name_bytes == b".." {
                     continue;
                 }
-                if name_bytes.len() >= prefix_bytes.len()
-                    && name_bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
-                {
+                if visit(name_bytes) {
                     found = true;
                     break;
                 }
@@ -2596,6 +2655,23 @@ pub struct FileIdentity {
     ino: u64,
 }
 
+impl FileIdentity {
+    /// Stable, platform-specific representation used for persisted directory identity.
+    pub fn storage_key(self) -> String {
+        #[cfg(windows)]
+        {
+            format!(
+                "windows:{:08x}:{:08x}{:08x}",
+                self.volume, self.index_high, self.index_low
+            )
+        }
+        #[cfg(unix)]
+        {
+            format!("unix:{:016x}:{:016x}", self.dev, self.ino)
+        }
+    }
+}
+
 /// Pre-captured OS identity snapshot of a protected database or sidecar path (parent directory
 /// identity, basename, and existing file identity if present). Capturing this ONCE when resolving
 /// the SQLite source prevents directory-rename TOCTOU between pinning the destination parent and
@@ -2734,6 +2810,23 @@ pub(crate) fn file_identity_from_raw_fd(
 #[cfg(unix)]
 fn file_identity_from_fd(fd: std::os::unix::io::RawFd) -> std::io::Result<FileIdentity> {
     file_identity_from_raw_fd(fd)
+}
+
+/// Captures a directory identity without traversing links or reparse points.
+pub fn directory_identity_no_follow(path: &Path) -> CoreResult<FileIdentity> {
+    let directory = open_dir_no_follow_walk(path, true)?;
+    #[cfg(windows)]
+    let identity = file_identity_from_handle(&directory);
+    #[cfg(unix)]
+    let identity = {
+        use std::os::fd::AsRawFd;
+        file_identity_from_fd(directory.as_raw_fd())
+    };
+    identity.map_err(|error| {
+        CoreError::Storage(format!(
+            "failed reading project directory identity: {error}"
+        ))
+    })
 }
 
 pub fn file_identity_of_path(path: &Path) -> std::io::Result<Option<FileIdentity>> {

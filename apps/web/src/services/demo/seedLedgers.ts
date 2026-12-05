@@ -1,5 +1,5 @@
 /** The four strictly separated ledgers + Ledger-4a reward history + Companion devices & grants. */
-import type { DeviceGrant, HarnessKind, RewardEvent, SeatId, SnackType, StandingGrant, UsageSample } from "@acr/shared-types";
+import type { DeviceGrant, HarnessKind, RewardEvent, SeatId, SnackType, LedgerUsageSample } from "@acr/shared-types";
 
 import type { Locale } from "../../i18n";
 import { translate } from "../../i18n";
@@ -7,10 +7,8 @@ import type { FourLedgersSnapshot } from "../types";
 import {
   DAY_MS,
   DEMO_EPOCH,
-  DEMO_REPO_PATH,
   HOUR_MS,
   MINUTE_MS,
-  POD_CORE,
   SEAT_CLAUDE,
   SEAT_GEMINI,
   SEAT_GPT,
@@ -27,12 +25,13 @@ function usage(
   cost: number | null,
   agoMs: number,
   childId: string | null = null,
-): UsageSample {
+): LedgerUsageSample {
   return {
     id,
     seatId,
     harness,
     modelSlug,
+    actualModel: modelSlug,
     harnessTurnId: `turn-${id}`,
     childId,
     childKey: childId ?? undefined,
@@ -43,6 +42,7 @@ function usage(
     cacheReadTokens: tokens[2],
     cacheWriteTokens: tokens[3],
     estimatedCostUsd: cost,
+    costSource: cost === null ? "none" : "reported",
     isCumulative: harness === "codex",
     observedAt: isoAgo(agoMs),
   };
@@ -51,19 +51,30 @@ function usage(
 export function seedLedgers(): FourLedgersSnapshot {
   return {
     accountQuotas: [
-      { provider: "anthropic", accountId: "acct-guild-max", limitBucket: "5h", utilization: 0.82, resetsAt: isoIn(46 * MINUTE_MS), source: "rate_limit_event", observedAt: isoAgo(2 * MINUTE_MS), confidence: "authoritative" },
-      { provider: "anthropic", accountId: "acct-guild-max", limitBucket: "7d", utilization: 0.41, resetsAt: isoIn(3 * DAY_MS), source: "rate_limit_event", observedAt: isoAgo(2 * MINUTE_MS), confidence: "authoritative" },
-      { provider: "openai", accountId: "acct-guild-pro", limitBucket: "5h", utilization: 0.37, resetsAt: isoIn(2 * HOUR_MS), source: "codex_rate_limits", observedAt: isoAgo(4 * MINUTE_MS), confidence: "estimated" },
-      { provider: "openai", accountId: "acct-guild-pro", limitBucket: "7d", utilization: 0.58, resetsAt: isoIn(5 * DAY_MS), source: "codex_rate_limits", observedAt: isoAgo(4 * MINUTE_MS), confidence: "estimated" },
-      { provider: "google", accountId: "acct-guild-ultra", limitBucket: "5h", utilization: null, resetsAt: null, source: "acp_unreported", observedAt: isoAgo(30 * MINUTE_MS), confidence: "unavailable" },
-      { provider: "google", accountId: "acct-guild-ultra", limitBucket: "7d", utilization: 0.12, resetsAt: isoIn(6 * DAY_MS), source: "console_scrape", observedAt: isoAgo(9 * HOUR_MS), confidence: "stale" },
+      { provider: "anthropic", accountId: "local", limitBucket: "5h", utilization: 0.82, resetsAt: isoIn(46 * MINUTE_MS), source: "rate_limit_event", observedAt: isoAgo(2 * MINUTE_MS), confidence: "authoritative" },
+      { provider: "anthropic", accountId: "local", limitBucket: "7d", utilization: 0.41, resetsAt: isoIn(3 * DAY_MS), source: "rate_limit_event", observedAt: isoAgo(2 * MINUTE_MS), confidence: "authoritative" },
+      { provider: "openai", accountId: "local", limitBucket: "5h", utilization: 0.37, resetsAt: isoIn(2 * HOUR_MS), source: "codex_rate_limits", observedAt: isoAgo(4 * MINUTE_MS), confidence: "estimated" },
+      { provider: "openai", accountId: "local", limitBucket: "7d", utilization: 0.58, resetsAt: isoIn(5 * DAY_MS), source: "codex_rate_limits", observedAt: isoAgo(4 * MINUTE_MS), confidence: "estimated" },
+      { provider: "google", accountId: "local", limitBucket: "5h", utilization: null, resetsAt: null, source: "acp_unreported", observedAt: isoAgo(30 * MINUTE_MS), confidence: "unavailable" },
+      { provider: "google", accountId: "local", limitBucket: "7d", utilization: 0.12, resetsAt: isoIn(6 * DAY_MS), source: "console_scrape", observedAt: isoAgo(9 * HOUR_MS), confidence: "stale" },
     ],
     usageSamples: [
       usage("u1", SEAT_CLAUDE, "claude_code", "claude-opus-5-5", [18_420, 3_910, 142_000, 9_800], 0.94, 6 * MINUTE_MS),
-      usage("u2", SEAT_GPT, "codex", "gpt-5.5-codex", [24_100, 2_250, 88_400, 0], 0.41, 4 * MINUTE_MS),
-      usage("u3", SEAT_GPT, "codex", "gpt-5.5-codex", [6_300, 940, 12_000, 0], 0.09, 3 * MINUTE_MS, "codex-child-1"),
+      usage("u2", SEAT_GPT, "codex", "gpt-5.5-codex", [24_100, 2_250, 88_400, 0], null, 4 * MINUTE_MS),
+      usage("u3", SEAT_GPT, "codex", "gpt-5.5-codex", [6_300, 940, 12_000, 0], null, 3 * MINUTE_MS, "codex-child-1"),
       usage("u4", SEAT_GEMINI, "acp", "gemini-3-pro", [31_800, 5_420, 0, 0], null, 1 * MINUTE_MS),
-    ],
+      ...Array.from({ length: 29 }, (_, index) => index + 1).flatMap((day) => {
+        return [
+          usage("claude-day-" + day, SEAT_CLAUDE, "claude_code", "claude-opus-5-5",
+            [8_100 + day * 750, 1_500 + (day % 4) * 710, 45_000, 2_900],
+            [0.32, 0.68, 0.25, 0.81, 0.42][day % 5] ?? 0.32, day * DAY_MS + 3 * HOUR_MS),
+          usage("codex-day-" + day, SEAT_GPT, "codex", "gpt-5.5-codex",
+            [12_600 + (day % 6) * 2_340, 3_300, 32_000, 0], null, day * DAY_MS + HOUR_MS),
+          usage("agy-day-" + day, SEAT_GEMINI, "acp", "gemini-3-pro",
+            [3_100 + day * 810, 700 + (day % 7) * 230, 9_000, 0], null, day * DAY_MS),
+        ];
+      }),
+    ].sort((a, b) => b.observedAt.localeCompare(a.observedAt)),
     sessionContexts: [
       { seatId: SEAT_GEMINI, harnessSessionId: `sess-${SEAT_GEMINI}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 412_000, contextWindowLimit: 1_000_000, fillRatio: 0.412, updatedAt: isoAgo(MINUTE_MS) },
       { seatId: SEAT_CLAUDE, harnessSessionId: `sess-${SEAT_CLAUDE}`, daemonEpoch: DEMO_EPOCH, connGen: 3, contextTokensUsed: 171_000, contextWindowLimit: 200_000, fillRatio: 0.855, updatedAt: isoAgo(MINUTE_MS) },
@@ -93,12 +104,5 @@ export function seedDevices(locale: Locale = "en"): DeviceGrant[] {
   return [
     { deviceId: "dev-iphone", label: translate(locale, "demo.device.iphone"), scopes: ["companion:read", "companion:write"], hasWebauthnCredential: true, createdAt: isoAgo(12 * DAY_MS), lastSeenAt: isoAgo(8 * MINUTE_MS), revokedAt: null },
     { deviceId: "dev-ipad", label: translate(locale, "demo.device.ipad"), scopes: ["companion:read"], hasWebauthnCredential: false, createdAt: isoAgo(30 * DAY_MS), lastSeenAt: isoAgo(4 * DAY_MS), revokedAt: null },
-  ];
-}
-
-export function seedStandingGrants(): StandingGrant[] {
-  return [
-    { grantId: "grant-typecheck", projectId: POD_CORE, seatId: SEAT_GPT, canonicalWorkspacePath: DEMO_REPO_PATH, commandPattern: "pnpm --filter @acr/web typecheck", worktreeScoped: true, createdAt: isoAgo(DAY_MS), expiresAt: isoIn(6 * DAY_MS), revokedAt: null },
-    { grantId: "grant-cargo-check", projectId: POD_CORE, seatId: null, canonicalWorkspacePath: DEMO_REPO_PATH, commandPattern: "cargo check --workspace", worktreeScoped: true, createdAt: isoAgo(3 * DAY_MS), expiresAt: isoIn(4 * DAY_MS), revokedAt: null },
   ];
 }

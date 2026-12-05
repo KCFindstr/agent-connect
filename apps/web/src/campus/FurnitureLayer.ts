@@ -115,6 +115,7 @@ export class FurnitureLayer {
   private selectedObjectId: ObjectId | null = null;
   private movingObjectId: ObjectId | null = null;
   private compatibility: ReadonlyMap<ObjectId, boolean> | null = null;
+  private focusIds: ReadonlySet<ObjectId> = new Set();
   private reduceMotion = false;
   private time = 0;
 
@@ -157,6 +158,13 @@ export class FurnitureLayer {
     }
     this.rebuildPickables();
     this.applyOpacity();
+    this.applyFocus();
+  }
+
+  /** These objects and every project table count as things you can click: the mood wash darkens them less. */
+  setFocusObjects(ids: ReadonlySet<ObjectId>): void {
+    this.focusIds = ids;
+    this.applyFocus();
   }
 
   setHover(hit: CampusHitResult | null): void {
@@ -446,6 +454,13 @@ export class FurnitureLayer {
       if (opacity === entry.opacity) continue;
       entry.opacity = opacity;
       for (const sprite of entry.sprites) sprite.quad.setOpacity(opacity);
+    }
+  }
+
+  private applyFocus(): void {
+    for (const entry of this.placed.values()) {
+      const focus = entry.source.kind === "pod_table" || this.focusIds.has(entry.source.objectId);
+      for (const sprite of entry.sprites) sprite.quad.setFocus(focus);
     }
   }
 

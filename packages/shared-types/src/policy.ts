@@ -1,5 +1,5 @@
 import type { PromptInputEnvelope } from "./commands";
-import type { ApprovalMode, DispatchTarget } from "./domain";
+import type { ApprovalMode, DispatchTarget, ProjectPod } from "./domain";
 import type {
   ApprovalId,
   ClientRequestId,
@@ -20,7 +20,14 @@ import type {
   PendingRequestResolution,
 } from "./runtime";
 
-export interface OperationAdmissionRequest {
+export interface PromptExtras {
+  attachmentIds?: string[];
+  mentions?: FileMention[];
+}
+
+export type PromptCapability = "promptAttachments" | "promptQueue" | "fileMentions";
+
+export interface OperationAdmissionRequest extends PromptExtras {
   clientRequestId: ClientRequestId;
   target: DispatchTarget;
   input: PromptInputEnvelope;
@@ -33,6 +40,87 @@ export interface OperationAdmissionAck {
   operationId: OperationId;
   clientRequestId: ClientRequestId;
   rootCausalId: RootCausalId;
+  delivery: "started" | "queued";
+  queuePosition: number | null;
+  attachments: AttachmentReceipt[];
+}
+
+export interface FileMention { path: string }
+export type AttachmentKind = "image" | "audio" | "video" | "pdf" | "text" | "other";
+export type AttachmentHandover = "native" | "path" | "none";
+export type AttachmentSupport = Record<AttachmentKind, AttachmentHandover>;
+export interface AttachmentReceipt {
+  attachmentId: string;
+  handedOver: Exclude<AttachmentHandover, "none">;
+}
+export interface PromptAttachment {
+  attachmentId: string;
+  name: string;
+  mime: string;
+  kind: AttachmentKind;
+  sizeBytes: number;
+  width: number | null;
+  height: number | null;
+  available: boolean;
+  createdAt: IsoTimestamp;
+}
+export interface PromptFilesTarget {
+  projectId: ProjectId;
+  seatId: SeatId | null;
+}
+
+export interface RefusedPromptFile {
+  name: string;
+  reason: "folder";
+}
+
+export interface PickedPromptFiles {
+  attachments: PromptAttachment[];
+  mentions: FileMention[];
+  refused: RefusedPromptFile[];
+}
+
+export type PromptHold = "stopped" | "asleep" | "workspace_busy" | "usage_limit" | "approval";
+export interface QueuedPrompt {
+  operationId: OperationId;
+  seatId: SeatId;
+  text: string;
+  attachments: PromptAttachment[];
+  mentions: FileMention[];
+  origin: "user" | "companion" | "agent" | "action";
+  position: number;
+  revision: number;
+  createdAt: IsoTimestamp;
+  held: PromptHold | null;
+}
+
+export interface UpdateQueuedPrompt {
+  operationId: OperationId;
+  expectedRevision: number;
+  text: string;
+  attachmentIds: string[];
+  mentions: FileMention[];
+}
+
+export type UpdateQueuedPromptResult = { outcome: "updated" | "already_started" };
+export type CancelQueuedPromptResult = { outcome: "cancelled" | "already_started" };
+export type SteerQueuedPromptResult = { outcome: "steered" | "started" | "requeued" | "already_started" };
+
+export interface SearchProjectFilesRequest {
+  projectId: string;
+  seatId?: SeatId;
+  query: string;
+  limit?: number;
+}
+export interface SearchProjectFilesResult {
+  items: { path: string; name: string; kind: "file" | "dir" }[];
+  truncated: boolean;
+  indexing: boolean;
+}
+export interface SetSeatModelRequest {
+  expectedDaemonEpoch: DaemonEpoch;
+  modelId: string;
+  effort: string | null;
 }
 
 export type RemoteApprovalPolicy =
@@ -67,18 +155,6 @@ export interface DeviceGrant {
   revokedAt: IsoTimestamp | null;
 }
 
-export interface StandingGrant {
-  grantId: string;
-  projectId: ProjectId;
-  seatId: SeatId | null;
-  canonicalWorkspacePath?: string;
-  commandPattern: string;
-  worktreeScoped: boolean;
-  createdAt: IsoTimestamp;
-  expiresAt: IsoTimestamp;
-  revokedAt: IsoTimestamp | null;
-}
-
 /** Authorized full-action view returned to Companion before Approve activates (P1-12, FE-P0-06). */
 export interface ApprovalFullPayloadView {
   approvalId: ApprovalId;
@@ -91,7 +167,7 @@ export interface ApprovalFullPayloadView {
   payloadByteLen: number;
   canonicalActionDigest: string;
   riskClass: ApprovalRiskClass;
-  expiresAt: IsoTimestamp;
+  expiresAt: IsoTimestamp | null;
   remoteChallengeToken: string;
   /** Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06). */
   allowedChoices?: ApprovalChoice[];
@@ -105,6 +181,7 @@ export interface ApprovalFullPayloadView {
  * using the server-issued one-use `remoteChallengeToken` rather than client-claimed bindings.
  */
 export interface ApprovalDecisionRequest {
+  note?: string;
   approvalId: ApprovalId;
   seatId: SeatId;
   connectionId: ConnectionId;
@@ -130,12 +207,32 @@ export interface InterruptTurnRequest {
   expectedTurnId: string | null;
 }
 
-export interface SetSeatPausedRequest {
-  clientRequestId: ClientRequestId;
-  paused: boolean;
+export interface SetProjectApprovalModeRequest {
+  projectId: ProjectId;
+  mode: ApprovalMode | null;
+  expectedDaemonEpoch: DaemonEpoch;
+}
+
+export type ProjectApprovalModeAppliesFrom = "now" | "next_turn" | "turn_interrupted";
+export type ProjectApprovalModeSkip = "untrusted" | "remote_raise";
+
+export interface ProjectSeatApprovalModeOutcome {
+  seatId: SeatId;
+  approvalMode: ApprovalMode;
+  appliesFrom: ProjectApprovalModeAppliesFrom | null;
+  skipped: ProjectApprovalModeSkip | null;
+}
+
+export interface ProjectApprovalModeOutcome<Pod = ProjectPod> {
+  pod: Pod;
+  seats: ProjectSeatApprovalModeOutcome[];
 }
 
 export interface SetSeatApprovalModeRequest {
   clientRequestId: ClientRequestId;
   approvalMode: ApprovalMode;
+}
+
+export interface ApprovalModeOutcome {
+  appliesFrom: "now" | "next_turn" | "turn_interrupted";
 }

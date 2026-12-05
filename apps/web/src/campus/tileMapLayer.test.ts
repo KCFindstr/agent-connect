@@ -1,4 +1,4 @@
-import type { TownTile } from "@acr/shared-types";
+import type { AxialRotation, TownObject, TownTile } from "@acr/shared-types";
 import { LineSegments, Texture } from "three";
 
 import shippedFurniture from "../../../../assets/pack-default/furniture.json";
@@ -7,6 +7,8 @@ import { createFallbackFurnitureManifest } from "./fallbackManifests";
 import { DEFAULT_ISO, cellKey } from "./IsoMath";
 import { parseFurnitureManifest } from "./manifestParsers";
 import { resolveCampusPalette } from "./palette";
+import { rugAxisSegments } from "./rugSlices";
+import { carpetAt } from "./furnitureGeometry";
 import { fitProjectTagBetweenHud } from "./projectTagPlacement";
 import { TileMapLayer } from "./TileMapLayer";
 
@@ -109,5 +111,43 @@ export function runTileMapLayerTests(): { passed: number } {
     ...hud.slice(0, 2), { x0: 155, x1: 240, y0: 100, y1: 305 },
   ]);
   assert(alternate && alternate.x !== preferred.x, "A horizontal alternative can open a vertical slot");
-  return { passed: 4 };
+
+  // Carpets of any size: the border keeps its printed width and the art never jumps at a seam.
+  assert(JSON.stringify(rugAxisSegments(2, 2)) === JSON.stringify([{ from: 0, to: 2, artFrom: 0, artTo: 1 }]), "A natural-size carpet is one piece");
+  assert(rugAxisSegments(1, 2).length === 1, "A smaller carpet shrinks the whole art");
+  for (let length = 3; length <= 32; length += 1) {
+    const segments = rugAxisSegments(length, 2);
+    const first = segments[0];
+    const last = segments[segments.length - 1];
+    assert(first && last && first.from === 0 && Math.abs(last.to - length) < 1e-9, `Segments cover all ${length} tiles`);
+    assert(Math.abs(first.to - 0.6) < 1e-9 && Math.abs(last.to - last.from - 0.6) < 1e-9, `Borders keep their size at ${length}`);
+    assert(segments.length % 2 === 1, `An odd number of middle copies at ${length}`);
+    for (let index = 1; index < segments.length; index += 1) {
+      const before = segments[index - 1];
+      const after = segments[index];
+      assert(before && after && Math.abs(before.to - after.from) < 1e-9 && Math.abs(before.artTo - after.artFrom) < 1e-9, `No seam jump at ${length}`);
+      const scale = (after.to - after.from) / Math.abs(after.artTo - after.artFrom) / 2;
+      assert(index === segments.length - 1 || (scale > 0.5 && scale < 1.8), `Pattern stays near its printed scale at ${length}`);
+    }
+  }
+
+  // A Quest Bell belongs to the project of the carpet under it, whatever the carpet's size and turn.
+  const carpet = (id: string, gx: number, gz: number, rot: AxialRotation, metadata: Record<string, unknown>): TownObject => ({
+    id, kind: "rug_pod", assetId: "rug_pod", gx, gz, rot, projectId: id, metadata,
+  });
+  const rugs: TownObject[] = [
+    carpet("wide", 2, 2, 0, { w: 5, h: 3 }),
+    carpet("turned", 10, 2, 1, { w: 5, h: 3 }),
+    carpet("default", 0, 10, 0, {}),
+    carpet("aliased", 20, 20, 0, { width: 2, height: 1 }),
+    { id: "desk", kind: "coding_desk", assetId: "coding_desk", gx: 3, gz: 3, rot: 0, projectId: "desk", metadata: {} },
+  ];
+  const under = (gx: number, gz: number): string | null => carpetAt(rugs, gx, gz)?.id ?? null;
+  assert(under(2, 2) === "wide" && under(6, 4) === "wide" && under(7, 2) === null && under(2, 5) === null, "A 5 by 3 carpet covers exactly its cells");
+  assert(under(12, 6) === "turned" && under(13, 2) === null && under(12, 7) === null, "A quarter turn swaps the carpet's sides");
+  assert(under(3, 13) === "default" && under(4, 10) === null, "A carpet without a size is 4 by 4");
+  assert(under(21, 20) === "aliased" && under(20, 21) === null, "width and height are read like w and h");
+  assert(under(3, 3) === "wide", "Other furniture never counts as a carpet");
+  assert(carpetAt([...rugs, carpet("top", 4, 3, 0, { w: 1, h: 1 })], 4, 3)?.id === "top", "The carpet laid last wins where two meet");
+  return { passed: 6 };
 }

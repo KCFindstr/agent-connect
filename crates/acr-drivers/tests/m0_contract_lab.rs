@@ -62,12 +62,16 @@ fn sample_launch_request(harness: HarnessKind) -> DriverLaunchRequest {
         daemon_epoch: 7,
         conn_gen: 1,
         canonical_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
-        model_slug: "gpt-6.2-sol".into(),
+        model_slug: if harness == HarnessKind::Acp {
+            String::new()
+        } else {
+            "gpt-6.2-sol".into()
+        },
+        effort: None,
         approval_mode: ApprovalMode::Manual,
         autonomy_mode: AutonomyMode::WorkFocused,
         collaboration_mode: CollaborationMode::GuildSwarm,
         trust_profile: TrustProfile::Untrusted,
-        approved_trust_settings_hash: None,
         resume_binding: None,
         mcp_config_path: None,
         world_skill_dir: None,
@@ -101,6 +105,16 @@ async fn write_json_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, val: 
     bytes.push(b'\n');
     writer.write_all(&bytes).await.unwrap();
     writer.flush().await.unwrap();
+}
+
+async fn answer_codex_skills<R, W>(reader: &mut R, writer: &mut W)
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let request = read_json_line(reader).await;
+    assert_eq!(request["method"], "skills/list");
+    write_json_line(writer, &json!({"id":request["id"],"result":{"data":[]}})).await;
 }
 
 #[test]
@@ -347,8 +361,12 @@ fn replay_claude_orphan_subagent_buffer_autonomous_wake_and_rate_limit() {
         if row.get("type").and_then(Value::as_str) != Some("emit_inbound") {
             continue;
         }
+        let mut payload = row["frame"].clone();
+        if let Some(reset) = payload.pointer_mut("/api_error_params/rate_limit_info/resetsAt") {
+            *reset = json!(chrono::Utc::now().timestamp() + 3600);
+        }
         let frame: ClaudeInboundFrame =
-            serde_json::from_value(row["frame"].clone()).expect("claude bg frame parses");
+            serde_json::from_value(payload).expect("claude bg frame parses");
         events.extend(normalize_claude_frame(&fence, &mut state, frame).unwrap());
     }
 
@@ -404,6 +422,7 @@ fn replay_agy_acp_dual_spelling_caps_auto_mcp_and_detached_wake() {
     let mut state = AcpNormalizerState {
         approval_mode: ApprovalMode::AutoWorkspace,
         vendor_uses_usage_for_wake_completion: true,
+        world_server_offered: true,
         bound_session_id: Some("agy-sess-1".into()),
         bound_worktree_root: Some(std::env::temp_dir()),
         ..Default::default()
@@ -447,10 +466,37 @@ fn replay_agy_acp_dual_spelling_caps_auto_mcp_and_detached_wake() {
             if payload.native_request_id == NativeRequestId::Int { value: 8 }
     )));
 
-    assert!(events.iter().any(|(_, e)| {
-        e.origin == EventOrigin::AutonomousWake
-            && matches!(e.event, DriverEvent::TurnTerminal { .. })
-    }));
+    assert!(
+        !events.iter().any(|(_, e)| {
+            e.origin == EventOrigin::AutonomousWake
+                && matches!(e.event, DriverEvent::TurnTerminal { .. })
+        }),
+        "a usage update cannot end a wake waiting for approval"
+    );
+    let withdraw = serde_json::from_value(
+        json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":8}}),
+    )
+    .unwrap();
+    let cancelled = normalize_acp_frame(&fence, &mut state, &withdraw);
+    assert!(cancelled.events.iter().any(|(_, event)| matches!(
+        event.event,
+        DriverEvent::ApprovalResolvedExternally {
+            native_request_id: NativeRequestId::Int { value: 8 }
+        }
+    )));
+    let usage: AcpInboundFrame =
+        load_ndjson_frames("agy_1.5.15_acp_permission_steer_and_detached_wake.ndjson")
+            .into_iter()
+            .find_map(|row| {
+                (row["frame"]["params"]["update"]["sessionUpdate"] == "usage_update")
+                    .then(|| serde_json::from_value(row["frame"].clone()).unwrap())
+            })
+            .unwrap();
+    assert!(normalize_acp_frame(&fence, &mut state, &usage)
+        .events
+        .iter()
+        .any(|(_, event)| event.origin == EventOrigin::AutonomousWake
+            && matches!(event.event, DriverEvent::TurnTerminal { .. })));
 }
 
 #[tokio::test]
@@ -489,19 +535,18 @@ async fn duplex_codex_sandbox_downgrade_queued_interrupt_approval_validation_and
         )
         .await;
 
-        // 3b. Expect bootstrap account/rateLimits/read
-        let rl_req = read_json_line(&mut reader).await;
-        assert_eq!(rl_req["method"], json!("account/rateLimits/read"));
+        let skills = read_json_line(&mut reader).await;
+        assert_eq!(skills["method"], "skills/list");
         write_json_line(
             &mut writer,
-            &json!({ "id": rl_req["id"], "result": { "ordinaryUsageAllowed": true } }),
+            &json!({"id":skills["id"],"result":{"data":[]}}),
         )
         .await;
 
         // 4. Expect turn/start AFTER approval mode downgraded to Manual -> MUST include sandboxPolicy!
         let turn_start = read_json_line(&mut reader).await;
         assert_eq!(turn_start["method"], json!("turn/start"));
-        assert_eq!(turn_start["params"]["approvalPolicy"], json!("on-request"));
+        assert_eq!(turn_start["params"]["approvalPolicy"], json!("untrusted"));
         assert_eq!(
             turn_start["params"]["sandboxPolicy"]["type"],
             json!("workspaceWrite")
@@ -645,6 +690,7 @@ async fn duplex_codex_sandbox_downgrade_queued_interrupt_approval_validation_and
         .send_fenced(
             session.fence(),
             DriverRequest::ResolveApproval {
+                note: None,
                 native_request_id: NativeRequestId::Int { value: 99 },
                 choice_id: Some("forged_allow_all".into()),
                 choice: ApprovalChoice::AllowOnce,
@@ -845,25 +891,11 @@ async fn duplex_claude_pre_dispatch_oracle_blocks_undeclared_mcp_and_handles_out
             )
             .await;
 
-            // Answer bootstrap zero-token `get_usage`
-            let boot_usage = read_json_line(&mut reader).await;
-            assert_eq!(boot_usage["request"]["subtype"], json!("get_usage"));
-            write_json_line(
-                &mut writer,
-                &json!({
-                    "type": "control_response",
-                    "response": {
-                        "subtype": "success",
-                        "request_id": boot_usage["request_id"],
-                        "response": { "rate_limits": {} }
-                    }
-                }),
-            )
-            .await;
-
-            // Expect two concurrent MappedRpc controls (`set_model` and `get_usage`) and reply OUT OF ORDER!
+            // Expect two concurrent MappedRpc controls (`set_model` and `interrupt`) and reply OUT OF ORDER!
             let c1 = read_json_line(&mut reader).await;
             let c2 = read_json_line(&mut reader).await;
+            assert_eq!(c1["request"]["subtype"], json!("set_model"));
+            assert_eq!(c2["request"]["subtype"], json!("interrupt"));
             write_json_line(
                 &mut writer,
                 &json!({
@@ -871,7 +903,7 @@ async fn duplex_claude_pre_dispatch_oracle_blocks_undeclared_mcp_and_handles_out
                     "response": {
                         "subtype": "success",
                         "request_id": c2["request_id"],
-                        "response": { "rate_limits": { "five_hour": { "utilization": 12.0 } } }
+                        "response": {}
                     }
                 }),
             )
@@ -928,7 +960,7 @@ async fn duplex_claude_pre_dispatch_oracle_blocks_undeclared_mcp_and_handles_out
         let f2 = s2.send_fenced(
             s2.fence(),
             DriverRequest::InvokeMappedRpc {
-                command_id: "claude:usage".into(),
+                command_id: "claude:stop".into(),
                 args: String::new(),
                 client_request_id: "u1".into(),
             },
@@ -1129,6 +1161,7 @@ async fn duplex_acp_dual_caps_worktree_containment_and_cancel() {
         .send_fenced(
             session.fence(),
             DriverRequest::ResolveApproval {
+                note: None,
                 native_request_id: NativeRequestId::Int { value: 11 },
                 choice_id: Some("forged-opt".into()),
                 choice: ApprovalChoice::AllowOnce,
@@ -1142,6 +1175,7 @@ async fn duplex_acp_dual_caps_worktree_containment_and_cancel() {
         .send_fenced(
             session.fence(),
             DriverRequest::ResolveApproval {
+                note: None,
                 native_request_id: NativeRequestId::Int { value: 11 },
                 choice_id: Some("opt-once".into()),
                 choice: ApprovalChoice::RejectOnce,
@@ -1155,6 +1189,7 @@ async fn duplex_acp_dual_caps_worktree_containment_and_cancel() {
         .send_fenced(
             session.fence(),
             DriverRequest::ResolveApproval {
+                note: None,
                 native_request_id: NativeRequestId::Int { value: 11 },
                 choice_id: Some("opt-once".into()),
                 choice: ApprovalChoice::Cancel,
@@ -1359,8 +1394,8 @@ async fn r2_regressions_acp_unbound_spoof_codex_crash_reconnect_and_g5_literal_w
             &json!({ "id": ts["id"], "result": { "thread": { "id": "thread-crash-g1" } } }),
         )
         .await;
-        let rl = read_json_line(&mut r).await;
-        write_json_line(&mut w, &json!({ "id": rl["id"], "result": {} })).await;
+
+        answer_codex_skills(&mut r, &mut w).await;
 
         // Verify G5 literal prompt starting with `/guild:` gets `[literal_message]` prefix!
         let turn_start = read_json_line(&mut r).await;
@@ -1615,6 +1650,7 @@ async fn gates_g1_g3_g4_g5_f3_f5_f14_with_fake_driver_and_fault_injector() {
         .send_fenced(
             sess4.fence(),
             DriverRequest::ResolveApproval {
+                note: None,
                 native_request_id: NativeRequestId::Str {
                     value: "req-b".into(),
                 },
@@ -1628,6 +1664,7 @@ async fn gates_g1_g3_g4_g5_f3_f5_f14_with_fake_driver_and_fault_injector() {
         .send_fenced(
             sess4.fence(),
             DriverRequest::ResolveApproval {
+                note: None,
                 native_request_id: NativeRequestId::Int { value: 0 },
                 choice_id: Some("accept".into()),
                 choice: ApprovalChoice::AllowOnce,
@@ -1824,12 +1861,11 @@ async fn r3_regressions_codex_fixture_replay_reconnect_fencing_subtree_and_downg
             let row = &fixture_rows[idx];
             match row.get("type").and_then(Value::as_str) {
                 Some("expect_outbound") => {
-                    let got = read_json_line(&mut reader).await;
-                    // Answer optional bootstrap `account/rateLimits/read` transparently before matching fixture step.
-                    if got["method"] == json!("account/rateLimits/read") {
-                        write_json_line(&mut writer, &json!({ "id": got["id"], "result": {} }))
+                    let mut got = read_json_line(&mut reader).await;
+                    if got["method"] == "skills/list" {
+                        write_json_line(&mut writer, &json!({"id":got["id"],"result":{"data":[]}}))
                             .await;
-                        continue;
+                        got = read_json_line(&mut reader).await;
                     }
                     let expected_method = row["frame"]["method"].as_str().unwrap();
                     assert_eq!(got["method"].as_str(), Some(expected_method));
@@ -1852,7 +1888,7 @@ async fn r3_regressions_codex_fixture_replay_reconnect_fencing_subtree_and_downg
                 }
             }
         }
-        // Drain any remaining optional rateLimits/read before simulating crash EOF.
+        // Simulate crash EOF after the recorded frames.
         drop(writer);
     });
 
@@ -1949,13 +1985,33 @@ async fn r3_regressions_codex_fixture_replay_reconnect_fencing_subtree_and_downg
         let _inited = read_json_line(&mut reader).await;
         let resume = read_json_line(&mut reader).await;
         assert_eq!(resume["method"], json!("thread/resume"));
+        assert_eq!(resume["params"]["threadId"], "thread-root-crash");
+        assert_eq!(resume["params"]["model"], "chosen-next-model");
         write_json_line(
             &mut writer,
             &json!({ "id": resume["id"], "result": { "thread": { "id": "thread-root-crash" } } }),
         )
         .await;
-        let rl = read_json_line(&mut reader).await;
-        write_json_line(&mut writer, &json!({ "id": rl["id"], "result": {} })).await;
+        let skills = read_json_line(&mut reader).await;
+        assert_eq!(skills["method"], "skills/list");
+        write_json_line(
+            &mut writer,
+            &json!({"id":skills["id"],"result":{"data":[]}}),
+        )
+        .await;
+        let start = read_json_line(&mut reader).await;
+        assert_eq!(start["method"], "turn/start");
+        assert_eq!(start["params"]["threadId"], "thread-root-crash");
+        assert_eq!(start["params"]["effort"], "high");
+        assert_eq!(
+            start["params"]["input"],
+            json!([{"type": "text", "text": "Look at @src/main.rs\n\nWorkspace paths: [\"src/main.rs\"]"}])
+        );
+        write_json_line(
+            &mut writer,
+            &json!({ "id": start["id"], "result": {"turn": {"id": "t-1"}} }),
+        )
+        .await;
         // Verify steer literal-prompt neutralization (`P1.15`)!
         let steer = read_json_line(&mut reader).await;
         assert_eq!(steer["method"], json!("turn/steer"));
@@ -1964,15 +2020,37 @@ async fn r3_regressions_codex_fixture_replay_reconnect_fencing_subtree_and_downg
             steer_text.starts_with("[literal_message] /guild:admin"),
             "steer prompt must neutralize leading slash command: {steer_text}"
         );
+        assert!(steer_text.ends_with("\n\nWorkspace paths: [\"src/main.rs\"]"));
+        assert_eq!(steer["params"]["input"].as_array().unwrap().len(), 1);
         write_json_line(&mut writer, &json!({ "id": steer["id"], "result": {} })).await;
+        let list = read_json_line(&mut reader).await;
+        assert_eq!(list["method"], "thread/turns/list");
+        assert_eq!(list["params"]["sortDirection"], "desc");
+        write_json_line(
+            &mut writer,
+            &json!({"id": list["id"], "result": {
+                "data": [{"id":"t-1"}, {"id":"turn-queued-1"}], "nextCursor":null,
+            }}),
+        )
+        .await;
+        let revert = read_json_line(&mut reader).await;
+        assert_eq!(revert["method"], "thread/revert");
+        assert_eq!(
+            revert["params"],
+            json!({"threadId":"thread-root-crash","beforeTurnId":"turn-queued-1"})
+        );
+        write_json_line(&mut writer, &json!({"id": revert["id"], "result": {}})).await;
     });
 
     let mut req2 = req1;
+    req2.model_slug = "chosen-next-model".into();
+    req2.effort = Some("high".into());
     req2.conn_gen = 2;
     req2.resume_binding = Some(acr_drivers::ResumeBinding {
+        claude_fork: None,
         harness_session_id: "thread-root-crash".into(),
         canonical_cwd: req2.canonical_cwd.clone(),
-        trust_settings_hash: "h".into(),
+        trust_profile: acr_core::domain::TrustProfile::Untrusted,
     });
     let (sess2, _ch2) = driver
         .spawn_with_duplex(
@@ -2002,16 +2080,47 @@ async fn r3_regressions_codex_fixture_replay_reconnect_fencing_subtree_and_downg
         .unwrap_err();
     assert!(matches!(stale_err, DriverError::FenceMismatch(_)));
 
+    sess2
+        .send_prompt_fenced(
+            sess2.fence(),
+            DriverRequest::StartTurn {
+                client_request_id: "turn-after-model-change".into(),
+                prompt_text: "Look at @src/main.rs".into(),
+                attributed_context: None,
+                target_thread: ThreadScope::Lead,
+                child_handle: None,
+            },
+            &[acr_core::policy::FileMention {
+                path: "src/main.rs".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
     // Live conn_gen=2 steer neutralizes leading `/` (`P1.15`)!
     sess2
-        .send_fenced(
+        .send_prompt_fenced(
             sess2.fence(),
             DriverRequest::SteerTurn {
                 client_request_id: "s-lit".into(),
                 expected_turn_id: "t-1".into(),
-                input_text: "/guild:admin".into(),
+                input_text: "/guild:admin @src/main.rs".into(),
                 target_thread: ThreadScope::Lead,
                 child_handle: None,
+            },
+            &[acr_core::policy::FileMention {
+                path: "src/main.rs".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    sess2
+        .send_fenced(
+            sess2.fence(),
+            DriverRequest::InvokeMappedRpc {
+                command_id: "codex:revert".into(),
+                args: "2".into(),
+                client_request_id: "rewind-fixture".into(),
             },
         )
         .await
@@ -2090,6 +2199,7 @@ async fn r3_regressions_writer_boundary_invalidation_raii_bytes_byok_and_claude_
     // P0.3: Malformed `system:init` frame on Claude stream MUST fail closed & close writer!
     let (c_in, s_in) = tokio::io::duplex(64 * 1024);
     let (s_out, c_out) = tokio::io::duplex(64 * 1024);
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
     let claude_srv = tokio::spawn(async move {
         let mut r = BufReader::new(s_in);
         let mut w = s_out;
@@ -2119,15 +2229,7 @@ async fn r3_regressions_writer_boundary_invalidation_raii_bytes_byok_and_claude_
             }),
         )
         .await;
-        let usage = read_json_line(&mut r).await;
-        write_json_line(
-            &mut w,
-            &json!({
-                "type": "control_response",
-                "response": { "subtype": "success", "request_id": usage["request_id"], "response": { "rate_limits": {} } }
-            }),
-        )
-        .await;
+        bound_rx.await.unwrap();
         // Inject a MALFORMED `system:init` frame (missing required fields like `cwd`/`session_id`)!
         write_json_line(
             &mut w,
@@ -2148,6 +2250,7 @@ async fn r3_regressions_writer_boundary_invalidation_raii_bytes_byok_and_claude_
         )
         .await
         .expect("claude bootstrap");
+    bound_tx.send(()).unwrap();
     // Expect TransportFaulted caused by malformed system:init fail-closed abort!
     let fault = tokio::time::timeout(std::time::Duration::from_secs(2), claude_ch.control.recv())
         .await
@@ -2336,8 +2439,7 @@ async fn r4_regressions_blocked_writer_cancel_nested_shell_origin_keys_and_downg
             &json!({ "id": ts["id"], "result": { "thread": { "id": "t-fc-1" } } }),
         )
         .await;
-        let rl = read_json_line(&mut r).await;
-        write_json_line(&mut w, &json!({ "id": rl["id"], "result": {} })).await;
+        answer_codex_skills(&mut r, &mut w).await;
         // Keep duplex stdout open while client tests SetApprovalMode + refused review/start.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     });
@@ -2504,7 +2606,7 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
     )
     .unwrap();
     let approved_hash = compute_workspace_claude_trust_hash(&snap_ws).unwrap();
-    let snap = prepare_verified_claude_trust_snapshot(&snap_ws, &approved_hash, None)
+    let snap = prepare_verified_claude_trust_snapshot(&snap_ws, Some(&approved_hash), None)
         .expect("verified snapshot");
     // Mutate mutable workspace file AFTER snapshot creation -> snapshot remains untouched!
     std::fs::write(
@@ -2521,9 +2623,10 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
     let trusted_args = build_claude_launch_args_with_snapshot(&trusted_req, Some(&snap));
     assert!(trusted_args
         .windows(2)
-        .any(|w| w == ["--setting-sources", ""]));
+        .any(|w| w == ["--setting-sources", "user,project,local"]));
     assert!(trusted_args.iter().any(|a| a == "--settings"));
-    assert!(!trusted_args.iter().any(|a| a.contains("project")));
+    assert!(!trusted_args.iter().any(|a| a == "--safe-mode"));
+    assert!(!trusted_args.iter().any(|a| a == "--strict-mcp-config"));
     let untrusted_args = build_claude_launch_args_with_snapshot(
         &sample_launch_request(HarnessKind::ClaudeCode),
         None,
@@ -2555,8 +2658,8 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
                 &json!({ "id": ts["id"], "result": { "thread": { "id": "t-p04-1" } } }),
             )
             .await;
-            let rl = read_json_line(&mut r).await;
-            write_json_line(&mut s_out, &json!({ "id": rl["id"], "result": {} })).await;
+
+            answer_codex_skills(&mut r, &mut s_out).await;
 
             // Emit an approval request with a long request ID (>64 bytes serialized reply!) so its
             // outbound JSON frame blocks inside `writer.write_all(&frame.bytes)` once we stop reading!
@@ -2608,13 +2711,14 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
         let req_id = req_id.expect("received ApprovalRequested");
         let fence = codex_sess.fence().clone();
 
-        // Start 1st ResolveApproval — its >110-byte JSON reply immediately enters `FRAME_WRITING`
+        // Start 1st ResolveApproval - its >110-byte JSON reply immediately enters `FRAME_WRITING`
         // and blocks mid-`write_all` on the 64-byte duplex buffer. Drop the caller future via short timeout!
         let dropped = tokio::time::timeout(
             std::time::Duration::from_millis(80),
             codex_sess.send_fenced(
                 &fence,
                 DriverRequest::ResolveApproval {
+                    note: None,
                     native_request_id: req_id.clone(),
                     choice_id: Some("accept".into()),
                     choice: ApprovalChoice::AllowOnce,
@@ -2627,11 +2731,12 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
             "1st approval must block mid-write_all and drop on caller timeout"
         );
 
-        // Now attempt a 2nd conflicting ResolveApproval — MUST BE REJECTED (`already claimed`)!
+        // Now attempt a 2nd conflicting ResolveApproval - MUST BE REJECTED (`already claimed`)!
         let second_err = codex_sess
             .send_fenced(
                 &fence,
                 DriverRequest::ResolveApproval {
+                    note: None,
                     native_request_id: req_id,
                     choice_id: Some("decline".into()),
                     choice: ApprovalChoice::RejectOnce,
@@ -2941,7 +3046,7 @@ async fn r6_regressions_windows_dacl_exact_agy_identity_and_acp_mid_cancel_fence
         std::fs::create_dir_all(snap_ws.join(".claude")).unwrap();
         std::fs::write(snap_ws.join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
         let hash = compute_workspace_claude_trust_hash(&snap_ws).unwrap();
-        let snap = prepare_verified_claude_trust_snapshot(&snap_ws, &hash, None)
+        let snap = prepare_verified_claude_trust_snapshot(&snap_ws, Some(&hash), None)
             .expect("Windows owner-only DACL snapshot creation + verification");
         let snap_file = snap.settings_path.as_ref().unwrap();
         verify_windows_owner_only_dacl(snap_file)
@@ -2986,7 +3091,7 @@ async fn r6_regressions_windows_dacl_exact_agy_identity_and_acp_mid_cancel_fence
     }
 
     // 4. P0.4: ACP permission request arriving MID-CANCEL (while `session/cancel` awaits lead
-    // settlement) MUST be cancelled immediately — NEVER auto-granted even for a verified `acr_world`
+    // settlement) MUST be cancelled immediately - NEVER auto-granted even for a verified `acr_world`
     // payload that DOES auto-select outside cancellation!
     {
         use acr_drivers::acp::wire::{
@@ -3164,4 +3269,413 @@ async fn r6_regressions_windows_dacl_exact_agy_identity_and_acp_mid_cancel_fence
         Some("wake-active"),
         "queued Status echo MUST NOT prematurely clear active autonomous wake ID"
     );
+}
+
+#[tokio::test]
+async fn agy_applies_saved_model_to_new_and_resumed_sessions() {
+    for resume in [false, true] {
+        for reject in [false, true] {
+            let (cli_stdout, server_out) = tokio::io::duplex(16 * 1024);
+            let (server_in, cli_stdin) = tokio::io::duplex(16 * 1024);
+            let (stop, hold) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_in);
+                let mut writer = server_out;
+                let init = read_json_line(&mut reader).await;
+                assert_eq!(init["method"], "initialize");
+                write_json_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": init["id"], "result": {
+                    "protocolVersion": 1, "agentInfo": { "name": "Antigravity", "version": "1.5.15" },
+                    "agentCapabilities": { "loadSession": true }
+                }})).await;
+                let session = read_json_line(&mut reader).await;
+                assert_eq!(
+                    session["method"],
+                    if resume {
+                        "session/load"
+                    } else {
+                        "session/new"
+                    }
+                );
+                if resume {
+                    assert_eq!(session["params"]["sessionId"], "same-session");
+                }
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0", "id": session["id"],
+                        "result": { "sessionId": "same-session" }
+                    }),
+                )
+                .await;
+                let config = read_json_line(&mut reader).await;
+                assert_eq!(config["method"], "session/set_config_option");
+                assert_eq!(
+                    config["params"],
+                    json!({
+                        "sessionId": "same-session", "configId": "model", "value": "chosen-model"
+                    })
+                );
+                let response = if reject {
+                    json!({ "jsonrpc": "2.0", "id": config["id"], "error": { "code": -32602, "message": "unsupported option" } })
+                } else {
+                    json!({ "jsonrpc": "2.0", "id": config["id"], "result": { "configOptions": [
+                        { "id": "thinking", "category": "thought_level", "currentValue": "low",
+                          "options": [{ "value": "high", "name": "High" }] }
+                    ] } })
+                };
+                write_json_line(&mut writer, &response).await;
+                if !reject {
+                    let effort = read_json_line(&mut reader).await;
+                    assert_eq!(effort["method"], "session/set_config_option");
+                    assert_eq!(
+                        effort["params"],
+                        json!({ "sessionId": "same-session", "configId": "thinking", "value": "high" })
+                    );
+                    write_json_line(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": effort["id"], "result": {} }),
+                    )
+                    .await;
+                }
+                let _ = hold.await;
+            });
+            let driver = GenericAcpDriver::new(AcpVendor::Antigravity);
+            let mut request = sample_launch_request(HarnessKind::Acp);
+            request.model_slug = "chosen-model".into();
+            request.effort = Some("high".into());
+            request.resume_binding = resume.then(|| acr_drivers::ResumeBinding {
+                claude_fork: None,
+                harness_session_id: "same-session".into(),
+                canonical_cwd: request.canonical_cwd.clone(),
+                trust_profile: acr_core::domain::TrustProfile::Untrusted,
+            });
+            let result = driver
+                .spawn_with_duplex(request, "1.5.15".into(), 1, cli_stdout, cli_stdin, None)
+                .await;
+            if reject {
+                assert!(matches!(
+                    result,
+                    Err(DriverError::HarnessRejected(
+                        acr_core::error::RejectionCode::UnsupportedModel
+                    ))
+                ));
+            } else {
+                let (session, mut events) = result.expect("saved model accepted");
+                assert_eq!(
+                    session.fence().harness_session_id.as_deref(),
+                    Some("same-session")
+                );
+                assert!(matches!(
+                    events.control.recv().await.unwrap().event,
+                    DriverEvent::SessionBound { .. }
+                ));
+            }
+            let _ = stop.send(());
+            server.await.unwrap();
+        }
+    }
+}
+
+#[test]
+fn all_approval_modes_keep_questions_pending() {
+    let fence = sample_fence("questions");
+    for mode in [
+        ApprovalMode::Manual,
+        ApprovalMode::AutoWorkspace,
+        ApprovalMode::Smart,
+        ApprovalMode::FullControl,
+    ] {
+        let mut claude = ClaudeNormalizerState {
+            expected_permission_mode: Some(
+                acr_drivers::claude::wire::claude_permission_mode_flag(mode).into(),
+            ),
+            ..Default::default()
+        };
+        let frame = serde_json::from_value(json!({ "type": "control_request", "request_id": "ask",
+            "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [{"question": "Which environment?", "header": "Deployment", "options": [{"label":"Local","description":"Local only"}], "multiSelect": false}]}}
+        })).unwrap();
+        let events = normalize_claude_frame(&fence, &mut claude, frame).unwrap();
+        assert!(claude.automatic_replies.is_empty(), "Claude mode {mode:?}");
+        assert!(events.iter().any(|(_, event)| matches!(&event.event, DriverEvent::UserInputRequested { payload } if payload.deadline_at.is_none())));
+        let mut acp = AcpNormalizerState {
+            approval_mode: mode,
+            bound_session_id: Some("questions".into()),
+            ..Default::default()
+        };
+        let frame = serde_json::from_value(json!({"jsonrpc":"2.0", "id":1, "method":"session/request_permission", "params": {
+            "sessionId":"questions", "toolCall":{"kind":"question","title":"Which environment?"},
+            "options":[{"optionId":"local","name":"Local only","kind":"allow_once"}]
+        }})).unwrap();
+        let result = normalize_acp_frame(&fence, &mut acp, &frame);
+        assert!(result.immediate_replies.is_empty(), "ACP mode {mode:?}");
+        assert!(result.events.iter().any(|(_, event)| matches!(&event.event, DriverEvent::UserInputRequested { payload } if payload.deadline_at.is_none())));
+        let mut codex = CodexNormalizerState {
+            root_thread_id: Some("questions".into()),
+            ..Default::default()
+        };
+        for (id, deadline) in [(0, None), (1, Some(750))] {
+            let mut params = json!({"threadId":"questions","turnId":"turn","itemId":"item","questions":[{"id":"q","header":"Deployment","question":"Which environment?","isOther":true,"isSecret":false}]});
+            if let Some(deadline) = deadline {
+                params["autoResolutionMs"] = json!(deadline);
+            }
+            let request = serde_json::from_value(
+                json!({"id":id,"method":"item/tool/requestUserInput","params":params}),
+            )
+            .unwrap();
+            let events = normalize_codex_frame(&fence, &mut codex, &request);
+            let payload = events
+                .iter()
+                .find_map(|(_, event)| match &event.event {
+                    DriverEvent::UserInputRequested { payload } => {
+                        Some((payload, event.emitted_at))
+                    }
+                    _ => None,
+                })
+                .expect("Codex question");
+            assert_eq!(
+                payload
+                    .0
+                    .deadline_at
+                    .map(|expiry| (expiry - payload.1).num_milliseconds()),
+                deadline
+            );
+        }
+    }
+}
+
+#[test]
+fn driver_mode_bindings_match_the_documented_native_policy() {
+    use acr_drivers::claude::wire::claude_permission_mode_flag;
+    use acr_drivers::codex::wire::{build_turn_sandbox_policy, map_approval_mode};
+
+    let docs = include_str!("../../../docs/contracts.md");
+    for mode in [
+        ApprovalMode::Manual,
+        ApprovalMode::AutoWorkspace,
+        ApprovalMode::Smart,
+        ApprovalMode::FullControl,
+    ] {
+        let (policy, sandbox, reviewer) = map_approval_mode(mode);
+        let policy = serde_json::to_value(policy).unwrap();
+        let policy = policy.as_str().unwrap();
+        let mode_id = serde_json::to_value(mode).unwrap();
+        let mode_id = mode_id.as_str().unwrap();
+        let turn = build_turn_sandbox_policy(mode, "fixture");
+        let turn_type = turn
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap();
+        let actual = format!(
+            "| {mode_id} | {policy} | {sandbox} | {turn_type} | {} | {} |",
+            reviewer.unwrap(),
+            claude_permission_mode_flag(mode)
+        );
+        assert!(docs.lines().any(|line| line == actual), "{actual}");
+    }
+}
+
+#[tokio::test]
+async fn claude_plan_approval_and_interruption_restore_manual_mode() {
+    let (client_in, server_in) = tokio::io::duplex(32 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(32 * 1024);
+    let server = tokio::spawn(async move {
+        let mut reader = BufReader::new(server_in);
+        let mut writer = server_out;
+        for (subtype, body) in [
+            (
+                "initialize",
+                json!({ "session_id": "plan-session", "current_permission_mode": "manual", "plugins": [], "commands": [] }),
+            ),
+            ("mcp_status", json!({ "mcpServers": [] })),
+            ("set_permission_mode", json!({})),
+        ] {
+            let control = read_json_line(&mut reader).await;
+            assert_eq!(control["request"]["subtype"], subtype);
+            if subtype == "set_permission_mode" {
+                assert_eq!(control["request"]["mode"], "plan");
+            }
+            write_json_line(
+                &mut writer,
+                &json!({"type":"control_response","response":{
+                    "subtype":"success","request_id":control["request_id"],"response":body
+                }}),
+            )
+            .await;
+        }
+        let user = read_json_line(&mut reader).await;
+        assert_eq!(user["type"], "user");
+        for (id, note) in [("draft", Some("Consider the tests")), ("ready", None)] {
+            write_json_line(&mut writer, &json!({"type":"control_request","request_id":id,
+                "request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"## Outline","allowedPrompts":[{"tool":"Bash","prompt":"all"}]}}
+            })).await;
+            if let Some(note) = note {
+                let reject = read_json_line(&mut reader).await;
+                assert_eq!(reject["response"]["response"]["behavior"], "deny");
+                assert_eq!(reject["response"]["response"]["message"], note);
+            } else {
+                let restore = read_json_line(&mut reader).await;
+                assert_eq!(restore["request"]["subtype"], "set_permission_mode");
+                assert_eq!(restore["request"]["mode"], "manual");
+                write_json_line(
+                    &mut writer,
+                    &json!({"type":"control_response","response":{
+                        "subtype":"success","request_id":restore["request_id"],"response":{}
+                    }}),
+                )
+                .await;
+                let approve = read_json_line(&mut reader).await;
+                assert_eq!(approve["response"]["response"]["behavior"], "allow");
+                assert!(approve["response"]["response"]["updatedInput"]
+                    .get("allowedPrompts")
+                    .is_none());
+            }
+        }
+        write_json_line(
+            &mut writer,
+            &json!({"type":"result","subtype":"success","session_id":"plan-session"}),
+        )
+        .await;
+
+        let plan = read_json_line(&mut reader).await;
+        assert_eq!(plan["request"]["subtype"], "set_permission_mode");
+        assert_eq!(plan["request"]["mode"], "plan");
+        write_json_line(
+            &mut writer,
+            &json!({"type":"control_response","response":{
+                "subtype":"success","request_id":plan["request_id"],"response":{}
+            }}),
+        )
+        .await;
+        let user = read_json_line(&mut reader).await;
+        assert_eq!(user["type"], "user");
+        let interrupt = read_json_line(&mut reader).await;
+        assert_eq!(interrupt["request"]["subtype"], "interrupt");
+        write_json_line(
+            &mut writer,
+            &json!({"type":"control_response","response":{
+                "subtype":"success","request_id":interrupt["request_id"],"response":{}
+            }}),
+        )
+        .await;
+        write_json_line(
+            &mut writer,
+            &json!({"type":"result","subtype":"interrupted","session_id":"plan-session"}),
+        )
+        .await;
+        let restore = read_json_line(&mut reader).await;
+        assert_eq!(restore["request"]["subtype"], "set_permission_mode");
+        assert_eq!(restore["request"]["mode"], "manual");
+        write_json_line(
+            &mut writer,
+            &json!({"type":"control_response","response":{
+                "subtype":"success","request_id":restore["request_id"],"response":{}
+            }}),
+        )
+        .await;
+    });
+
+    let (session, mut channels) = ClaudeCodeDriver::new()
+        .spawn_with_duplex(
+            sample_launch_request(HarnessKind::ClaudeCode),
+            "2.1.330".into(),
+            1,
+            client_out,
+            client_in,
+            None,
+        )
+        .await
+        .unwrap();
+    session
+        .send_fenced(
+            session.fence(),
+            DriverRequest::InvokeMappedRpc {
+                command_id: "plan".into(),
+                args: "Review the fixture".into(),
+                client_request_id: "plan-client".into(),
+            },
+        )
+        .await
+        .unwrap();
+    for (choice, note) in [
+        (
+            ApprovalChoice::RejectOnce,
+            Some("Consider the tests".into()),
+        ),
+        (ApprovalChoice::AllowOnce, None),
+    ] {
+        let approval = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = channels.control.recv().await.unwrap();
+                if let DriverEvent::ApprovalRequested { payload } = event.event {
+                    return payload;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(approval.plan.as_deref(), Some("## Outline"));
+        let option = approval
+            .offered_choices
+            .iter()
+            .find(|item| item.normalized_choice == choice)
+            .unwrap();
+        session
+            .send_fenced(
+                session.fence(),
+                DriverRequest::ResolveApproval {
+                    native_request_id: approval.native_request_id,
+                    choice_id: Some(option.choice_id.clone()),
+                    choice,
+                    note,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        claude_plan_terminal(&mut channels.control).await,
+        acr_drivers::protocol::TurnOutcome::Completed
+    ));
+    session
+        .send_fenced(
+            session.fence(),
+            DriverRequest::InvokeMappedRpc {
+                command_id: "plan".into(),
+                args: "Interrupt this draft".into(),
+                client_request_id: "interrupt-plan-client".into(),
+            },
+        )
+        .await
+        .unwrap();
+    session
+        .send_fenced(
+            session.fence(),
+            DriverRequest::InterruptTurn {
+                correlation_id: None,
+                turn_id: None,
+                target_thread: ThreadScope::Lead,
+                child_thread_lineage: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        claude_plan_terminal(&mut channels.control).await,
+        acr_drivers::protocol::TurnOutcome::Interrupted
+    ));
+    server.await.unwrap();
+}
+
+async fn claude_plan_terminal(
+    control: &mut tokio::sync::mpsc::Receiver<acr_drivers::FencedDriverEvent>,
+) -> acr_drivers::protocol::TurnOutcome {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DriverEvent::TurnTerminal { outcome, .. } = control.recv().await.unwrap().event {
+                return outcome;
+            }
+        }
+    })
+    .await
+    .unwrap()
 }

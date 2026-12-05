@@ -1,5 +1,17 @@
-import type { ActivityEntry } from "./activity";
-import type { DebouncePolicy } from "./causal";
+import type { FileDiff, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "./review";
+import type { SearchQuery, SearchPage, ChatHistoryAroundQuery, ChatHistoryAroundWireResult } from "./history";
+import type { ActivityPageQuery, ApprovalHistoryQuery, ApprovalHistoryWireRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, TurnQuery, TurnRow, TurnStats, UsageQuery, UsageRow } from "./history";
+import type { AppDiagnostics, SeatBriefing, TranscriptQuery, TurnTranscript } from "./inspection";
+import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RunProjectAction, SaveProjectAction } from "./projectActions";
+import type { RestoreSeatRequest, CreateSeatPresetDraft, CreateSeatRequest, ProjectTrustInspection, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest } from "./management";
+import type { CompanionHarnessHealth, HarnessHealth, HarnessSignInCommand, RepositoryInspection, SetupState, SetupStatePatch } from "./harnessHealth";
+import type { HarnessKind } from "./domain";
+import type { CompanionSeatPersona, HealthProblem, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
+import type { ModelChange, PromptOptions } from "./runtime";
+import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
+import type { ActivityWireEntry } from "./activity";
+import type { ChatHistoryPage, ChatHistoryRequest, ChatWireEntry } from "./chat";
+import type { CausalChain, ChainQuery, InboxKind, InboxState, StoppedChains, DebouncePolicy } from "./causal";
 import type {
   CommandCatalog,
   CommandInvokeRequest,
@@ -12,6 +24,7 @@ import type {
   AxialRotation,
   CollaborationMode,
   CompanionUpdateProjectRequest,
+  CreateProjectPodRequest,
   ProjectPod,
   ProjectRugBounds,
   ProjectWorkspaceSummary,
@@ -25,6 +38,7 @@ import type {
   CatalogRevision,
   ClientRequestId,
   ConnGen,
+  CoreRejection,
   ConnectionId,
   DaemonEpoch,
   DeviceId,
@@ -41,16 +55,19 @@ import type {
   RewardEvent,
   SessionContextMetrics,
   SnackType,
-  UsageSample,
+  LedgerUsageSample,
 } from "./ledgers";
 import type {
   ApprovalDecisionRequest,
   ApprovalFullPayloadView,
+  ApprovalModeOutcome,
   CompanionAuthConfig,
   DeviceGrant,
   OperationAdmissionAck,
   OperationAdmissionRequest,
   RemoteApprovalPolicy,
+  ProjectApprovalModeOutcome,
+  SetProjectApprovalModeRequest,
   SetSeatApprovalModeRequest,
 } from "./policy";
 import type {
@@ -61,10 +78,15 @@ import type {
   PendingRequestPayload,
   SeatRuntimeSnapshot,
   ThreadScope,
+  ProjectWorktree,
+  RemoveWorktreeOutcome,
+  RemoveWorktreeRequest,
+  WorkspaceKind,
 } from "./runtime";
 import type {
   WhiteboardArtifact,
   WhiteboardPost,
+  WhiteboardPostResult,
   WhiteboardTask,
   WhiteboardTaskStatus,
 } from "./whiteboard";
@@ -80,6 +102,10 @@ export interface CampusSnapshot {
   runtimes: SeatRuntimeSnapshot[];
   /** Additive Project Carpet workspace summaries for Project Showcase & Management. */
   projectWorkspaces?: ProjectWorkspaceSummary[];
+  /** The persona each seat wears. */
+  seatPersonas?: Record<SeatId, SeatPersonaRecord>;
+  /** Empty when everything works. */
+  healthProblems?: HealthProblem[];
   generatedAt: IsoTimestamp;
 }
 
@@ -95,7 +121,7 @@ export interface CompanionPendingApprovalSummary {
   canonicalActionDigest: string;
   riskClass: ApprovalRiskClass;
   decisionState: ApprovalDecisionState;
-  expiresAt: IsoTimestamp;
+  expiresAt: IsoTimestamp | null;
   /** Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06). */
   allowedChoices?: ApprovalChoice[];
   /** Tagged request variant preserving offered vendor choiceIds and UserInputQuestions metadata (FE-P0-06). */
@@ -105,22 +131,28 @@ export interface CompanionPendingApprovalSummary {
 /** Scope-filtered Companion Project Pod view (omits host filesystem repoPath, P1-13). */
 export interface CompanionProjectSummary {
   id: ProjectId;
+  trusted: boolean;
+  defaultApprovalMode?: ApprovalMode | null;
   name: string;
   accentColor: string;
   shapeGlyph: string;
   collaborationMode: CollaborationMode;
+  /** @deprecated Compatibility field. Always true on current daemons. */
   allowMultipleSeatsPerFamily?: boolean;
+  agentWakes?: boolean;
+  agentTurnsPerMinute?: number | null;
   coordinatorSeatId: SeatId | null;
   policyRevision: PolicyRevision;
-  maxTurnsPerHour?: number | null;
-  maxTokensPerHour?: number | null;
-  maxSpendUsdPerDay?: number | null;
   rugBounds?: ProjectRugBounds | null;
 }
 
 /** Scope-filtered Companion seat summary hydrating live `activeTurnId` for turn-fenced Stop (FE-P0-07). */
 export interface CompanionSeatSummary extends SeatInstance {
   activeTurnId?: string | null;
+  promptOptions?: PromptOptions | null;
+  modelChange?: ModelChange;
+  workspace?: { kind: WorkspaceKind; branch: string | null; queuePosition: number | null } | null;
+  persona?: CompanionSeatPersona | null;
 }
 
 /** Scope-filtered Remote Companion snapshot mirroring `CompanionCampusSnapshot` (P1-13). */
@@ -133,6 +165,9 @@ export interface CompanionCampusSnapshot {
   remoteApprovalPolicy?: RemoteApprovalPolicy;
   /** Whether host Companion configuration requires step-up auth for high-risk approvals. */
   requireStepUpForHighRisk?: boolean;
+  quotaHistoryAvailable?: boolean;
+  seatModel?: boolean;
+  projectApprovalMode?: boolean;
   generatedAt: IsoTimestamp;
 }
 
@@ -205,8 +240,17 @@ export interface CompanionHealthResponse {
 }
 
 /** Live daemon event union emitted on Tauri `acr://event` and Companion `/api/v1/ws` (P1-02). */
+export type SeatNoticeCode = "smart_unavailable" | "project_settings_changed" | "codex_read_only_sandbox";
+
 export type DaemonEvent =
-  | { kind: "activity_logged"; entry: ActivityEntry; daemonEpoch?: DaemonEpoch }
+  | { kind: "harness_launch_rejected"; daemonEpoch: DaemonEpoch; seatId: SeatId; rejection: CoreRejection }
+  | { kind: "harness_health_updated"; daemonEpoch: DaemonEpoch; health: HarnessHealth[] }
+  | { kind: "prompt_queue_updated"; daemonEpoch: DaemonEpoch; seatId: SeatId; prompts: QueuedPrompt[] }
+  | { kind: "command_catalog_updated"; daemonEpoch: DaemonEpoch; seatId: SeatId; catalogRevision: CatalogRevision }
+  | { kind: "turn_changes_updated"; daemonEpoch: DaemonEpoch; seatId: SeatId; turnId: string }
+  | { kind: "seat_rewound"; daemonEpoch: DaemonEpoch; seatId: SeatId; turnId: string; conversation: boolean; files: boolean }
+  | { kind: "chat_upsert"; daemonEpoch: DaemonEpoch; threadKey: string; entries: ChatWireEntry[] }
+  | { kind: "activity_logged"; entry: ActivityWireEntry; daemonEpoch?: DaemonEpoch }
   | { kind: "campus_updated"; daemonEpoch: DaemonEpoch; reason: string }
   | {
       kind: "seat_runtime_updated";
@@ -215,12 +259,19 @@ export type DaemonEvent =
     }
   | {
       kind: "seat_speech_bubble";
+      daemonEpoch: DaemonEpoch;
       seatId: SeatId;
       text: string;
       emotion: string | null;
     }
-  | { kind: "seat_emote"; seatId: SeatId; emote: string }
-  | { kind: "seat_move_requested"; seatId: SeatId; target: string }
+  | { kind: "seat_emote"; daemonEpoch: DaemonEpoch; seatId: SeatId; emote: string }
+  /** `target` is `desk`, `object:<id>` or `seat:<id>`. */
+  | { kind: "seat_move_requested"; daemonEpoch: DaemonEpoch; seatId: SeatId; target: string }
+  | { kind: "agent_message_sent"; daemonEpoch: DaemonEpoch; fromSeatId: SeatId | null; toSeatId: SeatId; mode: InboxKind; preview: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
+  | { kind: "project_actions_updated"; daemonEpoch: DaemonEpoch; projectId: ProjectId }
+  | { kind: "project_action_run_updated"; daemonEpoch: DaemonEpoch; run: ActionRun }
+  | { kind: "causal_chain_updated"; daemonEpoch: DaemonEpoch; chain: CausalChain }
+  | { kind: "causal_chain_long"; daemonEpoch: DaemonEpoch; rootId: string; projectId: ProjectId; turns: number }
   | {
       kind: "approval_requested";
       approvalId: ApprovalId;
@@ -228,6 +279,8 @@ export type DaemonEvent =
       title: string;
     }
   | { kind: "approval_resolved"; approvalId: ApprovalId; seatId: SeatId }
+  | { kind: "seat_notice"; daemonEpoch: DaemonEpoch; seatId: SeatId; projectId: ProjectId; code: SeatNoticeCode; details: Record<string, string | string[]> }
+  | { kind: "turn_policy_interrupted"; daemonEpoch: DaemonEpoch; seatId: SeatId; connectionId: ConnectionId; reason: "workspace_untrusted" | "APPROVAL_MODE_DOWNGRADED" }
   | { kind: "whiteboard_updated"; projectId: ProjectId }
   | { kind: "ledger_updated"; ledger: string }
   | { kind: "daemon_draining" };
@@ -245,7 +298,7 @@ export interface WhiteboardSnapshot {
 /** Aggregated response for the 4 strictly separated ledgers mirroring `FourLedgersSnapshot`. */
 export interface FourLedgersSnapshot {
   accountQuotas: AccountQuotaRecord[];
-  usageSamples: UsageSample[];
+  usageSamples: LedgerUsageSample[];
   sessionContexts: SessionContextMetrics[];
   modelCareers: ModelCareerView[];
 }
@@ -262,7 +315,8 @@ export interface GuildSettings {
   remoteApprovalPolicy: RemoteApprovalPolicy;
   allowWorldLookScreenshots: boolean;
   wakeDebounceSeconds: number;
-  defaultCausalWakeBudget: number;
+  activityRetention: number;
+  usageRetentionDays: number;
 }
 
 export interface CampusLayoutExport {
@@ -284,6 +338,8 @@ export type BuildEditRequest =
       rot: AxialRotation;
       projectId?: ProjectId | null;
       clearProjectId?: boolean;
+      /** Project Carpets only: the new rot-0 size, 1..=32 tiles a side (a carpet redrawn while moving). */
+      rugSize?: { w: number; h: number };
     }
   | { kind: "remove_object"; objectId: ObjectId }
   | { kind: "set_tile"; tile: TownTile }
@@ -349,8 +405,80 @@ export type CompanionWsEvent =
   | { kind: "snapshot_refresh" }
   | { kind: "heartbeat" };
 
+export type DesktopNotificationKind =
+  | "approval" | "question" | "turn_finished" | "turn_failed" | "cli_limit" | "long_chain" | "mention";
+
+export interface DesktopNotificationRequest {
+  kind: DesktopNotificationKind;
+  title: string;
+  body: string;
+}
+
+export type DesktopNotificationResult =
+  | { shown: true }
+  | { shown: false; reason: "focused" | "rate_limited" };
+
 /** Typed registry of Tauri desktop IPC commands for client wrappers (P1-02). */
 export interface TauriIpcContract {
+  show_desktop_notification: { args: DesktopNotificationRequest; result: DesktopNotificationResult };
+  set_interface_scale: { args: { percent: number }; result: void };
+  set_seat_autonomy_mode: { args: { seatId: SeatId; autonomyMode: AutonomyMode; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  list_queued_prompts: { args: { seatId: SeatId }; result: QueuedPrompt[] };
+  update_queued_prompt: { args: { request: UpdateQueuedPrompt; expectedDaemonEpoch: DaemonEpoch }; result: UpdateQueuedPromptResult };
+  cancel_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch }; result: CancelQueuedPromptResult };
+  steer_queued_prompt: { args: { operationId: string; expectedDaemonEpoch: DaemonEpoch }; result: SteerQueuedPromptResult };
+  list_rewind_points: { args: { seatId: SeatId }; result: RewindPoint[] };
+  rewind_seat: { args: { request: RewindRequest }; result: RewindResult };
+  list_turn_changes: { args: { query: TurnChangesQuery }; result: TurnChangeSet[] };
+  get_turn_file_diff: { args: { query: TurnFileDiffQuery }; result: FileDiff };
+  get_working_tree_changes: { args: { query: WorkingTreeQuery }; result: WorkingTreeChanges };
+  get_working_tree_file_diff: { args: { query: WorkingTreeFileQuery }; result: FileDiff };
+  search_project_files: { args: { request: SearchProjectFilesRequest }; result: SearchProjectFilesResult };
+  set_seat_awake: { args: { seatId: SeatId; awake: boolean; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  create_seat: { args: { request: CreateSeatRequest }; result: SeatInstance };
+  update_seat: { args: { request: UpdateSeatRequest }; result: SeatInstance };
+  list_project_actions: { args: { projectId: ProjectId }; result: ProjectAction[] };
+  save_project_action: { args: { action: SaveProjectAction; expectedDaemonEpoch: DaemonEpoch }; result: ProjectAction };
+  delete_project_action: { args: { id: string; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  reorder_project_actions: { args: { projectId: ProjectId; ids: string[]; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  run_project_action: { args: { run: RunProjectAction; expectedDaemonEpoch: DaemonEpoch }; result: ActionRun };
+  stop_project_action_run: { args: { runId: string; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  list_project_action_runs: { args: { query: ProjectActionRunsQuery }; result: HistoryPage<ActionRun> };
+  list_retired_seats: { args: { projectId: ProjectId }; result: SeatInstance[] };
+  restore_seat: { args: { request: RestoreSeatRequest; expectedDaemonEpoch: DaemonEpoch }; result: SeatInstance };
+  retire_seat: { args: { seatId: SeatId; expectedDaemonEpoch: DaemonEpoch }; result: SeatInstance };
+  relocate_seat: { args: { request: SeatRelocationRequest & { expectedDaemonEpoch: DaemonEpoch } }; result: SeatInstance };
+  probe_harnesses: { args: { refresh: boolean; expectedDaemonEpoch: DaemonEpoch }; result: HarnessHealth[] };
+  get_setup_state: { args: { expectedDaemonEpoch: DaemonEpoch }; result: SetupState };
+  set_setup_state: { args: { patch: SetupStatePatch; expectedDaemonEpoch: DaemonEpoch }; result: SetupState };
+  get_harness_sign_in_command: { args: { harness: HarnessKind }; result: HarnessSignInCommand | null };
+  inspect_repository: { args: { path: string }; result: RepositoryInspection };
+  list_project_worktrees: { args: { projectId: ProjectId }; result: ProjectWorktree[] };
+  remove_worktree: { args: { request: RemoveWorktreeRequest }; result: RemoveWorktreeOutcome };
+  set_seat_persona: { args: SetSeatPersonaArgs; result: SeatPersonaRecord };
+  pick_directory: { args: Record<string, never>; result: string | null };
+  list_seat_presets: { args: Record<string, never>; result: SeatPreset[] };
+  create_seat_preset: { args: { draft: CreateSeatPresetDraft; expectedDaemonEpoch: DaemonEpoch }; result: SeatPreset };
+  update_seat_preset: { args: { presetId: string; draft: SeatPresetDraft; expectedDaemonEpoch: DaemonEpoch }; result: SeatPreset };
+  delete_seat_preset: { args: { presetId: string; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  inspect_project_trust: { args: { projectId: ProjectId }; result: ProjectTrustInspection };
+  accept_project_settings_change: { args: { projectId: ProjectId; expectedHash: string }; result: ProjectPod };
+  set_project_trust: { args: { projectId: ProjectId; expectedHash: string | null; trusted: boolean; expectedDaemonEpoch: DaemonEpoch }; result: ProjectPod };
+  list_devices: { args: Record<string, never>; result: DeviceGrant[] };
+  revoke_device: { args: { deviceId: string; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  pick_prompt_files: { args: { expectedDaemonEpoch: DaemonEpoch; target: PromptFilesTarget | null }; result: PickedPromptFiles };
+  take_dropped_prompt_files: { args: { expectedDaemonEpoch: DaemonEpoch; dropId: string; target: PromptFilesTarget | null }; result: PickedPromptFiles };
+  add_prompt_attachment: { args: Uint8Array; result: PromptAttachment };
+  remove_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: void };
+  read_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: ArrayBuffer };
+  open_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: void };
+  search_history: { args: { expectedDaemonEpoch: DaemonEpoch; query: SearchQuery }; result: SearchPage };
+  chat_history_around: { args: { expectedDaemonEpoch: DaemonEpoch; query: ChatHistoryAroundQuery }; result: ChatHistoryAroundWireResult };
+  get_chat_history: { args: { request: ChatHistoryRequest }; result: ChatHistoryPage };
+  set_project_approval_mode: { args: SetProjectApprovalModeRequest; result: ProjectApprovalModeOutcome };
+  create_project_pod: { args: { request: CreateProjectPodRequest }; result: ProjectPod };
+  abandon_project_pod: { args: { projectId: ProjectId; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  complete_local_path: { args: { prefix: string }; result: string[] };
   get_campus_snapshot: {
     args: Record<string, never>;
     result: CampusSnapshot;
@@ -391,7 +519,7 @@ export interface TauriIpcContract {
   };
   set_seat_approval_mode: {
     args: { seatId: SeatId; approvalMode: ApprovalMode };
-    result: void;
+    result: ApprovalModeOutcome;
   };
   set_pod_collaboration_mode: {
     args: { projectId: ProjectId; collaborationMode: CollaborationMode };
@@ -412,7 +540,7 @@ export interface TauriIpcContract {
       contentMd: string;
       mentionSeatIds: SeatId[];
     };
-    result: WhiteboardPost;
+    result: WhiteboardPostResult;
   };
   create_whiteboard_task: {
     args: {
@@ -481,15 +609,48 @@ export interface TauriIpcContract {
     args: InterruptTurnPayload;
     result: InterruptTurnResponse;
   };
+  query_usage: { args: { query: UsageQuery }; result: HistoryPage<UsageRow> };
+  list_turns: { args: { query: TurnQuery }; result: HistoryPage<TurnRow> };
+  turn_stats: { args: { query: TurnQuery }; result: TurnStats };
+  list_approval_history: { args: { query: ApprovalHistoryQuery }; result: HistoryPage<ApprovalHistoryWireRow> };
+  list_activity_page: { args: { query: ActivityPageQuery }; result: HistoryPage<ActivityWireEntry> };
+  list_quota_history: { args: { query: QuotaHistoryQuery }; result: HistoryPage<AccountQuotaRecord> };
+  read_provider_usage: { args: { query: ProviderUsageQuery }; result: ProviderUsage };
+  list_causal_chains: { args: { query: ChainQuery }; result: HistoryPage<CausalChain> };
+  stop_causal_chain: { args: { rootId: string }; result: CausalChain };
+  stop_all_causal_chains: { args: { projectId: ProjectId | null }; result: StoppedChains };
+  read_turn_transcript: { args: { query: TranscriptQuery }; result: TurnTranscript };
+  get_approval_full_payload: { args: { approvalId: ApprovalId }; result: ApprovalFullPayloadView };
+  get_seat_briefing: { args: { seatId: SeatId }; result: SeatBriefing };
+  get_diagnostics: { args: Record<string, never>; result: AppDiagnostics };
   list_activity: {
     args: { limit?: number; projectId?: ProjectId };
-    result: ActivityEntry[];
+    result: ActivityWireEntry[];
   };
 }
 
 /** Typed Companion HTTP API endpoint map for authenticated and public Companion routes (FE-P0-07, P1-02, P2-2). */
 export interface CompanionHttpContract {
-  "GET /api/v1/activity": { response: ActivityEntry[] };
+  "POST /api/v1/attachments": { request: Uint8Array; response: PromptAttachment };
+  "GET /api/v1/attachments/:attachmentId": { response: { mime: string; bytes: Uint8Array } };
+  "POST /api/v1/attachments/:attachmentId/remove": { response: void };
+  "GET /api/v1/history/search": { response: SearchPage };
+  "GET /api/v1/chat/history/around": { response: ChatHistoryAroundWireResult };
+  "GET /api/v1/chat/history": { response: ChatHistoryPage };
+  "GET /api/v1/activity": { response: ActivityWireEntry[] };
+  "GET /api/v1/projects/:projectId/actions": { response: ProjectAction[] };
+  "POST /api/v1/project-actions/run": {
+    request: { run: RunProjectAction; expectedDaemonEpoch: DaemonEpoch };
+    response: ActionRun;
+  };
+  "GET /api/v1/project-actions/runs": { query: ProjectActionRunsQuery; response: HistoryPage<ActionRun> };
+  "POST /api/v1/project-action-runs/:runId/stop": { request: { expectedDaemonEpoch: DaemonEpoch }; response: void };
+  "GET /api/v1/causal-chains": { query: ChainQuery; response: HistoryPage<CausalChain> };
+  "POST /api/v1/causal-chains/:rootId/stop": { response: CausalChain };
+  "POST /api/v1/causal-chains/stop-all": { request: { projectId: ProjectId | null }; response: StoppedChains };
+  "GET /api/v1/activity/page": { query: ActivityPageQuery; response: HistoryPage<ActivityWireEntry> };
+  "GET /api/v1/usage/query": { query: UsageQuery; response: HistoryPage<UsageRow> };
+  "GET /api/v1/quota/history": { query: QuotaHistoryQuery; response: HistoryPage<AccountQuotaRecord> };
   "GET /api/v1/health": {
     response: CompanionHealthResponse;
   };
@@ -511,9 +672,14 @@ export interface CompanionHttpContract {
     request: CommandInvokeRequest;
     response: CommandInvokeResponse;
   };
+  "POST /api/v1/seats/:seatId/model": { request: SetSeatModelRequest; response: void };
+  "GET /api/v1/seats/:seatId/prompt-queue": { response: QueuedPrompt[] };
+  "POST /api/v1/prompt-queue/update": { request: { request: UpdateQueuedPrompt; expectedDaemonEpoch: DaemonEpoch }; response: UpdateQueuedPromptResult };
+  "POST /api/v1/prompt-queue/:operationId/cancel": { request: { expectedDaemonEpoch: DaemonEpoch }; response: CancelQueuedPromptResult };
+  "POST /api/v1/prompt-queue/:operationId/steer": { request: { expectedDaemonEpoch: DaemonEpoch }; response: SteerQueuedPromptResult };
   "POST /api/v1/seats/:seatId/approval-mode": {
     request: SetSeatApprovalModeRequest;
-    response: void;
+    response: ApprovalModeOutcome;
   };
   "POST /api/v1/seats/:seatId/interrupt": {
     request: {
@@ -530,6 +696,10 @@ export interface CompanionHttpContract {
     request: ApprovalDecisionRequest;
     response: void;
   };
+  "POST /api/v1/projects/:projectId/approval-mode": {
+    request: Omit<SetProjectApprovalModeRequest, "projectId">;
+    response: ProjectApprovalModeOutcome<CompanionProjectSummary & Pick<ProjectPod, "defaultApprovalMode">>;
+  };
   "POST /api/v1/projects/:projectId": {
     request: CompanionUpdateProjectRequest;
     response: CompanionProjectSummary;
@@ -539,7 +709,7 @@ export interface CompanionHttpContract {
   };
   "POST /api/v1/projects/:projectId/whiteboard/posts": {
     request: WhiteboardPostRequest;
-    response: WhiteboardPost;
+    response: WhiteboardPostResult;
   };
   "POST /api/v1/projects/:projectId/whiteboard/tasks": {
     request: CreateTaskRequest;
@@ -552,6 +722,7 @@ export interface CompanionHttpContract {
   "GET /api/v1/ledgers": {
     response: FourLedgersSnapshot;
   };
+  "GET /api/v1/harnesses": { response: CompanionHarnessHealth[] };
   "GET /api/v1/settings": {
     response: GuildSettings;
   };

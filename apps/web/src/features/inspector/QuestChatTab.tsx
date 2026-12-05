@@ -3,17 +3,21 @@
  * routing-aware composer for the drawer footer.
  */
 import type { SeatInstance, SubagentSummary } from "@acr/shared-types";
-import { GitBranch, MessagesSquare, Radio } from "lucide-react";
-import type { ReactElement } from "react";
-import { useEffect, useMemo } from "react";
+import { GitBranch, Radio } from "lucide-react";
+import { FileDiff } from "lucide-react";
+import type { ReactElement, ReactNode } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
+import type { ChatEntry } from "../../services";
 import { childThreadKey, seatThreadKey } from "../../services";
-import { dispatchTargetFor, useChatThread, useSeatApprovals, useUiStore } from "../../stores";
-import { GuildBadge } from "../../ui";
+import { dispatchTargetFor, useChatThread, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
+import { GuildBadge, GuildButton } from "../../ui";
+import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { ComposerBar } from "./ComposerBar";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
+import { UndoTurnButton, useRewindPoints } from "./UndoTurn";
 
 export interface QuestChatProps {
   seat: SeatInstance;
@@ -35,9 +39,31 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
     if (requested !== null && focused === null) clearFocusedApproval();
   }, [requested, focused, clearFocusedApproval]);
 
+  const { t } = useI18n();
+  const reviewing = useGuildStore((state) => state.capabilities.diffReview);
+  const openInspector = useUiStore((state) => state.openInspector);
+  const { support, points } = useRewindPoints(childId ? null : seat.seatId);
+  // The lead's own thread only: undo beside a prompt the CLI can go back to, review beside its changes.
+  const renderActions = useCallback(
+    (entry: ChatEntry): ReactNode => {
+      const turnId = entry.turnId || null;
+      if (childId || turnId === null) return null;
+      const point = points.get(turnId);
+      if (entry.kind === "message" && entry.author === "human") return <UndoTurnButton seat={seat} point={point} support={support} />;
+      if (entry.kind === "diff" && reviewing)
+        return (
+          <GuildButton size="xs" variant="ghost" leadingIcon={<FileDiff />} onClick={() => openInspector(seat.seatId, { tab: "artifacts", turnId })}>
+            {t("changes.review")}
+          </GuildButton>
+        );
+      return null;
+    },
+    [childId, points, support, seat, reviewing, openInspector, t],
+  );
+
   return (
     <div ref={attachRef} className="flex flex-col gap-2">
-      <ChatTimeline entries={entries} holdScroll={focused !== null} nearBottomRef={nearBottomRef} />
+      <ChatTimeline entries={entries} holdScroll={focused !== null} nearBottomRef={nearBottomRef} renderActions={renderActions} />
       <InlineApprovalsSection
         seatId={seat.seatId}
         approvals={approvals}
@@ -71,23 +97,23 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
     : direct
       ? t("composer.placeholder.direct", { name: child.nickname })
       : t("composer.placeholder.relay", { name: child.nickname, lead: seat.displayName });
-  const modeLabel = (
-    <GuildBadge
-      size="sm"
-      tone={direct ? "mint" : relay ? "lavender" : "gold"}
-      icon={direct ? <Radio size={11} /> : relay ? <GitBranch size={11} /> : <MessagesSquare size={11} />}
-    >
-      {direct ? t("composer.mode.direct") : relay ? t("composer.mode.relay", { lead: seat.displayName }) : t("composer.mode.lead")}
-    </GuildBadge>
-  );
+  const modeLabel =
+    direct || relay ? (
+      <GuildBadge size="sm" tone={direct ? "mint" : "lavender"} icon={direct ? <Radio size={11} /> : <GitBranch size={11} />}>
+        {direct ? t("composer.mode.direct") : t("composer.mode.relay", { lead: seat.displayName })}
+      </GuildBadge>
+    ) : null;
   return (
-    <ComposerBar
-      key={child?.childId ?? seat.seatId}
-      target={target}
-      commandSeatId={child ? null : seat.seatId}
-      placeholder={placeholder}
-      modeLabel={modeLabel}
-      className="w-full"
-    />
+    <div className="flex w-full min-w-0 flex-col gap-2">
+      {child ? null : <LaunchRejectionNote seat={seat} />}
+      <ComposerBar
+        key={child?.childId ?? seat.seatId}
+        target={target}
+        commandSeatId={child ? null : seat.seatId}
+        placeholder={placeholder}
+        modeLabel={modeLabel}
+        className="w-full"
+      />
+    </div>
   );
 }

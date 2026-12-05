@@ -37,9 +37,6 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }
 
   const hasTelemetryRow =
     item.gitBranch !== null || item.activeWorktreeCount !== null || item.openQuestCount !== null;
-  const showSpend = (item.spendTodayUsd !== null && item.spendTodayUsd > 0) || item.maxSpendUsdPerDay !== null;
-  const showTurns = (item.turnsThisHour !== null && item.turnsThisHour > 0) || item.maxTurnsPerHour !== null;
-  const hasBudgetRow = showSpend || showTurns;
 
   const crewSummaryLabel =
     item.activeSeatCount !== null
@@ -48,33 +45,14 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }
         ? t("campus.projectTag.seatedOne")
         : t("campus.projectTag.seated", { count: item.totalSeatCount });
 
-  const spendLabel = !showSpend
-    ? null
-    : item.spendTodayUsd !== null && item.maxSpendUsdPerDay !== null
-      ? t("campus.projectTag.spendOfCap", {
-          spent: formatUsd(locale, item.spendTodayUsd),
-          cap: formatUsd(locale, item.maxSpendUsdPerDay),
-        })
-      : item.spendTodayUsd !== null
-        ? t("campus.projectTag.spendToday", { spent: formatUsd(locale, item.spendTodayUsd) })
-        : item.maxSpendUsdPerDay !== null
-          ? t("campus.projectTag.spendCapOnly", { cap: formatUsd(locale, item.maxSpendUsdPerDay) })
-          : null;
-
-  const turnsLabel = !showTurns
-    ? null
-    : item.turnsThisHour !== null && item.maxTurnsPerHour !== null
-      ? t("campus.projectTag.turnsOfCap", {
-          used: item.turnsThisHour,
-          cap: item.maxTurnsPerHour,
-        })
-      : item.turnsThisHour !== null
-        ? item.turnsThisHour === 1
-          ? t("campus.projectTag.turnOne")
-          : t("campus.projectTag.turnsThisHour", { used: item.turnsThisHour })
-        : item.maxTurnsPerHour !== null
-          ? t("campus.projectTag.turnsCapOnly", { cap: item.maxTurnsPerHour })
-          : null;
+  const spendLabel =
+    item.spendTodayUsd !== null && item.spendTodayUsd > 0 ? t("campus.projectTag.spendToday", { spent: formatUsd(locale, item.spendTodayUsd) }) : null;
+  const turnsLabel =
+    item.turnsThisHour === null || item.turnsThisHour <= 0
+      ? null
+      : item.turnsThisHour === 1
+        ? t("campus.projectTag.turnOne")
+        : t("campus.projectTag.turnsThisHour", { used: item.turnsThisHour });
 
   const worktreeLabel =
     item.activeWorktreeCount === 1
@@ -200,7 +178,6 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }
           {item.pendingApprovalCount > 0 ? (
             <span className="flex">
               <span
-                title={t("campus.projectTag.pending", { count: item.pendingApprovalCount })}
                 className="inline-flex items-center gap-1.5 rounded-full border border-rose-deep/50 bg-rose/15 px-2 py-0.5 font-display text-[10.5px] font-extrabold leading-tight text-rose-deep"
               >
                 <span aria-hidden="true" className="size-1.5 flex-none rounded-full bg-rose animate-pcr-pulse-halo" />
@@ -211,8 +188,8 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }
           ) : null}
         </span>
 
-        {/* Optional compact budget / usage row */}
-        {hasBudgetRow ? (
+        {/* Optional compact usage row */}
+        {spendLabel || turnsLabel ? (
           <span className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-gold/25 pt-1.5 text-[10.5px] font-semibold tabular-nums text-ink-muted">
             {spendLabel ? (
               <span className="inline-flex items-center gap-1">

@@ -2,12 +2,17 @@
 import type { DerivedAnimationState, SeatId } from "@acr/shared-types";
 
 import type { SeatActivityHint } from "../../campus/types";
+import { useLocaleStore } from "../../i18n";
 import type { ClientEventEmitter } from "../emitter";
+import { randomId } from "../requestId";
 import { patchRuntime } from "../snapshotPatch";
 import type { ChatEntry, ChatThreadKey } from "../types";
 import { nowIso } from "./constants";
 import type { TurnStep } from "./scriptedTurns";
 import { cloneOut, syncProjectWorkspaces, type DemoWorld } from "./world";
+
+/** Where a complete set of sample lines has the one for finished work. */
+const DONE_EXAMPLE = 3;
 
 type Timer = ReturnType<typeof setTimeout>;
 
@@ -18,6 +23,8 @@ export class DemoScheduler {
   constructor(
     private readonly world: DemoWorld,
     private readonly emitter: ClientEventEmitter,
+    private readonly onSnapshot?: () => void,
+    private readonly onOperationCompleted?: (operationId: string) => void,
   ) {}
 
   /** Publish the world, re-deriving every pod's workspace summary (turns, approvals, quests, spend). */
@@ -25,6 +32,7 @@ export class DemoScheduler {
     syncProjectWorkspaces(this.world);
     this.world.snapshot = { ...this.world.snapshot, generatedAt: nowIso() };
     this.emitter.emit({ kind: "snapshot", snapshot: cloneOut(this.world.snapshot) });
+    this.onSnapshot?.();
   }
 
   /** Insert or replace (same `id`) a chat entry. */
@@ -40,16 +48,22 @@ export class DemoScheduler {
   }
 
   setAnimation(seatId: SeatId, animation: DerivedAnimationState): void {
+    let completed: string | undefined;
     this.world.snapshot = patchRuntime(this.world.snapshot, seatId, (runtime) => {
       const blocked = runtime.pendingApprovals.length > 0;
       const finished = animation === "ready_hot" || animation === "idle_sleeping";
+      if (finished && !blocked) completed = runtime.activeOperation?.opId;
       return {
         ...runtime,
         derivedAnimation: blocked ? "awaiting_approval" : animation,
         activeOperation: finished && !blocked ? null : runtime.activeOperation,
+        promptOptions: finished && !blocked && runtime.promptOptions
+          ? { ...runtime.promptOptions, steer: { supported: false, files: false } }
+          : runtime.promptOptions,
       };
     });
     this.emitSnapshot();
+    if (completed) this.onOperationCompleted?.(completed);
   }
 
   after(delayMs: number, task: () => void, seatId: SeatId | "*" = "*"): void {
@@ -77,8 +91,19 @@ export class DemoScheduler {
     for (const entry of step.entries ?? []) this.upsertChat(step.threadKey ?? defaultThread, entry);
     if (step.hint !== undefined) this.setHint(seatId, step.hint);
     if (step.animation) this.setAnimation(seatId, step.animation);
+    if (step.mention) this.emitter.emit({ kind: "agent_message", mode: "mention", inboxId: randomId("inbox"), ...step.mention });
     if (step.exchange) this.emitter.emit({ kind: "agent_exchange", ...step.exchange });
+    if (step.speak) this.speak(seatId, step.speak);
     if (step.chime) this.emitter.emit({ kind: "chime", chime: step.chime });
+  }
+
+  private speak(seatId: SeatId, emotion: string): void {
+    const worn = this.world.snapshot.seatPersonas?.[seatId]?.persona;
+    if (!worn || worn.strength === "off") return;
+    const locale = useLocaleStore.getState().locale;
+    const lines = locale === "zh-CN" ? worn.examples.zh : worn.examples.en;
+    const text = lines[DONE_EXAMPLE] ?? lines[0];
+    if (text) this.emitter.emit({ kind: "agent_speech", seatId, text, emotion });
   }
 
   /** Cancel every pending step for one seat (turn interrupt). */

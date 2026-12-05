@@ -12,7 +12,7 @@ export interface ModeVisual {
   descriptionKey: TranslationKey;
 }
 
-export const APPROVAL_MODE_VISUALS: Readonly<Record<ApprovalMode, ModeVisual>> = {
+export const APPROVAL_MODE_VISUALS: Readonly<Record<ApprovalMode | "smart", ModeVisual>> = {
   manual: {
     tone: "sky",
     shape: "circle",
@@ -24,6 +24,12 @@ export const APPROVAL_MODE_VISUALS: Readonly<Record<ApprovalMode, ModeVisual>> =
     shape: "diamond",
     labelKey: "approvalMode.auto_workspace",
     descriptionKey: "approvalMode.auto_workspace.description",
+  },
+  smart: {
+    tone: "lavender",
+    shape: "star",
+    labelKey: "approvalMode.smart",
+    descriptionKey: "approvalMode.smart.description",
   },
   full_control: {
     tone: "rose",

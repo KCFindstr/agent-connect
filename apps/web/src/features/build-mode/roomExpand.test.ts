@@ -99,6 +99,8 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
     const independentTile = tileAt(-5, -1, "tile_stone");
     const independentEdit: BuildEditRequest = { kind: "set_tile", tile: independentTile };
     const hasTile = (gx: number, gz: number) => useGuildStore.getState().snapshot?.tiles.some((tile) => tile.gx === gx && tile.gz === gz);
+    // Shown edits resolve before the daemon answers. A queued plan that plans nothing resolves once every earlier edit is answered.
+    const settleBuild = () => useGuildStore.getState().applyPlannedBuildChunks(() => null);
     const twoChunks = chunks.slice(0, 2);
     attempts = 0;
     const queuedEdits: Promise<boolean>[] = [];
@@ -274,6 +276,7 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
 
     // Scenario A1: paint B accent -> delayed undo -> brush B accent through engine gate -> ends accent.
     await brushThroughEngine(brushCell, "tile_accent");
+    await settleBuild();
     delayNextUndo = true;
     const stalePreUndoSnap = useGuildStore.getState().snapshot;
     staleSnapshotOnce = stalePreUndoSnap;

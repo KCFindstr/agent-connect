@@ -1,3 +1,10 @@
+import type { FileDiff, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
+import type { CausalChain, ChainQuery, DaemonEvent, InboxKind, InboxState, StoppedChains } from "@acr/shared-types";
+import type { AccountQuotaRecord, ActivityPageQuery, AppDiagnostics, ApprovalHistoryQuery, ApprovalHistoryRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, SeatBriefing, TranscriptQuery, TurnQuery, TurnRow, TurnStats, TurnTranscript, UsageQuery, UsageRow } from "@acr/shared-types";
+import type { ApprovalModeOutcome, CreateSeatPresetDraft, ProjectTrustInspection, SeatDraft, SeatPreset, SeatPresetDraft, UpdateSeatPatch } from "@acr/shared-types";
+import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RestoreSeatRequest, RunProjectAction, SaveProjectAction } from "@acr/shared-types";
+import type { SeatRelocationRequest } from "@acr/shared-types";
+export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-types";
 /**
  * Service-layer contracts for the unified daemon client.
  *
@@ -6,7 +13,18 @@
  * events) and the `DaemonClient` interface. Wire types are re-exported for ergonomic app imports.
  */
 import type {
-  ActivityEntry,
+  ActivityWireEntry,
+  ActivityWireKind,
+  CoreRejection,
+  HarnessKind,
+  HarnessHealth,
+  HarnessSignInCommand,
+  ProjectWorktree,
+  RemoveWorktreeOutcome,
+  RemoveWorktreeRequest,
+  RepositoryInspection,
+  SetupState,
+  SetupStatePatch,
   ApprovalDecisionRequest,
   ApprovalFullPayloadView,
   ApprovalMode,
@@ -15,6 +33,10 @@ import type {
   BuildUndoEntry,
   CampusSnapshot,
   CollaborationMode,
+  ChatTurnStatus,
+  ChatHistoryAroundQuery,
+  SearchQuery,
+  SearchPage,
   CommandCatalog,
   CommandInvokeRequest,
   CommandInvokeResponse,
@@ -29,24 +51,36 @@ import type {
   InterruptTurnResponse,
   IsoTimestamp,
   MessageMode,
-  ObjectId,
   OpenPreviewWebviewPayload,
   OperationAdmissionAck,
   OperationAdmissionRequest,
   ProjectId,
   ProjectPod,
+  ProjectApprovalModeOutcome,
+  ProjectPodDraft,
   RemoteApprovalPolicy,
   RewardEvent,
   SeatId,
   SeatInstance,
+  SeatPersona,
+  SeatPersonaRecord,
   SeatRuntimeSnapshot,
   SetCompanionPassphraseResponse,
-  SetSeatPausedRequest,
-  StandingGrant,
+  CancelQueuedPromptResult,
+  QueuedPrompt,
+  PickedPromptFiles,
+  PromptAttachment,
+  PromptFilesTarget,
+  SearchProjectFilesRequest,
+  SearchProjectFilesResult,
+  SteerQueuedPromptResult,
+  UpdateQueuedPrompt,
+  UpdateQueuedPromptResult,
   TauriIpcContract,
   UpdateProjectRequest,
   WhiteboardPost,
-  WhiteboardSnapshot,
+  WhiteboardPostResult,
+  WhiteboardSnapshot as WireWhiteboardSnapshot,
   WhiteboardTask,
 } from "@acr/shared-types";
 
@@ -61,8 +95,15 @@ export type {
   EnrollDeviceResponse,
   FourLedgersSnapshot,
   GuildSettings,
-  WhiteboardSnapshot,
 } from "@acr/shared-types";
+
+export type WhiteboardFeedPost = WhiteboardPost & Partial<Pick<WhiteboardPostResult, "undelivered">>;
+export type WhiteboardSnapshot = Omit<WireWhiteboardSnapshot, "guildPosts" | "nativeProjectionPosts"> & {
+  guildPosts: WhiteboardFeedPost[];
+  nativeProjectionPosts: WhiteboardFeedPost[];
+};
+
+export type ActivityTimelineQuery = Omit<ActivityPageQuery, "kinds"> & { kinds?: ActivityWireKind[] };
 
 export interface ListActivityOptions {
   limit?: number;
@@ -81,12 +122,27 @@ export type ConnectionState = "connected" | "reconnecting" | "offline" | "unauth
  * missing routes through `SERVICE_UNAVAILABLE` at click time.
  */
 export interface TransportCapabilities {
+  historySearch: boolean;
+  promptAttachments: boolean;
+  promptDropPaths: boolean;
+  agentChains: boolean;
+  projectActions: boolean;
+  projectApprovalMode: boolean;
+  projectActionEdits: boolean;
+  seatRestore: boolean;
   /** Daemon-authorized, idempotent `InterruptTurnRequest`. */
   interruptTurn: boolean;
-  /** Pause / sleep / wake / autonomy-mode changes. */
+  seatModel: boolean;
+  promptQueue: boolean;
+  fileMentions: boolean;
+  seatRewind: boolean;
+  diffReview: boolean;
+  /** Sleep, wake and autonomy-mode changes. */
   seatLifecycle: boolean;
   /** Founding a Project Pod (`createProjectPod`). */
   podCreation: boolean;
+  chatHistory?: boolean;
+  directoryCompletion?: boolean;
   /** Persisted seat moves (`relocateSeat`), including same-pod re-seating. */
   seatRelocation: boolean;
   /** Whiteboard quest status transitions. */
@@ -105,13 +161,35 @@ export interface TransportCapabilities {
   compoundUndo?: boolean;
   /** Pod collaboration mode / multi-seat settings. */
   podSettings: boolean;
-  /** Project identity & budget caps through `updateProject` (`update_project` / `POST /projects/:projectId`). */
+  /** Project identity through `updateProject` (`update_project` / `POST /projects/:projectId`). */
   projectEdit: boolean;
   /** Re-binding a project's host repository folder (desktop authority only, never Remote Companion: P1-13). */
   projectRepoPathEdit: boolean;
   /** Changing a project's workspace trust profile (desktop/host authority only). */
   workspaceTrust: boolean;
+  acceptProjectSettingsChange: boolean;
+  harnessHealth: boolean;
+  setupState: boolean;
+  repositoryInspection: boolean;
+  /** Listing and removing the worktrees this app made (desktop only). */
+  projectWorktrees: boolean;
+  /** Giving an agent a persona. */
+  seatPersona: boolean;
+  /** The system's own folder dialog. */
+  folderPicker: boolean;
   artifactPreview: boolean;
+  usageQuery: boolean;
+  turnHistory: boolean;
+  approvalHistory: boolean;
+  quotaHistory: boolean;
+  providerUsage: boolean;
+  desktopNotifications: boolean;
+  interfaceScale: boolean;
+  keepAwake: boolean;
+  turnTranscript: boolean;
+  seatBriefing: boolean;
+  diagnostics: boolean;
+  approvalModeOutcome: boolean;
   /**
    * `full`: the snapshot carries all five runtime axes. `summary`: the transport only sends a scoped
    * summary, so transport / binding / operation are unknown and must render as such.
@@ -140,21 +218,7 @@ export type AwardRewardArgs = TauriArgs<"award_reward">;
 // ── Client-side Build Mode & seat relocation requests (no daemon DTO exists yet) ──
 
 /** What the Guild Master chooses when founding a Project Pod: a strict subset of `ProjectPod`. */
-export type ProjectPodDraft = Pick<ProjectPod, "name" | "repoPath" | "accentColor" | "shapeGlyph" | "collaborationMode">;
-
-/**
- * `same_pod`: re-seat at another station of the same pod. `summary_fork`: move the seat into
- * another pod, carrying a summary fork of its session. `summon_new`: keep the original working and
- * summon a fresh seat of the same preset in the target pod.
- */
-export type SeatRelocationStrategy = "same_pod" | "summary_fork" | "summon_new";
-
-export interface SeatRelocationRequest {
-  seatId: SeatId;
-  targetProjectId: ProjectId;
-  targetObjectId: ObjectId | null;
-  strategy: SeatRelocationStrategy;
-}
+export type { ProjectPodDraft } from "@acr/shared-types";
 
 // ── Client-side chat timeline view model (UI projection, not a wire DTO) ────
 
@@ -169,6 +233,12 @@ export type ChatTone = "info" | "success" | "warning" | "danger";
 interface ChatEntryBase {
   id: string;
   createdAt: IsoTimestamp;
+  /** The turn this entry belongs to, when the history carried it. */
+  turnId?: string;
+  turnStatus?: ChatTurnStatus;
+  rewoundAt?: IsoTimestamp;
+  truncated?: boolean;
+  attachments?: PromptAttachment[];
 }
 
 export interface ChatMessageEntry extends ChatEntryBase {
@@ -178,6 +248,7 @@ export interface ChatMessageEntry extends ChatEntryBase {
   seatId: SeatId | null;
   text: string;
   delivery?: ChatDeliveryState;
+  clientRequestId?: string;
 }
 
 export interface ChatToolCallEntry extends ChatEntryBase {
@@ -218,6 +289,7 @@ export type ChatEntry =
   | ChatMessageEntry
   | ChatToolCallEntry
   | ChatDiffEntry
+  | (ChatEntryBase & { kind: "plan"; seatId: SeatId; turnId: string; text: string })
   | ChatAgentExchangeEntry
   | ChatCommandResultEntry;
 
@@ -225,7 +297,6 @@ export type ChatThreads = Record<ChatThreadKey, ChatEntry[]>;
 
 /** Per-project field availability from Companion payloads (distinguishes legacy omissions from explicit values). */
 export interface CompanionPodFieldState {
-  allowMultipleSeatsKnown: boolean;
   rugBoundsState: "present" | "none" | "unknown";
 }
 
@@ -238,6 +309,9 @@ export interface SnapshotRemotePolicy {
 // ── Push events from a transport into the store ─────────────────────────────
 
 export type DaemonClientEvent =
+  | Extract<DaemonEvent, { kind: "prompt_queue_updated" | "project_actions_updated" | "project_action_run_updated" }>
+  | { kind: "harness_launch_rejected"; daemonEpoch: number; seatId: SeatId; rejection: CoreRejection }
+  | { kind: "harness_health_updated"; daemonEpoch: number; health: HarnessHealth[] }
   | {
       kind: "snapshot";
       snapshot: CampusSnapshot;
@@ -249,18 +323,49 @@ export type DaemonClientEvent =
   /** The daemon signalled a change; the store should re-fetch the snapshot. */
   | { kind: "snapshot_stale" }
   | { kind: "connection"; state: ConnectionState }
+  | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
   | { kind: "whiteboard"; snapshot: WhiteboardSnapshot; dispatchGen?: number }
   | { kind: "ledgers"; ledgers: FourLedgersSnapshot; dispatchGen?: number }
   | { kind: "activity"; seatId: SeatId; hint: SeatActivityHint | null }
-  | { kind: "activity_logged"; entry: ActivityEntry; silent?: boolean; daemonEpoch?: number }
+  | { kind: "activity_logged"; entry: ActivityWireEntry; silent?: boolean; daemonEpoch?: number }
   | { kind: "agent_exchange"; fromSeatId: SeatId; toSeatId: SeatId }
+  /** What agents do in the room through their `acr_world` tools. A null text clears the bubble. */
+  | { kind: "agent_speech"; seatId: SeatId; text: string | null; emotion: string | null }
+  | { kind: "agent_emote"; seatId: SeatId; emote: string }
+  | { kind: "agent_move"; seatId: SeatId; target: string }
+  | { kind: "agent_message"; fromSeatId: SeatId; toSeatId: SeatId; mode: InboxKind; preview: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
+  | Extract<DaemonEvent, { kind: "causal_chain_updated" | "causal_chain_long" | "turn_policy_interrupted" | "seat_notice" }>
   | { kind: "chime"; chime: "approval" | "complete" | "mention" };
 
 export type DaemonClientListener = (event: DaemonClientEvent) => void;
 
 /** One unified typed client over Tauri IPC, Companion HTTP/WS, or the local demo sandbox. */
-export interface DaemonClient {
+export interface SearchCalls {
+  searchHistory(query: SearchQuery): Promise<SearchPage>;
+  chatHistoryAround(query: ChatHistoryAroundQuery): Promise<{ entries: ChatEntry[] }>;
+}
+
+export interface PromptCalls {
+  pickPromptFiles(target: PromptFilesTarget | null): Promise<PickedPromptFiles>;
+  takeDroppedPromptFiles(dropId: string, target: PromptFilesTarget | null): Promise<PickedPromptFiles>;
+  addPromptAttachment(file: { name: string; bytes: Uint8Array }): Promise<PromptAttachment>;
+  removePromptAttachment(attachmentId: string): Promise<void>;
+  readPromptAttachment(attachmentId: string): Promise<{ mime: string; bytes: Uint8Array }>;
+  openPromptAttachment(attachmentId: string): Promise<void>;
+}
+
+export interface ActionCalls {
+  listProjectActions(projectId: ProjectId): Promise<ProjectAction[]>;
+  saveProjectAction(action: SaveProjectAction): Promise<ProjectAction>;
+  deleteProjectAction(id: string): Promise<void>;
+  reorderProjectActions(projectId: ProjectId, ids: string[]): Promise<void>;
+  runProjectAction(run: RunProjectAction): Promise<ActionRun>;
+  stopProjectActionRun(runId: string): Promise<void>;
+  listProjectActionRuns(query: ProjectActionRunsQuery): Promise<HistoryPage<ActionRun>>;
+}
+
+export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   readonly mode: TransportMode;
   readonly capabilities: Readonly<TransportCapabilities>;
   getCampusSnapshot(): Promise<CampusSnapshot>;
@@ -271,25 +376,61 @@ export interface DaemonClient {
   admitOperation(request: OperationAdmissionRequest): Promise<OperationAdmissionAck>;
   getApprovalPayload(approvalId: string): Promise<ApprovalFullPayloadView>;
   decideApproval(request: ApprovalDecisionRequest): Promise<ApprovalDeliveryOutcome>;
-  setSeatApprovalMode(seatId: SeatId, approvalMode: ApprovalMode): Promise<void>;
+  setProjectApprovalMode(projectId: ProjectId, mode: ApprovalMode | null): Promise<ProjectApprovalModeOutcome>;
+  setSeatApprovalMode(seatId: SeatId, approvalMode: ApprovalMode): Promise<ApprovalModeOutcome>;
   setSeatAutonomyMode(seatId: SeatId, autonomyMode: AutonomyMode): Promise<void>;
-  setSeatPaused(seatId: SeatId, request: SetSeatPausedRequest): Promise<void>;
+  setSeatModel(seatId: SeatId, modelId: string, effort: string | null): Promise<void>;
+  listQueuedPrompts(seatId: SeatId): Promise<QueuedPrompt[]>;
+  updateQueuedPrompt(request: UpdateQueuedPrompt): Promise<UpdateQueuedPromptResult>;
+  cancelQueuedPrompt(operationId: string): Promise<CancelQueuedPromptResult>;
+  steerQueuedPrompt(operationId: string): Promise<SteerQueuedPromptResult>;
+  listRewindPoints(seatId: SeatId): Promise<RewindPoint[]>;
+  rewindSeat(request: RewindRequest): Promise<RewindResult>;
+  listTurnChanges(query: TurnChangesQuery): Promise<TurnChangeSet[]>;
+  getTurnFileDiff(query: TurnFileDiffQuery): Promise<FileDiff>;
+  getWorkingTreeChanges(query: WorkingTreeQuery): Promise<WorkingTreeChanges>;
+  getWorkingTreeFileDiff(query: WorkingTreeFileQuery): Promise<FileDiff>;
+  searchProjectFiles(request: SearchProjectFilesRequest): Promise<SearchProjectFilesResult>;
   setSeatAwake(seatId: SeatId, awake: boolean): Promise<void>;
+  createSeat(draft: SeatDraft, clientRequestId: string): Promise<SeatInstance>;
+  updateSeat(seatId: SeatId, patch: UpdateSeatPatch): Promise<SeatInstance>;
+  retireSeat(seatId: SeatId): Promise<SeatInstance>;
+  listRetiredSeats(projectId: ProjectId): Promise<SeatInstance[]>;
+  restoreSeat(request: RestoreSeatRequest): Promise<SeatInstance>;
+  probeHarnesses(refresh?: boolean): Promise<HarnessHealth[]>;
+  getSetupState(): Promise<SetupState>;
+  setSetupState(patch: SetupStatePatch): Promise<SetupState>;
+  getHarnessSignInCommand(harness: HarnessKind): Promise<HarnessSignInCommand | null>;
+  inspectRepository(path: string): Promise<RepositoryInspection>;
+  listProjectWorktrees(projectId: ProjectId): Promise<ProjectWorktree[]>;
+  removeWorktree(request: Omit<RemoveWorktreeRequest, "expectedDaemonEpoch">): Promise<RemoveWorktreeOutcome>;
+  /** `expectedRevision` is 0 before the first one; `null` takes the persona off. */
+  setSeatPersona(seatId: SeatId, expectedRevision: number, persona: SeatPersona | null): Promise<SeatPersonaRecord>;
+  /** `null` when the user closes the dialog. */
+  pickDirectory(): Promise<string | null>;
+  listSeatPresets(): Promise<SeatPreset[]>;
+  createSeatPreset(draft: CreateSeatPresetDraft): Promise<SeatPreset>;
+  updateSeatPreset(presetId: string, draft: SeatPresetDraft): Promise<SeatPreset>;
+  deleteSeatPreset(presetId: string): Promise<void>;
+
   /** Stop the seat's in-flight turn (`interrupt_turn` / `POST /seats/:seatId/interrupt`). */
   interruptTurn(payload: InterruptTurnPayload): Promise<InterruptTurnResponse>;
   setPodCollaborationMode(projectId: ProjectId, mode: CollaborationMode): Promise<void>;
-  setPodAllowMultipleSeats(projectId: ProjectId, allow: boolean): Promise<void>;
   /**
    * Patch a project's identity / budget caps. Omitted keys stay unchanged; an explicit `null` clears a
    * nullable field (`repoPath`, `max*`), mirroring the daemon's `Option<Option<T>>` semantics.
    */
   updateProject(request: UpdateProjectRequest): Promise<ProjectPod>;
   /** Trust or revoke trust for a project's bound local workspace (desktop/host authority only). */
+  acceptProjectSettingsChange(args: TauriArgs<"accept_project_settings_change">): Promise<ProjectPod>;
+  inspectProjectTrust(projectId: ProjectId): Promise<ProjectTrustInspection>;
+  setProjectTrust(projectId: ProjectId, expectedHash: string | null, trusted: boolean): Promise<ProjectPod>;
+  /** Legacy callers may revoke. A grant needs an explicit review hash. */
   setProjectTrust(projectId: ProjectId, trusted: boolean): Promise<ProjectPod>;
   /** Suggest local directory paths matching a typed prefix (optional; host transports only). */
   completeLocalPath?(prefix: string): Promise<string[]>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
-  postWhiteboardMessage(args: PostWhiteboardMessageArgs): Promise<WhiteboardPost>;
+  postWhiteboardMessage(args: PostWhiteboardMessageArgs): Promise<WhiteboardPostResult>;
   createWhiteboardTask(args: CreateWhiteboardTaskArgs): Promise<WhiteboardTask>;
   transitionWhiteboardTask(args: TransitionWhiteboardTaskArgs): Promise<WhiteboardTask>;
   awardReward(args: AwardRewardArgs): Promise<RewardEvent>;
@@ -297,23 +438,37 @@ export interface DaemonClient {
   /** Ledger 4a append-only tail (no daemon endpoint yet; real transports resolve empty). */
   listRewardEvents(): Promise<RewardEvent[]>;
   /** Recent Guildhouse activity timeline entries (newest first). */
-  listActivity(options?: ListActivityOptions): Promise<ActivityEntry[]>;
+  listActivity(options?: ListActivityOptions): Promise<ActivityWireEntry[]>;
+  queryUsage(query: UsageQuery): Promise<HistoryPage<UsageRow>>;
+  listTurns(query: TurnQuery): Promise<HistoryPage<TurnRow>>;
+  turnStats(query: TurnQuery): Promise<TurnStats>;
+  listApprovalHistory(query: ApprovalHistoryQuery): Promise<HistoryPage<ApprovalHistoryRow>>;
+  listCausalChains(query: ChainQuery): Promise<HistoryPage<CausalChain>>;
+  stopCausalChain(rootId: string): Promise<CausalChain>;
+  stopAllCausalChains(projectId: ProjectId | null): Promise<StoppedChains>;
+  listActivityPage(query: ActivityTimelineQuery): Promise<HistoryPage<ActivityWireEntry>>;
+  listQuotaHistory(query: QuotaHistoryQuery): Promise<HistoryPage<AccountQuotaRecord>>;
+  readProviderUsage(query: ProviderUsageQuery): Promise<ProviderUsage>;
+  readTurnTranscript(query: TranscriptQuery): Promise<TurnTranscript>;
+  getSeatBriefing(seatId: SeatId): Promise<SeatBriefing>;
+  getDiagnostics(): Promise<AppDiagnostics>;
   applyBuildEdit(edit: BuildEditRequest): Promise<BuildUndoEntry>;
   undoBuildEdit(expectedUndoId?: BuildUndoEntry["undoId"]): Promise<BuildUndoEntry | null>;
   /** Found a Project Pod (sandbox only until the daemon exposes pod creation). */
-  createProjectPod(draft: ProjectPodDraft): Promise<ProjectPod>;
+  createProjectPod(draft: ProjectPodDraft, clientRequestId?: string): Promise<ProjectPod>;
+  abandonProjectPod?(projectId: ProjectId): Promise<void>;
   /** Seat a companion at a station or move it across pods (sandbox only for now). */
   relocateSeat(request: SeatRelocationRequest): Promise<SeatInstance>;
+  showDesktopNotification(request: TauriArgs<"show_desktop_notification">): Promise<TauriResult<"show_desktop_notification">>;
+  setInterfaceScale(percent: number): Promise<void>;
   getSettings(): Promise<GuildSettings>;
   updateSettings(settings: GuildSettings): Promise<void>;
   listDevices(): Promise<DeviceGrant[]>;
   revokeDevice(deviceId: DeviceId): Promise<void>;
-  listStandingGrants(): Promise<StandingGrant[]>;
   /** Desktop-only: hand the passphrase to the daemon (Argon2id there); plaintext never persists here. */
   setCompanionPassphrase(passphrase: string): Promise<SetCompanionPassphraseResponse>;
   /** Desktop-only: a daemon-issued, daemon-stored pairing challenge (QR URL + 6-digit code). */
   createPairingChallenge(payload: CreatePairingChallengePayload): Promise<CreatePairingChallengeResponse>;
-  revokeStandingGrant(grantId: string): Promise<void>;
   /** Seeded chat history (demo); real transports stream chat once the event bus lands. */
   getChatThreads(): Promise<ChatThreads>;
   openPreviewWebview(payload: OpenPreviewWebviewPayload): Promise<void>;
@@ -323,3 +478,5 @@ export interface DaemonClient {
   resume(): void;
   dispose(): void;
 }
+
+export type GuildClient = DaemonClient;

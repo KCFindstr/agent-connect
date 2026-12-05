@@ -3,7 +3,7 @@
  * ring-buffer capping (200 entries), unread tracking, filter-group matching, tone mapping,
  * relative timestamp formatting, and localized message lookup.
  */
-import type { ActivityEntry, ActivityKind, ProjectId } from "@acr/shared-types";
+import type { ActivityWireEntry, ActivityWireKind, ProjectId } from "@acr/shared-types";
 
 import type { Locale, TranslationParams } from "../../i18n/types";
 import { EN_ACTIVITY, type ActivityTranslationKey } from "../../i18n/en.activity";
@@ -22,9 +22,11 @@ export const ACTIVITY_FILTER_KINDS: readonly ActivityFilterKind[] = [
   "workspace",
 ] as const;
 
-const KIND_TO_FILTER_GROUP: Readonly<Record<ActivityKind, Exclude<ActivityFilterKind, "all">>> = {
+const KIND_TO_FILTER_GROUP: Readonly<Record<ActivityWireKind, Exclude<ActivityFilterKind, "all">>> = {
   turn_started: "turns",
   turn_completed: "turns",
+  agent_wake_started: "turns",
+  agent_wake_waiting: "turns",
   approval_requested: "approvals",
   approval_resolved: "approvals",
   subagent_spawned: "subagents",
@@ -32,11 +34,14 @@ const KIND_TO_FILTER_GROUP: Readonly<Record<ActivityKind, Exclude<ActivityFilter
   whiteboard_updated: "workspace",
   reward_granted: "workspace",
   build_edited: "workspace",
+  seat_notice: "workspace",
 };
 
-const KIND_TO_TONE: Readonly<Record<ActivityKind, ToneName>> = {
+const KIND_TO_TONE: Readonly<Record<ActivityWireKind, ToneName>> = {
   turn_started: "sky",
   turn_completed: "mint",
+  agent_wake_started: "sky",
+  agent_wake_waiting: "neutral",
   approval_requested: "rose",
   approval_resolved: "mint",
   subagent_spawned: "lavender",
@@ -44,17 +49,18 @@ const KIND_TO_TONE: Readonly<Record<ActivityKind, ToneName>> = {
   whiteboard_updated: "sky",
   reward_granted: "gold",
   build_edited: "wood",
+  seat_notice: "gold",
 };
 
-export function activityFilterGroupOf(kind: ActivityKind): Exclude<ActivityFilterKind, "all"> {
+export function activityFilterGroupOf(kind: ActivityWireKind): Exclude<ActivityFilterKind, "all"> {
   return KIND_TO_FILTER_GROUP[kind];
 }
 
-export function activityToneOf(kind: ActivityKind): ToneName {
+export function activityToneOf(kind: ActivityWireKind): ToneName {
   return KIND_TO_TONE[kind];
 }
 
-export function activityKindLabelKey(kind: ActivityKind): ActivityTranslationKey {
+export function activityKindLabelKey(kind: ActivityWireKind): ActivityTranslationKey {
   return `activity.kind.${kind}`;
 }
 
@@ -63,7 +69,7 @@ export function activityFilterLabelKey(filter: ActivityFilterKind): ActivityTran
 }
 
 export function matchesActivityFilter(
-  entry: ActivityEntry,
+  entry: ActivityWireEntry,
   filterKind: ActivityFilterKind,
   filterProjectId: ProjectId | "all",
 ): boolean {
@@ -73,12 +79,38 @@ export function matchesActivityFilter(
 }
 
 export function filterActivityEntries(
-  entries: readonly ActivityEntry[],
+  entries: readonly ActivityWireEntry[],
   filterKind: ActivityFilterKind,
   filterProjectId: ProjectId | "all",
-): ActivityEntry[] {
+): ActivityWireEntry[] {
   if (filterKind === "all" && filterProjectId === "all") return [...entries];
   return entries.filter((entry) => matchesActivityFilter(entry, filterKind, filterProjectId));
+}
+
+/** Every word must appear somewhere in the entry: its title, detail, agent or project name. */
+export function searchActivityEntries(
+  entries: readonly ActivityWireEntry[],
+  query: string,
+  namesOf: (entry: ActivityWireEntry) => readonly string[],
+): ActivityWireEntry[] {
+  const words = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [...entries];
+  return entries.filter((entry) => {
+    const text = [entry.title, entry.detail ?? "", ...namesOf(entry)].join("\n").toLocaleLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+}
+
+/** The kinds behind a filter, or null when it lets everything through. */
+export function activityKindsOf(filter: ActivityFilterKind): readonly ActivityWireKind[] | null {
+  return filter === "all" ? null : (Object.keys(KIND_TO_FILTER_GROUP) as ActivityWireKind[]).filter((kind) => KIND_TO_FILTER_GROUP[kind] === filter);
+}
+
+/** The longest search word that could stand in a stored title or detail; agent and project names are not stored there. */
+export function serverSearchWord(query: string, names: readonly string[]): string | null {
+  const known = names.map((name) => name.toLocaleLowerCase());
+  const words = query.toLocaleLowerCase().split(/\s+/).filter((word) => word !== "" && !known.some((name) => name.includes(word)));
+  return words.reduce<string | null>((best, word) => (best === null || word.length > best.length ? word : best), null);
 }
 
 const RFC3339_FRAC_RE =
@@ -106,7 +138,7 @@ function parseTimestampPrecise(iso: string): ParsedTimestamp {
 }
 
 /** Deterministic newest-first ordering by nanosecond-accurate timestamp (with ISO string and id tie-breakers). */
-export function compareActivityNewestFirst(a: ActivityEntry, b: ActivityEntry): number {
+export function compareActivityNewestFirst(a: ActivityWireEntry, b: ActivityWireEntry): number {
   const pa = parseTimestampPrecise(a.createdAt);
   const pb = parseTimestampPrecise(b.createdAt);
   const secDiff = pb.wholeSecMs - pa.wholeSecMs;
@@ -118,12 +150,12 @@ export function compareActivityNewestFirst(a: ActivityEntry, b: ActivityEntry): 
   return b.id.localeCompare(a.id);
 }
 
-export function sortActivityNewestFirst(entries: readonly ActivityEntry[]): ActivityEntry[] {
+export function sortActivityNewestFirst(entries: readonly ActivityWireEntry[]): ActivityWireEntry[] {
   return [...entries].sort(compareActivityNewestFirst);
 }
 
 export interface MergeActivityResult {
-  entries: ActivityEntry[];
+  entries: ActivityWireEntry[];
   addedCount: number;
 }
 
@@ -132,15 +164,15 @@ export interface MergeActivityResult {
  * re-localized records stay current), sorting newest first, and capping at `maxEntries`.
  */
 export function mergeActivityEntries(
-  existing: readonly ActivityEntry[],
-  incoming: readonly ActivityEntry[],
+  existing: readonly ActivityWireEntry[],
+  incoming: readonly ActivityWireEntry[],
   maxEntries: number = ACTIVITY_MAX_ENTRIES,
 ): MergeActivityResult {
   const cap = Math.max(0, Math.floor(maxEntries));
   if (cap === 0) return { entries: [], addedCount: 0 };
 
   const existingIds = new Set<string>();
-  const byId = new Map<string, ActivityEntry>();
+  const byId = new Map<string, ActivityWireEntry>();
   for (let i = 0; i < existing.length; i += 1) {
     const entry = existing[i];
     if (!entry) continue;
@@ -162,14 +194,14 @@ export function mergeActivityEntries(
 }
 
 export interface InsertActivityResult {
-  entries: ActivityEntry[];
+  entries: ActivityWireEntry[];
   isNew: boolean;
 }
 
 /** Insert or update one live entry while enforcing deduplication, sort order, and the 200-entry cap. */
 export function insertActivityEntry(
-  existing: readonly ActivityEntry[],
-  entry: ActivityEntry,
+  existing: readonly ActivityWireEntry[],
+  entry: ActivityWireEntry,
   maxEntries: number = ACTIVITY_MAX_ENTRIES,
 ): InsertActivityResult {
   const { entries, addedCount } = mergeActivityEntries(existing, [entry], maxEntries);

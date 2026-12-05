@@ -1,17 +1,21 @@
 //! Primary DaemonHandle facade coordinating SQLite WAL Store, 5-axis RuntimeManager,
 //! UnifiedScheduler, Command Registry, WorldToolHandler, Local IPC, WorktreeManager & Companion Auth.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use acr_core::activity::{ActivityEntry, ActivityKind};
-use acr_core::command_registry::{builtin_guild_commands, complete_entries_utf16, PtyLeaseManager};
+use acr_core::command_registry::{
+    builtin_guild_commands, complete_entries_utf16, is_terminal_command,
+};
 use acr_core::commands::{
     CommandCatalog, CommandExecClass, CommandInvokeRequest, CommandInvokeResponse,
     CompletionCandidate,
 };
-use acr_core::domain::{ApprovalMode, CollaborationMode, ProjectPod, UpdateProjectRequest};
+use acr_core::domain::{
+    ApprovalMode, CollaborationMode, CreateProjectPodRequest, ProjectPod, UpdateProjectRequest,
+};
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::{CatalogRevision, DaemonEpoch, ProjectId, SeatId};
 use acr_core::ledgers::{
@@ -37,14 +41,16 @@ use uuid::Uuid;
 use crate::activity::record_and_broadcast_activity;
 use crate::auth::DefaultCompanionAuthService;
 use crate::companion::DeviceWsRegistry;
-use crate::config::{DaemonConfig, DaemonConfigSummary};
+use crate::config::{DaemonConfig, DaemonConfigSummary, SecretVaultKind};
 use crate::events::DaemonEvent;
 use crate::ipc::LocalIpcAuthStore;
 use crate::ipc_transport::{spawn_local_ipc_listener, LocalIpcRouter};
 use crate::mcp_tools::WorldToolHandler;
 use crate::runtime_manager::RuntimeManager;
 use crate::scheduler::UnifiedScheduler;
-use crate::vault::{KeyringSecretVault, MemorySecretVault, SecretVault};
+#[cfg(not(test))]
+use crate::vault::KeyringSecretVault;
+use crate::vault::{MemorySecretVault, SecretVault};
 use crate::worktree::WorktreeManager;
 
 /// Registered local preview origin approved by the daemon (P0-6).
@@ -93,6 +99,7 @@ pub struct ApprovalDecisionOutcome {
 pub struct DaemonHandle {
     config: Arc<DaemonConfig>,
     store: SqliteStore,
+    pub(crate) attachment_store: Arc<crate::prompt_attachments::AttachmentStore>,
     runtime: Arc<RuntimeManager>,
     scheduler: Arc<UnifiedScheduler>,
     worktrees: Arc<WorktreeManager>,
@@ -100,17 +107,55 @@ pub struct DaemonHandle {
     ipc_auth: Arc<LocalIpcAuthStore>,
     companion_auth: Arc<DefaultCompanionAuthService>,
     ws_registry: Arc<DeviceWsRegistry>,
-    catalogs: Arc<RwLock<HashMap<SeatId, CommandCatalog>>>,
-    pty_leases: Arc<Mutex<PtyLeaseManager>>,
+    catalogs: Arc<RwLock<HashMap<SeatId, SeatCommandCatalog>>>,
     previews: Arc<RwLock<HashMap<String, RegisteredPreviewOrigin>>>,
     undo_stack: Arc<Mutex<Vec<BuildUndoEntry>>>,
+    pub(crate) action_publication: Arc<Mutex<()>>,
+    #[cfg(test)]
+    pub(crate) action_wait_checks: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) desktop_management_lock: Arc<Mutex<()>>,
+    retention_wake: Arc<tokio::sync::Notify>,
+    pub(crate) provider_usage_cache: Arc<crate::history::ProviderUsageCache>,
+    pub(crate) harness_health_cache: Arc<Mutex<crate::harness_health::HealthCache>>,
     background_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutdown_started: Arc<AtomicBool>,
     shutdown_done_tx: Arc<watch::Sender<bool>>,
     /// Kept alive so `shutdown_done_tx.send(true)` never drops state when zero waiters are subscribed (P1-17).
     _shutdown_done_rx: watch::Receiver<bool>,
-    events_tx: broadcast::Sender<DaemonEvent>,
+    pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
     shutdown_tx: broadcast::Sender<()>,
+}
+
+/// Frees the folders and turns an earlier run of this app left open, once the system confirms that
+/// its process is gone. Its agents ended with it: their job object closes with its last handle.
+async fn release_earlier_runs(store: &SqliteStore) -> CoreResult<()> {
+    use acr_drivers::process_identity::{process_state, ProcessState};
+    for run in store.earlier_daemon_runs().await? {
+        let gone = match process_state(run.pid) {
+            ProcessState::Gone => true,
+            ProcessState::Running(started) => started != run.process_started,
+            ProcessState::Unknown => false,
+        };
+        if gone {
+            let (leases, turns) = store
+                .release_ended_epoch(
+                    run.daemon_epoch,
+                    acr_core::sqlite::OsReapMechanism::WindowsJobObject,
+                )
+                .await?;
+            tracing::info!(
+                epoch = run.daemon_epoch,
+                leases,
+                turns,
+                "released what an earlier run left open"
+            );
+        }
+    }
+    let pid = std::process::id();
+    if let ProcessState::Running(started) = process_state(pid) {
+        store.record_daemon_run(pid, &started).await?;
+    }
+    Ok(())
 }
 
 impl DaemonHandle {
@@ -118,7 +163,10 @@ impl DaemonHandle {
     /// persisted `daemon_epoch`, optional starter campus seed, and runtime hydration.
     pub async fn bootstrap(config: DaemonConfig) -> CoreResult<Self> {
         config.validate()?;
-        let worktrees = WorktreeManager::new(config.worktrees_dir.clone())?;
+        let worktrees = Arc::new(WorktreeManager::new(
+            config.worktrees_dir.clone(),
+            config.data_dir.join("workspaces"),
+        )?);
         let store = SqliteStore::open(&config.database_path, config.in_memory_db).await?;
         if config.seed_starter_campus {
             store.seed_starter_campus_if_empty().await?;
@@ -128,25 +176,42 @@ impl DaemonHandle {
         let (shutdown_tx, _) = broadcast::channel(8);
         let (shutdown_done_tx, shutdown_done_rx) = watch::channel(false);
 
-        let runtime = Arc::new(RuntimeManager::new(store.clone(), events_tx.clone()));
+        let attachment_root = if config.in_memory_db {
+            config
+                .data_dir
+                .join(format!("prompt-attachments-{}", uuid::Uuid::new_v4()))
+        } else {
+            config.data_dir.join("prompt-attachments")
+        };
+        let attachment_store = Arc::new(crate::prompt_attachments::AttachmentStore::new(
+            attachment_root,
+        ));
+        let runtime = Arc::new(
+            RuntimeManager::new(store.clone(), events_tx.clone(), Arc::clone(&worktrees))
+                .with_attachment_store(Arc::clone(&attachment_store)),
+        );
         if !config.in_memory_db {
+            release_earlier_runs(&store).await?;
             let _ = runtime.register_builtin_drivers().await;
         }
         runtime.hydrate_from_store().await?;
 
-        let tools = Arc::new(WorldToolHandler::new(
-            store.clone(),
-            config.blobs_dir.clone(),
-            events_tx.clone(),
-        ));
+        let tools = Arc::new(
+            WorldToolHandler::new(store.clone(), config.blobs_dir.clone(), events_tx.clone())
+                .with_dispatch_notify(runtime.dispatch_notifier()),
+        );
         let ipc_auth = Arc::new(LocalIpcAuthStore::new(store.daemon_epoch()));
         runtime
             .configure_ipc_bootstrap(ipc_auth.clone(), config.data_dir.join("run"))
             .await;
-        let vault: Arc<dyn SecretVault> = if config.in_memory_db {
-            Arc::new(MemorySecretVault::new())
-        } else {
-            Arc::new(KeyringSecretVault::new())
+        let vault: Arc<dyn SecretVault> = match config.effective_secret_vault() {
+            SecretVaultKind::Memory => Arc::new(MemorySecretVault::new()),
+            SecretVaultKind::OsKeychain => {
+                #[cfg(test)]
+                panic!("daemon unit tests must select the memory secret vault");
+                #[cfg(not(test))]
+                Arc::new(KeyringSecretVault::new())
+            }
         };
         let companion_auth = Arc::new(DefaultCompanionAuthService::new(
             store.clone(),
@@ -160,39 +225,85 @@ impl DaemonHandle {
         let mut initial_catalogs = HashMap::new();
         let guild_cmds = builtin_guild_commands();
         for seat in store.list_seats().await? {
-            initial_catalogs.insert(
-                seat.seat_id.clone(),
-                CommandCatalog {
-                    seat_id: seat.seat_id,
-                    catalog_revision: 1,
-                    scope: None,
-                    stale: false,
-                    cached: true,
-                    entries: guild_cmds.clone(),
-                    updated_at: Utc::now(),
-                },
-            );
+            let mut native_trust = None;
+            let mut catalog = CommandCatalog {
+                seat_id: seat.seat_id.clone(),
+                catalog_revision: 1,
+                scope: None,
+                stale: false,
+                cached: true,
+                entries: guild_cmds.clone(),
+                updated_at: Utc::now(),
+            };
+            if let Some((cached, trust, cwd)) = store.load_seat_cli_catalog(&seat.seat_id).await? {
+                let project = store.get_project(&seat.project_id).await?;
+                let trusted = crate::runtime_manager::launch_trust(
+                    seat.trust_profile,
+                    project.repo_trust_hash.as_deref(),
+                );
+                let recorded_trust = serde_json::to_string(&trusted)?;
+                let folder_matches = store
+                    .load_latest_resume_tuple(&seat.seat_id)
+                    .await?
+                    .is_some_and(|(_, recorded, profile)| recorded == cwd && profile == trusted);
+                if trust == recorded_trust && folder_matches {
+                    catalog = cached;
+                    catalog.cached = true;
+                    native_trust = Some(trusted);
+                }
+            }
+            let seat_id = catalog.seat_id.clone();
+            filter_and_insert_command_catalog(&mut initial_catalogs, catalog);
+            if let Some(stored) = initial_catalogs.get_mut(&seat_id) {
+                stored.native_trust = native_trust;
+            }
         }
         let catalogs = Arc::new(RwLock::new(initial_catalogs));
         runtime
             .configure_command_catalogs(Arc::clone(&catalogs))
             .await;
 
+        let pending_retention = match crate::diagnostics::retain_pass(&store).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(%error, "startup history retention pass failed");
+                false
+            }
+        };
+        if let Err(error) = attachment_store.retain(&store).await {
+            tracing::warn!(%error, "startup attachment retention failed");
+        }
+        let retention_wake = Arc::new(tokio::sync::Notify::new());
+        let retention_worker = tokio::spawn(crate::diagnostics::retention_worker(
+            store.clone(),
+            shutdown_tx.subscribe(),
+            pending_retention,
+            Arc::clone(&retention_wake),
+            Arc::clone(&attachment_store),
+        ));
+
         Ok(Self {
             config: Arc::new(config),
             store,
+            attachment_store,
             runtime,
             scheduler: Arc::new(UnifiedScheduler::new()),
-            worktrees: Arc::new(worktrees),
+            worktrees,
             tools,
             ipc_auth,
             companion_auth,
             ws_registry,
             catalogs,
-            pty_leases: Arc::new(Mutex::new(PtyLeaseManager::new())),
             previews: Arc::new(RwLock::new(HashMap::new())),
             undo_stack: Arc::new(Mutex::new(Vec::new())),
-            background_tasks: Arc::new(Mutex::new(Vec::new())),
+            action_publication: Default::default(),
+            #[cfg(test)]
+            action_wait_checks: Default::default(),
+            desktop_management_lock: Arc::new(Mutex::new(())),
+            retention_wake,
+            provider_usage_cache: Default::default(),
+            harness_health_cache: Default::default(),
+            background_tasks: Arc::new(Mutex::new(vec![retention_worker])),
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_done_tx: Arc::new(shutdown_done_tx),
             _shutdown_done_rx: shutdown_done_rx,
@@ -206,7 +317,14 @@ impl DaemonHandle {
         let handle = self
             .runtime
             .start_dispatch_worker(self.shutdown_tx.subscribe());
-        self.background_tasks.lock().await.push(handle);
+        let mut tasks = self.background_tasks.lock().await;
+        tasks.push(handle);
+        #[cfg(windows)]
+        tasks.push(crate::keep_awake::start(
+            self.store.clone(),
+            self.runtime.clone(),
+            self.shutdown_tx.subscribe(),
+        ));
     }
 
     /// Starts the Remote Companion HTTP/WS server if enabled in `DaemonConfig::companion` (FE-P0-05).
@@ -314,6 +432,15 @@ impl DaemonHandle {
         principal: &Principal,
         request: OperationAdmissionRequest,
     ) -> CoreResult<OperationAdmissionAck> {
+        self.admit_operation_inner(principal, request, None).await
+    }
+
+    pub(crate) async fn admit_operation_inner(
+        &self,
+        principal: &Principal,
+        request: OperationAdmissionRequest,
+        action: Option<acr_core::sqlite::project_actions::ActionAdmission<'_>>,
+    ) -> CoreResult<OperationAdmissionAck> {
         if self.scheduler.is_draining().await {
             return Err(CoreError::rejected(
                 RejectionCode::ServiceUnavailable,
@@ -364,6 +491,12 @@ impl DaemonHandle {
                     }
                 }
             }
+            let skill = acr_core::command_registry::skill_name(&cmd_req.command_id).is_some();
+            let current_trust = if skill {
+                Some(self.catalog_trust(&cmd_req.target_seat_id).await?)
+            } else {
+                None
+            };
             let catalogs = self.catalogs.read().await;
             let catalog = catalogs.get(&cmd_req.target_seat_id).ok_or_else(|| {
                 CoreError::rejected(
@@ -374,13 +507,20 @@ impl DaemonHandle {
                     ),
                 )
             })?;
-            if catalog.catalog_revision != cmd_req.catalog_revision {
+            if catalog.visible.catalog_revision != cmd_req.catalog_revision {
                 return Err(CoreError::rejected(
                     RejectionCode::StaleCatalog,
                     "command catalog revision is stale",
                 ));
             }
+            if catalog.is_terminal(&cmd_req.command_id) {
+                return Err(CoreError::rejected(
+                    RejectionCode::PolicyDenied,
+                    TERMINAL_ONLY_REASON,
+                ));
+            }
             let entry = catalog
+                .visible
                 .entries
                 .iter()
                 .find(|e| e.command_id == cmd_req.command_id)
@@ -390,15 +530,43 @@ impl DaemonHandle {
                         format!("unknown command `{}`", cmd_req.command_id),
                     )
                 })?;
+            if skill && current_trust != catalog.native_trust {
+                return Err(CoreError::rejected(
+                    RejectionCode::WorkspaceUntrusted,
+                    "Skill provenance is unavailable in this trust profile",
+                ));
+            }
+            if (skill || cmd_req.command_id == "plan")
+                && (request.expected_turn_id.is_some()
+                    || !matches!(
+                        request.target,
+                        acr_core::domain::DispatchTarget::Seat { .. }
+                    ))
+            {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "Native skills and plan mode require a new lead turn",
+                ));
+            }
+            if cmd_req.command_id == "plan" && cmd_req.args.trim().is_empty() {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "Plan mode requires a task",
+                ));
+            }
+            if cmd_req.command_id == "codex:revert" {
+                return Err(CoreError::rejected(
+                    RejectionCode::PolicyDenied,
+                    "Use the desktop rewind command",
+                ));
+            }
             if entry.exec_class == CommandExecClass::Blocked {
                 return Err(CoreError::rejected(
                     RejectionCode::PolicyDenied,
                     "command is blocked by daemon policy",
                 ));
             }
-            if principal.is_remote()
-                && (entry.has_shell_pre_exec || entry.exec_class == CommandExecClass::PtyOnly)
-            {
+            if principal.is_remote() && entry.has_shell_pre_exec {
                 return Err(CoreError::rejected(
                     RejectionCode::UnavailableOnRemote,
                     "command is unavailable on Remote Companion",
@@ -406,16 +574,90 @@ impl DaemonHandle {
             }
         }
 
-        let admitted = self.store.admit_operation(principal, &request).await?;
-        // Wake durable dispatch coordinator on BOTH fresh and deduplicated admissions (P0-01).
-        self.runtime.notify_dispatch();
+        if !request.mentions.is_empty() {
+            use acr_core::domain::DispatchTarget;
+            let (project, seat) = match &request.target {
+                DispatchTarget::Seat { seat_id }
+                | DispatchTarget::SubagentDirect {
+                    parent_seat_id: seat_id,
+                    ..
+                }
+                | DispatchTarget::SubagentSteerViaLead {
+                    parent_seat_id: seat_id,
+                    ..
+                } => (
+                    self.store.get_seat(seat_id).await?.project_id,
+                    Some(seat_id.clone()),
+                ),
+                DispatchTarget::ProjectTalk { project_id } => (
+                    project_id.clone(),
+                    self.store
+                        .get_project(project_id)
+                        .await?
+                        .coordinator_seat_id,
+                ),
+            };
+            self.validate_mentions(principal, &project, seat.as_deref(), &request.mentions)
+                .await?;
+        }
+        let admitted = if let Some(action) = action {
+            self.store
+                .admit_action_step(principal, &request, action)
+                .await?
+        } else if request.attachment_ids.is_empty() {
+            self.store.admit_operation(principal, &request).await?
+        } else {
+            let support = self.runtime.attachment_support_for_admission().await;
+            self.store
+                .admit_operation_with_attachment_support(principal, &request, support)
+                .await?
+        };
         if !admitted.ack.deduplicated {
+            if let Ok(Some(entry)) = self.store.chat_user_entry(&admitted.ack.operation_id).await {
+                crate::chat::broadcast_entry(&self.events_tx, self.daemon_epoch(), entry);
+            }
             let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
                 daemon_epoch: self.daemon_epoch(),
                 reason: "operation_admitted".to_string(),
             });
         }
+        if !admitted.ack.deduplicated {
+            self.runtime.refresh_prompt_queue(&admitted.seat_id).await;
+        }
+        // Wake durable dispatch on fresh and deduplicated admissions.
+        self.runtime.notify_dispatch();
         Ok(admitted.ack)
+    }
+
+    pub async fn get_chat_history(
+        &self,
+        principal: &Principal,
+        request: acr_core::sqlite::chat::ChatHistoryRequest,
+    ) -> CoreResult<acr_core::sqlite::chat::ChatHistoryPage> {
+        self.store.chat_history(principal, request).await
+    }
+
+    async fn workspace_views(
+        &self,
+    ) -> CoreResult<HashMap<SeatId, acr_core::runtime::SeatWorkspaceView>> {
+        crate::workspaces::workspace_views(&self.store, &self.worktrees).await
+    }
+
+    /// Adds what a Companion may know about each seat's workspace: never a path, and never who else
+    /// is working outside its grant.
+    async fn add_companion_workspaces(&self, snap: &mut CompanionCampusSnapshot) -> CoreResult<()> {
+        let mut views = self.workspace_views().await?;
+        for s in &mut snap.seats {
+            s.workspace =
+                views
+                    .remove(&s.seat.seat_id)
+                    .map(|view| acr_core::store::CompanionSeatWorkspace {
+                        kind: view.kind,
+                        branch: view.branch,
+                        queue_position: view.queue_position,
+                    });
+        }
+        Ok(())
     }
 
     pub async fn campus_snapshot(&self) -> CoreResult<CampusSnapshot> {
@@ -429,16 +671,37 @@ impl DaemonHandle {
                 .cloned()
                 .collect();
         }
-        self.store.load_campus_snapshot(runtimes).await
+        let mut views = self.workspace_views().await?;
+        for snap in &mut runtimes {
+            snap.workspace = views.remove(&snap.seat_id);
+        }
+        let mut snapshot = self.store.load_campus_snapshot(runtimes).await?;
+        snapshot.health_problems = self.runtime.health_problems();
+        for project in &mut snapshot.projects {
+            project.project_settings =
+                crate::project_settings::status(&self.store, project, None).await;
+        }
+        for seat in &mut snapshot.seats {
+            seat.smart_approval = self.runtime.smart_approval_for_seat(seat).await;
+        }
+        Ok(snapshot)
     }
 
     pub async fn companion_snapshot(&self) -> CoreResult<CompanionCampusSnapshot> {
         let mut snap = self.store.load_companion_snapshot().await?;
         snap.require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
+        snap.seat_model = true;
+        snap.project_approval_mode = true;
         let active_turns = self.runtime.live_active_turn_ids().await;
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
+            if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
+                s.prompt_options = runtime.prompt_options;
+                s.model_change = runtime.model_change;
+            }
+            s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
+        self.add_companion_workspaces(&mut snap).await?;
         Ok(snap)
     }
 
@@ -506,10 +769,25 @@ impl DaemonHandle {
             .load_companion_snapshot_scoped(proj_scope.as_deref(), seat_scope.as_deref())
             .await?;
         snap.require_step_up_for_high_risk = self.config.companion.require_step_up_for_high_risk;
+        snap.quota_history_available = proj_scope.is_none() && seat_scope.is_none();
+        snap.seat_model = match principal {
+            Principal::Desktop => true,
+            Principal::RemoteDevice { scopes, .. } => scopes
+                .iter()
+                .any(|scope| scope == "companion:write" || scope == "companion:*"),
+            _ => false,
+        };
+        snap.project_approval_mode = snap.seat_model && seat_scope.is_none();
         let active_turns = self.runtime.live_active_turn_ids().await;
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
+            if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
+                s.prompt_options = runtime.prompt_options;
+                s.model_change = runtime.model_change;
+            }
+            s.seat.smart_approval = self.runtime.smart_approval_for_seat(&s.seat).await;
         }
+        self.add_companion_workspaces(&mut snap).await?;
         Ok(snap)
     }
 
@@ -531,6 +809,7 @@ impl DaemonHandle {
             return Ok(None);
         };
         snap.pending_approvals = self.store.list_pending_approvals(Some(seat_id)).await?;
+        snap.workspace = self.workspace_views().await?.remove(seat_id);
         Ok(Some(snap))
     }
 
@@ -539,10 +818,39 @@ impl DaemonHandle {
         filter_and_insert_command_catalog(&mut guard, catalog);
     }
 
+    async fn catalog_trust(&self, seat_id: &str) -> CoreResult<acr_core::domain::TrustProfile> {
+        let seat = self.store.get_seat(&seat_id.to_owned()).await?;
+        let project = self.store.get_project(&seat.project_id).await?;
+        Ok(crate::runtime_manager::launch_trust(
+            seat.trust_profile,
+            project.repo_trust_hash.as_deref(),
+        ))
+    }
+
     pub async fn list_commands(&self, seat_id: &str) -> CoreResult<CommandCatalog> {
-        let catalogs = self.catalogs.read().await;
-        if let Some(catalog) = catalogs.get(seat_id) {
-            return Ok(catalog.clone());
+        let catalog = {
+            self.catalogs
+                .read()
+                .await
+                .get(seat_id)
+                .map(|value| (value.visible.clone(), value.native_trust))
+        };
+        if let Some((mut catalog, trust)) = catalog {
+            if catalog
+                .entries
+                .iter()
+                .any(|entry| acr_core::command_registry::skill_name(&entry.command_id).is_some())
+                && Some(self.catalog_trust(seat_id).await?) != trust
+            {
+                catalog.entries.retain(|entry| {
+                    !matches!(
+                        entry.source,
+                        acr_core::commands::CommandSource::Skill
+                            | acr_core::commands::CommandSource::Plugin
+                    )
+                });
+            }
+            return Ok(catalog);
         }
         Err(CoreError::rejected(
             RejectionCode::NotFound,
@@ -558,13 +866,7 @@ impl DaemonHandle {
         arg_text: &str,
         cursor_utf16: u32,
     ) -> CoreResult<Vec<CompletionCandidate>> {
-        let catalogs = self.catalogs.read().await;
-        let catalog = catalogs.get(seat_id).ok_or_else(|| {
-            CoreError::rejected(
-                RejectionCode::NotFound,
-                format!("no command catalog initialized for seat `{seat_id}`"),
-            )
-        })?;
+        let catalog = self.list_commands(seat_id).await?;
         if catalog.catalog_revision != catalog_revision {
             return Err(CoreError::rejected(
                 RejectionCode::StaleCatalog,
@@ -597,13 +899,20 @@ impl DaemonHandle {
                     ),
                 });
             };
-            if catalog.catalog_revision != request.catalog_revision {
+            if catalog.visible.catalog_revision != request.catalog_revision {
                 return Ok(CommandInvokeResponse::Rejected {
                     code: RejectionCode::StaleCatalog,
                     reason: "command catalog revision is stale; refresh commands/list".to_string(),
                 });
             }
+            if catalog.is_terminal(&request.command_id) {
+                return Ok(CommandInvokeResponse::Rejected {
+                    code: RejectionCode::PolicyDenied,
+                    reason: TERMINAL_ONLY_REASON.into(),
+                });
+            }
             let Some(entry) = catalog
+                .visible
                 .entries
                 .iter()
                 .find(|e| e.command_id == request.command_id)
@@ -630,40 +939,63 @@ impl DaemonHandle {
                     .to_string(),
             });
         }
-        if entry.exec_class == CommandExecClass::PtyOnly {
-            if principal.is_remote() {
-                return Ok(CommandInvokeResponse::Rejected {
-                    code: RejectionCode::UnavailableOnRemote,
-                    reason: "PtyOnly terminal handoffs are available on desktop only".to_string(),
-                });
-            }
-            let mut leases = self.pty_leases.lock().await;
-            let lease = leases.request_lease(
-                Uuid::new_v4().to_string(),
-                request.target_seat_id,
-                entry.command_id,
-                // P1-05: Keep same-session PTY transfer disabled until ownership transfer is wired.
-                false,
-                300,
-            )?;
-            return Ok(CommandInvokeResponse::TerminalHandoff { lease });
-        }
         if entry.exec_class == CommandExecClass::GuildReimplemented {
             return Ok(CommandInvokeResponse::GuildResult {
                 message: format!("Executed Guild command {}", entry.display_name),
             });
         }
 
+        if request.command_id == "codex:revert" {
+            self.require_desktop(principal, None)?;
+            let count = request
+                .args
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(1)
+                .clamp(1, 50);
+            let points = self
+                .list_rewind_points(principal, &request.target_seat_id)
+                .await?;
+            let Some(target) = points.get(count - 1) else {
+                return Ok(CommandInvokeResponse::Rejected {
+                    code: RejectionCode::NotFound,
+                    reason: "No matching rewind point".into(),
+                });
+            };
+            let result = self
+                .rewind_seat(
+                    principal,
+                    acr_core::review::RewindRequest {
+                        seat_id: request.target_seat_id,
+                        turn_id: target.turn_id.clone(),
+                        conversation: true,
+                        files: false,
+                        expected_daemon_epoch: self.daemon_epoch(),
+                    },
+                )
+                .await?;
+            return Ok(match result.outcome {
+                acr_core::review::RewindOutcome::Rewound => CommandInvokeResponse::GuildResult {
+                    message: "Conversation rewound".into(),
+                },
+                _ => CommandInvokeResponse::Rejected {
+                    code: RejectionCode::Conflict,
+                    reason: "Conversation rewind could not be completed".into(),
+                },
+            });
+        }
         let ack = self
             .admit_operation(
                 principal,
                 OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: request.client_request_id.clone(),
                     target: acr_core::domain::DispatchTarget::Seat {
                         seat_id: request.target_seat_id.clone(),
                     },
                     input: acr_core::commands::PromptInputEnvelope::RegistryCommand { request },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await?;
@@ -734,6 +1066,21 @@ impl DaemonHandle {
             )
             .await;
         }
+        if resolved.approval_id.starts_with("worldq-") {
+            self.runtime.notify_dispatch();
+            if newly_decided {
+                let _ = self.events_tx.send(DaemonEvent::ApprovalResolved {
+                    approval_id: resolved.approval_id.clone(),
+                    seat_id: resolved.seat_id.clone(),
+                });
+            }
+            return Ok(ApprovalDecisionOutcome {
+                approval_id: resolved.approval_id,
+                seat_id: resolved.seat_id,
+                delivery_state: resolved.delivery_state,
+                delivered: true,
+            });
+        }
         // Attempt single-flight fenced handoff to live DriverSession; ONLY marks
         // `dispatched_to_driver` and emits `ApprovalResolved` after `send_fenced` succeeds (P0-04).
         let delivered = self
@@ -763,7 +1110,7 @@ impl DaemonHandle {
         &self,
         seat_id: &SeatId,
         mode: ApprovalMode,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<acr_core::policy::ApprovalModeOutcome> {
         self.set_seat_approval_mode_authorized(&Principal::Desktop, seat_id, mode)
             .await
     }
@@ -774,15 +1121,31 @@ impl DaemonHandle {
         principal: &Principal,
         seat_id: &SeatId,
         mode: ApprovalMode,
-    ) -> CoreResult<()> {
-        self.store
+    ) -> CoreResult<acr_core::policy::ApprovalModeOutcome> {
+        if !matches!(
+            principal,
+            Principal::Desktop | Principal::RemoteDevice { .. }
+        ) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "seat approval mode requires desktop or Companion authority",
+            ));
+        }
+        let seat = self.store.get_seat(seat_id).await?;
+        let _policy = self.runtime.lock_project_policy(&seat.project_id).await;
+        let previous_mode = self
+            .store
             .set_seat_approval_mode_authorized(principal, seat_id, mode)
             .await?;
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "seat_approval_mode_changed".to_string(),
         });
-        Ok(())
+        let applies_from = self
+            .runtime
+            .apply_live_approval_mode(seat_id, previous_mode, mode)
+            .await;
+        Ok(acr_core::policy::ApprovalModeOutcome { applies_from })
     }
 
     /// Sends a live fenced `InterruptTurn` to a seat's active session with optional turn/request
@@ -818,7 +1181,13 @@ impl DaemonHandle {
             }
         }
         self.runtime
-            .interrupt_seat_turn(seat_id, thread_scope, expected_turn_id, client_request_id)
+            .interrupt_seat_turn(
+                principal,
+                seat_id,
+                thread_scope,
+                expected_turn_id,
+                client_request_id,
+            )
             .await
     }
 
@@ -886,6 +1255,35 @@ impl DaemonHandle {
         Ok(())
     }
 
+    pub async fn create_project_pod(
+        &self,
+        request: CreateProjectPodRequest,
+    ) -> CoreResult<ProjectPod> {
+        let (pod, created) = self.store.found_project(&request).await?;
+        if created {
+            let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+                daemon_epoch: self.daemon_epoch(),
+                reason: "project_created".into(),
+            });
+        }
+        Ok(pod)
+    }
+
+    pub async fn abandon_project_pod(
+        &self,
+        project_id: &str,
+        expected_daemon_epoch: DaemonEpoch,
+    ) -> CoreResult<()> {
+        self.store
+            .abandon_unanchored_project(project_id, expected_daemon_epoch)
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
+            daemon_epoch: self.daemon_epoch(),
+            reason: "project_founding_abandoned".into(),
+        });
+        Ok(())
+    }
+
     /// Updates Project Pod metadata, collaboration settings, and optional budget limits,
     /// atomically returning the project's `rug_bounds` read inside the same SQLite write transaction.
     /// When `repo_path` changes, also invalidates in-memory cached resume bindings for all seats
@@ -896,8 +1294,28 @@ impl DaemonHandle {
         request: UpdateProjectRequest,
     ) -> CoreResult<(ProjectPod, Option<acr_core::domain::ProjectRugBounds>)> {
         let project_id = request.project_id.clone();
-        let (updated, repo_path_changed, rug_bounds) =
-            self.store.update_project(principal, &request).await?;
+        let _policy = self.runtime.lock_project_policy(&project_id).await;
+        let first = self.store.update_project(principal, &request).await;
+        let (mut updated, repo_path_changed, rug_bounds) = match first {
+            Err(CoreError::Rejected { code: RejectionCode::Conflict, ref message })
+                if !principal.is_remote() && message == "cannot change or clear project repoPath while seats have active sessions, live operations, or held worktree leases" =>
+            {
+                let project = self.store.get_project(&project_id).await?;
+                self.store.save_project_trust(&project, None, None, &Default::default()).await?;
+                self.runtime.interrupt_project_for_trust(&project_id).await?;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+                loop {
+                    match self.store.update_project(principal, &request).await {
+                        Err(CoreError::Rejected { code: RejectionCode::Conflict, ref message })
+                            if message == "cannot change or clear project repoPath while seats have active sessions, live operations, or held worktree leases" && tokio::time::Instant::now() < deadline => {
+                                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            }
+                        result => break result?,
+                    }
+                }
+            }
+            result => result?,
+        };
         if repo_path_changed {
             self.runtime
                 .invalidate_project_resume_bindings(&project_id)
@@ -907,10 +1325,13 @@ impl DaemonHandle {
             daemon_epoch: self.daemon_epoch(),
             reason: "project_updated".to_string(),
         });
+        self.runtime.notify_dispatch();
+        updated.project_settings =
+            crate::project_settings::status(&self.store, &updated, None).await;
         Ok((updated, rug_bounds))
     }
 
-    /// Updates Project Pod metadata, collaboration settings, and optional budget limits.
+    /// Updates Project Pod metadata, collaboration settings, and agent wake rules.
     pub async fn update_project(
         &self,
         principal: &Principal,
@@ -961,7 +1382,7 @@ impl DaemonHandle {
         author_label: &str,
         content_md: &str,
         mention_seat_ids: &[SeatId],
-    ) -> CoreResult<WhiteboardPost> {
+    ) -> CoreResult<acr_core::whiteboard::WhiteboardPostResult> {
         self.post_human_whiteboard_message_authorized(
             &Principal::Desktop,
             project_id,
@@ -980,21 +1401,22 @@ impl DaemonHandle {
         author_label: &str,
         content_md: &str,
         mention_seat_ids: &[SeatId],
-    ) -> CoreResult<WhiteboardPost> {
-        let root_id = Uuid::new_v4().to_string();
-        self.store.create_causal_root(&root_id, 6).await?;
-        let post = self
+    ) -> CoreResult<acr_core::whiteboard::WhiteboardPostResult> {
+        let (post, items) = self
             .store
-            .post_guild_message_authorized(
+            .post_inbox_board_message(
                 principal,
                 project_id,
-                None,
                 author_label,
                 content_md,
                 mention_seat_ids,
-                Some(&root_id),
+                acr_core::inbox::InboxKind::Mention,
             )
-            .await?;
+            .await?
+            .ok_or_else(|| {
+                CoreError::rejected(RejectionCode::QueueFull, "inbox full, try again later")
+            })?;
+        self.runtime.notify_dispatch();
         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
             project_id: project_id.clone(),
         });
@@ -1008,7 +1430,13 @@ impl DaemonHandle {
             None,
         )
         .await;
-        Ok(post)
+        let undelivered = post
+            .mention_seat_ids
+            .iter()
+            .filter(|id| !items.iter().any(|item| &item.target_seat_id == *id))
+            .cloned()
+            .collect();
+        Ok(acr_core::whiteboard::WhiteboardPostResult { post, undelivered })
     }
 
     pub async fn create_whiteboard_task(
@@ -1239,7 +1667,16 @@ impl DaemonHandle {
     }
 
     pub async fn update_settings(&self, settings: &GuildSettings) -> CoreResult<()> {
+        let previous = self.store.load_guild_settings().await?;
         self.store.save_guild_settings(settings).await?;
+        self.runtime.notify_dispatch();
+        if settings.activity_retention < previous.activity_retention
+            || (settings.usage_retention_days != 0
+                && (previous.usage_retention_days == 0
+                    || settings.usage_retention_days < previous.usage_retention_days))
+        {
+            self.retention_wake.notify_one();
+        }
         let _ = self.events_tx.send(DaemonEvent::CampusUpdated {
             daemon_epoch: self.daemon_epoch(),
             reason: "settings_updated".to_string(),
@@ -1411,25 +1848,7 @@ fn summarize_build_undo_safe(inverse: &BuildEditRequest) -> String {
 pub fn extract_resource_scopes(
     principal: &Principal,
 ) -> (Option<Vec<String>>, Option<Vec<String>>) {
-    let Principal::RemoteDevice { scopes, .. } = principal else {
-        return (None, None);
-    };
-    let projects: Vec<String> = scopes
-        .iter()
-        .filter_map(|s| s.strip_prefix("project:").map(ToString::to_string))
-        .collect();
-    let seats: Vec<String> = scopes
-        .iter()
-        .filter_map(|s| s.strip_prefix("seat:").map(ToString::to_string))
-        .collect();
-    (
-        if projects.is_empty() {
-            None
-        } else {
-            Some(projects)
-        },
-        if seats.is_empty() { None } else { Some(seats) },
-    )
+    principal.resource_scopes()
 }
 
 /// Atomically publishes an owner-restricted credential/PID file (zero remove-then-rename race, P0-08).
@@ -1508,10 +1927,27 @@ pub fn write_atomic_owner_file(dest: &std::path::Path, content: &str) -> CoreRes
     Ok(())
 }
 
+const TERMINAL_ONLY_REASON: &str = "This command runs only in the CLI's own terminal.";
+
+pub(crate) struct SeatCommandCatalog {
+    pub(crate) visible: CommandCatalog,
+    pub(crate) native_trust: Option<acr_core::domain::TrustProfile>,
+    terminal_ids: HashSet<String>,
+}
+
+impl SeatCommandCatalog {
+    fn is_terminal(&self, command_id: &str) -> bool {
+        self.terminal_ids.contains(command_id)
+            || command_id.split_once(':').is_some_and(|(source, name)| {
+                matches!(source, "claude" | "codex" | "acp") && is_terminal_command(name)
+            })
+    }
+}
+
 /// Shared reserved-namespace guard (`guild`, `acr`) applied to both explicit catalog updates
 /// and live `DriverEvent::CommandCatalogDiscovered` ingestion (#18).
 pub(crate) fn filter_and_insert_command_catalog(
-    map: &mut HashMap<SeatId, CommandCatalog>,
+    map: &mut HashMap<SeatId, SeatCommandCatalog>,
     mut catalog: CommandCatalog,
 ) {
     catalog.entries.retain(|entry| {
@@ -1532,5 +1968,160 @@ pub(crate) fn filter_and_insert_command_catalog(
         }
         true
     });
-    map.insert(catalog.seat_id.clone(), catalog);
+    let mut terminal_ids = HashSet::new();
+    catalog.entries.retain(|entry| {
+        if entry.exec_class == CommandExecClass::PtyOnly
+            || (matches!(
+                entry.source,
+                acr_core::commands::CommandSource::Acp
+                    | acr_core::commands::CommandSource::Claude
+                    | acr_core::commands::CommandSource::Codex
+            ) && is_terminal_command(&entry.native_spelling))
+        {
+            terminal_ids.insert(entry.command_id.clone());
+            return false;
+        }
+        true
+    });
+    map.insert(
+        catalog.seat_id.clone(),
+        SeatCommandCatalog {
+            visible: catalog,
+            native_trust: None,
+            terminal_ids,
+        },
+    );
+}
+
+#[cfg(test)]
+mod secret_vault_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn file_backed_test_daemon_uses_an_ephemeral_companion_passphrase() {
+        let dir = std::env::temp_dir().join(format!("acr-test-vault-{}", Uuid::new_v4()));
+        let mut config = DaemonConfig::for_testing();
+        config.in_memory_db = false;
+        config.data_dir = dir.clone();
+        config.database_path = dir.join("guild.sqlite");
+        config.worktrees_dir = dir.join("worktrees");
+        config.blobs_dir = dir.join("blobs");
+
+        let passphrase = "file-backed fixture passphrase";
+        let daemon = DaemonHandle::bootstrap(config.clone()).await.unwrap();
+        assert!(config.database_path.is_file());
+        assert!(daemon.set_companion_passphrase(passphrase).unwrap());
+        daemon
+            .companion_auth()
+            .verify_passphrase("fixture", passphrase)
+            .unwrap();
+        assert!(matches!(
+            daemon
+                .companion_auth()
+                .verify_passphrase("fixture", "wrong"),
+            Err(CoreError::Rejected {
+                code: RejectionCode::Unauthorized,
+                ..
+            })
+        ));
+        daemon.graceful_shutdown().await.unwrap();
+        drop(daemon);
+
+        let restarted = DaemonHandle::bootstrap(config).await.unwrap();
+        assert!(matches!(
+            restarted
+                .companion_auth()
+                .verify_passphrase("fixture", passphrase),
+            Err(CoreError::Rejected {
+                code: RejectionCode::Unauthorized,
+                ..
+            })
+        ));
+        restarted.graceful_shutdown().await.unwrap();
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod command_catalog_tests {
+    use super::*;
+    use acr_core::commands::{CommandSchedulingPolicy, CommandSource, PromptInputEnvelope};
+    use acr_core::domain::DispatchTarget;
+
+    #[tokio::test]
+    async fn terminal_ids_are_hidden_and_cannot_be_dispatched_directly() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let seat_id = "seat-claude-lead".to_owned();
+        let mut catalog = daemon.list_commands(&seat_id).await.unwrap();
+        let guild_entries = catalog.entries.clone();
+        let command = |id: &str, name: &str, class: CommandExecClass| {
+            let mut entry = guild_entries[0].clone();
+            entry.command_id = id.into();
+            entry.display_name = name.into();
+            entry.native_spelling = name.into();
+            entry.source = CommandSource::Claude;
+            entry.exec_class = class;
+            entry.scheduling_policy = CommandSchedulingPolicy::QueueOnTurnSlot;
+            entry
+        };
+        let terminal = [
+            command("claude:login", "/login", CommandExecClass::Passthrough),
+            command(
+                "claude:native-special",
+                "/native-special",
+                CommandExecClass::PtyOnly,
+            ),
+        ];
+        catalog.entries.extend(terminal.clone());
+        daemon.set_seat_command_catalog(catalog).await;
+        let visible = daemon.list_commands(&seat_id).await.unwrap();
+        assert_eq!(visible.entries, guild_entries);
+
+        for entry in terminal {
+            let request = CommandInvokeRequest {
+                target_seat_id: seat_id.clone(),
+                catalog_revision: visible.catalog_revision,
+                command_id: entry.command_id,
+                args: String::new(),
+                structured_args: None,
+                client_request_id: "terminal-id".into(),
+            };
+            assert_eq!(
+                daemon
+                    .invoke_command(&Principal::Desktop, request.clone())
+                    .await
+                    .unwrap(),
+                CommandInvokeResponse::Rejected {
+                    code: RejectionCode::PolicyDenied,
+                    reason: TERMINAL_ONLY_REASON.into(),
+                },
+            );
+            let err = daemon
+                .admit_operation(
+                    &Principal::Desktop,
+                    OperationAdmissionRequest {
+                        attachment_ids: Vec::new(),
+                        client_request_id: request.client_request_id.clone(),
+                        target: DispatchTarget::Seat {
+                            seat_id: seat_id.clone(),
+                        },
+                        input: PromptInputEnvelope::RegistryCommand { request },
+                        expected_turn_id: None,
+                        mentions: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_wire_rejection().code, RejectionCode::PolicyDenied);
+        }
+        assert!(daemon
+            .store()
+            .claim_next_queued_operation()
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

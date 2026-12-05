@@ -73,7 +73,7 @@ export function ContextFillLedgerTab(): ReactElement {
               <GuildGaugeBar
                 value={metrics.contextTokensUsed}
                 max={metrics.contextWindowLimit > 0 ? metrics.contextWindowLimit : 1}
-                label={seat?.modelSlug ?? metrics.harnessSessionId}
+                label={seat ? seat.modelSlug || t("agents.field.model.default") : metrics.harnessSessionId}
                 valueText={`${t("ledgers.contextFill", { used: compact(metrics.contextTokensUsed), limit: compact(metrics.contextWindowLimit) })} · ${Math.round(ratio * 100)}%`}
                 segments={8}
                 tone="lavender"

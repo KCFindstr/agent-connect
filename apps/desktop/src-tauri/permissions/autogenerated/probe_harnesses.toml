@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-probe-harnesses"
+description = "Enables the probe_harnesses command without any pre-configured scope."
+commands.allow = ["probe_harnesses"]
+
+[[permission]]
+identifier = "deny-probe-harnesses"
+description = "Denies the probe_harnesses command without any pre-configured scope."
+commands.deny = ["probe_harnesses"]

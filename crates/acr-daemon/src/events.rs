@@ -1,6 +1,7 @@
 //! Live daemon broadcast events pushed to Tauri desktop (`acr://event`) and Companion WS.
 
 use acr_core::ids::{ApprovalId, DaemonEpoch, ProjectId, SeatId};
+use acr_core::inbox::InboxKind;
 use acr_core::runtime::DerivedAnimationState;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,42 @@ use serde::{Deserialize, Serialize};
     rename_all_fields = "camelCase"
 )]
 pub enum DaemonEvent {
+    HarnessLaunchRejected {
+        daemon_epoch: DaemonEpoch,
+        seat_id: SeatId,
+        rejection: acr_core::error::CoreRejection,
+    },
+    HarnessHealthUpdated {
+        daemon_epoch: DaemonEpoch,
+        health: Vec<acr_core::harness_health::HarnessHealth>,
+    },
+    PromptQueueUpdated {
+        daemon_epoch: DaemonEpoch,
+        seat_id: SeatId,
+        prompts: Vec<acr_core::policy::QueuedPrompt>,
+    },
+    CommandCatalogUpdated {
+        daemon_epoch: DaemonEpoch,
+        seat_id: SeatId,
+        catalog_revision: acr_core::ids::CatalogRevision,
+    },
+    TurnChangesUpdated {
+        daemon_epoch: DaemonEpoch,
+        seat_id: SeatId,
+        turn_id: String,
+    },
+    SeatRewound {
+        daemon_epoch: DaemonEpoch,
+        seat_id: SeatId,
+        turn_id: String,
+        conversation: bool,
+        files: bool,
+    },
+    ChatUpsert {
+        daemon_epoch: DaemonEpoch,
+        thread_key: String,
+        entries: Vec<acr_core::sqlite::chat::ChatEntry>,
+    },
     ActivityLogged {
         entry: acr_core::activity::ActivityEntry,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,17 +63,52 @@ pub enum DaemonEvent {
         derived_animation: DerivedAnimationState,
     },
     SeatSpeechBubble {
+        daemon_epoch: DaemonEpoch,
         seat_id: SeatId,
         text: String,
         emotion: Option<String>,
     },
     SeatEmote {
+        daemon_epoch: DaemonEpoch,
         seat_id: SeatId,
         emote: String,
     },
+    /// `target` is `desk`, `object:<id>` or `seat:<id>`.
     SeatMoveRequested {
+        daemon_epoch: DaemonEpoch,
         seat_id: SeatId,
         target: String,
+    },
+    AgentMessageSent {
+        daemon_epoch: DaemonEpoch,
+        from_seat_id: Option<SeatId>,
+        to_seat_id: SeatId,
+        mode: InboxKind,
+        preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox_state: Option<acr_core::inbox::InboxState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_id: Option<String>,
+    },
+    ProjectActionsUpdated {
+        daemon_epoch: DaemonEpoch,
+        project_id: ProjectId,
+    },
+    ProjectActionRunUpdated {
+        daemon_epoch: DaemonEpoch,
+        run: acr_core::project_actions::ActionRun,
+    },
+    CausalChainUpdated {
+        daemon_epoch: DaemonEpoch,
+        chain: acr_core::inbox::CausalChain,
+    },
+    CausalChainLong {
+        daemon_epoch: DaemonEpoch,
+        root_id: String,
+        project_id: ProjectId,
+        turns: i64,
     },
     ApprovalRequested {
         approval_id: ApprovalId,
@@ -46,6 +118,19 @@ pub enum DaemonEvent {
     ApprovalResolved {
         approval_id: ApprovalId,
         seat_id: SeatId,
+    },
+    SeatNotice {
+        daemon_epoch: DaemonEpoch,
+        seat_id: SeatId,
+        project_id: ProjectId,
+        code: SeatNoticeCode,
+        details: std::collections::BTreeMap<String, SeatNoticeDetail>,
+    },
+    TurnPolicyInterrupted {
+        daemon_epoch: DaemonEpoch,
+        seat_id: SeatId,
+        connection_id: String,
+        reason: acr_core::error::RejectionCode,
     },
     WhiteboardUpdated {
         project_id: ProjectId,
@@ -96,4 +181,30 @@ mod tests {
             other => panic!("unexpected variant: {other:?}"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatNoticeCode {
+    SmartUnavailable,
+    #[serde(alias = "codex_project_settings_changed")]
+    ProjectSettingsChanged,
+    CodexReadOnlySandbox,
+}
+
+impl SeatNoticeCode {
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::SmartUnavailable => "smart_unavailable",
+            Self::ProjectSettingsChanged => "project_settings_changed",
+            Self::CodexReadOnlySandbox => "codex_read_only_sandbox",
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum SeatNoticeDetail {
+    Text(String),
+    Files(Vec<String>),
 }

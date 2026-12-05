@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-causal-chains"
+description = "Enables the list_causal_chains command without any pre-configured scope."
+commands.allow = ["list_causal_chains"]
+
+[[permission]]
+identifier = "deny-list-causal-chains"
+description = "Denies the list_causal_chains command without any pre-configured scope."
+commands.deny = ["list_causal_chains"]

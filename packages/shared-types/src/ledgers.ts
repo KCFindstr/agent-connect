@@ -30,7 +30,9 @@ export interface UsageSample {
   id: string;
   seatId: SeatId;
   harness: HarnessKind;
+  /** Requested model. */
   modelSlug: string;
+  actualModel?: string | null;
   harnessTurnId: string;
   childId: string | null;
   childKey?: string;
@@ -40,9 +42,17 @@ export interface UsageSample {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Provider-reported USD. */
   estimatedCostUsd: number | null;
+  costSource?: "reported" | "none";
   isCumulative: boolean;
   observedAt: IsoTimestamp;
+}
+
+/** Usage sample received from a live transport or the demo. */
+export interface LedgerUsageSample extends UsageSample {
+  actualModel: string | null;
+  costSource: "reported" | "none";
 }
 
 /** Ledger 3: Live Session Context Window Fill State (fenced by epoch/connGen). */

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-seat-preset"
+description = "Enables the create_seat_preset command without any pre-configured scope."
+commands.allow = ["create_seat_preset"]
+
+[[permission]]
+identifier = "deny-create-seat-preset"
+description = "Denies the create_seat_preset command without any pre-configured scope."
+commands.deny = ["create_seat_preset"]

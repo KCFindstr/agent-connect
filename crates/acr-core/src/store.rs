@@ -7,8 +7,7 @@ use crate::causal::{CausalBranchContext, WakeDecision, WakeReservation};
 use crate::domain::{ProjectPod, ProjectWorkspaceSummary, SeatInstance, TownObject, TownTile};
 use crate::error::CoreResult;
 use crate::ids::{
-    ConnGen, ConnectionId, DaemonEpoch, GrantId, OperationId, PolicyRevision, ProjectId, SeatId,
-    TaskId,
+    ConnGen, ConnectionId, DaemonEpoch, OperationId, PolicyRevision, ProjectId, SeatId, TaskId,
 };
 use crate::ledgers::{
     AccountQuotaRecord, ModelCareerView, RewardEvent, SessionContextMetrics, UsageSample,
@@ -26,7 +25,7 @@ use crate::whiteboard::{
 };
 
 /// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3, P0-02).
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 30;
 
 /// Embedded initial SQLite WAL migration DDL (v1).
 pub const MIGRATION_0001_INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
@@ -91,6 +90,126 @@ pub const MIGRATIONS: &[SchemaMigration] = &[
         name: "0006_activity_log",
         sql: MIGRATION_0006_ACTIVITY_LOG_SQL,
     },
+    SchemaMigration {
+        version: 7,
+        name: "0007_chat_and_project_founding",
+        sql: include_str!("../migrations/0007_chat_and_project_founding.sql"),
+    },
+    SchemaMigration {
+        version: 8,
+        name: "0008_desktop_management",
+        sql: include_str!("../migrations/0008_desktop_management.sql"),
+    },
+    SchemaMigration {
+        version: 9,
+        name: "0009_cli_model_defaults",
+        sql: include_str!("../migrations/0009_cli_model_defaults.sql"),
+    },
+    SchemaMigration {
+        version: 10,
+        name: "0010_workspaces",
+        sql: include_str!("../migrations/0010_workspaces.sql"),
+    },
+    SchemaMigration {
+        version: 11,
+        name: "0011_seat_personas",
+        sql: include_str!("../migrations/0011_seat_personas.sql"),
+    },
+    SchemaMigration {
+        version: 12,
+        name: "0012_usage_accounting",
+        sql: include_str!("../migrations/0012_usage_accounting.sql"),
+    },
+    SchemaMigration {
+        version: 13,
+        name: "0013_history_queries",
+        sql: include_str!("../migrations/0013_history_queries.sql"),
+    },
+    SchemaMigration {
+        version: 14,
+        name: "0014_briefing_trust_files",
+        sql: include_str!("../migrations/0014_briefing_trust_files.sql"),
+    },
+    SchemaMigration {
+        version: 15,
+        name: "0015_local_quota_accounts",
+        sql: include_str!("../migrations/0015_local_quota_accounts.sql"),
+    },
+    SchemaMigration {
+        version: 16,
+        name: "0016_agent_inbox",
+        sql: include_str!("../migrations/0016_agent_inbox.sql"),
+    },
+    SchemaMigration {
+        version: 17,
+        name: "0017_nullable_approval_deadlines",
+        sql: include_str!("../migrations/0017_nullable_approval_deadlines.sql"),
+    },
+    SchemaMigration {
+        version: 18,
+        name: "0018_untrusted_approval_modes",
+        sql: include_str!("../migrations/0018_untrusted_approval_modes.sql"),
+    },
+    SchemaMigration {
+        version: 19,
+        name: "0019_inbox_delivery_repairs",
+        sql: include_str!("../migrations/0019_inbox_delivery_repairs.sql"),
+    },
+    SchemaMigration {
+        version: 20,
+        name: "0020_smart_approval_mode",
+        sql: include_str!("../migrations/0020_smart_approval_mode.sql"),
+    },
+    SchemaMigration {
+        version: 21,
+        name: "0021_codex_settings_and_notices",
+        sql: include_str!("../migrations/0021_codex_settings_and_notices.sql"),
+    },
+    SchemaMigration {
+        version: 22,
+        name: "0022_remove_standing_grants_and_legacy_quotas",
+        sql: include_str!("../migrations/0022_remove_standing_grants_and_legacy_quotas.sql"),
+    },
+    SchemaMigration {
+        version: 23,
+        name: "0023_project_settings",
+        sql: include_str!("../migrations/0023_project_settings.sql"),
+    },
+    SchemaMigration {
+        version: 24,
+        name: "0024_prompt_queue",
+        sql: include_str!("../migrations/0024_prompt_queue.sql"),
+    },
+    SchemaMigration {
+        version: 25,
+        name: "0025_history_search_order",
+        sql: include_str!("../migrations/0025_history_search_order.sql"),
+    },
+    SchemaMigration {
+        version: 26,
+        name: "0026_prompt_attachments",
+        sql: include_str!("../migrations/0026_prompt_attachments.sql"),
+    },
+    SchemaMigration {
+        version: 27,
+        name: "0027_project_actions",
+        sql: include_str!("../migrations/0027_project_actions.sql"),
+    },
+    SchemaMigration {
+        version: 28,
+        name: "0028_turn_review",
+        sql: include_str!("../migrations/0028_turn_review.sql"),
+    },
+    SchemaMigration {
+        version: 29,
+        name: "0029_project_agent_cap",
+        sql: include_str!("../migrations/0029_project_agent_cap.sql"),
+    },
+    SchemaMigration {
+        version: 30,
+        name: "0030_project_approval_mode",
+        sql: include_str!("../migrations/0030_project_approval_mode.sql"),
+    },
 ];
 
 /// Unsequenced event payload supplied to the single SQLite writer task (P0-1).
@@ -137,7 +256,20 @@ pub struct CampusSnapshot {
     pub runtimes: Vec<SeatRuntimeSnapshot>,
     #[serde(default)]
     pub project_workspaces: Vec<ProjectWorkspaceSummary>,
+    #[serde(default)]
+    pub seat_personas: crate::persona::SeatPersonaMap,
+    /// Filled in by the daemon. Empty when everything works.
+    #[serde(default)]
+    pub health_problems: Vec<HealthProblem>,
     pub generated_at: DateTime<Utc>,
+}
+
+/// Something wrong with this installation that the user should know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthProblem {
+    /// The `acr` program that gives agents their room tools is not beside the app.
+    RoomToolsMissing,
 }
 
 /// Scope-filtered Companion summary of a pending approval (omits full `canonical_payload` & host paths, P1-13).
@@ -154,7 +286,7 @@ pub struct CompanionPendingApprovalSummary {
     pub canonical_action_digest: String,
     pub risk_class: ApprovalRiskClass,
     pub decision_state: ApprovalDecisionState,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
     /// Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06).
     #[serde(default)]
     pub allowed_choices: Vec<ApprovalChoice>,
@@ -173,15 +305,14 @@ pub struct CompanionProjectSummary {
     pub accent_color: String,
     pub shape_glyph: String,
     pub collaboration_mode: crate::domain::CollaborationMode,
+    pub trusted: bool,
+    /// Deprecated compatibility field. Always true for projects from the current schema.
     pub allow_multiple_seats_per_family: bool,
+    pub default_approval_mode: Option<crate::domain::ApprovalMode>,
+    pub agent_wakes: bool,
+    pub agent_turns_per_minute: Option<u32>,
     pub coordinator_seat_id: Option<SeatId>,
     pub policy_revision: PolicyRevision,
-    #[serde(default)]
-    pub max_turns_per_hour: Option<u32>,
-    #[serde(default)]
-    pub max_tokens_per_hour: Option<i64>,
-    #[serde(default)]
-    pub max_spend_usd_per_day: Option<f64>,
     #[serde(default)]
     pub rug_bounds: Option<crate::domain::ProjectRugBounds>,
 }
@@ -199,12 +330,13 @@ impl CompanionProjectSummary {
             accent_color: project.accent_color,
             shape_glyph: project.shape_glyph,
             collaboration_mode: project.collaboration_mode,
+            trusted: project.trusted,
             allow_multiple_seats_per_family: project.allow_multiple_seats_per_family,
+            default_approval_mode: project.default_approval_mode,
+            agent_wakes: project.agent_wakes,
+            agent_turns_per_minute: project.agent_turns_per_minute,
             coordinator_seat_id: project.coordinator_seat_id,
             policy_revision: project.policy_revision,
-            max_turns_per_hour: project.max_turns_per_hour,
-            max_tokens_per_hour: project.max_tokens_per_hour,
-            max_spend_usd_per_day: project.max_spend_usd_per_day,
             rug_bounds,
         }
     }
@@ -218,6 +350,24 @@ pub struct CompanionSeatSummary {
     pub seat: SeatInstance,
     #[serde(default)]
     pub active_turn_id: Option<String>,
+    #[serde(default)]
+    pub prompt_options: Option<crate::runtime::PromptOptions>,
+    #[serde(default)]
+    pub model_change: crate::runtime::ModelChange,
+    #[serde(default)]
+    pub workspace: Option<CompanionSeatWorkspace>,
+    /// Which persona the seat wears, without any of its text.
+    #[serde(default)]
+    pub persona: Option<crate::persona::CompanionSeatPersona>,
+}
+
+/// A seat's workspace without any path on this computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionSeatWorkspace {
+    pub kind: crate::runtime::WorkspaceKind,
+    pub branch: Option<String>,
+    pub queue_position: Option<u32>,
 }
 
 /// Scope-filtered Remote Companion snapshot omitting host paths & raw approval payloads (P1-13).
@@ -234,6 +384,11 @@ pub struct CompanionCampusSnapshot {
     /// Whether host Companion configuration requires step-up auth for high-risk approvals (R2 P1 #3).
     #[serde(default)]
     pub require_step_up_for_high_risk: bool,
+    #[serde(default)]
+    pub quota_history_available: bool,
+    pub seat_model: bool,
+    #[serde(default)]
+    pub project_approval_mode: bool,
     pub generated_at: DateTime<Utc>,
 }
 
@@ -343,15 +498,4 @@ pub trait WorldStore: Send + Sync {
         &self,
         project_id: &ProjectId,
     ) -> CoreResult<Vec<WhiteboardArtifact>>;
-
-    /// Atomic single-use cross-project grant consumption bound to exact actor/action/digest/policy (P1-8).
-    async fn consume_cross_project_grant(
-        &self,
-        grant_id: &GrantId,
-        from_seat_id: &SeatId,
-        to_seat_id: &SeatId,
-        action: &str,
-        payload_digest: &str,
-        policy_revision: PolicyRevision,
-    ) -> CoreResult<()>;
 }

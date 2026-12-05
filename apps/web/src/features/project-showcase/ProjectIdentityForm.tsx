@@ -10,11 +10,13 @@ import { useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { hasProjectChanges, isValidProjectName } from "../../services";
-import { liveSeats, projectSavingKey, useGuildStore } from "../../stores";
+import { projectSavingKey, useGuildStore } from "../../stores";
+import { useTrustReview } from "../../stores/trustReviewStore";
 import { GuildBadge, GuildButton, GuildTextField, PodShapeGlyph, pushToast } from "../../ui";
 import { recordRecentRepoPath } from "../shared/localPathSuggestions";
 import { AccentSwatchPicker, ShapeGlyphPicker } from "../shared/PodIdentityPickers";
 import { POD_NAME_MAX_LENGTH } from "../shared/podIdentityPalette";
+import { isProjectTrusted } from "../shared/projectTrust";
 import { RepoPathInput } from "../shared/RepoPathInput";
 import type { IdentityDraft } from "./projectDrafts";
 import { identityDraftOf, identityPatch } from "./projectDrafts";
@@ -49,9 +51,9 @@ function RepoFolderField({ value, editable, onChange }: { value: string; editabl
 export function ProjectIdentityForm({ pod }: { pod: ProjectPod }): ReactElement {
   const { t } = useI18n();
   const demo = useGuildStore((state) => state.transportMode === "demo");
-  const snapshot = useGuildStore((state) => state.snapshot);
   const updateProject = useGuildStore((state) => state.updateProject);
-  const setProjectTrust = useGuildStore((state) => state.setProjectTrust);
+  const revokeProjectTrust = useGuildStore((state) => state.revokeProjectTrust);
+  const openTrustReview = useTrustReview((state) => state.open);
   const editable = useGuildStore((state) => state.capabilities.projectEdit);
   const repoEditable = useGuildStore((state) => state.capabilities.projectRepoPathEdit);
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
@@ -74,8 +76,7 @@ export function ProjectIdentityForm({ pod }: { pod: ProjectPod }): ReactElement 
       : null;
   const change = <K extends keyof IdentityDraft>(key: K) => (value: IdentityDraft[K]): void => setDraft((current) => ({ ...current, [key]: value }));
 
-  const podSeats = liveSeats(snapshot).filter((seat) => seat.projectId === pod.id);
-  const trusted = pod.repoTrustHash !== null || (podSeats.length > 0 && podSeats.every((seat) => seat.trustProfile === "user_trusted"));
+  const trusted = isProjectTrusted(pod);
   const savedRepoPath = (pod.repoPath ?? "").trim();
   const canGrantTrust = savedRepoPath !== "" && draft.repoPath.trim() === savedRepoPath;
 
@@ -93,17 +94,14 @@ export function ProjectIdentityForm({ pod }: { pod: ProjectPod }): ReactElement 
 
   const toggleTrust = async (): Promise<void> => {
     if (busy || !canTrust) return;
-    const nextTrusted = !trusted;
-    if (nextTrusted && !canGrantTrust) return;
+    if (!trusted) {
+      if (canGrantTrust) openTrustReview(pod.id);
+      return;
+    }
     setTrustBusy(true);
     try {
-      const updated = await setProjectTrust(pod.id, nextTrusted);
-      if (updated) {
-        pushToast({
-          tone: "success",
-          title: t(nextTrusted ? "workspace.trust.trustedToast" : "workspace.trust.untrustedToast"),
-        });
-      }
+      const updated = await revokeProjectTrust(pod.id);
+      if (updated) pushToast({ tone: "success", title: t("workspace.trust.untrustedToast") });
     } finally {
       setTrustBusy(false);
     }

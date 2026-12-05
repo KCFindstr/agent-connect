@@ -5,7 +5,7 @@ use crate::commands::PromptInputEnvelope;
 use crate::domain::{ApprovalMode, DispatchTarget};
 use crate::ids::{
     ApprovalId, ClientRequestId, ConnGen, ConnectionId, DaemonEpoch, DeviceId, OperationId,
-    PrincipalId, ProjectId, RootCausalId, SeatId,
+    PrincipalId, RootCausalId, SeatId,
 };
 use crate::runtime::{
     ApprovalChoice, ApprovalRiskClass, PendingRequestPayload, PendingRequestResolution,
@@ -44,6 +44,20 @@ impl Principal {
         }
     }
 
+    pub fn resource_scopes(&self) -> (Option<Vec<String>>, Option<Vec<String>>) {
+        let Self::RemoteDevice { scopes, .. } = self else {
+            return (None, None);
+        };
+        let scoped = |prefix| {
+            let resources: Vec<String> = scopes
+                .iter()
+                .filter_map(|scope| scope.strip_prefix(prefix).map(str::to_owned))
+                .collect();
+            (!resources.is_empty()).then_some(resources)
+        };
+        (scoped("project:"), scoped("seat:"))
+    }
+
     pub fn is_remote(&self) -> bool {
         matches!(self, Self::RemoteDevice { .. })
     }
@@ -58,6 +72,10 @@ pub struct OperationAdmissionRequest {
     pub input: PromptInputEnvelope,
     /// Optional turn fence for steer operations (`STALE_EXPECTED_TURN` on mismatch).
     pub expected_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<FileMention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
 }
 
 /// Unified idempotent acknowledgment returned only AFTER durable SQLite admission (P0-1, P2-2).
@@ -69,6 +87,111 @@ pub struct OperationAdmissionAck {
     pub operation_id: OperationId,
     pub client_request_id: ClientRequestId,
     pub root_causal_id: RootCausalId,
+    pub delivery: PromptDelivery,
+    pub queue_position: Option<u32>,
+    #[serde(default)]
+    pub attachments: Vec<crate::attachments::AttachmentReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FileMention {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    Started,
+    Queued,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptOrigin {
+    User,
+    Companion,
+    Agent,
+    Action,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptHold {
+    Stopped,
+    Asleep,
+    WorkspaceBusy,
+    UsageLimit,
+    Approval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptQueueOutcome {
+    Updated,
+    Cancelled,
+    Steered,
+    Started,
+    Requeued,
+    AlreadyStarted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    Video,
+    Pdf,
+    Text,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptAttachment {
+    pub attachment_id: String,
+    pub name: String,
+    pub mime: String,
+    pub kind: AttachmentKind,
+    pub size_bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub available: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedPrompt {
+    pub operation_id: OperationId,
+    pub seat_id: SeatId,
+    pub text: String,
+    pub attachments: Vec<PromptAttachment>,
+    pub mentions: Vec<FileMention>,
+    pub origin: PromptOrigin,
+    pub position: u32,
+    pub revision: i64,
+    pub created_at: DateTime<Utc>,
+    pub held: Option<PromptHold>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateQueuedPrompt {
+    pub operation_id: OperationId,
+    pub expected_revision: i64,
+    pub text: String,
+    pub attachment_ids: Vec<String>,
+    pub mentions: Vec<FileMention>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetSeatModelRequest {
+    pub expected_daemon_epoch: DaemonEpoch,
+    pub model_id: String,
+    pub effort: Option<String>,
 }
 
 /// User-configurable Remote Companion approval policy (§10.2).
@@ -80,7 +203,7 @@ pub enum RemoteApprovalPolicy {
     LowAndMediumOnly,
     /// Full remote approvals (mandatory non-truncated view + optional step-up auth).
     AllowAll,
-    /// Remote deny/interrupt/chat only; all approvals remain Desktop-Only + Standing Grants.
+    /// Remote deny/interrupt/chat only; approvals stay on the desktop.
     ReadAndStopOnly,
 }
 
@@ -147,21 +270,6 @@ pub struct DeviceGrant {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// Desktop time-bounded Standing Grant bound to an exact canonical workspace path (P1-12).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StandingGrant {
-    pub grant_id: String,
-    pub project_id: ProjectId,
-    pub seat_id: Option<SeatId>,
-    pub canonical_workspace_path: String,
-    pub command_pattern: String,
-    pub worktree_scoped: bool,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
-}
-
 /// Server-owned single-use challenge record stored by daemon on authorized full-action read (P1-12, P1-14).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,7 +312,7 @@ pub struct ApprovalFullPayloadView {
     pub payload_byte_len: u32,
     pub canonical_action_digest: String,
     pub risk_class: ApprovalRiskClass,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
     /// Server-issued one-use token consumed atomically by `decide_approval` on remote calls.
     pub remote_challenge_token: String,
     /// Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06).
@@ -240,6 +348,8 @@ pub struct ApprovalDecisionRequest {
     pub conn_gen: ConnGen,
     pub choice: ApprovalChoice,
     pub resolution: Option<PendingRequestResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub canonical_action_digest: String,
     /// Server-issued one-use token returned by full-payload read (required for remote approve).
     pub remote_challenge_token: Option<String>,
@@ -285,14 +395,52 @@ pub struct InterruptTurnRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetSeatPausedRequest {
+pub struct SetSeatApprovalModeRequest {
     pub client_request_id: ClientRequestId,
-    pub paused: bool,
+    pub approval_mode: ApprovalMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalModeAppliesFrom {
+    Now,
+    NextTurn,
+    TurnInterrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalModeOutcome {
+    pub applies_from: ApprovalModeAppliesFrom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectApprovalModeAppliesFrom {
+    Now,
+    NextTurn,
+    TurnInterrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectApprovalModeSkip {
+    Untrusted,
+    RemoteRaise,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetSeatApprovalModeRequest {
-    pub client_request_id: ClientRequestId,
+pub struct ProjectSeatApprovalModeOutcome {
+    pub seat_id: SeatId,
     pub approval_mode: ApprovalMode,
+    pub applies_from: Option<ProjectApprovalModeAppliesFrom>,
+    pub skipped: Option<ProjectApprovalModeSkip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectApprovalModeOutcome<Pod = crate::domain::ProjectPod> {
+    pub pod: Pod,
+    pub seats: Vec<ProjectSeatApprovalModeOutcome>,
 }

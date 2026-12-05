@@ -144,7 +144,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
     inspect(null);
   };
 
-  const animation = seat.userPaused ? "idle_sleeping" : (runtime?.derivedAnimation ?? null);
+  const animation = runtime?.derivedAnimation ?? null;
   const children = runtime?.subagents ?? [];
   return (
     <li className="flex items-end gap-0.5">

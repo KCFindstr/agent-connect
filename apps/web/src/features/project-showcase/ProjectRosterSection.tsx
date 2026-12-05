@@ -3,13 +3,14 @@
  * approvals. Picking one hands off to the navigator (campus: Inspector + camera focus; Pocket: chat).
  */
 import type { ProjectPod, SeatInstance } from "@acr/shared-types";
-import { BellRing, ChevronRight, Users } from "lucide-react";
+import { BellRing, ChevronRight, UserPlus, Users } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { findRuntime, seatsInPod, useGuildStore, useSeatApprovals } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
+import { AddAgentModal, useSeatModelLabel } from "../agents";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, SEAT_LIVE_STATE_TONE, seatLiveState } from "../shared/seatLiveState";
 import { ShowcaseSection } from "./ShowcaseSection";
@@ -19,6 +20,7 @@ function RosterRow({ seat, onOpen }: { seat: SeatInstance; onOpen: () => void })
   const runtime = useGuildStore((state) => findRuntime(state.snapshot, seat.seatId));
   const fullDetail = useGuildStore((state) => state.capabilities.runtimeDetail === "full");
   const approvals = useSeatApprovals(seat.seatId, null);
+  const modelLabel = useSeatModelLabel(seat);
   const state = seatLiveState(seat, runtime, null, fullDetail);
 
   return (
@@ -46,7 +48,7 @@ function RosterRow({ seat, onOpen }: { seat: SeatInstance; onOpen: () => void })
               {t(`seat.role.${seat.seatRole}`)}
             </GuildBadge>
           </span>
-          <span className="truncate font-mono text-[11.5px] text-ink-muted">{seat.modelSlug}</span>
+          <span className="truncate text-[11.5px] text-ink-muted">{modelLabel}</span>
         </span>
         <span className="flex flex-none flex-col items-end gap-1">
           <GuildBadge size="sm" tone={SEAT_LIVE_STATE_TONE[state]} icon={<span className={cx("block size-2 rounded-full", SEAT_LIVE_STATE_DOT[state])} />}>
@@ -72,8 +74,21 @@ export function ProjectRosterSection({ pod, onOpenSeat }: { pod: ProjectPod; onO
     [snapshot, pod.id],
   );
 
+  const manageable = useGuildStore((state) => state.capabilities.seatLifecycle && state.transportMode !== "companion");
+  const [adding, setAdding] = useState(false);
+
   return (
-    <ShowcaseSection title={t("showcase.roster.title")} icon={<Users size={16} />}>
+    <ShowcaseSection
+      title={t("showcase.roster.title")}
+      icon={<Users size={16} />}
+      actions={
+        manageable ? (
+          <GuildButton size="xs" variant="sky" leadingIcon={<UserPlus />} onClick={() => setAdding(true)}>
+            {t("agents.add")}
+          </GuildButton>
+        ) : undefined
+      }
+    >
       {seats.length === 0 ? (
         <p className="py-3 text-center text-[12.5px] text-ink-muted">{t("showcase.roster.empty")}</p>
       ) : (
@@ -83,6 +98,7 @@ export function ProjectRosterSection({ pod, onOpenSeat }: { pod: ProjectPod; onO
           ))}
         </ul>
       )}
+      <AddAgentModal open={adding} onClose={() => setAdding(false)} pod={pod} />
     </ShowcaseSection>
   );
 }

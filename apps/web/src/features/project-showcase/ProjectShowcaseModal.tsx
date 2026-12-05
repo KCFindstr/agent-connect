@@ -1,11 +1,11 @@
 /**
  * Project Showcase & Management: a multi-project selector over one project's live workspace hero,
  * 1-click hand-offs (Project-Talk, Whiteboard, Integrator queue), editable identity & repository,
- * collaboration mode, budget caps, and its seated agents. Mounted lazily by the app's modal layer on
+ * collaboration mode, usage, and its seated agents. Mounted lazily by the app's modal layer on
  * both the campus and the Pocket Companion; every hand-off closes the showcase first.
  */
 import type { ProjectId, ProjectPod } from "@acr/shared-types";
-import { Archive, Handshake, Plus } from "lucide-react";
+import { Archive, Handshake, Plus, ShieldAlert } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId, useMemo, useState } from "react";
 
@@ -13,15 +13,18 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildAssetIcon, GuildButton, GuildModal, GuildTabPanel } from "../../ui";
 import { beginProjectCarpetPlacement } from "../build-mode";
+import { ProjectAgentTurnsSection } from "../chains";
 import { CollaborationModeSwitcher } from "../project-talk";
 import { ProjectActionBar } from "./ProjectActionBar";
-import { ProjectBudgetsSection } from "./ProjectBudgetsSection";
-import { capDraftsKey, identityDraftKey } from "./projectDrafts";
+import { ProjectApprovalSection } from "./ProjectApprovalSection";
+import { identityDraftKey } from "./projectDrafts";
 import { ProjectIdentityForm } from "./ProjectIdentityForm";
 import { useProjectMetrics } from "./projectMetrics";
 import { ProjectRosterSection } from "./ProjectRosterSection";
 import { ProjectSelectorStrip } from "./ProjectSelectorStrip";
 import { ProjectShowcaseHero } from "./ProjectShowcaseHero";
+import { ProjectUsageSection } from "./ProjectUsageSection";
+import { ProjectWorktreesSection } from "./ProjectWorktreesSection";
 import { ShowcaseSection } from "./ShowcaseSection";
 import type { ProjectShowcaseNavigator } from "./types";
 
@@ -51,6 +54,41 @@ function ArchivedNotice({ canOpenStorage }: { canOpenStorage: boolean }): ReactE
   );
 }
 
+function ProjectSettingsNotice({ pod }: { pod: ProjectPod }): ReactElement | null {
+  const { t, locale } = useI18n();
+  const canAccept = useGuildStore((state) => state.capabilities.acceptProjectSettingsChange);
+  const accept = useGuildStore((state) => state.acceptProjectSettings);
+  const [busy, setBusy] = useState(false);
+  const settings = pod.projectSettings;
+  if (settings?.state !== "changed") return null;
+
+  const hash = settings.currentHash;
+  const files = new Intl.ListFormat(locale).format(settings.files);
+  const review = async (expectedHash: string): Promise<void> => {
+    setBusy(true);
+    try {
+      await accept(pod.id, expectedHash);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-2 rounded-2xl border-2 border-gold/50 bg-vellum/55 px-3 py-2">
+      <ShieldAlert size={16} aria-hidden="true" className="flex-none text-oak" />
+      <p className="min-w-0 flex-1 basis-56 break-words text-[12.5px] leading-snug text-ink">
+        {hash === null ? t("showcase.projectSettings.unreadable") : t("showcase.projectSettings.changed")}
+        {files ? <> <span className="font-mono">{files}</span></> : null}
+      </p>
+      {canAccept && hash !== null ? (
+        <GuildButton size="xs" variant="gold" loading={busy} onClick={() => void review(hash)}>
+          {t("showcase.projectSettings.accept")}
+        </GuildButton>
+      ) : null}
+    </div>
+  );
+}
+
 function ProjectShowcaseBody({ pod, navigator }: { pod: ProjectPod; navigator: ProjectShowcaseNavigator }): ReactElement | null {
   const { t } = useI18n();
   const metrics = useProjectMetrics(pod);
@@ -59,20 +97,25 @@ function ProjectShowcaseBody({ pod, navigator }: { pod: ProjectPod; navigator: P
   return (
     <div className="flex flex-col gap-4">
       <ProjectShowcaseHero pod={pod} metrics={metrics} />
+      <ProjectSettingsNotice key={pod.id} pod={pod} />
       {pod.orphanedAt !== null ? <ArchivedNotice canOpenStorage={navigator.canBuild} /> : null}
       <ProjectActionBar
         pod={pod}
         metrics={metrics}
         onProjectTalk={() => leaveShowcase(() => navigator.openProjectTalk(pod.id))}
         onWhiteboard={() => leaveShowcase(() => useUiStore.getState().openWhiteboard(pod.id))}
+        onActions={() => leaveShowcase(() => useUiStore.getState().openProjectActions(pod.id))}
       />
       <div className="grid items-start gap-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-4">
           <ProjectIdentityForm key={identityDraftKey(pod)} pod={pod} />
           <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
+          <ProjectApprovalSection key={pod.id} pod={pod} />
         </div>
         <div className="flex min-w-0 flex-col gap-4">
-          <ProjectBudgetsSection key={capDraftsKey(pod)} pod={pod} metrics={metrics} />
+          <ProjectUsageSection metrics={metrics} />
+          <ProjectAgentTurnsSection pod={pod} />
+          <ProjectWorktreesSection pod={pod} />
           <ShowcaseSection title={t("collaborationMode.label")} icon={<Handshake size={16} />}>
             <CollaborationModeSwitcher pod={pod} showHeading={false} />
           </ShowcaseSection>

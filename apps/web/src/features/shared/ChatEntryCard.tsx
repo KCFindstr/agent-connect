@@ -1,7 +1,6 @@
 /** One chat timeline entry: messages, collapsible tool calls & diffs, inter-agent cards, command results. */
-import { ArrowLeftRight, ChevronDown, Terminal, Wrench } from "lucide-react";
+import { ArrowLeftRight, ListChecks, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type {
@@ -16,39 +15,17 @@ import type {
 } from "../../services";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx, toneClass } from "../../ui";
+import { Collapsible } from "./Collapsible";
 import { DiffBlock, diffStats } from "./DiffBlock";
 import { useFormatters } from "./format";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
+import { SentFiles } from "./SentFiles";
 
 const TOOL_TONE: Readonly<Record<ToolCallStatus, JewelTone>> = { running: "sky", succeeded: "mint", failed: "rose" };
 const RESULT_TONE: Readonly<Record<ChatTone, JewelTone>> = { info: "sky", success: "mint", warning: "gold", danger: "rose" };
 
-function Collapsible({ header, children, defaultOpen = false }: { header: ReactNode; children: ReactNode; defaultOpen?: boolean }): ReactElement {
-  const [open, setOpen] = useState(defaultOpen);
-  const bodyId = useId();
-  return (
-    <div className="rounded-xl border-2 border-gold/60 bg-parchment-elevated shadow-xs">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
-        className="flex w-full min-w-0 items-center gap-1.5 px-2.5 py-1.5 text-left leading-tight"
-      >
-        {header}
-        <ChevronDown size={14} strokeWidth={3} aria-hidden="true" className={cx("ms-auto flex-none text-gold-deep transition-transform", open && "rotate-180")} />
-      </button>
-      {open ? (
-        <div id={bodyId} className="flex flex-col gap-1.5 px-2.5 pb-2">
-          {children}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function MessageView({ entry }: { entry: ChatMessageEntry }): ReactElement {
+function MessageView({ entry, actions }: { entry: ChatMessageEntry; actions?: ReactNode }): ReactElement {
   const { t } = useI18n();
   const { relative } = useFormatters();
   if (entry.author === "system") {
@@ -59,19 +36,26 @@ function MessageView({ entry }: { entry: ChatMessageEntry }): ReactElement {
     );
   }
   const human = entry.author === "human";
+  const attachments = entry.attachments ?? [];
   return (
     <div className={cx("flex max-w-[92%] flex-col gap-1", human ? "self-end items-end" : "self-start")}>
-      <span className="px-1 text-[10.5px] leading-none font-bold text-ink-muted">
-        {human ? t("chat.guildMaster") : entry.authorLabel} · {relative(entry.createdAt)}
+      <span className="flex items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted">
+        {actions}
+        <span>
+          {human ? t("chat.guildMaster") : entry.authorLabel} · {relative(entry.createdAt)}
+        </span>
       </span>
-      <div
-        className={cx(
-          "rounded-2xl border-2 px-2.5 py-1.5 shadow-xs",
-          human ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated",
-        )}
-      >
-        <MarkdownLite text={entry.text} />
-      </div>
+      {entry.text.trim() === "" && attachments.length > 0 ? null : (
+        <div
+          className={cx(
+            "rounded-2xl border-2 px-2.5 py-1.5 shadow-xs",
+            human ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated",
+          )}
+        >
+          <MarkdownLite text={entry.text} />
+        </div>
+      )}
+      <SentFiles attachments={attachments} className={human ? "justify-end" : undefined} />
       {human && entry.delivery ? (
         <span className={cx("px-1 text-[10.5px] leading-none font-bold", entry.delivery === "failed" ? "text-rose-deep" : "text-ink-muted")}>
           {t(`chat.delivery.${entry.delivery}`)}
@@ -108,7 +92,7 @@ function ToolCallView({ entry }: { entry: ChatToolCallEntry }): ReactElement {
   );
 }
 
-function DiffView({ entry }: { entry: ChatDiffEntry }): ReactElement {
+function DiffView({ entry, actions }: { entry: ChatDiffEntry; actions?: ReactNode }): ReactElement {
   const { t } = useI18n();
   const stats = diffStats(entry.unifiedDiff);
   return (
@@ -116,12 +100,13 @@ function DiffView({ entry }: { entry: ChatDiffEntry }): ReactElement {
       defaultOpen
       header={
         <>
-          <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{entry.filePath}</span>
+          <span className="min-w-0 truncate font-mono text-[11.5px] font-bold text-ink">{entry.filePath || t("chat.diff.changes")}</span>
           <span className="flex-none font-mono text-[11.5px] font-bold text-mint-deep">{t("chat.diff.stats", { added: stats.added, removed: stats.removed })}</span>
         </>
       }
     >
       <DiffBlock unifiedDiff={entry.unifiedDiff} />
+      {actions ? <div className="flex justify-end">{actions}</div> : null}
     </Collapsible>
   );
 }
@@ -142,6 +127,19 @@ function ExchangeView({ entry }: { entry: ChatAgentExchangeEntry }): ReactElemen
   );
 }
 
+function PlanView({ text }: { text: string }): ReactElement {
+  const { t } = useI18n();
+  return (
+    <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
+      <div className="mb-1 flex items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
+        <ListChecks size={13} aria-hidden="true" className="flex-none" />
+        {t("chat.plan.title")}
+      </div>
+      <MarkdownLite text={text} />
+    </div>
+  );
+}
+
 function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactElement {
   const tone = RESULT_TONE[entry.tone];
   return (
@@ -155,16 +153,18 @@ function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactE
   );
 }
 
-export function ChatEntryCard({ entry }: { entry: ChatEntry }): ReactElement {
+export function ChatEntryCard({ entry, actions }: { entry: ChatEntry; actions?: ReactNode }): ReactElement {
   switch (entry.kind) {
     case "message":
-      return <MessageView entry={entry} />;
+      return <MessageView entry={entry} actions={actions} />;
     case "tool_call":
       return <ToolCallView entry={entry} />;
     case "diff":
-      return <DiffView entry={entry} />;
+      return <DiffView entry={entry} actions={actions} />;
     case "agent_exchange":
       return <ExchangeView entry={entry} />;
+    case "plan":
+      return <PlanView text={entry.text} />;
     case "command_result":
       return <CommandResultView entry={entry} />;
   }

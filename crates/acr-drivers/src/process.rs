@@ -76,6 +76,7 @@ const OVERRIDE_ENV_ALLOWLIST: &[&str] = &[
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+    "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
     "CODEX_HOME",
 ];
 
@@ -679,6 +680,7 @@ impl ProcessTreeGuard {
 
 /// Running stdio harness process with separated async pipes, redacted stderr ring, and tree guard.
 pub struct SupervisedStdioProcess {
+    pub(crate) environment_names: Vec<String>,
     pub child: SupervisedChild,
     pub stdin: ChildStdinPipe,
     pub stdout: ChildStdoutPipe,
@@ -698,7 +700,46 @@ pub fn spawn_supervised_stdio(
     env_allowlist: &BTreeMap<String, RedactedSecret>,
 ) -> DriverResult<SupervisedStdioProcess> {
     let sanitized_env = build_sanitized_env(port_base, env_allowlist);
+    let names = sanitized_env.keys().cloned().collect();
+    let mut process = spawn_with_env(connection_id, executable, args, cwd, sanitized_env)?;
+    process.environment_names = names;
+    Ok(process)
+}
 
+/// Runs a handshake against a real executable with an empty temporary CLI home.
+pub(crate) fn spawn_isolated_handshake(
+    connection_id: ConnectionId,
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    port_base: u16,
+) -> DriverResult<SupervisedStdioProcess> {
+    let mut env = build_sanitized_env(port_base, &BTreeMap::new());
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+    ] {
+        env.insert(key.into(), cwd.to_string_lossy().into_owned());
+    }
+    env.remove("HOMEDRIVE");
+    env.remove("HOMEPATH");
+    spawn_with_env(connection_id, executable, args, cwd, env)
+}
+
+fn spawn_with_env(
+    connection_id: ConnectionId,
+    executable: &Path,
+    args: &[String],
+    cwd: &Path,
+    sanitized_env: BTreeMap<String, String>,
+) -> DriverResult<SupervisedStdioProcess> {
     #[cfg(windows)]
     {
         spawn_windows_suspended_in_job(connection_id, executable, args, cwd, &sanitized_env)
@@ -749,6 +790,7 @@ pub fn spawn_supervised_stdio(
             handoff_posix_child_to_reaper(child, reaper, None);
             DriverError::PostSpawnFailed {
                 reason,
+                rejection_code: None,
                 termination_proof: None,
             }
         };
@@ -818,6 +860,7 @@ pub fn spawn_supervised_stdio(
             state: Arc::clone(&shared_state),
         };
         Ok(SupervisedStdioProcess {
+            environment_names: Vec::new(),
             child: SupervisedChild {
                 state: shared_state,
                 reaper,
@@ -1166,7 +1209,7 @@ fn build_current_user_pipe_sd() -> DriverResult<LocalAllocGuard> {
 /// Atomically creates a directory on Windows with an explicit protected owner-only DACL
 /// (`D:P(A;OICI;GA;;;<current-user-sid>)`) blocking inherited parent ACLs (`P0.3`).
 #[cfg(windows)]
-pub(crate) fn create_owner_only_dir(path: &Path) -> DriverResult<()> {
+pub fn create_owner_only_dir(path: &Path) -> DriverResult<()> {
     use std::ffi::c_void;
     use std::ptr::null_mut;
     use windows_sys::Win32::Security::Authorization::{
@@ -1213,6 +1256,16 @@ pub(crate) fn create_owner_only_dir(path: &Path) -> DriverResult<()> {
         )));
     }
     Ok(())
+}
+
+/// Creates a directory only its owner can enter.
+#[cfg(not(windows))]
+pub fn create_owner_only_dir(path: &Path) -> DriverResult<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .map_err(|err| DriverError::VerificationFailed(format!("owner-only dir: {err}")))
 }
 
 /// RAII guard for Win32 `LPPROC_THREAD_ATTRIBUTE_LIST` (`P0.2`).
@@ -1340,6 +1393,7 @@ pub fn classify_post_spawn_win_cleanup(
     match cleanup_result {
         Ok(()) => DriverError::PostSpawnFailed {
             reason: base_reason,
+            rejection_code: None,
             termination_proof: Some(ProcessTreeTerminationProof {
                 connection_id: connection_id.clone(),
                 fence: None,
@@ -1350,6 +1404,7 @@ pub fn classify_post_spawn_win_cleanup(
         },
         Err(cleanup_err) => DriverError::PostSpawnFailed {
             reason: format!("{base_reason}; {cleanup_err}"),
+            rejection_code: None,
             termination_proof: None,
         },
     }
@@ -1611,6 +1666,7 @@ fn spawn_windows_suspended_in_job(
     };
 
     Ok(SupervisedStdioProcess {
+        environment_names: Vec::new(),
         child: SupervisedChild {
             process_handle: proc_handle,
         },

@@ -23,17 +23,19 @@ export interface OverlaySpeechBubbleProps {
   onSelectSeat: (seatId: SeatId) => void;
 }
 
-/** Parchment activity bubble above a working character, with tool badge + hover mini-preview. */
+/** Bubble above a character: activity text with tool badge + hover mini-preview, or her own words. */
 export function OverlaySpeechBubble({ item, onSelectSeat }: OverlaySpeechBubbleProps): ReactElement {
   const { t } = useI18n();
-  const Icon = item.stationKind ? STATION_ICON[item.stationKind] : null;
+  const Icon = item.stationKind && !item.speech ? STATION_ICON[item.stationKind] : null;
   const text = item.text || t("campus.state.running_turn");
+  const accent = item.speech?.accent ? { borderColor: item.speech.accent } : {};
   return (
     <div className="group relative -translate-x-1/2 -translate-y-full pb-2.5">
       <button
         type="button"
         onClick={() => onSelectSeat(item.seatId)}
         className="pointer-events-auto relative flex min-w-[32px] max-w-[min(14rem,var(--overlay-max-w,calc(100vw-16px)))] items-start gap-1.5 rounded-pcr-sm border-2 border-gold bg-parchment-elevated px-2 py-1 text-left text-[12px] leading-snug text-ink shadow-md transition-transform hover:-translate-y-0.5"
+        style={accent}
       >
         {Icon ? <Icon aria-hidden="true" size={14} className="mt-0.5 flex-none text-gold-deep" /> : null}
         <span className="flex min-w-0 flex-col gap-0.5">
@@ -42,12 +44,12 @@ export function OverlaySpeechBubble({ item, onSelectSeat }: OverlaySpeechBubbleP
               {item.toolLabel}
             </GuildBadge>
           ) : null}
-          <span className="line-clamp-2 break-words">{text}</span>
+          <span className={item.speech ? "line-clamp-4 break-words font-semibold" : "line-clamp-2 break-words"}>{text}</span>
         </span>
         {/* Tail sits inside the button body so CSS `clamp` bounds it to the exact rendered width even for short text. */}
         <span
           aria-hidden="true"
-          style={{ left: "clamp(14px, calc(50% + var(--bubble-tail-x, 0px)), calc(100% - 14px))" }}
+          style={{ left: "clamp(14px, calc(50% + var(--bubble-tail-x, 0px)), calc(100% - 14px))", ...accent }}
           className="pointer-events-none absolute -bottom-[7px] size-2.5 -translate-x-1/2 rotate-45 border-b-2 border-r-2 border-gold bg-parchment-elevated"
         />
       </button>

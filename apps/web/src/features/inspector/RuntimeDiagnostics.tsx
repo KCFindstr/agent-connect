@@ -48,6 +48,7 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
   const known = runtimeDetail === "full";
   const operation = runtime?.activeOperation ?? null;
   const lease = runtime?.writerLease ?? null;
+  const workspace = runtime?.workspace ?? null;
 
   return (
     <section className="rounded-2xl border-2 border-gold/50 bg-parchment-elevated/70">
@@ -105,6 +106,11 @@ export function RuntimeDiagnostics({ seat, runtime }: RuntimeDiagnosticsProps): 
           <Row label={t("diagnostics.activeOperation")} mono>
             {!known ? t("diagnostics.unknown") : operation ? `${humanizeId(operation.kind)} · ${humanizeId(operation.state)} · ${relative(operation.createdAt)}` : t("diagnostics.none")}
             {operation?.summary ? <span className="block font-sans text-ink-soft">{operation.summary}</span> : null}
+          </Row>
+          <Row label={t("diagnostics.workspace")}>
+            {workspace ? t(`diagnostics.workspace.${workspace.kind}`) : t("diagnostics.workspace.undecided")}
+            {workspace?.branch ? <span className="block">{t("diagnostics.workspace.branch", { branch: workspace.branch })}</span> : null}
+            {workspace?.displayPath ? <span className="block font-mono text-ink-muted">{workspace.displayPath}</span> : null}
           </Row>
           <Row label={t("diagnostics.writerLease")} mono>
             {lease ? t("diagnostics.leaseHeld", { path: lease.worktreePath }) : t("diagnostics.none")}

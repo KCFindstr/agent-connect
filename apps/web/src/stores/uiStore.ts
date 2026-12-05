@@ -21,10 +21,10 @@ import {
 } from "../ui/lib/theme";
 import { useActivityStore } from "./activityStore";
 
-export type InspectorTab = "profile" | "chat" | "subagents" | "artifacts" | "terminal" | "reward";
+export type InspectorTab = "profile" | "chat" | "subagents" | "artifacts" | "reward";
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
-export type StatsTab = "quotas" | "usage" | "context" | "careers";
-export type SettingsTab = "harnesses" | "swarm" | "appearance" | "companion";
+export type StatsTab = "quotas" | "usage" | "turns" | "approvals" | "context" | "careers";
+export type SettingsTab = "harnesses" | "swarm" | "appearance" | "shortcuts" | "companion" | "data";
 
 /** Layer 2 of the drag guard: an active seat was dropped onto another pod's station. */
 export interface SeatMoveRequest {
@@ -35,6 +35,9 @@ export interface SeatMoveRequest {
 
 export { DEFAULT_HOVER_TIP_DELAY_MS };
 export const INSPECTOR_DEFAULT_WIDTH_PX = 460;
+export const DEFAULT_INTERFACE_SCALE = 100;
+export const INTERFACE_SCALES = [80, 90, 100, 110, 120, 130, 140, 150] as const;
+const clampInterfaceScale = (percent: number): number => Math.round(Math.min(Math.max(percent, Math.min(...INTERFACE_SCALES)), Math.max(...INTERFACE_SCALES)));
 export const PROJECT_TALK_DRAWER_WIDTH_PX = 480;
 /** Legacy single-JSON storage key retained as a read-only migration fallback. */
 export const UI_STORAGE_KEY = "acr.ui";
@@ -53,6 +56,7 @@ export const UI_PREF_KEYS = {
   inspectorWidthPx: "acr.ui.inspectorWidthPx",
   minimapOpen: "acr.ui.minimapOpen",
   hoverTipDelayMs: "acr.ui.hoverTipDelayMs",
+  interfaceScale: "acr.ui.interfaceScale",
   devWalkOnDrop: "acr.ui.devWalkOnDrop",
 } as const;
 
@@ -72,6 +76,7 @@ const PREF_KEY_TO_FIELD: Readonly<Record<UiPrefStorageKey, UiPrefField>> = {
   [UI_PREF_KEYS.inspectorWidthPx]: "inspectorWidthPx",
   [UI_PREF_KEYS.minimapOpen]: "minimapOpen",
   [UI_PREF_KEYS.hoverTipDelayMs]: "hoverTipDelayMs",
+  [UI_PREF_KEYS.interfaceScale]: "interfaceScale",
   [UI_PREF_KEYS.devWalkOnDrop]: "devWalkOnDrop",
 };
 
@@ -95,6 +100,8 @@ export interface PersistedUi {
   inspectorWidthPx: number;
   minimapOpen: boolean;
   hoverTipDelayMs: number;
+  /** Size of everything in the window, in percent. */
+  interfaceScale: number;
   /**
    * Dev-build-only campus toggle: play a walk animation from the pre-drag spot to the drop point
    * after releasing a dragged character. Always `false` in production builds.
@@ -114,6 +121,8 @@ export interface UiState extends PersistedUi {
   focusedApprovalId: ApprovalId | null;
   /** Monotonic counter bumped on each explicit approval-focus request so repeated clicks re-scroll (P2 #4). */
   focusedApprovalNonce: number;
+  /** The turn the Changes tab opens on (from a chat card's Review). */
+  focusedTurn: { seatId: SeatId; turnId: string } | null;
   projectTalkPodId: ProjectId | null;
   whiteboardPodId: ProjectId | null;
   /** Highest whiteboard post `seq` the user has seen, per pod (unread badges). */
@@ -121,6 +130,9 @@ export interface UiState extends PersistedUi {
   buildModeEnabled: boolean;
   buildDraft: BuildPlacementDraft | null;
   creativeModeUnlocked: boolean;
+  searchOpen: boolean;
+  /** Project whose saved actions (the Quest Bell) are open. */
+  actionsPodId: ProjectId | null;
   statsOpen: boolean;
   statsTab: StatsTab;
   settingsOpen: boolean;
@@ -150,7 +162,7 @@ export interface UiState extends PersistedUi {
 }
 
 export interface UiActions {
-  openInspector: (seatId: SeatId, options?: { childId?: string | null; tab?: InspectorTab; approvalId?: ApprovalId | null }) => void;
+  openInspector: (seatId: SeatId, options?: { childId?: string | null; tab?: InspectorTab; approvalId?: ApprovalId | null; turnId?: string | null }) => void;
   closeInspector: () => void;
   clearFocusedApproval: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
@@ -164,6 +176,9 @@ export interface UiActions {
   setBuildMode: (enabled: boolean) => void;
   setBuildDraft: (draft: BuildPlacementDraft | null) => void;
   setCreativeModeUnlocked: (unlocked: boolean) => void;
+  setSearchOpen: (open: boolean) => void;
+  openProjectActions: (projectId: ProjectId) => void;
+  closeProjectActions: () => void;
   setStatsOpen: (open: boolean, tab?: StatsTab) => void;
   setSettingsOpen: (open: boolean, tab?: SettingsTab) => void;
   openProjectSetup: (preview: BuildPlacementPreview) => void;
@@ -190,6 +205,7 @@ export interface UiActions {
   setShowNameplates: (value: PersistedUi["showNameplates"]) => void;
   setShowMinimap: (value: PersistedUi["showMinimap"]) => void;
   setHoverTipDelayMs: (ms: number) => void;
+  setInterfaceScale: (percent: number) => void;
   setDevWalkOnDrop: (enabled: boolean) => void;
   setMobileTab: (tab: MobileTab) => void;
   setCompanionUnlocked: (unlocked: boolean) => void;
@@ -216,6 +232,7 @@ function defaultPersistedUi(): PersistedUi {
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
     minimapOpen: false,
     hoverTipDelayMs: DEFAULT_HOVER_TIP_DELAY_MS,
+    interfaceScale: DEFAULT_INTERFACE_SCALE,
     devWalkOnDrop: false,
   };
 }
@@ -241,6 +258,7 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const rawWidth = hasOwn.call(record, "inspectorWidthPx") ? record.inspectorWidthPx : undefined;
     const rawMinimap = hasOwn.call(record, "minimapOpen") ? record.minimapOpen : undefined;
     const rawHover = hasOwn.call(record, "hoverTipDelayMs") ? record.hoverTipDelayMs : undefined;
+    const rawScale = hasOwn.call(record, "interfaceScale") ? record.interfaceScale : undefined;
     const rawDevWalk = hasOwn.call(record, "devWalkOnDrop") ? record.devWalkOnDrop : undefined;
     return {
       guildTheme: isGuildTheme(rawTheme) ? rawTheme : fallback.guildTheme,
@@ -255,6 +273,7 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
       inspectorWidthPx: typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : fallback.inspectorWidthPx,
       minimapOpen: rawMinimap === true,
       hoverTipDelayMs: typeof rawHover === "number" && Number.isFinite(rawHover) ? clampHoverTipDelayMs(rawHover) : fallback.hoverTipDelayMs,
+      interfaceScale: typeof rawScale === "number" && Number.isFinite(rawScale) ? clampInterfaceScale(rawScale) : fallback.interfaceScale,
       devWalkOnDrop: DEV_TOGGLES_ENABLED && rawDevWalk === true,
     };
   } catch {
@@ -310,6 +329,8 @@ function parsePrefKeyValue<F extends UiPrefField>(field: F, raw: string): Persis
       return (raw === "true") as PersistedUi[F];
     case "hoverTipDelayMs":
       return clampHoverTipDelayMs(parseFiniteNumber(raw, defaults.hoverTipDelayMs)) as PersistedUi[F];
+    case "interfaceScale":
+      return clampInterfaceScale(parseFiniteNumber(raw, defaults.interfaceScale)) as PersistedUi[F];
     case "devWalkOnDrop":
       return (DEV_TOGGLES_ENABLED && raw === "true") as PersistedUi[F];
   }
@@ -355,6 +376,7 @@ export function loadPersistedUi(): PersistedUi {
     inspectorWidthPx: loadPrefFieldWithFallback("inspectorWidthPx", legacy),
     minimapOpen: loadPrefFieldWithFallback("minimapOpen", legacy),
     hoverTipDelayMs: loadPrefFieldWithFallback("hoverTipDelayMs", legacy),
+    interfaceScale: loadPrefFieldWithFallback("interfaceScale", legacy),
     devWalkOnDrop: loadPrefFieldWithFallback("devWalkOnDrop", legacy),
   };
 }
@@ -379,6 +401,7 @@ const ALL_PREF_FIELDS: readonly UiPrefField[] = [
   "inspectorWidthPx",
   "minimapOpen",
   "hoverTipDelayMs",
+  "interfaceScale",
   "devWalkOnDrop",
 ];
 
@@ -417,6 +440,8 @@ const SHELL_MODAL_RESET = {
   zenMode: false,
   zenBeforePalette: false,
   paletteOpen: false,
+  searchOpen: false,
+  actionsPodId: null,
   statsOpen: false,
   settingsOpen: false,
   whiteboardPodId: null,
@@ -454,12 +479,15 @@ export const useUiStore = create<UiStore>()((set) => ({
   inspectorTab: "chat",
   focusedApprovalId: null,
   focusedApprovalNonce: 0,
+  focusedTurn: null,
   projectTalkPodId: null,
   whiteboardPodId: null,
   whiteboardSeenSeq: {},
   buildModeEnabled: false,
   buildDraft: null,
   creativeModeUnlocked: false,
+  searchOpen: false,
+  actionsPodId: null,
   statsOpen: false,
   statsTab: "quotas",
   settingsOpen: false,
@@ -490,6 +518,7 @@ export const useUiStore = create<UiStore>()((set) => ({
       inspectorTab: options.tab ?? (state.inspectorOpen ? state.inspectorTab : "chat"),
       focusedApprovalId: options.approvalId ?? null,
       focusedApprovalNonce: options.approvalId ? state.focusedApprovalNonce + 1 : state.focusedApprovalNonce,
+      focusedTurn: options.turnId ? { seatId, turnId: options.turnId } : null,
     }));
   },
   closeInspector: () => set({ inspectorOpen: false, focusedApprovalId: null }),
@@ -526,6 +555,19 @@ export const useUiStore = create<UiStore>()((set) => ({
   },
   setBuildDraft: (draft) => set({ buildDraft: draft }),
   setCreativeModeUnlocked: (unlocked) => set({ creativeModeUnlocked: unlocked }),
+  setSearchOpen: (open) => {
+    if (open) {
+      useActivityStore.getState().closeDrawer();
+      set({ ...SHELL_ALL_RESET, searchOpen: true });
+      return;
+    }
+    set({ searchOpen: false });
+  },
+  openProjectActions: (projectId) => {
+    useActivityStore.getState().closeDrawer();
+    set({ ...SHELL_ALL_RESET, actionsPodId: projectId });
+  },
+  closeProjectActions: () => set({ actionsPodId: null }),
   setStatsOpen: (open, tab) => {
     if (open) {
       useActivityStore.getState().closeDrawer();
@@ -662,6 +704,11 @@ export const useUiStore = create<UiStore>()((set) => ({
     set({ hoverTipDelayMs: clamped });
     persistExplicitPref("hoverTipDelayMs", String(clamped));
   },
+  setInterfaceScale: (percent) => {
+    const clamped = clampInterfaceScale(percent);
+    set({ interfaceScale: clamped });
+    persistExplicitPref("interfaceScale", String(clamped));
+  },
   setDevWalkOnDrop: (enabled) => {
     const next = DEV_TOGGLES_ENABLED && enabled;
     set({ devWalkOnDrop: next });
@@ -694,6 +741,8 @@ useActivityStore.subscribe((state, previous) => {
     ui.paletteOpen ||
     ui.inspectorOpen ||
     ui.projectTalkPodId !== null ||
+    ui.searchOpen ||
+    ui.actionsPodId !== null ||
     ui.statsOpen ||
     ui.settingsOpen ||
     ui.whiteboardPodId !== null ||

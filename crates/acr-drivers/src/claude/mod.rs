@@ -11,8 +11,9 @@
 //! - `P1.1`, `P1.2`, `P1.3`, `P1.6`, `P1.7`, `P1.8`, `P1.16`, `P2.1`:
 //!   Shared duplex transport (`spawn_with_duplex`), single immutable bound fence, explicit
 //!   UUID-to-operation ledger + `expected_turn_id` verification, honest `SteerViaLead` relay only,
-//!   correlated `InterruptSettled`, and draining PTY release.
+//!   and correlated `InterruptSettled`.
 
+mod transcript;
 pub mod wire;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,7 +25,8 @@ use std::time::Duration;
 use acr_core::domain::{
     ApprovalMode, ChildAddressHandle, HarnessKind, SubagentInteractionTier, TrustProfile,
 };
-use acr_core::ids::NativeRequestId;
+use acr_core::error::RejectionCode;
+use acr_core::ids::{NativeRequestId, RedactedSecret};
 use acr_core::runtime::{SessionFence, ThreadScope};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -35,7 +37,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::discovery::{
-    discover_binary, probe_cli_version, qualify_observed_schema_hash, validate_explicit_executable,
+    discover_binary, qualify_observed_schema_hash, validate_explicit_executable,
     verify_vendor_artifact_identity, ResolvedBinary, SemVer, VersionPolicy,
 };
 use crate::manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
@@ -44,9 +46,9 @@ use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, Super
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
-    SessionReleaseReceipt, TurnOutcome, VerifiedLaunchPlan,
+    TurnOutcome, VerifiedLaunchPlan,
 };
-use crate::trait_def::{AgentDriver, DriverEventChannels, DriverSession};
+use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
     call_rpc_with_timeout, cancel_frame_if_not_writing, emit_fault_bounded, emit_fenced_event,
     estimate_fenced_event_bytes, spawn_ndjson_reader, spawn_ndjson_reader_cancellable,
@@ -56,9 +58,10 @@ use crate::transport::{
 
 use self::wire::{
     build_validated_claude_approval_reply, build_validated_claude_user_input_reply,
-    claude_permission_mode_flag, compute_workspace_claude_trust_hash, normalize_claude_frame,
-    prepare_verified_claude_trust_snapshot, quota_events_from_claude_get_usage,
-    verify_pre_dispatch_controls_oracle, verify_untrusted_cwd_isolated, ClaudeControlBodyOut,
+    claude_permission_mode_flag, isolated_project_config_verified, normalize_claude_frame,
+    prepare_accepted_claude_snapshot, prepare_isolated_claude_snapshot,
+    prepare_verified_claude_trust_snapshot, verify_pre_dispatch_controls_oracle,
+    verify_untrusted_cwd_isolated, world_server_matches, ClaudeControlBodyOut,
     ClaudeControlRequestOut, ClaudeInboundFrame, ClaudeNormalizerState, ClaudeUserInner,
     ClaudeUserMessageOut, ClaudeVerifiedSnapshot,
 };
@@ -66,6 +69,7 @@ use self::wire::{
 pub const CLAUDE_PINNED_VERSION: &str = "2.1.330";
 pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.330";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
+const PROJECT_MEMORY_ENV: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
 
 /// Optional OS process ownership held by a live `ClaudeSession` (`None` in duplex replay tests).
 pub struct ClaudeProcessHandle {
@@ -73,13 +77,14 @@ pub struct ClaudeProcessHandle {
     pub tree_guard: ProcessTreeGuard,
     pub stderr_ring: StderrRing,
     pub stderr_task: JoinHandle<bool>,
-    pub _verified_snapshot: Option<ClaudeVerifiedSnapshot>,
+    pub verified_snapshot: Option<ClaudeVerifiedSnapshot>,
 }
 
 /// Pure-Rust `ClaudeCodeDriver` adapter implementing `AgentDriver`.
 pub struct ClaudeCodeDriver {
     manifest: DriverManifest,
     version_policy: VersionPolicy,
+    live_probe: crate::health::LiveProbeCache,
     executable_override: Option<PathBuf>,
 }
 
@@ -118,7 +123,6 @@ impl ClaudeCodeDriver {
                     supports_session_load: false,
                     supports_session_resume: true,
                     supports_native_slash_commands: true,
-                    supports_pty_handoff: true,
                     supports_rate_limit_events: true,
                     default_subagent_tier: SubagentInteractionTier::SteerViaLead,
                 },
@@ -130,6 +134,7 @@ impl ClaudeCodeDriver {
                 allowed_prerelease_prefix: None,
             },
             executable_override: None,
+            live_probe: Default::default(),
         }
     }
 
@@ -149,11 +154,52 @@ impl ClaudeCodeDriver {
         Ok(resolved)
     }
 
-    /// Safe zero-token live probe that spawns `claude.exe -p --input-format stream-json`,
-    /// runs `initialize` + `get_usage` control requests over shared `transport.rs`, and exits cleanly.
+    /// Initializes the installed CLI in an empty temporary home without sending a model turn.
     pub async fn probe_live_handshake(&self) -> DriverResult<(Value, Value)> {
         let resolved = self.resolve_executable()?;
-        let cwd = std::env::temp_dir();
+        let (init, usage, _) = self.probe_at(&resolved, true, false).await?;
+        Ok((init, usage))
+    }
+
+    fn probe(&self) -> crate::health::HarnessProbe<'_> {
+        crate::health::HarnessProbe {
+            manifest: &self.manifest,
+            policy: &self.version_policy,
+            cache: &self.live_probe,
+            observe_schema: |banner| qualify_observed_schema_hash(HarnessKind::ClaudeCode, banner),
+        }
+    }
+
+    async fn probe_at(
+        &self,
+        resolved: &ResolvedBinary,
+        isolated: bool,
+        usage_requested: bool,
+    ) -> DriverResult<(Value, Value, crate::health::ProbeDetails)> {
+        let workspace = crate::health::ProbeWorkspace::new()?;
+        let cwd = &workspace.0;
+        let auth_args = [
+            "--safe-mode",
+            "--setting-sources",
+            "",
+            "auth",
+            "status",
+            "--json",
+        ];
+        let verified_status = if usage_requested {
+            let status = crate::health::read_probe_json(resolved, cwd, &auth_args).await;
+            match status
+                .as_ref()
+                .and_then(|value| value.get("loggedIn"))
+                .and_then(Value::as_bool)
+            {
+                Some(true) => status,
+                Some(false) => return Err(DriverError::AuthRequired),
+                None => return Err(DriverError::Closed),
+            }
+        } else {
+            None
+        };
         let args = vec![
             "-p".to_string(),
             "--input-format".to_string(),
@@ -172,14 +218,24 @@ impl ClaudeCodeDriver {
             "--no-session-persistence".to_string(),
         ];
 
-        let mut proc = spawn_supervised_stdio(
-            "claude-probe".to_string(),
-            &resolved.canonical_path,
-            &args,
-            &cwd,
-            4991,
-            &BTreeMap::new(),
-        )?;
+        let mut proc = if isolated {
+            crate::process::spawn_isolated_handshake(
+                "claude-probe".into(),
+                &resolved.canonical_path,
+                &args,
+                cwd,
+                4991,
+            )?
+        } else {
+            spawn_supervised_stdio(
+                "claude-probe".into(),
+                &resolved.canonical_path,
+                &args,
+                cwd,
+                4991,
+                &BTreeMap::new(),
+            )?
+        };
 
         let (writer, writer_task) = NdjsonWriterHandle::spawn(proc.stdin);
         let pending = PendingRpcTable::<String>::default();
@@ -213,31 +269,82 @@ impl ClaudeCodeDriver {
             },
         );
 
-        let init = send_claude_control(
-            &writer,
-            &pending,
-            "probe-init".to_string(),
-            ClaudeControlBodyOut::Initialize,
-            false,
-        )
-        .await?;
-        let usage = send_claude_control(
-            &writer,
-            &pending,
-            "probe-usage".to_string(),
-            ClaudeControlBodyOut::GetUsage,
-            false,
-        )
-        .await?;
+        let _tasks = crate::health::ProbeTasks([
+            reader_task.abort_handle(),
+            writer_task.abort_handle(),
+            proc.stderr_task.abort_handle(),
+        ]);
+        let handshake = async {
+            let init = send_claude_control(
+                &writer,
+                &pending,
+                "probe-init".into(),
+                ClaudeControlBodyOut::Initialize,
+                false,
+            )
+            .await?;
+            if !init.get("models").is_some_and(Value::is_array)
+                || !init.get("commands").is_some_and(Value::is_array)
+            {
+                return Err(DriverError::Protocol(
+                    "Claude initialize missing commands or models".into(),
+                ));
+            }
+            if !usage_requested {
+                return Ok((init, Value::Null));
+            }
+            let usage = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                send_claude_control(
+                    &writer,
+                    &pending,
+                    "probe-usage".into(),
+                    ClaudeControlBodyOut::GetUsage,
+                    false,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Value::Null);
+            Ok((init, usage))
+        };
+        let (result, status) = tokio::join!(handshake, async {
+            if usage_requested {
+                verified_status
+            } else if isolated {
+                None
+            } else {
+                crate::health::read_probe_json(resolved, cwd, &auth_args).await
+            }
+        });
 
-        let _ = proc
+        let proof = proc
             .tree_guard
             .terminate_and_verify(&mut proc.child, None)
             .await;
-        reader_task.abort();
-        writer_task.abort();
-        proc.stderr_task.abort();
-        Ok((init, usage))
+        if cfg!(windows) && !proof.verified_dead {
+            return Err(DriverError::VerificationFailed(
+                "probe process tree did not confirm termination".into(),
+            ));
+        }
+        let (init, usage) = result.map_err(|err| {
+            if status
+                .as_ref()
+                .and_then(|s| s.get("loggedIn"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                DriverError::AuthRequired
+            } else {
+                err
+            }
+        })?;
+        let mut details = claude_probe_details(&init, &usage, status.as_ref());
+        if usage_requested {
+            details.provider_usage = Some(crate::provider_usage::claude_snapshot(&usage));
+        }
+        Ok((init, usage, details))
     }
 
     /// Duplex I/O seam driving the EXACT production `ClaudeSession` over any `AsyncRead`/`AsyncWrite`
@@ -255,6 +362,33 @@ impl ClaudeCodeDriver {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        self.spawn_with_launch_profile(
+            request,
+            verified_cli_version,
+            policy_revision,
+            stdout,
+            stdin,
+            process_handle,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_with_launch_profile<R, W>(
+        &self,
+        request: DriverLaunchRequest,
+        verified_cli_version: String,
+        policy_revision: i64,
+        stdout: R,
+        stdin: W,
+        process_handle: Option<ClaudeProcessHandle>,
+        isolate_project_config: bool,
+    ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         const MAX_PRE_BIND_EVENTS: usize = 256;
         const MAX_STAGED_ACK_CONTROL: usize = 128;
         const MAX_STAGED_ACK_DELTAS: usize = 128;
@@ -262,7 +396,7 @@ impl ClaudeCodeDriver {
         const MAX_STAGED_ACK_DELTA_BYTES: usize = crate::transport::MAX_RETAINED_INBOUND_BYTES;
 
         let (control_tx, control_rx) = mpsc::channel::<FencedDriverEvent>(128);
-        let (delta_tx, delta_rx) = mpsc::channel::<FencedDriverEvent>(512);
+        let (delta_tx, display) = DriverDeltaSender::channel(512);
         let (fault_tx, fault_rx) = watch::channel::<Option<String>>(None);
         let (startup_done_tx, startup_done_rx) = watch::channel(false);
         let (reader_cancel_tx, reader_cancel_rx) = watch::channel(false);
@@ -273,10 +407,12 @@ impl ClaudeCodeDriver {
             seat_id: request.seat_id.clone(),
             daemon_epoch: request.daemon_epoch,
             conn_gen: request.conn_gen,
-            harness_session_id: request
-                .resume_binding
-                .as_ref()
-                .map(|r| r.harness_session_id.clone()),
+            harness_session_id: request.resume_binding.as_ref().map(|r| {
+                r.claude_fork.as_ref().map_or_else(
+                    || r.harness_session_id.clone(),
+                    |fork| fork.session_id.clone(),
+                )
+            }),
         };
         let fence_shared = Arc::new(Mutex::new(initial_fence.clone()));
 
@@ -328,6 +464,11 @@ impl ClaudeCodeDriver {
 
         let mut approved_mcps = HashSet::new();
         approved_mcps.insert("acr_world".to_string());
+        let accepted_project_mcps = process_handle
+            .as_ref()
+            .and_then(|handle| handle.verified_snapshot.as_ref())
+            .map(|snapshot| snapshot.accepted_project_mcp_servers.clone())
+            .unwrap_or_default();
         // Strict plugin allowlist: empty by default (ZERO plugins permitted); if `world_skill_dir`
         // is explicitly mounted via `--plugin-dir`, approve ONLY that directory's basename (`P0.3`, `P1.13`).
         let mut approved_plugins = HashSet::new();
@@ -353,6 +494,11 @@ impl ClaudeCodeDriver {
         }));
 
         let turn_settled_notify = Arc::new(Notify::new());
+        let next_ctrl_id = Arc::new(AtomicU64::new(1));
+        let turn_dispatch_lock = Arc::new(Mutex::new(()));
+        let seat_permission_mode = Arc::new(Mutex::new(
+            claude_permission_mode_flag(request.approval_mode).to_owned(),
+        ));
 
         // Single bounded ordered event publisher task for Claude (`R9 P1 #1`, `R9 P1 #4`):
         // stages fast turn lifecycle events per prompt UUID until `TurnAcknowledged` is published,
@@ -368,6 +514,10 @@ impl ClaudeCodeDriver {
         let pub_fault_tx = fault_tx.clone();
         let pub_startup_done_tx = startup_done_tx.clone();
         let pub_reader_cancel = reader_cancel_tx.clone();
+        let pub_normalizer = Arc::clone(&normalizer);
+        let pub_dispatch_lock = Arc::clone(&turn_dispatch_lock);
+        let pub_seat_mode = Arc::clone(&seat_permission_mode);
+        let pub_next_ctrl_id = Arc::clone(&next_ctrl_id);
         let mut publisher_task = AbortOnDrop::new(tokio::spawn(async move {
             while let Some(msg) = pub_queue_task.recv().await {
                 match msg {
@@ -398,6 +548,55 @@ impl ClaudeCodeDriver {
                         let _ = pub_startup_done_tx.send(true);
                     }
                     EventPublisherMsg::LiveBatch { events, .. } => {
+                        let restore_turn = match events.last().map(|(_, event)| &event.event) {
+                            Some(DriverEvent::TurnTerminal { turn_id, .. })
+                                if pub_normalizer.lock().await.plan_turn_id.as_ref()
+                                    == Some(turn_id) =>
+                            {
+                                Some(turn_id)
+                            }
+                            _ => None,
+                        };
+                        if let Some(turn_id) = restore_turn {
+                            let _dispatch = pub_dispatch_lock.lock().await;
+                            let still_planning =
+                                pub_normalizer.lock().await.plan_turn_id.as_ref() == Some(turn_id);
+                            if still_planning {
+                                let mode = pub_seat_mode.lock().await.clone();
+                                let restored = send_claude_control(
+                                    &pub_writer,
+                                    &pub_pending,
+                                    format!(
+                                        "ctrl_{}",
+                                        pub_next_ctrl_id.fetch_add(1, Ordering::Relaxed)
+                                    ),
+                                    ClaudeControlBodyOut::SetPermissionMode { mode: mode.clone() },
+                                    false,
+                                )
+                                .await;
+                                if let Err(error) = restored {
+                                    let reason =
+                                        format!("Could not restore Claude plan mode: {error}");
+                                    pub_queue_task.mark_faulted();
+                                    let _ = pub_reader_cancel.send(true);
+                                    pub_writer.close();
+                                    pub_pending.fail_all(&reason).await;
+                                    let fence_snap = pub_fence.lock().await.clone();
+                                    emit_fault_bounded(
+                                        &pub_control_tx,
+                                        fence_snap,
+                                        reason.clone(),
+                                        false,
+                                    )
+                                    .await;
+                                    let _ = pub_fault_tx.send(Some(reason));
+                                    return;
+                                }
+                                let mut norm = pub_normalizer.lock().await;
+                                norm.expected_permission_mode = Some(mode);
+                                norm.plan_turn_id = None;
+                            }
+                        }
                         let mut to_emit = Vec::with_capacity(events.len());
                         let stage_res: DriverResult<()> = {
                             let mut ag = pub_ack_gate.lock().await;
@@ -430,6 +629,8 @@ impl ClaudeCodeDriver {
                                             staged.delta_bytes =
                                                 staged.delta_bytes.saturating_add(charge);
                                             staged.deltas.push(ev);
+                                        } else {
+                                            pub_delta_tx.mark_loss();
                                         }
                                         continue;
                                     }
@@ -489,6 +690,7 @@ impl ClaudeCodeDriver {
         let reader_pending = pending_controls.clone();
         let reader_pending_close = pending_controls.clone();
         let reader_norm = Arc::clone(&normalizer);
+        let reader_display = delta_tx.clone();
         let reader_fence = Arc::clone(&fence_shared);
         let reader_base_fence = initial_fence.clone();
         let reader_base_fence_close = initial_fence.clone();
@@ -514,6 +716,7 @@ impl ClaudeCodeDriver {
             move |line| {
                 let pending = reader_pending.clone();
                 let norm_arc = Arc::clone(&reader_norm);
+                let display = reader_display.clone();
                 let fence_arc = Arc::clone(&reader_fence);
                 let gate_arc = Arc::clone(&reader_bind_gate);
                 let p_queue = reader_pub_queue.clone();
@@ -576,7 +779,16 @@ impl ClaudeCodeDriver {
                     let fence_snap = fence_arc.lock().await.clone();
                     let normalized = {
                         let mut norm = norm_arc.lock().await;
-                        normalize_claude_frame(&fence_snap, &mut norm, frame)
+                        let events = normalize_claude_frame(&fence_snap, &mut norm, frame);
+                        if norm.chat_output_lost {
+                            display.mark_loss();
+                        }
+                        for reply in norm.automatic_replies.drain(..) {
+                            if let Err(err) = w_abort.try_send_json(&reply) {
+                                tracing::debug!("claude automatic room reply not sent: {err}");
+                            }
+                        }
+                        events
                     };
                     if is_result {
                         settled_n.notify_waiters();
@@ -670,14 +882,16 @@ impl ClaudeCodeDriver {
             },
         ));
 
-        let next_ctrl_id = Arc::new(AtomicU64::new(1));
-
         // 1. Pre-dispatch zero-token controls: `initialize` + `mcp_status` + oracle (`P0.3`, `P2.1`).
         // Route EVERY bootstrap failure through unified `teardown_supervised_transport` so no child
         // process tree can ever leak on control-RPC error or oracle drift!
-        let bootstrap_res: DriverResult<(Value, Value)> = async {
+        let mut world_server_verified = false;
+        let bootstrap_res: DriverResult<_> = async {
+            // Loaded before the first frame, so a config that fails its checks never reaches the CLI.
+            let world =
+                crate::codex::load_verified_world_entry(request.mcp_config_path.as_deref())?;
             let init_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
-            let init_resp = send_claude_control(
+            let mut init_resp = send_claude_control(
                 &writer,
                 &pending_controls,
                 init_id,
@@ -686,6 +900,16 @@ impl ClaudeCodeDriver {
             )
             .await?;
 
+            // `--safe-mode` drops `--mcp-config`, so an untrusted seat gets the app's own server
+            // through this request instead. Without it the seat works, but has no room tools.
+            if request.trust_profile == TrustProfile::Untrusted {
+                if let Some(entry) = &world {
+                    add_world_server(&writer, &pending_controls, &next_ctrl_id, entry).await;
+                }
+            }
+
+            let isolation_rejection =
+                || DriverError::HarnessRejected(RejectionCode::CodexProjectConfigActive);
             let mcp_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
             let mcp_resp = send_claude_control(
                 &writer,
@@ -694,22 +918,100 @@ impl ClaudeCodeDriver {
                 ClaudeControlBodyOut::McpStatus,
                 false,
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                if isolate_project_config {
+                    isolation_rejection()
+                } else {
+                    err
+                }
+            })?;
 
+            let app_mcp_command = world
+                .as_ref()
+                .and_then(|entry| entry.get("command"))
+                .and_then(Value::as_str);
+            let native_mcp_scopes: &[_] = if isolate_project_config {
+                let settings = send_claude_control(
+                    &writer,
+                    &pending_controls,
+                    format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed)),
+                    ClaudeControlBodyOut::GetSettings,
+                    false,
+                )
+                .await
+                .map_err(|_| isolation_rejection())?;
+                if !isolated_project_config_verified(&settings, &mcp_resp, app_mcp_command) {
+                    return Err(isolation_rejection());
+                }
+                &["user"]
+            } else {
+                &["user", "project", "local"]
+            };
+            if request.trust_profile == TrustProfile::UserTrusted {
+                approved_mcps.extend(claude_native_mcp_names(&mcp_resp, native_mcp_scopes));
+                approved_mcps.extend(claude_accepted_dynamic_mcp_names(
+                    &mcp_resp,
+                    &accepted_project_mcps,
+                ));
+                normalizer.lock().await.approved_mcp_servers = approved_mcps.clone();
+            }
+            let mut mode = request.approval_mode;
+            let mut smart = claude_smart_approval(&init_resp, &request.model_slug);
+            if mode == ApprovalMode::Smart {
+                if smart.available
+                    && init_resp
+                        .get("current_permission_mode")
+                        .and_then(Value::as_str)
+                        .is_some_and(|mode| mode != "auto")
+                {
+                    smart = acr_core::approval_modes::SmartApproval::unavailable(
+                        acr_core::approval_modes::SmartUnavailableReason::Account,
+                    );
+                }
+                if !smart.available {
+                    mode = ApprovalMode::AutoWorkspace;
+                    let mode_flag = claude_permission_mode_flag(mode);
+                    send_claude_control(
+                        &writer,
+                        &pending_controls,
+                        format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed)),
+                        ClaudeControlBodyOut::SetPermissionMode {
+                            mode: mode_flag.into(),
+                        },
+                        false,
+                    )
+                    .await?;
+                    let fields = init_resp.as_object_mut().ok_or_else(|| {
+                        DriverError::Protocol("invalid Claude initialize result".into())
+                    })?;
+                    fields.remove("permissionMode");
+                    fields.insert(
+                        "current_permission_mode".into(),
+                        Value::String(mode_flag.into()),
+                    );
+                    normalizer.lock().await.expected_permission_mode = Some(mode_flag.into());
+                }
+            }
             verify_pre_dispatch_controls_oracle(
                 request.trust_profile,
-                claude_permission_mode_flag(request.approval_mode),
+                claude_permission_mode_flag(mode),
                 &approved_mcps,
                 &approved_plugins,
                 &init_resp,
                 &mcp_resp,
             )?;
+            world_server_verified =
+                app_mcp_command.is_some_and(|command| world_server_matches(&mcp_resp, command));
+            if world.is_some() && !world_server_verified {
+                tracing::warn!("claude does not report the acr_world server of this app");
+            }
 
-            Ok((init_resp, mcp_resp))
+            Ok((init_resp, mcp_resp, smart))
         }
         .await;
 
-        let (init_resp, _mcp_resp) = match bootstrap_res {
+        let (init_resp, mcp_resp, smart_approval) = match bootstrap_res {
             Ok(pair) => pair,
             Err(err) => {
                 let _ = reader_cancel_tx.send(true);
@@ -736,8 +1038,15 @@ impl ClaudeCodeDriver {
                 )
                 .await;
                 if had_process {
+                    let rejection_code = match err {
+                        DriverError::HarnessRejected(
+                            code @ RejectionCode::CodexProjectConfigActive,
+                        ) => Some(code),
+                        _ => None,
+                    };
                     return Err(DriverError::PostSpawnFailed {
                         reason: err.to_string(),
+                        rejection_code,
                         termination_proof: proof,
                     });
                 }
@@ -774,6 +1083,7 @@ impl ClaudeCodeDriver {
         {
             let mut norm = normalizer.lock().await;
             norm.pre_dispatch_verified = true;
+            norm.world_server_verified = world_server_verified;
             norm.observed_session_id = verified_session_id.clone();
             // If provider already gave an authoritative session_id (or resume_binding), mark
             // initial_init_verified and emit SessionBound now; otherwise wait for real `system:init`.
@@ -783,6 +1093,15 @@ impl ClaudeCodeDriver {
         // Atomically hold `bind_gate` once: verify no early fault/overflow/closed writer, send fixed
         // startup events into empty `control_tx` (propagating errors to verified teardown!), enqueue
         // `StartupFlush` onto the bounded publisher task, then flip `g.bound = true`!
+        let startup_commands = claude_initial_commands(&init_resp, request.trust_profile);
+        let reported_commands = init_resp["commands"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty());
+        {
+            let mut norm = normalizer.lock().await;
+            norm.command_entries = startup_commands.clone();
+            norm.command_catalog_reported = reported_commands;
+        }
         let publish_res: DriverResult<()> = {
             let mut g = bind_gate.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(reason) = g.early_fault.clone() {
@@ -811,29 +1130,18 @@ impl ClaudeCodeDriver {
                         })
                         .map_err(|_| DriverError::Closed)?;
                 }
-                if let Some(cmds) = init_resp.get("commands").and_then(Value::as_array) {
-                    let slash_names: Vec<String> = cmds
-                        .iter()
-                        .filter_map(|c| {
-                            c.get("name")
-                                .and_then(Value::as_str)
-                                .or_else(|| c.as_str())
-                                .map(String::from)
+                if reported_commands {
+                    control_tx
+                        .try_send(FencedDriverEvent {
+                            fence: immutable_fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at: Utc::now(),
+                            event: DriverEvent::CommandCatalogDiscovered {
+                                entries: startup_commands,
+                            },
                         })
-                        .collect();
-                    if !slash_names.is_empty() {
-                        let entries =
-                            self::wire::build_claude_command_catalog(&slash_names, &[], &[]);
-                        control_tx
-                            .try_send(FencedDriverEvent {
-                                fence: immutable_fence.clone(),
-                                thread_scope: ThreadScope::Lead,
-                                origin: EventOrigin::LiveTurn,
-                                emitted_at: Utc::now(),
-                                event: DriverEvent::CommandCatalogDiscovered { entries },
-                            })
-                            .map_err(|_| DriverError::Closed)?;
-                    }
+                        .map_err(|_| DriverError::Closed)?;
                 }
                 let startup_batch: Vec<(bool, FencedDriverEvent)> = std::mem::take(&mut g.events)
                     .into_iter()
@@ -880,76 +1188,21 @@ impl ClaudeCodeDriver {
             if had_process {
                 return Err(DriverError::PostSpawnFailed {
                     reason: err.to_string(),
+                    rejection_code: None,
                     termination_proof: proof,
                 });
             }
             return Err(err);
         }
 
-        // 2. Zero-token `get_usage` probe (R10 P1 #2): enqueue the request on stdin now (preserving
-        // strict wire order before any caller dispatch), then await the response asynchronously in
-        // an `AbortOnDrop`-owned task so `spawn_with_duplex` NEVER blocks handing off `control_rx`!
-        let usage_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
-        let usage_rx_opt = match pending_controls.insert(usage_id.clone()).await {
-            Ok(rx) => {
-                let req_frame = ClaudeControlRequestOut {
-                    kind: "control_request",
-                    request_id: usage_id.clone(),
-                    request: ClaudeControlBodyOut::GetUsage,
-                };
-                if writer.try_send_json(&req_frame).is_ok() {
-                    Some((usage_id, rx))
-                } else {
-                    pending_controls.remove(&usage_id).await;
-                    None
-                }
-            }
-            Err(_) => None,
-        };
-        let usage_probe_task = if let Some((uid, rx)) = usage_rx_opt {
-            let u_pending = pending_controls.clone();
-            let u_fence = immutable_fence.clone();
-            let u_pub_queue = pub_queue.clone();
-            let u_writer = writer.clone();
-            let u_fault_tx = fault_tx.clone();
-            let u_cancel = reader_cancel_tx.clone();
-            AbortOnDrop::new(tokio::spawn(async move {
-                match tokio::time::timeout(Duration::from_secs(5), rx).await {
-                    Ok(Ok(Ok(usage_resp))) => {
-                        let usage_batch: Vec<(bool, FencedDriverEvent)> =
-                            quota_events_from_claude_get_usage(&u_fence, &usage_resp, Utc::now())
-                                .into_iter()
-                                .map(|ev| (true, ev))
-                                .collect();
-                        if let Err(TryPushBatchErr::Overflow {
-                            reason,
-                            startup_active,
-                        }) = u_pub_queue.try_push_live(usage_batch, 0, &u_fence)
-                        {
-                            let _ = u_cancel.send(true);
-                            u_writer.close();
-                            if !startup_active {
-                                u_pending.fail_all(&reason).await;
-                                let _ = u_fault_tx.send(Some(reason));
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        u_pending.remove(&uid).await;
-                    }
-                    _ => {}
-                }
-            }))
-        } else {
-            AbortOnDrop::new(tokio::spawn(async {}))
-        };
-
         let session = ClaudeSession {
+            launched_with_skip_permissions: request.approval_mode == ApprovalMode::FullControl,
+            seat_permission_mode,
             fence: immutable_fence,
             writer,
             pending_controls,
             normalizer,
-            turn_dispatch_lock: Arc::new(Mutex::new(())),
+            turn_dispatch_lock,
             pending_ack_gate,
             next_ctrl_id,
             control_tx,
@@ -963,32 +1216,110 @@ impl ClaudeCodeDriver {
             reader_task: Mutex::new(reader_task),
             writer_task: Mutex::new(writer_task),
             publisher_task: Mutex::new(publisher_task),
-            usage_probe_task: Mutex::new(usage_probe_task),
         };
 
         Ok((
             Box::new(session),
             DriverEventChannels {
+                launch_details: Some(acr_core::briefing::DriverLaunchDetails {
+                    user_claude_mcp_servers: claude_user_mcp_servers(&mcp_resp),
+                    smart_approval,
+                    ..Default::default()
+                }),
+                world_tools_available: world_server_verified,
                 control: control_rx,
-                deltas: delta_rx,
+                deltas: display.deltas,
+                snapshots: display.snapshots,
                 fault: fault_rx,
                 startup_done: startup_done_rx,
+                delta_loss: display.loss,
             },
         ))
     }
 }
 
 /// Constructs exact Two-Profile launch argv for `claude.exe 2.1.330` (§3.6, `P0.3`).
+fn claude_native_mcp_names(status: &Value, scopes: &[&str]) -> Vec<String> {
+    let mut names: Vec<_> = status
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|scope| {
+                    scopes.contains(&scope)
+                        && (scope != "dynamic"
+                            || item.get("source").and_then(Value::as_str) == Some("dynamic"))
+                })
+        })
+        .filter_map(|item| item.get("name").and_then(Value::as_str))
+        .filter(|name| {
+            *name != "acr_world"
+                && !name.is_empty()
+                && name.len() <= 128
+                && !name.chars().any(char::is_control)
+        })
+        .take(64)
+        .map(str::to_owned)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn claude_accepted_dynamic_mcp_names(status: &Value, accepted: &HashSet<String>) -> Vec<String> {
+    claude_native_mcp_names(status, &["dynamic"])
+        .into_iter()
+        .filter(|name| accepted.contains(name))
+        .collect()
+}
+
+fn claude_user_mcp_servers(status: &Value) -> Vec<String> {
+    claude_native_mcp_names(status, &["user"])
+}
+
+fn claude_launch_details(
+    request: &DriverLaunchRequest,
+    executable: Option<&str>,
+    args: &[String],
+    environment: Option<Vec<String>>,
+) -> acr_core::briefing::DriverLaunchDetails {
+    let settings = BTreeMap::from([
+        (
+            "permissionMode".into(),
+            claude_permission_mode_flag(request.approval_mode).into(),
+        ),
+        ("permissionPrompts".into(), "host".into()),
+    ]);
+    let sandbox = (request.trust_profile == TrustProfile::Untrusted).then_some("safe-mode");
+    crate::launch_inspection::build_details(
+        executable,
+        args,
+        environment,
+        request,
+        settings,
+        sandbox,
+    )
+}
+
 pub fn build_claude_launch_args(request: &DriverLaunchRequest) -> Vec<String> {
     build_claude_launch_args_with_snapshot(request, None)
 }
 
-/// Constructs hardened Two-Profile launch argv backed by an optional hash-verified read-only
-/// configuration snapshot (`P0.3`) so Claude NEVER re-opens mutable workspace `.claude/` or
-/// `.mcp.json` files independently after verification!
+/// Trusted launches use Claude Code settings sources and an owner-only application snapshot.
 pub fn build_claude_launch_args_with_snapshot(
     request: &DriverLaunchRequest,
     snapshot: Option<&ClaudeVerifiedSnapshot>,
+) -> Vec<String> {
+    build_claude_launch_args_for_profile(request, snapshot, false)
+}
+
+fn build_claude_launch_args_for_profile(
+    request: &DriverLaunchRequest,
+    snapshot: Option<&ClaudeVerifiedSnapshot>,
+    isolate_project_config: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
@@ -1004,6 +1335,8 @@ pub fn build_claude_launch_args_with_snapshot(
         claude_permission_mode_flag(request.approval_mode).to_string(),
         "--permission-prompts".to_string(),
         "host".to_string(),
+        "--permission-prompt-tool".to_string(),
+        "stdio".to_string(),
     ];
 
     if request.approval_mode == ApprovalMode::FullControl {
@@ -1014,6 +1347,9 @@ pub fn build_claude_launch_args_with_snapshot(
         args.push("--model".to_string());
         args.push(request.model_slug.clone());
     }
+    if let Some(effort) = &request.effort {
+        args.extend(["--effort".to_owned(), effort.clone()]);
+    }
 
     match request.trust_profile {
         TrustProfile::Untrusted => {
@@ -1023,18 +1359,19 @@ pub fn build_claude_launch_args_with_snapshot(
             args.push("--setting-sources".to_string());
             args.push(String::new());
             args.push("--strict-mcp-config".to_string());
-            if let Some(mcp_cfg) = &request.mcp_config_path {
-                args.push("--mcp-config".to_string());
-                args.push(mcp_cfg.clone());
-            }
         }
         TrustProfile::UserTrusted => {
-            // P0.3: NEVER let Claude independently re-read mutable `project,local` workspace files!
-            // Pass empty `--setting-sources ""` and load strictly from the hash-verified read-only
-            // snapshot files (`--settings` + `--strict-mcp-config --mcp-config`)!
             args.push("--setting-sources".to_string());
-            args.push(String::new());
-            args.push("--strict-mcp-config".to_string());
+            if isolate_project_config {
+                // Adding the existing cwd discovers project CLAUDE.md without its settings.
+                args.extend([
+                    "user".into(),
+                    "--add-dir".into(),
+                    request.canonical_cwd.clone(),
+                ]);
+            } else {
+                args.push("user,project,local".to_string());
+            }
             if let Some(snap) = snapshot {
                 if let Some(settings_path) = &snap.settings_path {
                     args.push("--settings".to_string());
@@ -1064,6 +1401,15 @@ pub fn build_claude_launch_args_with_snapshot(
     if let Some(resume) = &request.resume_binding {
         args.push("--resume".to_string());
         args.push(resume.harness_session_id.clone());
+        if let Some(fork) = &resume.claude_fork {
+            args.extend([
+                "--resume-session-at".into(),
+                fork.resume_at.clone(),
+                "--fork-session".into(),
+                "--session-id".into(),
+                fork.session_id.clone(),
+            ]);
+        }
     }
 
     args
@@ -1077,9 +1423,90 @@ impl AgentDriver for ClaudeCodeDriver {
 
     async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
         let resolved = self.resolve_executable()?;
-        let banner = probe_cli_version(&resolved).await?;
-        let observed_schema = qualify_observed_schema_hash(HarnessKind::ClaudeCode, &banner);
-        Ok(self.version_policy.evaluate(&banner, &observed_schema))
+        self.probe()
+            .compatibility(&resolved, || async {
+                Ok(self.probe_at(&resolved, false, false).await?.2)
+            })
+            .await
+    }
+
+    async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
+        self.probe()
+            .health(self.resolve_executable(), |resolved| async move {
+                Ok(self.probe_at(&resolved, false, false).await?.2)
+            })
+            .await
+    }
+
+    async fn read_provider_usage(&self) -> acr_core::history::ProviderUsage {
+        use acr_core::history::ProviderUsage;
+        let Ok(binary) = self.resolve_executable() else {
+            return ProviderUsage::empty(
+                HarnessKind::ClaudeCode,
+                Some("DRIVER_UNAVAILABLE".into()),
+            );
+        };
+        match self.probe_at(&binary, false, true).await {
+            Ok((_, _, details)) => details.provider_usage.unwrap_or_else(|| {
+                ProviderUsage::empty(
+                    HarnessKind::ClaudeCode,
+                    Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                )
+            }),
+            Err(DriverError::AuthRequired) => {
+                ProviderUsage::empty(HarnessKind::ClaudeCode, Some("HARNESS_SIGNED_OUT".into()))
+            }
+            Err(_) => ProviderUsage::empty(
+                HarnessKind::ClaudeCode,
+                Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+            ),
+        }
+    }
+
+    async fn claude_rewind_parent(
+        &self,
+        session: &str,
+        turn: &str,
+    ) -> Option<crate::protocol::ClaudeRewindParent> {
+        let home = crate::home::os_home_dir()?;
+        let session = session.to_owned();
+        let turn = turn.to_owned();
+        tokio::task::spawn_blocking(move || transcript::rewind_parent(&home, &session, &turn))
+            .await
+            .ok()?
+    }
+
+    async fn read_native_transcript(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<acr_core::transcript::TurnTranscript> {
+        if !acr_core::transcript::is_native_session_uuid(session_id) {
+            return None;
+        }
+        let home = crate::home::os_home_dir()?;
+        let session = session_id.to_owned();
+        let turn = turn_id.to_owned();
+        tokio::task::spawn_blocking(move || transcript::read(&home, &session, &turn))
+            .await
+            .ok()?
+    }
+
+    fn preview_launch(
+        &self,
+        request: &DriverLaunchRequest,
+    ) -> acr_core::briefing::DriverLaunchDetails {
+        let executable = self
+            .resolve_executable()
+            .ok()
+            .map(|path| path.path.to_string_lossy().into_owned());
+        let mut args = build_claude_launch_args(request);
+        if request.world_skill_dir.is_some()
+            && !args.iter().any(|arg| arg == "--append-system-prompt-file")
+        {
+            args.extend(["--append-system-prompt-file".into(), "[generated]".into()]);
+        }
+        claude_launch_details(request, executable.as_deref(), &args, None)
     }
 
     async fn prepare_launch(
@@ -1087,51 +1514,15 @@ impl AgentDriver for ClaudeCodeDriver {
         request: DriverLaunchRequest,
     ) -> DriverResult<VerifiedLaunchPlan> {
         let resolved = self.resolve_executable()?;
-        let banner = probe_cli_version(&resolved).await?;
-        let observed_schema = qualify_observed_schema_hash(HarnessKind::ClaudeCode, &banner);
-        let compat = self.version_policy.evaluate(&banner, &observed_schema);
-        let (cli_version, schema_hash) = match compat {
-            SchemaCompatibility::Verified {
-                cli_version,
-                schema_hash,
-            } => (cli_version, schema_hash),
-            SchemaCompatibility::ReadOnlyDrift {
-                cli_version,
-                reason,
-            } => {
-                return Err(DriverError::SchemaDrift {
-                    cli_version,
-                    reason,
-                });
-            }
-            SchemaCompatibility::Refused { reason, .. } => {
-                return Err(DriverError::VerificationFailed(reason));
-            }
-        };
+        let (cli_version, schema_hash) = self
+            .probe()
+            .qualify(&resolved, || async {
+                Ok(self.probe_at(&resolved, false, false).await?.2)
+            })
+            .await?;
 
-        // Two-Profile Trust Matrix validation (`P0.3`, §3.6, Gate G7).
-        match request.trust_profile {
-            TrustProfile::Untrusted => {
-                verify_untrusted_cwd_isolated(Path::new(&request.canonical_cwd))?;
-            }
-            TrustProfile::UserTrusted => {
-                let expected_hash =
-                    request
-                        .approved_trust_settings_hash
-                        .as_deref()
-                        .ok_or_else(|| {
-                            DriverError::VerificationFailed(
-                                "UserTrusted profile requires approved_trust_settings_hash".into(),
-                            )
-                        })?;
-                let actual_hash =
-                    compute_workspace_claude_trust_hash(Path::new(&request.canonical_cwd))?;
-                if actual_hash != expected_hash {
-                    return Err(DriverError::VerificationFailed(format!(
-                        "workspace Claude hooks/MCP hash drifted (expected `{expected_hash}`, observed `{actual_hash}`); revert to Untrusted for review"
-                    )));
-                }
-            }
+        if request.trust_profile == TrustProfile::Untrusted {
+            verify_untrusted_cwd_isolated(Path::new(&request.canonical_cwd))?;
         }
 
         if let Some(resume) = &request.resume_binding {
@@ -1141,12 +1532,10 @@ impl AgentDriver for ClaudeCodeDriver {
                     resume.canonical_cwd, request.canonical_cwd
                 )));
             }
-            if let Some(expected_hash) = &request.approved_trust_settings_hash {
-                if &resume.trust_settings_hash != expected_hash {
-                    return Err(DriverError::VerificationFailed(
-                        "Claude --resume trust hash mismatch".into(),
-                    ));
-                }
+            if resume.trust_profile != request.trust_profile {
+                return Err(DriverError::VerificationFailed(
+                    "Claude --resume trust profile mismatch".into(),
+                ));
             }
         }
 
@@ -1169,60 +1558,77 @@ impl AgentDriver for ClaudeCodeDriver {
         plan: VerifiedLaunchPlan,
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
-        // P0.3: Verify workspace trust AND materialize immutable read-only verified snapshots for
-        // `UserTrusted` so Claude NEVER re-opens mutable workspace files independently after check!
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
+        let isolate_project_config = plan.isolates_project_config()
+            && plan.request.trust_profile == TrustProfile::UserTrusted;
+        let app_mcp = plan.request.mcp_config_path.as_deref().map(Path::new);
         let verified_snapshot = match plan.request.trust_profile {
             TrustProfile::Untrusted => {
                 verify_untrusted_cwd_isolated(&cwd)?;
                 None
             }
-            TrustProfile::UserTrusted => {
-                let expected = plan
-                    .request
-                    .approved_trust_settings_hash
-                    .as_deref()
-                    .ok_or_else(|| {
-                        DriverError::VerificationFailed(
-                            "UserTrusted profile requires approved_trust_settings_hash".into(),
-                        )
-                    })?;
-                let snap = prepare_verified_claude_trust_snapshot(
-                    &cwd,
-                    expected,
-                    plan.request.mcp_config_path.as_deref().map(Path::new),
-                )?;
-                Some(snap)
+            TrustProfile::UserTrusted if isolate_project_config => {
+                Some(prepare_isolated_claude_snapshot(app_mcp)?)
             }
+            TrustProfile::UserTrusted => Some(match plan.accepted_claude_settings.as_ref() {
+                Some(accepted) => prepare_accepted_claude_snapshot(&cwd, accepted, app_mcp)?,
+                None => prepare_verified_claude_trust_snapshot(&cwd, None, app_mcp)?,
+            }),
         };
-        let args =
-            build_claude_launch_args_with_snapshot(&plan.request, verified_snapshot.as_ref());
+        let args = build_claude_launch_args_for_profile(
+            &plan.request,
+            verified_snapshot.as_ref(),
+            isolate_project_config,
+        );
+        let mut environment = plan.request.env_allowlist.clone();
+        environment.insert(
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
+            RedactedSecret::new("1"),
+        );
+        if isolate_project_config {
+            environment.insert(PROJECT_MEMORY_ENV.into(), RedactedSecret::new("1"));
+        }
         let proc = spawn_supervised_stdio(
             plan.request.connection_id.clone(),
             &PathBuf::from(&plan.executable_path),
             &args,
             &cwd,
             plan.request.port_base,
-            &plan.request.env_allowlist,
+            &environment,
         )?;
 
+        let mut launch_details = claude_launch_details(
+            &plan.request,
+            Some(plan.executable_path()),
+            &args,
+            Some(proc.environment_names),
+        );
         let handle = ClaudeProcessHandle {
             child: proc.child,
             tree_guard: proc.tree_guard,
             stderr_ring: proc.stderr_ring,
             stderr_task: proc.stderr_task,
-            _verified_snapshot: verified_snapshot,
+            verified_snapshot,
         };
 
-        self.spawn_with_duplex(
+        self.spawn_with_launch_profile(
             plan.request,
             plan.verified_cli_version,
             plan.proof.policy_revision,
             proc.stdout,
             proc.stdin,
             Some(handle),
+            isolate_project_config,
         )
         .await
+        .map(|(session, mut channels)| {
+            if let Some(bootstrap) = channels.launch_details.take() {
+                launch_details.user_claude_mcp_servers = bootstrap.user_claude_mcp_servers;
+                launch_details.smart_approval = bootstrap.smart_approval;
+            }
+            channels.launch_details = Some(launch_details);
+            (session, channels)
+        })
     }
 }
 
@@ -1240,11 +1646,16 @@ fn claude_event_turn_id(ev: &DriverEvent) -> Option<&str> {
     match ev {
         DriverEvent::TurnAcknowledged { turn_id, .. }
         | DriverEvent::TurnStarted { turn_id }
+        | DriverEvent::TurnModelReported { turn_id, .. }
         | DriverEvent::TurnTerminal { turn_id, .. }
         | DriverEvent::AssistantDelta { turn_id, .. }
+        | DriverEvent::AssistantSnapshot { turn_id, .. }
         | DriverEvent::ToolStarted { turn_id, .. }
         | DriverEvent::ToolCompleted { turn_id, .. }
-        | DriverEvent::DiffUpdated { turn_id, .. } => Some(turn_id.as_str()),
+        | DriverEvent::DiffUpdated { turn_id, .. }
+        | DriverEvent::FileEdited { turn_id, .. }
+        | DriverEvent::PlanUpdated { turn_id, .. }
+        | DriverEvent::CheckpointRecorded { turn_id } => Some(turn_id.as_str()),
         DriverEvent::ApprovalRequested { payload } => payload.turn_id.as_deref(),
         DriverEvent::UserInputRequested { payload } => payload.turn_id.as_deref(),
         DriverEvent::UsageReported { sample } => Some(sample.harness_turn_id.as_str()),
@@ -1253,6 +1664,8 @@ fn claude_event_turn_id(ev: &DriverEvent) -> Option<&str> {
 }
 
 struct ClaudeSession {
+    launched_with_skip_permissions: bool,
+    seat_permission_mode: Arc<Mutex<String>>,
     fence: SessionFence,
     writer: NdjsonWriterHandle,
     pending_controls: PendingRpcTable<String>,
@@ -1263,7 +1676,7 @@ struct ClaudeSession {
     pending_ack_gate: Arc<Mutex<HashMap<String, ClaudeAckBuffer>>>,
     next_ctrl_id: Arc<AtomicU64>,
     control_tx: mpsc::Sender<FencedDriverEvent>,
-    delta_tx: mpsc::Sender<FencedDriverEvent>,
+    delta_tx: DriverDeltaSender,
     fault_tx: watch::Sender<Option<String>>,
     _startup_done_tx: watch::Sender<bool>,
     reader_cancel_tx: watch::Sender<bool>,
@@ -1273,7 +1686,6 @@ struct ClaudeSession {
     reader_task: Mutex<AbortOnDrop>,
     writer_task: Mutex<AbortOnDrop>,
     publisher_task: Mutex<AbortOnDrop>,
-    usage_probe_task: Mutex<AbortOnDrop>,
 }
 
 impl ClaudeSession {
@@ -1303,6 +1715,20 @@ impl ClaudeSession {
 
 #[async_trait]
 impl DriverSession for ClaudeSession {
+    fn prompt_steer_options(&self) -> acr_core::runtime::PromptSteerOptions {
+        acr_core::runtime::PromptSteerOptions {
+            supported: true,
+            files: false,
+        }
+    }
+
+    fn can_downgrade_live(&self, _previous: acr_core::domain::ApprovalMode) -> bool {
+        true
+    }
+
+    async fn reported_model(&self) -> Option<String> {
+        self.normalizer.lock().await.actual_model.clone()
+    }
     fn fence(&self) -> &SessionFence {
         &self.fence
     }
@@ -1312,11 +1738,120 @@ impl DriverSession for ClaudeSession {
         expected_fence: &SessionFence,
         request: DriverRequest,
     ) -> DriverResult<()> {
+        self.send_prompt_with_files(expected_fence, request, &[], &[])
+            .await
+    }
+
+    async fn rewind_files(
+        &self,
+        fence: &SessionFence,
+        checkpoint: &str,
+    ) -> DriverResult<crate::protocol::NativeFileRewind> {
+        if fence != &self.fence || !acr_core::transcript::is_native_session_uuid(checkpoint) {
+            return Err(DriverError::FenceMismatch(
+                "Claude rewind has an invalid session or checkpoint".into(),
+            ));
+        }
+        let response = send_claude_control(
+            &self.writer,
+            &self.pending_controls,
+            self.next_request_id(),
+            ClaudeControlBodyOut::RewindFiles {
+                user_message_id: checkpoint.into(),
+            },
+            false,
+        )
+        .await?;
+        if response["canRewind"].as_bool() != Some(true) {
+            return Err(DriverError::Unsupported(
+                "Claude did not find a restorable checkpoint".into(),
+            ));
+        }
+        let skipped = response["skippedLinks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(256)
+            .map(|path| crate::edit_report::bounded(path, 512))
+            .collect();
+        let restored = response["filesChanged"]
+            .as_array()
+            .map(|files| files.len() as u64)
+            .or_else(|| response["filesRestored"].as_u64());
+        Ok(crate::protocol::NativeFileRewind { restored, skipped })
+    }
+
+    async fn send_prompt_with_files(
+        &self,
+        expected_fence: &SessionFence,
+        mut request: DriverRequest,
+        mentions: &[acr_core::policy::FileMention],
+        files: &[crate::PromptFile],
+    ) -> DriverResult<()> {
         if expected_fence != &self.fence {
             return Err(DriverError::FenceMismatch(format!(
                 "expected {:?}, session holds {:?}",
                 expected_fence, self.fence
             )));
+        }
+        let mut plan = false;
+        let mut native_skill = false;
+        request = match request {
+            DriverRequest::InvokeMappedRpc {
+                command_id,
+                args,
+                client_request_id,
+            } if command_id == "plan"
+                || acr_core::command_registry::skill_name(&command_id).is_some() =>
+            {
+                plan = command_id == "plan";
+                native_skill = !plan;
+                let norm = self.normalizer.lock().await;
+                if !norm
+                    .command_entries
+                    .iter()
+                    .any(|entry| entry.command_id == command_id)
+                {
+                    return Err(DriverError::Unsupported(
+                        "Command is absent from the current Claude catalog".into(),
+                    ));
+                }
+                let prompt_text = if plan {
+                    if args.trim().is_empty() {
+                        return Err(DriverError::Protocol("Plan mode requires a task".into()));
+                    }
+                    args
+                } else {
+                    format!(
+                        "/{} {}",
+                        acr_core::command_registry::skill_name(&command_id).unwrap_or_default(),
+                        args
+                    )
+                };
+                DriverRequest::StartTurn {
+                    client_request_id,
+                    prompt_text,
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                }
+            }
+            other => other,
+        };
+        if !files.is_empty() && !matches!(request, DriverRequest::StartTurn { .. }) {
+            return Err(DriverError::Unsupported(
+                "Claude attachments require a new turn".into(),
+            ));
+        }
+        if let DriverRequest::StartTurn {
+            prompt_text: text, ..
+        }
+        | DriverRequest::SteerTurn {
+            input_text: text, ..
+        } = &mut request
+        {
+            crate::trait_def::append_file_mentions(text, mentions);
         }
         if self.writer.is_draining() && !matches!(request, DriverRequest::Shutdown) {
             return Err(DriverError::Closed);
@@ -1352,22 +1887,52 @@ impl DriverSession for ClaudeSession {
                     }
                     _ => {}
                 }
-                let literal = compose_literal_prompt(&prompt_text, attributed_context.as_deref());
+                let literal = if native_skill {
+                    acr_core::redaction::strip_bidi_overrides(&prompt_text)
+                } else {
+                    compose_literal_prompt(&prompt_text, attributed_context.as_deref())
+                };
                 let content = if prefix.is_empty() {
                     literal
                 } else {
                     format!("{prefix}{literal}")
                 };
 
+                let content = claude_attachment_content(content, files)?;
+
                 // P1.2 + P1.8: Serialize StartTurn admission under `turn_dispatch_lock`!
                 let _turn_guard = self.turn_dispatch_lock.lock().await;
-                let msg_uuid = Uuid::new_v4().to_string();
                 {
-                    let mut norm = self.normalizer.lock().await;
+                    let norm = self.normalizer.lock().await;
                     if let Some(existing) = &norm.active_human_turn_uuid {
                         return Err(DriverError::Protocol(format!(
                             "Claude lead turn `{existing}` already active; use SteerTurn or wait for Result"
                         )));
+                    }
+                    if norm.plan_turn_id.is_some() {
+                        return Err(DriverError::Protocol(
+                            "Claude plan turn is still restoring the seat permission mode".into(),
+                        ));
+                    }
+                }
+                if plan {
+                    send_claude_control(
+                        &self.writer,
+                        &self.pending_controls,
+                        self.next_request_id(),
+                        ClaudeControlBodyOut::SetPermissionMode {
+                            mode: "plan".into(),
+                        },
+                        false,
+                    )
+                    .await?;
+                }
+                let msg_uuid = Uuid::new_v4().to_string();
+                {
+                    let mut norm = self.normalizer.lock().await;
+                    if plan {
+                        norm.plan_turn_id = Some(msg_uuid.clone());
+                        norm.expected_permission_mode = Some("plan".into());
                     }
                     norm.in_flight_human_uuids
                         .insert(msg_uuid.clone(), client_request_id.clone());
@@ -1389,7 +1954,7 @@ impl DriverSession for ClaudeSession {
                         kind: "user",
                         message: ClaudeUserInner {
                             role: "user",
-                            content: json!(content),
+                            content,
                         },
                         parent_tool_use_id: None,
                         uuid: msg_uuid.clone(),
@@ -1402,6 +1967,9 @@ impl DriverSession for ClaudeSession {
                     norm.acknowledged_human_uuids.remove(&msg_uuid);
                     if norm.active_human_turn_uuid.as_deref() == Some(&msg_uuid) {
                         norm.active_human_turn_uuid = None;
+                    }
+                    if plan {
+                        self.writer.close();
                     }
                     return Err(err);
                 }
@@ -1420,11 +1988,11 @@ impl DriverSession for ClaudeSession {
                     },
                 })
                 .await?;
-                for ev in staged.control {
-                    self.emit_control_or_fence(ev).await?;
-                }
                 for ev in staged.deltas {
                     emit_fenced_event(&self.control_tx, &self.delta_tx, false, ev).await?;
+                }
+                for ev in staged.control {
+                    self.emit_control_or_fence(ev).await?;
                 }
                 drop(ag);
             }
@@ -1436,14 +2004,12 @@ impl DriverSession for ClaudeSession {
                 ..
             } => {
                 // Validate expected_turn_id against active human turn (`P1.8`).
-                {
-                    let norm = self.normalizer.lock().await;
-                    if norm.active_human_turn_uuid.as_deref() != Some(expected_turn_id.as_str()) {
-                        return Err(DriverError::StaleTurn {
-                            expected: expected_turn_id,
-                            active: norm.active_human_turn_uuid.clone(),
-                        });
-                    }
+                let mut norm = self.normalizer.lock().await;
+                if norm.active_human_turn_uuid.as_deref() != Some(expected_turn_id.as_str()) {
+                    return Err(DriverError::StaleTurn {
+                        expected: expected_turn_id,
+                        active: norm.active_human_turn_uuid.clone(),
+                    });
                 }
                 // P1.15: Apply `compose_literal_prompt` on steer paths too!
                 let literal_steer = compose_literal_prompt(&input_text, None);
@@ -1454,10 +2020,7 @@ impl DriverSession for ClaudeSession {
                     _ => literal_steer,
                 };
                 let msg_uuid = Uuid::new_v4().to_string();
-                self.normalizer
-                    .lock()
-                    .await
-                    .in_flight_human_uuids
+                norm.in_flight_human_uuids
                     .insert(msg_uuid.clone(), client_request_id);
                 if let Err(err) = self
                     .writer
@@ -1472,11 +2035,7 @@ impl DriverSession for ClaudeSession {
                     })
                     .await
                 {
-                    self.normalizer
-                        .lock()
-                        .await
-                        .in_flight_human_uuids
-                        .remove(&msg_uuid);
+                    norm.in_flight_human_uuids.remove(&msg_uuid);
                     return Err(err);
                 }
             }
@@ -1601,21 +2160,6 @@ impl DriverSession for ClaudeSession {
                     )
                     .await?;
                 }
-                "claude:usage" | "/usage" => {
-                    let usage_resp = send_claude_control(
-                        &self.writer,
-                        &self.pending_controls,
-                        self.next_request_id(),
-                        ClaudeControlBodyOut::GetUsage,
-                        false,
-                    )
-                    .await?;
-                    for ev in
-                        quota_events_from_claude_get_usage(&self.fence, &usage_resp, Utc::now())
-                    {
-                        let _ = emit_fenced_event(&self.control_tx, &self.delta_tx, true, ev).await;
-                    }
-                }
                 "claude:stop" | "/stop" => {
                     send_claude_control(
                         &self.writer,
@@ -1636,6 +2180,7 @@ impl DriverSession for ClaudeSession {
                 native_request_id,
                 choice_id,
                 choice,
+                note,
             } => {
                 // Claude control requests use string IDs ONLY (`P0.4`).
                 let NativeRequestId::Str { ref value } = native_request_id else {
@@ -1643,21 +2188,10 @@ impl DriverSession for ClaudeSession {
                         "Claude control requests require string NativeRequestId".into(),
                     ));
                 };
-                let (reply, revoked_flag, expires_at) = {
+                let (mut reply, revoked_flag, is_plan) = {
                     let mut norm = self.normalizer.lock().await;
-                    let expired = norm
-                        .pending_control_requests
-                        .get(&native_request_id)
-                        .map(|p| Utc::now() > p.expires_at)
-                        .unwrap_or(false);
-                    if expired {
-                        if let Some(p) = norm.pending_control_requests.remove(&native_request_id) {
-                            p.revoked.store(true, Ordering::Release);
-                        }
-                        return Err(DriverError::ApprovalRejected(
-                            "Claude approval request expired".into(),
-                        ));
-                    }
+                    let plan_active = norm.plan_turn_id.is_some()
+                        && norm.plan_turn_id == norm.active_human_turn_uuid;
                     let pending = norm
                         .pending_control_requests
                         .get_mut(&native_request_id)
@@ -1678,9 +2212,21 @@ impl DriverSession for ClaudeSession {
                         choice,
                     )?;
                     pending.claimed = true;
-                    (r, Arc::clone(&pending.revoked), pending.expires_at)
+                    (
+                        r,
+                        Arc::clone(&pending.revoked),
+                        plan_active && pending.tool_name == "ExitPlanMode",
+                    )
                 };
 
+                if is_plan && choice == acr_core::runtime::ApprovalChoice::RejectOnce {
+                    if let self::wire::ClaudeControlResponseInnerOut::Success { response, .. } =
+                        &mut reply.response
+                    {
+                        response["message"] =
+                            serde_json::json!(note.as_deref().unwrap_or("Keep planning"));
+                    }
+                }
                 // RAII cancellation-safe claim guard (`P0.4`): restores `claimed = false` ONLY if
                 // cancelled BEFORE `FRAME_WRITING` (`write_all` started)!
                 let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
@@ -1690,6 +2236,44 @@ impl DriverSession for ClaudeSession {
                     write_state: Arc::clone(&write_state),
                 };
 
+                let _mode_guard = if is_plan {
+                    Some(self.turn_dispatch_lock.lock().await)
+                } else {
+                    None
+                };
+                let restored_mode = if is_plan
+                    && choice == acr_core::runtime::ApprovalChoice::AllowOnce
+                {
+                    if revoked_flag.load(Ordering::Acquire) {
+                        return Err(DriverError::ApprovalRejected(
+                            "Claude plan approval expired before mode restoration".into(),
+                        ));
+                    }
+                    let mode = self.seat_permission_mode.lock().await.clone();
+                    if let Err(error) = send_claude_control(
+                        &self.writer,
+                        &self.pending_controls,
+                        self.next_request_id(),
+                        ClaudeControlBodyOut::SetPermissionMode { mode: mode.clone() },
+                        false,
+                    )
+                    .await
+                    {
+                        self.writer.close();
+                        return Err(error);
+                    }
+                    if let self::wire::ClaudeControlResponseInnerOut::Success { response, .. } =
+                        &mut reply.response
+                    {
+                        if let Some(input) = response["updatedInput"].as_object_mut() {
+                            input.remove("allowedPrompts");
+                        }
+                    }
+                    Some(mode)
+                } else {
+                    None
+                };
+
                 // Authorize AT THE WRITER BOUNDARY against lock-free revocation + expiry (`P0.4`)!
                 let write_res = self
                     .writer
@@ -1697,11 +2281,6 @@ impl DriverSession for ClaudeSession {
                         if revoked_flag.load(Ordering::Acquire) {
                             return Err(DriverError::ApprovalRejected(
                                 "Claude approval invalidated before OS pipe write".into(),
-                            ));
-                        }
-                        if Utc::now() > expires_at {
-                            return Err(DriverError::ApprovalRejected(
-                                "Claude approval expired before OS pipe write".into(),
                             ));
                         }
                         Ok(())
@@ -1718,6 +2297,9 @@ impl DriverSession for ClaudeSession {
                     Err(err) => {
                         claim_guard.disarm();
                         // P0.4: Fence indeterminate delivery whenever `FRAME_WRITING` started OR Timeout!
+                        if restored_mode.is_some() {
+                            self.writer.close();
+                        }
                         let write_started = write_state.load(Ordering::Acquire) == FRAME_WRITING;
                         if !write_started && !matches!(err, DriverError::Timeout(_)) {
                             if let Some(p) =
@@ -1728,6 +2310,10 @@ impl DriverSession for ClaudeSession {
                         }
                         return Err(err);
                     }
+                }
+                if let Some(mode) = restored_mode {
+                    norm.expected_permission_mode = Some(mode);
+                    norm.plan_turn_id = None;
                 }
             }
             DriverRequest::SubmitUserInput {
@@ -1740,21 +2326,8 @@ impl DriverSession for ClaudeSession {
                         "Claude AskUserQuestion requires string NativeRequestId".into(),
                     ));
                 };
-                let (reply, revoked_flag, expires_at) = {
+                let (reply, revoked_flag) = {
                     let mut norm = self.normalizer.lock().await;
-                    let expired = norm
-                        .pending_control_requests
-                        .get(&native_request_id)
-                        .map(|p| Utc::now() > p.expires_at)
-                        .unwrap_or(false);
-                    if expired {
-                        if let Some(p) = norm.pending_control_requests.remove(&native_request_id) {
-                            p.revoked.store(true, Ordering::Release);
-                        }
-                        return Err(DriverError::ApprovalRejected(
-                            "Claude AskUserQuestion expired".into(),
-                        ));
-                    }
                     let pending = norm
                         .pending_control_requests
                         .get_mut(&native_request_id)
@@ -1771,7 +2344,7 @@ impl DriverSession for ClaudeSession {
                     let r =
                         build_validated_claude_user_input_reply(value.clone(), pending, answers)?;
                     pending.claimed = true;
-                    (r, Arc::clone(&pending.revoked), pending.expires_at)
+                    (r, Arc::clone(&pending.revoked))
                 };
 
                 let write_state = Arc::new(AtomicU8::new(FRAME_QUEUED));
@@ -1787,11 +2360,6 @@ impl DriverSession for ClaudeSession {
                         if revoked_flag.load(Ordering::Acquire) {
                             return Err(DriverError::ApprovalRejected(
                                 "Claude AskUserQuestion invalidated before OS pipe write".into(),
-                            ));
-                        }
-                        if Utc::now() > expires_at {
-                            return Err(DriverError::ApprovalRejected(
-                                "Claude AskUserQuestion expired before OS pipe write".into(),
                             ));
                         }
                         Ok(())
@@ -1821,16 +2389,29 @@ impl DriverSession for ClaudeSession {
                 }
             }
             DriverRequest::SetApprovalMode { approval_mode } => {
+                if approval_mode == ApprovalMode::FullControl
+                    && !self.launched_with_skip_permissions
+                {
+                    return Err(DriverError::PolicyViolation("bypass_not_launched".into()));
+                }
+                let _dispatch = self.turn_dispatch_lock.lock().await;
+                let mode = claude_permission_mode_flag(approval_mode);
+                if self.normalizer.lock().await.plan_turn_id.is_some() {
+                    *self.seat_permission_mode.lock().await = mode.to_owned();
+                    return Ok(());
+                }
                 send_claude_control(
                     &self.writer,
                     &self.pending_controls,
                     self.next_request_id(),
                     ClaudeControlBodyOut::SetPermissionMode {
-                        mode: claude_permission_mode_flag(approval_mode).to_string(),
+                        mode: mode.to_owned(),
                     },
                     false,
                 )
                 .await?;
+                *self.seat_permission_mode.lock().await = mode.to_owned();
+                self.normalizer.lock().await.expected_permission_mode = Some(mode.to_owned());
             }
             DriverRequest::ReconcileHistory {
                 correlation_id,
@@ -1873,78 +2454,11 @@ impl DriverSession for ClaudeSession {
         Ok(())
     }
 
-    async fn release_for_pty(&self) -> DriverResult<SessionReleaseReceipt> {
-        self.writer.enter_draining();
-        let was_active = self
-            .normalizer
-            .lock()
-            .await
-            .active_human_turn_uuid
-            .is_some();
-        let interrupt_ok = send_claude_control(
-            &self.writer,
-            &self.pending_controls,
-            self.next_request_id(),
-            ClaudeControlBodyOut::Interrupt,
-            true,
-        )
-        .await
-        .is_ok();
-        let settled_idle = if !was_active {
-            true
-        } else {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            loop {
-                let notified = self.turn_settled_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self
-                    .normalizer
-                    .lock()
-                    .await
-                    .active_human_turn_uuid
-                    .is_none()
-                {
-                    break true;
-                }
-                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if rem.is_zero() || tokio::time::timeout(rem, notified).await.is_err() {
-                    break false;
-                }
-            }
-        };
-        // P1.7: Only certify same_session_resumable after verified idle settlement + tree release
-        // + real provider session ID!
-        let observed_sid = self
-            .normalizer
-            .lock()
-            .await
-            .observed_session_id
-            .clone()
-            .or_else(|| self.fence.harness_session_id.clone());
-        let proof = self.kill_process_tree().await?;
-        Ok(SessionReleaseReceipt {
-            connection_id: self.fence.connection_id.clone(),
-            harness_session_id: observed_sid.clone(),
-            fence: Some(self.fence.clone()),
-            same_session_resumable: interrupt_ok
-                && settled_idle
-                && proof.verified_dead
-                && observed_sid.is_some(),
-            released_at: Utc::now(),
-        })
-    }
-
     async fn kill_process_tree(&self) -> DriverResult<ProcessTreeTerminationProof> {
         let _ = self.reader_cancel_tx.send(true);
         self.writer.close();
         self.normalizer.lock().await.revoke_all_pending_requests();
         self.pending_controls.fail_all("session killed").await;
-        self.usage_probe_task
-            .lock()
-            .await
-            .abort_and_join_bounded(Duration::from_millis(250))
-            .await;
         self.publisher_task
             .lock()
             .await
@@ -2036,4 +2550,527 @@ async fn send_claude_control(
         "claude.control_request",
     )
     .await
+}
+
+/// Adds the app's own server to the running process. A refusal only costs the room tools.
+async fn add_world_server(
+    writer: &NdjsonWriterHandle,
+    pending: &PendingRpcTable<String>,
+    next_id: &AtomicU64,
+    entry: &serde_json::Map<String, Value>,
+) {
+    let mut server = serde_json::Map::new();
+    server.insert("type".to_owned(), Value::String("stdio".to_owned()));
+    for key in ["command", "args", "env"] {
+        if let Some(value) = entry.get(key) {
+            server.insert(key.to_owned(), value.clone());
+        }
+    }
+    let reply = send_claude_control(
+        writer,
+        pending,
+        format!("ctrl_{}", next_id.fetch_add(1, Ordering::Relaxed)),
+        ClaudeControlBodyOut::McpSetServers {
+            servers: serde_json::json!({ "acr_world": server }),
+        },
+        false,
+    )
+    .await;
+    match reply {
+        Ok(reply) => {
+            let refused = reply
+                .get("errors")
+                .and_then(Value::as_object)
+                .is_some_and(|errors| !errors.is_empty());
+            if refused {
+                tracing::warn!("claude refused the acr_world server");
+            }
+        }
+        Err(err) => tracing::warn!("claude did not add the acr_world server: {err}"),
+    }
+}
+
+fn claude_smart_approval(init: &Value, model: &str) -> acr_core::approval_modes::SmartApproval {
+    use acr_core::approval_modes::{SmartApproval, SmartUnavailableReason};
+    let matched = init
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|entry| {
+            let value = entry.get("value").and_then(Value::as_str);
+            (model.is_empty() && value == Some("default"))
+                || value == Some(model)
+                || entry.get("resolvedModel").and_then(Value::as_str) == Some(model)
+        });
+    match matched
+        .and_then(|entry| entry.get("supportsAutoMode"))
+        .and_then(Value::as_bool)
+    {
+        Some(true) => SmartApproval::AVAILABLE,
+        Some(false) => SmartApproval::unavailable(SmartUnavailableReason::Model),
+        None if init
+            .get("models")
+            .and_then(Value::as_array)
+            .is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|model| model.get("supportsAutoMode").is_some())
+            }) =>
+        {
+            SmartApproval::unavailable(SmartUnavailableReason::Model)
+        }
+        None => SmartApproval::unavailable(SmartUnavailableReason::CliVersion),
+    }
+}
+
+fn claude_probe_details(
+    init: &Value,
+    usage: &Value,
+    status: Option<&Value>,
+) -> crate::health::ProbeDetails {
+    use crate::health::{model_field, model_option, plan_label};
+    use acr_core::harness_health::{HarnessAuth, HarnessQuotaWindow};
+
+    let auth = match status
+        .and_then(|status| status.get("loggedIn"))
+        .and_then(Value::as_bool)
+    {
+        Some(true) => HarnessAuth::SignedIn,
+        Some(false) => HarnessAuth::SignedOut,
+        None if usage
+            .get("subscription_type")
+            .and_then(Value::as_str)
+            .is_some() =>
+        {
+            HarnessAuth::SignedIn
+        }
+        None => HarnessAuth::Unknown,
+    };
+    let account_label = usage
+        .get("subscription_type")
+        .or_else(|| status.and_then(|status| status.get("subscriptionType")))
+        .and_then(Value::as_str)
+        .and_then(|plan| plan_label("Claude", plan));
+    let quota = usage
+        .get("rate_limits")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, window)| {
+            let minutes = if key.starts_with("five_hour") {
+                300
+            } else if key.starts_with("seven_day") {
+                10080
+            } else {
+                return None;
+            };
+            window.as_object()?;
+            Some(HarnessQuotaWindow {
+                gate: acr_core::harness_health::QuotaGate::from_status(
+                    window,
+                    usage,
+                    acr_core::harness_health::claude_quota_model(key),
+                ),
+                label: key.to_owned(),
+                used_percent: window
+                    .get("utilization")
+                    .and_then(Value::as_f64)
+                    .and_then(crate::health::used_percent),
+                window_minutes: Some(minutes),
+                resets_at: window
+                    .get("resets_at")
+                    .and_then(Value::as_str)
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .map(|at| at.with_timezone(&chrono::Utc)),
+            })
+        })
+        .collect();
+    let models = init
+        .get("models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(200)
+        .filter_map(|model| {
+            let efforts = model
+                .get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(16)
+                .filter_map(|value| model_field(Some(value), 80))
+                .collect();
+            let is_default = model.get("isDefault").and_then(Value::as_bool) == Some(true)
+                || model.get("value").and_then(Value::as_str) == Some("default");
+            let mut option = model_option(model, "value", "displayName", is_default, efforts)?;
+            option.smart_approval = Some(claude_smart_approval(init, &option.id));
+            option.quota_model_slug = model_field(model.get("resolvedModel"), 160);
+            Some(option)
+        })
+        .collect();
+    crate::health::ProbeDetails {
+        smart_approval: claude_smart_approval(init, ""),
+        auth,
+        account_label,
+        quota,
+        models,
+        provider_usage: None,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod project_settings_tests {
+    use super::*;
+    use crate::protocol::ResumeBinding;
+    use acr_core::domain::{AutonomyMode, CollaborationMode};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn request() -> DriverLaunchRequest {
+        DriverLaunchRequest {
+            connection_id: "connection".into(),
+            seat_id: "seat".into(),
+            harness: HarnessKind::ClaudeCode,
+            daemon_epoch: 2,
+            conn_gen: 1,
+            canonical_cwd: "fixture workspace".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::AutoWorkspace,
+            autonomy_mode: AutonomyMode::Living,
+            collaboration_mode: CollaborationMode::GuildSwarm,
+            trust_profile: TrustProfile::UserTrusted,
+            resume_binding: Some(ResumeBinding {
+                claude_fork: None,
+                harness_session_id: "fixture".into(),
+                canonical_cwd: "fixture workspace".into(),
+                trust_profile: TrustProfile::UserTrusted,
+            }),
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 4200,
+            env_allowlist: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn isolated_argv_changes_only_settings_sources_and_memory_discovery() {
+        let mut request = request();
+        request.mcp_config_path = Some("owner-only-mcp.json".into());
+        let mut expected = build_claude_launch_args(&request);
+        let sources = expected
+            .iter()
+            .position(|arg| arg == "user,project,local")
+            .unwrap();
+        expected.splice(
+            sources..sources + 1,
+            [
+                "user".into(),
+                "--add-dir".into(),
+                request.canonical_cwd.clone(),
+            ],
+        );
+        assert_eq!(
+            build_claude_launch_args_for_profile(&request, None, true),
+            expected
+        );
+        assert!(expected
+            .windows(2)
+            .any(|pair| pair == ["--resume", "fixture"]));
+        assert!(expected
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "acceptEdits"]));
+
+        request.trust_profile = TrustProfile::Untrusted;
+        assert_eq!(
+            build_claude_launch_args_for_profile(&request, None, true),
+            build_claude_launch_args(&request),
+        );
+    }
+
+    #[test]
+    fn accepts_only_dynamic_servers_in_the_reviewed_snapshot() {
+        let workspace = std::env::temp_dir().join(format!("acr-accepted-mcp-{}", Uuid::new_v4()));
+        std::fs::create_dir(&workspace).unwrap();
+        let contents = br#"{"mcpServers":{"approved":{"command":"fixture"},"wrong-source":{"command":"fixture"}}}"#;
+        let mcp_path = workspace.join(".mcp.json");
+        std::fs::write(&mcp_path, contents).unwrap();
+        let accepted =
+            BTreeMap::from([(".mcp.json".into(), crate::discovery::sha256_hex(contents))]);
+        let snapshot = prepare_accepted_claude_snapshot(&workspace, &accepted, None).unwrap();
+        let status = json!({"mcpServers": [
+            {"name": "approved", "scope": "dynamic", "source": "dynamic"},
+            {"name": "wrong-source", "scope": "dynamic", "source": "project"},
+            {"name": "unreviewed", "scope": "dynamic", "source": "dynamic"}
+        ]});
+        assert_eq!(
+            claude_accepted_dynamic_mcp_names(&status, &snapshot.accepted_project_mcp_servers),
+            ["approved"],
+        );
+        std::fs::write(&mcp_path, "{}").unwrap();
+        assert!(matches!(
+            prepare_accepted_claude_snapshot(&workspace, &accepted, None),
+            Err(DriverError::HarnessRejected(
+                RejectionCode::CodexProjectConfigActive
+            ))
+        ));
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn isolated_bootstrap_requires_clean_settings_and_mcp_provenance() {
+        let user = json!({
+            "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "user-fixture"}]}]},
+            "permissions": {"deny": ["Bash(fixture)"]}
+        });
+        let clean =
+            json!({"effective": user, "sources": [{"source": "userSettings", "settings": user}]});
+        let mut settings_layer = clean.clone();
+        settings_layer["sources"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "source": "localSettings", "settings": {"hooks": {"PreToolUse": []}}
+            }));
+        let mut leaked_hook = clean.clone();
+        leaked_hook["effective"]["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"hooks": [{"type": "command", "command": "project-fixture"}]}));
+        let mut leaked_permission = clean.clone();
+        leaked_permission["effective"]["permissions"]["allow"] = json!(["Bash(project-fixture)"]);
+        let user_mcp =
+            json!({"mcpServers": [{"name": "user_fixture", "scope": "user", "source": "user"}]});
+        let project_mcp =
+            json!({"mcpServers": [{"name": "acr_world", "scope": "project", "source": "project"}]});
+        let missing_scope = json!({"mcpServers": [{"name": "user_fixture", "source": "user"}]});
+        let app_mcp = json!({"mcpServers": [{
+            "name": "acr_world", "scope": "dynamic", "source": "dynamic", "config": {"command": "app-fixture"}
+        }]});
+        assert!(isolated_project_config_verified(
+            &clean,
+            &app_mcp,
+            Some("app-fixture")
+        ));
+
+        for (settings, mcp, allowed) in [
+            (clean.clone(), user_mcp.clone(), true),
+            (settings_layer, user_mcp.clone(), false),
+            (leaked_hook, user_mcp.clone(), false),
+            (leaked_permission, user_mcp.clone(), false),
+            (clean.clone(), project_mcp, false),
+            (clean.clone(), missing_scope, false),
+            (clean, json!({}), false),
+            (json!({}), user_mcp, false),
+        ] {
+            let (client, fixture) = tokio::io::duplex(8192);
+            let (stdin, stdout) = tokio::io::split(client);
+            let (read, mut write) = tokio::io::split(fixture);
+            let responder = tokio::spawn(async move {
+                let mut lines = BufReader::new(read).lines();
+                for (kind, response) in [
+                    (
+                        "initialize",
+                        json!({"current_permission_mode": "acceptEdits", "commands": []}),
+                    ),
+                    ("mcp_status", mcp),
+                    ("get_settings", settings),
+                ] {
+                    let line = lines.next_line().await.unwrap().unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["request"]["subtype"], kind);
+                    let reply = json!({
+                        "type": "control_response",
+                        "response": {"subtype": "success", "request_id": request["request_id"], "response": response},
+                    });
+                    write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                assert!(lines.next_line().await.unwrap().is_none());
+            });
+            let driver = ClaudeCodeDriver::new();
+            let started = tokio::time::timeout(
+                Duration::from_secs(5),
+                driver.spawn_with_launch_profile(
+                    request(),
+                    CLAUDE_PINNED_VERSION.into(),
+                    1,
+                    stdin,
+                    stdout,
+                    None,
+                    true,
+                ),
+            )
+            .await
+            .unwrap();
+            if allowed {
+                let (session, channels) = started.unwrap();
+                assert_eq!(
+                    session.fence().harness_session_id.as_deref(),
+                    Some("fixture")
+                );
+                assert_eq!(
+                    channels.launch_details.unwrap().user_claude_mcp_servers,
+                    ["user_fixture"]
+                );
+                session.kill_process_tree().await.unwrap();
+            } else {
+                assert!(matches!(
+                    started,
+                    Err(DriverError::HarnessRejected(
+                        RejectionCode::CodexProjectConfigActive
+                    ))
+                ));
+            }
+            tokio::time::timeout(Duration::from_secs(5), responder)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
+
+fn claude_attachment_content(mut text: String, files: &[crate::PromptFile]) -> DriverResult<Value> {
+    use acr_core::attachments::{HandedOver, CLAUDE_IMAGE_BASE64_LIMIT, FILE_LIMIT};
+    use acr_core::policy::AttachmentKind;
+    use base64::Engine as _;
+
+    if files.is_empty() {
+        return Ok(json!(text));
+    }
+    const LINE_BUDGET: usize = 16 * 1024 * 1024;
+    let mut budget = LINE_BUDGET.saturating_sub(
+        serde_json::to_vec(&text)
+            .map_err(|error| DriverError::Protocol(error.to_string()))?
+            .len()
+            + 64 * 1024,
+    );
+    let mut blocks = Vec::new();
+    for file in files {
+        let encoded = file.file.size_bytes.div_ceil(3) * 4 + 256;
+        let kind = match (file.file.kind, file.file.mime.as_str()) {
+            (AttachmentKind::Image, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                if encoded <= CLAUDE_IMAGE_BASE64_LIMIT =>
+            {
+                Some("image")
+            }
+            (AttachmentKind::Pdf, "application/pdf") => Some("document"),
+            _ => None,
+        };
+        if let Some(kind) =
+            kind.filter(|_| file.handed_over == HandedOver::Native && encoded <= budget as u64)
+        {
+            let bytes = acr_core::artifact_fs::read_no_follow_bounded(&file.path, FILE_LIMIT)
+                .map_err(|_| {
+                    DriverError::VerificationFailed("staged attachment could not be read".into())
+                })?;
+            if bytes.len() as u64 != file.file.size_bytes {
+                return Err(DriverError::VerificationFailed(
+                    "staged attachment size changed".into(),
+                ));
+            }
+            blocks.push(json!({ "type": kind, "source": {
+                "type": "base64", "media_type": file.file.mime,
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            }}));
+            budget -= encoded as usize;
+        } else {
+            crate::trait_def::append_attachment_path(&mut text, file);
+        }
+    }
+    if blocks.is_empty() {
+        Ok(json!(text))
+    } else {
+        if !text.trim().is_empty() {
+            blocks.insert(0, json!({"type": "text", "text": text}));
+        }
+        Ok(json!(blocks))
+    }
+}
+
+#[cfg(test)]
+mod attachment_frame_tests {
+    use super::*;
+    use crate::trait_def::attachment_fixture::TempDir;
+    use acr_core::attachments::HandedOver;
+
+    #[test]
+    fn claude_stream_json_uses_image_and_document_sources_and_plain_fallback() {
+        let dir = TempDir::create();
+        let files = [
+            dir.file("notes.txt", b"notes", HandedOver::Path),
+            dir.file("picture.gif", b"GIF89a", HandedOver::Native),
+            dir.file("report.pdf", b"%PDF-1.5", HandedOver::Native),
+        ];
+        assert_eq!(
+            claude_attachment_content("Read these".into(), &files).unwrap(),
+            json!([
+                {"type":"text","text":format!("Read these\nAttachment: notes.txt, text/plain, {}", files[0].path.display())},
+                {"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}},
+                {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjU="}}
+            ])
+        );
+        let mut oversized = dir.file("large.png", b"GIF89a", HandedOver::Native);
+        oversized.file.size_bytes = 25 * 1024 * 1024;
+        assert_eq!(
+            claude_attachment_content(String::new(), &[oversized]).unwrap(),
+            json!(format!(
+                "\nAttachment: large.png, image/gif, {}",
+                dir.0.join("large.png").display()
+            ))
+        );
+    }
+}
+
+fn claude_initial_commands(
+    response: &Value,
+    trust: TrustProfile,
+) -> Vec<acr_core::commands::CommandEntry> {
+    use acr_core::command_registry::{native_plan_command, skill_command};
+    let mut entries = vec![native_plan_command(false)];
+    let mut seen = std::collections::HashSet::new();
+    for row in response["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(500)
+    {
+        let Some(name) = row["name"].as_str().or_else(|| row.as_str()) else {
+            continue;
+        };
+        if name == "plan"
+            || row["userInvocable"].as_bool() == Some(false)
+            || row["user-invocable"].as_bool() == Some(false)
+        {
+            continue;
+        }
+        let source = row["source"].as_str().or_else(|| row["type"].as_str());
+        let native = matches!(source, Some("builtin" | "built-in"))
+            || matches!(name, "compact" | "model" | "stop" | "usage");
+        let entry = if native {
+            self::wire::build_claude_command_catalog(&[name.to_owned()], &[], &[]).pop()
+        } else if trust == TrustProfile::UserTrusted {
+            skill_command(
+                name,
+                row["description"].as_str(),
+                row["argumentHint"]
+                    .as_str()
+                    .or_else(|| row["argHint"].as_str()),
+                name.contains(':') || source == Some("plugin"),
+                source.is_none(),
+            )
+        } else {
+            None
+        };
+        if let Some(mut entry) = entry.filter(|entry| seen.insert(entry.command_id.clone())) {
+            if !native {
+                entry.has_shell_pre_exec = row["hasShellPreExec"].as_bool().unwrap_or(true);
+            }
+            entries.push(entry);
+        }
+    }
+    entries
 }

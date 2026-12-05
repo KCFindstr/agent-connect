@@ -5,21 +5,25 @@
  *
  * Slash-command intent (P1-07):
  *   · picking a command records its `(commandId, catalogRevision)`, so Send invokes exactly that entry
- *     even when several share a native spelling — an un-picked duplicate spelling is never resolved
+ *     even when several share a native spelling: an un-picked duplicate spelling is never resolved
  *     to "the first one"; the suggestion list reopens for an explicit choice instead;
  *   · `wouldInvokeCommand` stays true for the whole draft (arguments included) so the
  *     "Send as plain text" escape is always reachable;
  *   · a `rejected` invoke (or any failure) restores the exact draft and selection.
+ *
+ * A prompt for an agent at work joins its queue. Files follow what the CLI takes; a failed send gives them
+ * back, and an unsent draft outlives the panel.
  */
-import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, SeatId } from "@acr/shared-types";
-import type { ChangeEvent, KeyboardEvent, RefObject, SyntheticEvent } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, PromptFilesTarget, PromptOptions, SeatId } from "@acr/shared-types";
+import type { ChangeEvent, ClipboardEvent, KeyboardEvent, RefObject, SyntheticEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import type { CompositionHandlers } from "../../../hooks";
 import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention } from "../../../services";
-import { originSeatForTarget, useGuildStore, useMentionDirectory, useUiStore } from "../../../stores";
+import { originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
+import { handover, keptMentions, withMentions } from "./attachmentModel";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
 import type { SelectedCommand } from "./composerModel";
 import {
@@ -31,12 +35,17 @@ import {
   replaceRange,
   selectionStillApplies,
 } from "./composerModel";
+import type { ProjectFile } from "./projectFileSearch";
+import type { Attachments } from "./useAttachments";
+import { draftKey, readDraft, subscribeDraftRestore, subscribeDrafts, writeDraft } from "./drafts";
+import { useAttachments } from "./useAttachments";
+import { useProjectFiles } from "./useProjectFiles";
 
 const COMPLETION_DEBOUNCE_MS = 140;
 
 export type ComposerSuggestions =
   | { kind: "command"; items: CommandEntry[]; catalog: CommandCatalog | null }
-  | { kind: "mention"; items: MentionDirectoryEntry[] }
+  | { kind: "mention"; items: MentionDirectoryEntry[]; files: readonly ProjectFile[]; truncated: boolean }
   | { kind: "completion"; items: CompletionCandidate[] }
   | null;
 
@@ -44,6 +53,7 @@ export interface ComposerOptions {
   target: DispatchTarget;
   /** Seat whose native catalog powers `/` (null disables commands). */
   commandSeatId: SeatId | null;
+  surface: "panel" | "quick";
   onSubmitted?: () => void;
   /** Return true when Escape was handled (e.g. collapse the quick prompt). */
   onEscape?: () => boolean;
@@ -57,10 +67,18 @@ export interface ComposerController {
   activeIndex: number;
   setActiveIndex: (index: number) => void;
   directTarget: MentionDirectoryEntry | null;
+  attachments: Attachments;
+  /** The agent the prompt goes to has a running turn. */
+  running: boolean;
+  promptOptions: PromptOptions | null;
+  /** Nothing typed and no files. */
+  empty: boolean;
+  canSend: boolean;
   /** Send would invoke a `/` command (the plain-text escape must stay visible). */
   wouldInvokeCommand: boolean;
   acceptCommand: (entry: CommandEntry) => void;
   acceptMention: (entry: MentionDirectoryEntry) => void;
+  acceptFile: (file: ProjectFile) => void;
   acceptCompletion: (candidate: CompletionCandidate) => void;
   previewMention: (seatId: SeatId | null) => void;
   /** Replace the whole draft (starter templates) and park the caret at its end; ignored mid-IME composition. */
@@ -71,16 +89,20 @@ export interface ComposerController {
     value: string;
     onChange: (event: ChangeEvent<HTMLTextAreaElement>) => void;
     onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
+    onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
     onSelect: (event: SyntheticEvent<HTMLTextAreaElement>) => void;
     onFocus: () => void;
     onBlur: () => void;
   };
 }
 
-export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: ComposerOptions): ComposerController {
+export function useComposer({ target, commandSeatId, surface, onSubmitted, onEscape }: ComposerOptions): ComposerController {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const ime = useImeGuard();
-  const [value, setValue] = useState("");
+  const draft = draftKey(surface, target);
+  const [value, setValue] = useState(() => readDraft(draft).text);
+  useEffect(() => writeDraft(draft, { text: value }), [draft, value]);
+  useEffect(() => subscribeDraftRestore((key, text) => key === draft && setValue(text)), [draft]);
   const [caret, setCaret] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
@@ -102,13 +124,33 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
   const setMentionTarget = useGuildStore((state) => state.setMentionTarget);
   const enterToSend = useUiStore((state) => state.enterToSend);
   const directory = useMentionDirectory();
+  const fileMentions = useGuildStore((state) => state.capabilities.fileMentions);
+  // Kept with the draft, so a panel that closes or remounts still sends what was picked.
+  const picked = useSyncExternalStore(subscribeDrafts, () => readDraft(draft).mentions);
+  const talks = target.kind === "seat" || target.kind === "project_talk";
+  const originSeatId = originSeatForTarget(snapshot, target);
+  const runtime = useRuntime(originSeatId);
+  const options = runtime?.promptOptions ?? null;
+  const running = runtime?.activeOperation != null && talks;
+  const projectId = target.kind === "project_talk" ? target.projectId : (snapshot?.seats.find(({ seatId }) => seatId === originSeatId)?.projectId ?? null);
+  // Picked and dropped files inside this agent's project stay where they are, as mentions.
+  const filesTarget = useMemo<PromptFilesTarget | null>(
+    () => (fileMentions && talks && projectId !== null ? { projectId, seatId: originSeatId } : null),
+    [fileMentions, talks, projectId, originSeatId],
+  );
+  const mentionsRef = useRef<(paths: readonly string[]) => void>(() => undefined);
+  const onMentions = useCallback((paths: readonly string[]): void => mentionsRef.current(paths), []);
+  const attachments = useAttachments(talks, draft, { target: filesTarget, onMentions });
 
   const activeSelection = selectionStillApplies(value, selected) ? selected : null;
+  // Commands that only work in the CLI's own terminal screen are not offered: run them there.
+  const runnable = useMemo(() => catalog?.entries.filter((entry) => entry.execClass !== "pty_only") ?? [], [catalog]);
   const invocation = useMemo(
-    () => (commandSeatId && catalog ? matchCommandInvocation(value, catalog.entries, activeSelection) : null),
-    [commandSeatId, catalog, value, activeSelection],
+    () => (commandSeatId && catalog ? matchCommandInvocation(value, runnable, activeSelection) : null),
+    [commandSeatId, catalog, runnable, value, activeSelection],
   );
   const token = useMemo(() => detectToken(value, caret), [value, caret]);
+  const { items: files, truncated } = useProjectFiles(projectId, originSeatId, token.kind === "mention" && !dismissed ? token.query : null);
 
   // Typed argument completion for a resolved command whose arguments hold the caret.
   const span = invocation?.kind === "match" ? argumentSpan(value) : null;
@@ -138,23 +180,22 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
     if (dismissed) return null;
     if (ambiguous) return { kind: "command", items: ambiguous, catalog };
     if (token.kind === "command" && commandSeatId) {
-      return { kind: "command", items: catalog ? filterCommands(catalog.entries, token.query) : [], catalog };
+      return { kind: "command", items: catalog ? filterCommands(runnable, token.query) : [], catalog };
     }
     if (token.kind === "mention") {
       const items = filterMentions(directory, token.query);
-      return items.length > 0 ? { kind: "mention", items } : null;
+      return items.length + files.length > 0 || truncated ? { kind: "mention", items, files, truncated } : null;
     }
     if (completions.length > 0) return { kind: "completion", items: completions };
     return null;
-  }, [dismissed, ambiguous, token, commandSeatId, catalog, directory, completions]);
-  const itemCount = suggestions?.items.length ?? 0;
+  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, directory, files, truncated, completions]);
+  const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
   const directTarget = useMemo(() => leadingMention(value, directory), [value, directory]);
 
   // Live campus spotlight: hovered / highlighted pick first, then the leading @Target.
   const highlighted = suggestions?.kind === "mention" ? suggestions.items[safeIndex] : undefined;
   const spotlightSeatId = hoverSeatId ?? highlighted?.seat.seatId ?? directTarget?.seat.seatId ?? null;
-  const originSeatId = originSeatForTarget(snapshot, target);
   useEffect(() => {
     const origin = originSeatId && originSeatId !== spotlightSeatId ? { kind: "seat" as const, seatId: originSeatId } : null;
     setMentionTarget(spotlightSeatId, origin);
@@ -195,6 +236,35 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
     [token, value, applyValue],
   );
 
+  // The draft as last rendered, for mentions that arrive after a file dialog or a drop.
+  const latest = useRef({ value, caret });
+  useEffect(() => {
+    latest.current = { value, caret };
+  }, [value, caret]);
+
+  /** Writes `@path` mentions over `from..to` (the caret by default) and keeps them for sending. */
+  const insertMentions = useCallback(
+    (paths: readonly string[], from?: number, to?: number): void => {
+      if (paths.length === 0) return;
+      const { value: text, caret: at } = latest.current;
+      const next = withMentions(text, from ?? at, to ?? from ?? at, paths);
+      // Written at once: the panel may have closed while the file dialog was open.
+      writeDraft(draft, { text: next.value, mentions: [...readDraft(draft).mentions, ...paths] });
+      applyValue(next.value, next.caret);
+    },
+    [applyValue, draft],
+  );
+  useEffect(() => {
+    mentionsRef.current = (paths) => insertMentions(paths);
+  }, [insertMentions]);
+
+  const acceptFile = useCallback(
+    (file: ProjectFile): void => {
+      if (token.kind === "mention") insertMentions([file.path], token.start, token.end);
+    },
+    [token, insertMentions],
+  );
+
   const acceptCompletion = useCallback(
     (candidate: CompletionCandidate): void => {
       const current = argumentSpan(value);
@@ -218,14 +288,17 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
     [ime.composingRef, applyValue],
   );
 
+  const ready = attachments.files.every(({ state, kind }) => state === "ready" && handover(options, kind) !== "none");
+  const empty = value.trim() === "" && attachments.files.length === 0;
+  const canSend = ready && !empty;
   const send = useCallback(
     async (asPlainText: boolean): Promise<void> => {
-      const draft = value;
-      const text = draft.trim();
-      if (!text || busyRef.current) return;
+      const written = value;
+      const text = written.trim();
+      if (!canSend || busyRef.current) return;
       const match = asPlainText ? null : invocation;
       if (match?.kind === "ambiguous") {
-        // Same spelling, several commands: the user must pick — never guess.
+        // Same spelling, several commands: the user must pick, never guess.
         setAmbiguous(match.entries);
         setDismissed(false);
         setActiveIndex(0);
@@ -241,29 +314,38 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
         const response = await invokeSlashCommand(commandSeatId, match.entry, match.args, match.catalogRevision ?? undefined);
         ok = response !== null && response.kind !== "rejected";
       } else {
-        ok = await submitPrompt(target, text);
+        const files = attachments.take();
+        const sentFiles = files.flatMap(({ attachment }) => (attachment === null ? [] : [attachment]));
+        const mentions = keptMentions(text, picked).map((path) => ({ path }));
+        ok = await submitPrompt(target, text, {
+          ...(sentFiles.length === 0 ? {} : { attachmentIds: sentFiles.map(({ attachmentId }) => attachmentId) }),
+          ...(mentions.length === 0 ? {} : { mentions }),
+        }, sentFiles);
+        if (!ok) attachments.restore(files);
+        else for (const { previewUrl } of files) if (previewUrl !== null) URL.revokeObjectURL(previewUrl);
       }
       busyRef.current = false;
       setBusy(false);
       if (ok) {
+        writeDraft(draft, { mentions: [] });
         onSubmitted?.();
         return;
       }
       // Preserve the exact draft (and the explicit pick) unless the user already typed something new.
-      setValue((current) => (current === "" ? draft : current));
+      if (readDraft(draft).text === "") writeDraft(draft, { text: written });
+      setValue((current) => (current === "" ? written : current));
       setSelected((current) => current ?? selection);
     },
-    [value, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted],
+    [value, canSend, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (ime.isComposing(event)) return;
-    const items = suggestions?.items ?? [];
-    if (suggestions && items.length > 0) {
+    if (suggestions && itemCount > 0) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const step = event.key === "ArrowDown" ? 1 : -1;
-        setActiveIndex((safeIndex + step + items.length) % items.length);
+        setActiveIndex((safeIndex + step + itemCount) % itemCount);
         return;
       }
       const isSendKey = shouldSendOnKeyDown(event, enterToSend);
@@ -273,7 +355,9 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
           if (isAccept) {
             event.preventDefault();
             const pick = suggestions.items[safeIndex];
+            const file = suggestions.files[safeIndex - suggestions.items.length];
             if (pick) acceptMention(pick);
+            else if (file) acceptFile(file);
             return;
           }
         } else if (suggestions.kind === "completion") {
@@ -330,9 +414,15 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
     activeIndex: safeIndex,
     setActiveIndex,
     directTarget,
+    attachments,
+    running,
+    promptOptions: options,
+    empty,
+    canSend,
     wouldInvokeCommand: invocation !== null,
     acceptCommand,
     acceptMention,
+    acceptFile,
     acceptCompletion,
     previewMention: setHoverSeatId,
     prefill,
@@ -350,6 +440,12 @@ export function useComposer({ target, commandSeatId, onSubmitted, onEscape }: Co
         if (!selectionStillApplies(event.target.value, selected)) setSelected(null);
       },
       onKeyDown,
+      onPaste: (event) => {
+        const files = [...event.clipboardData.files];
+        if (!attachments.supported || files.length === 0) return;
+        event.preventDefault();
+        attachments.add(files);
+      },
       onSelect: (event) => setCaret(event.currentTarget.selectionStart),
       onFocus: () => setFocused(true),
       onBlur: () => {

@@ -17,7 +17,7 @@ export type CollaborationMode =
   | "hybrid_isolated";
 
 /** Per-seat approval mode (§3.3). */
-export type ApprovalMode = "manual" | "auto_workspace" | "full_control";
+export type ApprovalMode = "manual" | "auto_workspace" | "smart" | "full_control";
 
 /** Per-seat world autonomy mode (§6.3). */
 export type AutonomyMode = "living" | "work_focused" | "silent";
@@ -25,7 +25,7 @@ export type AutonomyMode = "living" | "work_focused" | "silent";
 /** Seat hierarchy within a Project Pod (§7.2). */
 export type SeatRole = "lead" | "worker";
 
-/** Durable seat lifecycle independent of PixiJS visual animation state (P1-10). */
+/** Durable seat lifecycle independent of visual animation state (P1-10). */
 export type SeatLifecycleState = "active" | "retired";
 
 /** Workspace trust profile (§3.6). */
@@ -107,26 +107,44 @@ export interface TownObject {
   metadata: Record<string, unknown>;
 }
 
+export type ProjectPodDraft = Pick<ProjectPod, "name" | "repoPath" | "accentColor" | "shapeGlyph"> &
+  Partial<Pick<ProjectPod, "collaborationMode">>;
+
+export interface CreateProjectPodRequest {
+  clientRequestId: string;
+  expectedDaemonEpoch: number;
+  draft: ProjectPodDraft & { repoPath: string };
+}
+
+export interface ProjectSettings {
+  state: "none" | "accepted" | "changed";
+  files: string[];
+  currentHash: string | null;
+}
+
+/** Maximum active seats in a project, across all model families. */
+export const MAX_ACTIVE_AGENTS_PER_PROJECT = 64;
+
 export interface ProjectPod {
+  projectSettings?: ProjectSettings;
   id: ProjectId;
   name: string;
   repoPath: string | null;
   repoTrustHash: string | null;
+  trusted: boolean;
+  defaultApprovalMode: ApprovalMode | null;
   accentColor: string;
   shapeGlyph: string;
   collaborationMode: CollaborationMode;
-  allowMultipleSeatsPerFamily: boolean;
+  /** @deprecated Compatibility field. Always true on current daemons. */
+  allowMultipleSeatsPerFamily?: boolean;
+  agentWakes?: boolean;
+  agentTurnsPerMinute?: number | null;
   coordinatorSeatId: SeatId | null;
   whiteboardObjectId: ObjectId | null;
   policyRevision: PolicyRevision;
   orphanedAt: IsoTimestamp | null;
   createdAt: IsoTimestamp;
-  /** Optional per-pod hourly turn budget cap. */
-  maxTurnsPerHour?: number | null;
-  /** Optional per-pod hourly token budget cap. */
-  maxTokensPerHour?: number | null;
-  /** Optional per-pod daily USD spend cap. */
-  maxSpendUsdPerDay?: number | null;
 }
 
 /** Grid footprint of a Project Carpet (`rug_pod`) on the continuous Guildhouse floor. */
@@ -152,7 +170,7 @@ export interface ProjectWorkspaceSummary {
   turnsThisHour: number;
 }
 
-/** Partial metadata & budget update payload for Desktop `update_project` IPC. */
+/** Partial metadata update payload for Desktop `update_project` IPC. */
 export interface UpdateProjectRequest {
   projectId: ProjectId;
   name?: string;
@@ -160,10 +178,10 @@ export interface UpdateProjectRequest {
   accentColor?: string;
   shapeGlyph?: string;
   collaborationMode?: CollaborationMode;
+  /** @deprecated Compatibility field. Accepted and ignored by current daemons. */
   allowMultipleSeatsPerFamily?: boolean;
-  maxTurnsPerHour?: number | null;
-  maxTokensPerHour?: number | null;
-  maxSpendUsdPerDay?: number | null;
+  agentWakes?: boolean;
+  agentTurnsPerMinute?: number | null;
   /** Optional daemon boot epoch fence; rejects stale cross-epoch writes with `CONFLICT` (HTTP 409). */
   expectedDaemonEpoch?: DaemonEpoch;
 }
@@ -193,7 +211,13 @@ export interface AgentPreset {
   systemPromptOverride: string | null;
 }
 
+export interface SmartApproval {
+  available: boolean;
+  reason: "cli_version" | "model" | "account" | "not_offered" | null;
+}
+
 export interface SeatInstance {
+  smartApproval?: SmartApproval;
   seatId: SeatId;
   projectId: ProjectId;
   presetId: PresetId;
@@ -201,6 +225,8 @@ export interface SeatInstance {
   harness: HarnessKind;
   canonicalModelFamily: string;
   modelSlug: string;
+  effort?: string | null;
+  userAsleep?: boolean;
   seatRole: SeatRole;
   lifecycleState?: SeatLifecycleState;
   roleMonogram: string | null;
@@ -208,6 +234,7 @@ export interface SeatInstance {
   approvalMode: ApprovalMode;
   autonomyMode: AutonomyMode;
   trustProfile: TrustProfile;
+  /** Stored for compatibility. Each turn launches its own CLI, so this has no effect. */
   keepWarm: boolean;
   userPaused: boolean;
 }

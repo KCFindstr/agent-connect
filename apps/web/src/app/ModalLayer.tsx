@@ -6,6 +6,7 @@
 import type { ReactElement } from "react";
 import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 
+import { loadProjectActionsModal } from "../features/actions";
 import { ProjectSetupModal, ProjectStorageDrawer } from "../features/build-mode";
 import { goToPocketTab } from "../features/companion";
 import { SeatMoveConfirmModal } from "../features/drag-guard";
@@ -13,16 +14,23 @@ import type { CanvasActions } from "../features/palette";
 import { AccessibleRosterDrawer, CommandPaletteModal } from "../features/palette";
 import type { ProjectShowcaseNavigator } from "../features/project-showcase";
 import { loadProjectShowcaseModal } from "../features/project-showcase";
-import { useUiStore } from "../stores";
+import { loadSearchModal, useSearchHotkey } from "../features/search";
+import { TrustReviewModal } from "../features/trust";
+import { probeHarnesses, useGuildStore, useUiStore } from "../stores";
+import { offerFirstRunSetup, useSetupWizard } from "../stores/setupWizardStore";
 
 const loadWhiteboard = () => import("../features/whiteboard/WhiteboardModal");
 const loadStats = () => import("../features/stats/StatsModal");
 const loadSettings = () => import("../features/settings/SettingsModal");
+const loadSetup = () => import("../features/setup/SetupWizardModal");
 
 const WhiteboardModal = lazy(loadWhiteboard);
 const StatsModal = lazy(loadStats);
 const SettingsModal = lazy(loadSettings);
+const SetupWizardModal = lazy(loadSetup);
 const ProjectShowcaseModal = lazy(loadProjectShowcaseModal);
+const ProjectActionsModal = lazy(loadProjectActionsModal);
+const SearchModal = lazy(loadSearchModal);
 
 const PREFETCH_DELAY_MS = 2500;
 
@@ -70,6 +78,18 @@ function useShowcaseNavigator(canvas: CanvasActions, campus: boolean): ProjectSh
   }, [canvas, campus]);
 }
 
+/** Looks at the CLIs once per session and offers setup on a first run. */
+function useStartupChecks(): void {
+  const hydration = useGuildStore((state) => state.hydration);
+  const sessionGen = useGuildStore((state) => state.sessionGen);
+  const desktop = useGuildStore((state) => state.transportMode === "tauri");
+  useEffect(() => {
+    if (hydration !== "ready" || !desktop) return;
+    void offerFirstRunSetup();
+    void probeHarnesses(false);
+  }, [hydration, sessionGen, desktop]);
+}
+
 export interface ModalLayerProps {
   canvas: CanvasActions;
   /** Desktop / tablet only: Build Mode, roster, and the drag guard need the campus canvas. */
@@ -85,8 +105,13 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
   const mountStats = useOnceOpened(statsOpen);
   const mountSettings = useOnceOpened(settingsOpen);
   const mountShowcase = useOnceOpened(showcaseOpen);
+  const mountSearch = useOnceOpened(useUiStore((state) => state.searchOpen));
+  const mountActions = useOnceOpened(useUiStore((state) => state.actionsPodId !== null));
+  const mountSetup = useOnceOpened(useSetupWizard((state) => state.open));
   const showcaseNavigator = useShowcaseNavigator(canvas, campus);
   usePrefetchModals();
+  useSearchHotkey();
+  useStartupChecks();
 
   return (
     <>
@@ -94,6 +119,9 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
         {mountWhiteboard ? <WhiteboardModal /> : null}
         {mountStats ? <StatsModal /> : null}
         {mountSettings ? <SettingsModal /> : null}
+        {mountSetup ? <SetupWizardModal /> : null}
+        {mountSearch ? <SearchModal navigator={showcaseNavigator} /> : null}
+        {mountActions ? <ProjectActionsModal /> : null}
         {mountShowcase ? <ProjectShowcaseModal navigator={showcaseNavigator} /> : null}
       </Suspense>
       <CommandPaletteModal canvas={canvas} />
@@ -105,6 +133,7 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
           <SeatMoveConfirmModal />
         </>
       ) : null}
+      <TrustReviewModal />
     </>
   );
 }

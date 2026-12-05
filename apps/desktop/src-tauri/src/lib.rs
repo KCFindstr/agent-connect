@@ -1,8 +1,15 @@
+mod folder_picker;
 mod ipc_commands;
+mod path_completion;
 mod preview;
+#[cfg(windows)]
+mod prompt_drop;
 mod tray;
+mod window_settings;
 
 use acr_daemon::{DaemonConfig, DaemonHandle};
+#[cfg(windows)]
+use tauri::Manager;
 use tauri::{Emitter, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -23,9 +30,18 @@ pub fn run() {
 
     let daemon_for_events = daemon.clone();
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(window_settings::NotificationRate::default())
         .manage(daemon)
         .setup(move |app| {
             tray::setup_tray(app.handle())?;
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                let inbox = prompt_drop::DropInbox::default();
+                app.manage(inbox.clone());
+                prompt_drop::install(&window, inbox)?;
+            }
 
             // Stream live daemon events to the privileged `main` window as `acr://event`.
             let app_handle = app.handle().clone();
@@ -56,8 +72,65 @@ pub fn run() {
             ipc_commands::submit_prompt,
             ipc_commands::decide_approval,
             ipc_commands::set_seat_approval_mode,
+            ipc_commands::set_project_approval_mode,
             ipc_commands::set_pod_collaboration_mode,
             ipc_commands::update_project,
+            ipc_commands::create_project_pod,
+            ipc_commands::abandon_project_pod,
+            ipc_commands::complete_local_path,
+            ipc_commands::get_chat_history,
+            ipc_commands::pick_prompt_files,
+            ipc_commands::take_dropped_prompt_files,
+            ipc_commands::add_prompt_attachment,
+            ipc_commands::remove_prompt_attachment,
+            ipc_commands::read_prompt_attachment,
+            ipc_commands::open_prompt_attachment,
+            ipc_commands::search_history,
+            ipc_commands::chat_history_around,
+            ipc_commands::set_seat_autonomy_mode,
+            ipc_commands::list_queued_prompts,
+            ipc_commands::update_queued_prompt,
+            ipc_commands::cancel_queued_prompt,
+            ipc_commands::steer_queued_prompt,
+            ipc_commands::list_rewind_points,
+            ipc_commands::rewind_seat,
+            ipc_commands::list_turn_changes,
+            ipc_commands::get_turn_file_diff,
+            ipc_commands::get_working_tree_changes,
+            ipc_commands::get_working_tree_file_diff,
+            ipc_commands::search_project_files,
+            ipc_commands::set_seat_awake,
+            ipc_commands::create_seat,
+            ipc_commands::update_seat,
+            ipc_commands::retire_seat,
+            ipc_commands::list_project_actions,
+            ipc_commands::save_project_action,
+            ipc_commands::delete_project_action,
+            ipc_commands::reorder_project_actions,
+            ipc_commands::run_project_action,
+            ipc_commands::stop_project_action_run,
+            ipc_commands::list_project_action_runs,
+            ipc_commands::list_retired_seats,
+            ipc_commands::restore_seat,
+            ipc_commands::relocate_seat,
+            ipc_commands::list_seat_presets,
+            ipc_commands::create_seat_preset,
+            ipc_commands::update_seat_preset,
+            ipc_commands::delete_seat_preset,
+            ipc_commands::inspect_project_trust,
+            ipc_commands::set_project_trust,
+            ipc_commands::accept_project_settings_change,
+            ipc_commands::probe_harnesses,
+            ipc_commands::get_setup_state,
+            ipc_commands::set_setup_state,
+            ipc_commands::get_harness_sign_in_command,
+            ipc_commands::inspect_repository,
+            ipc_commands::list_project_worktrees,
+            ipc_commands::remove_worktree,
+            ipc_commands::set_seat_persona,
+            folder_picker::pick_directory,
+            ipc_commands::list_devices,
+            ipc_commands::revoke_device,
             ipc_commands::get_whiteboard_snapshot,
             ipc_commands::post_whiteboard_message,
             ipc_commands::create_whiteboard_task,
@@ -66,12 +139,28 @@ pub fn run() {
             ipc_commands::get_four_ledgers,
             ipc_commands::apply_build_edit,
             ipc_commands::undo_build_edit,
+            window_settings::show_desktop_notification,
+            window_settings::set_interface_scale,
             ipc_commands::get_settings,
             ipc_commands::update_settings,
             ipc_commands::set_companion_passphrase,
             ipc_commands::create_pairing_challenge,
             ipc_commands::interrupt_turn,
             ipc_commands::list_activity,
+            ipc_commands::query_usage,
+            ipc_commands::list_turns,
+            ipc_commands::turn_stats,
+            ipc_commands::list_approval_history,
+            ipc_commands::list_activity_page,
+            ipc_commands::list_quota_history,
+            ipc_commands::read_provider_usage,
+            ipc_commands::get_approval_full_payload,
+            ipc_commands::get_diagnostics,
+            ipc_commands::get_seat_briefing,
+            ipc_commands::read_turn_transcript,
+            ipc_commands::list_causal_chains,
+            ipc_commands::stop_causal_chain,
+            ipc_commands::stop_all_causal_chains,
             preview::open_preview_webview,
             preview::close_preview_webview,
         ])

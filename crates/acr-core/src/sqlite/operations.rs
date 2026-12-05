@@ -7,16 +7,79 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
+use super::project_actions::ActionAdmission;
+use super::prompt_attachments::{link_prompt_files, validate_prompt_files};
+use crate::attachments::{attachment_support, AttachmentSupport};
 use crate::commands::PromptInputEnvelope;
+use crate::domain::HarnessKind;
 use crate::domain::{ChildAddressHandle, DispatchTarget};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, OperationId, SeatId};
-use crate::policy::{OperationAdmissionAck, OperationAdmissionRequest, Principal};
+use crate::policy::{OperationAdmissionAck, OperationAdmissionRequest, Principal, PromptDelivery};
 use crate::redaction::redact_json_map;
 use crate::runtime::{OperationKind, OperationRecord, OperationState, ThreadScope};
 use crate::store::{AgentEventInput, CommittedAgentEvent};
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
+
+// Shared by the claim cleanup and the read-only readiness check.
+macro_rules! deliverable_agent_wake {
+    () => {
+        "EXISTS (SELECT 1 FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
+                  JOIN seat_instances s ON s.seat_id = i.target_seat_id AND s.project_id = c.project_id
+                  JOIN projects p ON p.id = s.project_id
+                  WHERE i.root_id = operations.root_causal_id AND i.target_seat_id = operations.seat_id
+                    AND i.state = 'pending' AND i.wait_reason != 'next_turn' AND c.stopped_at_ms IS NULL
+                    AND s.lifecycle_state = 'active' AND s.autonomy_mode != 'silent'
+                    AND p.orphaned_at IS NULL AND (NULLIF(p.repo_path, '') IS NULL OR NULLIF(p.repo_trust_hash, '') IS NOT NULL))"
+    };
+}
+
+// Model the claim's preliminary cleanup for the read-only caller. The claim still performs
+// the cleanup in its write transaction before selecting the next operation.
+macro_rules! ready_queued_operations {
+    ($select:literal $(,)?) => {
+        concat!(
+            "WITH queued_after_cleanup AS NOT MATERIALIZED (
+                SELECT operations.rowid AS queue_rowid, operations.*
+                FROM operations
+                WHERE state = 'queued'
+                  AND (queue_claimed_epoch IS NULL OR queue_claimed_epoch >= ?2)
+                  AND (kind != 'agent_wake' OR ",
+            deliverable_agent_wake!(),
+            ")
+             ), ready_queued_operations AS (
+                SELECT o.op_id, o.queue_priority, o.kind, o.created_at_ms, o.queue_rowid
+                FROM queued_after_cleanup o
+                JOIN seat_instances s ON s.seat_id = o.seat_id
+                WHERE o.queue_claimed_epoch IS NULL
+                  AND (o.kind != 'user_prompt' OR o.seat_id NOT IN (SELECT value FROM json_each(?1)))
+                  AND NOT EXISTS (SELECT 1 FROM queued_after_cleanup steer
+                                  WHERE steer.seat_id = o.seat_id AND steer.queue_claimed_epoch IS NOT NULL)
+                  AND (o.kind != 'agent_wake' OR EXISTS (SELECT 1 FROM projects p WHERE p.id = s.project_id AND p.agent_wakes = 1))
+                  AND s.lifecycle_state = 'active'
+                  AND s.user_paused = 0
+                  AND s.user_asleep = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM workspace_waits waiting
+                      JOIN worktree_bindings held
+                        ON held.worktree_path = waiting.workspace_path
+                       AND held.seat_id != waiting.seat_id
+                      WHERE waiting.seat_id = o.seat_id
+                        AND (held.lease_holder_connection_id IS NOT NULL
+                             OR held.process_tree_verified_dead = 0)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM operations active
+                      WHERE active.seat_id = o.seat_id
+                        AND (active.state IN ('dispatching', 'accepted', 'cancelling')
+                             OR (active.state = 'indeterminate' AND active.process_ended = 0))
+                  )
+             ) ",
+            $select,
+        )
+    };
+}
 
 /// Persisted typed dispatch intent stored inside `operations.input_ref` so the supervised
 /// dispatch worker preserves `child_handle`, `attributed_context`, `expected_turn_id`, and
@@ -31,6 +94,8 @@ pub struct PersistedDispatchIntent {
     pub relay_child_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<crate::policy::FileMention>,
 }
 
 impl PersistedDispatchIntent {
@@ -67,12 +132,50 @@ impl SqliteStore {
         principal: &Principal,
         request: &OperationAdmissionRequest,
     ) -> CoreResult<AdmittedDispatch> {
+        self.admit_operation_with_attachment_support(principal, request, |harness, _, _| {
+            attachment_support(harness, None)
+        })
+        .await
+    }
+
+    pub async fn admit_operation_with_attachment_support(
+        &self,
+        principal: &Principal,
+        request: &OperationAdmissionRequest,
+        support: impl FnOnce(HarnessKind, &str, &str) -> AttachmentSupport,
+    ) -> CoreResult<AdmittedDispatch> {
+        self.admit_operation_inner(principal, request, support, None)
+            .await
+    }
+
+    pub async fn admit_action_step(
+        &self,
+        principal: &Principal,
+        request: &OperationAdmissionRequest,
+        action: ActionAdmission<'_>,
+    ) -> CoreResult<AdmittedDispatch> {
+        self.admit_operation_inner(
+            principal,
+            request,
+            |harness, _, _| attachment_support(harness, None),
+            Some(action),
+        )
+        .await
+    }
+
+    async fn admit_operation_inner(
+        &self,
+        principal: &Principal,
+        request: &OperationAdmissionRequest,
+        support: impl FnOnce(HarnessKind, &str, &str) -> AttachmentSupport,
+        action: Option<ActionAdmission<'_>>,
+    ) -> CoreResult<AdmittedDispatch> {
         let principal_id = principal.canonical_id();
         let request_digest = compute_request_digest(request)?;
 
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
@@ -95,7 +198,7 @@ impl SqliteStore {
 
         // 1. Per-principal idempotency check.
         if let Some(row) = sqlx::query(
-            "SELECT op_id, seat_id, root_causal_id, request_digest, target_thread_key, kind
+            "SELECT op_id, seat_id, root_causal_id, request_digest, target_thread_key, kind, admission_queue_position, admission_attachments
              FROM operations WHERE principal_id = ? AND client_request_id = ?",
         )
         .bind(&principal_id)
@@ -104,6 +207,12 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?
         {
+            let existing_seat: String = row.get("seat_id");
+            let existing_project: String = sqlx::query_scalar("SELECT project_id FROM seat_instances WHERE seat_id = ?")
+                .bind(&existing_seat).fetch_one(&mut *tx).await.map_err(|e| CoreError::Storage(e.to_string()))?;
+            super::devices::verify_remote_grant_and_scope_tx(
+                &mut tx, principal, "companion:write", Some(&existing_project), Some(&existing_seat),
+            ).await?;
             let existing_digest: String = row.get("request_digest");
             if existing_digest != request_digest {
                 return Err(CoreError::rejected(
@@ -111,6 +220,7 @@ impl SqliteStore {
                     "clientRequestId reused with a different request payload",
                 ));
             }
+            let queue_position = row.get::<Option<u32>, _>("admission_queue_position");
             let kind_raw: String = row.get("kind");
             let thread_key: String = row.get("target_thread_key");
             return Ok(AdmittedDispatch {
@@ -120,6 +230,9 @@ impl SqliteStore {
                     operation_id: row.get("op_id"),
                     client_request_id: request.client_request_id.clone(),
                     root_causal_id: row.get("root_causal_id"),
+                    delivery: if queue_position.is_some() { PromptDelivery::Queued } else { PromptDelivery::Started },
+                    queue_position,
+                    attachments: serde_json::from_str(row.get("admission_attachments"))?,
                 },
                 seat_id: row.get("seat_id"),
                 target_thread: parse_thread_key(&thread_key),
@@ -134,12 +247,18 @@ impl SqliteStore {
 
         // 2b. Verify live remote device grant + action & resolved (project, seat) resource scope
         //     INSIDE the same write transaction (P0-07).
-        let target_project_id: String =
-            sqlx::query_scalar("SELECT project_id FROM seat_instances WHERE seat_id = ?")
-                .bind(&seat_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let (target_project_id, requested_model, effort, harness): (
+            String,
+            String,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT project_id, model_slug, effort, harness FROM seat_instances WHERE seat_id = ?",
+        )
+        .bind(&seat_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
         super::devices::verify_remote_grant_and_scope_tx(
             &mut tx,
             principal,
@@ -149,15 +268,126 @@ impl SqliteStore {
         )
         .await?;
 
-        // 2c. Enforce persisted Project Pod budget caps atomically inside the writer tx (#4).
-        if let Some(budget_reason) =
-            super::causal::check_project_budget_tx(&mut tx, &target_project_id).await?
-        {
+        if action.as_ref().is_some_and(|action| {
+            action.step.seat_id != seat_id || action.project_id != target_project_id
+        }) {
             return Err(CoreError::rejected(
-                RejectionCode::BudgetExhausted,
-                budget_reason,
+                RejectionCode::Conflict,
+                "Quest target changed after the run started",
             ));
         }
+
+        if !request.attachment_ids.is_empty()
+            && !matches!(request.input, PromptInputEnvelope::LiteralPrompt { .. })
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Attachments require a literal prompt",
+            ));
+        }
+        let files =
+            validate_prompt_files(&mut tx, principal, &request.attachment_ids, None).await?;
+        let harness: HarnessKind = parse_enum(&harness)?;
+        let support = support(harness, &requested_model, &seat_id);
+        if files
+            .iter()
+            .any(|file| support.get(&file.kind) == Some(&crate::runtime::AttachmentMode::None))
+        {
+            return Err(crate::attachments::unreadable());
+        }
+
+        // 2c. A seat that waits for a shared folder takes a bounded number of prompts.
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations o
+             JOIN seat_instances s ON s.seat_id = o.seat_id
+             JOIN projects p ON p.id = s.project_id
+             WHERE o.seat_id = ? AND o.state = 'queued'
+               AND (EXISTS (SELECT 1 FROM workspace_waits w WHERE w.seat_id = s.seat_id)
+                    OR EXISTS (
+                        SELECT 1 FROM worktree_bindings held
+                        JOIN seat_instances owner ON owner.seat_id = held.seat_id
+                        WHERE held.seat_id != s.seat_id
+                          AND (held.lease_holder_connection_id IS NOT NULL
+                               OR held.process_tree_verified_dead = 0)
+                          AND held.worktree_path = COALESCE(
+                              (SELECT own.worktree_path FROM managed_worktrees own
+                               JOIN worktree_bindings binding ON binding.worktree_path = own.worktree_path
+                               WHERE binding.seat_id = s.seat_id AND own.seat_id = s.seat_id
+                                 AND own.removed_at IS NULL AND own.repo_path = p.repo_path),
+                              p.repo_path,
+                              CASE WHEN p.repo_path IS NULL AND owner.project_id = s.project_id
+                                        AND held.branch_ref = 'HEAD' THEN held.worktree_path END
+                          )
+                    ))",
+        )
+        .bind(&seat_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if waiting >= super::workspaces::MAX_WAITING_PROMPTS {
+            return Err(CoreError::rejected(
+                RejectionCode::QueueFull,
+                "this seat already has the most prompts it can queue while it waits for its folder",
+            ));
+        }
+
+        let queue_position = if kind == OperationKind::UserPrompt {
+            if request.expected_turn_id.is_some() {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "Use steerQueuedPrompt to steer a user prompt",
+                ));
+            }
+            let (count, active, asleep, stopped): (u32, bool, bool, bool) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM operations WHERE seat_id = s.seat_id AND kind = 'user_prompt' AND state = 'queued' AND queue_claimed_epoch IS NULL),
+                        EXISTS (SELECT 1 FROM operations WHERE seat_id = s.seat_id AND state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate') AND process_ended = 0),
+                        s.user_asleep, s.user_paused FROM seat_instances s WHERE s.seat_id = ?",
+            ).bind(&seat_id).fetch_one(&mut *tx).await.map_err(|e| CoreError::Storage(e.to_string()))?;
+            if count >= 1024 || prompt_input_too_large(&request.input) {
+                return Err(CoreError::rejected(
+                    RejectionCode::QueueFull,
+                    "The prompt queue or input is too large",
+                ));
+            }
+            (active || waiting > 0 || asleep || (count > 0 && !stopped)).then_some(if stopped {
+                1
+            } else {
+                count.saturating_add(1)
+            })
+        } else {
+            None
+        };
+        let prompt_text = extract_payload_text(&request.input);
+        if kind == OperationKind::UserPrompt {
+            if prompt_text.trim().is_empty() && files.is_empty() {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "A prompt requires text or an attachment",
+                ));
+            }
+            super::prompt_queue::reject_claude_usage(&mut tx, &seat_id, &prompt_text).await?;
+        }
+        let resumed = if matches!(
+            kind,
+            OperationKind::UserPrompt | OperationKind::SlashCommand
+        ) {
+            sqlx::query(
+                "UPDATE seat_instances SET user_paused = 0 WHERE seat_id = ? AND user_paused = 1",
+            )
+            .bind(&seat_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .rows_affected()
+                > 0
+        } else {
+            false
+        };
+        let priority: i64 = if resumed {
+            super::prompt_queue::priority_front(&mut tx, &seat_id).await?
+        } else {
+            0
+        };
 
         // 3. Persist causal root + queued operation in ONE transaction.
         let now = Utc::now();
@@ -166,15 +396,76 @@ impl SqliteStore {
         let op_id = Uuid::new_v4().to_string();
         let root_causal_id = Uuid::new_v4().to_string();
 
-        sqlx::query(
-            "INSERT INTO causal_roots (root_id, max_wakes, wakes_used, created_at, created_at_ms) VALUES (?, 6, 0, ?, ?)",
+        if matches!(principal, Principal::SeatMcp { .. }) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "agents cannot create causal roots",
+            ));
+        }
+        super::inbox::insert_human_root(
+            &mut tx,
+            &root_causal_id,
+            &target_project_id,
+            principal,
+            &prompt_text,
+            now,
         )
-        .bind(&root_causal_id)
-        .bind(&now_rfc)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        .await?;
+        super::inbox::note_seat(&mut tx, &root_causal_id, &seat_id).await?;
+        if kind == OperationKind::ProjectTalk {
+            let mut targets = if let Some(action) = &action {
+                let mut approved = Vec::new();
+                for target in &action.step.project_talk_mentions {
+                    let active: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM seat_instances WHERE seat_id = ?
+                         AND project_id = ? AND lifecycle_state = 'active')",
+                    )
+                    .bind(target)
+                    .bind(&target_project_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(super::history::storage)?;
+                    if !active {
+                        return Err(CoreError::rejected(
+                            RejectionCode::Conflict,
+                            "A Project Talk recipient is no longer active",
+                        ));
+                    }
+                    super::devices::verify_remote_grant_and_scope_tx(
+                        &mut tx,
+                        principal,
+                        "companion:write",
+                        Some(&target_project_id),
+                        Some(target),
+                    )
+                    .await?;
+                    approved.push(target.clone());
+                }
+                approved
+            } else {
+                super::inbox::mention_targets(&mut tx, &target_project_id, &prompt_text).await?
+            };
+            targets.retain(|target| target != &seat_id);
+            let (_, seat_scopes) = principal.resource_scopes();
+            targets.retain(|target| {
+                seat_scopes
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(target))
+            });
+            super::inbox::NewInboxMessage {
+                project: &target_project_id,
+                sender: None,
+                name: "Guild Master",
+                text: &prompt_text,
+                post: &op_id,
+                root: &root_causal_id,
+                depth: 1,
+                kind: crate::inbox::InboxKind::Mention,
+                now,
+            }
+            .enqueue(&mut tx, &targets)
+            .await?;
+        }
 
         let thread_key = target_thread.storage_key();
         let kind_str = enum_str(&kind)?;
@@ -191,11 +482,12 @@ impl SqliteStore {
             child_handle,
             relay_child_id,
             expected_turn_id: request.expected_turn_id.clone(),
+            mentions: request.mentions.clone(),
         };
         let input_ref = serde_json::to_string(&intent)?;
         sqlx::query(
-            "INSERT INTO operations (op_id, seat_id, principal_id, client_request_id, request_digest, root_causal_id, target_thread_key, kind, state, daemon_epoch, input_ref, created_at, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
+            "INSERT INTO operations (op_id, seat_id, principal_id, client_request_id, request_digest, root_causal_id, target_thread_key, kind, state, daemon_epoch, input_ref, created_at, created_at_ms, project_id, requested_model, effort, queue_priority, admission_queue_position)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?)",
         )
         .bind(&op_id)
         .bind(&seat_id)
@@ -209,6 +501,11 @@ impl SqliteStore {
         .bind(&input_ref)
         .bind(&now_rfc)
         .bind(now_ms)
+        .bind(&target_project_id)
+        .bind(&requested_model)
+        .bind(&effort)
+        .bind(priority)
+        .bind(queue_position)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -224,6 +521,60 @@ impl SqliteStore {
                 CoreError::Storage(msg)
             }
         })?;
+
+        let attachments = link_prompt_files(&mut tx, &op_id, &files, harness, &support).await?;
+        if !attachments.is_empty() {
+            sqlx::query("UPDATE operations SET admission_attachments = ? WHERE op_id = ?")
+                .bind(serde_json::to_string(&attachments)?)
+                .bind(&op_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(super::history::storage)?;
+        }
+        if !matches!(principal, Principal::SeatMcp { .. }) {
+            use super::chat::{
+                bounded_chat_text, write_chat_entry, ChatContent, ChatEntry, ChatTurnStatus,
+                CHAT_TEXT_BYTES,
+            };
+            let (text, truncated) = bounded_chat_text(&intent.prompt_text(), CHAT_TEXT_BYTES);
+            if !text.is_empty() || !files.is_empty() {
+                let chat_thread = match &request.target {
+                    DispatchTarget::ProjectTalk { project_id } => format!("pod:{project_id}"),
+                    DispatchTarget::SubagentDirect { child_id, .. }
+                    | DispatchTarget::SubagentSteerViaLead { child_id, .. } => {
+                        format!("child:{seat_id}:{child_id}")
+                    }
+                    _ => seat_id.clone(),
+                };
+                write_chat_entry(
+                    &mut tx,
+                    &op_id,
+                    self.daemon_epoch,
+                    &ChatEntry {
+                        rewound_at: None,
+                        attachments: files,
+                        id: op_id.clone(),
+                        seq: 0,
+                        seat_id: seat_id.clone(),
+                        project_id: target_project_id,
+                        thread_key: chat_thread,
+                        turn_id: request
+                            .expected_turn_id
+                            .clone()
+                            .unwrap_or_else(|| op_id.clone()),
+                        created_at: now,
+                        updated_at: now,
+                        turn_status: ChatTurnStatus::Streaming,
+                        truncated,
+                        content: ChatContent::User {
+                            text,
+                            client_request_id: None,
+                        },
+                    },
+                )
+                .await?;
+            }
+        }
 
         // Persist initial durable admission event in the SAME writer transaction (B1).
         let ev_payload = serde_json::json!({
@@ -246,6 +597,11 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
+        if let Some(action) = action {
+            action
+                .record(&mut tx, principal, self.daemon_epoch, &op_id)
+                .await?;
+        }
         tx.commit()
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -257,6 +613,13 @@ impl SqliteStore {
                 operation_id: op_id,
                 client_request_id: request.client_request_id.clone(),
                 root_causal_id,
+                delivery: if queue_position.is_some() {
+                    PromptDelivery::Queued
+                } else {
+                    PromptDelivery::Started
+                },
+                queue_position,
+                attachments,
             },
             seat_id,
             target_thread,
@@ -271,26 +634,79 @@ impl SqliteStore {
     pub async fn claim_next_queued_operation(
         &self,
     ) -> CoreResult<Option<(OperationRecord, PersistedDispatchIntent)>> {
+        self.claim_next_ready_operation(&[]).await
+    }
+
+    /// Reports whether a turn is live or the dispatcher can start queued work.
+    pub async fn has_runnable_work(&self, quota_held_seats: &[SeatId]) -> CoreResult<bool> {
+        sqlx::query_scalar(ready_queued_operations!(
+            "SELECT EXISTS (SELECT 1 FROM operations
+                            WHERE state IN ('dispatching', 'accepted', 'cancelling'))
+                 OR EXISTS (SELECT 1 FROM ready_queued_operations)",
+        ))
+        .bind(serde_json::to_string(quota_held_seats)?)
+        .bind(self.daemon_epoch)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    pub async fn claim_next_ready_operation(
+        &self,
+        quota_held_seats: &[SeatId],
+    ) -> CoreResult<Option<(OperationRecord, PersistedDispatchIntent)>> {
         let mut tx = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        let candidate = sqlx::query(
-            "SELECT o.op_id
-             FROM operations o
-             JOIN seat_instances s ON s.seat_id = o.seat_id
-             WHERE o.state = 'queued'
-               AND s.lifecycle_state = 'active'
-               AND s.user_paused = 0
-               AND NOT EXISTS (
-                   SELECT 1 FROM operations active
-                   WHERE active.seat_id = o.seat_id
-                     AND active.state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate')
-               )
+        sqlx::query(
+            "UPDATE operations SET state = 'failed', error_code = 'indeterminate',
+                     terminal_at = ?, terminal_at_ms = ?
+                     WHERE state = 'queued' AND queue_claimed_epoch < ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(Utc::now().timestamp_millis())
+        .bind(self.daemon_epoch)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        // An unknown outcome blocks its seat until the process is proven to be gone. The next
+        // prompt then settles it as interrupted. It is never sent again.
+        let now = Utc::now();
+        sqlx::query(
+            "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
+             WHERE state = 'indeterminate' AND process_ended = 1
+               AND EXISTS (
+                   SELECT 1 FROM operations next
+                   WHERE next.seat_id = operations.seat_id AND next.state = 'queued'
+               )",
+        )
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        sqlx::query(concat!(
+            "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
+             WHERE state = 'queued' AND kind = 'agent_wake'
+               AND NOT ",
+            deliverable_agent_wake!(),
+        ))
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| CoreError::Storage(error.to_string()))?;
+
+        let candidate = sqlx::query_scalar::<_, String>(ready_queued_operations!(
+            "SELECT op_id FROM ready_queued_operations
              ORDER BY
-               CASE o.kind
+               queue_priority ASC,
+               CASE kind
                  WHEN 'user_prompt' THEN 0
                  WHEN 'slash_command' THEN 0
                  WHEN 'subagent_direct_turn' THEN 0
@@ -298,21 +714,23 @@ impl SqliteStore {
                  WHEN 'project_talk' THEN 1
                  ELSE 2
                END ASC,
-               o.created_at_ms ASC
+               created_at_ms ASC, queue_rowid ASC
              LIMIT 1",
-        )
+        ))
+        .bind(serde_json::to_string(quota_held_seats)?)
+        .bind(self.daemon_epoch)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        let Some(row) = candidate else {
+        let Some(op_id) = candidate else {
             return Ok(None);
         };
-        let op_id: String = row
-            .try_get("op_id")
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
         let updated = sqlx::query(
-            "UPDATE operations SET state = 'dispatching', daemon_epoch = ? WHERE op_id = ? AND state = 'queued'",
+            "UPDATE operations SET state = 'dispatching', daemon_epoch = ?,
+                 requested_model = (SELECT NULLIF(model_slug, '') FROM seat_instances WHERE seat_id = operations.seat_id),
+                 effort = (SELECT effort FROM seat_instances WHERE seat_id = operations.seat_id)
+             WHERE op_id = ? AND state = 'queued'",
         )
         .bind(self.daemon_epoch)
         .bind(&op_id)
@@ -347,6 +765,7 @@ impl SqliteStore {
                             child_handle: None,
                             relay_child_id: None,
                             expected_turn_id: None,
+                            mentions: Vec::new(),
                         }
                     })
                 })
@@ -361,6 +780,7 @@ impl SqliteStore {
                 child_handle: None,
                 relay_child_id: None,
                 expected_turn_id: None,
+                mentions: Vec::new(),
             },
         };
         let op_record = row_to_operation(op_row)?;
@@ -378,14 +798,24 @@ impl SqliteStore {
         &self,
         op_id: &OperationId,
     ) -> CoreResult<OperationRecord> {
+        self.settle_pre_send_failure_with_code(op_id, RejectionCode::ServiceUnavailable)
+            .await
+    }
+
+    pub async fn settle_pre_send_failure_with_code(
+        &self,
+        op_id: &OperationId,
+        code: RejectionCode,
+    ) -> CoreResult<OperationRecord> {
         let now = Utc::now();
         let res = sqlx::query(
             "UPDATE operations
-             SET state = 'failed', terminal_at = ?, terminal_at_ms = ?
+             SET state = 'failed', terminal_at = ?, terminal_at_ms = ?, error_code = ?
              WHERE op_id = ? AND state = 'dispatching' AND connection_id IS NULL",
         )
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
+        .bind(enum_str(&code)?)
         .bind(op_id)
         .execute(&self.pool)
         .await
@@ -590,7 +1020,8 @@ impl SqliteStore {
                  harness_session_id = COALESCE(?, harness_session_id),
                  harness_turn_id = COALESCE(?, harness_turn_id),
                  terminal_at = COALESCE(?, terminal_at),
-                 terminal_at_ms = COALESCE(?, terminal_at_ms)
+                 terminal_at_ms = COALESCE(?, terminal_at_ms),
+                 error_code = COALESCE(?, error_code)
              WHERE op_id = ? AND state = ?",
         )
         .bind(enum_str(&next_state)?)
@@ -600,6 +1031,11 @@ impl SqliteStore {
         .bind(harness_turn_id)
         .bind(&terminal_at)
         .bind(terminal_at_ms)
+        .bind(
+            (next_state == OperationState::Failed)
+                .then(|| enum_str(&RejectionCode::ServiceUnavailable))
+                .transpose()?,
+        )
         .bind(op_id)
         .bind(&current_raw)
         .execute(&mut *tx)
@@ -791,8 +1227,19 @@ fn extract_payload_text(input: &PromptInputEnvelope) -> String {
     match input {
         PromptInputEnvelope::LiteralPrompt { text, .. } => text.clone(),
         PromptInputEnvelope::RegistryCommand { request } => {
-            format!("{} {}", request.command_id, request.args)
+            match crate::command_registry::native_turn_spelling(&request.command_id) {
+                Some(command) if request.args.is_empty() => command,
+                Some(command) => format!("{command} {}", request.args),
+                None => format!("{} {}", request.command_id, request.args),
+            }
         }
+    }
+}
+
+fn prompt_input_too_large(input: &PromptInputEnvelope) -> bool {
+    match input {
+        PromptInputEnvelope::LiteralPrompt { text, .. } => text.len() > 65_536,
+        PromptInputEnvelope::RegistryCommand { request } => request.args.len() > 65_536,
     }
 }
 
@@ -808,7 +1255,8 @@ async fn resolve_dispatch_target(
     target: &DispatchTarget,
     input: &PromptInputEnvelope,
 ) -> CoreResult<(SeatId, ThreadScope, OperationKind)> {
-    let is_command = matches!(input, PromptInputEnvelope::RegistryCommand { .. });
+    let is_command = matches!(input, PromptInputEnvelope::RegistryCommand { request }
+        if crate::command_registry::native_turn_spelling(&request.command_id).is_none());
     match target {
         DispatchTarget::Seat { seat_id } => {
             ensure_active_seat(tx, seat_id).await?;

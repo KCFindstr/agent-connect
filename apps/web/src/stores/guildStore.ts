@@ -1,6 +1,6 @@
 /**
  * Guild domain store: transport, campus snapshot, chat threads, whiteboards, the four ledgers,
- * command catalogs, settings, Companion grants, campus effect queues, and every async action
+ * command catalogs, settings, Companion devices, campus effect queues, and every async action
  * routed through the unified `DaemonClient`.
  */
 import { create } from "zustand";
@@ -9,6 +9,7 @@ import { NO_TRANSPORT_CAPABILITIES } from "../services";
 
 import { createAdminActions } from "./guild/adminActions";
 import { createBuildActions } from "./guild/buildActions";
+import { BuildOverlay } from "./guild/buildOverlay";
 import { createChatActions } from "./guild/chatActions";
 import { createConnectionActions } from "./guild/connectionActions";
 import { createPodActions } from "./guild/podActions";
@@ -34,27 +35,29 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   requireStepUpForHighRisk: null,
   companionPodFields: {},
   companionDevices: [],
-  standingGrants: [],
   orphanedProjects: [],
   activityHints: {},
   mentionTarget: null,
   pendingPaperAirplanes: [],
   pendingCelebrations: [],
   approvalPayloads: {},
-  terminalLeases: {},
   buildHistory: [],
   redoStack: [],
+  buildSfx: null,
   savingProjectCounts: {},
   pendingFoundedPod: null,
 };
 
+/** Room edits shown before the daemon answers; the snapshot path and the build actions share it. */
+const buildOverlay = new BuildOverlay();
+
 export const useGuildStore = create<GuildStore>()((set, get) => ({
   ...INITIAL_GUILD_DATA,
-  ...createConnectionActions(set, get),
+  ...createConnectionActions(set, get, buildOverlay),
   ...createChatActions(set, get),
   ...createSeatActions(set, get),
   ...createPodActions(set, get),
-  ...createBuildActions(set, get),
+  ...createBuildActions(set, get, buildOverlay),
   ...createAdminActions(set, get),
 }));
 

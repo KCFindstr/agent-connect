@@ -1,9 +1,10 @@
 /**
  * Sandbox Project-Pod founding, project updates, and seat relocation (Two-Layer Drag Guard). Moving a
- * seat never drops its history: `summary_fork` carries the session over, `summon_new` leaves the
+ * seat never drops its history: `summary_fork` retires the source and creates a fresh seat, `summon_new` leaves the
  * original working and seats a fresh companion of the same preset in the target pod.
  */
-import type { ProjectPod, SeatInstance, SeatRuntimeSnapshot, UpdateProjectRequest } from "@acr/shared-types";
+import { MAX_ACTIVE_AGENTS_PER_PROJECT } from "@acr/shared-types";
+import type { ProjectPod, ProjectTrustInspection, SeatInstance, SeatRuntimeSnapshot, UpdateProjectRequest } from "@acr/shared-types";
 
 import { DaemonClientError } from "../errors";
 import { assertValidProjectName, assertValidProjectPatch } from "../projectPatch";
@@ -22,18 +23,19 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     name,
     repoPath: draft.repoPath?.trim() || null,
     repoTrustHash: null,
+    trusted: false,
+    defaultApprovalMode: null,
+    agentWakes: true,
+    agentTurnsPerMinute: 10,
     accentColor: draft.accentColor,
     shapeGlyph: draft.shapeGlyph,
-    collaborationMode: draft.collaborationMode,
-    allowMultipleSeatsPerFamily: false,
+    collaborationMode: draft.collaborationMode ?? world.settings.defaultCollaborationMode,
+    allowMultipleSeatsPerFamily: true,
     coordinatorSeatId: null,
     whiteboardObjectId: null,
     policyRevision: 1,
     orphanedAt: null,
     createdAt: nowIso(),
-    maxTurnsPerHour: null,
-    maxTokensPerHour: null,
-    maxSpendUsdPerDay: null,
   };
   world.snapshot = { ...world.snapshot, projects: [...world.snapshot.projects, pod] };
   world.whiteboards[pod.id] = {
@@ -59,10 +61,8 @@ const UPDATABLE_FIELDS = [
   "accentColor",
   "shapeGlyph",
   "collaborationMode",
-  "allowMultipleSeatsPerFamily",
-  "maxTurnsPerHour",
-  "maxTokensPerHour",
-  "maxSpendUsdPerDay",
+  "agentWakes",
+  "agentTurnsPerMinute",
 ] as const satisfies readonly (keyof ProjectPod)[];
 
 function invalid(message: string): DaemonClientError {
@@ -89,15 +89,9 @@ function validAccent(raw: string): string {
   return accent;
 }
 
-/** `undefined` keeps the current value; `null` clears it. */
-function patched<T>(patch: T | null | undefined, current: T | null | undefined): T | null {
-  return patch === undefined ? (current ?? null) : patch;
-}
-
 /**
  * Patch a pod: omitted keys stay unchanged, explicit `null` (or a blank repo path) clears nullable
- * fields, and `policyRevision` only advances when something actually changed. Names and caps go
- * through the shared wire-boundary validation (control characters, line separators, finite caps).
+ * fields, and `policyRevision` only advances when something actually changed. The shared name check rejects control characters and line separators.
  * A rename makes the name user-owned, so later locale switches never overwrite it.
  */
 export function updateDemoProject(world: DemoWorld, request: UpdateProjectRequest): ProjectPod {
@@ -114,20 +108,15 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
     repoPath,
     // Re-binding the repository invalidates its trust decision (fail-closed until trusted again).
     repoTrustHash: repoPath === existing.repoPath ? existing.repoTrustHash : null,
+    trusted: repoPath === existing.repoPath && existing.trusted,
+    defaultApprovalMode: repoPath === existing.repoPath ? existing.defaultApprovalMode : null,
+    projectSettings: repoPath === existing.repoPath ? existing.projectSettings : undefined,
     accentColor: request.accentColor === undefined ? existing.accentColor : validAccent(request.accentColor),
     shapeGlyph: request.shapeGlyph === undefined ? existing.shapeGlyph : validLabel(request.shapeGlyph, GLYPH_MAX_CHARS, `project shapeGlyph must be 1..=${GLYPH_MAX_CHARS} non-control characters`),
     collaborationMode: request.collaborationMode ?? existing.collaborationMode,
-    allowMultipleSeatsPerFamily: request.allowMultipleSeatsPerFamily ?? existing.allowMultipleSeatsPerFamily,
-    maxTurnsPerHour: patched(request.maxTurnsPerHour, existing.maxTurnsPerHour),
-    maxTokensPerHour: patched(request.maxTokensPerHour, existing.maxTokensPerHour),
-    maxSpendUsdPerDay: patched(request.maxSpendUsdPerDay, existing.maxSpendUsdPerDay),
+    agentWakes: request.agentWakes ?? existing.agentWakes,
+    agentTurnsPerMinute: request.agentTurnsPerMinute === undefined ? existing.agentTurnsPerMinute : request.agentTurnsPerMinute,
   };
-  if (existing.allowMultipleSeatsPerFamily && !next.allowMultipleSeatsPerFamily) {
-    const workers = world.snapshot.seats.some(
-      (seat) => seat.projectId === existing.id && seat.seatRole === "worker" && seat.lifecycleState !== "retired",
-    );
-    if (workers) throw new DaemonClientError("CONFLICT", "Retire or move this pod's same-family workers before turning multiple seats off");
-  }
   if (!UPDATABLE_FIELDS.some((key) => !Object.is(next[key] ?? null, existing[key] ?? null))) return existing;
   if (next.name !== existing.name) markProjectFieldUserOwned(world, existing.id, "name");
   const updated: ProjectPod = { ...next, policyRevision: existing.policyRevision + 1 };
@@ -152,16 +141,47 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
 }
 
 /** Trust or revoke trust for a project workspace, updating its pod hash and live seat trust profiles. */
+export function reviewedDemoTrust(pod: ProjectPod): "user_trusted" | "untrusted" {
+  return pod.repoTrustHash && /^acr-be4:[a-f0-9]{64}$/.test(pod.repoTrustHash) ? "user_trusted" : "untrusted";
+}
+
+export function demoProjectSeatMode(
+  project: ProjectPod,
+  smart: SeatInstance["smartApproval"],
+): ProjectPod["defaultApprovalMode"] {
+  const mode = project.defaultApprovalMode;
+  if (mode !== "manual" && reviewedDemoTrust(project) === "untrusted") return null;
+  return mode === "smart" && smart?.available !== true ? "auto_workspace" : mode;
+}
+
+export function inspectDemoProjectTrust(world: DemoWorld, projectId: string): ProjectTrustInspection {
+  const pod = world.snapshot.projects.find((candidate) => candidate.id === projectId);
+  if (!pod) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
+  if (!pod.repoPath) throw new DaemonClientError("UNTRUSTED_WORKSPACE", "Bind a repository directory before inspecting workspace trust");
+  return {
+    projectId,
+    settingsHash: "acr-be4:" + pseudoSha256(pod.repoPath),
+    entries: [
+      { harness: "claude_code", kind: "permission", name: "permissions", relativePath: ".claude/settings.json" },
+      { harness: "codex", kind: "command", name: "notify", relativePath: ".codex/config.toml" },
+    ],
+    untrustedLaunchLimits: [{ harness: "acp", reasonCode: "PROJECT_CUSTOMIZATIONS_MAY_LOAD" }],
+  };
+}
+
 export function setDemoProjectTrust(world: DemoWorld, projectId: string, trusted: boolean): ProjectPod {
   const existing = world.snapshot.projects.find((pod) => pod.id === projectId);
   if (!existing) throw new DaemonClientError("NOT_FOUND", `project \`${projectId}\``);
   if (trusted && (!existing.repoPath || !existing.repoPath.trim())) {
     throw invalid("Bind a repository folder before trusting this workspace");
   }
-  const nextTrustHash = trusted && existing.repoPath ? `trust-${pseudoSha256(existing.repoPath).slice(0, 6)}` : null;
+  const nextTrustHash = trusted && existing.repoPath ? inspectDemoProjectTrust(world, projectId).settingsHash : null;
   const updated: ProjectPod = {
     ...existing,
     repoTrustHash: nextTrustHash,
+    trusted: nextTrustHash !== null,
+    defaultApprovalMode: trusted ? existing.defaultApprovalMode : null,
+    projectSettings: trusted ? existing.projectSettings : undefined,
     policyRevision: existing.policyRevision + 1,
   };
   world.snapshot = {
@@ -177,17 +197,31 @@ export function setDemoProjectTrust(world: DemoWorld, projectId: string, trusted
   return updated;
 }
 
+export function acceptDemoProjectSettingsChange(world: DemoWorld, projectId: string, expectedHash: string): ProjectPod {
+  const project = world.snapshot.projects.find((entry) => entry.id === projectId);
+  if (!project) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
+  if (reviewedDemoTrust(project) !== "user_trusted") {
+    throw new DaemonClientError("workspace_untrusted", "A trusted project folder is required");
+  }
+  if (project.projectSettings?.state !== "changed" || project.projectSettings.currentHash !== expectedHash) {
+    throw new DaemonClientError("STALE_TRUST_HASH", "Project settings changed during review");
+  }
+  const updated: ProjectPod = { ...project, projectSettings: { ...project.projectSettings, state: "accepted" } };
+  world.snapshot = patchPod(world.snapshot, projectId, updated);
+  return updated;
+}
+
 function requireSeat(world: DemoWorld, seatId: string): SeatInstance {
   const seat = world.snapshot.seats.find((candidate) => candidate.seatId === seatId);
   if (!seat) throw new DaemonClientError("NOT_FOUND", `seat \`${seatId}\``);
   return seat;
 }
 
-function assertStationFree(world: DemoWorld, request: SeatRelocationRequest, movingSeatId: string | null): void {
-  const { targetObjectId, targetProjectId } = request;
+export function assertDemoStationFree(world: DemoWorld, targetProjectId: string, targetObjectId: string | null, movingSeatId: string | null): void {
   if (targetObjectId === null) return;
   const station = world.snapshot.objects.find((object) => object.id === targetObjectId);
   if (!station) throw new DaemonClientError("NOT_FOUND", `town_object \`${targetObjectId}\``);
+  if (!["coding_desk", "browser_bay", "drawing_corner", "research_nook", "guild_whiteboard"].includes(station.kind)) throw invalid("Station kind does not support seats");
   if (station.projectId !== null && station.projectId !== targetProjectId) {
     throw new DaemonClientError("CROSS_PROJECT_DENIED", `Station belongs to another pod`);
   }
@@ -197,7 +231,7 @@ function assertStationFree(world: DemoWorld, request: SeatRelocationRequest, mov
   if (occupied) throw new DaemonClientError("CONFLICT", "That station is already occupied");
 }
 
-function freshRuntime(source: SeatRuntimeSnapshot | undefined, seatId: string): SeatRuntimeSnapshot | null {
+export function freshRuntime(source: SeatRuntimeSnapshot | undefined, seatId: string): SeatRuntimeSnapshot | null {
   if (!source) return null;
   return {
     ...source,
@@ -213,48 +247,83 @@ function freshRuntime(source: SeatRuntimeSnapshot | undefined, seatId: string): 
   };
 }
 
+export function demoRoleForNewSeat(
+  world: DemoWorld,
+  projectId: string,
+  family: string,
+  requested: SeatInstance["seatRole"],
+): SeatInstance["seatRole"] {
+  const active = world.snapshot.seats.filter((seat) => seat.projectId === projectId && seat.lifecycleState === "active");
+  if (active.length >= MAX_ACTIVE_AGENTS_PER_PROJECT) {
+    throw new DaemonClientError("POLICY_DENIED", `This project already has ${MAX_ACTIVE_AGENTS_PER_PROJECT} agents.`);
+  }
+  const hasLead = active.some((seat) => seat.canonicalModelFamily === family && seat.seatRole === "lead");
+  return hasLead ? "worker" : requested;
+}
+
+export function retireDemoSeat(world: DemoWorld, seatId: string): SeatInstance {
+  const seat = requireSeat(world, seatId);
+  if (seat.lifecycleState === "retired") return seat;
+  const retired: SeatInstance = { ...seat, lifecycleState: "retired", seatObjectId: null, userPaused: true };
+  const promoted = seat.seatRole === "lead"
+    ? world.snapshot.seats.find((candidate) => candidate.lifecycleState === "active" &&
+        candidate.projectId === seat.projectId && candidate.canonicalModelFamily === seat.canonicalModelFamily &&
+        candidate.seatRole === "worker")
+    : undefined;
+  world.snapshot = {
+    ...world.snapshot,
+    seats: world.snapshot.seats.map((candidate) => {
+      if (candidate.seatId === seatId) return retired;
+      if (candidate.seatId === promoted?.seatId) return { ...candidate, seatRole: "lead" };
+      return candidate;
+    }),
+    runtimes: world.snapshot.runtimes.filter((runtime) => runtime.seatId !== seatId),
+    projects: world.snapshot.projects.map((pod) => pod.coordinatorSeatId === seatId ? { ...pod, coordinatorSeatId: null } : pod),
+  };
+  syncProjectWorkspaces(world);
+  return retired;
+}
+
 export function relocateDemoSeat(world: DemoWorld, request: SeatRelocationRequest): SeatInstance {
   const seat = requireSeat(world, request.seatId);
+  if (seat.lifecycleState === "retired") throw new DaemonClientError("CONFLICT", "Seat is retired");
   const target = world.snapshot.projects.find((pod) => pod.id === request.targetProjectId);
-  if (!target) throw new DaemonClientError("NOT_FOUND", `project \`${request.targetProjectId}\``);
-  const { snapshot } = world;
+  if (!target) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
+  const crossing = seat.projectId !== target.id;
+  const summon = request.strategy === "summon_new";
+  if (crossing && request.strategy === "same_pod") {
+    throw new DaemonClientError("CROSS_PROJECT_DENIED", "Cross-project relocation requires a fork or summon");
+  }
+  if (!crossing && request.strategy === "summary_fork") throw invalid("Summary fork needs a different target project");
+  assertDemoStationFree(world, target.id, request.targetObjectId, summon ? null : seat.seatId);
+  const runtime = world.snapshot.runtimes.find((candidate) => candidate.seatId === seat.seatId);
+  if (!summon && (runtime?.activeOperation || runtime?.pendingApprovals.length || runtime?.writerLease)) {
+    throw new DaemonClientError("CONFLICT", "Seat has outstanding work");
+  }
 
-  if (request.strategy === "summon_new") {
-    assertStationFree(world, request, null);
-    const summoned: SeatInstance = {
+  if (crossing || summon) {
+    const seatRole = demoRoleForNewSeat(world, target.id, seat.canonicalModelFamily, seat.seatRole);
+    const created: SeatInstance = {
       ...seat,
       seatId: randomId("seat"),
       projectId: target.id,
-      seatRole: "worker",
+      seatRole,
       seatObjectId: request.targetObjectId,
+      approvalMode: demoProjectSeatMode(target, seat.smartApproval) ?? "manual",
+      trustProfile: reviewedDemoTrust(target),
       userPaused: false,
+      userAsleep: false,
+      keepWarm: false,
     };
-    const runtime = freshRuntime(snapshot.runtimes.find((candidate) => candidate.seatId === seat.seatId), summoned.seatId);
-    world.snapshot = {
-      ...snapshot,
-      seats: [...snapshot.seats, summoned],
-      runtimes: runtime ? [...snapshot.runtimes, runtime] : snapshot.runtimes,
-    };
-    return summoned;
+    const nextRuntime = freshRuntime(runtime, created.seatId);
+    if (!summon) retireDemoSeat(world, seat.seatId);
+    world.snapshot = { ...world.snapshot, seats: [...world.snapshot.seats, created],
+      runtimes: nextRuntime ? [...world.snapshot.runtimes, nextRuntime] : world.snapshot.runtimes };
+    syncProjectWorkspaces(world);
+    return created;
   }
-
-  if (request.strategy === "same_pod" && seat.projectId !== target.id) {
-    throw new DaemonClientError("CROSS_PROJECT_DENIED", "Cross-pod moves need a summary fork");
-  }
-  assertStationFree(world, request, seat.seatId);
-  const crossing = seat.projectId !== target.id;
-  const moved: SeatInstance = {
-    ...seat,
-    projectId: target.id,
-    seatObjectId: request.targetObjectId,
-    seatRole: crossing ? "worker" : seat.seatRole,
-  };
-  world.snapshot = {
-    ...snapshot,
-    seats: snapshot.seats.map((candidate) => (candidate.seatId === seat.seatId ? moved : candidate)),
-    projects: crossing
-      ? snapshot.projects.map((pod) => (pod.coordinatorSeatId === seat.seatId ? { ...pod, coordinatorSeatId: null } : pod))
-      : snapshot.projects,
-  };
+  const moved: SeatInstance = { ...seat, seatObjectId: request.targetObjectId };
+  world.snapshot = { ...world.snapshot,
+    seats: world.snapshot.seats.map((candidate) => candidate.seatId === seat.seatId ? moved : candidate) };
   return moved;
 }

@@ -1,3 +1,5 @@
+import type { RewindSupport } from "./review";
+import type { AttachmentKind } from "./policy";
 import type { SubagentSummary } from "./domain";
 import type {
   ApprovalId,
@@ -9,6 +11,7 @@ import type {
   NativeRequestId,
   OperationId,
   PrincipalId,
+  ProjectId,
   RootCausalId,
   SeatId,
 } from "./ids";
@@ -51,8 +54,7 @@ export type OperationKind =
   | "agent_wake"
   | "project_talk"
   | "subagent_direct_turn"
-  | "subagent_relay_steer"
-  | "pty_handoff";
+  | "subagent_relay_steer";
 
 export interface OperationRecord {
   opId: OperationId;
@@ -116,6 +118,11 @@ export type PendingRequestPayload =
       offeredChoices: OfferedApprovalChoice[];
     }
   | {
+      kind: "plan";
+      plan: string;
+      offeredChoices: OfferedApprovalChoice[];
+    }
+  | {
       kind: "user_input_questions";
       questions: InteractiveQuestion[];
     };
@@ -176,7 +183,7 @@ export interface ApprovalRecord {
   chosen: ApprovalChoice | null;
   decidedBy: string | null;
   createdAt: IsoTimestamp;
-  expiresAt: IsoTimestamp;
+  expiresAt: IsoTimestamp | null;
 }
 
 export interface WorkspaceWriterLease {
@@ -197,7 +204,7 @@ export type AuthState =
   | { kind: "quota_exhausted"; bucket: string; resetAt: IsoTimestamp | null }
   | { kind: "unknown" };
 
-/** Derived 4-state label strictly for PixiJS character animations (§5.1). */
+/** Derived 4-state label strictly for character animations (§5.1). */
 export type DerivedAnimationState =
   | "idle_sleeping"
   | "ready_hot"
@@ -205,7 +212,15 @@ export type DerivedAnimationState =
   | "awaiting_approval";
 
 /** Complete 5-axis runtime snapshot for one Seat. */
+export type ModelChange = "next_turn" | "new_session";
+export interface PromptOptions {
+  steer: { supported: boolean; files: boolean };
+  attachments: Record<AttachmentKind, "native" | "path" | "none"> | null;
+}
 export interface SeatRuntimeSnapshot {
+  rewind?: RewindSupport | null;
+  promptOptions?: PromptOptions | null;
+  modelChange?: ModelChange;
   seatId: SeatId;
   transport: TransportState;
   binding: SessionBindingState;
@@ -218,4 +233,54 @@ export interface SeatRuntimeSnapshot {
   subagents: SubagentSummary[];
   derivedAnimation: DerivedAnimationState;
   updatedAt: IsoTimestamp;
+  /** Filled in when a snapshot is read. Null until the seat's first turn decides. */
+  workspace?: SeatWorkspaceView | null;
+}
+
+export type WorkspaceKind = "repository" | "worktree" | "app_folder";
+
+/** Where a seat works. A Companion never receives `displayPath` or `waitingForSeatId`. */
+export interface SeatWorkspaceView {
+  kind: WorkspaceKind;
+  displayPath: string | null;
+  branch: string | null;
+  /** 1 for the prompt that starts next once the folder is free, null when nothing waits. */
+  queuePosition: number | null;
+  waitingForSeatId: SeatId | null;
+}
+
+/** A worktree this app made for a seat. */
+export interface ProjectWorktree {
+  worktreeId: string;
+  projectId: ProjectId;
+  seatId: SeatId;
+  seatName: string | null;
+  branch: string;
+  displayPath: string;
+  headOid: string | null;
+  /** Null when it could not be read. */
+  dirty: boolean | null;
+  /** Opaque fingerprint of the listed changes, or null when unavailable. */
+  contentsToken: string | null;
+  /** Commits no other branch holds, null when they could not be counted. */
+  unmergedCommits: number | null;
+  inUse: boolean;
+  missing: boolean;
+  createdAt: IsoTimestamp;
+}
+
+export interface RemoveWorktreeRequest {
+  worktreeId: string;
+  expectedDaemonEpoch: DaemonEpoch;
+  expectedHead: string | null;
+  discard: boolean;
+  expectedDirty: boolean | null;
+  expectedContentsToken: string | null;
+  expectedUnmergedCommits: number | null;
+}
+
+export interface RemoveWorktreeOutcome {
+  worktreeId: string;
+  branch: string;
+  branchKept: boolean;
 }

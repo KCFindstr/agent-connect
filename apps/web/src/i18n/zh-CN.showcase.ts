@@ -2,8 +2,12 @@ import type { enShowcase } from "./en.showcase";
 
 /** 简体中文：项目展厅与管理、项目地毯开局、建造模式朝向徽章文案，键与占位符必须与英文完全一致。 */
 export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } = {
+  "showcase.projectSettings.changed": "项目设置已更改。代理运行时会停用这些设置。",
+  "showcase.projectSettings.unreadable": "无法读取项目设置。代理运行时会停用这些设置。",
+  "showcase.projectSettings.accept": "使用新设置",
+  "showcase.projectSettings.stale": "项目设置文件再次更改。",
   // ── 项目展厅 ─────────────────────────────────────────────────
-  "showcase.subtitle": "每个公会项目、它的成员与预算，一览无余",
+  "showcase.subtitle": "每个公会项目与它的成员，一览无余",
   "showcase.operation": "项目编辑",
   "showcase.selector": "公会项目",
   "showcase.archived": "已归档",
@@ -23,7 +27,7 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "showcase.hero.worktrees": "{count} 个活跃工作树",
   "showcase.hero.worktreesUnknown": "工作树请在桌面端查看",
   "showcase.hero.quests": "{count} 个进行中的任务",
-  "showcase.hero.approvals": "{count} 个待审批",
+  "showcase.hero.approvals": "{count} 项待你处理",
   "showcase.hero.carpet": "地毯 {w} × {h}",
   "showcase.hero.summaryNote": "远程摘要：分支与工作树详情请在桌面应用中查看。",
 
@@ -38,22 +42,26 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "showcase.identity.nameInvalid": "项目名称必须为单行且不能包含控制字符。",
 
   // ── 工作区预算 ───────────────────────────────────────────────
-  "showcase.budgets.title": "工作区预算",
-  "showcase.budgets.description": "实时用量与本项目上限的对比。留空即不设上限。",
-  "showcase.budgets.turns": "每小时回合",
-  "showcase.budgets.tokens": "每小时令牌",
-  "showcase.budgets.spend": "每日花费",
-  "showcase.budgets.cap": "{metric}上限",
-  "showcase.budgets.ofCap": "{value} / {cap}",
-  "showcase.budgets.invalid": "请输入正数，或留空表示不设上限。",
+  "showcase.usage.title": "用量",
+  "showcase.usage.more": "全部统计",
+  "showcase.worktrees.title": "独立工作树",
+  "showcase.worktrees.description": "为了让多个代理同时写代码而互不影响，应用创建的仓库副本。",
+  "showcase.worktrees.owner": "为 {name} 创建",
+  "showcase.worktrees.ownerGone": "已退役的代理",
+  "showcase.worktrees.inUse": "使用中",
+  "showcase.worktrees.missing": "文件夹已不存在",
+  "showcase.worktrees.dirty": "有未提交的修改",
+  "showcase.worktrees.commits": "仅存于此的提交：{count}",
+  "showcase.worktrees.remove": "移除",
+  "showcase.worktrees.removeRisky": "仍然移除",
+  "showcase.worktrees.ask": "要移除此文件夹吗？它的分支会保留在仓库中。",
+  "showcase.worktrees.askRisky": "此文件夹里可能有别处没有的工作。移除会永久删除未提交的修改，已提交的内容仍保留在分支上。",
+  "showcase.worktrees.removed": "已移除工作树 {branch}",
+  "showcase.worktrees.removedKeptBranch": "已移除工作树，保留分支 {branch}",
   "showcase.budgets.unknown": "未知",
-  "showcase.budgets.clear": "清除上限",
-  "showcase.budgets.clearing": "将清除上限",
-  "showcase.budgets.save": "保存上限",
-  "showcase.budgets.saved": "预算上限已保存",
 
-  // ── 就座的智能体 ─────────────────────────────────────────────
-  "showcase.roster.title": "就座的智能体",
+  // ── 就座的代理 ─────────────────────────────────────────────
+  "showcase.roster.title": "就座的代理",
   "showcase.roster.empty": "这个项目还没有伙伴就座。",
   "showcase.roster.open": "在检查器中打开 {name}",
 
@@ -68,7 +76,7 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "showcase.queue.hide": "收起合并队列",
 
   // ── 命令面板与项目地毯 ───────────────────────────────────────
-  "cmdk.action.showcase": "管理项目、预算与就座的智能体",
+  "cmdk.action.showcase": "管理项目与就座的代理",
   "projectSetup.carpetLabel": "{name} · 项目地毯",
 
   // ── 建造模式朝向（0=东南，1=西南，2=西北，3=东北） ───────────
@@ -90,5 +98,13 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "workspace.trust.needsRepo": "请先填写仓库文件夹",
   "workspace.trust.unavailable": "工作区信任仅可在桌面端修改。",
   "workspace.path.suggestions": "本地路径建议",
-  "projectSetup.trustNow": "同时信任此工作区",
+  "workspace.path.browse": "选择文件夹",
+  "projectSetup.trustNow": "创建后审查并信任此文件夹",
+  "showcase.permissions.title": "代理权限",
+  "showcase.permissions.description": "此项目中的所有代理都以此模式运行，新代理也从此模式开始。",
+  "showcase.permissions.full_control": "不使用沙盒。从不等待许可，提问仍会送达。",
+  "showcase.permissions.others": "此处有 {count} 个代理使用其他模式。",
+  "showcase.permissions.others.one": "此处有 {count} 个代理使用其他模式。",
+  "showcase.permissions.applyAll": "全部应用",
+  "showcase.permissions.confirm": "{name} 中的所有代理都会在没有沙盒的情况下无需你的许可执行任何命令，包括删除与网络请求。提问仍会送到你这里。仅限你信任的文件夹。",
 };

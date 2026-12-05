@@ -3,6 +3,7 @@
  * Spread `...EN_ACTIVITY` into `en.ts`; `zh-CN.activity.ts` mirrors every key and placeholder.
  */
 export const EN_ACTIVITY = {
+  "activity.kind.seat_notice": "Agent notice",
   "activity.title": "Guild Activity",
   "activity.subtitle": "Live timeline across your companions",
   "activity.ariaLabel": "Guild Activity timeline",
@@ -10,6 +11,7 @@ export const EN_ACTIVITY = {
   "activity.unreadBadge": "{count} unread",
   "activity.refresh": "Refresh",
   "activity.loading": "Loading activity...",
+  "activity.search": "Search titles, agents and projects",
   "activity.filter.ariaLabel": "Filter activity by category",
   "activity.filter.all": "All",
   "activity.filter.turns": "Turns",
@@ -20,6 +22,8 @@ export const EN_ACTIVITY = {
   "activity.projectFilter.all": "All pods",
   "activity.kind.turn_started": "Turn started",
   "activity.kind.turn_completed": "Turn finished",
+  "activity.kind.agent_wake_started": "Turn started by an agent",
+  "activity.kind.agent_wake_waiting": "Message waiting",
   "activity.kind.approval_requested": "Approval requested",
   "activity.kind.approval_resolved": "Approval resolved",
   "activity.kind.subagent_spawned": "Subagent spawned",
@@ -39,6 +43,8 @@ export const EN_ACTIVITY = {
   "activity.time.hoursAgo": "{count}h ago",
   "activity.time.daysAgo": "{count}d ago",
   "activity.count": "{shown} of {total}",
+  "activity.older": "Show older activity",
+  "activity.older.filtered": "Look through older activity",
 } as const satisfies Record<string, string>;
 
 export type ActivityTranslationKey = keyof typeof EN_ACTIVITY;

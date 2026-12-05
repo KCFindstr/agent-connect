@@ -37,13 +37,14 @@ import {
   isSeatIdleEligible,
   stepIdleWaypointsFrame,
   tileOfPoint,
+  type ErrandTarget,
   type IdleSeatInput,
   type IdleWorldContext,
 } from "./idleLife";
 import { cellKey, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
 import { RigAnimator } from "./RigAnimator";
-import { visitKindForAsset } from "./RigChoreography";
+import { visitKindForAsset, type RigEmote } from "./RigChoreography";
 import { resolveRigFamily, seatAnimationState, type SceneIndex, type SeatHome } from "./sceneModel";
 import { clamp, expSmooth, shouldFreezeSprings } from "./SpringPhysics";
 import {
@@ -335,7 +336,7 @@ export class CharacterLayer {
           seatId: seat.seatId,
           autonomyMode: seat.autonomyMode,
           lifecycleState: seat.lifecycleState,
-          userPaused: seat.userPaused,
+          userPaused: seat.userAsleep === true,
           derivedAnimation: mood,
           hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
           hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
@@ -345,6 +346,7 @@ export class CharacterLayer {
           homePoint: home.point,
         },
         this.idlePausedForBuild,
+        this.idlePlanner.isOnErrand(seat.seatId),
       );
       if (!idleEligible && this.idlePlanner.isActive(seat.seatId)) {
         lead.speed = LEAD_WALK_SPEED_TILES;
@@ -546,6 +548,19 @@ export class CharacterLayer {
 
   triggerHop(seatId: SeatId): void {
     this.entities.get(seatId)?.rig.triggerHop();
+  }
+
+  playEmote(seatId: SeatId, emote: RigEmote): void {
+    this.entities.get(seatId)?.rig.playEmote(emote);
+  }
+
+  talkFor(seatId: SeatId, seconds: number): void {
+    this.entities.get(seatId)?.rig.talkFor(seconds);
+  }
+
+  /** Walk beside one of `objectIds` (or home), then come back. Ignored unless the seat is Living. */
+  requestErrand(seatId: SeatId, target: ErrandTarget): void {
+    if (this.entities.has(seatId)) this.idlePlanner.requestErrand(seatId, target);
   }
 
   // ── drag ──────────────────────────────────────────────────────────────────
@@ -1005,7 +1020,7 @@ export class CharacterLayer {
         seatId: seat.seatId,
         autonomyMode: seat.autonomyMode,
         lifecycleState: seat.lifecycleState,
-        userPaused: seat.userPaused,
+        userPaused: seat.userAsleep === true,
         derivedAnimation: entity.mood,
         hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
         hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
@@ -1032,7 +1047,7 @@ export class CharacterLayer {
           entity.placement = null;
           entity.speed = LEAD_WALK_SPEED_TILES * directive.speedMultiplier;
           entity.idleFaceDir = directive.faceDir;
-          const spot = this.idleWorld.spots.find((s) => s.objectId === directive.objectId);
+          const spot = this.idleWorld.spots.find((s) => s.objectId === directive.objectId) ?? this.idleWorld.errandSpots?.find((s) => s.objectId === directive.objectId);
           entity.idleVisitAssetId = spot?.assetId ?? null;
           break;
         }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-chat-history-around"
+description = "Enables the chat_history_around command without any pre-configured scope."
+commands.allow = ["chat_history_around"]
+
+[[permission]]
+identifier = "deny-chat-history-around"
+description = "Denies the chat_history_around command without any pre-configured scope."
+commands.deny = ["chat_history_around"]

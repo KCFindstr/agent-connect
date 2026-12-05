@@ -19,13 +19,21 @@ import type {
   PendingRequestResolution,
   ProjectId,
   ProjectPod,
+  PromptAttachment,
+  PromptExtras,
+  ProjectTrustInspection,
   RemoteApprovalPolicy,
+  RestoreSeatRequest,
   RewardEvent,
+  SeatDraft,
   SeatId,
+  SeatInstance,
+  SeatPersona,
+  SeatPreset,
+  SeatPresetDraft,
   SnackType,
-  StandingGrant,
-  TerminalHandoffLease,
   UpdateProjectRequest,
+  UpdateSeatPatch,
   WhiteboardTask,
   WhiteboardTaskStatus,
 } from "@acr/shared-types";
@@ -80,6 +88,8 @@ export interface ApprovalDecisionInput {
   remotePolicy: RemoteApprovalPolicy | null;
   /** High-risk step-up requirement for remote surfaces (`null` / `true` fail closed for high-risk Allows). */
   requireStepUpForHighRisk?: boolean | null;
+  /** Sent with "Keep planning" on a plan: what the agent should change. */
+  note?: string | undefined;
 }
 
 /** `null` when the decision was rejected or failed (state is refreshed from the daemon). */
@@ -93,6 +103,9 @@ export interface RewardInput {
 }
 
 export type BuildHistoryEntry = BuildHistoryStep[];
+
+/** The Build Mode sound a room edit makes when it shows. */
+export type BuildSfxKind = "build_place" | "build_rotate";
 
 export interface GuildDataState {
   hydration: HydrationState;
@@ -123,7 +136,6 @@ export interface GuildDataState {
   /** Per-project Companion field availability (distinguishes legacy omissions from explicit `false`/`null`). */
   companionPodFields: Readonly<Record<ProjectId, CompanionPodFieldState>>;
   companionDevices: DeviceGrant[];
-  standingGrants: StandingGrant[];
   /** Project Storage shelf: pods whose desk was removed (never cascade-deleted). */
   orphanedProjects: ProjectPod[];
   activityHints: Record<SeatId, SeatActivityHint>;
@@ -132,9 +144,10 @@ export interface GuildDataState {
   pendingCelebrations: SeatId[];
   /** Authorized full payload views (Companion P1-12 gate) keyed by approval id. */
   approvalPayloads: Record<ApprovalId, ApprovalFullPayloadView>;
-  terminalLeases: Record<SeatId, TerminalHandoffLease>;
   buildHistory: BuildHistoryEntry[];
   redoStack: BuildEditRequest[][];
+  /** Bumped each time a room edit shows, so its sound plays with it rather than when the daemon answers. */
+  buildSfx: { seq: number; kind: BuildSfxKind } | null;
   /** Number of in-flight `updateProject` mutations keyed by `${sessionGen}:${confirmedEpoch}:${projectId}` (P1 #1). */
   savingProjectCounts: Readonly<Record<string, number>>;
   /**
@@ -156,7 +169,7 @@ export interface GuildConnectionActions {
 }
 
 export interface GuildChatActions {
-  submitPrompt: (target: DispatchTarget, text: string) => Promise<boolean>;
+  submitPrompt: (target: DispatchTarget, text: string, extras?: PromptExtras, attachments?: PromptAttachment[]) => Promise<boolean>;
   /** `catalogRevision` carries the revision the user explicitly picked the command from. */
   invokeSlashCommand: (
     seatId: SeatId,
@@ -177,12 +190,28 @@ export interface GuildSeatActions {
   decideApproval: (approval: ApprovalRecord, decision: ApprovalDecisionInput) => Promise<ApprovalDecisionResult>;
   setSeatApprovalMode: (seatId: SeatId, mode: ApprovalMode) => Promise<void>;
   setSeatAutonomyMode: (seatId: SeatId, mode: AutonomyMode) => Promise<void>;
-  toggleSeatPause: (seatId: SeatId) => Promise<void>;
   setSeatAwake: (seatId: SeatId, awake: boolean) => Promise<void>;
   interruptSeat: (seatId: SeatId) => Promise<void>;
   awardReward: (seatId: SeatId, input: RewardInput) => Promise<RewardEvent | null>;
   /** Two-Layer Drag Guard outcome: re-seat in-pod, summary-fork move, or summon a new seat. */
   relocateSeat: (request: SeatRelocationRequest) => Promise<boolean>;
+  /** Pass the same `clientRequestId` on a retry so the daemon never creates the agent twice. */
+  createSeat: (draft: SeatDraft, clientRequestId: string) => Promise<SeatInstance | null>;
+  updateSeat: (seatId: SeatId, patch: UpdateSeatPatch) => Promise<SeatInstance | null>;
+  /** Stops the agent and frees its desk; its chat history stays. */
+  retireSeat: (seatId: SeatId) => Promise<boolean>;
+  /** Retired agents of a project; `null` when the transport cannot bring agents back or the list could not be read. */
+  listRetiredSeats: (projectId: ProjectId) => Promise<SeatInstance[] | null>;
+  /** Brings a retired agent back with its name, persona, model and session, at `seatObjectId` (no desk when absent). */
+  restoreSeat: (request: RestoreSeatRequest) => Promise<SeatInstance | null>;
+  /** Stores what the agent should wear. `false` when it was refused; the newest record is then loaded again. */
+  setSeatPersona: (seatId: SeatId, expectedRevision: number, persona: SeatPersona) => Promise<boolean>;
+  /** The system's folder dialog; `null` when it was closed or is not available. */
+  pickDirectory: () => Promise<string | null>;
+  listSeatPresets: () => Promise<SeatPreset[] | null>;
+  createSeatPreset: (draft: SeatPresetDraft) => Promise<SeatPreset | null>;
+  updateSeatPreset: (presetId: string, draft: SeatPresetDraft) => Promise<SeatPreset | null>;
+  deleteSeatPreset: (presetId: string) => Promise<boolean>;
 }
 
 export interface FoundProjectPodResult {
@@ -191,16 +220,23 @@ export interface FoundProjectPodResult {
   placed: boolean;
 }
 
+export type ProjectTrustReview = { ok: true; inspection: ProjectTrustInspection } | { ok: false; message: string };
+
 export interface GuildPodActions {
   setPodCollaborationMode: (projectId: ProjectId, mode: CollaborationMode) => Promise<void>;
-  setPodAllowMultipleWorkers: (projectId: ProjectId, allow: boolean) => Promise<void>;
+  /** Set (or clear with `null`) the mode every agent in a project runs in. Shows at once; reverts if the daemon refuses. */
+  setProjectApprovalMode: (projectId: ProjectId, mode: ApprovalMode | null) => Promise<void>;
   /**
    * Patch a project's identity / budget caps (omit unchanged keys; `null` clears a nullable field).
    * Rejects with `UNAVAILABLE_ON_REMOTE` if `repoPath` is supplied when `!capabilities.projectRepoPathEdit`.
    */
   updateProject: (request: UpdateProjectRequest) => Promise<ProjectPod | null>;
-  /** Trust or revoke trust for a project's bound local workspace (host authority only). */
-  setProjectTrust: (projectId: ProjectId, trusted: boolean, expectedRepoPath?: string) => Promise<ProjectPod | null>;
+  /** What trusting the project's folder would let its agents load (host authority only). */
+  inspectProjectTrust: (projectId: ProjectId) => Promise<ProjectTrustReview>;
+  /** Trust exactly what `inspection` listed. `stale`: the folder changed since, so it must be reviewed again. */
+  grantProjectTrust: (inspection: ProjectTrustInspection, expectedRepoPath: string) => Promise<"granted" | "stale" | "failed">;
+  revokeProjectTrust: (projectId: ProjectId) => Promise<ProjectPod | null>;
+  acceptProjectSettings: (projectId: ProjectId, expectedHash: string) => Promise<void>;
   /** Suggest local directory paths matching a typed prefix (empty when unsupported). */
   completeLocalPath: (prefix: string) => Promise<string[]>;
   refreshWhiteboard: (projectId: ProjectId) => Promise<void>;
@@ -243,8 +279,11 @@ export interface GuildBuildActions {
     preview: BuildPlacementPreview,
     draftId?: string | null,
   ) => Promise<FoundProjectPodResult | null>;
-  /** Explicitly abandon an incomplete founding retry so the next placement creates a fresh pod. */
-  abandonPendingFounding: () => void;
+  /**
+   * Abandon an incomplete founding: the daemon removes the anchorless pod, so the next placement creates
+   * a fresh one. `false` keeps the retry because the pod is still there.
+   */
+  abandonPendingFounding: () => Promise<boolean>;
   rotateObject: (objectId: ObjectId) => Promise<void>;
   orphanDesk: (objectId: ObjectId) => Promise<void>;
   restoreProjectFromStorage: (projectId: ProjectId, deskObjectId: ObjectId) => Promise<void>;
@@ -256,7 +295,6 @@ export interface GuildAdminActions {
   refreshLedgers: () => Promise<void>;
   updateSettings: (patch: Partial<GuildSettings>) => Promise<void>;
   revokeDevice: (deviceId: DeviceId) => Promise<void>;
-  revokeStandingGrant: (grantId: string) => Promise<void>;
   /** Desktop-only daemon passphrase (Argon2id in the daemon); resolves `true` once configured. */
   setCompanionPassphrase: (passphrase: string) => Promise<boolean>;
   /** Desktop-only daemon-issued pairing challenge. */

@@ -1,5 +1,5 @@
 /**
- * Campus → app wiring: selection opens the Inspector / Project Talk / Whiteboard, a Project Carpet (or
+ * Campus → app wiring: selection opens the Inspector / Project Talk / Whiteboard / project actions, a Project Carpet (or
  * its floating tag) opens the Project Showcase, character drops go through the Two-Layer Drag Guard,
  * and laying a new Project Carpet (or coding desk) outside every pod opens Project Setup. Rotation
  * strictly cycles the axial facing `0=SE → 1=SW → 2=NW → 3=NE`.
@@ -8,6 +8,7 @@ import { useMemo } from "react";
 
 import type { BuildPlacementPreview, CampusActionCallbacks } from "../campus";
 import { nextRot, normalizeRot } from "../campus/IsoMath";
+import { ringQuestBell } from "../features/actions";
 import { handleCharacterDrop } from "../features/drag-guard";
 import { isProjectAnchorKind } from "../services";
 import { seatApprovals, useGuildStore, useUiStore } from "../stores";
@@ -49,6 +50,7 @@ export function useCampusCallbacks(): CampusActionCallbacks {
         const object = snapshot?.objects.find((candidate) => candidate.id === objectId);
         const seat = snapshot?.seats.find((candidate) => candidate.seatObjectId === objectId);
         if (object?.kind === "guild_whiteboard" && object.projectId) ui().openWhiteboard(object.projectId);
+        else if (object?.kind === "quest_bell") ringQuestBell(object.id);
         else if (seat) ui().openInspector(seat.seatId, { childId: null });
       },
       onCharacterDrop: handleCharacterDrop,

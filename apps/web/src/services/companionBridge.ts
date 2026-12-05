@@ -158,10 +158,13 @@ export interface CompanionRequestOptions<T> {
   method: HttpMethod;
   path: string;
   body?: unknown;
+  attachment?: { name: string; bytes: Uint8Array };
+  attachmentResponse?: boolean;
   validate: Guard<T>;
   /** Mutations need the in-memory CSRF token; enrollment is the one POST that creates it. */
   needsCsrf?: boolean;
   signal?: AbortSignal;
+  expectedDaemonEpoch?: number;
 }
 
 function serializeJsonStrict(body: unknown): string {
@@ -189,9 +192,18 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
     throw new DaemonClientError("FORBIDDEN", "Companion request must stay on the pinned HTTPS origin");
   }
   const needsCsrf = options.needsCsrf ?? options.method !== "GET";
-  const headers: Record<string, string> = { Accept: "application/json" };
-  const serializedBody = options.body === undefined ? undefined : serializeJsonStrict(options.body);
-  if (serializedBody !== undefined) headers["Content-Type"] = "application/json";
+  const headers: Record<string, string> = { Accept: options.attachmentResponse ? "*/*" : "application/json" };
+  const serializedBody = options.attachment ? Uint8Array.from(options.attachment.bytes) :
+    options.body === undefined ? undefined : serializeJsonStrict(options.body);
+  if (options.attachment) {
+    headers["Content-Type"] = "application/octet-stream";
+    headers["X-ACR-Attachment-Name"] = encodeURIComponent(options.attachment.name);
+  } else if (serializedBody !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (needsCsrf && options.expectedDaemonEpoch !== undefined) {
+    headers["X-ACR-Daemon-Epoch"] = String(options.expectedDaemonEpoch);
+  }
   const requestCredGen = credGen;
   if (needsCsrf) {
     if (csrfToken === null) {
@@ -224,8 +236,9 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
     throw toDaemonClientError(error);
   }
   assertSameOrigin(response, origin);
-  const text = await response.text();
-  const parsed: unknown = text ? safeJson(text) : undefined;
+  const binary = options.attachmentResponse && response.ok;
+  const text = binary ? "" : await response.text();
+  let parsed: unknown = text ? safeJson(text) : undefined;
   if (response.status === 401) {
     const triggered = signalUnauthorized(requestCredGen);
     // Only the exact triggering 401 remains `UNAUTHORIZED`; delayed duplicate 401s map to `CONFLICT` at the bridge (P2 #2).
@@ -239,6 +252,14 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
   if (!response.ok) {
     if (isCoreRejection(parsed)) throw new DaemonClientError(parsed.code, parsed.message);
     throw new DaemonClientError(STATUS_CODES[response.status] ?? "SERVICE_UNAVAILABLE", `HTTP ${response.status}`);
+  }
+  if (options.expectedDaemonEpoch !== undefined &&
+    response.headers.get("x-acr-daemon-epoch") !== String(options.expectedDaemonEpoch)) {
+    throw new DaemonClientError("CONFLICT", "Companion history was superseded by a newer daemon session");
+  }
+  if (binary) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    parsed = { mime: response.headers.get("x-acr-attachment-mime"), bytes };
   }
   if (text && parsed === undefined) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Companion returned malformed JSON");
   if (!options.validate(parsed)) {

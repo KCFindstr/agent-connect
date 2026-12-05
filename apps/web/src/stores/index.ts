@@ -14,6 +14,7 @@ export {
   DEFAULT_HOVER_TIP_DELAY_MS,
   DEV_TOGGLES_ENABLED,
   INSPECTOR_DEFAULT_WIDTH_PX,
+  INTERFACE_SCALES,
   PROJECT_TALK_DRAWER_WIDTH_PX,
   motionPreferenceOf,
   useUiStore,
@@ -30,6 +31,15 @@ export type {
 } from "./uiStore";
 
 export { selectLocale } from "./localeActions";
+
+export { SOUND_EVENTS, SOUND_OPTIONS, chimeFor, getSoundChoices, parseSoundChoices, playBuildSound, playSound, setSoundChoice } from "./soundChoices";
+export type { SoundChoice, SoundChoices, SoundEvent, SoundOption } from "./soundChoices";
+
+export { probeHarnesses } from "./harnessHealthActions";
+export { healthFor, launchRejectionText, useHarnessHealth } from "./harnessHealthStore";
+
+export { useAgentPresence } from "./agentPresenceStore";
+export type { SeatSpeech } from "./agentPresenceStore";
 
 export {
   PAIRING_TTL_MS,

@@ -13,6 +13,7 @@ import { guildCoins, selectLocale, useGuildStore, useUiStore } from "../../store
 import { GuildAssetIcon, GuildButton, GuildGaugeBar, GuildPanel, GuildSelect, GuildToggle, LIGHTING_MOODS, cx } from "../../ui";
 import { formatUsd, useFormatters } from "../shared/format";
 import { familyName, providerName } from "../stats/ledgerMeta";
+import { quotaProvider, windowLabel } from "../stats/quotaMath";
 import { dedupeUsage, usageTotals } from "../stats/usageMath";
 
 function LedgerCard({ title, tab, children }: { title: string; tab: StatsTab; children: ReactNode }): ReactElement {
@@ -53,7 +54,7 @@ export function MobileStatsTab(): ReactElement {
       <div className="grid grid-cols-2 gap-2">
         <LedgerCard title={t("ledgers.accountQuota")} tab="quotas">
           {hottestQuota ? (
-            <GuildGaugeBar size="sm" value={hottestQuota.utilization} label={`${providerName(hottestQuota.provider)} ${hottestQuota.limitBucket}`} />
+            <GuildGaugeBar size="sm" value={hottestQuota.utilization} label={`${providerName(quotaProvider(hottestQuota.provider))}, ${windowLabel(t, hottestQuota.limitBucket)}`} />
           ) : (
             <span className="text-[12px] text-ink-muted">{t("gauge.noData")}</span>
           )}

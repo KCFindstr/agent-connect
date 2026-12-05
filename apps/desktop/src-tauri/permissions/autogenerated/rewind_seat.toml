@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rewind-seat"
+description = "Enables the rewind_seat command without any pre-configured scope."
+commands.allow = ["rewind_seat"]
+
+[[permission]]
+identifier = "deny-rewind-seat"
+description = "Denies the rewind_seat command without any pre-configured scope."
+commands.deny = ["rewind_seat"]

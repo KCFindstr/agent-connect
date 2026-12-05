@@ -33,8 +33,7 @@ export type CommandAvailability =
 
 export type CommandSchedulingPolicy =
   | "queue_on_turn_slot"
-  | "immediate_control"
-  | "exclusive_pty_lease";
+  | "immediate_control";
 
 export type CommandArgSchema =
   | { kind: "none" }
@@ -114,26 +113,7 @@ export type PromptInputEnvelope =
       request: CommandInvokeRequest;
     };
 
-export type PtyHandoffState =
-  | "awaiting_terminal_boundary"
-  | "ready_to_attach"
-  | "active_pty"
-  | "reconciling"
-  | "completed"
-  | "aborted";
-
-/** Opaque desktop-only PTY lease (never leaks raw argv/cwd spawn recipe, P1-6). */
-export interface TerminalHandoffLease {
-  leaseId: string;
-  seatId: SeatId;
-  commandId: string;
-  state: PtyHandoffState;
-  sameSessionSupported: boolean;
-  expiresAt: IsoTimestamp;
-}
-
 export type CommandInvokeResponse =
   | { kind: "dispatched"; operationId: OperationId }
-  | { kind: "terminal_handoff"; lease: TerminalHandoffLease }
   | { kind: "guild_result"; message: string }
   | { kind: "rejected"; code: RejectionCode; reason: string };

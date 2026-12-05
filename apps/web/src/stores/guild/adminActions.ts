@@ -1,4 +1,4 @@
-/** Ledger refresh, Guild settings, and Remote Companion device / standing-grant revocation. */
+/** Ledger refresh, Guild settings, and Remote Companion device revocation. */
 import type { GuildSettings } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
@@ -131,20 +131,6 @@ export function createAdminActions(set: GuildSet, get: GuildGet): GuildAdminActi
           companionDevices: state.companionDevices.map((device) =>
             device.deviceId === deviceId ? { ...device, revokedAt } : device,
           ),
-        }));
-      } catch (error) {
-        if (isScopeOriginActive(get, origin)) reportError(error);
-      }
-    },
-
-    revokeStandingGrant: async (grantId) => {
-      const origin = captureScopeOrigin(get);
-      try {
-        await origin.client.revokeStandingGrant(grantId);
-        if (!isScopeOriginActive(get, origin)) return;
-        const revokedAt = new Date().toISOString();
-        set((state) => ({
-          standingGrants: state.standingGrants.map((grant) => (grant.grantId === grantId ? { ...grant, revokedAt } : grant)),
         }));
       } catch (error) {
         if (isScopeOriginActive(get, origin)) reportError(error);

@@ -1,5 +1,5 @@
 /** Project-Pod settings (collaboration, identity, budget caps) and Guild Whiteboard posts / quests. */
-import type { ProjectId, ProjectPod, WhiteboardPost, WhiteboardTask } from "@acr/shared-types";
+import type { ApprovalMode, CampusSnapshot, ProjectId, ProjectPod, SeatId, WhiteboardPost, WhiteboardTask } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
@@ -11,11 +11,15 @@ import {
   nextResourceGen,
   parseMentions,
   patchPod,
+  remoteApprovalModeBlock,
+  seatModeFor,
   toDaemonClientError,
 } from "../../services";
-import { findPod } from "../selectors";
+import { pushToast } from "../../ui";
+import { healthFor, useHarnessHealth } from "../harnessHealthStore";
+import { findPod, findSeat } from "../selectors";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
-import { captureScopeOrigin, isScopeOriginActive, projectSavingKey, reportError, settle, tryClaimWhiteboardApply, upsertBy } from "./support";
+import { captureScopeOrigin, isScopeOriginActive, projectSavingKey, reportError, retainWhiteboardDelivery, settle, tryClaimWhiteboardApply, upsertBy } from "./support";
 import type { GuildPodActions } from "./types";
 
 function withPost(board: WhiteboardSnapshot, post: WhiteboardPost): WhiteboardSnapshot {
@@ -135,7 +139,82 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
     return false;
   };
 
+  const changeTrust = async (
+    projectId: ProjectId,
+    call: (client: ScopeOrigin["client"]) => Promise<ProjectPod>,
+  ): Promise<ProjectPod | "stale" | null> => {
+    const { capabilities, snapshot, confirmedEpoch } = get();
+    if (confirmedEpoch === null || snapshot === null) {
+      reportError(new DaemonClientError("CONFLICT", "Cannot update workspace trust until an active daemon epoch is confirmed"));
+      return null;
+    }
+    if (!capabilities.workspaceTrust) {
+      reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("workspace.trust.unavailable")));
+      return null;
+    }
+    const origin = captureScopeOrigin(get, confirmedEpoch);
+    adjustSaving(origin, projectId, 1);
+    try {
+      return await enqueueProject(origin, projectId, async () => {
+        if (!isScopeOriginActive(get, origin)) return null;
+        try {
+          const pod = await call(origin.client);
+          if (!isScopeOriginActive(get, origin)) return null;
+          const latest = get().snapshot;
+          if (latest) get().setSnapshot(patchPod(latest, pod.id, pod));
+          void settle(
+            origin.client.getCampusSnapshot().then((fresh) => {
+              if (isScopeOriginActive(get, origin) && origin.client.mode !== "companion") get().setSnapshot(fresh);
+            }),
+            undefined,
+          );
+          return pod;
+        } catch (error) {
+          if (!isScopeOriginActive(get, origin)) return null;
+          if (toDaemonClientError(error).code === "STALE_TRUST_HASH") return "stale";
+          reportError(error);
+          return null;
+        }
+      });
+    } finally {
+      adjustSaving(origin, projectId, -1);
+    }
+  };
+
   return {
+    acceptProjectSettings: async (projectId, expectedHash) => {
+      const origin = captureScopeOrigin(get);
+      if (origin.epoch === null || !get().capabilities.acceptProjectSettingsChange) return;
+      await enqueueProject(origin, projectId, async () => {
+        if (!isScopeOriginActive(get, origin)) return;
+        try {
+          const pod = await origin.client.acceptProjectSettingsChange({ projectId, expectedHash });
+          const snapshot = get().snapshot;
+          if (snapshot && isScopeOriginActive(get, origin) && findPod(snapshot, projectId)?.projectSettings?.currentHash === expectedHash) {
+            get().setSnapshot(patchPod(snapshot, projectId, { projectSettings: pod.projectSettings }));
+          }
+        } catch (error) {
+          if (!isScopeOriginActive(get, origin)) return;
+          if (toDaemonClientError(error).code !== "STALE_TRUST_HASH") {
+            reportError(error);
+            return;
+          }
+          pushToast({ tone: "warning", title: translateCurrent("showcase.projectSettings.stale") });
+          try {
+            let fresh = await origin.client.getCampusSnapshot();
+            if (!isScopeOriginActive(get, origin)) return;
+            // An in-flight snapshot can predate the rejection. Read again if it still shows the rejected hash.
+            if (findPod(fresh, projectId)?.projectSettings?.currentHash === expectedHash) {
+              fresh = await origin.client.getCampusSnapshot();
+            }
+            if (isScopeOriginActive(get, origin)) get().setSnapshot(fresh);
+          } catch (refreshError) {
+            if (isScopeOriginActive(get, origin)) reportError(refreshError);
+          }
+        }
+      });
+    },
+
     setPodCollaborationMode: (projectId, mode) => {
       const origin = captureScopeOrigin(get);
       if (origin.epoch === null || get().snapshot === null) {
@@ -161,28 +240,88 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       );
     },
 
-    setPodAllowMultipleWorkers: (projectId, allow) => {
+    setProjectApprovalMode: (projectId, mode) => {
+      const { capabilities, snapshot, transportMode } = get();
       const origin = captureScopeOrigin(get);
-      if (origin.epoch === null || get().snapshot === null) {
+      if (origin.epoch === null || snapshot === null) {
         reportError(new DaemonClientError("CONFLICT", "Cannot update project until an active daemon epoch is confirmed"));
         return Promise.resolve();
       }
-      const expectedDaemonEpoch = origin.epoch;
-      return enqueueProject(origin, projectId, () =>
-        optimisticPod(
-          projectId,
-          { allowMultipleSeatsPerFamily: allow },
-          (client) =>
-            client
-              .updateProject({
-                projectId,
-                allowMultipleSeatsPerFamily: allow,
-                expectedDaemonEpoch,
-              })
-              .then(() => undefined),
-          origin,
-        ),
-      );
+      if (!capabilities.projectApprovalMode) {
+        reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("errors.unsupported", { operation: translateCurrent("showcase.permissions.title") })));
+        return Promise.resolve();
+      }
+      const remote = transportMode === "companion";
+      const saved = findPod(snapshot, projectId)?.defaultApprovalMode ?? "manual";
+      if (remote && mode !== null && remoteApprovalModeBlock(saved, mode) !== null) {
+        reportError(new DaemonClientError("POLICY_DENIED", translateCurrent("approvalMode.blocked.remote")));
+        return Promise.resolve();
+      }
+      return enqueueProject(origin, projectId, async () => {
+        const before = get().snapshot;
+        const pod = findPod(before, projectId);
+        if (!before || !pod || !isScopeOriginActive(get, origin)) return;
+        // What the daemon will do, shown at once: Smart falls back per CLI, untrusted agents and remote raises stay put.
+        const health = useHarnessHealth.getState().health;
+        const targets = new Map<SeatId, ApprovalMode>();
+        if (mode !== null) {
+          for (const seat of before.seats) {
+            if (seat.projectId !== projectId || seat.lifecycleState !== "active") continue;
+            const target = seatModeFor(mode, seat.smartApproval ?? healthFor(health, seat.harness)?.smartApproval);
+            if (target !== "manual" && seat.trustProfile !== "user_trusted") continue;
+            if (remote && remoteApprovalModeBlock(seat.approvalMode, target) !== null) continue;
+            if (target !== seat.approvalMode) targets.set(seat.seatId, target);
+          }
+        }
+        const previous = new Map(before.seats.filter((seat) => seat.projectId === projectId).map((seat) => [seat.seatId, seat.approvalMode]));
+        /** Whether a seat still shows this change or what came before it; anything else is a newer edit, left alone. */
+        const untouched = (seatId: SeatId, shown: ApprovalMode | undefined): boolean => shown !== undefined && (shown === targets.get(seatId) || shown === previous.get(seatId));
+        const withModes = (base: CampusSnapshot, podMode: ApprovalMode | null, modes: ReadonlyMap<SeatId, ApprovalMode>): CampusSnapshot => ({
+          ...patchPod(base, projectId, { defaultApprovalMode: podMode }),
+          seats: base.seats.map((seat) => {
+            const approvalMode = modes.get(seat.seatId);
+            return approvalMode === undefined || approvalMode === seat.approvalMode ? seat : { ...seat, approvalMode };
+          }),
+        });
+        set({ snapshot: withModes(before, mode, targets) });
+        try {
+          const outcome = await origin.client.setProjectApprovalMode(projectId, mode);
+          const current = get().snapshot;
+          if (!current || !isScopeOriginActive(get, origin)) return;
+          // Every seat in the answer, skipped ones included: they report the mode they kept.
+          const answered = outcome.seats.filter((seat) => untouched(seat.seatId, findSeat(current, seat.seatId)?.approvalMode));
+          const podShown = findPod(current, projectId)?.defaultApprovalMode ?? null;
+          const podMode = podShown === mode || podShown === (pod.defaultApprovalMode ?? null) ? outcome.pod.defaultApprovalMode : podShown;
+          set({ snapshot: withModes(current, podMode, new Map(answered.map((seat) => [seat.seatId, seat.approvalMode]))) });
+          const applied = outcome.seats.filter((seat) => seat.skipped === null);
+          // A stopped turn is announced by `turn_policy_interrupted`; only the deferred switch needs a word here.
+          const later = applied.filter((seat) => seat.appliesFrom === "next_turn");
+          const first = later.length === 1 && later[0] ? findSeat(current, later[0].seatId) : null;
+          if (first) {
+            pushToast({ tone: "info", title: translateCurrent("approvalMode.nextTurn", { name: first.displayName }) });
+          } else if (later.length > 1) {
+            pushToast({ tone: "info", title: translateCurrent("approvalMode.nextTurn.many", { count: later.length }) });
+          }
+        } catch (error) {
+          if (!isScopeOriginActive(get, origin)) return;
+          const current = get().snapshot;
+          if (current) {
+            // Undo only what still shows this change, so a newer edit is never rolled back.
+            const podNow = findPod(current, projectId);
+            const restore = new Map([...previous].filter(([seatId]) => targets.has(seatId) && findSeat(current, seatId)?.approvalMode === targets.get(seatId)));
+            const podMode = podNow?.defaultApprovalMode === mode ? pod.defaultApprovalMode : (podNow?.defaultApprovalMode ?? null);
+            set({ snapshot: withModes(current, podMode, restore) });
+          }
+          reportError(error);
+          // A newer edit to the same value looks like this one, so the daemon's own state settles the screen.
+          void origin.client.getCampusSnapshot().then(
+            (fresh) => {
+              if (isScopeOriginActive(get, origin)) get().setSnapshot(fresh);
+            },
+            () => undefined,
+          );
+        }
+      });
     },
 
     updateProject: async (request) => {
@@ -277,49 +416,35 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       }
     },
 
-    setProjectTrust: async (projectId, trusted, expectedRepoPath) => {
-      const { capabilities, snapshot, confirmedEpoch } = get();
-      if (confirmedEpoch === null || snapshot === null) {
-        reportError(new DaemonClientError("CONFLICT", "Cannot update workspace trust until an active daemon epoch is confirmed"));
-        return null;
-      }
-      if (!capabilities.workspaceTrust) {
-        reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("workspace.trust.unavailable")));
-        return null;
-      }
-      const origin = captureScopeOrigin(get, confirmedEpoch);
-      adjustSaving(origin, projectId, 1);
+    inspectProjectTrust: async (projectId) => {
+      const origin = captureScopeOrigin(get);
+      if (!get().capabilities.workspaceTrust) return { ok: false, message: translateCurrent("workspace.trust.unavailable") };
       try {
-        return await enqueueProject(origin, projectId, async () => {
-          if (!isScopeOriginActive(get, origin)) return null;
-          try {
-            if (expectedRepoPath !== undefined &&
-                get().snapshot?.projects.find(({ id }) => id === projectId)?.repoPath !== expectedRepoPath) {
-              throw new DaemonClientError("CONFLICT", "Project repository changed before workspace trust was updated");
-            }
-            const pod = await origin.client.setProjectTrust(projectId, trusted);
-            if (!isScopeOriginActive(get, origin)) return null;
-            const latest = get().snapshot;
-            if (latest) {
-              get().setSnapshot(patchPod(latest, pod.id, pod));
-            }
-            void settle(
-              origin.client.getCampusSnapshot().then((fresh) => {
-                if (isScopeOriginActive(get, origin) && origin.client.mode !== "companion") {
-                  get().setSnapshot(fresh);
-                }
-              }),
-              undefined,
-            );
-            return pod;
-          } catch (error) {
-            if (isScopeOriginActive(get, origin)) reportError(error);
-            return null;
-          }
-        });
-      } finally {
-        adjustSaving(origin, projectId, -1);
+        const inspection = await origin.client.inspectProjectTrust(projectId);
+        if (!isScopeOriginActive(get, origin)) return { ok: false, message: translateCurrent("trustReview.interrupted") };
+        return { ok: true, inspection };
+      } catch (error) {
+        const typed = toDaemonClientError(error);
+        return { ok: false, message: typed.code === "REVIEW_LIMIT_EXCEEDED" ? translateCurrent("trustReview.tooLarge") : typed.message };
       }
+    },
+
+    grantProjectTrust: async (inspection, expectedRepoPath) => {
+      const pod = await changeTrust(inspection.projectId, (client) => {
+        const current = get().snapshot?.projects.find(({ id }) => id === inspection.projectId);
+        if (current?.repoPath !== expectedRepoPath) {
+          throw new DaemonClientError("STALE_TRUST_HASH", "Project repository changed before workspace trust was updated");
+        }
+        return client.setProjectTrust(inspection.projectId, inspection.settingsHash, true);
+      });
+      return pod === "stale" ? "stale" : pod ? "granted" : "failed";
+    },
+
+    revokeProjectTrust: async (projectId) => {
+      const pod = await changeTrust(projectId, (client) => client.setProjectTrust(projectId, null, false));
+      if (pod !== "stale") return pod;
+      reportError(new DaemonClientError("STALE_TRUST_HASH", translateCurrent("trustReview.interrupted")));
+      return null;
     },
 
     completeLocalPath: async (prefix) => {
@@ -339,7 +464,7 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       try {
         const board = await origin.client.getWhiteboardSnapshot(projectId);
         if (!isScopeOriginActive(get, origin) || !tryClaimWhiteboardApply(projectId, dispatchGen)) return;
-        set((state) => ({ whiteboardsByProject: { ...state.whiteboardsByProject, [projectId]: board } }));
+        set((state) => ({ whiteboardsByProject: { ...state.whiteboardsByProject, [projectId]: retainWhiteboardDelivery(board, state.whiteboardsByProject[projectId]) } }));
       } catch (error) {
         if (isScopeOriginActive(get, origin)) reportError(error);
       }

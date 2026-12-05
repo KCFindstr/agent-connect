@@ -9,15 +9,21 @@
  * - Phase 4: blink & expression state machine transitions, reduced-motion freeze, and graceful
  *   optional eye-patch overlay hooks,
  * - Final calibration: eye patches share the head's exact grade with zero rim light, Claude's book
- *   hands off cleanly around the open-palm wave, the raised palm rises beside the head clear of the
- *   eyes, all 9 theme x mood grades stay luminous (never muddy / sticker-pop), and the lamp rim light
+ *   hands off cleanly around the open-palm wave, every hand stays in front of its shoulder with the
+ *   raised palm lifted ahead of the chest clear of the eyes, all 9 theme x mood grades stay luminous (never muddy / sticker-pop), and the lamp rim light
  *   stays continuous while characters walk.
  */
 import type { CampusSnapshot, DerivedAnimationState } from "@acr/shared-types";
 import {
+  BufferGeometry,
   DataTexture,
+  EqualStencilFunc,
+  Mesh,
+  NotEqualStencilFunc,
   Raycaster,
+  ReplaceStencilOp,
   RGBAFormat,
+  ShaderMaterial,
   UnsignedByteType,
   Vector3,
   type MeshBasicMaterial,
@@ -36,13 +42,12 @@ import { resolveCampusPalette } from "./palette";
 import { indexScene, type SeatHome } from "./sceneModel";
 import { seedProjects, seedSeats } from "../services/demo/seedCampus";
 import {
-  CHEER_RAISE_OFFSET_DEG,
   EYE_OVERLAY_RIM_SCALE,
   OPEN_PALM_PROP_FADE_START,
   OPEN_PALM_SWAP,
   RAISE_NEAR_DEG,
+  RAISE_REACH_DEG,
   RigAnimator,
-  STRETCH_RAISE_OFFSET_DEG,
   type RigAnimatorOptions,
   type RigFrameInput,
   type RigTextureSource,
@@ -52,10 +57,12 @@ import {
   BLINK_MIN_GAP_S,
   ExpressionStateMachine,
   IdleGestureScheduler,
+  RIG_EMOTES,
   TURN_DURATION_S,
   TURN_MIN_SCALE_X,
   TurnTransition,
   visitKindForAsset,
+  type RigEmote,
 } from "./RigChoreography";
 import { createDeformDrive, PartDeformer } from "./RigDeform";
 import { DEG } from "./SpringPhysics";
@@ -68,7 +75,15 @@ import {
   type RigDeformSpec,
   type RigManifest,
 } from "./types";
-import { getTransparentSortKey, pxPerUnit } from "./world3d";
+import {
+  characterMaterials,
+  createCharacterShadeUniforms,
+  FOCUS_STENCIL,
+  getTransparentSortKey,
+  pxPerUnit,
+  spriteArtMaterials,
+  SpriteQuad,
+} from "./world3d";
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) {
@@ -145,6 +160,17 @@ function phase4Files(spec: RigCharacterSpec): Set<string> {
   for (const arm of Object.values(spec.armVariants)) {
     if (arm) files.add(arm.file);
   }
+  if (spec.cup) files.add(spec.cup.file);
+  return files;
+}
+
+/** The same without the overhead and mouth art, as a pack that only ships the open palm. */
+function openPalmFiles(spec: RigCharacterSpec): Set<string> {
+  const files = phase4Files(spec);
+  for (const key of ["raisedArmNear", "raisedArmFar", "raisedBackArmNear", "raisedBackArmFar", "mouthArm"] as const) {
+    const arm = spec.armVariants[key];
+    if (arm) files.delete(arm.file);
+  }
   return files;
 }
 
@@ -176,16 +202,20 @@ function testManifestCalibrationAndPersonalities(manifest: RigManifest): void {
   const gpt = manifest.characters.gpt;
   assert(gemini !== undefined && claude !== undefined && gpt !== undefined, "all 3 CrossPets must exist");
 
-  // Phase 0: back-view zOrder tucks tails and wings cleanly behind backTorso.
+  // Phase 0: back-view zOrder tucks tails and the far wing behind backTorso. The near wing grows from the back that faces the viewer.
   assert(
     gemini.back.zOrder.indexOf("tail") < gemini.back.zOrder.indexOf("torso"),
     "gemini back tail must draw behind backTorso",
   );
   assert(
     gpt.back.zOrder.indexOf("tail") < gpt.back.zOrder.indexOf("torso") &&
-      gpt.back.zOrder.indexOf("wingNear") < gpt.back.zOrder.indexOf("torso") &&
       gpt.back.zOrder.indexOf("wingFar") < gpt.back.zOrder.indexOf("torso"),
-    "gpt back tail and wings must draw behind backTorso",
+    "gpt back tail and far wing must draw behind backTorso",
+  );
+  assert(
+    gpt.back.zOrder.indexOf("wingNear") > gpt.back.zOrder.indexOf("torso") &&
+      gpt.back.zOrder.indexOf("wingNear") < gpt.back.zOrder.indexOf("head"),
+    "gpt back near wing must draw on the back, behind the head",
   );
 
   // Phase 0: Claude book attached to armNear hand socket.
@@ -289,12 +319,12 @@ function testClaudeBookHandAttachment(manifest: RigManifest): void {
     "book should move noticeably with the arm when reading instead of floating at chest",
   );
 
-  // Pose 3: cheering (arm raised overhead).
+  // Pose 3: cheering (arm lifted in front of the chest).
   rig.triggerCelebration();
   for (let i = 0; i < 35; i += 1) rig.update(baseFrame({ dt, mood: "ready_hot" }));
   const cheer = measureSocketDistance();
   assert(cheer.err < 0.75, `book detached from hand socket while cheering: err=${cheer.err.toFixed(3)}`);
-  assert(cheer.bookY < rest.bookY - 25, "book should lift high with the raised hand when cheering");
+  assert(cheer.bookY < rest.bookY - 25, "book should lift with the raised hand when cheering");
 
   rig.destroy();
 }
@@ -783,115 +813,555 @@ function testClaudeBookOpenPalmHandOff(manifest: RigManifest): void {
   fallbackRig.destroy();
 }
 
-/** Hand-region centroids of each `openArmNear` (normalized texture px, measured by the pose-sheet tool). */
-const OPEN_PALM_CENTROID: Readonly<Record<string, readonly [number, number]>> = {
-  gemini: [0.744, 0.649],
-  claude: [0.751, 0.577],
-  gpt: [0.728, 0.451],
+/** Hand centroids (normalized texture px, measured from the art) of every arm image the rig can show. */
+const VARIANT_KEYS = ["openArmNear", "backArmNear", "backArmFar", "raisedArmNear", "raisedArmFar", "raisedBackArmNear", "raisedBackArmFar", "mouthArm", "sipArm", "holdArm"] as const;
+type HandArt = "armNear" | "armFar" | (typeof VARIANT_KEYS)[number];
+const HAND_CENTROID: Readonly<Record<string, Readonly<Record<HandArt, readonly [number, number]>>>> = {
+  gemini: {
+    armNear: [0.720, 0.791],
+    armFar: [0.723, 0.792],
+    openArmNear: [0.696, 0.765],
+    backArmNear: [0.766, 0.780],
+    backArmFar: [0.752, 0.785],
+    raisedArmNear: [0.427, 0.130],
+    raisedArmFar: [0.759, 0.126],
+    raisedBackArmNear: [0.751, 0.135],
+    raisedBackArmFar: [0.277, 0.135],
+    mouthArm: [0.781, 0.232],
+    sipArm: [0.64, 0.18],
+    holdArm: [0.6, 0.78],
+  },
+  claude: {
+    armNear: [0.759, 0.714],
+    armFar: [0.757, 0.701],
+    openArmNear: [0.748, 0.709],
+    backArmNear: [0.772, 0.750],
+    backArmFar: [0.771, 0.757],
+    raisedArmNear: [0.329, 0.211],
+    raisedArmFar: [0.687, 0.210],
+    raisedBackArmNear: [0.692, 0.202],
+    raisedBackArmFar: [0.304, 0.203],
+    mouthArm: [0.825, 0.219],
+    sipArm: [0.719, 0.231],
+    holdArm: [0.6, 0.72],
+  },
+  gpt: {
+    armNear: [0.780, 0.816],
+    armFar: [0.767, 0.813],
+    openArmNear: [0.747, 0.774],
+    backArmNear: [0.777, 0.830],
+    backArmFar: [0.786, 0.835],
+    raisedArmNear: [0.263, 0.204],
+    raisedArmFar: [0.732, 0.204],
+    raisedBackArmNear: [0.726, 0.200],
+    raisedBackArmFar: [0.257, 0.200],
+    mouthArm: [0.839, 0.245],
+    sipArm: [0.56, 0.21],
+    holdArm: [0.5, 0.76],
+  },
 };
 
-function testOpenPalmRaiseBesideHead(manifest: RigManifest): void {
-  // Forward raises (negative angles) parked the forward-pointing hand inside the chibi head silhouette.
-  assert(RAISE_NEAR_DEG + CHEER_RAISE_OFFSET_DEG > 90, "the default near-hand raise must sweep back and up (beside the head)");
+interface HandProbe {
+  /** Hand position ahead of the shoulder (rig px, positive = the way the character faces). */
+  forward: number;
+  /** Hand position above the shoulder (rig px). */
+  above: number;
+  x: number;
+  y: number;
+  file: string;
+  z: number;
+  variant: (typeof VARIANT_KEYS)[number] | null;
+}
+
+function probeHand(rig: RigAnimator, id: string, spec: RigCharacterSpec, name: "armNear" | "armFar"): HandProbe {
+  const arm = rig.partPose(name);
+  const art = HAND_CENTROID[id];
+  assert(arm !== null && art !== undefined, `${id} ${name} must exist`);
+  const variant = VARIANT_KEYS.find((k) => spec.armVariants[k]?.file === arm.spec.file) ?? null;
+  const [u, v] = art[variant ?? name];
+  const p = applyPosed(arm.posed, (u - arm.spec.pivot.x) * arm.spec.width, (v - arm.spec.pivot.y) * arm.spec.height);
+  return { forward: p.x - arm.posed.tx, above: arm.posed.ty - p.y, x: p.x, y: p.y, file: arm.spec.file, z: arm.mesh.matrix.elements[14]!, variant };
+}
+
+/** The hand is further out than its shoulder, on the shoulder's own side of the body. */
+function besideBody(hand: HandProbe, torsoX: number): boolean {
+  return Math.sign(hand.forward) === Math.sign(hand.x - hand.forward - torsoX);
+}
+
+function testHandsStayInFront(manifest: RigManifest): void {
+  assert(RAISE_NEAR_DEG < 0 && RAISE_REACH_DEG < 0, "lifted hands must travel forward (negative angles)");
+  assert(RAISE_NEAR_DEG + RAISE_REACH_DEG > -75, "the default reach must stop before the hand slips behind the head");
+  for (const bad of [133, 0, -9.5, -75.5, Number.NaN]) {
+    const cloned = structuredClone(rigsJson) as Record<string, unknown>;
+    const chars = cloned.characters as Record<string, Record<string, unknown>>;
+    const variants = chars.gemini!.armVariants as Record<string, Record<string, unknown>>;
+    variants.openArmNear = { ...variants.openArmNear!, raiseDeg: bad };
+    let threw = false;
+    try {
+      parseRigManifest(cloned);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `raiseDeg ${bad} must be rejected: it would put the hand behind the back or the head`);
+  }
+  const styles = ["typing", "reading", "sketching", "writing"] as const;
+  const visits = ["sip", "lounge", "play", "admire"] as const;
+  const seen = new Set<string>();
+  for (const id of ["gemini", "claude", "gpt"] as const) {
+    const spec = manifest.characters[id];
+    assert(spec !== undefined, `missing ${id}`);
+    const cases: { label: string; frame: Partial<RigFrameInput>; cheer?: boolean; mini?: boolean; emote?: RigEmote }[] = [
+      { label: "idle", frame: {} },
+      { label: "approval", frame: { mood: "awaiting_approval" } },
+      { label: "seated approval", frame: { mood: "awaiting_approval", station: { seatedPose: true, workStyle: "typing" } } },
+      { label: "sleep", frame: { mood: "idle_sleeping" } },
+      { label: "seated idle", frame: { station: { seatedPose: true, workStyle: "typing" } } },
+      { label: "cheer", frame: {}, cheer: true },
+      { label: "mini idle", frame: {}, mini: true },
+      { label: "mini work", frame: { mood: "running_turn" }, mini: true },
+      { label: "mini approval", frame: { mood: "awaiting_approval" }, mini: true },
+      { label: "mini cheer", frame: {}, cheer: true, mini: true },
+    ];
+    for (const workStyle of styles) {
+      for (const seatedPose of [true, false]) cases.push({ label: `${workStyle} ${seatedPose ? "seated" : "standing"}`, frame: { mood: "running_turn", station: { seatedPose, workStyle } } });
+    }
+    for (const visit of visits) cases.push({ label: `visit ${visit}`, frame: { visit } });
+    for (const emote of RIG_EMOTES) {
+      cases.push({ label: `emote ${emote}`, frame: {}, emote });
+      cases.push({ label: `emote ${emote} at the desk`, frame: { mood: "running_turn", station: { seatedPose: true, workStyle: "typing" } }, emote });
+    }
+    for (const back of [false, true]) {
+      for (const c of cases) {
+        const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false, compactArms: c.mini ?? false });
+        rig.setView(back);
+        rig.update(baseFrame({ reduceMotion: true }));
+        if (c.cheer) rig.triggerCelebration();
+        for (let i = 0; i < 300; i += 1) {
+          if (c.emote && i === 40) {
+            rig.playEmote(c.emote);
+            rig.talkFor(3);
+          }
+          rig.update(baseFrame({ dt: 1 / 30, ...c.frame }));
+          const head = rig.partPose("head");
+          const torso = rig.partPose("torso");
+          const eyes = spec.expressions.alert?.rect;
+          assert(head !== null && torso !== null && eyes !== undefined, `${id} ${c.label}: head, torso and eyes exist`);
+          // Standing approvals deliberately turn to face the viewer, so follow the live view.
+          const showsBack = rig.probe().back;
+          for (const name of ["armNear", "armFar"] as const) {
+            const tag = `${id} ${back ? "back" : "front"} ${c.label} ${name} f${i}`;
+            const hand = probeHand(rig, id, spec, name);
+            const overhead = hand.variant !== null && hand.variant.startsWith("raised");
+            // Behind the shoulder is only fine up in the air beside the head, on the way there from outside,
+            // and for the far arm seen from behind, which hangs at its own side of the body.
+            const beside = besideBody(hand, torso.posed.tx);
+            const sweeping = hand.variant === "raisedArmNear" && spec.armVariants.raisedArmNear?.frontFrom !== null && beside;
+            const hangsBehind = showsBack && name === "armFar" && beside && hand.above < 0;
+            assert(hand.forward > -4 || (overhead && hand.above > 10) || sweeping || hangsBehind, `${tag}: hand went behind its shoulder (${hand.forward.toFixed(1)}, ${hand.above.toFixed(1)} up)`);
+            if (showsBack) {
+              const covered = name === "armFar" ? torso : head;
+              assert(hand.z < covered.mesh.matrix.elements[14]!, `${tag}: draws behind the ${name === "armFar" ? "torso" : "hair"}`);
+              if (name === "armNear") assert(hand.z > torso.mesh.matrix.elements[14]!, `${tag}: the near arm draws over the torso`);
+              const backArt = name === "armNear" ? (["backArmNear", "raisedBackArmNear"] as const) : (["backArmFar", "raisedBackArmFar"] as const);
+              assert(backArt.some((key) => spec.armVariants[key]?.file === hand.file), `${tag}: back views keep the back arm art`);
+            } else if (overhead) {
+              assert(hand.z < head.mesh.matrix.elements[14]!, `${tag}: an overhead arm never covers the face`);
+            } else {
+              const eyeBottom = applyPosed(head.posed, eyes.x + eyes.w / 2 - head.spec.pivot.x * head.spec.width, eyes.y + eyes.h - head.spec.pivot.y * head.spec.height);
+              assert(hand.y > eyeBottom.y, `${tag}: hand must stay below the eyes (${hand.y.toFixed(1)} vs ${eyeBottom.y.toFixed(1)})`);
+            }
+          }
+        }
+        rig.destroy();
+      }
+    }
+    // Idle gestures play out on their own schedule: hands stay in front through every one of them.
+    const idleRig = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
+    for (let i = 0; i < 9000; i += 1) {
+      idleRig.update(baseFrame({ dt: 1 / 30 }));
+      const gesture = idleRig.probe().gesture;
+      if (gesture === null) continue;
+      seen.add(gesture);
+      const torso = idleRig.partPose("torso");
+      assert(torso !== null, `${id}: torso exists`);
+      for (const name of ["armNear", "armFar"] as const) {
+        const hand = probeHand(idleRig, id, spec, name);
+        const overhead = hand.variant !== null && hand.variant.startsWith("raised");
+        const sweeping = hand.variant === "raisedArmNear" && spec.armVariants.raisedArmNear?.frontFrom !== null && besideBody(hand, torso.posed.tx);
+        assert(hand.forward > -4 || (overhead && hand.above > 10) || sweeping, `${id} gesture ${gesture} ${name}: hand went behind its shoulder (${hand.forward.toFixed(1)})`);
+      }
+    }
+    idleRig.destroy();
+  }
+  assert(seen.has("stretch") && seen.has("yawn"), `idle runs must cover stretch and yawn (saw ${[...seen].join(", ")})`);
+}
+
+/** Requested emotes play once, show on her face, and stop when she is picked up. */
+function testRequestedEmotes(manifest: RigManifest): void {
+  for (const id of ["gemini", "claude", "gpt"] as const) {
+    const spec = manifest.characters[id];
+    assert(spec !== undefined, `missing ${id}`);
+    const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
+    const run = (seconds: number, frame: Partial<RigFrameInput> = {}): void => {
+      for (let t = 0; t < seconds; t += 1 / 30) rig.update(baseFrame({ dt: 1 / 30, ...frame }));
+    };
+    run(1);
+    const rest = probeHand(rig, id, spec, "armNear").y;
+    rig.playEmote("wave");
+    run(0.9);
+    assert(rig.probe().emote === "wave" && rig.probe().expressionTarget === "happy", `${id}: a wave smiles`);
+    assert(probeHand(rig, id, spec, "armNear").y < rest - 8, `${id}: a wave lifts the near hand (screen-up is negative)`);
+    run(2.5);
+    assert(rig.probe().emote === null && Math.abs(probeHand(rig, id, spec, "armNear").y - rest) < 6, `${id}: the hand comes back down`);
+    rig.playEmote("focused");
+    run(0.2);
+    assert(rig.probe().expressionTarget === "focused", `${id}: focused face`);
+    rig.playEmote("think");
+    run(0.2, { dragging: true });
+    assert(rig.probe().emote === null, `${id}: picking her up ends an emote`);
+    rig.playEmote("nod");
+    run(0.1, { mood: "idle_sleeping" });
+    assert(rig.probe().emote === null, `${id}: asleep means no emotes`);
+    rig.destroy();
+  }
+}
+
+/** Overhead arms, the hand at the mouth and the held cup (art package ART1). */
+function testOverheadMouthAndCup(manifest: RigManifest): void {
+  const withVariant = (key: string, patch: Record<string, unknown>): unknown => {
+    const cloned = structuredClone(rigsJson) as Record<string, unknown>;
+    const chars = cloned.characters as Record<string, Record<string, unknown>>;
+    const variants = chars.gemini!.armVariants as Record<string, Record<string, unknown>>;
+    variants[key] = { ...variants[key]!, ...patch };
+    return cloned;
+  };
+  for (const [key, patch] of [
+    ["raisedArmNear", { raiseDeg: 31 }],
+    ["raisedArmFar", { raiseDeg: -31 }],
+    ["raisedBackArmNear", { raiseDeg: 90 }],
+    ["mouthArm", { raiseDeg: 60 }],
+    ["mouthArm", { frontFrom: 1.5 }],
+    ["raisedArmNear", { frontFrom: -0.1 }],
+    ["mouthArm", { hand: { x: "a", y: 0 } }],
+  ] as const) {
+    let threw = false;
+    try {
+      parseRigManifest(withVariant(key, patch));
+    } catch {
+      threw = true;
+    }
+    assert(threw, `${key} ${JSON.stringify(patch)} must be rejected`);
+  }
+  for (const id of ["gemini", "claude", "gpt"] as const) {
+    const spec = manifest.characters[id];
+    assert(spec !== undefined && spec.cup !== null, `${id} needs a cup`);
+    const make = (): RigAnimator => createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
+    const eyes = spec.expressions.alert!.rect;
+    const faceBox = (rig: RigAnimator): { left: number; right: number; eyeLine: number } => {
+      const head = rig.partPose("head")!;
+      const at = (x: number, y: number): { x: number; y: number } => applyPosed(head.posed, x - head.spec.pivot.x * head.spec.width, y - head.spec.pivot.y * head.spec.height);
+      return { left: at(eyes.x, eyes.y).x, right: at(eyes.x + eyes.w, eyes.y).x, eyeLine: at(eyes.x + eyes.w / 2, eyes.y + eyes.h / 2).y };
+    };
+
+    // Cheer: both arms up in a V, hands at or above the shoulders and outside the face, then back to rest art.
+    for (const back of [false, true]) {
+      const rig = make();
+      rig.setView(back);
+      for (let i = 0; i < 40; i += 1) rig.update(baseFrame({ station: { seatedPose: true, workStyle: "typing" } }));
+      const low = { near: probeHand(rig, id, spec, "armNear").above, far: probeHand(rig, id, spec, "armFar").above };
+      rig.triggerCelebration();
+      let checked = 0;
+      for (let i = 0; i < 50; i += 1) {
+        rig.update(baseFrame({ station: { seatedPose: true, workStyle: "typing" } }));
+        if (i < 30) continue;
+        const showsBack = rig.probe().back;
+        const near = probeHand(rig, id, spec, "armNear");
+        const far = probeHand(rig, id, spec, "armFar");
+        assert(near.variant === (showsBack ? "raisedBackArmNear" : "raisedArmNear") && far.variant === (showsBack ? "raisedBackArmFar" : "raisedArmFar"), `${id}: cheer uses the overhead art (${String(near.variant)}, ${String(far.variant)})`);
+        assert(near.above > -3 && far.above > -3 && near.above - low.near > 20 && far.above - low.far > 20, `${id}: cheering hands are up (${near.above.toFixed(1)}, ${far.above.toFixed(1)})`);
+        assert(Math.sign(near.forward) === -Math.sign(far.forward), `${id}: the arms open to both sides`);
+        if (!showsBack) {
+          const face = faceBox(rig);
+          assert(near.x < face.left && far.x > face.right, `${id}: overhead hands stay off the face`);
+        }
+        checked += 1;
+      }
+      assert(checked === 20, `${id}: cheer checked`);
+      for (let i = 0; i < 240; i += 1) rig.update(baseFrame({ station: { seatedPose: true, workStyle: "typing" } }));
+      assert(!String(probeHand(rig, id, spec, "armNear").variant).startsWith("raised"), `${id}: the arms come back down`);
+      rig.destroy();
+    }
+
+    // Approval raises one hand beside the head, with the far hand at rest.
+    const tinted = (s: RigCharacterSpec): RigCharacterSpec => ({ ...s, front: { ...s.front, parts: { ...s.front.parts, armFar: { ...s.front.parts.armFar!, farTint: true } } } });
+    const ask = createRig(manifest, id, makeStubLoader(phase4Files(spec)), tinted, { idleGestures: false });
+    for (let i = 0; i < 90; i += 1) ask.update(baseFrame({ mood: "awaiting_approval" }));
+    assert(probeHand(ask, id, spec, "armNear").variant === "raisedArmNear" && probeHand(ask, id, spec, "armFar").variant === null, `${id}: approval raises the near hand only`);
+    const farRest = ask.partPose("armFar")!;
+    assert(farRest.mesh.material.color.r < 1, `${id}: the resting far arm keeps its shade`);
+    ask.triggerCelebration();
+    for (let i = 0; i < 40; i += 1) ask.update(baseFrame());
+    assert(ask.partPose("armFar")!.mesh.material.color.r === 1, `${id}: an overhead far arm is fully lit`);
+    for (let i = 0; i < 240; i += 1) ask.update(baseFrame());
+    assert(ask.partPose("armFar")!.mesh.material.color.r < 1, `${id}: and shaded again at rest`);
+    ask.destroy();
+    const drawnShade = make();
+    for (let i = 0; i < 60; i += 1) drawnShade.update(baseFrame());
+    assert(spec.front.parts.armFar!.farTint || drawnShade.partPose("armFar")!.mesh.material.color.r === 1, `${id}: an arm whose shade is drawn is not shaded again`);
+    drawnShade.destroy();
+
+    // Sipping. The drawn rest arm holds the cup at the waist, behind the face; the sip arm holds it at the lips, in
+    // front of the face and below the eyes. Without the rest drawing the mouth arm carries the loose cup between
+    // sips, and without any drawn cup the loose cup rides in the mouth arm throughout.
+    const sipFile = spec.armVariants.sipArm?.file;
+    const holdFile = spec.armVariants.holdArm?.file;
+    assert(sipFile !== undefined && holdFile !== undefined, `${id}: the pack ships the arms that hold the cup`);
+    for (const how of ["drawn cup arms", "sip art only", "loose cup"] as const) {
+      const files = phase4Files(spec);
+      if (how !== "drawn cup arms") files.delete(holdFile);
+      if (how === "loose cup") files.delete(sipFile);
+      const sip = createRig(manifest, id, makeStubLoader(files), undefined, { idleGestures: false });
+      let atMouth = 0;
+      let lowered = 0;
+      let mouthArm = 0;
+      for (let i = 0; i < 420; i += 1) {
+        sip.update(baseFrame({ visit: "sip" }));
+        if (i < 60) continue;
+        const held = sip.heldProbe();
+        const hand = probeHand(sip, id, spec, "armNear");
+        const eyeLine = faceBox(sip).eyeLine;
+        const headZ = sip.partPose("head")!.mesh.matrix.elements[14]!;
+        if (hand.variant === "sipArm") {
+          atMouth += 1;
+          assert(how !== "loose cup" && held.cup === null && held.forearmInFront, `${id} ${how}: the hand at the mouth holds its own cup, in front of the face`);
+          assert(hand.y > eyeLine + 4, `${id} ${how}: the sipping hand stays below the eyes (${(hand.y - eyeLine).toFixed(1)})`);
+          continue;
+        }
+        if (hand.variant === "holdArm") {
+          lowered += 1;
+          assert(how === "drawn cup arms" && held.cup === null && !held.forearmInFront && hand.z < headZ, `${id} ${how}: the cup drawn in the lowered hand stays behind the face`);
+          continue;
+        }
+        assert(how !== "drawn cup arms", `${id} ${how}: with the drawn cup arms, drinking shows only them (${String(hand.variant)})`);
+        assert(hand.variant === "mouthArm", `${id} ${how}: the loose cup rides in the bent mouth arm (${String(hand.variant)})`);
+        mouthArm += 1;
+        assert(held.cup !== null && held.cup.opacity > 0.99, `${id} ${how}: the cup stays in her hand`);
+        assert(held.forearmInFront && held.cup.z > headZ, `${id} ${how}: forearm and cup draw in front of the face`);
+        const arm = sip.partPose("armNear")!;
+        const grip = spec.armVariants.mouthArm!.hand ?? { x: HAND_CENTROID[id]!.mouthArm[0], y: HAND_CENTROID[id]!.mouthArm[1] };
+        const at = applyPosed(arm.posed, (grip.x - arm.spec.pivot.x) * arm.spec.width, (grip.y - arm.spec.pivot.y) * arm.spec.height);
+        assert(Math.hypot(held.cup.x - at.x, held.cup.y - at.y) < 1, `${id} ${how}: the cup follows the grip`);
+        assert(Math.hypot(held.cup.x - hand.x, held.cup.y - hand.y) < 9, `${id} ${how}: the grip is on the hand`);
+        assert(held.cup.y > eyeLine + 4 && hand.y > eyeLine + 4, `${id} ${how}: cup and hand stay below the eyes (${(held.cup.y - eyeLine).toFixed(1)}, ${(hand.y - eyeLine).toFixed(1)})`);
+      }
+      if (how === "drawn cup arms") assert(atMouth > 30 && lowered > 200 && mouthArm === 0, `${id} ${how}: she sips and rests (${atMouth}, ${lowered})`);
+      else if (how === "sip art only") assert(atMouth > 20 && mouthArm > 200, `${id} ${how}: she sips and rests (${atMouth}, ${mouthArm})`);
+      else assert(atMouth === 0 && mouthArm > 300, `${id} ${how}: the mouth arm carries the cup (${mouthArm})`);
+      for (let i = 0; i < 90; i += 1) sip.update(baseFrame());
+      assert(sip.heldProbe().cup === null && !sip.heldProbe().forearmInFront, `${id} ${how}: the cup goes away after the visit`);
+      sip.setView(true);
+      for (let i = 0; i < 90; i += 1) sip.update(baseFrame({ visit: "sip" }));
+      assert(!sip.probe().back || sip.heldProbe().cup === null, `${id} ${how}: no floating cup from behind`);
+      sip.destroy();
+    }
+
+    // Without the art, the older poses still work.
+    const plain = createRig(manifest, id, makeStubLoader(openPalmFiles(spec)), undefined, { idleGestures: false });
+    for (let i = 0; i < 90; i += 1) plain.update(baseFrame({ mood: "awaiting_approval" }));
+    assert(probeHand(plain, id, spec, "armNear").variant === "openArmNear", `${id}: falls back to the open palm`);
+    plain.destroy();
+  }
+}
+
+/** Short chibi arms: only the hand of a raised arm passes over the hair, and a hanging far arm stays put. */
+function testSplitRaisedArm(): void {
+  const cloned = structuredClone(rigsJson) as Record<string, unknown>;
+  const characters = cloned.characters as Record<string, Record<string, unknown>>;
+  const arms = characters.gemini!.armVariants as Record<string, Record<string, unknown>>;
+  arms.raisedArmNear = { ...arms.raisedArmNear, frontFrom: 0.4, inFront: true, raiseDeg: -50 };
+  const front = (characters.gemini!.front as Record<string, Record<string, Record<string, unknown>>>).parts!;
+  front.armFar = { ...front.armFar, restDeg: -6, restBendDeg: 30 };
+  const manifest = parseRigManifest(cloned);
+  const spec = manifest.characters.gemini!;
+  const make = (): RigAnimator => createRig(manifest, "gemini", makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
+
+  const rig = make();
+  for (let i = 0; i < 40; i += 1) rig.update(baseFrame());
+  assert(!rig.heldProbe().forearmInFront, "a hanging arm has nothing in front of the head");
+  rig.triggerCelebration();
+  let raised = 0;
+  for (let i = 0; i < 60; i += 1) {
+    rig.update(baseFrame());
+    const near = probeHand(rig, "gemini", spec, "armNear");
+    const up = near.variant === "raisedArmNear";
+    assert(rig.heldProbe().forearmInFront === up, "the hand draws over the head exactly while the arm is raised");
+    if (!up) continue;
+    raised += 1;
+    const head = rig.partPose("head")!;
+    assert(near.z < head.mesh.matrix.elements[14]!, "the shoulder stays under the hair");
+    assert(near.forward < 0, `the arm sweeps up from outside, never across the face (${near.forward.toFixed(1)})`);
+  }
+  assert(raised > 30, `the arm is raised (${raised} frames)`);
+  rig.destroy();
+
+  const rest = make();
+  for (let i = 0; i < 60; i += 1) rest.update(baseFrame());
+  const hanging = probeHand(rest, "gemini", spec, "armFar");
+  let sips = 0;
+  for (let i = 0; i < 420; i += 1) {
+    rest.update(baseFrame({ visit: "sip" }));
+    if (i < 60) continue;
+    const lifted = probeHand(rest, "gemini", spec, "armNear").variant;
+    sips += lifted === "sipArm" ? 1 : 0;
+    const far = probeHand(rest, "gemini", spec, "armFar");
+    assert(Math.abs(far.forward - hanging.forward) < 8 && Math.abs(far.above - hanging.above) < 8, "the far hand hangs while the near hand lifts the cup");
+  }
+  assert(sips > 30, `she sips (${sips} frames)`);
+  rest.destroy();
+
+  for (const value of [61, -61, "20"]) {
+    const bad = structuredClone(cloned) as { characters: Record<string, { front: { parts: Record<string, Record<string, unknown>> } }> };
+    bad.characters.gemini!.front.parts.armFar!.restBendDeg = value;
+    let threw = false;
+    try {
+      parseRigManifest(bad);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `restBendDeg ${String(value)} must be rejected`);
+  }
+}
+
+/**
+ * Drinking shows the arms drawn with the cup in the hand (at rest, halfway, at the lips), the hand gliding from one
+ * drawing to the next; a yawn keeps the empty hand at the mouth.
+ */
+function testSipArmHoldsTheCup(manifest: RigManifest): void {
+  for (const id of ["gemini", "claude", "gpt"] as const) {
+    const spec = manifest.characters[id];
+    assert(spec !== undefined, `missing ${id}`);
+    testSipArmOf(manifest, id, spec);
+  }
+}
+
+function testSipArmOf(manifest: RigManifest, id: string, spec: RigCharacterSpec): void {
+  const { sipArm, mouthArm, holdArm } = spec.armVariants;
+  assert(sipArm !== undefined && mouthArm !== undefined && holdArm !== undefined, `${id}: the pack ships the cup arms and the mouth arm`);
+  assert(sipArm.hand !== null && holdArm.hand !== null, `${id}: each cup arm marks its hand`);
+  const cupFiles = [holdArm.file, sipArm.file];
+  /** An equal-power crossfade: the two opacities' squares add up to one. */
+  const equalPower = (a: number, b: number): boolean => Math.abs(a * a + b * b - 1) < 0.01;
+
+  for (const how of ["visit", "emote"] as const) {
+    const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
+    for (let i = 0; i < 60; i += 1) rig.update(baseFrame());
+    if (how === "emote") rig.playEmote("coffee");
+    let sipping = 0;
+    let lowered = 0;
+    let swaps = 0;
+    let fading = 0;
+    let taking = 0;
+    // The drawing on screen (index in `cupFiles`) and its hand a frame ago.
+    let shown = -1;
+    let prevHand: { x: number; y: number } | null = null;
+    for (let i = 0; i < 360; i += 1) {
+      rig.update(baseFrame({ visit: how === "visit" ? "sip" : null }));
+      const arm = rig.partPose("armNear")!;
+      const held = rig.heldProbe();
+      const fadeIn = held.crossfading;
+      assert(arm.spec.file !== mouthArm.file, `${id} ${how}: drinking never shows the empty hand at the mouth`);
+      assert(held.cup === null, `${id} ${how}: the cup drawn in the hand replaces the loose cup, from the moment she takes it`);
+      const at = cupFiles.indexOf(arm.spec.file);
+      if (at < 0) {
+        // Taking the cup: the rest drawing crossfades in over the plain arm.
+        if (fadeIn) {
+          taking += 1;
+          assert(fadeIn.file === holdArm.file, `${id} ${how}: she takes the cup in the rest drawing (${fadeIn.file})`);
+          assert(equalPower(arm.opacity, fadeIn.opacity), `${id} ${how}: the plain arm and the rest drawing crossfade (${arm.opacity.toFixed(2)}, ${fadeIn.opacity.toFixed(2)})`);
+        }
+        shown = -1;
+        prevHand = null;
+        continue;
+      }
+      if (fadeIn) {
+        // On the way up and down only the lips drawing crossfades in, over the rest drawing.
+        fading += 1;
+        assert(at === 0 && fadeIn.file === sipArm.file, `${id} ${how}: the lips drawing crossfades in over the rest drawing (${fadeIn.file})`);
+        assert(equalPower(arm.opacity, fadeIn.opacity), `${id} ${how}: the two drawings crossfade (${arm.opacity.toFixed(2)}, ${fadeIn.opacity.toFixed(2)})`);
+      } else {
+        assert(arm.opacity > 0.999, `${id} ${how}: a drawing on its own is opaque (${arm.opacity.toFixed(2)})`);
+      }
+      // Neither drawing travels in between: each stays where it is drawn (breathing, tipped at the lips).
+      const hand = probeHand(rig, id, spec, "armNear");
+      if (at === shown && prevHand) assert(Math.hypot(hand.x - prevHand.x, hand.y - prevHand.y) < 1, `${id} ${how}: the drawn arm stays where it is drawn`);
+      if (at !== shown && shown >= 0) swaps += 1;
+      shown = at;
+      prevHand = { x: hand.x, y: hand.y };
+      if (arm.spec.file === sipArm.file) {
+        sipping += 1;
+        assert(held.forearmInFront, `${id} ${how}: the hand and its cup draw in front of the face`);
+      } else {
+        lowered += 1;
+      }
+    }
+    assert(sipping > 20 && lowered > 20 && swaps >= 1, `${id} ${how}: she lifts the cup and lowers it again (${sipping}, ${lowered}, ${swaps} swaps)`);
+    assert(fading > 8, `${id} ${how}: the two drawings crossfade on the way (${fading} frames)`);
+    assert(taking > 2, `${id} ${how}: the rest drawing crossfades in as she takes the cup (${taking} frames)`);
+    rig.destroy();
+  }
+
+  // An idle yawn still covers the mouth with the empty hand.
+  const idle = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
+  let yawning = 0;
+  for (let i = 0; i < 9000 && yawning < 10; i += 1) {
+    idle.update(baseFrame({ dt: 1 / 30 }));
+    if (idle.probe().gesture !== "yawn") continue;
+    const file = idle.partPose("armNear")!.spec.file;
+    assert(!cupFiles.includes(file), `${id}: a yawn never shows the cup`);
+    if (file === mouthArm.file) yawning += 1;
+  }
+  assert(yawning >= 10, `${id}: the yawn uses the empty mouth arm (${yawning} frames)`);
+  idle.destroy();
+}
+
+function testOpenPalmRaiseInFront(manifest: RigManifest): void {
   for (const id of ["gemini", "claude", "gpt"] as const) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id}`);
     const raiseDeg = spec.armVariants.openArmNear?.raiseDeg ?? null;
-    assert(raiseDeg !== null && raiseDeg + CHEER_RAISE_OFFSET_DEG - 12 > 90, `${id} openArmNear.raiseDeg must be calibrated to a backward raise`);
+    assert(raiseDeg !== null && raiseDeg < 0, `${id} openArmNear.raiseDeg must be calibrated to a forward raise`);
     const openFile = spec.armVariants.openArmNear?.file;
-    const eyes = spec.expressions.alert?.rect;
-    const palm = OPEN_PALM_CENTROID[id];
-    assert(openFile !== undefined && eyes !== undefined && palm !== undefined, `${id} needs openArmNear + alert eyes`);
+    assert(openFile !== undefined, `${id} needs openArmNear`);
     for (const pose of ["approval", "celebrate"] as const) {
-      const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
-      assert(rig.raiseNearDeg === raiseDeg, `${id} rig must use its calibrated raise angle`);
+      const rest = createRig(manifest, id, makeStubLoader(openPalmFiles(spec)), undefined, { idleGestures: false });
+      for (let i = 0; i < 40; i += 1) rest.update(baseFrame());
+      const restHand = probeHand(rest, id, spec, "armNear");
+      rest.destroy();
+      const rig = createRig(manifest, id, makeStubLoader(openPalmFiles(spec)), undefined, { idleGestures: false });
+      assert(Math.abs(rig.raiseNearDeg - raiseDeg) < 1e-9, `${id} rig must use its calibrated raise angle`);
       if (pose === "celebrate") rig.triggerCelebration();
       let checked = 0;
       let liftSum = 0;
       for (let i = 0; i < 110; i += 1) {
         rig.update(baseFrame({ mood: pose === "approval" ? "awaiting_approval" : "ready_hot" }));
-        const arm = rig.partPose("armNear");
-        const head = rig.partPose("head");
-        assert(arm !== null && head !== null, `${id} arm + head must exist`);
-        if (arm.spec.file !== openFile || i < 40) continue;
+        const hand = probeHand(rig, id, spec, "armNear");
+        if (hand.file !== openFile || i < 40) continue;
         checked += 1;
-        const hand = applyPosed(arm.posed, (palm[0] - arm.spec.pivot.x) * arm.spec.width, (palm[1] - arm.spec.pivot.y) * arm.spec.height);
-        const hs = head.spec;
-        const eyeLeft = applyPosed(head.posed, eyes.x - hs.pivot.x * hs.width, eyes.y + eyes.h / 2 - hs.pivot.y * hs.height);
-        const eyeTop = applyPosed(head.posed, eyes.x + eyes.w / 2 - hs.pivot.x * hs.width, eyes.y - hs.pivot.y * hs.height);
-        liftSum += arm.posed.ty - hand.y;
-        assert(hand.y < arm.posed.ty + 10, `${id} ${pose}: palm never drops below shoulder level while waving (${hand.y.toFixed(1)} vs ${arm.posed.ty.toFixed(1)})`);
-        assert(hand.x < eyeLeft.x - 12, `${id} ${pose}: raised palm must stay clear of the eyes (${hand.x.toFixed(1)} vs ${eyeLeft.x.toFixed(1)})`);
-        assert(hand.y > eyeTop.y - 40, `${id} ${pose}: raised palm stays beside the head, not above it (hidden)`);
+        liftSum += hand.above - restHand.above;
+        assert(hand.forward > 12, `${id} ${pose}: the raised palm stays well ahead of the shoulder (${hand.forward.toFixed(1)})`);
       }
       assert(checked > 20, `${id} ${pose}: open palm must stay raised long enough to check (${checked} frames)`);
-      assert(liftSum / checked > 4, `${id} ${pose}: palm must wave above the shoulder on average (${(liftSum / checked).toFixed(1)} rig px)`);
+      assert(liftSum / checked > 10, `${id} ${pose}: the palm must lift clearly above its rest height (${(liftSum / checked).toFixed(1)} rig px)`);
       rig.destroy();
-    }
-
-    // P2-2: Front stretch keeps 0 deg extra raise offset so palm stays beside the head, and seated back approval
-    // swaps to openArmNear lifted in front of backHead in BOTH facings (+1 and -1), restoring backArmNear on lower.
-    assert(STRETCH_RAISE_OFFSET_DEG === 0, `STRETCH_RAISE_OFFSET_DEG must be 0, got ${STRETCH_RAISE_OFFSET_DEG}`);
-    for (const facing of [1, -1] as const) {
-      const backRig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
-      backRig.setFacing(facing);
-      backRig.setView(true);
-      for (let i = 0; i < 60; i += 1) {
-        backRig.update(
-          baseFrame({
-            mood: "awaiting_approval",
-            station: { seatedPose: true, workStyle: "typing" },
-            reduceMotion: i === 0,
-          }),
-        );
-      }
-      const backArm = backRig.partPose("armNear");
-      const backHead = backRig.partPose("head");
-      assert(backArm !== null && backHead !== null, `${id} back seated approval (facing=${facing}) needs armNear & head`);
-      assert(backArm.spec.file === openFile, `${id} back seated approval (facing=${facing}) must swap to openArmNear`);
-      assert(
-        backArm.mesh.matrix.elements[14]! > backHead.mesh.matrix.elements[14]!,
-        `${id} back seated approval (facing=${facing}): raised openArmNear must draw in front of backHead hair`,
-      );
-      backRig.setDepthOrder(10);
-      const armSort = getTransparentSortKey(backArm.mesh.children[0]!);
-      const headSort = getTransparentSortKey(backHead.mesh.children[0]!);
-      assert(
-        armSort !== undefined && headSort !== undefined && armSort.depth > headSort.depth,
-        `${id} back seated approval (facing=${facing}): edge sort key after setDepthOrder must match raised mesh depth`,
-      );
-      const backHand = applyPosed(
-        backArm.posed,
-        (palm[0] - backArm.spec.pivot.x) * backArm.spec.width,
-        (palm[1] - backArm.spec.pivot.y) * backArm.spec.height,
-      );
-      assert(backHand.y < backArm.posed.ty + 10, `${id} back seated approval (facing=${facing}): raised palm stays above shoulder`);
-      // Lowering hand restores backArmNear behind backHead!
-      for (let i = 0; i < 120; i += 1) {
-        backRig.update(baseFrame({ mood: "ready_hot", station: { seatedPose: true, workStyle: "typing" } }));
-      }
-      const loweredArm = backRig.partPose("armNear");
-      const loweredHead = backRig.partPose("head");
-      assert(loweredArm !== null && loweredHead !== null, `${id} lowered back arm & head must exist`);
-      assert(
-        loweredArm.spec.file === spec.armVariants.backArmNear?.file,
-        `${id} lowering back approval arm must restore backArmNear`,
-      );
-      assert(
-        loweredArm.mesh.matrix.elements[14]! < loweredHead.mesh.matrix.elements[14]!,
-        `${id} lowered back arm must return behind backHead`,
-      );
-      backRig.destroy();
     }
   }
 
   // Round 7 P2-1: Drive Claude seated back-view raise & lower directly through `CharacterLayer.update(...)`
-  // in BOTH facings (+1 via faceDir=(0,-1), -1 via faceDir=(-1,0)), asserting `getTransparentSortKey` matches
-  // live mesh depth on the EXACT FIRST raised frame and EXACT FIRST lowered frame!
+  // in BOTH facings (+1 via faceDir=(0,-1), -1 via faceDir=(-1,0)), asserting the back arm keeps its slot
+  // between torso and hair, with `getTransparentSortKey` matching live mesh depth on every frame.
   {
     const claudeSpec = manifest.characters.claude!;
-    const openFile = claudeSpec.armVariants.openArmNear!.file;
-    const backFile = claudeSpec.armVariants.backArmNear!.file;
+    const backFiles = new Set([claudeSpec.armVariants.backArmNear!.file, claudeSpec.armVariants.raisedBackArmNear!.file]);
     const stubLoader = makeStubLoader(phase4Files(claudeSpec)) as unknown as AssetPackLoader;
     const furniture = createFallbackFurnitureManifest();
     const palette = resolveCampusPalette();
@@ -984,53 +1454,33 @@ function testOpenPalmRaiseBesideHead(manifest: RigManifest): void {
       const rig = layer.getLeadRig("seat-claude-depth");
       assert(rig !== null && rig.probe().back && rig.probe().facing === facing, `CharacterLayer seated back setup facing=${facing}`);
 
-      // Trigger awaiting_approval and assert on the EXACT FIRST raised frame!
+      const assertSlot = (label: string): number => {
+        const arm = rig.partPose("armNear");
+        const head = rig.partPose("head");
+        const torso = rig.partPose("torso");
+        assert(arm !== null && head !== null && torso !== null, "CharacterLayer back arm, head & torso must exist");
+        assert(backFiles.has(arm.spec.file), `facing=${facing} ${label}: back view keeps back arm art (${arm.spec.file})`);
+        const z = (pose: typeof arm): number => pose.mesh.matrix.elements[14]!;
+        const key = (pose: typeof arm): number => getTransparentSortKey(pose.mesh.children[0]!)?.depth ?? Number.NaN;
+        assert(z(torso) < z(arm) && z(arm) < z(head), `facing=${facing} ${label}: arm mesh sits between torso and hair`);
+        assert(key(torso) < key(arm) && key(arm) < key(head), `facing=${facing} ${label}: transparent sort key lagged mesh depth`);
+        return probeHand(rig, "claude", claudeSpec, "armNear").above;
+      };
+      const rest = assertSlot("rest");
       layer.sync(indexScene(makeSnap(true), furniture), homes);
-      let checkedFirstRaise = false;
+      let raised = rest;
       for (let i = 0; i < 90; i += 1) {
         layer.update(frameCtx);
-        const arm = rig.partPose("armNear");
-        const head = rig.partPose("head");
-        assert(arm !== null && head !== null, "CharacterLayer back arm & head must exist");
-        if (arm.spec.file === openFile) {
-          const armZ = arm.mesh.matrix.elements[14]!;
-          const headZ = head.mesh.matrix.elements[14]!;
-          const armSort = getTransparentSortKey(arm.mesh.children[0]!);
-          const headSort = getTransparentSortKey(head.mesh.children[0]!);
-          assert(armZ > headZ, `facing=${facing} first raised frame: arm mesh Z must exceed head Z`);
-          assert(
-            armSort !== undefined && headSort !== undefined && armSort.depth > headSort.depth,
-            `facing=${facing} first raised frame: transparent sort key lagged mesh depth (arm=${armSort?.depth}, head=${headSort?.depth})`,
-          );
-          checkedFirstRaise = true;
-          break;
-        }
+        raised = Math.max(raised, assertSlot(`raise f${i}`));
       }
-      assert(checkedFirstRaise, `CharacterLayer.update facing=${facing} must reach raised openArmNear swap frame`);
-
-      // Clear approval and assert on the EXACT FIRST lowered frame!
+      assert(raised > 25 && raised > rest + 40, `CharacterLayer.update facing=${facing} must lift the back hand (${rest.toFixed(1)} to ${raised.toFixed(1)})`);
       layer.sync(indexScene(makeSnap(false), furniture), homes);
-      let checkedFirstLower = false;
+      let lowered = raised;
       for (let i = 0; i < 150; i += 1) {
         layer.update(frameCtx);
-        const arm = rig.partPose("armNear");
-        const head = rig.partPose("head");
-        assert(arm !== null && head !== null, "CharacterLayer lowered back arm & head must exist");
-        if (arm.spec.file === backFile) {
-          const armZ = arm.mesh.matrix.elements[14]!;
-          const headZ = head.mesh.matrix.elements[14]!;
-          const armSort = getTransparentSortKey(arm.mesh.children[0]!);
-          const headSort = getTransparentSortKey(head.mesh.children[0]!);
-          assert(armZ < headZ, `facing=${facing} first lowered frame: arm mesh Z must return behind head Z`);
-          assert(
-            armSort !== undefined && headSort !== undefined && armSort.depth < headSort.depth,
-            `facing=${facing} first lowered frame: transparent sort key lagged mesh depth (arm=${armSort?.depth}, head=${headSort?.depth})`,
-          );
-          checkedFirstLower = true;
-          break;
-        }
+        lowered = assertSlot(`lower f${i}`);
       }
-      assert(checkedFirstLower, `CharacterLayer.update facing=${facing} must reach lowered backArmNear swap frame`);
+      assert(lowered < raised - 40, `CharacterLayer.update facing=${facing} must lower the back hand again (${lowered.toFixed(1)})`);
       layer.destroy();
     }
   }
@@ -1038,6 +1488,65 @@ function testOpenPalmRaiseBesideHead(manifest: RigManifest): void {
 
 const ALL_THEMES: readonly GuildTheme[] = ["modern", "cyberpunk", "fantasy"];
 const ALL_MOODS: readonly LightingMood[] = ["morning", "afternoon", "lantern-evening"];
+
+/** Characters and things you can click mark the stencil, and dark looks wash those pixels less. */
+function testFocusWash(): void {
+  const tex = makeStubTexture();
+  const art = spriteArtMaterials(tex);
+  assert(art.cutout.stencilWrite && art.cutout.stencilRef === 0 && art.cutout.stencilZPass === ReplaceStencilOp, "art planes write 0 into the stencil");
+  assert(art.edge.stencilWrite && art.edge.stencilRef === 0 && art.edge.stencilZPass === ReplaceStencilOp, "art edges write 0 into the stencil");
+  const character = characterMaterials(tex, 0xffffff, createCharacterShadeUniforms());
+  assert(
+    character.cutout.stencilWrite && character.cutout.stencilRef === FOCUS_STENCIL && character.edge.stencilRef === FOCUS_STENCIL,
+    "every character part marks the focus stencil",
+  );
+  const quad = new SpriteQuad(new BufferGeometry(), "desk.webp", tex);
+  quad.setFocus(true);
+  assert(quad.cutout.material.stencilRef === FOCUS_STENCIL && quad.edge.material.stencilRef === FOCUS_STENCIL, "a clickable plane marks the focus stencil");
+  quad.setOpacity(0.3);
+  assert(!quad.edge.material.stencilWrite, "a see-through plane leaves the stencil to what shows through it");
+  quad.setOpacity(1);
+  assert(quad.edge.material.stencilWrite, "an opaque plane writes the stencil again");
+  quad.setFocus(false);
+  const refOf = (material: MeshBasicMaterial): number => material.stencilRef;
+  assert(refOf(quad.cutout.material) === 0 && refOf(quad.edge.material) === 0, "the focus mark clears");
+  quad.dispose();
+
+  const washes = (rig: LightingRig): Array<Mesh<BufferGeometry, ShaderMaterial>> =>
+    rig.root.children.filter((child): child is Mesh<BufferGeometry, ShaderMaterial> => child instanceof Mesh && child.material instanceof ShaderMaterial);
+  const strength = (mesh: Mesh<BufferGeometry, ShaderMaterial>): number => {
+    const f = mesh.material.uniforms.factor?.value as Vector3;
+    return 3 - f.x - f.y - f.z;
+  };
+  const plain = new LightingRig(tex, "fantasy");
+  plain.setMood("lantern-evening", true);
+  const only = washes(plain);
+  assert(only.length === 1 && only[0]?.material.stencilWrite === false, "without a stencil buffer there is one wash and no stencil test");
+  plain.destroy();
+
+  for (const theme of ALL_THEMES) {
+    for (const mood of ALL_MOODS) {
+      const tag = `${theme}/${mood}`;
+      const rig = new LightingRig(tex, theme, true);
+      rig.setMood(mood, true);
+      const all = washes(rig);
+      const main = all.find((mesh) => mesh.material.stencilFunc === NotEqualStencilFunc);
+      const focus = all.find((mesh) => mesh.material.stencilFunc === EqualStencilFunc);
+      assert(all.length === 2 && main !== undefined && focus !== undefined, `${tag}: a main wash and a focus wash`);
+      assert(main.material.stencilWriteMask === 0 && focus.material.stencilWriteMask === 0, `${tag}: the washes only test the stencil`);
+      assert(main.material.stencilRef === FOCUS_STENCIL && focus.material.stencilRef === FOCUS_STENCIL, `${tag}: both washes test the focus mark`);
+      const lifted = strength(main) - strength(focus);
+      if (mood === "lantern-evening") {
+        assert(lifted > 0.3 && strength(focus) > 0, `${tag}: focus pixels get a clearly lighter but still dusky wash (${lifted.toFixed(3)})`);
+      } else if (theme === "cyberpunk") {
+        assert(lifted > 0, `${tag}: the night-painted loft lifts focus pixels a little`);
+      } else {
+        assert(Math.abs(lifted) < 1e-9, `${tag}: day looks wash everything alike`);
+      }
+      rig.destroy();
+    }
+  }
+}
 
 function rimSum(s: CharacterLightSample): number {
   return s.rimR + s.rimG + s.rimB;
@@ -1328,7 +1837,7 @@ function testCharacterLayerFallbackReturnIntegration(manifest: RigManifest): voi
   layer.destroy();
 }
 
-function testRestrainedWorkAndMiniArms(manifest: RigManifest): void {
+function testWorkAndMiniArms(manifest: RigManifest): void {
   for (const id of ["gemini", "claude", "gpt"]) {
     const spec = manifest.characters[id];
     assert(spec !== undefined, `missing ${id} rig`);
@@ -1342,45 +1851,82 @@ function testRestrainedWorkAndMiniArms(manifest: RigManifest): void {
           rig.setView(back);
           rig.setFacing(facing);
           rig.update(baseFrame({ reduceMotion: true }));
-          for (let frame = 0; frame < 100; frame += 1) {
-            rig.update(baseFrame(mini
-              ? { mood: frame < 50 ? "ready_hot" : "awaiting_approval" }
-              : { mood: "running_turn", station: { seatedPose: true, workStyle: "typing" } }));
-            if (!mini && frame < 20) continue;
+          let low = Infinity;
+          let high = -Infinity;
+          for (let frame = 0; frame < 150; frame += 1) {
+            // Minis have no desk: they work on the spot.
+            rig.update(baseFrame({ mood: "running_turn", station: mini ? null : { seatedPose: true, workStyle: "typing" } }));
+            if (frame < 40) continue;
             rig.setDepthOrder(10);
             const torso = rig.partPose("torso");
-            const head = rig.partPose("head");
-            const wing = rig.partPose("wingNear");
-            assert(torso !== null && head !== null, `${id}: torso and head available`);
+            assert(torso !== null, `${id}: torso available`);
             for (const name of ["armNear", "armFar"]) {
               const arm = rig.partPose(name);
               assert(arm !== null, `${id}: ${name} available`);
               const swing = arm.ownRotation / DEG;
-              assert(swing >= -29 && swing <= 41, `${id} ${name}: restrained swing (${swing}°)`);
-              if (mini) assert(swing >= 15, `${id} ${name}: mini sleeve points down even during approval`);
-              assert(Math.abs(arm.posed.tx - torso.posed.tx) < 28, `${id} ${name}: shoulder stays attached to torso`);
+              const socket = spec[back ? "back" : "front"].parts[name]!;
+              assert(swing >= -62 && swing <= Math.max(26, socket.restDeg ?? 0), `${id} ${name}: bounded work swing (${swing} deg)`);
+              if (name === "armNear") {
+                low = Math.min(low, swing);
+                high = Math.max(high, swing);
+              }
+              assert(Math.abs(Math.abs(arm.posed.tx - torso.posed.tx) - Math.abs(socket.offset.x)) < 8, `${id} ${name}: shoulder stays attached to torso`);
               for (const x of [0, arm.spec.width]) {
                 for (const y of [0, arm.spec.height]) {
                   const point = applyPosed(arm.posed, x - arm.spec.pivot.x * arm.spec.width, y - arm.spec.pivot.y * arm.spec.height);
-                  assert(Math.abs(point.x - torso.posed.tx) < 108, `${id} ${name}: sleeve stays within seated or mini bounds`);
-                }
-              }
-              if (back && (!mini || frame < 50)) {
-                const z = arm.mesh.matrix.elements[14]!;
-                const sort = getTransparentSortKey(arm.mesh.children[0]!);
-                for (const cover of [head, torso, wing]) {
-                  if (!cover) continue;
-                  const coverSort = getTransparentSortKey(cover.mesh.children[0]!);
-                  assert(z < cover.mesh.matrix.elements[14]!, `${id} ${name}: back arm stays behind hair, torso and wings`);
-                  assert(sort !== undefined && coverSort !== undefined && sort.depth < coverSort.depth, `${id} ${name}: transparent edges use the same depth`);
+                  assert(Math.abs(point.x - torso.posed.tx) < 124, `${id} ${name}: sleeve stays within seated or mini bounds (${Math.abs(point.x - torso.posed.tx).toFixed(1)})`);
                 }
               }
             }
           }
+          assert(high - low > 8, `${id} ${mini ? "mini" : "lead"} ${back ? "back" : "front"}: typing hands must visibly move (${(high - low).toFixed(1)} deg)`);
           rig.destroy();
         }
       }
     }
+  }
+}
+
+/** Lowest point of the chin in each head cutout (measured from the art, normalized, y-down). */
+const CHIN: Record<string, readonly [number, number]> = { gemini: [0.63, 0.88], claude: [0.64, 0.82], gpt: [0.64, 0.875] };
+/** Rig px between the chin and the middle of a working hand: less, and the fist props up the jaw. */
+const CHIN_CLEARANCE_PX = 20;
+
+/** Hands at work stay well below the chin (the head is drawn over the arms, so a higher hand is cut by the jaw). */
+function testWorkingHandsClearTheChin(manifest: RigManifest): void {
+  const cases: { label: string; frame: Partial<RigFrameInput> }[] = [{ label: "play", frame: { visit: "play" } }];
+  for (const workStyle of ["typing", "reading", "sketching", "writing"] as const) {
+    for (const seatedPose of [true, false]) cases.push({ label: `${workStyle} ${seatedPose ? "seated" : "standing"}`, frame: { mood: "running_turn", station: { seatedPose, workStyle } } });
+  }
+  for (const id of ["gemini", "claude", "gpt"] as const) {
+    const spec = manifest.characters[id];
+    assert(spec !== undefined, `missing ${id}`);
+    const [chinX, chinY] = CHIN[id]!;
+    for (const { label, frame } of cases) {
+      const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
+      let lowest = Infinity;
+      for (let i = 0; i < 400; i += 1) {
+        rig.update(baseFrame({ dt: 1 / 30, ...frame }));
+        if (i < 60) continue;
+        const head = rig.partPose("head");
+        assert(head !== null, `${id}: head exists`);
+        const chin = applyPosed(head.posed, (chinX - head.spec.pivot.x) * head.spec.width, (chinY - head.spec.pivot.y) * head.spec.height);
+        for (const name of ["armNear", "armFar"] as const) lowest = Math.min(lowest, probeHand(rig, id, spec, name).y - chin.y);
+      }
+      assert(lowest > CHIN_CLEARANCE_PX, `${id} ${label}: a working hand is under the jaw (${lowest.toFixed(1)} px below the chin)`);
+      rig.destroy();
+    }
+  }
+  for (const value of [61, -11, "20"]) {
+    const bad = structuredClone(rigsJson) as unknown as { characters: Record<string, { front: { parts: Record<string, Record<string, unknown>> } }> };
+    bad.characters.claude!.front.parts.armNear!.workDeg = value;
+    let threw = false;
+    try {
+      parseRigManifest(bad);
+    } catch {
+      threw = true;
+    }
+    assert(threw, `workDeg ${String(value)} must be rejected`);
   }
 }
 
@@ -1395,10 +1941,17 @@ export function runRigAnimatorTests(): { passed: number } {
   testRound4DragDeformParserAndDtSafety(manifest);
   testEyeOverlayRimIsolation(manifest);
   testClaudeBookOpenPalmHandOff(manifest);
-  testOpenPalmRaiseBesideHead(manifest);
+  testHandsStayInFront(manifest);
+  testRequestedEmotes(manifest);
+  testOverheadMouthAndCup(manifest);
+  testSplitRaisedArm();
+  testSipArmHoldsTheCup(manifest);
+  testOpenPalmRaiseInFront(manifest);
   testLightingCalibrationAllCombos();
+  testFocusWash();
   testRimLightContinuity();
   testCharacterLayerFallbackReturnIntegration(manifest);
-  testRestrainedWorkAndMiniArms(manifest);
-  return { passed: 14 };
+  testWorkAndMiniArms(manifest);
+  testWorkingHandsClearTheChin(manifest);
+  return { passed: 20 };
 }

@@ -15,6 +15,7 @@ import type {
   ApprovalFullPayloadView,
   ApprovalRecord,
   ApprovalRiskClass,
+  PendingRequestPayload,
   RemoteApprovalPolicy,
 } from "@acr/shared-types";
 import { FileDown, Monitor, ShieldAlert, TriangleAlert } from "lucide-react";
@@ -27,6 +28,7 @@ import { authoritativeAllowedChoices, authoritativeRequestPayload, useGuildStore
 import type { GuildButtonVariant, JewelTone } from "../../../ui";
 import { GuildBadge, GuildButton, cx, useLatestRef } from "../../../ui";
 import { IsolatedLabel, countHiddenControls } from "../../shared/bidiSafe";
+import { MarkdownLite } from "../../shared/MarkdownLite";
 import { formatCountdown, useNow } from "../../shared/useNow";
 import { BLOCK_MESSAGE, approvalAllowBlock, policyBlockOf } from "./approvalGate";
 import { consoleOverflows, FullCommandGate } from "./FullCommandGate";
@@ -40,6 +42,30 @@ const CHOICE_VARIANT: Readonly<Record<ApprovalChoice, GuildButtonVariant>> = {
   reject_always: "rose",
   cancel: "ghost",
 };
+
+const PLAN_LIMIT = 64 * 1024;
+const NOTE_LIMIT = 4096;
+
+/** The plan an agent asks to carry out (the CLI's own plan mode), bounded; null for every other request. */
+export function planOf(payload: PendingRequestPayload | undefined): string | null {
+  if (payload?.kind !== "plan") return null;
+  return payload.plan.length > PLAN_LIMIT ? payload.plan.slice(0, PLAN_LIMIT) : payload.plan;
+}
+
+/** What "Keep planning" sends with the refusal: trimmed, at most 4096 UTF-8 bytes, none when empty. */
+export function planNoteOf(text: string): string | undefined {
+  const trimmed = text.trim();
+  let bytes = 0;
+  let end = 0;
+  for (const char of trimmed) {
+    const size = new TextEncoder().encode(char).length;
+    if (bytes + size > NOTE_LIMIT) break;
+    bytes += size;
+    end += char.length;
+  }
+  const note = trimmed.slice(0, end).trimEnd();
+  return note === "" ? undefined : note;
+}
 
 /** One renderable decision; `choiceId` is the opaque vendor id, or `null` when the vendor offered none. */
 export interface DecisionOption {
@@ -97,6 +123,7 @@ export function ToolApprovalCard({
   const consoleRef = useRef<HTMLPreElement>(null);
   const [acknowledgement, setAcknowledgement] = useState<{ key: string; payload: string } | null>(null);
   const [overflow, setOverflow] = useState<{ key: string; payload: string; value: boolean | null } | null>(null);
+  const [note, setNote] = useState("");
 
   const payload = view?.canonicalPayload ?? (remote ? "" : approval.canonicalPayload);
   const declaredBytes = view?.payloadByteLen ?? approval.payloadByteLen;
@@ -122,7 +149,13 @@ export function ToolApprovalCard({
   const allowBlock = approvalAllowBlock(gateInput);
   const gateInputRef = useLatestRef(gateInput);
   const allowedRef = useLatestRef(authoritativeAllowedChoices(approval, view));
-  const options = decisionOptions(approval, view, t);
+  // A plan to approve (the CLI's own plan mode): read as text on the desktop, answered with two plain choices.
+  const plan = remote ? null : planOf(authoritativeRequestPayload(approval, view));
+  const planChoices = plan === null ? [] : decisionOptions(approval, view, t).filter((option) => option.normalizedChoice === "allow_once" || option.normalizedChoice === "reject_once");
+  const options =
+    planChoices.length > 0
+      ? planChoices.map((option) => ({ ...option, label: t(option.normalizedChoice === "allow_once" ? "plan.approve" : "plan.keepPlanning") }))
+      : decisionOptions(approval, view, t);
   const policyBlock = policyBlockOf(allowBlock);
   const needsFetch = payload === "" || (remote && !view);
   const cwd = view?.payload?.kind === "tool_approval" ? view.payload.cwd : approval.cwd;
@@ -150,6 +183,7 @@ export function ToolApprovalCard({
       await decideApproval(approval, {
         choice: option.normalizedChoice,
         choiceId: option.choiceId,
+        ...(plan !== null && option.normalizedChoice === "reject_once" ? { note: planNoteOf(note) } : {}),
         remotePolicy,
         requireStepUpForHighRisk,
       });
@@ -168,19 +202,21 @@ export function ToolApprovalCard({
         <h3 className="pcr-display min-w-0 flex-1 text-[14px] text-ink">
           <IsolatedLabel text={approval.title} />
         </h3>
-        <GuildBadge size="sm" tone={RISK_TONE[riskClass]} variant="solid">
-          {t(`approvals.risk.${riskClass}`)}
-        </GuildBadge>
+        {plan === null ? (
+          <GuildBadge size="sm" tone={RISK_TONE[riskClass]} variant="solid">
+            {t(`approvals.risk.${riskClass}`)}
+          </GuildBadge>
+        ) : null}
       </header>
-      <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+      <div className={cx("flex flex-wrap items-center gap-1.5 text-[12px]", plan !== null && !childName && approval.expiresAt === null && "hidden")}>
         {childName ? (
           <GuildBadge size="sm" tone="lavender">
             <IsolatedLabel text={t("approvals.fromChild", { name: childName })} />
           </GuildBadge>
         ) : null}
-        <GuildBadge size="sm" tone="neutral" variant="outline">{t("approvals.bytes", { size: declaredBytes })}</GuildBadge>
-        {payload === "" ? null : <GuildBadge size="sm" tone="neutral" variant="outline">{t("approvals.lines", { count: lineCount(payload) })}</GuildBadge>}
-        <span className="text-ink-muted">{t("approvals.expiresIn", { time: formatCountdown(Date.parse(approval.expiresAt), now) })}</span>
+        {plan === null ? <GuildBadge size="sm" tone="neutral" variant="outline">{t("approvals.bytes", { size: declaredBytes })}</GuildBadge> : null}
+        {payload === "" || plan !== null ? null : <GuildBadge size="sm" tone="neutral" variant="outline">{t("approvals.lines", { count: lineCount(payload) })}</GuildBadge>}
+        {approval.expiresAt === null ? null : <span className="text-ink-muted">{t("approvals.expiresIn", { time: formatCountdown(Date.parse(approval.expiresAt), now) })}</span>}
       </div>
       {byteMismatch ? (
         <p role="alert" className="flex items-start gap-1.5 rounded-xl border-2 border-rose bg-rose/12 px-2.5 py-1.5 text-[12.5px] font-extrabold text-rose-deep">
@@ -199,7 +235,22 @@ export function ToolApprovalCard({
           {t("approvals.loadPayload")}
         </GuildButton>
       ) : null}
-      {payload === "" ? null : (
+      {plan !== null ? (
+        <>
+          <div className="pcr-scroll max-h-80 overflow-y-auto rounded-xl border border-gold/40 bg-parchment px-3 py-2">
+            <MarkdownLite text={plan} />
+          </div>
+          <textarea
+            value={note}
+            rows={Math.min(5, Math.max(2, note.split("\n").length))}
+            placeholder={t("plan.notePlaceholder")}
+            aria-label={t("plan.notePlaceholder")}
+            disabled={deciding !== null}
+            onChange={(event) => setNote(event.target.value)}
+            className="pcr-scroll min-w-0 resize-none rounded-xl border-[1.5px] border-gold bg-parchment-elevated px-2 py-1 text-[13px] text-ink outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40"
+          />
+        </>
+      ) : payload === "" ? null : (
         <FullCommandGate
           key={remote ? `remote:${reviewKey}` : `desktop:${reviewKey}`}
           payload={payload}

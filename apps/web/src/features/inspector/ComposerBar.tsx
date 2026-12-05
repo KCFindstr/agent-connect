@@ -3,18 +3,23 @@
  * native `/` Command Registry, the `@mention` live spotlight picker, a "Direct to @Target" chip, and
  * optional starter-template chips that prefill the draft.
  * The field auto-expands with its content: 2 rows up to ~6 in the drawers, 1 row up to ~4 when `compact`.
+ * Below it: files, the agent's model and approval mode. Above it: the queue. With nothing typed, the send button stops
+ * a running turn.
  */
 import type { DispatchTarget, QuickPromptTemplate, SeatId } from "@acr/shared-types";
-import { AtSign, SendHorizontal, Sparkles, Type } from "lucide-react";
-import type { ReactElement, ReactNode } from "react";
-import { useId } from "react";
+import { AtSign, ListPlus, Paperclip, SendHorizontal, Sparkles, Square, Type } from "lucide-react";
+import type { DragEvent, ReactElement, ReactNode } from "react";
+import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { useUiStore } from "../../stores";
+import { useGuildStore, useSeat, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton, cx } from "../../ui";
+import { DraftFiles } from "./composer/AttachmentStrip";
 import { CommandSuggestions } from "./composer/CommandSuggestions";
 import { CompletionSuggestions } from "./composer/CompletionSuggestions";
+import { ComposerToolbar } from "./composer/ComposerToolbar";
 import { MentionSuggestions } from "./composer/MentionSuggestions";
+import { QueuedPrompts, useQueuedPrompts } from "./composer/QueuedPrompts";
 import { useAutosizeTextarea } from "./composer/useAutosizeTextarea";
 import { useComposer } from "./composer/useComposer";
 
@@ -47,15 +52,41 @@ export function ComposerBar({
 }: ComposerBarProps): ReactElement {
   const { t } = useI18n();
   const enterToSend = useUiStore((state) => state.enterToSend);
-  const composerHint = t(enterToSend ? "composer.hint" : "composer.hint.ctrlEnter");
   const listId = useId();
-  const composer = useComposer({ target, commandSeatId, onSubmitted, onEscape });
+  const composer = useComposer({ target, commandSeatId, surface: compact ? "quick" : "panel", onSubmitted, onEscape });
   const { suggestions, activeIndex } = composer;
   const open = suggestions !== null;
+  const seatId = target.kind === "seat" ? target.seatId : null;
+  const seat = useSeat(seatId);
+  const queued = useQueuedPrompts(seatId);
+  const [dragging, setDragging] = useState(false);
+  const { attachments } = composer;
+  const canStop = useGuildStore((state) => state.capabilities.interruptTurn);
+  const interruptSeat = useGuildStore((state) => state.interruptSeat);
+  const stopping = !compact && composer.running && composer.empty && canStop && seatId !== null;
+  const SendIcon = stopping ? Square : composer.running ? ListPlus : SendHorizontal;
+  const sendLabel = stopping ? t("inspector.interrupt") : composer.running ? t("composer.queue.add") : t(enterToSend ? "composer.send.enter" : "composer.send.ctrlEnter");
+  const hasFiles = (event: DragEvent): boolean => attachments.supported && event.dataTransfer.types.includes("Files");
   useAutosizeTextarea(composer.textareaRef, composer.value);
 
   return (
-    <div className={cx("relative flex flex-col gap-1.5", className)}>
+    <div
+      className={cx("relative flex flex-col gap-1.5", className)}
+      onDragOver={(event) => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(event) => {
+        if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setDragging(false);
+      }}
+      onDrop={(event) => {
+        setDragging(false);
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        attachments.drop([...event.dataTransfer.files]);
+      }}
+    >
       {suggestions?.kind === "command" ? (
         <CommandSuggestions
           listId={listId}
@@ -80,15 +111,18 @@ export function ComposerBar({
         <MentionSuggestions
           listId={listId}
           items={suggestions.items}
+          files={suggestions.files}
+          truncated={suggestions.truncated}
           activeIndex={activeIndex}
-          onHover={(index, seatId) => {
+          onHover={(index, hovered) => {
             composer.setActiveIndex(index);
-            composer.previewMention(seatId);
+            composer.previewMention(hovered);
           }}
           onPick={composer.acceptMention}
+          onPickFile={composer.acceptFile}
         />
       ) : null}
-      {compact ? null : (
+      {compact || (!modeLabel && !composer.directTarget) ? null : (
         <div className="flex min-w-0 items-center gap-1.5">
           {modeLabel}
           {composer.directTarget ? (
@@ -96,9 +130,6 @@ export function ComposerBar({
               {t("composer.directTo", { name: composer.directTarget.handle })}
             </GuildBadge>
           ) : null}
-          <span title={composerHint} className="ms-auto min-w-0 truncate ps-1 text-[10.5px] leading-none text-ink-muted">
-            {composerHint}
-          </span>
         </div>
       )}
       {starters.length > 0 ? (
@@ -124,7 +155,14 @@ export function ComposerBar({
           ))}
         </div>
       ) : null}
+      {seatId === null ? null : <QueuedPrompts prompts={queued} running={composer.running} options={composer.promptOptions} />}
+      <DraftFiles files={attachments.files} options={composer.promptOptions} onRemove={attachments.remove} />
       <div className="flex items-end gap-2">
+        {compact && attachments.supported ? (
+          <GuildButton size="sm" variant="ghost" iconOnly aria-label={t("composer.files.add")} title={t("composer.files.add")} onClick={attachments.pick}>
+            <Paperclip />
+          </GuildButton>
+        ) : null}
         <textarea
           ref={composer.textareaRef}
           {...composer.inputProps}
@@ -135,25 +173,33 @@ export function ComposerBar({
           aria-autocomplete="list"
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
-          aria-activedescendant={open && (suggestions?.items.length ?? 0) > 0 ? `${listId}-${activeIndex}` : undefined}
+          aria-activedescendant={suggestions && (suggestions.items.length + (suggestions.kind === "mention" ? suggestions.files.length : 0)) > 0 ? `${listId}-${activeIndex}` : undefined}
           className={cx(
             "pcr-scroll min-w-0 flex-1 resize-none rounded-2xl border-2 border-gold bg-parchment-elevated px-3 py-2 text-[14px] leading-normal text-ink shadow-xs outline-none",
             "placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40",
             compact ? "max-h-[6.5rem]" : "min-h-[3.75rem] max-h-[10.5rem]",
+            dragging && "border-sky ring-[3px] ring-sky/40",
           )}
         />
         <GuildButton
-          variant="sky"
+          variant={stopping ? "rose" : "sky"}
           size={compact ? "sm" : "md"}
           iconOnly
-          aria-label={t("composer.send")}
+          aria-label={sendLabel}
+          title={sendLabel}
           loading={composer.busy}
-          disabled={!composer.value.trim()}
-          onClick={composer.submit}
+          disabled={!stopping && !composer.canSend}
+          onClick={stopping && seatId !== null ? () => void interruptSeat(seatId) : composer.submit}
         >
-          <SendHorizontal />
+          <SendIcon fill={stopping ? "currentColor" : "none"} />
         </GuildButton>
       </div>
+      {dragging ? (
+        <p role="status" className="px-1 text-[12px] font-bold text-sky-deep">
+          {t("composer.files.drop")}
+        </p>
+      ) : null}
+      {compact ? null : <ComposerToolbar seat={seat} onPickFiles={attachments.supported ? attachments.pick : null} />}
       {composer.wouldInvokeCommand && suggestions?.kind !== "command" ? (
         // The plain-text escape stays reachable for the whole draft, arguments included (P1-07).
         <div className="flex flex-wrap items-center gap-1.5 px-1 leading-none">

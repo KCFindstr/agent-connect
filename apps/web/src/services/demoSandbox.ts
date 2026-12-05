@@ -1,14 +1,25 @@
+import { createDemoReview, demoRewindSupport } from "./demo/review";
+import { createDemoChains } from "./demo/chains";
+import { isWakeDebounceSeconds } from "./projectPatch";
 /**
  * Rich interactive local sandbox: active when neither the Tauri daemon nor a Companion responds,
- * so the whole Guildhouse is playable in any browser. Nothing leaves the page.
+ * so the whole Guildhouse is playable in the browser. Nothing leaves the page.
  */
 import type {
+  ApprovalModeEffect,
   BuildEditRequest,
   DerivedAnimationState,
+  HarnessHealth,
+  OperationAdmissionAck,
+  QueuedPrompt,
+  FileMention,
+  SetupState,
   OperationAdmissionRequest,
   ProjectId,
+  PromptAttachment,
   ProjectPod,
   SeatId,
+  SeatInstance,
   SeatRuntimeSnapshot,
   UpdateProjectRequest,
 } from "@acr/shared-types";
@@ -16,22 +27,29 @@ import type {
 import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import type { Locale, TranslationKey } from "../i18n";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
-import { systemMessage } from "./chatFactory";
+import { pushToast } from "../ui";
+import { humanMessage, systemMessage } from "./chatFactory";
 import { queryDemoActivity, recordDemoActivity, type RecordDemoActivityInput } from "./demo/activity";
 import { awardDemoReward, createDemoTask, demoWhiteboard, postDemoWhiteboard, transitionDemoTask } from "./demo/boards";
 import { applyDemoBuildEdit } from "./demo/buildEdits";
-import { SEAT_CLAUDE, SEAT_GEMINI, SEAT_GPT, nowIso } from "./demo/constants";
+import { POD_CORE, SEAT_GEMINI, SEAT_GPT, nowIso, pseudoSha256 } from "./demo/constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
-import { createDemoPod, relocateDemoSeat, setDemoProjectTrust, updateDemoProject } from "./demo/podEdits";
-import { admitDemoOperation, completeDemoCommand, decideDemoApproval, invokeDemoCommand } from "./demo/operations";
+import { demoChatHistoryAround, searchDemoHistory } from "./demo/search";
+import { createDemoAttachments, demoAttachmentSupport } from "./demo/attachments";
+import { createDemoHistory } from "./demo/history";
+import { createDemoSeatManagement, requireManagedDemoSeat } from "./demo/management";
+import { acceptDemoProjectSettingsChange, createDemoPod, inspectDemoProjectTrust, relocateDemoSeat, retireDemoSeat, setDemoProjectTrust, updateDemoProject } from "./demo/podEdits";
+import { startDemoOperation, completeDemoCommand, decideDemoApproval, invokeDemoCommand } from "./demo/operations";
+import { createDemoActions } from "./demo/actions";
 import { DemoScheduler } from "./demo/scheduler";
 import { toFullPayloadView } from "./demo/seedApprovals";
 import { cloneOut, createDemoWorld, relocalizeDemoWorld, syncProjectWorkspaces } from "./demo/world";
 import { ClientEventEmitter } from "./emitter";
-import { DaemonClientError, toDaemonClientError } from "./errors";
+import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
 import { randomId } from "./requestId";
-import { findApproval, patchRuntime, patchSeat } from "./snapshotPatch";
-import { podThreadKey, seatThreadKey } from "./threadKeys";
+import { findApproval, patchPod, patchRuntime, patchSeat } from "./snapshotPatch";
+import { podThreadKey, seatThreadKey, threadKeyForTarget } from "./threadKeys";
+import { cloneValidSeatPersona, isSetupState } from "./wireGuards";
 import type { DaemonClient, TransportCapabilities } from "./types";
 
 const LATENCY_MS = 120;
@@ -41,8 +59,23 @@ const MIN_PASSPHRASE_LENGTH = 12;
 /** The sandbox simulates every surface locally (clearly badged "Demo Sandbox" in the UI). */
 const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   interruptTurn: true,
+  agentChains: true,
+  projectActions: true,
+  projectApprovalMode: true,
+  projectActionEdits: true,
+  seatRestore: true,
   seatLifecycle: true,
+  seatModel: true,
+  promptQueue: true,
+  fileMentions: true,
+  seatRewind: true,
+  diffReview: true,
   podCreation: true,
+  chatHistory: true,
+  historySearch: true,
+  promptAttachments: true,
+  promptDropPaths: false,
+  directoryCompletion: true,
   seatRelocation: true,
   whiteboardTaskTransition: true,
   companionAdmin: true,
@@ -54,8 +87,26 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   podSettings: true,
   projectEdit: true,
   projectRepoPathEdit: true,
-  workspaceTrust: true,
+  workspaceTrust: true,  acceptProjectSettingsChange: true,
+  harnessHealth: true,
+  setupState: true,
+  repositoryInspection: true,
+  projectWorktrees: true,
+  seatPersona: true,
+  folderPicker: false,
   artifactPreview: true,
+  usageQuery: true,
+  turnHistory: true,
+  approvalHistory: true,
+  quotaHistory: true,
+  providerUsage: true,
+  desktopNotifications: true,
+  interfaceScale: false,
+  keepAwake: false,
+  turnTranscript: true,
+  seatBriefing: true,
+  diagnostics: true,
+  approvalModeOutcome: true,
   runtimeDetail: "full",
 });
 
@@ -85,26 +136,126 @@ function respond<T>(task: () => T): Promise<T> {
   });
 }
 
-export function createDemoSandboxClient(): DaemonClient {
+function demoApprovalModeEffects(harness: HarnessHealth["harness"]): NonNullable<HarnessHealth["approvalModeEffects"]> {
+  const all: ApprovalModeEffect["asksFor"] = ["edit", "command", "network", "outside_workspace"];
+  const escalation: ApprovalModeEffect["asksFor"] = ["network", "outside_workspace"];
+  const workspace: ApprovalModeEffect["sandbox"] = harness === "codex" ? "workspace" : "cli_default";
+  const network = harness === "claude_code";
+  return {
+    manual: { asksFor: all, sandbox: workspace, network, reviewer: "user" },
+    auto_workspace: { asksFor: harness === "codex" ? escalation : all.slice(1), sandbox: workspace, network, reviewer: "user" },
+    smart: { asksFor: harness === "codex" ? escalation : all, sandbox: workspace, network, reviewer: "cli" },
+    full_control: { asksFor: [], sandbox: "none", network: true, reviewer: "user" },
+  };
+}
+
+const DEMO_MODEL_OPTIONS = {
+  codex: [
+    ["gpt-5.5-codex", "GPT-5.5 Codex", ["low", "medium", "high", "xhigh"], "medium"],
+    ["gpt-5.5-codex-mini", "GPT-5.5 Codex Mini", ["low", "medium", "high"], "medium"],
+  ],
+  claude_code: [
+    ["opus", "Claude Opus", ["low", "medium", "high", "xhigh", "max"], "high"],
+    ["sonnet", "Claude Sonnet", ["low", "medium", "high", "xhigh"], "medium"],
+    ["haiku", "Claude Haiku", ["low", "medium", "high"], "medium"],
+  ],
+  acp: [
+    ["gemini-3.1-pro", "Gemini 3.1 Pro", ["low", "medium", "high"], "high"],
+    ["gemini-3-flash", "Gemini 3 Flash", ["minimal", "low", "medium", "high"], "medium"],
+  ],
+} as const;
+
+function demoModels(harness: keyof typeof DEMO_MODEL_OPTIONS): HarnessHealth["models"] {
+  return DEMO_MODEL_OPTIONS[harness].map(([id, label, efforts, defaultEffort], index) => ({
+    id, label, efforts: [...efforts], defaultEffort, isDefault: index === 0,
+    description: null, inputs: harness === "acp" ? ["text", "image", "pdf"] : ["text", "image"],
+    smartApproval: { available: true, reason: null },
+  }));
+}
+
+const DEMO_FILES = ["README.md", "src", "src/main.ts", "src/config.ts", "docs", "docs/architecture.md", "tests", "tests/smoke.test.ts", "src/chat.ts", "src/composer.ts", "docs/setup.md"];
+
+function validateDemoMentions(mentions: readonly FileMention[]): void {
+  if (mentions.length > 50 || mentions.some(({ path }) => !DEMO_FILES.includes(path))) {
+    throw new DaemonClientError("INVALID_INPUT", "Expected existing relative workspace paths");
+  }
+}
+
+function demoHarnessHealth(): HarnessHealth[] {
+  const checkedAt = nowIso();
+  const harnesses = [
+    ["codex", "Codex", "0.167.0-alpha.3.2", "ChatGPT Pro"],
+    ["claude_code", "Claude Code", "2.1.330", "Claude Max"],
+    ["acp", "Antigravity (agy)", "1.5.23", "Google AI Pro"],
+  ] as const;
+  return harnesses.map(([harness, displayName, version, accountLabel]) => ({
+    harness, displayName, version, testedVersion: version, minimumVersion: version,
+    smartApproval: { available: true, reason: null }, approvalModeEffects: demoApprovalModeEffects(harness),
+    projectFilesIsolated: harness !== "acp", windowsSandbox: harness === "codex" ? "missing" : "not_applicable",
+    displayPath: null, state: "ready", auth: "signed_in", accountLabel, reasonCode: null, checkedAt,
+    quota: [{ label: "primary", usedPercent: 24, windowMinutes: 300, resetsAt: null }],
+    models: demoModels(harness).map((model) => ({ ...model, attachmentSupport: demoAttachmentSupport(harness) })),
+    attachmentSupport: demoAttachmentSupport(harness), modelChange: harness === "acp" ? "new_session" : "next_turn",
+  }));
+}
+
+export function createDemoSandboxClient(options: { harnessHealth?: readonly HarnessHealth[]; companionPreview?: "read" | "write" } = {}): DaemonClient {
+  let setup: SetupState = { completedAt: null, lastStep: null };
+  const health = options.harnessHealth ? [...options.harnessHealth] : demoHarnessHealth();
   const world = createDemoWorld();
+  const preview = options.companionPreview;
+  const capabilities = preview === undefined ? DEMO_CAPABILITIES : {
+    ...DEMO_CAPABILITIES, projectApprovalMode: preview === "write", projectActionEdits: false, seatLifecycle: false, seatModel: preview === "write", seatRewind: false,
+  };
+  const checkQuestWrite = (desktopOnly = false): void => {
+    if (preview === "read" || (desktopOnly && preview === "write")) {
+      throw new DaemonClientError("FORBIDDEN", translateCurrent("demo.quests.writeRequired"));
+    }
+  };
+  const withSmartAvailability = (seat: SeatInstance): SeatInstance => {
+    const provider = health.find((item) => item.harness === seat.harness);
+    const smartApproval = provider?.models.find((model) => model.id === seat.modelSlug)?.smartApproval ??
+      provider?.smartApproval ?? { available: false, reason: "not_offered" };
+    return { ...seat, smartApproval };
+  };
+  world.snapshot.seats = world.snapshot.seats.map(withSmartAvailability);
+  for (const seat of world.snapshot.seats) {
+    world.snapshot = patchRuntime(world.snapshot, seat.seatId, (runtime) => ({
+      ...runtime,
+      rewind: runtime.binding === "unbound" ? null : demoRewindSupport(seat.harness),
+      modelChange: health.find(({ harness }) => harness === seat.harness)?.modelChange ?? "next_turn",
+      promptOptions: {
+        steer: { supported: !!runtime.activeOperation, files: !!runtime.activeOperation && seat.harness !== "claude_code" },
+        attachments: demoAttachmentSupport(seat.harness),
+      },
+    }));
+  }
+  const history = createDemoHistory(world);
+  const review = createDemoReview(world, history, { emit: (event) => emitter.emit(event) },
+    (seatId) => Boolean(findRuntime(seatId)?.activeOperation || listForSeat(seatId).length));
+  const management = createDemoSeatManagement(world, withSmartAvailability);
+  const foundingRequests = new Map<string, { draft: string; projectId: string }>();
+  const foundedPods = new Set<string>();
   const emitter = new ClientEventEmitter();
-  const scheduler = new DemoScheduler(world, emitter);
-  const ctx: SandboxContext = { world, scheduler, emitter, seenRequests: new Set() };
+  const chains = createDemoChains(world, emitter);
+  const steeredOperations = new Map<string, string[]>();
+  const settleOperation = (operationId: string, completed: boolean) => {
+    actions.settleOperation(operationId, completed);
+    steeredOperations.get(operationId)?.forEach((id) => actions.settleOperation(id, completed));
+    steeredOperations.delete(operationId);
+  };
+  const scheduler = new DemoScheduler(world, emitter, () => queueMicrotask(reconcileQueue),
+    (operationId) => settleOperation(operationId, true));
+  const ctx: SandboxContext = { world, scheduler, emitter };
   let ambientTimer: ReturnType<typeof setInterval> | null = null;
   let ambientTick = 0;
+  let settingsChangedAgain = false;
 
+  // Blocked agents get no bubble, as in the app: the seal over them and the "Blocked" state say it.
   const emitSeedHints = (locale: Locale): void => {
     const geminiRt = world.snapshot.runtimes.find((r) => r.seatId === SEAT_GEMINI);
     if (geminiRt?.activeOperation?.opId === "op-gemini-18") {
       scheduler.setHint(SEAT_GEMINI, { text: translate(locale, "demo.hint.gemini"), toolLabel: "apply_patch" });
-    }
-    const claudeRt = world.snapshot.runtimes.find((r) => r.seatId === SEAT_CLAUDE);
-    if (claudeRt && claudeRt.pendingApprovals.length > 0) {
-      scheduler.setHint(SEAT_CLAUDE, { text: translate(locale, "demo.hint.claude"), toolLabel: "AskUserQuestion" });
-    }
-    const gptRt = world.snapshot.runtimes.find((r) => r.seatId === SEAT_GPT);
-    if (gptRt && gptRt.pendingApprovals.length > 0) {
-      scheduler.setHint(SEAT_GPT, { text: translate(locale, "demo.hint.gpt"), toolLabel: "shell" });
     }
   };
 
@@ -131,7 +282,7 @@ export function createDemoSandboxClient(): DaemonClient {
   });
 
   const logActivity = (input: RecordDemoActivityInput): void => {
-    const { next } = recordDemoActivity(world.activity, emitter, input);
+    const { next } = recordDemoActivity(world.activity, emitter, input, world.settings.activityRetention);
     world.activity = next;
   };
 
@@ -140,9 +291,9 @@ export function createDemoSandboxClient(): DaemonClient {
     if (target.kind === "seat") return target.seatId;
     if (target.kind === "project_talk") {
       const pod = world.snapshot.projects.find((candidate) => candidate.id === target.projectId);
-      const coordinator = world.snapshot.seats.find(
-        (seat) => seat.seatId === pod?.coordinatorSeatId || (seat.projectId === target.projectId && seat.seatRole === "lead"),
-      );
+      const active = world.snapshot.seats.filter((seat) => seat.projectId === target.projectId && seat.lifecycleState !== "retired");
+      const coordinator = active.find((seat) => seat.seatId === pod?.coordinatorSeatId) ??
+        active.find((seat) => seat.seatRole === "lead");
       return coordinator?.seatId ?? null;
     }
     return target.parentSeatId;
@@ -168,14 +319,115 @@ export function createDemoSandboxClient(): DaemonClient {
     }
   };
 
-  const patchSeatAndRuntime = (seatId: SeatId, paused: boolean): void => {
-    world.snapshot = patchSeat(world.snapshot, seatId, { userPaused: paused });
-    world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({
-      ...runtime,
-      userPaused: paused,
-      derivedAnimation: paused ? "idle_sleeping" : restingAnimation(runtime),
-    }));
-    scheduler.emitSnapshot();
+  const prompts = new Map<string, { record: QueuedPrompt; request: OperationAdmissionRequest; mentionText?: string }>();
+  const draftFiles = createDemoAttachments((id) =>
+    [...prompts.values()].some(({ record }) => record.attachments.some((file) => file.attachmentId === id)) ||
+    Object.values(world.chat).some((entries) =>
+      entries.some((entry) => entry.attachments?.some((file) => file.attachmentId === id))));
+  const pickPromptFiles: DaemonClient["pickPromptFiles"] = (target) => respond(() => {
+    const inWorkspace = target !== null && world.snapshot.projects.some((project) => project.id === target.projectId) &&
+      (target.seatId === null || world.snapshot.seats.some((seat) => seat.seatId === target.seatId && seat.projectId === target.projectId));
+    const png = atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/D1sAAAAASUVORK5CYII=");
+    const bytes = Uint8Array.from(png, (char) => char.charCodeAt(0));
+    return {
+      attachments: [draftFiles.add({ name: "reference.png", bytes })],
+      mentions: inWorkspace ? [{ path: "docs/architecture.md" }] : [],
+      refused: [],
+    };
+  });
+  const admissions = new Map<string, { input: string; ack: OperationAdmissionAck }>();
+  const cancelled = new Set<string>();
+  const publishedQueues = new Map<string, string>();
+  const findRuntime = (seatId: SeatId) => world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId);
+  const hold = (seatId: SeatId): QueuedPrompt["held"] => {
+    const seat = world.snapshot.seats.find((entry) => entry.seatId === seatId);
+    const runtime = findRuntime(seatId);
+    if (seat?.userPaused) return "stopped";
+    if (seat?.userAsleep) return "asleep";
+    if (runtime?.authState.kind === "rate_limited" || runtime?.authState.kind === "quota_exhausted") return "usage_limit";
+    if (runtime?.workspace?.waitingForSeatId) return "workspace_busy";
+    if (runtime?.pendingApprovals.length) return "approval";
+    return null;
+  };
+  const listForSeat = (seatId: SeatId): QueuedPrompt[] => [...prompts.values()]
+    .filter(({ record }) => record.seatId === seatId)
+    .sort((a, b) => a.record.position - b.record.position)
+    .map(({ record }, index) => ({ ...record, position: index + 1, held: hold(seatId) }));
+
+  const publishQueue = (seatId: SeatId): void => {
+    const rows = listForSeat(seatId);
+    const fingerprint = JSON.stringify(rows);
+    if ((publishedQueues.get(seatId) ?? "[]") === fingerprint) return;
+    publishedQueues.set(seatId, fingerprint);
+    emitter.emit({ kind: "prompt_queue_updated", daemonEpoch: world.snapshot.daemonEpoch, seatId, prompts: cloneOut(rows) });
+  };
+
+  const setStopped = (seatId: SeatId, stopped: boolean): void => {
+    world.snapshot = patchSeat(world.snapshot, seatId, { userPaused: stopped });
+    world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, userPaused: stopped }));
+  };
+
+  const publishPrompt = (request: OperationAdmissionRequest, operationId: string, attachments: PromptAttachment[], turnId = operationId): void => {
+    if (request.input.kind !== "literal_prompt") return;
+    scheduler.upsertChat(threadKeyForTarget(request.target), {
+      ...humanMessage(request.input.text, "delivered"), id: operationId, turnId, clientRequestId: request.clientRequestId, attachments,
+    });
+  };
+
+  const startPrompt = (seatId: SeatId, request: OperationAdmissionRequest, operationId: string, mentionText?: string): void => {
+    const seat = requireManagedDemoSeat(world, seatId);
+    const provider = health.find((entry) => entry.harness === seat.harness);
+    if (provider?.models.length && seat.modelSlug && !provider.models.some((entry) => entry.id === seat.modelSlug)) {
+      emitter.emit({ kind: "harness_launch_rejected", daemonEpoch: world.snapshot.daemonEpoch, seatId,
+        rejection: { code: "model_not_available", message: "The CLI rejected model " + seat.modelSlug + "." } });
+      settleOperation(operationId, false);
+      return;
+    }
+    const attachments = draftFiles.resolve(request.attachmentIds ?? []);
+    publishPrompt(request, operationId, attachments);
+    startDemoOperation(ctx, request, operationId, mentionText);
+    const excerpt = request.input.kind === "literal_prompt" ? request.input.text.trim().slice(0, 72) : null;
+    const isZh = useLocaleStore.getState().locale === "zh-CN";
+    logActivity({ kind: "turn_started", projectId: seat.projectId, seatId,
+      title: isZh ? seat.displayName + " ??????" : seat.displayName + " started a turn", detail: excerpt });
+    scheduler.after(5200, () => {
+      const zhNow = useLocaleStore.getState().locale === "zh-CN";
+      logActivity({ kind: "turn_completed", projectId: seat.projectId, seatId,
+        title: zhNow ? seat.displayName + " ?????" : seat.displayName + " finished a turn", detail: excerpt });
+    }, seatId);
+  };
+
+  const dispatchQueued = (operationId: string): void => {
+    const queued = prompts.get(operationId);
+    if (!queued) return;
+    prompts.delete(operationId);
+    publishQueue(queued.record.seatId);
+    startPrompt(queued.record.seatId, queued.request, operationId, queued.mentionText);
+  };
+
+  function reconcileQueue(): void {
+    for (const seat of world.snapshot.seats) {
+      const seatId = seat.seatId;
+      publishQueue(seatId);
+      const next = listForSeat(seatId)[0];
+      if (next && seat.lifecycleState !== "retired" && !next.held && !findRuntime(seatId)?.activeOperation) {
+        dispatchQueued(next.operationId);
+      }
+    }
+  }
+
+  const promptForEdit = (operationId: string) => {
+    const queued = prompts.get(operationId);
+    if (!queued && ![...admissions.values()].some(({ ack }) => ack.operationId === operationId) && !cancelled.has(operationId)) {
+      throw new DaemonClientError("NOT_FOUND", "Queued prompt not found");
+    }
+    if (queued?.record.text === "demo: queue already sent") {
+      prompts.delete(operationId);
+      publishPrompt(queued.request, operationId, queued.record.attachments, findRuntime(queued.record.seatId)?.activeOperation?.opId);
+      publishQueue(queued.record.seatId);
+      return undefined;
+    }
+    return queued;
   };
 
   const note = (seatId: SeatId, text: string): void => scheduler.upsertChat(seatThreadKey(seatId), systemMessage(text));
@@ -193,6 +445,89 @@ export function createDemoSandboxClient(): DaemonClient {
     }
     return pod;
   };
+
+  const admitPrompt = (request: OperationAdmissionRequest, questSeatId?: string, mentionText?: string): OperationAdmissionAck => {
+    const demoPrompt = request.input.kind === "literal_prompt" ? request.input.text.trim().toLowerCase() : "";
+    if (request.target.kind === "seat" && request.target.seatId === SEAT_GPT) {
+      if (demoPrompt === "demo: unreadable workspace") {
+        throw new DaemonClientError("WORKSPACE_UNREADABLE", "Project folder could not be read");
+      }
+      if (demoPrompt === "demo: launch rejected") {
+        emitter.emit({ kind: "harness_launch_rejected", daemonEpoch: world.snapshot.daemonEpoch, seatId: SEAT_GPT,
+          rejection: { code: "OWN_WRITER_LEASE_HELD", message: "Previous writer may still be running" } });
+        return { accepted: false, deduplicated: false, clientRequestId: request.clientRequestId,
+          operationId: "op-" + request.clientRequestId, rootCausalId: "root-" + request.clientRequestId,
+          delivery: "started" as const, queuePosition: null, attachments: [] };
+      }
+    }
+    const input = JSON.stringify(request);
+    const prior = admissions.get(request.clientRequestId);
+    if (prior) {
+      if (prior.input !== input) throw new DaemonClientError("IDEMPOTENCY_CONFLICT", "Client request ID was reused");
+      return { ...prior.ack, deduplicated: true };
+    }
+    validateDemoMentions(request.mentions ?? []);
+    const seatId = resolveOperationSeat(request);
+    if (questSeatId !== undefined && seatId !== questSeatId) {
+      throw new DaemonClientError("CONFLICT", "Quest target changed after the run started");
+    }
+    if (!seatId) throw new DaemonClientError("NOT_FOUND", "Seat not found");
+    const seat = requireManagedDemoSeat(world, seatId);
+    if (seat.harness === "claude_code" && /^\/usage(?:\s|$)/.test(demoPrompt)) {
+      throw new DaemonClientError("POLICY_DENIED", "This command runs only in the CLI's own terminal.");
+    }
+    const attachments = draftFiles.resolve(request.attachmentIds ?? []);
+    if (request.input.kind !== "literal_prompt" && attachments.length) {
+      throw new DaemonClientError("INVALID_INPUT", "Attachments require a literal prompt");
+    }
+    if (request.input.kind === "literal_prompt" && !request.input.text.trim() && !attachments.length) {
+      throw new DaemonClientError("INVALID_INPUT", "A prompt requires text or an attachment");
+    }
+    const support = demoAttachmentSupport(seat.harness);
+    const queued = listForSeat(seatId);
+    const shouldQueue = (request.target.kind === "seat" || questSeatId !== undefined) && request.input.kind === "literal_prompt" &&
+      (Boolean(findRuntime(seatId)?.activeOperation) || (!seat.userPaused && queued.length > 0) ||
+        Boolean(hold(seatId) && hold(seatId) !== "stopped"));
+    if (shouldQueue && queued.length >= 1024) throw new DaemonClientError("QUEUE_FULL", "The prompt queue is full");
+    if (seat.userPaused) setStopped(seatId, false);
+    const operationId = "op-" + request.clientRequestId;
+    const ack: OperationAdmissionAck = {
+      accepted: true, deduplicated: false, operationId, clientRequestId: request.clientRequestId,
+      rootCausalId: "root-" + request.clientRequestId,
+      delivery: shouldQueue ? "queued" : "started",
+      queuePosition: shouldQueue ? (seat.userPaused ? 1 : queued.length + 1) : null,
+      attachments: attachments.map((file) => ({ attachmentId: file.attachmentId,
+        handedOver: support[file.kind] === "native" ? "native" : "path" })),
+    };
+    admissions.set(request.clientRequestId, { input, ack });
+    if (shouldQueue && request.input.kind === "literal_prompt") {
+      const positions = [...prompts.values()].filter(({ record }) => record.seatId === seatId)
+        .map(({ record }) => record.position);
+      const position = seat.userPaused ? Math.min(0, ...positions) - 1 : Math.max(0, ...positions) + 1;
+      prompts.set(operationId, { request, ...(mentionText === undefined ? {} : { mentionText }), record: { operationId, seatId, text: request.input.text,
+        attachments, mentions: request.mentions ?? [], origin: "user", position,
+        revision: 1, createdAt: nowIso(), held: hold(seatId) } });
+      publishQueue(seatId);
+    } else {
+      startPrompt(seatId, request, operationId, mentionText);
+    }
+    return ack;
+  };
+
+  const stopDemoTurn = (seatId: SeatId, operationId: string): void => {
+    scheduler.cancelSeat(seatId);
+    settleOperation(operationId, false);
+    scheduler.setHint(seatId, null);
+    world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({
+      ...runtime,
+      activeOperation: null,
+      pendingApprovals: [],
+      promptOptions: null,
+      derivedAnimation: restingAnimation({ ...runtime, pendingApprovals: [] }),
+    }));
+  };
+
+  const actions = createDemoActions(world, emitter, admitPrompt);
 
   const startAmbient = (): void => {
     scheduler.after(60, () => {
@@ -212,7 +547,7 @@ export function createDemoSandboxClient(): DaemonClient {
 
   return {
     mode: "demo",
-    capabilities: DEMO_CAPABILITIES,
+    capabilities,
     getCampusSnapshot: () =>
       respond(() => {
         syncProjectWorkspaces(world);
@@ -230,6 +565,8 @@ export function createDemoSandboxClient(): DaemonClient {
       respond(() => {
         const result = invokeDemoCommand(ctx, request);
         if (result.kind === "dispatched") {
+          setStopped(request.targetSeatId, false);
+          scheduler.emitSnapshot();
           const seat = world.snapshot.seats.find((candidate) => candidate.seatId === request.targetSeatId);
           const seatName = seat?.displayName ?? request.targetSeatId;
           const cmdText = `/${request.commandId}${request.args ? ` ${request.args}` : ""}`;
@@ -258,48 +595,15 @@ export function createDemoSandboxClient(): DaemonClient {
         }
         return result;
       }),
-    admitOperation: (request) =>
-      respond(() => {
-        const ack = admitDemoOperation(ctx, request);
-        if (!ack.deduplicated) {
-          const seatId = resolveOperationSeat(request);
-          const seat = seatId ? world.snapshot.seats.find((candidate) => candidate.seatId === seatId) : null;
-          if (seat && !seat.userPaused) {
-            const rawPrompt =
-              request.input.kind === "literal_prompt"
-                ? request.input.text
-                : `/${request.input.request.commandId} ${request.input.request.args}`.trim();
-            const excerpt = rawPrompt.trim().slice(0, 72) || null;
-            const isZh = useLocaleStore.getState().locale === "zh-CN";
-            logActivity({
-              kind: "turn_started",
-              projectId: seat.projectId,
-              seatId: seat.seatId,
-              title: isZh ? `${seat.displayName} 开始了新回合` : `${seat.displayName} started a turn`,
-              detail: excerpt,
-            });
-            scheduler.after(
-              5200,
-              () => {
-                const zhNow = useLocaleStore.getState().locale === "zh-CN";
-                logActivity({
-                  kind: "turn_completed",
-                  projectId: seat.projectId,
-                  seatId: seat.seatId,
-                  title: zhNow ? `${seat.displayName} 完成了回合` : `${seat.displayName} finished a turn`,
-                  detail: excerpt,
-                });
-              },
-              seat.seatId,
-            );
-          }
-        }
-        return ack;
-      }),
+    admitOperation: (request) => respond(() => admitPrompt(request)),
     getApprovalPayload: (approvalId) =>
       respond(() => {
         const approval = findApproval(world.snapshot, approvalId);
-        if (!approval) throw new DaemonClientError("ALREADY_DECIDED", "This request was already resolved");
+        if (!approval) {
+          const decided = history.decidedApproval(approvalId);
+          if (decided) return toFullPayloadView(decided, "");
+          throw new DaemonClientError("ALREADY_DECIDED", "This request was already resolved");
+        }
         const token = randomId(`chal-${approval.approvalId}`);
         world.issuedChallenges.set(token, {
           approvalId: approval.approvalId,
@@ -313,6 +617,7 @@ export function createDemoSandboxClient(): DaemonClient {
       respond(() => {
         const pending = findApproval(world.snapshot, request.approvalId);
         decideDemoApproval(ctx, request);
+        if (pending) history.noteApproval(pending, request.choice);
         const seat = world.snapshot.seats.find((candidate) => candidate.seatId === (pending?.seatId ?? request.seatId));
         const choiceLabel = translateCurrent(`approvals.choice.${request.choice}`);
         const isZh = useLocaleStore.getState().locale === "zh-CN";
@@ -329,46 +634,261 @@ export function createDemoSandboxClient(): DaemonClient {
       }),
     setSeatApprovalMode: (seatId, approvalMode) =>
       respond(() => {
-        world.snapshot = patchSeat(world.snapshot, requireSeat(ctx, seatId).seatId, { approvalMode });
+        const seat = requireSeat(ctx, seatId);
+        const pod = world.snapshot.projects.find((project) => project.id === seat.projectId);
+        if (approvalMode !== "manual" && (!pod?.trusted || seat.trustProfile !== "user_trusted")) {
+          throw new DaemonClientError("workspace_untrusted", "Untrusted workspaces require Manual approval mode");
+        }
+        world.snapshot = patchSeat(world.snapshot, seat.seatId, { approvalMode });
         scheduler.emitSnapshot();
         note(seatId, translateCurrent("demo.sys.approvalMode", { mode: translateCurrent(`approvalMode.${approvalMode}`) }));
+        return { appliesFrom: "now" } as const;
       }),
+    setProjectApprovalMode: (projectId, mode) => respond(() => {
+      checkQuestWrite();
+      const result = management.setProjectApprovalMode(projectId, mode, preview === "write");
+      for (const { seatId, appliesFrom } of result.seats) {
+        if (appliesFrom !== "turn_interrupted") continue;
+        const running = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.activeOperation;
+        if (!running) continue;
+        stopDemoTurn(seatId, running.opId);
+        emitter.emit({
+          kind: "turn_policy_interrupted",
+          daemonEpoch: world.snapshot.daemonEpoch,
+          seatId,
+          connectionId: running.connectionId ?? "demo",
+          reason: "APPROVAL_MODE_DOWNGRADED",
+        });
+      }
+      scheduler.emitSnapshot();
+      return result;
+    }),
     setSeatAutonomyMode: (seatId, autonomyMode) =>
       respond(() => {
         world.snapshot = patchSeat(world.snapshot, requireSeat(ctx, seatId).seatId, { autonomyMode });
         if (autonomyMode !== "living") scheduler.setHint(seatId, null);
         scheduler.emitSnapshot();
       }),
-    setSeatPaused: (seatId, request) => respond(() => patchSeatAndRuntime(requireSeat(ctx, seatId).seatId, request.paused)),
-    setSeatAwake: (seatId, awake) =>
-      respond(() => {
-        requireSeat(ctx, seatId);
-        if (awake) {
-          wakeSeatIfSleeping(ctx, seatId);
-          return;
-        }
-        scheduler.cancelSeat(seatId);
-        world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({
-          ...runtime,
-          transport: "stopped",
-          binding: "unbound",
-          activeOperation: null,
-          derivedAnimation: runtime.pendingApprovals.length > 0 ? "awaiting_approval" : "idle_sleeping",
-        }));
-        scheduler.setHint(seatId, null);
+    setSeatModel: (seatId, modelId, effort) => respond(() => {
+      const seat = withSmartAvailability(management.updateSeat(seatId, { modelId, effort }));
+      world.snapshot = patchSeat(world.snapshot, seatId, { smartApproval: seat.smartApproval });
+      scheduler.emitSnapshot();
+    }),
+    pickPromptFiles,
+    takeDroppedPromptFiles: () => unsupported("the demo", "Native file drop paths"),
+    addPromptAttachment: (file) => respond(() => draftFiles.add(file)),
+    readPromptAttachment: (id) => respond(() => draftFiles.read(id)),
+    removePromptAttachment: (id) => respond(() => draftFiles.remove(id)),
+    openPromptAttachment: () => unsupported("the demo", "Opening a local file"),
+    searchHistory: (query) => respond(() => searchDemoHistory(world, query)),
+    chatHistoryAround: (query) => respond(() => demoChatHistoryAround(world, query)),
+    listQueuedPrompts: (seatId) => respond(() => {
+      requireSeat(ctx, seatId);
+      return listForSeat(seatId);
+    }),
+    updateQueuedPrompt: (edit) => respond(() => {
+      const queued = promptForEdit(edit.operationId);
+      if (!queued) return { outcome: "already_started" } as const;
+      if (queued.record.revision !== edit.expectedRevision) throw new DaemonClientError("REVISION_CONFLICT", "The queued prompt has changed");
+      const attachments = draftFiles.resolve(edit.attachmentIds);
+      if ((!edit.text.trim() && !attachments.length) || edit.text.length > 65_536) {
+        throw new DaemonClientError("INVALID_INPUT", "Expected prompt text or attachments within the input limits");
+      }
+      validateDemoMentions(edit.mentions);
+      queued.record = { ...queued.record, text: edit.text, attachments, mentions: edit.mentions, revision: queued.record.revision + 1 };
+      if (queued.request.input.kind === "literal_prompt") {
+        queued.request = { ...queued.request, input: { ...queued.request.input, text: edit.text }, mentions: edit.mentions, attachmentIds: edit.attachmentIds };
+      }
+      publishQueue(queued.record.seatId);
+      return { outcome: "updated" } as const;
+    }),
+    cancelQueuedPrompt: (operationId) => respond(() => {
+      const queued = promptForEdit(operationId);
+      if (!queued) return { outcome: "already_started" } as const;
+      prompts.delete(operationId);
+      cancelled.add(operationId);
+      settleOperation(operationId, false);
+      publishQueue(queued.record.seatId);
+      return { outcome: "cancelled" } as const;
+    }),
+    steerQueuedPrompt: (operationId) => respond(() => {
+      const queued = promptForEdit(operationId);
+      if (!queued) return { outcome: "already_started" } as const;
+      const seatId = queued.record.seatId;
+      if (queued.record.text === "demo: queue indeterminate") {
+        throw new DaemonClientError("indeterminate", translateCurrent("demo.queue.indeterminate"));
+      }
+      if (queued.record.attachments.length && !findRuntime(seatId)?.promptOptions?.steer.files) {
+        throw new DaemonClientError("files_not_steerable", "This seat cannot steer a prompt with files");
+      }
+      setStopped(seatId, false);
+      const active = findRuntime(seatId)?.activeOperation;
+      if (active) {
+        prompts.delete(operationId);
+        steeredOperations.set(active.opId, [...(steeredOperations.get(active.opId) ?? []), operationId]);
+        publishPrompt(queued.request, operationId, queued.record.attachments, active.opId);
+        publishQueue(seatId);
         scheduler.emitSnapshot();
-      }),
-    interruptTurn: ({ seatId }) =>
+        return { outcome: "steered" } as const;
+      }
+      if (hold(seatId)) {
+        queued.record.position = Math.min(0, ...[...prompts.values()].filter(({ record }) => record.seatId === seatId)
+          .map(({ record }) => record.position)) - 1;
+        publishQueue(seatId);
+        scheduler.emitSnapshot();
+        return { outcome: "requeued" } as const;
+      }
+      dispatchQueued(operationId);
+      return { outcome: "started" } as const;
+    }),
+    listRewindPoints: (seatId) => respond(() => review.listRewindPoints(seatId)),
+    rewindSeat: (request) => respond(() => review.rewindSeat(request)),
+    listTurnChanges: (query) => respond(() => review.listTurnChanges(query)),
+    getTurnFileDiff: (query) => respond(() => review.getTurnFileDiff(query)),
+    getWorkingTreeChanges: (query) => respond(() => review.getWorkingTreeChanges(query)),
+    getWorkingTreeFileDiff: (query) => respond(() => review.getWorkingTreeFileDiff(query)),
+    searchProjectFiles: ({ projectId, seatId, query, limit = 50 }) => respond(() => {
+      if (!world.snapshot.projects.some((project) => project.id === projectId) ||
+          (seatId !== undefined && requireSeat(ctx, seatId).projectId !== projectId)) {
+        throw new DaemonClientError("NOT_FOUND", "Workspace not found");
+      }
+      const term = query.toLowerCase();
+      const results = DEMO_FILES.filter((path) => path.toLowerCase().includes(term))
+        .map((path) => ({ path, name: path.split("/").at(-1) ?? path,
+          kind: DEMO_FILES.some((entry) => entry.startsWith(path + "/")) ? "dir" as const : "file" as const }));
+      const cap = Math.min(Math.max(0, limit), 50);
+      return { items: results.slice(0, cap), truncated: results.length > cap, indexing: false };
+    }),
+    setSeatAwake: (seatId, awake) => respond(() => {
+      requireManagedDemoSeat(world, seatId);
+      world.snapshot = patchSeat(world.snapshot, seatId, { userAsleep: !awake });
+      if (awake) wakeSeatIfSleeping(ctx, seatId);
+      scheduler.emitSnapshot();
+    }),
+    createSeat: (draft, requestId) => respond(() => {
+      const seat = management.createSeat(draft, requestId);
+      actions.targetsChanged(seat.projectId);
+      world.snapshot = patchSeat(world.snapshot, seat.seatId, { smartApproval: seat.smartApproval });
+      scheduler.emitSnapshot();
+      return seat;
+    }),
+    updateSeat: (seatId, patch) => respond(() => {
+      const seat = withSmartAvailability(management.updateSeat(seatId, patch));
+      world.snapshot = patchSeat(world.snapshot, seat.seatId, { smartApproval: seat.smartApproval });
+      scheduler.emitSnapshot();
+      return seat;
+    }),
+    listRetiredSeats: (projectId) => respond(() => management.listRetiredSeats(projectId)),
+    restoreSeat: (request) => respond(() => {
+      const seat = withSmartAvailability(management.restoreSeat(request));
+      actions.targetsChanged(seat.projectId);
+      world.snapshot = patchSeat(world.snapshot, seat.seatId, { smartApproval: seat.smartApproval });
+      scheduler.emitSnapshot();
+      return seat;
+    }),
+    retireSeat: (seatId) => respond(() => {
+      requireSeat(ctx, seatId);
+      scheduler.cancelSeat(seatId);
+      const active = findRuntime(seatId)?.activeOperation;
+      if (active) settleOperation(active.opId, false);
+      for (const [id, { record }] of prompts) {
+        if (record.seatId === seatId) {
+          prompts.delete(id);
+          settleOperation(id, false);
+        }
+      }
+      publishQueue(seatId);
+      const seat = retireDemoSeat(world, seatId);
+      actions.targetsChanged(seat.projectId);
+      scheduler.emitSnapshot();
+      return seat;
+    }),
+    probeHarnesses: () => respond(() => {
+      emitter.emit({ kind: "harness_health_updated", daemonEpoch: world.snapshot.daemonEpoch, health: cloneOut(health) });
+      return cloneOut(health);
+    }),
+    getSetupState: () => respond(() => ({ ...setup })),
+    setSetupState: (patch) => respond(() => {
+      const next = {
+        completedAt: patch.completedAt === undefined ? setup.completedAt : patch.completedAt,
+        lastStep: patch.lastStep === undefined ? setup.lastStep : patch.lastStep,
+      };
+      if (!isSetupState(next)) throw new DaemonClientError("INVALID_INPUT", "Invalid setup state");
+      setup = next;
+      return { ...setup };
+    }),
+    getHarnessSignInCommand: (harness) => respond(() => {
+      switch (harness) {
+        case "codex": return "codex login";
+        case "claude_code": return "claude auth login";
+        case "acp": return "agy acp --login";
+        case "byok": return null;
+      }
+    }),
+    inspectRepository: (path) => respond(() => {
+      const project = world.snapshot.projects.find((item) => item.repoPath === path);
+      return { isGit: !!project, branch: project ? "main" : null, dirty: false, remoteHost: null,
+        displayName: path.split(/[\\/]/).filter(Boolean).at(-1) ?? "" };
+    }),
+    listProjectWorktrees: (projectId) => respond(() => world.snapshot.runtimes.flatMap((runtime) => {
+      const seat = world.snapshot.seats.find((item) => item.seatId === runtime.seatId);
+      const workspace = runtime.workspace;
+      if (!seat || seat.projectId !== projectId || workspace?.kind !== "worktree") return [];
+      return [{
+        worktreeId: `wt-${seat.seatId}`,
+        projectId,
+        seatId: seat.seatId,
+        seatName: seat.displayName,
+        branch: workspace.branch ?? "",
+        displayPath: workspace.displayPath ?? "",
+        headOid: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        dirty: true,
+        contentsToken: `demo-worktree-${seat.seatId}`,
+        unmergedCommits: 2,
+        inUse: runtime.activeOperation !== null,
+        missing: false,
+        createdAt: runtime.updatedAt,
+      }];
+    })),
+    removeWorktree: (request) => respond(() => {
+      const runtime = world.snapshot.runtimes.find((item) => `wt-${item.seatId}` === request.worktreeId);
+      const workspace = runtime?.workspace;
+      if (!runtime || workspace?.kind !== "worktree") throw new DaemonClientError("NOT_FOUND", "No such worktree");
+      if (runtime.activeOperation) throw new DaemonClientError("WRITER_LEASE_HELD", "The worktree is in use");
+      if (!request.discard || request.expectedDirty !== true ||
+          request.expectedContentsToken !== `demo-worktree-${runtime.seatId}` || request.expectedUnmergedCommits !== 2) {
+        throw new DaemonClientError("CONFLICT", "The worktree holds work that exists nowhere else");
+      }
+      world.snapshot = patchRuntime(world.snapshot, runtime.seatId, (item) => ({ ...item, workspace: null }));
+      scheduler.emitSnapshot();
+      return { worktreeId: request.worktreeId, branch: workspace.branch ?? "", branchKept: true };
+    }),
+    setSeatPersona: (seatId, expectedRevision, persona) => respond(() => {
+      requireManagedDemoSeat(world, seatId);
+      const worn = world.snapshot.seatPersonas ?? {};
+      const current = Object.hasOwn(worn, seatId) ? worn[seatId] : undefined;
+      if ((current?.revision ?? 0) !== expectedRevision) throw new DaemonClientError("REVISION_CONFLICT", "The persona was changed meanwhile");
+      const clean = persona === null ? null : cloneValidSeatPersona(persona);
+      if (persona !== null && !clean) throw new DaemonClientError("INVALID_PERSONA", "The persona is not valid");
+      if (current && JSON.stringify(current.persona) === JSON.stringify(clean)) return current;
+      const record = { persona: clean, revision: expectedRevision + 1 };
+      world.snapshot = { ...world.snapshot, seatPersonas: { ...worn, [seatId]: record } };
+      scheduler.emitSnapshot();
+      return record;
+    }),
+    pickDirectory: () => unsupported("Demo Sandbox", "Folder dialog"),
+    listSeatPresets: () => respond(management.listPresets),
+    createSeatPreset: (draft) => respond(() => management.savePreset(null, draft)),
+    updateSeatPreset: (presetId, draft) => respond(() => management.savePreset(presetId, draft)),
+    deleteSeatPreset: (presetId) => respond(() => management.deletePreset(presetId)),
+    interruptTurn: ({ seatId, expectedTurnId }) =>
       respond(() => {
         requireSeat(ctx, seatId);
         const running = world.snapshot.runtimes.find((runtime) => runtime.seatId === seatId)?.activeOperation ?? null;
-        scheduler.cancelSeat(seatId);
-        scheduler.setHint(seatId, null);
-        world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({
-          ...runtime,
-          activeOperation: null,
-          derivedAnimation: restingAnimation(runtime),
-        }));
+        if (expectedTurnId && running?.harnessTurnId !== expectedTurnId) throw new DaemonClientError("CONFLICT", "The turn is no longer running");
+        if (!running) return { interrupted: false };
+        setStopped(seatId, true);
+        stopDemoTurn(seatId, running.opId);
         scheduler.emitSnapshot();
         if (running) {
           note(seatId, translateCurrent("demo.sys.interrupted"));
@@ -385,11 +905,27 @@ export function createDemoSandboxClient(): DaemonClient {
         return { interrupted: running !== null };
       }),
     setPodCollaborationMode: (projectId, collaborationMode) => respond(() => void applyProjectUpdate({ projectId, collaborationMode })),
-    setPodAllowMultipleSeats: (projectId, allow) => respond(() => void applyProjectUpdate({ projectId, allowMultipleSeatsPerFamily: allow })),
     updateProject: (request) => respond(() => applyProjectUpdate(request)),
-    setProjectTrust: (projectId, trusted) =>
+    acceptProjectSettingsChange: ({ projectId, expectedHash }) => respond(() => {
+      const settings = world.snapshot.projects.find((pod) => pod.id === projectId)?.projectSettings;
+      if (!settingsChangedAgain && projectId === POD_CORE && settings?.state === "changed" && settings.currentHash === expectedHash) {
+        settingsChangedAgain = true;
+        world.snapshot = patchPod(world.snapshot, projectId, { projectSettings: {
+          ...settings, files: [...settings.files, ".mcp.json"], currentHash: pseudoSha256("demo-project-settings-revised"),
+        } });
+      }
+      const updated = acceptDemoProjectSettingsChange(world, projectId, expectedHash);
+      scheduler.emitSnapshot();
+      return updated;
+    }),
+    inspectProjectTrust: (projectId) => respond(() => inspectDemoProjectTrust(world, projectId)),
+    setProjectTrust: (projectId, hashOrTrusted: string | boolean | null, trusted?: boolean) =>
       respond(() => {
-        const updated = setDemoProjectTrust(world, projectId, trusted);
+        const grant = typeof hashOrTrusted === "boolean" ? hashOrTrusted : trusted ?? false;
+        if (grant && inspectDemoProjectTrust(world, projectId).settingsHash !== hashOrTrusted) {
+          throw new DaemonClientError("STALE_TRUST_HASH", "Review workspace settings before granting trust");
+        }
+        const updated = setDemoProjectTrust(world, projectId, grant);
         scheduler.emitSnapshot();
         return updated;
       }),
@@ -470,6 +1006,26 @@ export function createDemoSandboxClient(): DaemonClient {
       }),
     getFourLedgers: () => respond(() => world.ledgers),
     listRewardEvents: () => respond(() => world.rewardEvents),
+    queryUsage: (query) => respond(() => history.queryUsage(query)),
+    listTurns: (query) => respond(() => history.listTurns(query)),
+    turnStats: (query) => respond(() => history.turnStats(query)),
+    listApprovalHistory: (query) => respond(() => history.listApprovalHistory(query)),
+    listProjectActions: (projectId) => respond(() => actions.listProjectActions(projectId)),
+    saveProjectAction: (action) => respond(() => { checkQuestWrite(true); return actions.saveProjectAction(action); }),
+    deleteProjectAction: (id) => respond(() => { checkQuestWrite(true); return actions.deleteProjectAction(id); }),
+    reorderProjectActions: (projectId, ids) => respond(() => { checkQuestWrite(true); return actions.reorderProjectActions(projectId, ids); }),
+    runProjectAction: (run) => respond(() => { checkQuestWrite(); return actions.runProjectAction(run); }),
+    stopProjectActionRun: (runId) => respond(() => { checkQuestWrite(); return actions.stopProjectActionRun(runId); }),
+    listProjectActionRuns: (query) => respond(() => actions.listProjectActionRuns(query)),
+    listCausalChains: (query) => respond(() => chains.list(query)),
+    stopCausalChain: (rootId) => respond(() => chains.stopOne(rootId)),
+    stopAllCausalChains: (projectId) => respond(() => chains.stopAll(projectId)),
+    listActivityPage: (query) => respond(() => history.listActivityPage(query)),
+    listQuotaHistory: (query) => respond(() => history.listQuotaHistory(query)),
+    readProviderUsage: ({ harness }) => respond(() => history.readProviderUsage(harness)),
+    getDiagnostics: () => respond(history.getDiagnostics),
+    getSeatBriefing: (seatId) => respond(() => history.getSeatBriefing(seatId)),
+    readTurnTranscript: (query) => respond(() => history.readTurnTranscript(query)),
     listActivity: (options) => respond(() => queryDemoActivity(world.activity, options)),
     applyBuildEdit: (edit) =>
       respond(() => {
@@ -509,32 +1065,67 @@ export function createDemoSandboxClient(): DaemonClient {
         }
         return last;
       }),
-    createProjectPod: (draft) =>
+    createProjectPod: (draft, clientRequestId) =>
       respond(() => {
+        const draftJson = JSON.stringify(draft);
+        const saved = clientRequestId ? foundingRequests.get(clientRequestId) : undefined;
+        if (saved) {
+          if (saved.draft !== draftJson) throw new DaemonClientError("IDEMPOTENCY_CONFLICT", "clientRequestId reused with a different Project Pod draft");
+          const existing = world.snapshot.projects.find((pod) => pod.id === saved.projectId);
+          if (!existing) throw new DaemonClientError("CONFLICT", "Project Pod founding was abandoned");
+          return existing;
+        }
         const pod = createDemoPod(world, draft);
+        foundedPods.add(pod.id);
+        if (clientRequestId) foundingRequests.set(clientRequestId, { draft: draftJson, projectId: pod.id });
         scheduler.emitSnapshot();
         return pod;
       }),
+    abandonProjectPod: (projectId) =>
+      respond(() => {
+        const pod = world.snapshot.projects.find((candidate) => candidate.id === projectId);
+        if (!pod || pod.orphanedAt || !foundedPods.has(projectId) ||
+            world.snapshot.objects.some((object) => object.projectId === projectId) ||
+            world.snapshot.seats.some((seat) => seat.projectId === projectId)) {
+          throw new DaemonClientError("CONFLICT", "Only a newly founded Project Pod without an anchor can be abandoned");
+        }
+        world.snapshot = { ...world.snapshot, projects: world.snapshot.projects.filter((candidate) => candidate.id !== projectId) };
+        delete world.whiteboards[projectId];
+        foundedPods.delete(projectId);
+        actions.deleteProject(projectId);
+        scheduler.emitSnapshot();
+      }),
     relocateSeat: (request) =>
       respond(() => {
+        const source = requireSeat(ctx, request.seatId).projectId;
         const seat = relocateDemoSeat(world, request);
+        if (source !== seat.projectId) actions.targetsChanged(source);
+        actions.targetsChanged(seat.projectId);
         scheduler.emitSnapshot();
         return seat;
       }),
+    showDesktopNotification: ({ kind, title, body }) => respond(() => {
+      pushToast({ tone: kind === "turn_failed" ? "danger" : "info", title, message: body });
+      return { shown: true };
+    }),
+    setInterfaceScale: () => Promise.reject(new DaemonClientError("SERVICE_UNAVAILABLE", "Native interface scale requires the desktop app")),
     getSettings: () => respond(() => world.settings),
     updateSettings: (settings) =>
       respond(() => {
+        if (!Number.isInteger(settings.activityRetention) || settings.activityRetention < 1 ||
+          !Number.isInteger(settings.usageRetentionDays) || settings.usageRetentionDays < 0) {
+          throw new DaemonClientError("INVALID_INPUT", "Invalid history retention");
+        }
+        if (!isWakeDebounceSeconds(settings.wakeDebounceSeconds)) {
+          throw new DaemonClientError("INVALID_INPUT", "wakeDebounceSeconds must be from 0 to 120");
+        }
         world.settings = { ...settings };
+        world.activity = world.activity.slice(0, settings.activityRetention);
       }),
     listDevices: () => respond(() => world.devices),
     revokeDevice: (deviceId) =>
       respond(() => {
         world.devices = world.devices.map((device) => (device.deviceId === deviceId ? { ...device, revokedAt: nowIso() } : device));
-      }),
-    listStandingGrants: () => respond(() => world.grants),
-    revokeStandingGrant: (grantId) =>
-      respond(() => {
-        world.grants = world.grants.map((grant) => (grant.grantId === grantId ? { ...grant, revokedAt: nowIso() } : grant));
       }),
     setCompanionPassphrase: (passphrase) =>
       respond(() => {
@@ -567,6 +1158,7 @@ export function createDemoSandboxClient(): DaemonClient {
       unsubscribeLocale();
       if (ambientTimer !== null) clearInterval(ambientTimer);
       ambientTimer = null;
+      actions.dispose();
       scheduler.dispose();
       emitter.clear();
     },

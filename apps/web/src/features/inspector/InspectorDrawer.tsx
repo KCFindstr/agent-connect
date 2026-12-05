@@ -2,10 +2,11 @@
  * Character / Subagent Inspector: resizable non-modal slide-over (the campus stays interactive and
  * auto-pans via `uiStore.inspectorWidthPx`). A compact 1-row chrome (identity, live state, quick
  * controls) sits in the drawer header; below it, the active tab owns the full body height. Pending
- * approvals and questions live inline in Chat, whose tab carries their count.
+ * approvals and questions live inline in Chat, whose tab carries their count. Filling the window, the
+ * chat stays on the left and the other tabs open beside it.
  */
 import type { ReactElement } from "react";
-import { Suspense, lazy, useId } from "react";
+import { useId, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { InspectorTab } from "../../stores";
@@ -19,10 +20,9 @@ import { QuestChatTab, QuestComposer } from "./QuestChatTab";
 import { RewardTab } from "./RewardTab";
 import { SubagentsTab } from "./SubagentsTab";
 
-const TerminalTab = lazy(() => import("./TerminalTab"));
 
 const MIN_WIDTH = 360;
-const MAX_WIDTH = 820;
+const MAX_WIDTH = 1100;
 
 export function InspectorDrawer(): ReactElement | null {
   const { t } = useI18n();
@@ -44,11 +44,12 @@ export function InspectorDrawer(): ReactElement | null {
     { id: "profile", label: t("inspector.tab.profile") },
     { id: "chat", label: t("inspector.tab.chat"), badge: approvals.length },
     { id: "subagents", label: t("inspector.tab.subagents"), badge: runtime?.subagents.length ?? 0, disabled: Boolean(child) },
-    { id: "artifacts", label: t("inspector.tab.artifacts") },
-    { id: "terminal", label: t("inspector.tab.terminal"), disabled: Boolean(child) },
+    { id: "artifacts", label: t("inspector.tab.changes") },
     { id: "reward", label: t("inspector.tab.reward"), disabled: Boolean(child) },
   ];
-  const activeTab = tabs.find((item) => item.id === tab && !item.disabled)?.id ?? "chat";
+  const [split, setSplit] = useState(false);
+  const shownTabs = split ? tabs.filter(({ id }) => id !== "chat") : tabs;
+  const activeTab = shownTabs.find((item) => item.id === tab && !item.disabled)?.id ?? (split ? "profile" : "chat");
 
   return (
     <GuildDrawer
@@ -60,6 +61,7 @@ export function InspectorDrawer(): ReactElement | null {
       minWidth={MIN_WIDTH}
       maxWidth={MAX_WIDTH}
       onWidthChange={setInspectorWidth}
+      onMaximizedChange={setSplit}
       title={seat ? <InspectorChromeTitle seat={seat} runtime={runtime} child={child} /> : t("inspector.title")}
       icon={
         seat ? (
@@ -74,47 +76,60 @@ export function InspectorDrawer(): ReactElement | null {
         ) : undefined
       }
       headerActions={seat ? <InspectorQuickActions seat={seat} runtime={runtime} child={child} /> : undefined}
-      footer={seat && activeTab === "chat" ? <QuestComposer seat={seat} child={child} /> : undefined}
+      footer={seat && !split && activeTab === "chat" ? <QuestComposer seat={seat} child={child} /> : undefined}
       scrollBody={false}
       flushBody
       bodyClassName="flex flex-col"
     >
       {seat ? (
-        <>
-          <GuildTabs
-            idBase={idBase}
-            items={tabs}
-            value={activeTab}
-            onChange={setInspectorTab}
-            variant="ribbon"
-            wrap
-            dense
-            aria-label={t("inspector.tabs")}
-            className="w-full flex-none pt-1.5"
-          />
-          <div className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
-            <GuildTabPanel idBase={idBase} tabId="profile" active={activeTab === "profile"}>
-              <ProfileTab seat={seat} runtime={runtime} child={child} />
-            </GuildTabPanel>
-            <GuildTabPanel idBase={idBase} tabId="chat" active={activeTab === "chat"}>
-              <QuestChatTab seat={seat} child={child} />
-            </GuildTabPanel>
-            <GuildTabPanel idBase={idBase} tabId="subagents" active={activeTab === "subagents"}>
-              <SubagentsTab seat={seat} runtime={runtime} selectedChildId={childId} />
-            </GuildTabPanel>
-            <GuildTabPanel idBase={idBase} tabId="artifacts" active={activeTab === "artifacts"}>
-              <ArtifactsTab seat={seat} />
-            </GuildTabPanel>
-            <GuildTabPanel idBase={idBase} tabId="terminal" active={activeTab === "terminal"}>
-              <Suspense fallback={<p className="text-[13px] text-ink-muted">{t("common.loading")}</p>}>
-                <TerminalTab seat={seat} />
-              </Suspense>
-            </GuildTabPanel>
-            <GuildTabPanel idBase={idBase} tabId="reward" active={activeTab === "reward"}>
-              <RewardTab seat={seat} />
-            </GuildTabPanel>
+        <div className={split ? "grid min-h-0 flex-1 grid-cols-[minmax(0,1.3fr)_minmax(22rem,1fr)]" : "flex min-h-0 flex-1 flex-col"}>
+          {split ? (
+            <section aria-label={t("inspector.tab.chat")} className="flex min-h-0 min-w-0 flex-col border-e border-gold/40">
+              <div className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3">
+                <div className="mx-auto w-full max-w-[60rem]">
+                  <QuestChatTab seat={seat} child={child} />
+                </div>
+              </div>
+              <div className="pcr-modal-footer flex-none">
+                <div className="mx-auto w-full max-w-[60rem]">
+                  <QuestComposer seat={seat} child={child} />
+                </div>
+              </div>
+            </section>
+          ) : null}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <GuildTabs
+              idBase={idBase}
+              items={shownTabs}
+              value={activeTab}
+              onChange={setInspectorTab}
+              variant="ribbon"
+              wrap
+              dense
+              aria-label={t("inspector.tabs")}
+              className="w-full flex-none pt-1.5"
+            />
+            <div className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+              <GuildTabPanel idBase={idBase} tabId="profile" active={activeTab === "profile"}>
+                <ProfileTab seat={seat} runtime={runtime} child={child} />
+              </GuildTabPanel>
+              {split ? null : (
+                <GuildTabPanel idBase={idBase} tabId="chat" active={activeTab === "chat"}>
+                  <QuestChatTab seat={seat} child={child} />
+                </GuildTabPanel>
+              )}
+              <GuildTabPanel idBase={idBase} tabId="subagents" active={activeTab === "subagents"}>
+                <SubagentsTab seat={seat} runtime={runtime} selectedChildId={childId} />
+              </GuildTabPanel>
+              <GuildTabPanel idBase={idBase} tabId="artifacts" active={activeTab === "artifacts"}>
+                <ArtifactsTab seat={seat} />
+              </GuildTabPanel>
+              <GuildTabPanel idBase={idBase} tabId="reward" active={activeTab === "reward"}>
+                <RewardTab seat={seat} />
+              </GuildTabPanel>
+            </div>
           </div>
-        </>
+        </div>
       ) : (
         <p className="p-3 text-[13px] text-ink-muted">{t("inspector.noSelection")}</p>
       )}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-turn-transcript"
+description = "Enables the read_turn_transcript command without any pre-configured scope."
+commands.allow = ["read_turn_transcript"]
+
+[[permission]]
+identifier = "deny-read-turn-transcript"
+description = "Denies the read_turn_transcript command without any pre-configured scope."
+commands.deny = ["read_turn_transcript"]

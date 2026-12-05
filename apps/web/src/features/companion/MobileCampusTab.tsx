@@ -8,6 +8,7 @@ import { CampusCanvas } from "../../campus/CampusCanvas";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildButton } from "../../ui";
+import { ringQuestBell } from "../actions";
 import { useCampusSceneState } from "../shared/useCampusScene";
 import { goToPocketTab } from "./pocketStore";
 
@@ -34,6 +35,7 @@ export function MobileCampusTab(): ReactElement {
       onInspectStation: (objectId) => {
         const object = useGuildStore.getState().snapshot?.objects.find((candidate) => candidate.id === objectId);
         if (object?.kind === "guild_whiteboard" && object.projectId) useUiStore.getState().openWhiteboard(object.projectId);
+        else if (object?.kind === "quest_bell") ringQuestBell(object.id);
       },
     }),
     [],

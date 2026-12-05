@@ -766,10 +766,14 @@ where
 /// - Delta events use `try_send` (best-effort coalesced/droppable per §5.2).
 pub async fn emit_fenced_event(
     control_tx: &mpsc::Sender<FencedDriverEvent>,
-    delta_tx: &mpsc::Sender<FencedDriverEvent>,
+    delta_tx: &crate::trait_def::DriverDeltaSender,
     is_control: bool,
     event: FencedDriverEvent,
 ) -> DriverResult<()> {
+    if matches!(event.event, DriverEvent::AssistantSnapshot { .. }) {
+        delta_tx.send(event);
+        return Ok(());
+    }
     if is_control {
         match tokio::time::timeout(CONTROL_SEND_TIMEOUT, control_tx.send(event)).await {
             Ok(Ok(())) => Ok(()),
@@ -779,7 +783,7 @@ pub async fn emit_fenced_event(
             )),
         }
     } else {
-        let _ = delta_tx.try_send(event);
+        delta_tx.send(event);
         Ok(())
     }
 }
@@ -831,9 +835,43 @@ pub fn try_emit_fault(
 /// stopped immediately on publisher fault or overflow without waiting for EOF (R8 P1 #2).
 pub fn spawn_ndjson_reader_cancellable<R, F, Fut, C, CFut>(
     stdout: R,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    on_line: F,
+    on_close: C,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    F: FnMut(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = DriverResult<()>> + Send,
+    C: FnOnce(Option<DriverError>) -> CFut + Send + 'static,
+    CFut: std::future::Future<Output = ()> + Send,
+{
+    spawn_ndjson_pump(stdout, cancel_rx, on_line, on_close, MAX_NDJSON_LINE_BYTES)
+}
+
+pub(crate) fn spawn_ndjson_reader_bounded<R, F, Fut, C, CFut>(
+    stdout: R,
+    on_line: F,
+    on_close: C,
+    limit: usize,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    F: FnMut(String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = DriverResult<()>> + Send,
+    C: FnOnce(Option<DriverError>) -> CFut + Send + 'static,
+    CFut: std::future::Future<Output = ()> + Send,
+{
+    let (_, cancel_rx) = tokio::sync::watch::channel(false);
+    spawn_ndjson_pump(stdout, cancel_rx, on_line, on_close, limit)
+}
+
+fn spawn_ndjson_pump<R, F, Fut, C, CFut>(
+    stdout: R,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     mut on_line: F,
     on_close: C,
+    limit: usize,
 ) -> JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -857,11 +895,11 @@ where
                         Ok(()) => continue,
                         Err(_) => {
                             // Sender dropped: continue reading until EOF.
-                            read_ndjson_line(&mut reader, &mut buf, MAX_NDJSON_LINE_BYTES).await
+                            read_ndjson_line(&mut reader, &mut buf, limit).await
                         }
                     }
                 }
-                res = read_ndjson_line(&mut reader, &mut buf, MAX_NDJSON_LINE_BYTES) => res,
+                res = read_ndjson_line(&mut reader, &mut buf, limit) => res,
             };
             match read_res {
                 Ok(NdjsonRead::Line(line)) => {
@@ -966,11 +1004,22 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
         DriverEvent::AssistantDelta {
             turn_id,
             child_id,
+            item_id,
             text_delta,
         } => turn_id
             .len()
             .saturating_add(child_id.as_ref().map_or(0, String::len))
+            .saturating_add(item_id.as_ref().map_or(0, String::len))
             .saturating_add(text_delta.len()),
+        DriverEvent::AssistantSnapshot {
+            turn_id,
+            item_id,
+            text,
+            ..
+        } => turn_id
+            .len()
+            .saturating_add(item_id.as_ref().map_or(0, String::len))
+            .saturating_add(text.len()),
         DriverEvent::ToolStarted {
             turn_id,
             child_id,
@@ -994,6 +1043,24 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
             .saturating_add(child_id.as_ref().map_or(0, String::len))
             .saturating_add(tool_call_id.len())
             .saturating_add(output_summary.as_ref().map_or(0, String::len)),
+        DriverEvent::FileEdited {
+            turn_id,
+            path,
+            before,
+            after,
+            patch,
+            old_path,
+            ..
+        } => {
+            turn_id.len()
+                + path.len()
+                + old_path.as_ref().map_or(0, String::len)
+                + before.as_ref().map_or(0, String::len)
+                + after.as_ref().map_or(0, String::len)
+                + patch.as_ref().map_or(0, String::len)
+        }
+        DriverEvent::CheckpointRecorded { turn_id } => turn_id.len(),
+        DriverEvent::PlanUpdated { turn_id, text } => turn_id.len() + text.len(),
         DriverEvent::DiffUpdated {
             turn_id,
             unified_diff,
@@ -1079,11 +1146,16 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
                 .saturating_add(questions_bytes)
         }
         DriverEvent::Subagent { event } => serde_json::to_string(event).map_or(256, |s| s.len()),
+        DriverEvent::TurnModelReported {
+            turn_id,
+            actual_model,
+        } => turn_id.len().saturating_add(actual_model.len()),
         DriverEvent::UsageReported { sample } => sample
             .id
             .len()
             .saturating_add(sample.seat_id.len())
             .saturating_add(sample.model_slug.len())
+            .saturating_add(sample.actual_model.as_ref().map_or(0, String::len))
             .saturating_add(sample.harness_turn_id.len())
             .saturating_add(sample.child_id.as_ref().map_or(0, String::len))
             .saturating_add(64),
@@ -1122,6 +1194,11 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
             .map_or(0, String::len)
             .saturating_add(serde_json::to_string(outcome).map_or(128, |s| s.len()))
             .saturating_add(64),
+        DriverEvent::CliReviewDecided { review } => review
+            .review_id
+            .len()
+            .saturating_add(review.turn_id.len())
+            .saturating_add(review.title.len()),
         DriverEvent::TransportFaulted { reason, .. } => reason.len(),
     };
     base.saturating_add(body)

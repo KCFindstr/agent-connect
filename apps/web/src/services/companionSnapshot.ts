@@ -1,6 +1,6 @@
 /**
  * Adapts the scope-filtered Companion snapshot (no host paths, no full payloads, P1-13) into the
- * `CampusSnapshot` shape the UI renders — without inventing anything the server did not send:
+ * `CampusSnapshot` shape the UI renders using only server-provided data:
  *
  *   · No synthetic approval choices (P0-06): the server's tagged `payload` (real vendor `choiceId`s or
  *     the `isSecret` question schema) is carried through verbatim as `requestPayload`; when the summary
@@ -33,7 +33,6 @@ export function extractCompanionPodFields(
   const fields: Record<ProjectId, CompanionPodFieldState> = {};
   for (const project of projects) {
     fields[project.id] = {
-      allowMultipleSeatsKnown: typeof project.allowMultipleSeatsPerFamily === "boolean",
       rugBoundsState:
         project.rugBounds === undefined ? "unknown" : project.rugBounds === null ? "none" : "present",
     };
@@ -46,19 +45,17 @@ export function mergeCompanionProject(cached: ProjectPod, summary: CompanionProj
   const next: ProjectPod = {
     ...cached,
     id: summary.id,
+    defaultApprovalMode: summary.defaultApprovalMode ?? null,
+    trusted: summary.trusted,
     name: summary.name,
     accentColor: summary.accentColor,
     shapeGlyph: summary.shapeGlyph,
     collaborationMode: summary.collaborationMode,
-    allowMultipleSeatsPerFamily:
-      typeof summary.allowMultipleSeatsPerFamily === "boolean"
-        ? summary.allowMultipleSeatsPerFamily
-        : cached.allowMultipleSeatsPerFamily,
+    allowMultipleSeatsPerFamily: summary.allowMultipleSeatsPerFamily ?? cached.allowMultipleSeatsPerFamily,
+    agentWakes: summary.agentWakes ?? true,
+    agentTurnsPerMinute: summary.agentTurnsPerMinute === undefined ? 10 : summary.agentTurnsPerMinute,
     coordinatorSeatId: summary.coordinatorSeatId,
     policyRevision: summary.policyRevision,
-    maxTurnsPerHour: summary.maxTurnsPerHour,
-    maxTokensPerHour: summary.maxTokensPerHour,
-    maxSpendUsdPerDay: summary.maxSpendUsdPerDay,
   };
   return next;
 }
@@ -67,21 +64,21 @@ export function mergeCompanionProject(cached: ProjectPod, summary: CompanionProj
 export function toCompanionPod(summary: CompanionProjectSummary, createdAt: string): ProjectPod {
   const base: ProjectPod = {
     id: summary.id,
+    defaultApprovalMode: summary.defaultApprovalMode ?? null,
+    trusted: summary.trusted,
     name: summary.name,
     repoPath: null,
     repoTrustHash: null,
+    agentWakes: true,
+    agentTurnsPerMinute: 10,
     accentColor: summary.accentColor,
     shapeGlyph: summary.shapeGlyph,
     collaborationMode: summary.collaborationMode,
-    allowMultipleSeatsPerFamily: typeof summary.allowMultipleSeatsPerFamily === "boolean" ? summary.allowMultipleSeatsPerFamily : false,
     coordinatorSeatId: summary.coordinatorSeatId,
     whiteboardObjectId: null,
     policyRevision: summary.policyRevision,
     orphanedAt: null,
     createdAt,
-    maxTurnsPerHour: summary.maxTurnsPerHour,
-    maxTokensPerHour: summary.maxTokensPerHour,
-    maxSpendUsdPerDay: summary.maxSpendUsdPerDay,
   };
   return mergeCompanionProject(base, summary);
 }
@@ -202,7 +199,7 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
   const activeOperation = toSummaryOperation(seat, remote);
   return {
     seatId: seat.seatId,
-    // Unknown on this transport — never reported as live (`runtimeDetail: "summary"`).
+    // This transport reports summary runtime details (`runtimeDetail: "summary"`).
     transport: "stopped",
     binding: "unbound",
     fence: {
@@ -213,6 +210,8 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
       harnessSessionId: null,
     },
     userPaused: seat.userPaused,
+    promptOptions: seat.promptOptions ?? null,
+    modelChange: seat.modelChange ?? "next_turn",
     activeOperation,
     pendingApprovals: pending,
     writerLease: null,
@@ -220,6 +219,13 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
     subagents: [],
     derivedAnimation: pending.length > 0 ? "awaiting_approval" : activeOperation ? "running_turn" : "idle_sleeping",
     updatedAt: remote.generatedAt,
+    workspace: seat.workspace ? {
+      kind: seat.workspace.kind,
+      displayPath: null,
+      branch: seat.workspace.branch,
+      queuePosition: seat.workspace.queuePosition,
+      waitingForSeatId: null,
+    } : null,
   };
 }
 

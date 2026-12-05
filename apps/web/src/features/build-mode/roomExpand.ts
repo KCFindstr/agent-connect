@@ -14,7 +14,7 @@ export type ExpandDirection = "north" | "south" | "west" | "east" | "all";
 export const EXPAND_STEPS = [2, 4, 8] as const;
 export type ExpandStep = (typeof EXPAND_STEPS)[number];
 
-/** Must stay `<= MAX_BATCH_EDITS` in both Rust `acr-core` (`world.rs`) and `demo/buildEdits.ts`. */
+/** Must stay `<= MAX_BATCH_EDITS` in both Rust `acr-core` (`world.rs`) and `services/buildProjection.ts`. */
 export const ROOM_EXPAND_CHUNK_LIMIT = 256;
 
 export interface RoomSummary {

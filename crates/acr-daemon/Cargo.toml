@@ -6,6 +6,7 @@ license.workspace = true
 description = "Pure-Rust core daemon: unified scheduler, SQLite WAL owner, private local IPC, MCP ToolHandler, Worktree manager, and Companion v1.0 server."
 
 [dependencies]
+similar = "2.7"
 acr-core = { workspace = true, features = ["sqlite"] }
 acr-drivers.workspace = true
 argon2.workspace = true
@@ -25,13 +26,14 @@ sqlx.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+toml = "0.8"
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Power"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

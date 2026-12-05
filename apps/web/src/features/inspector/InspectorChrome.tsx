@@ -1,15 +1,16 @@
 /**
  * Persistent 1-row Inspector chrome rendered in the drawer header: name, concise model / role chip,
- * live state dot, and quick Back-to-Lead / Pause / Interrupt actions. The seat controls honour
+ * live state dot, and quick Back-to-Lead / Stop actions. The seat controls honour
  * `capabilities` exactly like the Profile tab (`useSeatControls`).
  */
 import type { SeatInstance, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
-import { ArrowLeft, OctagonX, Pause, Play } from "lucide-react";
+import { ArrowLeft, OctagonX } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton, cx } from "../../ui";
+import { useSeatModelLabel } from "../agents";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
 import { useSeatControls } from "./useSeatControls";
 
@@ -24,6 +25,7 @@ export function InspectorChromeTitle({ seat, runtime, child }: InspectorChromePr
   const fullDetail = useGuildStore((state) => state.capabilities.runtimeDetail === "full");
   const state = seatLiveState(seat, runtime, child, fullDetail);
   const stateLabel = t(SEAT_LIVE_STATE_LABEL[state]);
+  const modelLabel = useSeatModelLabel(seat);
   const chipTitle = child ? t("inspector.childOf", { name: seat.displayName }) : `${t(`seat.role.${seat.seatRole}`)} · ${t(`harness.${seat.harness}`)}`;
 
   return (
@@ -41,7 +43,7 @@ export function InspectorChromeTitle({ seat, runtime, child }: InspectorChromePr
         title={chipTitle}
         className="min-w-0 max-w-[10rem] shrink"
       >
-        <span className={cx("min-w-0 truncate", !child && "font-mono")}>{child ? child.roleLabel : seat.modelSlug}</span>
+        <span className="min-w-0 truncate">{child ? child.roleLabel : modelLabel}</span>
       </GuildBadge>
     </span>
   );
@@ -52,7 +54,6 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
   const selectChild = useUiStore((state) => state.selectChild);
   const controls = useSeatControls(seat, runtime);
   const unsupported = t("inspector.controls.unsupported");
-  const pauseLabel = seat.userPaused ? t("inspector.resume") : t("inspector.pause");
   const backLabel = t("inspector.backToLead", { name: seat.displayName });
 
   return (
@@ -62,17 +63,6 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
           <span className="min-w-0 truncate">{seat.displayName}</span>
         </GuildButton>
       ) : null}
-      <GuildButton
-        size="xs"
-        variant="ghost"
-        iconOnly
-        aria-label={pauseLabel}
-        title={controls.lifecycle ? pauseLabel : unsupported}
-        disabled={!controls.lifecycle}
-        onClick={controls.togglePause}
-      >
-        {seat.userPaused ? <Play /> : <Pause />}
-      </GuildButton>
       <GuildButton
         size="xs"
         variant="rose"

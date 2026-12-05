@@ -11,12 +11,14 @@
     "windows": [
       {
         "label": "main",
+        "dragDropEnabled": false,
         "title": "Agent Connect: Re:Code",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
         "minHeight": 680,
-        "resizable": true
+        "resizable": true,
+        "zoomHotkeysEnabled": false
       }
     ],
     "security": {

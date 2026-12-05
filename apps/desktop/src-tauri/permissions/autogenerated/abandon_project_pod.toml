@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-abandon-project-pod"
+description = "Enables the abandon_project_pod command without any pre-configured scope."
+commands.allow = ["abandon_project_pod"]
+
+[[permission]]
+identifier = "deny-abandon-project-pod"
+description = "Denies the abandon_project_pod command without any pre-configured scope."
+commands.deny = ["abandon_project_pod"]

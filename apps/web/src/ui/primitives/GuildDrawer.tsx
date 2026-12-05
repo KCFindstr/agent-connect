@@ -1,5 +1,6 @@
+import { Maximize2, Minimize2 } from "lucide-react";
 import type { ReactElement, ReactNode, RefObject } from "react";
-import { useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useReducedMotion, useViewport } from "../../hooks";
@@ -10,6 +11,7 @@ import { usePresence } from "../lib/usePresence";
 import { useResizableWidth } from "../lib/useResizableWidth";
 import type { FlourishCorner } from "./CornerFlourish";
 import { CornerFlourishes } from "./CornerFlourish";
+import { GuildButton } from "./GuildButton";
 import { GuildCloseButton } from "./GuildCloseButton";
 
 export type DrawerPlacement = "right" | "bottom" | "auto";
@@ -38,6 +40,8 @@ export interface GuildDrawerProps {
   minWidth?: number;
   maxWidth?: number;
   onWidthChange?: (width: number) => void;
+  /** Told when the person fills the window with the drawer or restores it. */
+  onMaximizedChange?: (maximized: boolean) => void;
   closeOnEscape?: boolean;
   /** Scroll the drawer body automatically (set `false` when the content manages its own scroll pane). */
   scrollBody?: boolean;
@@ -66,6 +70,7 @@ export function GuildDrawer({
   minWidth = 320,
   maxWidth = 760,
   onWidthChange,
+  onMaximizedChange,
   closeOnEscape = true,
   scrollBody = true,
   flushBody = false,
@@ -88,20 +93,28 @@ export function GuildDrawer({
     onChange: onWidthChange,
   });
   const { mounted, state } = usePresence(open, reducedMotion ? 0 : EXIT_MS);
+  const [wantsMax, setWantsMax] = useState(false);
+  const isRight = side === "right";
+  const canMaximize = isRight && viewport.isDesktop;
+  const maximized = canMaximize && wantsMax;
+  useEffect(() => {
+    if (!open) setWantsMax(false);
+  }, [open]);
+  useEffect(() => onMaximizedChange?.(maximized), [maximized, onMaximizedChange]);
   useOverlay({
     scope: "drawer",
     open,
-    onClose,
+    // Escape restores the size first.
+    onClose: maximized ? () => setWantsMax(false) : onClose,
     containerRef: panelRef,
-    trapFocus: modal,
-    closeOnEscape,
+    trapFocus: modal || maximized,
+    closeOnEscape: closeOnEscape || maximized,
     initialFocusRef,
   });
 
   if (!mounted) return null;
 
-  const isRight = side === "right";
-  const showResize = isRight && resizable && viewport.isDesktop;
+  const showResize = canMaximize && resizable && !maximized;
 
   return createPortal(
     <div className="pointer-events-none fixed inset-0 z-40">
@@ -116,22 +129,22 @@ export function GuildDrawer({
       <aside
         ref={panelRef}
         role="dialog"
-        aria-modal={modal || undefined}
+        aria-modal={modal || maximized || undefined}
         aria-labelledby={title !== undefined ? titleId : undefined}
         aria-label={title !== undefined ? undefined : ariaLabel}
         tabIndex={-1}
         data-state={state}
-        style={isRight ? { width } : undefined}
+        style={!isRight ? undefined : maximized ? { backgroundColor: "var(--color-parchment)" } : { width }}
         className={cx(
           "pcr-panel pcr-drawer absolute outline-none",
           state === "open" && "pointer-events-auto",
           isRight
-            ? "pcr-drawer--right top-0 right-0 h-full max-w-[calc(100vw_-_1rem)]"
+            ? cx("pcr-drawer--right top-0 right-0 h-full", maximized ? "w-full rounded-none" : "max-w-[calc(100vw_-_1rem)]")
             : "pcr-drawer--bottom inset-x-0 bottom-0 max-h-[88dvh]",
           className,
         )}
       >
-        <CornerFlourishes corners={isRight ? RIGHT_CORNERS : BOTTOM_CORNERS} />
+        {maximized ? null : <CornerFlourishes corners={isRight ? RIGHT_CORNERS : BOTTOM_CORNERS} />}
         {showResize ? (
           <div
             role="separator"
@@ -162,6 +175,18 @@ export function GuildDrawer({
           </div>
           <div className="flex flex-none items-center gap-2">
             {headerActions}
+            {canMaximize ? (
+              <GuildButton
+                variant="ghost"
+                size="xs"
+                iconOnly
+                aria-label={t(maximized ? "common.restoreSize" : "common.maximize")}
+                title={t(maximized ? "common.restoreSize" : "common.maximize")}
+                onClick={() => setWantsMax(!maximized)}
+              >
+                {maximized ? <Minimize2 /> : <Maximize2 />}
+              </GuildButton>
+            ) : null}
             <GuildCloseButton onClick={onClose} size="xs" />
           </div>
         </header>
@@ -169,13 +194,17 @@ export function GuildDrawer({
           className={cx(
             "pcr-panel-body min-h-0 flex-1",
             !flushBody && "p-4",
+            // A readable column in the middle of a filled window.
+            !flushBody && maximized && "px-[max(1rem,calc((100vw_-_80rem)/2))]",
             scrollBody ? "pcr-scroll overflow-y-auto" : "overflow-hidden",
+            // Cut scrolled content along the panel's own curve, above the inner line where a theme draws one.
+            !footer && "rounded-b-[inherit] [:root[data-guild-theme=fantasy]_&]:mb-[7px]",
             bodyClassName,
           )}
         >
           {children}
         </div>
-        {footer ? <div className="pcr-modal-footer">{footer}</div> : null}
+        {footer ? <div className={cx("pcr-modal-footer", maximized && "px-[max(1rem,calc((100vw_-_80rem)/2))]")}>{footer}</div> : null}
       </aside>
     </div>,
     document.body,

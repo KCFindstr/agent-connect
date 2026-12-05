@@ -40,6 +40,7 @@ export function ProjectTalkDrawer(): ReactElement {
           <div className="flex w-full flex-col gap-1">
             <span className="pcr-display text-[12.5px] text-ink-soft">{t("projectTalk.goal")}</span>
             <ComposerBar
+              key={target.projectId}
               target={target}
               commandSeatId={null}
               placeholder={t("composer.placeholder.pod", { name: coordinator?.displayName ?? pod.name })}

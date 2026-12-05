@@ -9,7 +9,14 @@ use uuid::Uuid;
 
 fn command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_acr"));
-    command.current_dir(dir);
+    command
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .env("LOCALAPPDATA", dir)
+        .env("CODEX_HOME", dir.join("codex-home"))
+        .env("CLAUDE_CONFIG_DIR", dir.join("claude-home"))
+        .env("PATH", dir);
     command
 }
 
@@ -1325,6 +1332,7 @@ async fn offline_layout_import_preserves_daemon_epoch_pending_approvals_and_infl
             .admit_operation(
                 &Principal::Desktop,
                 &OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
                     client_request_id: "maint-op-1".into(),
                     target: DispatchTarget::Seat {
                         seat_id: "seat-claude-lead".into(),
@@ -1334,6 +1342,7 @@ async fn offline_layout_import_preserves_daemon_epoch_pending_approvals_and_infl
                         attributed_context: vec![],
                     },
                     expected_turn_id: None,
+                    mentions: Vec::new(),
                 },
             )
             .await

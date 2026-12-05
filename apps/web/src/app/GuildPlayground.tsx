@@ -32,6 +32,8 @@ function hasOpenModalOrDialog(target?: Element | null, active?: Element | null):
   const ui = useUiStore.getState();
   if (
     ui.paletteOpen ||
+    ui.searchOpen ||
+    ui.actionsPodId !== null ||
     ui.statsOpen ||
     ui.settingsOpen ||
     ui.projectShowcaseOpen ||

@@ -1,4 +1,4 @@
-/** A pod's live collaboration mode + opt-in same-family worker toggle, gated on `capabilities.podSettings`. */
+/** A pod's live collaboration mode, gated on `capabilities.podSettings`. */
 import type { ProjectPod } from "@acr/shared-types";
 import { ChevronDown } from "lucide-react";
 import type { ReactElement } from "react";
@@ -6,7 +6,7 @@ import { useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
-import { CollaborationModeChip, GuildBadge, GuildButton, GuildToggle, cx } from "../../ui";
+import { CollaborationModeChip, GuildButton, cx } from "../../ui";
 import { CollaborationModeOptions } from "../shared/CollaborationModeOptions";
 
 export interface CollaborationModeSwitcherProps {
@@ -20,42 +20,16 @@ export interface CollaborationModeSwitcherProps {
 export function CollaborationModeSwitcher({ pod, showHeading = true, collapsible = false }: CollaborationModeSwitcherProps): ReactElement {
   const { t } = useI18n();
   const setPodCollaborationMode = useGuildStore((state) => state.setPodCollaborationMode);
-  const setPodAllowMultipleWorkers = useGuildStore((state) => state.setPodAllowMultipleWorkers);
   const editable = useGuildStore((state) => state.capabilities.podSettings);
-  const allowMultipleKnown = useGuildStore((state) => state.companionPodFields[pod.id]?.allowMultipleSeatsKnown ?? true);
   const [expanded, setExpanded] = useState(false);
 
   const controls = (
-    <>
-      <CollaborationModeOptions
-        value={pod.collaborationMode}
-        disabled={!editable}
-        commitOnArrow={false}
-        onChange={(mode) => void setPodCollaborationMode(pod.id, mode)}
-      />
-      {allowMultipleKnown ? (
-        <GuildToggle
-          size="sm"
-          tone="lavender"
-          checked={pod.allowMultipleSeatsPerFamily}
-          disabled={!editable}
-          onChange={(allow) => void setPodAllowMultipleWorkers(pod.id, allow)}
-          label={t("projectTalk.allowMultiple")}
-          description={t("projectTalk.allowMultiple.description")}
-          className="mt-1"
-        />
-      ) : (
-        <div className="mt-1 flex items-center justify-between gap-2 rounded-xl border border-gold/40 bg-vellum/60 px-2.5 py-2">
-          <div className="min-w-0">
-            <p className="text-[12.5px] font-bold text-ink-soft">{t("projectTalk.allowMultiple")}</p>
-            <p className="text-[11.5px] leading-snug text-ink-muted">{t("projectTalk.allowMultiple.description")}</p>
-          </div>
-          <GuildBadge size="sm" tone="gold" variant="outline">
-            {t("showcase.budgets.unknown")}
-          </GuildBadge>
-        </div>
-      )}
-    </>
+    <CollaborationModeOptions
+      value={pod.collaborationMode}
+      disabled={!editable}
+      commitOnArrow={false}
+      onChange={(mode) => void setPodCollaborationMode(pod.id, mode)}
+    />
   );
 
   if (collapsible) {
@@ -63,15 +37,6 @@ export function CollaborationModeSwitcher({ pod, showHeading = true, collapsible
       <section aria-label={t("collaborationMode.label")} className="flex flex-col gap-2 rounded-2xl border-2 border-gold/45 bg-parchment-elevated/85 px-3 py-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <CollaborationModeChip mode={pod.collaborationMode} size="sm" />
-          {allowMultipleKnown ? (
-            <GuildBadge size="sm" tone={pod.allowMultipleSeatsPerFamily ? "lavender" : "neutral"} variant="outline">
-              {pod.allowMultipleSeatsPerFamily ? t("projectTalk.multiSeat.multi") : t("projectTalk.multiSeat.single")}
-            </GuildBadge>
-          ) : (
-            <GuildBadge size="sm" tone="gold" variant="outline">
-              {t("showcase.budgets.unknown")}
-            </GuildBadge>
-          )}
           <GuildButton
             size="xs"
             variant="ghost"

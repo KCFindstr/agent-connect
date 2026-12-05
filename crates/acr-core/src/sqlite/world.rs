@@ -8,11 +8,12 @@ use serde_json::{Map, Value};
 use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::domain::{
-    CollaborationMode, ProjectPod, ProjectRugBounds, ProjectWorkspaceSummary, SeatInstance,
-    StationKind, TownObject, TownTile, UpdateProjectRequest,
+    CollaborationMode, CreateProjectPodRequest, ProjectPod, ProjectRugBounds,
+    ProjectWorkspaceSummary, SeatInstance, StationKind, TownObject, TownTile, TrustProfile,
+    UpdateProjectRequest,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::{validate_single_component_id, ObjectId, ProjectId, SeatId, MAX_SAFE_JS_INT};
+use crate::ids::{validate_single_component_id, ObjectId, ProjectId, SeatId};
 use crate::policy::Principal;
 use crate::runtime::{ApprovalDecisionState, ApprovalRiskClass, SeatRuntimeSnapshot};
 use crate::settings::{
@@ -30,7 +31,6 @@ use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
 const MAX_BUILD_BATCH_EDITS: usize = 256;
 const MAX_BUILD_BATCH_LABEL_CHARS: usize = 120;
-const MAX_SPEND_USD_PER_DAY: f64 = 1_000_000.0;
 const MAX_GIT_META_READ_BYTES: u64 = 4096;
 
 fn validate_axial_rot(rot: u8) -> CoreResult<()> {
@@ -87,7 +87,8 @@ fn validate_project_name(name: &str) -> CoreResult<String> {
             "project name must be 1..=120 single-line non-control characters",
         ));
     }
-    let trimmed = name.trim();
+    let trimmed =
+        name.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
     if trimmed.is_empty() || trimmed.chars().count() > 120 {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
@@ -95,6 +96,67 @@ fn validate_project_name(name: &str) -> CoreResult<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+pub fn canonical_repo_path(path: &Path) -> CoreResult<std::path::PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+    crate::artifact_fs::normalize_windows_verbatim_prefix(&canonical)
+}
+
+#[cfg(windows)]
+pub fn repo_paths_equal(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CompareStringOrdinal(
+            a: *const u16,
+            a_len: i32,
+            b: *const u16,
+            b_len: i32,
+            ignore_case: i32,
+        ) -> i32;
+    }
+
+    let a: Vec<_> = a.as_os_str().encode_wide().collect();
+    let b: Vec<_> = b.as_os_str().encode_wide().collect();
+    // CompareStringOrdinal returns CSTR_EQUAL (2) for an ordinal, case-insensitive match.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1) == 2 }
+}
+
+#[cfg(not(windows))]
+pub fn repo_paths_equal(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
+async fn reject_duplicate_repo_path(
+    conn: &mut SqliteConnection,
+    repo_path: &str,
+    excluding_project: Option<&str>,
+) -> CoreResult<()> {
+    let existing: Vec<String> = sqlx::query_scalar(
+        "SELECT repo_path FROM projects WHERE repo_path IS NOT NULL AND id IS NOT ?",
+    )
+    .bind(excluding_project)
+    .fetch_all(conn)
+    .await
+    .map_err(storage_error)?;
+    let target = Path::new(repo_path);
+    for value in existing {
+        let path = Path::new(&value);
+        if crate::artifact_fs::normalize_windows_verbatim_prefix(path)
+            .is_ok_and(|plain| repo_paths_equal(&plain, target))
+            || canonical_repo_path(path).is_ok_and(|canonical| repo_paths_equal(&canonical, target))
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::DuplicateRepoPath,
+                "project repoPath is already assigned to another Project Pod",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_accent_color(color: &str) -> CoreResult<String> {
@@ -137,38 +199,6 @@ fn validate_shape_glyph(glyph: &str) -> CoreResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_budget_limits(
-    max_turns: Option<u32>,
-    max_tokens: Option<i64>,
-    max_spend: Option<f64>,
-) -> CoreResult<()> {
-    if let Some(turns) = max_turns {
-        if turns == 0 {
-            return Err(CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "maxTurnsPerHour must be >= 1 or null",
-            ));
-        }
-    }
-    if let Some(tokens) = max_tokens {
-        if !(1..=MAX_SAFE_JS_INT).contains(&tokens) {
-            return Err(CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "maxTokensPerHour must be within 1..=MAX_SAFE_JS_INT or null",
-            ));
-        }
-    }
-    if let Some(spend) = max_spend {
-        if !spend.is_finite() || !(0.0..=MAX_SPEND_USD_PER_DAY).contains(&spend) {
-            return Err(CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "maxSpendUsdPerDay must be a finite number in 0.0..=1000000.0 or null",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
     if raw.contains('\0') || raw.chars().any(is_forbidden_line_or_control_char) {
         return Err(CoreError::rejected(
@@ -183,7 +213,14 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
             "project repoPath must be a valid single-line directory path",
         ));
     }
+    if trimmed.len() > 4096 {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project repoPath exceeds 4096 bytes",
+        ));
+    }
     let path = Path::new(trimmed);
+    crate::artifact_fs::normalize_windows_verbatim_prefix(path)?;
     if !path.is_absolute() {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
@@ -202,7 +239,23 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
             "project repoPath must reference an existing non-symlink directory",
         ));
     }
-    Ok(trimmed.to_string())
+    crate::artifact_fs::reject_symlink_or_reparse_ancestors(path)?;
+    let canonical = canonical_repo_path(path).map_err(|_| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "project repoPath could not be canonicalized",
+        )
+    })?;
+    let plain = canonical
+        .to_str()
+        .filter(|p| p.len() <= 4096)
+        .ok_or_else(|| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "canonical project repoPath must be Unicode and at most 4096 bytes",
+            )
+        })?;
+    Ok(plain.to_owned())
 }
 
 fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
@@ -210,20 +263,22 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
     let allow_multi: i64 = row.get("allow_multiple_seats_per_family");
     let orphaned_raw: Option<String> = row.get("orphaned_at");
     let created_raw: String = row.get("created_at");
-    let max_turns_i64: Option<i64> = row.get("max_turns_per_hour");
-    let max_turns_per_hour = match max_turns_i64 {
-        Some(v) => Some(u32::try_from(v).map_err(|_| {
-            CoreError::Storage(format!(
-                "corrupt projects.max_turns_per_hour `{v}` exceeds u32 range"
-            ))
-        })?),
-        None => None,
-    };
+    let repo_trust_hash: Option<String> = row.get("repo_trust_hash");
     Ok(ProjectPod {
+        project_settings: Default::default(),
         id: row.get("id"),
         name: row.get("name"),
         repo_path: row.get("repo_path"),
-        repo_trust_hash: row.get("repo_trust_hash"),
+        trusted: super::management::trust_from_review_hash(repo_trust_hash.as_deref())
+            == TrustProfile::UserTrusted,
+        repo_trust_hash,
+        default_approval_mode: row
+            .get::<Option<String>, _>("default_approval_mode")
+            .as_deref()
+            .map(parse_enum)
+            .transpose()?,
+        agent_wakes: row.get("agent_wakes"),
+        agent_turns_per_minute: row.get("agent_turns_per_minute"),
         accent_color: row.get("accent_color"),
         shape_glyph: row.get("shape_glyph"),
         collaboration_mode: parse_enum(&mode_str)?,
@@ -233,9 +288,6 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
         policy_revision: row.get("policy_revision"),
         orphaned_at: orphaned_raw.as_deref().map(parse_rfc3339).transpose()?,
         created_at: parse_rfc3339(&created_raw)?,
-        max_turns_per_hour,
-        max_tokens_per_hour: row.get("max_tokens_per_hour"),
-        max_spend_usd_per_day: row.get("max_spend_usd_per_day"),
     })
 }
 
@@ -679,7 +731,7 @@ pub fn detect_git_branch_safe(repo_path: &str) -> Option<String> {
     }
 }
 
-fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
+pub(crate) fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
     let read_dim = |key: &str, alt: &str| -> u32 {
         obj.metadata
             .get(key)
@@ -703,6 +755,61 @@ fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
         w,
         h,
     }
+}
+
+const RUG_DIMENSION_KEYS: [&str; 4] = ["w", "h", "width", "height"];
+
+fn rug_dimensions(object: &TownObject) -> Map<String, Value> {
+    RUG_DIMENSION_KEYS
+        .into_iter()
+        .filter_map(|key| {
+            object
+                .metadata
+                .get(key)
+                .map(|value| (key.to_owned(), value.clone()))
+        })
+        .collect()
+}
+
+fn validate_rug_dimension(dimension: Option<u64>) -> CoreResult<()> {
+    if dimension.is_some_and(|value| (1..=32).contains(&value)) {
+        Ok(())
+    } else {
+        Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "Project Carpet dimensions must be integers between 1 and 32",
+        ))
+    }
+}
+
+async fn validate_rug_placement(tx: &mut SqliteConnection, object: &TownObject) -> CoreResult<()> {
+    let bounds = extract_rug_bounds(object);
+    validate_layout_coord(bounds.gx, bounds.gz)?;
+    let right = i64::from(bounds.gx) + i64::from(bounds.w);
+    let bottom = i64::from(bounds.gz) + i64::from(bounds.h);
+    validate_layout_coord((right - 1) as i32, (bottom - 1) as i32)?;
+    let rows = sqlx::query(
+        "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json
+         FROM town_objects WHERE kind = 'rug_pod' AND id != ? AND gx < ? AND gz < ?",
+    )
+    .bind(&object.id)
+    .bind(right)
+    .bind(bottom)
+    .fetch_all(tx)
+    .await
+    .map_err(|error| CoreError::Storage(error.to_string()))?;
+    for row in rows {
+        let other = extract_rug_bounds(&row_to_town_object(&row)?);
+        if i64::from(other.gx) + i64::from(other.w) > i64::from(bounds.gx)
+            && i64::from(other.gz) + i64::from(other.h) > i64::from(bounds.gz)
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "Project Carpets cannot overlap",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_project_exists_tx(
@@ -741,9 +848,26 @@ struct WorkspaceSummaryCounters {
     turns_by_proj: HashMap<String, u32>,
 }
 
+pub(super) async fn get_project_tx(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+) -> CoreResult<ProjectPod> {
+    let row = sqlx::query(
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute
+         FROM projects WHERE id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?
+    .ok_or_else(|| CoreError::NotFound(format!("project `{project_id}`")))?;
+
+    row_to_project(&row)
+}
+
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
     let rows = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute
          FROM projects ORDER BY created_at_ms ASC",
     )
     .fetch_all(&mut *conn)
@@ -947,7 +1071,7 @@ async fn collect_workspace_counters_tx(
          JOIN seat_instances s ON s.seat_id = a.seat_id
          WHERE a.decision_state = 'pending'
            AND a.vendor_resolution = 'open'
-           AND a.expires_at_ms > ?
+           AND (a.expires_at_ms IS NULL OR a.expires_at_ms > ?)
          GROUP BY s.project_id",
     )
     .bind(now_ms)
@@ -976,7 +1100,7 @@ async fn collect_workspace_counters_tx(
         open_quest_counts.insert(pid, u32::try_from(cnt.max(0)).unwrap_or(u32::MAX));
     }
 
-    // Timestamped delta + legacy cumulative-watermark spend aggregation matching `causal::sum_project_spend_since_tx`.
+    // Timestamped deltas and legacy cumulative watermarks contribute to daily spend.
     let mut delta_spend_by_proj: HashMap<String, f64> = HashMap::new();
     let mut watermark_spend: HashMap<(String, String, String, String), f64> = HashMap::new();
     for row in sqlx::query(
@@ -1124,6 +1248,7 @@ struct BuildUndoSnapshot {
     prior_orphaned_at: Vec<(ProjectId, Option<String>)>,
     prior_seat_object_ids: Vec<(SeatId, Option<ObjectId>)>,
     prior_whiteboard_object_ids: Vec<(ProjectId, Option<ObjectId>)>,
+    prior_rug_dimensions: Vec<(ObjectId, Map<String, Value>)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1136,6 +1261,8 @@ enum StoredBuildUndoPayload {
         prior_seat_object_ids: Vec<(SeatId, Option<ObjectId>)>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         prior_whiteboard_object_ids: Vec<(ProjectId, Option<ObjectId>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prior_rug_dimensions: Vec<(ObjectId, Map<String, Value>)>,
     },
     // Imports can exceed the client batch cap or be a no-op.
     LayoutImport {
@@ -1207,40 +1334,162 @@ async fn reconcile_project_anchors_tx(
 
 impl SqliteStore {
     pub async fn create_project(&self, project: &ProjectPod) -> CoreResult<()> {
-        let _ = validate_project_name(&project.name)?;
-        let _ = validate_accent_color(&project.accent_color)?;
-        let _ = validate_shape_glyph(&project.shape_glyph)?;
-        validate_budget_limits(
-            project.max_turns_per_hour,
-            project.max_tokens_per_hour,
-            project.max_spend_usd_per_day,
-        )?;
-        let created_at = project.created_at.to_rfc3339();
-        let created_at_ms = project.created_at.timestamp_millis();
-        sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        let mut conn = self.pool.acquire().await.map_err(storage_error)?;
+        insert_project(&mut conn, project).await
+    }
+
+    pub async fn found_project(
+        &self,
+        request: &CreateProjectPodRequest,
+    ) -> CoreResult<(ProjectPod, bool)> {
+        self.check_project_founding_epoch(request.expected_daemon_epoch)?;
+        validate_single_component_id("clientRequestId", &request.client_request_id)?;
+        let draft = &request.draft;
+        let draft_json = serde_json::to_string(draft)?;
+        let name = validate_project_name(&draft.name)?;
+        let accent_color = validate_accent_color(&draft.accent_color)?;
+        let shape_glyph = validate_shape_glyph(&draft.shape_glyph)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage_error)?;
+        let existing: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT draft_json, project_id FROM project_founding_requests WHERE client_request_id = ?",
+        )
+        .bind(&request.client_request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        if let Some((saved_draft, project_id)) = existing {
+            if saved_draft != draft_json {
+                return Err(CoreError::rejected(
+                    RejectionCode::IdempotencyConflict,
+                    "clientRequestId reused with a different Project Pod draft",
+                ));
+            }
+            let id = project_id.ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::Conflict,
+                    "Project Pod founding was abandoned",
+                )
+            })?;
+            tx.commit().await.map_err(storage_error)?;
+            return Ok((self.get_project(&id).await?, false));
+        }
+
+        let repo_path = validate_local_repo_path(&draft.repo_path)?;
+        reject_duplicate_repo_path(&mut tx, &repo_path, None).await?;
+        let collaboration_mode = match draft.collaboration_mode {
+            Some(mode) => mode,
+            None => {
+                super::devices::load_guild_settings_from(&mut tx)
+                    .await?
+                    .default_collaboration_mode
+            }
+        };
+        let pod = ProjectPod {
+            project_settings: Default::default(),
+            agent_wakes: true,
+            agent_turns_per_minute: Some(10),
+            id: format!("pod-{}", uuid::Uuid::new_v4().simple()),
+            name,
+            repo_path: Some(repo_path),
+            repo_trust_hash: None,
+            trusted: false,
+            default_approval_mode: None,
+            accent_color,
+            shape_glyph,
+            collaboration_mode,
+            allow_multiple_seats_per_family: true,
+            coordinator_seat_id: None,
+            whiteboard_object_id: None,
+            policy_revision: 1,
+            orphaned_at: None,
+            created_at: Utc::now(),
+        };
+        insert_project(&mut tx, &pod).await?;
+        sqlx::query("INSERT INTO project_founding_requests (client_request_id, draft_json, project_id) VALUES (?, ?, ?)")
+            .bind(&request.client_request_id).bind(draft_json).bind(&pod.id)
+            .execute(&mut *tx).await.map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok((pod, true))
+    }
+
+    pub async fn abandon_unanchored_project(
+        &self,
+        project_id: &str,
+        expected_epoch: i64,
+    ) -> CoreResult<()> {
+        self.check_project_founding_epoch(expected_epoch)?;
+        let removed = sqlx::query(
+            "DELETE FROM projects WHERE id = ? AND orphaned_at IS NULL
+             AND id IN (SELECT project_id FROM project_founding_requests WHERE anchored = 0)
+             AND NOT EXISTS (SELECT 1 FROM town_objects WHERE project_id = projects.id)
+             AND NOT EXISTS (SELECT 1 FROM seat_instances WHERE project_id = projects.id)",
+        )
+        .bind(project_id)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_error)?;
+        if removed.rows_affected() != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "Only a newly founded Project Pod without an anchor can be abandoned",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_project_founding_epoch(&self, expected_epoch: i64) -> CoreResult<()> {
+        if self.daemon_epoch != expected_epoch {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "stale Project Pod founding daemonEpoch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn storage_error(error: sqlx::Error) -> CoreError {
+    CoreError::Storage(error.to_string())
+}
+
+async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> CoreResult<()> {
+    let _ = validate_project_name(&project.name)?;
+    let _ = validate_accent_color(&project.accent_color)?;
+    let _ = validate_shape_glyph(&project.shape_glyph)?;
+    if let Some(mode) = project.default_approval_mode {
+        let trust = super::management::trust_from_review_hash(project.repo_trust_hash.as_deref());
+        super::seats::require_mode_trust(trust, mode)?;
+    }
+    let created_at = project.created_at.to_rfc3339();
+    let created_at_ms = project.created_at.timestamp_millis();
+    sqlx::query(
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
         .bind(&project.name)
         .bind(&project.repo_path)
         .bind(&project.repo_trust_hash)
+        .bind(project.default_approval_mode.as_ref().map(enum_str).transpose()?)
         .bind(&project.accent_color)
         .bind(&project.shape_glyph)
         .bind(enum_str(&project.collaboration_mode)?)
-        .bind(i64::from(project.allow_multiple_seats_per_family))
         .bind(project.policy_revision)
-        .bind(project.max_turns_per_hour.map(i64::from))
-        .bind(project.max_tokens_per_hour)
-        .bind(project.max_spend_usd_per_day)
         .bind(&created_at)
         .bind(created_at_ms)
-        .execute(&self.pool)
+        .bind(project.agent_wakes)
+        .bind(project.agent_turns_per_minute)
+        .execute(conn)
         .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
+        .map_err(storage_error)?;
+    Ok(())
+}
 
+impl SqliteStore {
     pub async fn list_projects(&self) -> CoreResult<Vec<ProjectPod>> {
         let mut conn = self
             .pool
@@ -1251,25 +1500,10 @@ impl SqliteStore {
     }
 
     pub async fn get_project(&self, project_id: &ProjectId) -> CoreResult<ProjectPod> {
-        let row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
-             FROM projects WHERE id = ?",
-        )
-        .bind(project_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?
-        .ok_or_else(|| CoreError::NotFound(format!("project `{project_id}`")))?;
-
-        row_to_project(&row)
+        let mut conn = self.pool.acquire().await.map_err(storage_error)?;
+        get_project_tx(&mut conn, project_id).await
     }
 
-    /// Atomically updates Project Pod metadata, collaboration mode, multi-seat toggle, and budget
-    /// limits inside ONE write transaction, enforcing live Companion project-admin authority,
-    /// blocking remote `repoPath` edits, gating local `repoPath` rebinds on idle sessions/leases,
-    /// invalidating stale worktrees & trust hash, preserving `policy_revision` on no-ops, and
-    /// reading the project's `rug_bounds` in the same transaction before commit
-    /// (P0-07, P1-13, Sol #5/#6/#13, R2 P2). Returns `(updated_project, repo_path_changed, rug_bounds)`.
     pub async fn update_project(
         &self,
         principal: &Principal,
@@ -1293,12 +1527,6 @@ impl SqliteStore {
             .as_deref()
             .map(validate_shape_glyph)
             .transpose()?;
-        validate_budget_limits(
-            req.max_turns_per_hour.flatten(),
-            req.max_tokens_per_hour.flatten(),
-            req.max_spend_usd_per_day.flatten(),
-        )?;
-
         let validated_repo_update: Option<Option<String>> = match &req.repo_path {
             Some(Some(raw)) => {
                 if raw.contains('\0') || raw.chars().any(is_forbidden_line_or_control_char) {
@@ -1339,7 +1567,7 @@ impl SqliteStore {
         }
 
         let existing_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
+            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute
              FROM projects WHERE id = ?",
         )
         .bind(&req.project_id)
@@ -1349,6 +1577,9 @@ impl SqliteStore {
         .ok_or_else(|| CoreError::NotFound(format!("project `{}`", req.project_id)))?;
         let existing = row_to_project(&existing_row)?;
 
+        if let Some(Some(path)) = validated_repo_update.as_ref() {
+            reject_duplicate_repo_path(&mut tx, path, Some(&req.project_id)).await?;
+        }
         let next_name = validated_name.unwrap_or_else(|| existing.name.clone());
         let next_repo_path = match validated_repo_update {
             Some(v) => v,
@@ -1359,50 +1590,24 @@ impl SqliteStore {
         let next_mode = req
             .collaboration_mode
             .unwrap_or(existing.collaboration_mode);
-        let next_allow_multi = req
-            .allow_multiple_seats_per_family
-            .unwrap_or(existing.allow_multiple_seats_per_family);
-        let next_max_turns = match req.max_turns_per_hour {
-            Some(v) => v,
-            None => existing.max_turns_per_hour,
-        };
-        let next_max_tokens = match req.max_tokens_per_hour {
-            Some(v) => v,
-            None => existing.max_tokens_per_hour,
-        };
-        let next_max_spend = match req.max_spend_usd_per_day {
-            Some(v) => v,
-            None => existing.max_spend_usd_per_day,
-        };
-
+        let next_agent_wakes = req.agent_wakes.unwrap_or(existing.agent_wakes);
+        let next_agent_rate = req
+            .agent_turns_per_minute
+            .unwrap_or(existing.agent_turns_per_minute);
+        if next_agent_rate.is_some_and(|rate| !(1..=120).contains(&rate)) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "agentTurnsPerMinute must be null or an integer from 1 to 120",
+            ));
+        }
         let repo_path_changed = next_repo_path != existing.repo_path;
         let any_field_changed = next_name != existing.name
             || repo_path_changed
             || next_accent != existing.accent_color
             || next_glyph != existing.shape_glyph
             || next_mode != existing.collaboration_mode
-            || next_allow_multi != existing.allow_multiple_seats_per_family
-            || next_max_turns != existing.max_turns_per_hour
-            || next_max_tokens != existing.max_tokens_per_hour
-            || next_max_spend != existing.max_spend_usd_per_day;
-
-        // Return typed Conflict BEFORE hitting SQLite trigger when disabling multi-seat with active workers (#13).
-        if existing.allow_multiple_seats_per_family && !next_allow_multi {
-            let active_workers: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM seat_instances
-                 WHERE project_id = ? AND seat_role = 'worker' AND lifecycle_state = 'active'",
-            )
-            .bind(&req.project_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-            if active_workers > 0 {
-                return Err(CoreError::rejected(
-                    RejectionCode::Conflict,
-                    "cannot disable allowMultipleSeatsPerFamily while active worker seats exist",
-                ));
-            }
-        }
+            || next_agent_wakes != existing.agent_wakes
+            || next_agent_rate != existing.agent_turns_per_minute;
 
         // Safe repoPath rebind: reject while any seat has an open session, live operation, or held
         // worktree lease; otherwise clear trust hash & drop stale idle worktree bindings (#6).
@@ -1420,7 +1625,8 @@ impl SqliteStore {
                 "SELECT COUNT(*) FROM operations o
                  JOIN seat_instances s ON s.seat_id = o.seat_id
                  WHERE s.project_id = ?
-                   AND o.state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate')",
+                   AND (o.state IN ('dispatching', 'accepted', 'cancelling')
+                        OR (o.state = 'indeterminate' AND o.process_ended = 0))",
             )
             .bind(&req.project_id)
             .fetch_one(&mut *tx)
@@ -1452,6 +1658,16 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+            sqlx::query("DELETE FROM workspace_waits WHERE seat_id IN (SELECT seat_id FROM seat_instances WHERE project_id = ?)")
+                .bind(&req.project_id).execute(&mut *tx).await.map_err(storage_error)?;
+            Self::deny_project_approvals(&mut tx, &req.project_id).await?;
+            sqlx::query("UPDATE projects SET repo_trust_identity = NULL, default_approval_mode = NULL WHERE id = ?")
+                .bind(&req.project_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage_error)?;
+            sqlx::query("UPDATE seat_instances SET trust_profile = 'untrusted', approval_mode = 'manual' WHERE project_id = ?")
+                .bind(&req.project_id).execute(&mut *tx).await.map_err(storage_error)?;
             None
         } else {
             existing.repo_trust_hash.clone()
@@ -1475,10 +1691,8 @@ impl SqliteStore {
                  accent_color = ?,
                  shape_glyph = ?,
                  collaboration_mode = ?,
-                 allow_multiple_seats_per_family = ?,
-                 max_turns_per_hour = ?,
-                 max_tokens_per_hour = ?,
-                 max_spend_usd_per_day = ?,
+                 agent_wakes = ?,
+                 agent_turns_per_minute = ?,
                  policy_revision = policy_revision + 1
              WHERE id = ?",
         )
@@ -1488,17 +1702,15 @@ impl SqliteStore {
         .bind(&next_accent)
         .bind(&next_glyph)
         .bind(enum_str(&next_mode)?)
-        .bind(i64::from(next_allow_multi))
-        .bind(next_max_turns.map(i64::from))
-        .bind(next_max_tokens)
-        .bind(next_max_spend)
+        .bind(next_agent_wakes)
+        .bind(next_agent_rate)
         .bind(&req.project_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let updated_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, max_turns_per_hour, max_tokens_per_hour, max_spend_usd_per_day, created_at
+            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute
              FROM projects WHERE id = ?",
         )
         .bind(&req.project_id)
@@ -1548,25 +1760,6 @@ impl SqliteStore {
             "UPDATE projects SET collaboration_mode = ?, policy_revision = policy_revision + 1 WHERE id = ?",
         )
         .bind(&mode_str)
-        .bind(project_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if res.rows_affected() == 0 {
-            return Err(CoreError::NotFound(format!("project `{project_id}`")));
-        }
-        Ok(())
-    }
-
-    pub async fn set_allow_multiple_seats_per_family(
-        &self,
-        project_id: &ProjectId,
-        allow: bool,
-    ) -> CoreResult<()> {
-        let res = sqlx::query(
-            "UPDATE projects SET allow_multiple_seats_per_family = ?, policy_revision = policy_revision + 1 WHERE id = ?",
-        )
-        .bind(i64::from(allow))
         .bind(project_id)
         .execute(&self.pool)
         .await
@@ -1696,6 +1889,7 @@ impl SqliteStore {
                     prior_orphaned_at: snapshot.prior_orphaned_at,
                     prior_seat_object_ids: snapshot.prior_seat_object_ids,
                     prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
+                    prior_rug_dimensions: snapshot.prior_rug_dimensions,
                 }
             }
             _ => StoredBuildUndoPayload::LayoutImport {
@@ -1738,6 +1932,7 @@ impl SqliteStore {
             prior_orphaned_at: snapshot.prior_orphaned_at,
             prior_seat_object_ids: snapshot.prior_seat_object_ids,
             prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
+            prior_rug_dimensions: snapshot.prior_rug_dimensions,
         };
         let entry =
             Self::persist_build_undo_tx(&mut tx, description, inverse, stored_payload, now).await?;
@@ -1843,6 +2038,7 @@ impl SqliteStore {
                 prior_orphaned_at,
                 prior_seat_object_ids,
                 prior_whiteboard_object_ids,
+                prior_rug_dimensions,
             } => {
                 Self::apply_build_edit_tx(
                     &mut tx,
@@ -1858,6 +2054,7 @@ impl SqliteStore {
                         prior_orphaned_at,
                         prior_seat_object_ids,
                         prior_whiteboard_object_ids,
+                        prior_rug_dimensions,
                     },
                 )
             }
@@ -1893,6 +2090,28 @@ impl SqliteStore {
             .map(|dt| dt.to_utc())
             .unwrap_or_else(|_| Utc::now());
 
+        for (id, dimensions) in snapshot.prior_rug_dimensions {
+            if let Some(raw) = sqlx::query_scalar::<_, String>(
+                "SELECT metadata_json FROM town_objects WHERE id = ? AND kind = 'rug_pod'",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| CoreError::Storage(error.to_string()))?
+            {
+                let mut metadata: Map<String, Value> = serde_json::from_str(&raw)?;
+                for key in RUG_DIMENSION_KEYS {
+                    metadata.remove(key);
+                }
+                metadata.extend(dimensions);
+                sqlx::query("UPDATE town_objects SET metadata_json = ? WHERE id = ?")
+                    .bind(serde_json::to_string(&metadata)?)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|error| CoreError::Storage(error.to_string()))?;
+            }
+        }
         for (pid, saved_orph) in snapshot.prior_orphaned_at {
             sqlx::query("UPDATE projects SET orphaned_at = ? WHERE id = ?")
                 .bind(&saved_orph)
@@ -2010,6 +2229,7 @@ impl SqliteStore {
         let mut seen_projects_orphaned = HashSet::new();
         let mut seen_seats = HashSet::new();
         let mut seen_projects_whiteboard = HashSet::new();
+        let mut seen_rugs = HashSet::new();
         for edit in edits {
             let (_, inverse, snap) = Self::apply_single_build_edit_tx(
                 tx,
@@ -2020,6 +2240,11 @@ impl SqliteStore {
             )
             .await?;
             inverses.push(inverse);
+            combined.prior_rug_dimensions.extend(
+                snap.prior_rug_dimensions
+                    .into_iter()
+                    .filter(|(id, _)| seen_rugs.insert(id.clone())),
+            );
             combined.prior_orphaned_at.extend(
                 snap.prior_orphaned_at
                     .into_iter()
@@ -2137,6 +2362,14 @@ impl SqliteStore {
                 if let Some(ref pid) = object.project_id {
                     ensure_project_exists_tx(tx, pid).await?;
                 }
+                if object.kind == StationKind::RugPod && !is_undo_replay {
+                    for key in ["w", "h"] {
+                        if let Some(dimension) = object.metadata.get(key) {
+                            validate_rug_dimension(dimension.as_u64())?;
+                        }
+                    }
+                    validate_rug_placement(tx, &object).await?;
+                }
                 let is_anchor =
                     matches!(object.kind, StationKind::CodingDesk | StationKind::RugPod);
                 if is_anchor {
@@ -2208,6 +2441,7 @@ impl SqliteStore {
                 rot,
                 project_id,
                 clear_project_id,
+                rug_size,
             } => {
                 validate_axial_rot(rot)?;
                 if !is_undo_replay {
@@ -2223,7 +2457,7 @@ impl SqliteStore {
                     ensure_project_exists_tx(tx, pid).await?;
                 }
                 let prev = sqlx::query(
-                    "SELECT kind, asset_id, gx, gz, rot, project_id FROM town_objects WHERE id = ?",
+                    "SELECT id, kind, asset_id, gx, gz, rot, project_id, metadata_json FROM town_objects WHERE id = ?",
                 )
                 .bind(&object_id)
                 .fetch_optional(&mut *tx)
@@ -2247,6 +2481,59 @@ impl SqliteStore {
                 // Only treat as a project reassignment when ownership ACTUALLY changes;
                 // moving an occupied desk while supplying its existing projectId preserves bindings.
                 let project_changed = next_project_id != prev_project_id;
+                if rug_size.is_some() && kind_str != "rug_pod" {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "rugSize applies only to Project Carpets",
+                    ));
+                }
+                let prev_metadata_json: String = prev.get("metadata_json");
+                let (metadata_json, inverse_size) = if kind_str == "rug_pod" {
+                    let mut object = row_to_town_object(&prev)?;
+                    object.gx = gx;
+                    object.gz = gz;
+                    object.rot = rot;
+                    let mut inverse_size = None;
+                    if let Some(size) = rug_size {
+                        validate_rug_dimension(Some(u64::from(size.w)))?;
+                        validate_rug_dimension(Some(u64::from(size.h)))?;
+                        let original = rug_dimensions(&object);
+                        inverse_size = original
+                            .get("w")
+                            .or_else(|| original.get("width"))
+                            .and_then(Value::as_u64)
+                            .zip(
+                                original
+                                    .get("h")
+                                    .or_else(|| original.get("height"))
+                                    .and_then(Value::as_u64),
+                            )
+                            .filter(|&(w, h)| (1..=32).contains(&w) && (1..=32).contains(&h))
+                            .map(|(w, h)| crate::settings::RugSize {
+                                w: w as u32,
+                                h: h as u32,
+                            });
+                        snapshot
+                            .prior_rug_dimensions
+                            .push((object_id.clone(), original));
+                        for key in RUG_DIMENSION_KEYS {
+                            object.metadata.remove(key);
+                        }
+                        object.metadata.insert("w".into(), size.w.into());
+                        object.metadata.insert("h".into(), size.h.into());
+                    }
+                    if !is_undo_replay {
+                        validate_rug_placement(tx, &object).await?;
+                    }
+                    let metadata_json = if rug_size.is_some() {
+                        serde_json::to_string(&object.metadata)?
+                    } else {
+                        prev_metadata_json
+                    };
+                    (metadata_json, inverse_size)
+                } else {
+                    (prev_metadata_json, None)
+                };
 
                 if !is_undo_replay
                     && kind_str == "decor"
@@ -2359,12 +2646,13 @@ impl SqliteStore {
                 }
 
                 sqlx::query(
-                    "UPDATE town_objects SET gx = ?, gz = ?, rot = ?, project_id = ? WHERE id = ?",
+                    "UPDATE town_objects SET gx = ?, gz = ?, rot = ?, project_id = ?, metadata_json = ? WHERE id = ?",
                 )
                 .bind(gx)
                 .bind(gz)
                 .bind(i64::from(rot))
                 .bind(&next_project_id)
+                .bind(&metadata_json)
                 .bind(&object_id)
                 .execute(&mut *tx)
                 .await
@@ -2397,6 +2685,7 @@ impl SqliteStore {
                         rot: prev_rot_u8,
                         project_id: inv_project_id,
                         clear_project_id: inv_clear_project_id,
+                        rug_size: inverse_size,
                     },
                 )
             }
@@ -2426,6 +2715,11 @@ impl SqliteStore {
                     metadata: serde_json::from_str(&meta_raw)?,
                 };
 
+                if kind == StationKind::RugPod {
+                    snapshot
+                        .prior_rug_dimensions
+                        .push((object_id.clone(), rug_dimensions(&removed)));
+                }
                 let bound_seat_rows = sqlx::query(
                     "SELECT seat_id, project_id FROM seat_instances WHERE seat_object_id = ? ORDER BY seat_id",
                 )
@@ -2753,6 +3047,7 @@ impl SqliteStore {
         let objects = list_objects_tx(&mut *tx).await?;
         let projects = list_projects_tx(&mut *tx).await?;
         let seats = super::seats::list_seats_tx(&mut *tx).await?;
+        let seat_personas = super::personas::list_personas_tx(&mut tx).await?;
         let counters = collect_workspace_counters_tx(&mut *tx).await?;
         tx.commit()
             .await
@@ -2769,6 +3064,8 @@ impl SqliteStore {
             seats,
             runtimes,
             project_workspaces,
+            seat_personas,
+            health_problems: Vec::new(),
             generated_at: Utc::now(),
         })
     }
@@ -2806,6 +3103,7 @@ impl SqliteStore {
             None => crate::settings::GuildSettings::default().remote_approval_policy,
         };
 
+        let personas = super::personas::list_personas_tx(&mut tx).await?;
         let seats: Vec<SeatInstance> = super::seats::list_seats_tx(&mut *tx)
             .await?
             .into_iter()
@@ -2879,7 +3177,7 @@ impl SqliteStore {
             let dec_raw: String = r
                 .try_get("decision_state")
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
-            let exp_raw: String = r
+            let exp_raw: Option<String> = r
                 .try_get("expires_at")
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
             let len_i64: i64 = r
@@ -2913,7 +3211,10 @@ impl SqliteStore {
                             risk_class,
                             offered_choices,
                         },
-                        q @ crate::runtime::PendingRequestPayload::UserInputQuestions { .. } => q,
+                        q @ (crate::runtime::PendingRequestPayload::UserInputQuestions {
+                            ..
+                        }
+                        | crate::runtime::PendingRequestPayload::Plan { .. }) => q,
                     });
             pending_approvals.push(CompanionPendingApprovalSummary {
                 approval_id: r
@@ -2938,7 +3239,7 @@ impl SqliteStore {
                     .map_err(|e| CoreError::Storage(e.to_string()))?,
                 risk_class: parse_enum::<ApprovalRiskClass>(&risk_raw)?,
                 decision_state: parse_enum::<ApprovalDecisionState>(&dec_raw)?,
-                expires_at: parse_rfc3339(&exp_raw)?,
+                expires_at: exp_raw.as_deref().map(parse_rfc3339).transpose()?,
                 allowed_choices,
                 payload: summary_payload,
             });
@@ -2947,8 +3248,15 @@ impl SqliteStore {
         let companion_seats: Vec<crate::store::CompanionSeatSummary> = seats
             .into_iter()
             .map(|seat| crate::store::CompanionSeatSummary {
+                workspace: None,
+                persona: personas
+                    .get(&seat.seat_id)
+                    .and_then(|record| record.persona.as_ref())
+                    .map(crate::persona::SeatPersona::companion),
                 seat,
                 active_turn_id: None,
+                prompt_options: None,
+                model_change: Default::default(),
             })
             .collect();
 
@@ -2959,7 +3267,25 @@ impl SqliteStore {
             pending_approvals,
             remote_approval_policy,
             require_step_up_for_high_risk: false,
+            quota_history_available: false,
+            seat_model: false,
+            project_approval_mode: false,
             generated_at: Utc::now(),
         })
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn project_unc_paths_compare_without_verbatim_prefix_and_case() {
+    let plain = crate::artifact_fs::normalize_windows_verbatim_prefix(Path::new(
+        r"\\?\UNC\Server\Share\Repo",
+    ))
+    .unwrap();
+    assert_eq!(plain, Path::new(r"\\Server\Share\Repo"));
+    assert!(repo_paths_equal(&plain, Path::new(r"\\server\share\repo")));
+    assert!(!repo_paths_equal(
+        &plain,
+        Path::new(r"\\server\share\other")
+    ));
 }

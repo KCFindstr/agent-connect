@@ -1,102 +1,116 @@
-//! Out-of-Repo Git Worktree Manager & Serialized Pod Integrator Merge Queue (§7.3, P1-9, G7).
+//! Git worktrees this app creates so several seats can work on one repository, and the folders it
+//! makes for projects without one.
 //!
-//! Guarantees:
-//! - Managed seat worktrees ALWAYS live outside the repository under
-//!   `~/.agent-connect/worktrees/<repo-hash>/<seat-id>` (never `.worktrees/` inside repo).
-//! - Sets `core.longpaths=true` on Windows.
-//! - Serializes all Git ref mutations per `repo_common_dir` via an async mutex map.
-//! - Reconciles persisted worktree bindings against `git worktree list --porcelain` on boot.
-//! - Pod Integrator merges seat branches serially onto the Pod base branch and surfaces
-//!   any merge conflicts as actionable Quest cards on the Pod Whiteboard.
+//! The user's own checkout is never touched: no checkout, merge, reset, config write or prune runs
+//! there. A worktree starts at the commit the checkout is on, on its own new branch. Git runs
+//! without hooks, fsmonitor, network or lazy fetches, and a repository whose own configuration
+//! names a filter program or includes other files is not split.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
-use acr_core::ids::{validate_single_component_id, ConnectionId, DaemonEpoch, ProjectId, SeatId};
-use acr_core::sqlite::SqliteStore;
-use acr_core::whiteboard::WhiteboardTask;
-use serde::{Deserialize, Serialize};
+use acr_core::ids::validate_single_component_id;
+use acr_core::sqlite::ManagedWorktree;
+use chrono::Utc;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
-/// Lifecycle state of a managed out-of-repo seat worktree (§7.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorktreeState {
-    Active,
-    Quarantined,
-    Orphaned,
-    Removing,
+use crate::repository_inspection::{git_binary, resolve, run_git, Scratch};
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+const GIT_OUTPUT: u64 = 1024 * 1024;
+const MAX_BRANCH_SUFFIX: u32 = 99;
+
+/// A repository that can be split into worktrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitRepo {
+    path: PathBuf,
+    pub common_dir: PathBuf,
+    /// The commit the user's checkout is on.
+    pub head_oid: String,
 }
 
-/// Persisted binding between a Seat and its immutable out-of-repo worktree (`worktree_bindings`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorktreeBinding {
-    pub seat_id: SeatId,
-    pub repo_common_dir: PathBuf,
-    pub worktree_path: PathBuf,
-    pub branch_ref: String,
-    pub base_oid: String,
-    pub state: WorktreeState,
-    pub lease_holder_connection_id: Option<ConnectionId>,
-    pub writer_lease_epoch: DaemonEpoch,
-    pub process_tree_verified_dead: bool,
+/// What a worktree holds that removing it could lose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorktreeContents {
+    pub missing: bool,
+    pub head_oid: Option<String>,
+    /// `None` when the status could not be read.
+    pub dirty: Option<bool>,
+    pub contents_token: Option<String>,
+    /// Commits no other branch holds, `None` when that could not be counted.
+    pub unmerged_commits: Option<u32>,
 }
 
-/// Startup reconciliation verdict comparing persisted bindings vs `git worktree list` (§7.3, P0-7).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum WorktreeReconcileStatus {
-    Adopted { seat_id: SeatId },
-    Quarantined { seat_id: SeatId, reason: String },
-    Missing { seat_id: SeatId },
-}
-
-/// Outcome of a Pod Integrator merge queue operation (§7.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum IntegrationOutcome {
-    Merged {
-        seat_id: SeatId,
-        branch_ref: String,
-        target_branch: String,
-    },
-    ConflictQuestCreated {
-        seat_id: SeatId,
-        branch_ref: String,
-        conflict_task: WhiteboardTask,
-    },
-}
-
-/// Manages out-of-repo worktrees under `~/.agent-connect/worktrees/<repo-hash>/<seat-id>`.
 pub struct WorktreeManager {
     root_dir: PathBuf,
+    workspaces_dir: PathBuf,
     repo_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    project_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+fn failed(what: &str) -> CoreError {
+    CoreError::rejected(
+        RejectionCode::ServiceUnavailable,
+        format!("git could not {what}"),
+    )
+}
+
+fn arg(text: &str) -> &OsStr {
+    OsStr::new(text)
+}
+
+fn is_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A folder only this user can open. An existing one must be a real folder, not a link.
+fn ensure_private_dir(path: &Path) -> CoreResult<()> {
+    let unusable = || {
+        CoreError::rejected(
+            RejectionCode::ServiceUnavailable,
+            "the app's own workspace folder cannot be used",
+        )
+    };
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_dir() || acr_core::artifact_fs::is_symlink_or_reparse(&meta) {
+                return Err(unusable());
+            }
+            return Ok(());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(unusable()),
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| unusable())?;
+    }
+    let made = acr_drivers::process::create_owner_only_dir(path);
+    // Another seat may have made it first.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !acr_core::artifact_fs::is_symlink_or_reparse(&meta) => Ok(()),
+        _ => Err(made.err().map_or_else(unusable, |_| unusable())),
+    }
 }
 
 impl WorktreeManager {
-    pub fn new(root_dir: PathBuf) -> CoreResult<Self> {
-        if !root_dir.is_absolute() {
+    pub fn new(root_dir: PathBuf, workspaces_dir: PathBuf) -> CoreResult<Self> {
+        if !root_dir.is_absolute() || !workspaces_dir.is_absolute() {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,
-                "WorktreeManager root_dir must be an absolute path",
+                "worktree and workspace roots must be absolute paths",
             ));
         }
         Ok(Self {
             root_dir,
+            workspaces_dir,
             repo_locks: Mutex::new(HashMap::new()),
+            project_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -104,191 +118,704 @@ impl WorktreeManager {
         &self.root_dir
     }
 
-    /// Computes a deterministic 16-char hex hash of a canonical repo directory.
-    pub fn repo_hash(repo_dir: &Path) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(repo_dir.to_string_lossy().as_bytes());
-        hex::encode(hasher.finalize())[..16].to_string()
+    /// The folder of a project without one of its own.
+    pub fn app_folder_path(&self, project_id: &str) -> CoreResult<PathBuf> {
+        let id = validate_single_component_id("project_id", project_id)?;
+        Ok(self.workspaces_dir.join(id))
     }
 
-    /// Computes a containment-verified out-of-repo worktree path for `(repo_hash, seat_id)` (P1-9).
-    pub fn seat_worktree_path(&self, repo_hash: &str, seat_id: &str) -> CoreResult<PathBuf> {
-        let safe_repo_hash = validate_single_component_id("repo_hash", repo_hash)?;
-        let safe_seat_id = validate_single_component_id("seat_id", seat_id)?;
-        let candidate = self.root_dir.join(safe_repo_hash).join(safe_seat_id);
-        if !candidate.starts_with(&self.root_dir) {
-            return Err(CoreError::rejected(
-                RejectionCode::InvalidInput,
-                "computed worktree path escapes managed worktrees_dir",
-            ));
-        }
-        Ok(candidate)
+    pub(crate) async fn ensure_app_folder(&self, project_id: &str) -> CoreResult<PathBuf> {
+        let path = self.app_folder_path(project_id)?;
+        let root = self.workspaces_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            for folder in [&root, &path] {
+                if matches!(folder.symlink_metadata(), Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+                    ensure_private_dir(folder)?;
+                }
+                crate::workspaces::verify_shared_folder(folder)?;
+            }
+            Ok(path)
+        })
+        .await
+        .map_err(|_| CoreError::Storage("app workspace task failed".into()))?
     }
 
-    /// Acquires the per-repository serialized Git ref mutation lock (§7.3).
-    async fn repo_lock(&self, repo_dir: &Path) -> Arc<Mutex<()>> {
-        let mut map = self.repo_locks.lock().await;
-        map.entry(repo_dir.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+    fn repo_hash(repo: &Path) -> String {
+        let digest = Sha256::digest(repo.to_string_lossy().to_lowercase().as_bytes());
+        hex::encode(digest)[..16].to_string()
     }
 
-    /// Provisions an isolated out-of-repo Git worktree for a Seat under serialized ref locking.
-    pub async fn provision_seat_worktree(
-        &self,
-        repo_dir: &Path,
-        seat_id: &str,
-        base_ref: &str,
-    ) -> CoreResult<WorktreeBinding> {
-        let lock = self.repo_lock(repo_dir).await;
-        let _guard = lock.lock().await;
+    /// Where a worktree goes: always directly below `<root>/<repo hash>/`.
+    pub fn seat_worktree_path(&self, repo_hash: &str, name: &str) -> CoreResult<PathBuf> {
+        let repo_hash = validate_single_component_id("repo_hash", repo_hash)?;
+        let name = validate_single_component_id("worktree name", name)?;
+        Ok(self.root_dir.join(repo_hash).join(name))
+    }
 
-        let canonical_repo = std::fs::canonicalize(repo_dir).map_err(|e| {
-            CoreError::rejected(
-                RejectionCode::NotFound,
-                format!("cannot canonicalize repo `{}`: {e}", repo_dir.display()),
-            )
-        })?;
-        let repo_hash = Self::repo_hash(&canonical_repo);
-        let worktree_path = self.seat_worktree_path(&repo_hash, seat_id)?;
-        if let Some(parent) = worktree_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                CoreError::Storage(format!("failed to create worktree parent dir: {e}"))
-            })?;
+    /// One Git ref change at a time per repository.
+    async fn lock_repo(&self, repo: &Path) -> OwnedMutexGuard<()> {
+        let lock = self
+            .repo_locks
+            .lock()
+            .await
+            .entry(repo.to_path_buf())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    /// Serializes the limit check, Git creation and recording for each project.
+    pub(crate) async fn lock_project(&self, project_id: &str) -> OwnedMutexGuard<()> {
+        let lock = self
+            .project_locks
+            .lock()
+            .await
+            .entry(project_id.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    /// The repository of a folder, or `None` when it cannot be split into worktrees.
+    pub(crate) async fn split_repo(&self, repo: &str) -> Option<SplitRepo> {
+        let path = PathBuf::from(repo);
+        let common_dir = path.join(".git");
+        if !has_expected_common_dir(&path, &common_dir).await {
+            return None;
         }
-
-        // Enable core.longpaths=true on Windows (§7.3).
-        #[cfg(windows)]
-        {
-            let _ = run_git(&canonical_repo, &["config", "core.longpaths", "true"]);
+        let top = git(&path, &[arg("rev-parse"), arg("--show-toplevel")])
+            .await
+            .ok()?;
+        if fs::canonicalize(top.trim()).ok()? != fs::canonicalize(&path).ok()? {
+            return None;
         }
-
-        let base_oid = run_git(&canonical_repo, &["rev-parse", base_ref])?
-            .trim()
-            .to_string();
-        let branch_name = format!("acr/{seat_id}");
-        let branch_ref = format!("refs/heads/{branch_name}");
-
-        if !worktree_path.exists() {
-            let wt_str = worktree_path.to_string_lossy().to_string();
-            run_git(
-                &canonical_repo,
-                &["worktree", "add", "-B", &branch_name, &wt_str, &base_oid],
-            )?;
-        }
-
-        Ok(WorktreeBinding {
-            seat_id: seat_id.to_string(),
-            repo_common_dir: canonical_repo.join(".git"),
-            worktree_path,
-            branch_ref,
-            base_oid,
-            state: WorktreeState::Active,
-            lease_holder_connection_id: None,
-            writer_lease_epoch: 0,
-            process_tree_verified_dead: true,
+        let head = git(
+            &path,
+            &[
+                arg("rev-parse"),
+                arg("--verify"),
+                arg("--quiet"),
+                arg("HEAD^{commit}"),
+            ],
+        )
+        .await
+        .ok()?;
+        let head = head.trim();
+        is_oid(head).then(|| SplitRepo {
+            path,
+            common_dir,
+            head_oid: head.to_owned(),
         })
     }
 
-    /// Reconciles persisted worktree bindings against `git worktree list --porcelain` (§7.3).
-    pub async fn reconcile_bindings(
+    /// Creates a worktree for a seat on a new branch. Nothing is recorded yet.
+    pub(crate) async fn create(
         &self,
-        repo_dir: &Path,
-        bindings: &[WorktreeBinding],
-    ) -> CoreResult<Vec<WorktreeReconcileStatus>> {
-        let porcelain = run_git(repo_dir, &["worktree", "list", "--porcelain"])?;
-        let discovered: Vec<PathBuf> = porcelain
-            .lines()
-            .filter_map(|line| line.strip_prefix("worktree "))
-            .map(|p| std::fs::canonicalize(p.trim()).unwrap_or_else(|_| PathBuf::from(p.trim())))
-            .collect();
-
-        let mut results = Vec::with_capacity(bindings.len());
-        for b in bindings {
-            if !b.worktree_path.exists() {
-                results.push(WorktreeReconcileStatus::Missing {
-                    seat_id: b.seat_id.clone(),
-                });
-                continue;
-            }
-            let canon =
-                std::fs::canonicalize(&b.worktree_path).unwrap_or_else(|_| b.worktree_path.clone());
-            if discovered.iter().any(|d| d == &canon) {
-                results.push(WorktreeReconcileStatus::Adopted {
-                    seat_id: b.seat_id.clone(),
-                });
-            } else {
-                results.push(WorktreeReconcileStatus::Quarantined {
-                    seat_id: b.seat_id.clone(),
-                    reason: "directory exists on disk but is not registered in `git worktree list`"
-                        .to_string(),
-                });
-            }
+        repo: &SplitRepo,
+        project_id: &str,
+        seat_id: &str,
+    ) -> CoreResult<ManagedWorktree> {
+        let _guard = self.lock_repo(&repo.path).await;
+        if !has_expected_common_dir(&repo.path, &repo.common_dir).await {
+            return Err(failed("use the original repository Git directory"));
         }
-        Ok(results)
+        let short = short_seat_id(seat_id);
+        let branch = self.free_branch(repo, &short).await?;
+        let worktree_id = format!("wt-{}", uuid::Uuid::new_v4().simple());
+        let hash = Self::repo_hash(&repo.path);
+        let name = format!("{short}-{}", &worktree_id[3..11]);
+        let path = self.seat_worktree_path(&hash, &name)?;
+        ensure_private_dir(&self.root_dir)?;
+        ensure_private_dir(&self.root_dir.join(&hash))?;
+        let added = git(
+            &repo.path,
+            &[
+                arg("worktree"),
+                arg("add"),
+                arg("--no-track"),
+                arg("-b"),
+                arg(&branch),
+                path.as_os_str(),
+                arg(&repo.head_oid),
+            ],
+        )
+        .await;
+        let branch_ref = format!("refs/heads/{branch}");
+        if let Err(err) = added {
+            // No agent has used this folder or branch, so nothing can be lost.
+            let _ = git(
+                &repo.path,
+                &[
+                    arg("worktree"),
+                    arg("remove"),
+                    arg("--force"),
+                    path.as_os_str(),
+                ],
+            )
+            .await;
+            let _ = git(
+                &repo.path,
+                &[
+                    arg("update-ref"),
+                    arg("-d"),
+                    arg(&branch_ref),
+                    arg(&repo.head_oid),
+                ],
+            )
+            .await;
+            return Err(err);
+        }
+        Ok(ManagedWorktree {
+            worktree_id,
+            project_id: project_id.to_owned(),
+            seat_id: seat_id.to_owned(),
+            repo_path: repo.path.to_string_lossy().into_owned(),
+            repo_common_dir: repo.common_dir.to_string_lossy().into_owned(),
+            worktree_path: path.to_string_lossy().into_owned(),
+            branch_ref,
+            base_oid: repo.head_oid.clone(),
+            created_at: Utc::now().to_rfc3339(),
+        })
     }
 
-    /// Pod Integrator serialized merge step: merges `seat_branch` onto `target_branch` inside
-    /// `repo_dir`, aborting cleanly on conflict and creating an actionable Quest card (§7.3).
-    pub async fn integrate_seat_branch(
-        &self,
-        store: &SqliteStore,
-        project_id: &ProjectId,
-        repo_dir: &Path,
-        seat_id: &SeatId,
-        seat_branch: &str,
-        target_branch: &str,
-    ) -> CoreResult<IntegrationOutcome> {
-        let lock = self.repo_lock(repo_dir).await;
-        let _guard = lock.lock().await;
+    async fn free_branch(&self, repo: &SplitRepo, short: &str) -> CoreResult<String> {
+        let names = git(
+            &repo.path,
+            &[
+                arg("for-each-ref"),
+                arg("--format=%(refname)"),
+                arg("refs/heads/acr/"),
+            ],
+        )
+        .await?;
+        (1..=MAX_BRANCH_SUFFIX)
+            .map(|n| {
+                if n == 1 {
+                    format!("acr/{short}")
+                } else {
+                    format!("acr/{short}-{n}")
+                }
+            })
+            .find(|branch| {
+                let full = format!("refs/heads/{branch}");
+                // Branch names are compared without case, as Windows and macOS store them.
+                !names.lines().any(|name| name.eq_ignore_ascii_case(&full))
+            })
+            .ok_or_else(|| failed("find a free branch name"))
+    }
 
-        run_git(repo_dir, &["checkout", target_branch])?;
-        let merge_res = run_git(repo_dir, &["merge", "--no-ff", "--no-edit", seat_branch]);
-        match merge_res {
-            Ok(_) => Ok(IntegrationOutcome::Merged {
-                seat_id: seat_id.clone(),
-                branch_ref: seat_branch.to_string(),
-                target_branch: target_branch.to_string(),
-            }),
-            Err(err) => {
-                let _ = run_git(repo_dir, &["merge", "--abort"]);
-                let task = store
-                    .create_whiteboard_task(
-                        project_id,
-                        &format!("Resolve merge conflict: {seat_branch} -> {target_branch}"),
-                        &format!(
-                            "Pod Integrator encountered a merge conflict integrating `{seat_branch}` from seat `{seat_id}` into `{target_branch}`:\n\n```text\n{err}\n```"
-                        ),
-                    )
-                    .await?;
-                Ok(IntegrationOutcome::ConflictQuestCreated {
-                    seat_id: seat_id.clone(),
-                    branch_ref: seat_branch.to_string(),
-                    conflict_task: task,
-                })
-            }
+    /// The worktree's folder is there and still belongs to its repository.
+    pub(crate) fn is_intact(&self, worktree: &ManagedWorktree) -> bool {
+        let path = Path::new(&worktree.worktree_path);
+        let Ok(text) = fs::read_to_string(path.join(".git")) else {
+            return false;
+        };
+        let Some(git_dir) = text.trim().strip_prefix("gitdir: ") else {
+            return false;
+        };
+        let administrative = Path::new(&worktree.repo_common_dir).join("worktrees");
+        match (fs::canonicalize(git_dir), fs::canonicalize(administrative)) {
+            (Ok(git_dir), Ok(administrative)) => git_dir.parent() == Some(&administrative),
+            _ => false,
         }
+    }
+
+    /// Makes a deleted worktree folder again from its branch. Returns false when the branch is gone.
+    pub(crate) async fn restore(&self, worktree: &ManagedWorktree) -> CoreResult<bool> {
+        let repo = PathBuf::from(&worktree.repo_path);
+        let _guard = self.lock_repo(&repo).await;
+        if !config_is_plain(Path::new(&worktree.repo_common_dir)).await {
+            return Err(failed("use a repository with its own filter programs"));
+        }
+        if self.ref_oid(&repo, &worktree.branch_ref).await.is_none() {
+            return Ok(false);
+        }
+        let path = Path::new(&worktree.worktree_path);
+        let parent = path.parent().filter(|p| p.parent() == Some(&self.root_dir));
+        let parent = parent.ok_or_else(|| failed("recreate a folder outside the app's own"))?;
+        ensure_private_dir(&self.root_dir)?;
+        ensure_private_dir(parent)?;
+        let branch = short_branch(&worktree.branch_ref);
+        git(
+            &repo,
+            &[
+                arg("worktree"),
+                arg("add"),
+                arg("--force"),
+                path.as_os_str(),
+                arg(branch),
+            ],
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn ref_oid(&self, repo: &Path, reference: &str) -> Option<String> {
+        let full = format!("{reference}^{{commit}}");
+        let out = git(
+            repo,
+            &[
+                arg("rev-parse"),
+                arg("--verify"),
+                arg("--quiet"),
+                arg("--end-of-options"),
+                arg(&full),
+            ],
+        )
+        .await
+        .ok()?;
+        let oid = out.trim();
+        is_oid(oid).then(|| oid.to_owned())
+    }
+
+    /// Commits reachable from `oid` that no branch but `own` and no remote branch holds.
+    async fn unmerged(&self, repo: &Path, oid: &str, own: &str) -> Option<u32> {
+        let exclude = format!("--exclude={}", glob_literal(short_branch(own)));
+        let out = git(
+            repo,
+            &[
+                arg("rev-list"),
+                arg("--count"),
+                arg(oid),
+                arg("--not"),
+                arg(&exclude),
+                arg("--branches"),
+                arg("--remotes"),
+            ],
+        )
+        .await
+        .ok()?;
+        out.trim().parse().ok()
+    }
+
+    pub(crate) async fn contents(&self, worktree: &ManagedWorktree) -> WorktreeContents {
+        let repo = Path::new(&worktree.repo_path);
+        let path = Path::new(&worktree.worktree_path);
+        let missing = matches!(fs::symlink_metadata(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+        let tip = self.ref_oid(repo, &worktree.branch_ref).await;
+        if missing {
+            let unmerged_commits = match &tip {
+                Some(oid) => self.unmerged(repo, oid, &worktree.branch_ref).await,
+                None => Some(0),
+            };
+            return WorktreeContents {
+                missing,
+                head_oid: tip,
+                dirty: Some(false),
+                contents_token: Some(hex::encode(Sha256::digest([]))),
+                unmerged_commits,
+            };
+        }
+        if !self.is_intact(worktree) {
+            return WorktreeContents {
+                missing,
+                head_oid: None,
+                dirty: None,
+                contents_token: None,
+                unmerged_commits: None,
+            };
+        }
+        let head_oid = self.ref_oid(path, "HEAD").await;
+        let current = git(path, &[arg("symbolic-ref"), arg("--quiet"), arg("HEAD")])
+            .await
+            .ok()
+            .map(|name| name.trim().to_owned());
+        let mut unmerged_commits = match &head_oid {
+            Some(oid) => {
+                let own = current.as_deref().unwrap_or(&worktree.branch_ref);
+                self.unmerged(repo, oid, own).await
+            }
+            None => None,
+        };
+        // An agent may have switched branches, so the first one can hold work of its own.
+        if let (Some(oid), true) = (&tip, current.as_deref() != Some(&worktree.branch_ref)) {
+            let first = self.unmerged(repo, oid, &worktree.branch_ref).await;
+            unmerged_commits = match (unmerged_commits, first) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                _ => None,
+            };
+        }
+        let (dirty, contents_token) =
+            crate::repository_inspection::inspect_worktree_status(&worktree.worktree_path).await;
+        WorktreeContents {
+            missing,
+            head_oid,
+            dirty,
+            contents_token,
+            unmerged_commits,
+        }
+    }
+
+    /// Removes a worktree whose contents still match what was agreed to. Returns whether its branch
+    /// was kept because it holds commits nothing else does.
+    pub(crate) async fn remove(
+        &self,
+        worktree: &ManagedWorktree,
+        expected: &WorktreeContents,
+        force: bool,
+    ) -> CoreResult<bool> {
+        let repo = PathBuf::from(&worktree.repo_path);
+        let _guard = self.lock_repo(&repo).await;
+        let current = self.contents(worktree).await;
+        if force && current.contents_token.is_none() {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "the worktree contents could not be verified; clean the folder by hand",
+            ));
+        }
+        if current != *expected {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "the worktree changed; look at it again before removing it",
+            ));
+        }
+        let path = Path::new(&worktree.worktree_path);
+        let mut args = vec![arg("worktree"), arg("remove")];
+        if force || expected.missing {
+            args.push(arg("--force"));
+        }
+        args.push(path.as_os_str());
+        let removed = git(&repo, &args).await;
+        if removed.is_err() && (!expected.missing || path.exists()) {
+            return Err(failed("remove the worktree"));
+        }
+        let Some(tip) = self.ref_oid(&repo, &worktree.branch_ref).await else {
+            return Ok(false);
+        };
+        let in_use = git(
+            &repo,
+            &[arg("worktree"), arg("list"), arg("--porcelain"), arg("-z")],
+        )
+        .await
+        .map(|list| {
+            let line = format!("branch {}", worktree.branch_ref);
+            list.split('\0').any(|entry| entry == line)
+        })
+        .unwrap_or(true);
+        if in_use
+            || !worktree.branch_ref.starts_with("refs/heads/acr/")
+            || self.unmerged(&repo, &tip, &worktree.branch_ref).await != Some(0)
+        {
+            return Ok(true);
+        }
+        let deleted = git(
+            &repo,
+            &[
+                arg("update-ref"),
+                arg("-d"),
+                arg(&worktree.branch_ref),
+                arg(&tip),
+            ],
+        )
+        .await;
+        Ok(deleted.is_err())
     }
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> CoreResult<String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(cwd).args(args);
-    #[cfg(windows)]
+fn short_branch(branch_ref: &str) -> &str {
+    branch_ref.strip_prefix("refs/heads/").unwrap_or(branch_ref)
+}
+
+/// Git reads `--exclude` as a glob.
+fn glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '*' | '?' | '[' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn short_seat_id(seat_id: &str) -> String {
+    let id: String = seat_id
+        .strip_prefix("seat-")
+        .unwrap_or(seat_id)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .take(8)
+        .collect();
+    if id.len() == 8 {
+        return id;
+    }
+    hex::encode(Sha256::digest(seat_id.as_bytes()))[..8].to_string()
+}
+
+async fn has_expected_common_dir(checkout: &Path, expected: &Path) -> bool {
+    use acr_core::sqlite::world::{canonical_repo_path, repo_paths_equal};
+
+    if !expected
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !acr_core::artifact_fs::is_symlink_or_reparse(&meta))
+        || !config_is_plain(expected).await
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        return false;
     }
-    let output = cmd
-        .output()
-        .map_err(|e| CoreError::Storage(format!("failed executing git {args:?}: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(CoreError::Storage(format!(
-            "git {args:?} failed: {stderr} {stdout}"
-        )));
+    let Ok(out) = git(checkout, &[arg("rev-parse"), arg("--git-common-dir")]).await else {
+        return false;
+    };
+    let reported = resolve(checkout, out.trim_end_matches(['\r', '\n']));
+    match (
+        canonical_repo_path(&reported),
+        canonical_repo_path(expected),
+    ) {
+        (Ok(reported), Ok(expected)) => repo_paths_equal(&reported, &expected),
+        _ => false,
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// The repository's own configuration runs no program during a checkout and reads no other file.
+async fn config_is_plain(common_dir: &Path) -> bool {
+    for name in ["config", "config.worktree"] {
+        let file = common_dir.join(name);
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() && !acr_core::artifact_fs::is_symlink_or_reparse(&meta) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return false,
+        }
+        let listed = git(
+            common_dir,
+            &[
+                arg("config"),
+                arg("--file"),
+                file.as_os_str(),
+                arg("--no-includes"),
+                arg("--name-only"),
+                arg("-z"),
+                arg("--list"),
+            ],
+        )
+        .await;
+        let Ok(keys) = listed else {
+            return false;
+        };
+        let special = keys.split('\0').any(|key| {
+            let key = key.to_ascii_lowercase();
+            key.starts_with("filter.")
+                || key.starts_with("include.")
+                || key.starts_with("includeif.")
+                || key.starts_with("remote.") && key.ends_with(".promisor")
+                || matches!(
+                    key.as_str(),
+                    "core.worktree"
+                        | "core.gvfs"
+                        | "core.virtualfilesystem"
+                        | "extensions.partialclone"
+                )
+        });
+        if special {
+            return false;
+        }
+    }
+    true
+}
+
+/// Runs Git with the user's own global settings but nothing a repository could start.
+async fn git(dir: &Path, args: &[&OsStr]) -> CoreResult<String> {
+    let exe = git_binary()?;
+    let scratch = Scratch::new()?;
+    let hooks = scratch.path().join("no-hooks");
+    fs::create_dir(&hooks).map_err(|_| failed("start"))?;
+    let mut command = tokio::process::Command::new(exe);
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("LC_ALL", "C");
+    for setting in [
+        "core.fsmonitor=false",
+        "core.untrackedCache=false",
+        "gc.auto=0",
+        "maintenance.auto=false",
+        "submodule.recurse=false",
+        #[cfg(windows)]
+        "core.longpaths=true",
+    ] {
+        command.arg("-c").arg(setting);
+    }
+    command
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", hooks.display()))
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let what = args
+        .iter()
+        .take(2)
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    match tokio::time::timeout(GIT_TIMEOUT, run_git(command, GIT_OUTPUT)).await {
+        Ok(Ok((true, out))) => String::from_utf8(out).map_err(|_| failed(&what)),
+        _ => Err(failed(&what)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_git(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn test_repo(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        test_git(&repo, &["init", "--quiet", "-b", "main"]);
+        test_git(&repo, &["commit", "--allow-empty", "--quiet", "-m", "test"]);
+        repo
+    }
+
+    #[tokio::test]
+    async fn redirected_common_dir_cannot_split_or_change_the_other_repo() {
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        let other = temp.path().join("other");
+        test_git(temp.path(), &["clone", "--quiet", "repo", "other"]);
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let first = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
+        let refs = test_git(&other, &["show-ref"]);
+        let worktrees = test_git(&other, &["worktree", "list", "--porcelain"]);
+        fs::write(repo.join(".git/commondir"), "../../other/.git\n").unwrap();
+        assert_eq!(
+            test_git(&repo, &["rev-parse", "HEAD"]),
+            test_git(&other, &["rev-parse", "HEAD"])
+        );
+        assert!(manager.split_repo(repo.to_str().unwrap()).await.is_none());
+        assert!(manager.create(&first, "project", "seat-a").await.is_err());
+        assert_eq!(test_git(&other, &["show-ref"]), refs);
+        assert_eq!(
+            test_git(&other, &["worktree", "list", "--porcelain"]),
+            worktrees
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_rechecks_the_confirmation_under_the_repository_lock() {
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
+        let worktree = manager.create(&split, "project", "seat-a").await.unwrap();
+        let path = Path::new(&worktree.worktree_path);
+        fs::write(path.join("first.txt"), "dirty").unwrap();
+        let confirmed = manager.contents(&worktree).await;
+        assert_eq!(confirmed.dirty, Some(true));
+        fs::write(path.join("later.txt"), "changed after listing").unwrap();
+        let err = manager
+            .remove(&worktree, &confirmed, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::Conflict);
+        assert!(path.join("later.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn concurrent_creations_cannot_both_take_the_last_project_slot() {
+        use crate::workspaces::{choose_workspace, WorkspaceChoice};
+        use acr_core::sqlite::{workspaces::MAX_PROJECT_WORKTREES, SqliteStore};
+
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let store = SqliteStore::open(Path::new(":memory:"), true)
+            .await
+            .unwrap();
+        store.seed_starter_campus_if_empty().await.unwrap();
+        let mut project = store
+            .get_project(&"proj-starter-guild".into())
+            .await
+            .unwrap();
+        let repo = acr_core::sqlite::world::canonical_repo_path(&repo).unwrap();
+        let repo_path = repo.to_str().unwrap();
+        project.repo_path = Some(repo_path.to_owned());
+        let a = store.get_seat("seat-claude-lead").await.unwrap();
+        let b = store.get_seat("seat-gpt-lead").await.unwrap();
+        assert!(store
+            .reserve_workspace("seat-gemini-lead", repo_path)
+            .await
+            .unwrap());
+
+        for n in 1..MAX_PROJECT_WORKTREES {
+            sqlx::query(
+                "INSERT INTO managed_worktrees (worktree_id, project_id, seat_id, repo_path,
+                         repo_common_dir, worktree_path, branch_ref, base_oid, created_at)
+                         VALUES (?, ?, 'retired-seat', ?, '', ?, '', '', '')",
+            )
+            .bind(format!("worktree-{n}"))
+            .bind(&project.id)
+            .bind(repo_path)
+            .bind(format!("unused-{n}"))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        let (a, b) = tokio::join!(
+            choose_workspace(&store, &manager, &a, &project),
+            choose_workspace(&store, &manager, &b, &project),
+        );
+        assert_eq!(
+            store.count_project_worktrees(&project.id).await.unwrap(),
+            MAX_PROJECT_WORKTREES
+        );
+        assert_eq!(
+            [&a, &b]
+                .into_iter()
+                .filter(|result| matches!(result, Ok(WorkspaceChoice::Ready(_))))
+                .count(),
+            1
+        );
+        let err = a.err().or_else(|| b.err()).unwrap();
+        assert_eq!(err.to_wire_rejection().code, RejectionCode::WorktreeLimit);
+    }
+
+    #[test]
+    fn branch_names_are_short_and_safe() {
+        assert_eq!(short_seat_id("seat-0A1b2C3d4e5f"), "0a1b2c3d");
+        assert_eq!(short_seat_id("seat-../x").len(), 8);
+        assert!(short_seat_id("seat-../x")
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(glob_literal("a*b[c"), "a\\*b\\[c");
+    }
 }

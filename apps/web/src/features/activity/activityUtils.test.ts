@@ -29,6 +29,8 @@ import { useGuildStore } from "../../stores/guildStore";
 import { useUiStore } from "../../stores/uiStore";
 import { buildPaletteCatalog } from "../palette/paletteItems";
 import {
+  activityKindsOf,
+  serverSearchWord,
   ACTIVITY_MAX_ENTRIES,
   activityFilterGroupOf,
   computeNextUnreadCount,
@@ -486,6 +488,8 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     }> = [
       { name: "settings", open: () => useUiStore.getState().setSettingsOpen(true), isOpen: () => useUiStore.getState().settingsOpen },
       { name: "stats", open: () => useUiStore.getState().setStatsOpen(true), isOpen: () => useUiStore.getState().statsOpen },
+      { name: "search", open: () => useUiStore.getState().setSearchOpen(true), isOpen: () => useUiStore.getState().searchOpen },
+      { name: "projectActions", open: () => useUiStore.getState().openProjectActions("pod-1"), isOpen: () => useUiStore.getState().actionsPodId !== null },
       { name: "whiteboard", open: () => useUiStore.getState().openWhiteboard("pod-1"), isOpen: () => useUiStore.getState().whiteboardPodId !== null },
       { name: "showcase", open: () => useUiStore.getState().openProjectShowcase(), isOpen: () => useUiStore.getState().projectShowcaseOpen },
       { name: "palette", open: () => useUiStore.getState().setPaletteOpen(true), isOpen: () => useUiStore.getState().paletteOpen },
@@ -574,7 +578,6 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       getFourLedgers: () => Promise.resolve(null),
       listRewardEvents: () => Promise.resolve([]),
       listDevices: () => Promise.resolve([]),
-      listStandingGrants: () => Promise.resolve([]),
       listActivity: () => {
         reconnectListCalls += 1;
         return Promise.resolve(reconnectListCalls === 1 ? [e2, e1] : [e3, e2, e1]);
@@ -671,7 +674,6 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       getFourLedgers: () => Promise.resolve(null),
       listRewardEvents: () => Promise.resolve([]),
       listDevices: () => Promise.resolve([]),
-      listStandingGrants: () => Promise.resolve([]),
       listActivity: () => Promise.resolve([...serverEntries]),
     } as unknown as DaemonClient;
 
@@ -848,6 +850,17 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     enterZenAction.run();
     assert(useUiStore.getState().zenMode === true, "running Enter Zen Mode from palette activates Zen");
     useUiStore.getState().setZenMode(false);
+    passed += 1;
+  }
+
+  // Older activity: what is asked of the stored timeline for a filter and a search.
+  {
+    assert(activityKindsOf("all") === null, "no filter asks for every kind");
+    assert(activityKindsOf("approvals")?.join() === "approval_requested,approval_resolved", "a filter asks for its own kinds");
+    const names = ["Gemini Planner", "Agent Connect"];
+    assert(serverSearchWord("gemini release", names) === "release", "a word that names an agent is not searched for in the stored text");
+    assert(serverSearchWord("fix the Parser", names) === "parser", "the longest word is searched for");
+    assert(serverSearchWord("  agent ", names) === null && serverSearchWord("", names) === null, "nothing left to search for");
     passed += 1;
   }
 

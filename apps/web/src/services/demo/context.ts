@@ -1,5 +1,5 @@
 /** Shared handles + lookups for the sandbox handler modules. */
-import type { SeatId, SeatInstance, SubagentSummary, UsageSample } from "@acr/shared-types";
+import type { SeatId, SeatInstance, SubagentSummary, LedgerUsageSample } from "@acr/shared-types";
 
 import type { ClientEventEmitter } from "../emitter";
 import { DaemonClientError } from "../errors";
@@ -12,7 +12,6 @@ export interface SandboxContext {
   world: DemoWorld;
   scheduler: DemoScheduler;
   emitter: ClientEventEmitter;
-  seenRequests: Set<string>;
 }
 
 export function requireSeat(ctx: SandboxContext, seatId: SeatId): SeatInstance {
@@ -67,11 +66,12 @@ export function recordUsage(ctx: SandboxContext, seat: SeatInstance, childId: st
   const ledgers = ctx.world.ledgers;
   const input = 2_000 + Math.round(Math.random() * 6_000);
   const output = 300 + Math.round(Math.random() * 1_200);
-  const sample: UsageSample = {
+  const sample: LedgerUsageSample = {
     id: `u-${Date.now().toString(36)}`,
     seatId: seat.seatId,
     harness: seat.harness,
     modelSlug: seat.modelSlug,
+    actualModel: seat.modelSlug || null,
     harnessTurnId: `turn-${Date.now().toString(36)}`,
     childId,
     accountingMode: seat.harness === "codex" ? "cumulative_watermark" : "delta",
@@ -79,11 +79,12 @@ export function recordUsage(ctx: SandboxContext, seat: SeatInstance, childId: st
     outputTokens: output,
     cacheReadTokens: Math.round(input * 2.5),
     cacheWriteTokens: 0,
-    estimatedCostUsd: seat.harness === "acp" ? null : Number(((input + output * 4) / 100_000).toFixed(3)),
+    estimatedCostUsd: seat.harness === "claude_code" ? 0.026 : null,
+    costSource: seat.harness === "claude_code" ? "reported" : "none",
     isCumulative: seat.harness === "codex",
     observedAt: new Date().toISOString(),
   };
-  ledgers.usageSamples = [sample, ...ledgers.usageSamples].slice(0, 40);
+  ledgers.usageSamples = [sample, ...ledgers.usageSamples].slice(0, 200);
   ledgers.sessionContexts = ledgers.sessionContexts.map((metrics) => {
     if (metrics.seatId !== seat.seatId) return metrics;
     const used = Math.min(metrics.contextWindowLimit, metrics.contextTokensUsed + input + output);

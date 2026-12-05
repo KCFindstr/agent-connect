@@ -47,6 +47,8 @@ function makeSnapshotWithPod(): CampusSnapshot {
     shapeGlyph: "hexagon",
     collaborationMode: "guild_swarm",
     allowMultipleSeatsPerFamily: false,
+    trusted: false,
+    defaultApprovalMode: null,
     coordinatorSeatId: null,
     whiteboardObjectId: null,
     policyRevision: 1,

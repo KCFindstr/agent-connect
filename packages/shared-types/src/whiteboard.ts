@@ -1,7 +1,6 @@
 import type {
   ArtifactId,
   DeliveryId,
-  GrantId,
   IsoTimestamp,
   PolicyRevision,
   ProjectId,
@@ -103,14 +102,6 @@ export interface OutboxDelivery {
   expiresAt: IsoTimestamp;
 }
 
-export interface CrossProjectGrant {
-  grantId: GrantId;
-  fromSeatId: SeatId;
-  toSeatId: SeatId;
-  action: string;
-  payloadDigest: string;
-  artifactIds: ArtifactId[];
-  policyRevision: PolicyRevision;
-  consumedAt: IsoTimestamp | null;
-  expiresAt: IsoTimestamp;
+export interface WhiteboardPostResult extends WhiteboardPost {
+  undelivered: SeatId[];
 }

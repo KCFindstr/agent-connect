@@ -1,7 +1,7 @@
 /**
  * Unified daemon client selection:
  *   1. Tauri v2 desktop IPC when `window.__TAURI_INTERNALS__` is present,
- *   2. Remote Companion HTTP + read-only WS — only when this page itself is served over HTTPS and its
+ *   2. Remote Companion HTTP + read-only WS - only when this page itself is served over HTTPS and its
  *      own origin answers `/api/v1/health` (P0-04, P1-02). There is no `?companion=` override and no
  *      remembered backend: the trust boundary is the authenticated page origin. Loopback dev HTTP
  *      (`http://127.0.0.1:*`, which expects a dev token + WS ticket) is never selected as Companion.
@@ -30,5 +30,6 @@ export async function connectDaemonClient(options: ConnectOptions = {}): Promise
     if (pinnedCompanionOrigin() !== null && (await probeCompanion())) return createCompanionClient();
   }
   const { createDemoSandboxClient } = await import("./demoSandbox");
-  return createDemoSandboxClient();
+  const preview = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("demoCompanion");
+  return createDemoSandboxClient({ companionPreview: preview === "read" || preview === "write" ? preview : undefined });
 }

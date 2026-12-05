@@ -24,6 +24,7 @@ export {
   isRemoteApprovalModeTransitionAllowed,
   remoteApprovalModeBlock,
   remoteApproveBlock,
+  seatModeFor,
   setDemoRequireStepUp,
 } from "./approvalModePolicy";
 export type { RemoteApproveBlock, RemoteModeBlock } from "./approvalModePolicy";
@@ -60,18 +61,13 @@ export { findApproval, patchPod, patchRuntime, patchSeat, removeApproval, restor
 export { dedupeUsage, podUsageWindow, usageTotals } from "./usageLedger";
 export type { PodUsageWindow, UsageTotals } from "./usageLedger";
 export { deriveProjectWorkspace, isProjectAnchorKind, latestArtifactBranch } from "./projectWorkspaces";
+export { projectBuildEdit } from "./buildProjection";
 export {
-  CAP_FIELDS,
-  CAP_RULES,
   PROJECT_NAME_MAX_CHARS,
   assertValidProjectName,
   assertValidProjectPatch,
   hasProjectChanges,
-  isValidCapValue,
   isValidProjectName,
-  parseCapText,
-  projectPatchProblem,
 } from "./projectPatch";
-export type { CapField, CapRule, ProjectPatchProblem } from "./projectPatch";
 
 export type * from "./types";
