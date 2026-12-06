@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use acr_core::error::RejectionCode;
 use acr_core::harness_health::{
@@ -10,10 +10,8 @@ use acr_core::harness_health::{
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::discovery::{
-    compute_file_sha256, probe_cli_version, ResolvedBinary, SemVer, VersionPolicy,
-};
-use crate::manifest::{DriverManifest, SchemaCompatibility};
+use crate::discovery::{probe_cli_version, ResolvedBinary, SemVer, VersionPolicy};
+use crate::manifest::DriverManifest;
 use crate::protocol::{DriverError, DriverResult};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -38,8 +36,26 @@ enum ProbeResult {
     Failed,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct BinaryCacheKey {
+    canonical_path: PathBuf,
+    modified: Option<SystemTime>,
+    file_len: u64,
+}
+
+impl BinaryCacheKey {
+    fn from_binary(binary: &ResolvedBinary) -> Option<Self> {
+        let meta = std::fs::metadata(&binary.canonical_path).ok()?;
+        Some(Self {
+            canonical_path: binary.canonical_path.clone(),
+            modified: meta.modified().ok(),
+            file_len: meta.len(),
+        })
+    }
+}
+
 struct CachedProbe {
-    sha256: String,
+    key: BinaryCacheKey,
     version: String,
     checked: Instant,
     result: ProbeResult,
@@ -51,20 +67,20 @@ pub(crate) struct LiveProbeCache(Mutex<Option<CachedProbe>>);
 
 impl LiveProbeCache {
     async fn discard_changed_identity(&self, binary: &ResolvedBinary, version: Option<&str>) {
+        let key = BinaryCacheKey::from_binary(binary);
         let mut cache = self.0.lock().await;
         if cache.as_ref().is_some_and(|entry| {
-            entry.sha256 != binary.sha256 || Some(entry.version.as_str()) != version
+            key.as_ref() != Some(&entry.key) || Some(entry.version.as_str()) != version
         }) {
             *cache = None;
         }
     }
 
     async fn recent_failure(&self, binary: &ResolvedBinary, banner: &str) -> Option<DriverError> {
+        let key = BinaryCacheKey::from_binary(binary)?;
         let cache = self.0.lock().await;
         let entry = cache.as_ref().filter(|entry| {
-            entry.sha256 == binary.sha256
-                && entry.version == banner
-                && entry.checked.elapsed() < DETAILS_TTL
+            entry.key == key && entry.version == banner && entry.checked.elapsed() < DETAILS_TTL
         })?;
         match &entry.result {
             ProbeResult::Failed => {
@@ -89,35 +105,25 @@ impl LiveProbeCache {
         F: Future<Output = DriverResult<ProbeDetails>>,
     {
         let mut cached = self.0.lock().await;
+        let Some(key) = BinaryCacheKey::from_binary(binary) else {
+            return (ProbeResult::Failed, false);
+        };
         let matching = cached
             .as_ref()
-            .filter(|entry| entry.sha256 == binary.sha256 && entry.version == banner);
+            .filter(|entry| entry.key == key && entry.version == banner);
         if let Some(entry) = matching {
             if entry.checked.elapsed() < DETAILS_TTL || (!read_details && entry.qualified) {
                 return (entry.result.clone(), entry.qualified);
             }
         }
-        let result = if compute_file_sha256(&binary.canonical_path).ok().as_deref()
-            == Some(binary.sha256.as_str())
-        {
-            match tokio::time::timeout(PROBE_TIMEOUT, probe()).await {
-                Ok(Ok(details)) => ProbeResult::Passed(details),
-                Ok(Err(DriverError::AuthRequired)) => ProbeResult::SignedOut,
-                _ => ProbeResult::Failed,
-            }
-        } else {
-            ProbeResult::Failed
+        let result = match tokio::time::timeout(PROBE_TIMEOUT, probe()).await {
+            Ok(Ok(details)) => ProbeResult::Passed(details),
+            Ok(Err(DriverError::AuthRequired)) => ProbeResult::SignedOut,
+            _ => ProbeResult::Failed,
         };
-        let unchanged = compute_file_sha256(&binary.canonical_path).ok().as_deref()
-            == Some(binary.sha256.as_str());
-        let (result, qualified) = if unchanged {
-            let passed = matches!(result, ProbeResult::Passed(_));
-            (result, passed)
-        } else {
-            (ProbeResult::Failed, false)
-        };
+        let qualified = matches!(result, ProbeResult::Passed(_));
         *cached = Some(CachedProbe {
-            sha256: binary.sha256.clone(),
+            key,
             version: banner.to_owned(),
             checked: Instant::now(),
             result: result.clone(),
@@ -146,7 +152,6 @@ fn version_admission(
     policy: &VersionPolicy,
     manifest: &DriverManifest,
     banner: &str,
-    observed_schema: &str,
 ) -> Result<VersionAdmission, RejectionCode> {
     let version = SemVer::parse_from_banner(banner)
         .filter(|value| {
@@ -168,11 +173,8 @@ fn version_admission(
     {
         return Err(RejectionCode::BelowMinimum);
     }
-    if version == pinned && observed_schema == manifest.schema_hash {
-        return Ok(VersionAdmission::Pinned);
-    }
     if version == pinned {
-        return Err(RejectionCode::InvalidCliVersion);
+        return Ok(VersionAdmission::Pinned);
     }
     if version.cmp(&pinned).is_eq() {
         if let (Some(current), Some(tested)) = (version.prerelease, pinned.prerelease) {
@@ -204,7 +206,6 @@ pub(crate) struct HarnessProbe<'a> {
     pub manifest: &'a DriverManifest,
     pub policy: &'a VersionPolicy,
     pub cache: &'a LiveProbeCache,
-    pub observe_schema: fn(&str) -> String,
 }
 
 impl HarnessProbe<'_> {
@@ -228,8 +229,7 @@ impl HarnessProbe<'_> {
             .discard_changed_identity(binary, banner.as_deref().ok())
             .await;
         let banner = banner?;
-        let observed = (self.observe_schema)(&banner);
-        let admission = version_admission(self.policy, self.manifest, &banner, &observed)
+        let admission = version_admission(self.policy, self.manifest, &banner)
             .map_err(DriverError::HarnessRejected)?;
         if admission == VersionAdmission::Pinned {
             if let Some(error) = self.cache.recent_failure(binary, &banner).await {
@@ -248,29 +248,6 @@ impl HarnessProbe<'_> {
         }
         let version = SemVer::parse_from_banner(&banner).expect("admission parsed the version");
         Ok((version_text(&version), self.manifest.schema_hash.clone()))
-    }
-
-    pub async fn compatibility<F>(
-        &self,
-        binary: &ResolvedBinary,
-        probe: impl FnOnce() -> F,
-    ) -> DriverResult<SchemaCompatibility>
-    where
-        F: Future<Output = DriverResult<ProbeDetails>>,
-    {
-        match self.qualify(binary, probe).await {
-            Ok((cli_version, schema_hash)) => Ok(SchemaCompatibility::Verified {
-                cli_version,
-                schema_hash,
-            }),
-            Err(err @ (DriverError::HarnessRejected(_) | DriverError::AuthRequired)) => {
-                Ok(SchemaCompatibility::Refused {
-                    cli_version: None,
-                    reason: err.to_string(),
-                })
-            }
-            Err(err) => Err(err),
-        }
     }
 
     pub async fn health<F>(
@@ -302,9 +279,6 @@ impl HarnessProbe<'_> {
             Err(DriverError::HarnessNotFound) => {
                 return finish(health, State::Missing, Some("NOT_FOUND"))
             }
-            Err(DriverError::UnsafeDacl) => {
-                return finish(health, State::Blocked, Some("DACL_UNSAFE"))
-            }
             Err(_) => return finish(health, State::Blocked, Some("PATH_NOT_TRUSTED")),
         };
         health.display_path = Some(display_path(&binary.canonical_path));
@@ -322,8 +296,7 @@ impl HarnessProbe<'_> {
                 .take(64)
                 .collect()
         });
-        let observed = (self.observe_schema)(&banner);
-        let admission = match version_admission(self.policy, self.manifest, &banner, &observed) {
+        let admission = match version_admission(self.policy, self.manifest, &banner) {
             Ok(admission) => admission,
             Err(RejectionCode::BelowMinimum) => {
                 return finish(health, State::Outdated, Some("BELOW_MINIMUM"))
@@ -545,9 +518,6 @@ pub(crate) async fn read_probe_json(
     use tokio::io::AsyncReadExt;
     const MAX_BYTES: u64 = 65536;
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    if compute_file_sha256(&binary.canonical_path).ok()? != binary.sha256 {
-        return None;
-    }
     let mut process = crate::process::spawn_supervised_stdio(
         "harness-status-probe".into(),
         &binary.canonical_path,
@@ -618,29 +588,19 @@ mod tests {
             .success());
         let version = executable.with_extension("version");
         let status = executable.with_extension("status");
-        let mut binary = ResolvedBinary {
+        let binary = ResolvedBinary {
             path: executable.clone(),
             canonical_path: executable.clone(),
-            sha256: compute_file_sha256(&executable).unwrap(),
         };
         let driver = CodexDriver::new();
         let policy = VersionPolicy {
             min_supported: SemVer::new(0, 167, 0),
-            max_tested_minor: (0, 167),
-            expected_schema_hash: driver.manifest().schema_hash.clone(),
-            allowed_prerelease_prefix: Some("alpha.3".into()),
         };
         let cache = LiveProbeCache::default();
         let probe = HarnessProbe {
             manifest: driver.manifest(),
             policy: &policy,
             cache: &cache,
-            observe_schema: |banner| {
-                crate::discovery::qualify_observed_schema_hash(
-                    acr_core::domain::HarnessKind::Codex,
-                    banner,
-                )
-            },
         };
         let cwd = &scratch.0;
         let live = |binary: ResolvedBinary| async move {
@@ -711,9 +671,11 @@ mod tests {
                 .state,
             State::Missing
         );
-        let blocked = probe.health(Err(DriverError::UnsafeDacl), live).await;
+        let blocked = probe
+            .health(Err(DriverError::BinaryUnavailable("shim".into())), live)
+            .await;
         assert_eq!(blocked.state, State::Blocked);
-        assert_eq!(blocked.reason_code.as_deref(), Some("DACL_UNSAFE"));
+        assert_eq!(blocked.reason_code.as_deref(), Some("PATH_NOT_TRUSTED"));
 
         std::fs::write(&version, "codex-cli 0.171.0").unwrap();
         std::fs::write(&status, r#"{"auth":"signed_in"}"#).unwrap();
@@ -729,7 +691,6 @@ mod tests {
         let mut bytes = std::fs::read(&executable).unwrap();
         bytes.push(0);
         std::fs::write(&executable, bytes).unwrap();
-        binary.sha256 = compute_file_sha256(&executable).unwrap();
         assert!(matches!(
             probe.qualify(&binary, || live(binary.clone())).await,
             Err(DriverError::HarnessRejected(RejectionCode::HandshakeFailed))

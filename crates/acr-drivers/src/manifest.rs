@@ -13,10 +13,6 @@ pub enum SchemaCompatibility {
         cli_version: String,
         schema_hash: String,
     },
-    ReadOnlyDrift {
-        cli_version: String,
-        reason: String,
-    },
     Refused {
         cli_version: Option<String>,
         reason: String,

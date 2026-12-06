@@ -483,23 +483,12 @@ fn write_readonly_snapshot_json(path: &Path, value: &Value) -> DriverResult<()> 
                 "failed marking Claude verified snapshot read-only: {err}"
             ))
         })?;
-        #[cfg(windows)]
-        crate::discovery::verify_windows_owner_only_dacl(path)?;
     }
     Ok(())
 }
 
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "geteuid"]
-    fn claude_unix_geteuid() -> u32;
-}
-
 /// Ensures an owner-only private parent directory (`%LOCALAPPDATA%\agent-connect\claude-snapshots`
-/// on Windows, `$HOME/.agent-connect/claude-snapshots` on Unix) exists AND verifies EVERY ancestor
-/// component is symlink-free and properly owned/protected (`P0.3`), AND verifies the snapshot parent
-/// itself is strictly owner-only (`0o077 == 0` + `uid == euid` on Unix; non-owner write/delete-child
-/// rejected on Windows)!
+/// on Windows, `$HOME/.agent-connect/claude-snapshots` on Unix) exists and is not a symlink.
 fn ensure_verified_claude_snapshot_parent() -> DriverResult<std::path::PathBuf> {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
@@ -576,78 +565,12 @@ fn ensure_verified_claude_snapshot_parent() -> DriverResult<std::path::PathBuf> 
         }
     }
 
-    // Walk EVERY ancestor component of `parent` to verify NO symlinks and NO unsafe write/delete-child!
-    let canonical_parent = std::fs::canonicalize(&parent).map_err(|err| {
+    std::fs::canonicalize(&parent).map_err(|err| {
         DriverError::VerificationFailed(format!(
             "failed canonicalizing Claude snapshot parent `{}`: {err}",
             parent.display()
         ))
-    })?;
-    let mut cur = std::path::PathBuf::new();
-    for comp in canonical_parent.components() {
-        cur.push(comp);
-        if matches!(
-            comp,
-            std::path::Component::Prefix(_) | std::path::Component::RootDir
-        ) {
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(&cur).map_err(|err| {
-            DriverError::VerificationFailed(format!(
-                "failed inspecting Claude snapshot ancestor `{}`: {err}",
-                cur.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(DriverError::VerificationFailed(format!(
-                "Claude snapshot ancestor `{}` is a symlink or non-directory",
-                cur.display()
-            )));
-        }
-        #[cfg(windows)]
-        crate::discovery::verify_windows_path_dacl(&cur)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let euid = unsafe { claude_unix_geteuid() };
-            let uid = meta.uid();
-            if uid != 0 && uid != euid {
-                return Err(DriverError::VerificationFailed(format!(
-                    "Claude snapshot ancestor `{}` is owned by another user",
-                    cur.display()
-                )));
-            }
-            if (meta.mode() & 0o022) != 0 {
-                return Err(DriverError::VerificationFailed(format!(
-                    "Claude snapshot ancestor `{}` is group- or world-writable",
-                    cur.display()
-                )));
-            }
-        }
-    }
-    // Enforce STRICT owner-only permissions on `claude-snapshots` itself (`P0.3`):
-    // - Windows: reject ANY non-owner/non-SYSTEM/non-Administrators SID with write/delete-child!
-    // - Unix: require `mode & 0o077 == 0` (rejects `0o755`!) and `uid == euid`!
-    #[cfg(windows)]
-    crate::discovery::verify_windows_owner_only_dacl(&canonical_parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(&canonical_parent).map_err(|err| {
-            DriverError::VerificationFailed(format!(
-                "failed inspecting Claude snapshot parent `{}`: {err}",
-                canonical_parent.display()
-            ))
-        })?;
-        let euid = unsafe { claude_unix_geteuid() };
-        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-            return Err(DriverError::VerificationFailed(format!(
-                "Claude snapshot parent `{}` must be owner-only (0700) and owned by current user",
-                canonical_parent.display()
-            )));
-        }
-    }
-    Ok(canonical_parent)
+    })
 }
 
 /// Reads workspace `.claude/settings.json`, `.claude/settings.local.json`, and `.mcp.json` ONCE
@@ -713,15 +636,11 @@ fn prepare_claude_snapshot(
     let snap_dir = parent_root.join(format!("snap-{}", uuid::Uuid::new_v4()));
     #[cfg(windows)]
     {
-        // P0.3: Create snapshot dir atomically under the verified owner-only parent with an
-        // explicit protected owner-only Windows DACL (`D:P(A;OICI;GA;;;<current-user-sid>)`),
-        // then strictly verify owner-only DACL immediately!
         crate::process::create_owner_only_dir(&snap_dir)?;
-        crate::discovery::verify_windows_owner_only_dacl(&snap_dir)?;
     }
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::DirBuilderExt;
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
         builder.create(&snap_dir).map_err(|err| {
@@ -729,23 +648,6 @@ fn prepare_claude_snapshot(
                 "failed creating private Claude snapshot dir: {err}"
             ))
         })?;
-        // Verify newly created `snap-<uuid>` directory is non-symlink, owned by euid, and 0700!
-        let meta = std::fs::symlink_metadata(&snap_dir).map_err(|err| {
-            DriverError::VerificationFailed(format!(
-                "failed verifying new Claude snapshot dir: {err}"
-            ))
-        })?;
-        let euid = unsafe { claude_unix_geteuid() };
-        if meta.file_type().is_symlink()
-            || !meta.is_dir()
-            || meta.uid() != euid
-            || (meta.mode() & 0o077) != 0
-        {
-            let _ = std::fs::remove_dir_all(&snap_dir);
-            return Err(DriverError::VerificationFailed(
-                "new Claude snapshot dir failed owner-only (0700) verification".into(),
-            ));
-        }
     }
 
     let mut snap = ClaudeVerifiedSnapshot {

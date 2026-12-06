@@ -5,7 +5,7 @@ use acr_core::runtime::SessionFence;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
-use crate::manifest::{DriverManifest, SchemaCompatibility};
+use crate::manifest::DriverManifest;
 use crate::protocol::{
     DriverEvent, DriverLaunchRequest, DriverRequest, DriverResult, FencedDriverEvent,
     ProcessTreeTerminationProof, VerifiedLaunchPlan,
@@ -233,9 +233,6 @@ pub trait DriverSession: Send + Sync {
 pub trait AgentDriver: Send + Sync {
     /// Static versioned manifest describing executable candidates and capabilities.
     fn manifest(&self) -> &DriverManifest;
-
-    /// Inspects the installed binary and schema version without starting a turn.
-    async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility>;
 
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
         use acr_core::harness_health::{HarnessHealth, HarnessInstallState};

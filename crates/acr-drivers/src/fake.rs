@@ -891,10 +891,6 @@ impl AgentDriver for FakeDriver {
         &self.manifest
     }
 
-    async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-        Ok(self.compatibility.clone())
-    }
-
     async fn prepare_launch(
         &self,
         request: DriverLaunchRequest,
@@ -907,21 +903,12 @@ impl AgentDriver for FakeDriver {
                 self.manifest.driver_id.clone(),
                 "fake".to_string(),
                 None,
-                None,
                 cli_version.clone(),
                 schema_hash.clone(),
                 self.manifest.capabilities.clone(),
                 request,
                 1,
             )),
-            SchemaCompatibility::ReadOnlyDrift {
-                cli_version,
-                reason,
-                ..
-            } => Err(DriverError::SchemaDrift {
-                cli_version: cli_version.clone(),
-                reason: reason.clone(),
-            }),
             SchemaCompatibility::Refused {
                 cli_version,
                 reason,

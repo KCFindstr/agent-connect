@@ -1,6 +1,0 @@
-{"type":"cli_version_probe","harness":"codex","observed_banner":"codex-cli 0.999.0-beta.1","expected_schema_hash":"codex-app-server-v2-0.167","expected_compatibility":"ReadOnlyDrift"}
-{"type":"cli_version_probe","harness":"claude","observed_banner":"9.0.0 (Claude Code)","expected_schema_hash":"claude-stream-json-2.1","expected_compatibility":"ReadOnlyDrift"}
-{"type":"cli_version_probe","harness":"acp","observed_banner":"2.0.0","expected_schema_hash":"acp-v1-agy-1.5","expected_compatibility":"ReadOnlyDrift"}
-{"type":"cli_version_probe","harness":"codex","observed_banner":"codex-cli 0.167.0-nightly.1","expected_schema_hash":"codex-app-server-v2-0.167","expected_compatibility":"ReadOnlyDrift"}
-{"type":"cli_version_probe","harness":"codex","observed_banner":"codex-cli 0.100.0","expected_schema_hash":"codex-app-server-v2-0.167","expected_compatibility":"Refused"}
-{"type":"acp_initialize_drift","frame":{"id":1,"result":{"protocolVersion":99,"agentInfo":{"name":"Antigravity","version":"1.5.15"},"agentCapabilities":{}}}}

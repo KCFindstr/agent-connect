@@ -32,7 +32,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 
-use crate::manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
+use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::compose_literal_prompt;
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
@@ -347,13 +347,6 @@ impl AgentDriver for ByokApiDriver {
         &self.manifest
     }
 
-    async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-        Ok(SchemaCompatibility::Verified {
-            cli_version: "1.0.0".to_string(),
-            schema_hash: BYOK_SCHEMA_HASH.to_string(),
-        })
-    }
-
     async fn prepare_launch(
         &self,
         request: DriverLaunchRequest,
@@ -365,7 +358,6 @@ impl AgentDriver for ByokApiDriver {
         Ok(VerifiedLaunchPlan::new_verified(
             self.manifest.driver_id.clone(),
             "https://api".to_string(),
-            None,
             None,
             "1.0.0".to_string(),
             BYOK_SCHEMA_HASH.to_string(),

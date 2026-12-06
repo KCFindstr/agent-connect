@@ -37,10 +37,10 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::discovery::{
-    discover_binary, qualify_observed_schema_hash, validate_explicit_executable,
-    verify_vendor_artifact_identity, ResolvedBinary, SemVer, VersionPolicy,
+    discover_binary, validate_executable, verify_vendor_artifact_identity, ResolvedBinary, SemVer,
+    VersionPolicy,
 };
-use crate::manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
+use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::compose_literal_prompt;
 use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, SupervisedChild};
 use crate::protocol::{
@@ -129,9 +129,6 @@ impl ClaudeCodeDriver {
             },
             version_policy: VersionPolicy {
                 min_supported: SemVer::new(2, 1, 330),
-                max_tested_minor: (2, 1),
-                expected_schema_hash: CLAUDE_SCHEMA_HASH.to_string(),
-                allowed_prerelease_prefix: None,
             },
             executable_override: None,
             live_probe: Default::default(),
@@ -145,8 +142,7 @@ impl ClaudeCodeDriver {
 
     fn resolve_executable(&self) -> DriverResult<ResolvedBinary> {
         let resolved = if let Some(overridden) = &self.executable_override {
-            // P0.1: Enforce identical trusted-root + DACL + native-header checks on explicit overrides!
-            validate_explicit_executable(overridden, true)?
+            validate_executable(overridden)?
         } else {
             discover_binary(HarnessKind::ClaudeCode, &[])?
         };
@@ -166,7 +162,6 @@ impl ClaudeCodeDriver {
             manifest: &self.manifest,
             policy: &self.version_policy,
             cache: &self.live_probe,
-            observe_schema: |banner| qualify_observed_schema_hash(HarnessKind::ClaudeCode, banner),
         }
     }
 
@@ -1421,15 +1416,6 @@ impl AgentDriver for ClaudeCodeDriver {
         &self.manifest
     }
 
-    async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-        let resolved = self.resolve_executable()?;
-        self.probe()
-            .compatibility(&resolved, || async {
-                Ok(self.probe_at(&resolved, false, false).await?.2)
-            })
-            .await
-    }
-
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
         self.probe()
             .health(self.resolve_executable(), |resolved| async move {
@@ -1544,7 +1530,6 @@ impl AgentDriver for ClaudeCodeDriver {
             self.manifest.driver_id.clone(),
             resolved.canonical_path.to_string_lossy().into_owned(),
             Some(resolved.canonical_path.to_string_lossy().into_owned()),
-            Some(resolved.sha256),
             cli_version,
             schema_hash,
             self.manifest.capabilities.clone(),

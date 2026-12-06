@@ -31,10 +31,7 @@ use acr_drivers::protocol::{
     DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, FencedDriverEvent, ResumeBinding,
     SubagentEvent, TurnOutcome,
 };
-use acr_drivers::{
-    AgentDriver, DriverEventChannels, DriverRegistry, DriverSession, FakeDriver,
-    SchemaCompatibility,
-};
+use acr_drivers::{AgentDriver, DriverEventChannels, DriverRegistry, DriverSession, FakeDriver};
 use chrono::{Duration, Utc};
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, Mutex, Notify, RwLock};
@@ -3373,7 +3370,7 @@ impl RuntimeManager {
             );
             return None;
         };
-        self.provision_seat_mcp_config_with_binary(
+        self.provision_seat_mcp_config_inner(
             seat_id,
             connection_id,
             daemon_epoch,
@@ -3383,8 +3380,8 @@ impl RuntimeManager {
         .await
     }
 
-    /// Provisions an owner-restricted per-session `acr_world` MCP config referencing a verified
-    /// canonical absolute native `acr` executable path (#2, #3).
+    /// Provisions an owner-restricted per-session `acr_world` MCP config referencing a validated
+    /// canonical absolute `acr` executable path.
     pub async fn provision_seat_mcp_config_with_binary(
         &self,
         seat_id: &SeatId,
@@ -3393,8 +3390,25 @@ impl RuntimeManager {
         conn_gen: acr_core::ids::ConnGen,
         acr_binary: &std::path::Path,
     ) -> Option<PathBuf> {
-        let verified_canon =
-            acr_drivers::discovery::validate_verified_native_binary(acr_binary).ok()?;
+        let resolved = acr_drivers::discovery::validate_executable(acr_binary).ok()?;
+        self.provision_seat_mcp_config_inner(
+            seat_id,
+            connection_id,
+            daemon_epoch,
+            conn_gen,
+            &resolved.canonical_path,
+        )
+        .await
+    }
+
+    async fn provision_seat_mcp_config_inner(
+        &self,
+        seat_id: &SeatId,
+        connection_id: &str,
+        daemon_epoch: acr_core::ids::DaemonEpoch,
+        conn_gen: acr_core::ids::ConnGen,
+        verified_canon: &std::path::Path,
+    ) -> Option<PathBuf> {
         let bin_str = verified_canon.to_str()?;
 
         let (ipc_auth, run_dir) = self.ipc_bootstrap.read().await.clone()?;
@@ -3872,22 +3886,6 @@ impl RuntimeManager {
         self.reflect_auth_state(&seat.seat_id, &auth).await;
     }
 
-    pub async fn probe_driver_compatibility(
-        &self,
-        harness: HarnessKind,
-    ) -> CoreResult<SchemaCompatibility> {
-        let driver = self
-            .drivers
-            .read()
-            .await
-            .get(harness)
-            .ok_or_else(|| CoreError::NotFound(format!("driver for `{harness:?}`")))?;
-        driver
-            .probe_compatibility()
-            .await
-            .map_err(|e| CoreError::rejected(RejectionCode::ServiceUnavailable, e.to_string()))
-    }
-
     pub async fn list_driver_manifests(&self) -> Vec<acr_drivers::DriverManifest> {
         self.drivers.read().await.list_manifests()
     }
@@ -4315,15 +4313,14 @@ fn cleanup_temp_world_skill_dir(path: Option<&std::path::Path>) {
     }
 }
 
-/// Selects the first candidate passing the shared native-binary validator (absolute, non-shim,
-/// zero symlink/reparse ancestors, verified OS native executable magic, `#3`).
+/// Selects the first candidate passing executable validation (absolute, non-shim, existing file).
 pub fn resolve_verified_acr_binary_from_candidates<I>(candidates: I) -> Option<PathBuf>
 where
     I: IntoIterator<Item = PathBuf>,
 {
     for candidate in candidates {
-        if let Ok(canon) = acr_drivers::discovery::validate_verified_native_binary(&candidate) {
-            return Some(canon);
+        if let Ok(resolved) = acr_drivers::discovery::validate_executable(&candidate) {
+            return Some(resolved.canonical_path);
         }
     }
     None

@@ -1179,25 +1179,6 @@ async fn g9_sqlite_wal_backup_ledgers_and_rollback_guard() {
 #[tokio::test]
 async fn g10_cli_version_drift_refusal() {
     let daemon = seeded_test_daemon().await;
-    let drifted = FakeDriver::new(HarnessKind::Codex).with_compatibility(
-        SchemaCompatibility::ReadOnlyDrift {
-            cli_version: "9.9.9-unknown".into(),
-            reason: "untested schema hash".into(),
-        },
-    );
-    daemon
-        .runtime()
-        .register_driver(Arc::new(drifted))
-        .await
-        .unwrap();
-
-    let verdict = daemon
-        .runtime()
-        .probe_driver_compatibility(HarnessKind::Codex)
-        .await
-        .unwrap();
-    assert!(matches!(verdict, SchemaCompatibility::ReadOnlyDrift { .. }));
-
     let req = DriverLaunchRequest {
         connection_id: "c-g10".into(),
         seat_id: "seat-gpt-lead".into(),
@@ -1217,12 +1198,12 @@ async fn g10_cli_version_drift_refusal() {
         port_base: 4200,
         env_allowlist: BTreeMap::new(),
     };
-    let drifted2 =
+    let drifted =
         FakeDriver::new(HarnessKind::Codex).with_compatibility(SchemaCompatibility::Refused {
             cli_version: Some("9.9.9".into()),
             reason: "unrecognized CLI".into(),
         });
-    assert!(drifted2.prepare_launch(req).await.is_err());
+    assert!(drifted.prepare_launch(req).await.is_err());
 
     // Verify secret redaction helper strips API tokens before logging/events.
     let safe_log = redact_sensitive_text("Bearer sk-abcdefghijklmnop12345");
@@ -5159,17 +5140,18 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
         );
     }
 
-    // ── 4. P1 #3: MCP resolver skips corrupt/non-native sibling; loaders reject missing binary; Codex resume wire ──
+    // ── 4. P1 #3: MCP resolver skips script shim/relative sibling; loaders reject missing binary; Codex resume wire ──
     {
-        let bad_sibling = dir.join(if cfg!(windows) { "acr.exe" } else { "acr" });
-        std::fs::write(&bad_sibling, b"not-a-native-binary").unwrap();
+        let bad_sibling = dir.join("acr.cmd");
+        std::fs::write(&bad_sibling, "@echo off\r\n").unwrap();
         let valid_native = std::env::current_exe().unwrap();
         let resolved =
             acr_daemon::runtime_manager::resolve_verified_acr_binary_from_candidates(vec![
+                PathBuf::from("./acr.exe"),
                 bad_sibling.clone(),
                 valid_native.clone(),
             ])
-            .expect("resolver must skip non-native sibling and pick valid native executable");
+            .expect("resolver must skip relative path & script shim and pick valid executable");
         assert_eq!(resolved, std::fs::canonicalize(&valid_native).unwrap());
 
         let missing_cfg = dir.join("missing-bin-mcp.json");
@@ -5657,9 +5639,6 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
         fn manifest(&self) -> &DriverManifest {
             self.inner.manifest()
         }
-        async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-            self.inner.probe_compatibility().await
-        }
         async fn prepare_launch(
             &self,
             request: DriverLaunchRequest,
@@ -5907,41 +5886,6 @@ async fn sol_review_polish_r4_resume_pe_git_and_undo_invariants() {
             claude_sum, 150,
             "independent per-turn deltas 120 and 30 on one connection MUST NOT collapse"
         );
-    }
-
-    // ── 2. P1 #2: Windows PE header validation rejects bare `MZ` stub, bogus e_lfanew, & DLL image ──
-    #[cfg(windows)]
-    {
-        let mz_stub = dir.join("stub-mz.exe");
-        std::fs::write(&mz_stub, b"MZ\x90\x00").unwrap();
-        assert!(
-            acr_drivers::discovery::validate_verified_native_binary(&mz_stub).is_err(),
-            "4-byte MZ stub MUST be rejected"
-        );
-
-        // Craft a 64-byte DOS header + PE\0\0 header marked as IMAGE_FILE_DLL (0x2002) -> MUST be rejected!
-        let mut dll_bytes = vec![0u8; 128];
-        dll_bytes[0] = b'M';
-        dll_bytes[1] = b'Z';
-        dll_bytes[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
-        dll_bytes[64..68].copy_from_slice(b"PE\0\0");
-        dll_bytes[64 + 22..64 + 24].copy_from_slice(&0x2002u16.to_le_bytes()); // EXECUTABLE | DLL
-        let fake_dll = dir.join("fake-dll.exe");
-        std::fs::write(&fake_dll, &dll_bytes).unwrap();
-        assert!(
-            acr_drivers::discovery::validate_verified_native_binary(&fake_dll).is_err(),
-            "PE image with IMAGE_FILE_DLL MUST be rejected"
-        );
-
-        let real_exe = std::env::current_exe().unwrap();
-        let resolved =
-            acr_daemon::runtime_manager::resolve_verified_acr_binary_from_candidates(vec![
-                mz_stub,
-                fake_dll,
-                real_exe.clone(),
-            ])
-            .expect("resolver must skip MZ stub & DLL and pick valid native exe");
-        assert_eq!(resolved, std::fs::canonicalize(&real_exe).unwrap());
     }
 
     // ── 3. P1 #4 & P2: Strict worktree root/back-pointer, internal `.` refname, & absorbed submodule ──
@@ -6425,45 +6369,6 @@ async fn sol_review_polish_r5_watermark_codex_prebind_pe_and_git_tests() {
         let _ = server_task.await;
     }
 
-    // ── 3. R4 P2: Windows PE optional-header magic, size, & section-table truncation checks ──
-    #[cfg(windows)]
-    {
-        // A. size_of_optional_header = 0 -> rejected
-        let mut zero_opt = vec![0u8; 256];
-        zero_opt[0..2].copy_from_slice(b"MZ");
-        zero_opt[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
-        zero_opt[64..68].copy_from_slice(b"PE\0\0");
-        zero_opt[64 + 22..64 + 24].copy_from_slice(&0x0002u16.to_le_bytes());
-        let p_zero_opt = dir.join("zero-opt.exe");
-        std::fs::write(&p_zero_opt, &zero_opt).unwrap();
-        assert!(acr_drivers::discovery::validate_verified_native_binary(&p_zero_opt).is_err());
-
-        // B. Bogus optional-header magic (0x9999) -> rejected
-        let mut bad_magic = vec![0u8; 256];
-        bad_magic[0..2].copy_from_slice(b"MZ");
-        bad_magic[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
-        bad_magic[64..68].copy_from_slice(b"PE\0\0");
-        bad_magic[64 + 20..64 + 22].copy_from_slice(&24u16.to_le_bytes());
-        bad_magic[64 + 22..64 + 24].copy_from_slice(&0x0002u16.to_le_bytes());
-        bad_magic[64 + 24..64 + 26].copy_from_slice(&0x9999u16.to_le_bytes());
-        let p_bad_magic = dir.join("bad-magic.exe");
-        std::fs::write(&p_bad_magic, &bad_magic).unwrap();
-        assert!(acr_drivers::discovery::validate_verified_native_binary(&p_bad_magic).is_err());
-
-        // C. Truncated section table (num_sections=5 requires 64+24+24+200=312 bytes, file is 128) -> rejected
-        let mut trunc_sec = vec![0u8; 128];
-        trunc_sec[0..2].copy_from_slice(b"MZ");
-        trunc_sec[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
-        trunc_sec[64..68].copy_from_slice(b"PE\0\0");
-        trunc_sec[64 + 6..64 + 8].copy_from_slice(&5u16.to_le_bytes());
-        trunc_sec[64 + 20..64 + 22].copy_from_slice(&24u16.to_le_bytes());
-        trunc_sec[64 + 22..64 + 24].copy_from_slice(&0x0002u16.to_le_bytes());
-        trunc_sec[64 + 24..64 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
-        let p_trunc = dir.join("trunc-sec.exe");
-        std::fs::write(&p_trunc, &trunc_sec).unwrap();
-        assert!(acr_drivers::discovery::validate_verified_native_binary(&p_trunc).is_err());
-    }
-
     // ── 4. R4 P1 #4 + P2: Submodule INI comments & last-wins, `refs/heads/@`, & Windows junction/.. block ──
     {
         // A. `refs/heads/@` is valid per Git check-ref-format!
@@ -6616,9 +6521,6 @@ async fn sol_review_polish_r7_live_burst_bounded_publisher_and_path_hardening() 
         impl AgentDriver for CodexBurstDuplexDriver {
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
-            }
-            async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-                self.inner.probe_compatibility().await
             }
             async fn prepare_launch(
                 &self,
@@ -7256,9 +7158,6 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
             }
-            async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-                self.inner.probe_compatibility().await
-            }
             async fn prepare_launch(
                 &self,
                 request: DriverLaunchRequest,
@@ -7759,9 +7658,6 @@ async fn sol_review_polish_r8_correlation_fault_signal_overflow_and_post_spawn_l
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
             }
-            async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-                self.inner.probe_compatibility().await
-            }
             async fn prepare_launch(
                 &self,
                 request: DriverLaunchRequest,
@@ -8048,9 +7944,6 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
             }
-            async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-                self.inner.probe_compatibility().await
-            }
             async fn prepare_launch(
                 &self,
                 request: DriverLaunchRequest,
@@ -8321,9 +8214,6 @@ async fn sol_review_polish_r9_claude_ack_codex_review_startup_fault_and_win_clea
         impl AgentDriver for FastClaudeDuplexDriver {
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
-            }
-            async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-                self.inner.probe_compatibility().await
             }
             async fn prepare_launch(
                 &self,
@@ -9300,9 +9190,6 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
             }
-            async fn probe_compatibility(&self) -> Result<SchemaCompatibility, DriverError> {
-                self.inner.probe_compatibility().await
-            }
             async fn prepare_launch(
                 &self,
                 request: DriverLaunchRequest,
@@ -9521,9 +9408,6 @@ async fn sol_review_polish_r10_claude_gated_ack_codex_compact_daemon_drain_and_f
         impl AgentDriver for CodexStartupFloodDaemonDriver {
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
-            }
-            async fn probe_compatibility(&self) -> Result<SchemaCompatibility, DriverError> {
-                self.inner.probe_compatibility().await
             }
             async fn prepare_launch(
                 &self,
@@ -10911,9 +10795,6 @@ async fn sol_review_polish_r11_compact_race_claude_usage_fencing_and_expanded_by
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
             }
-            async fn probe_compatibility(&self) -> Result<SchemaCompatibility, DriverError> {
-                self.inner.probe_compatibility().await
-            }
             async fn prepare_launch(
                 &self,
                 request: DriverLaunchRequest,
@@ -11774,9 +11655,6 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
         impl AgentDriver for IncompleteStartupFaultDriver {
             fn manifest(&self) -> &DriverManifest {
                 self.inner.manifest()
-            }
-            async fn probe_compatibility(&self) -> Result<SchemaCompatibility, DriverError> {
-                self.inner.probe_compatibility().await
             }
             async fn prepare_launch(
                 &self,
@@ -16364,7 +16242,7 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
     use acr_core::activity::ActivityKind;
     use acr_daemon::events::DaemonEvent;
     use acr_drivers::claude::{ClaudeCodeDriver, CLAUDE_PINNED_VERSION};
-    use acr_drivers::manifest::{DriverManifest, SchemaCompatibility};
+    use acr_drivers::manifest::DriverManifest;
     use acr_drivers::protocol::{
         DriverLaunchRequest, DriverResult, ProcessTreeTerminationProof, VerifiedLaunchPlan,
     };
@@ -16397,9 +16275,6 @@ async fn subagent_spawn_with_opaque_bearer_child_id_never_leaks_into_activity() 
     impl AgentDriver for SubagentOpaqueClaudeDriver {
         fn manifest(&self) -> &DriverManifest {
             self.inner.manifest()
-        }
-        async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-            self.inner.probe_compatibility().await
         }
         async fn prepare_launch(
             &self,

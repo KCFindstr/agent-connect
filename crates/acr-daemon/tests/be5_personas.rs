@@ -20,8 +20,7 @@ use acr_daemon::{DaemonConfig, DaemonEvent, DaemonHandle};
 use acr_drivers::fake::{FakeDriver, FaultProfile};
 use acr_drivers::{
     AgentDriver, DriverError, DriverEventChannels, DriverLaunchRequest, DriverManifest,
-    DriverRequest, DriverSession, ProcessTreeTerminationProof, SchemaCompatibility,
-    VerifiedLaunchPlan,
+    DriverRequest, DriverSession, ProcessTreeTerminationProof, VerifiedLaunchPlan,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -54,9 +53,6 @@ struct Recorder {
 impl AgentDriver for Recorder {
     fn manifest(&self) -> &DriverManifest {
         self.inner.manifest()
-    }
-    async fn probe_compatibility(&self) -> Result<SchemaCompatibility, DriverError> {
-        self.inner.probe_compatibility().await
     }
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
         self.inner.probe_health().await

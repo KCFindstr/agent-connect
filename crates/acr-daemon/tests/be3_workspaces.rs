@@ -18,7 +18,7 @@ use acr_daemon::{DaemonConfig, DaemonEvent, DaemonHandle};
 use acr_drivers::fake::{FakeDriver, FaultProfile};
 use acr_drivers::{
     AgentDriver, DriverError, DriverEventChannels, DriverLaunchRequest, DriverManifest,
-    DriverSession, SchemaCompatibility, VerifiedLaunchPlan,
+    DriverSession, VerifiedLaunchPlan,
 };
 use uuid::Uuid;
 
@@ -598,8 +598,6 @@ async fn a_project_without_a_folder_gets_a_private_one_from_the_app() {
         fx.view(CLAUDE).await.unwrap().kind,
         WorkspaceKind::AppFolder
     );
-    #[cfg(windows)]
-    acr_drivers::discovery::verify_windows_owner_only_dacl(&cwd).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1062,9 +1060,6 @@ struct SignInDriver {
 impl AgentDriver for SignInDriver {
     fn manifest(&self) -> &DriverManifest {
         self.inner.manifest()
-    }
-    async fn probe_compatibility(&self) -> Result<SchemaCompatibility, DriverError> {
-        self.inner.probe_compatibility().await
     }
     async fn prepare_launch(
         &self,

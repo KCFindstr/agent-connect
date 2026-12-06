@@ -35,11 +35,10 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::discovery::{
-    discover_acp_vendor_binary, qualify_observed_schema_hash_for_vendor,
-    validate_explicit_executable, verify_vendor_artifact_identity, ResolvedBinary, SemVer,
-    VersionPolicy,
+    discover_acp_vendor_binary, validate_executable, verify_vendor_artifact_identity,
+    ResolvedBinary, SemVer, VersionPolicy,
 };
-use crate::manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
+use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::compose_literal_prompt;
 use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, SupervisedChild};
 use crate::protocol::{
@@ -138,33 +137,29 @@ impl Default for GenericAcpDriver {
 
 impl GenericAcpDriver {
     pub fn new(vendor: AcpVendor) -> Self {
-        let (driver_id, display_name, pinned_version, schema_hash, min_ver, max_minor) =
-            match vendor {
-                AcpVendor::Antigravity => (
-                    "acp-antigravity",
-                    "Antigravity ACP (agy acp)",
-                    AGY_PINNED_VERSION,
-                    AGY_SCHEMA_HASH,
-                    SemVer::new(1, 5, 15),
-                    (1, 5),
-                ),
-                AcpVendor::GeminiCli => (
-                    "acp-gemini-cli",
-                    "Gemini CLI (gemini --acp)",
-                    "0.1.0",
-                    GEMINI_ACP_SCHEMA_HASH,
-                    SemVer::new(0, 1, 0),
-                    (0, 1),
-                ),
-                AcpVendor::OpenCode => (
-                    "acp-opencode",
-                    "OpenCode (opencode acp)",
-                    "0.1.0",
-                    OPENCODE_ACP_SCHEMA_HASH,
-                    SemVer::new(0, 1, 0),
-                    (0, 1),
-                ),
-            };
+        let (driver_id, display_name, pinned_version, schema_hash, min_ver) = match vendor {
+            AcpVendor::Antigravity => (
+                "acp-antigravity",
+                "Antigravity ACP (agy acp)",
+                AGY_PINNED_VERSION,
+                AGY_SCHEMA_HASH,
+                SemVer::new(1, 5, 15),
+            ),
+            AcpVendor::GeminiCli => (
+                "acp-gemini-cli",
+                "Gemini CLI (gemini --acp)",
+                "0.1.0",
+                GEMINI_ACP_SCHEMA_HASH,
+                SemVer::new(0, 1, 0),
+            ),
+            AcpVendor::OpenCode => (
+                "acp-opencode",
+                "OpenCode (opencode acp)",
+                "0.1.0",
+                OPENCODE_ACP_SCHEMA_HASH,
+                SemVer::new(0, 1, 0),
+            ),
+        };
 
         Self {
             vendor,
@@ -193,9 +188,6 @@ impl GenericAcpDriver {
             },
             version_policy: VersionPolicy {
                 min_supported: min_ver,
-                max_tested_minor: max_minor,
-                expected_schema_hash: schema_hash.to_string(),
-                allowed_prerelease_prefix: None,
             },
             executable_override: None,
             live_probe: Default::default(),
@@ -209,8 +201,7 @@ impl GenericAcpDriver {
 
     fn resolve_executable(&self) -> DriverResult<ResolvedBinary> {
         let resolved = if let Some(overridden) = &self.executable_override {
-            // P0.1: Enforce identical trusted-root + DACL + native-header checks on explicit overrides!
-            validate_explicit_executable(overridden, true)?
+            validate_executable(overridden)?
         } else {
             discover_acp_vendor_binary(self.vendor.binary_name())?
         };
@@ -230,22 +221,10 @@ impl GenericAcpDriver {
     }
 
     fn probe(&self) -> crate::health::HarnessProbe<'_> {
-        let observe_schema: fn(&str) -> String = match self.vendor {
-            AcpVendor::Antigravity => |banner| {
-                qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("agy"), banner)
-            },
-            AcpVendor::GeminiCli => |banner| {
-                qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("gemini"), banner)
-            },
-            AcpVendor::OpenCode => |banner| {
-                qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("opencode"), banner)
-            },
-        };
         crate::health::HarnessProbe {
             manifest: &self.manifest,
             policy: &self.version_policy,
             cache: &self.live_probe,
-            observe_schema,
         }
     }
 
@@ -1597,15 +1576,6 @@ impl AgentDriver for GenericAcpDriver {
         &self.manifest
     }
 
-    async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-        let resolved = self.resolve_executable()?;
-        self.probe()
-            .compatibility(&resolved, || async {
-                Ok(self.probe_at(&resolved, false, false).await?.2)
-            })
-            .await
-    }
-
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
         self.probe()
             .health(self.resolve_executable(), |resolved| async move {
@@ -1660,7 +1630,6 @@ impl AgentDriver for GenericAcpDriver {
             self.manifest.driver_id.clone(),
             resolved.path.to_string_lossy().into_owned(),
             Some(resolved.canonical_path.to_string_lossy().into_owned()),
-            Some(resolved.sha256),
             cli_version,
             schema_hash,
             self.manifest.capabilities.clone(),
@@ -2927,8 +2896,7 @@ pub fn load_mcp_servers_for_acp(mcp_config_path: Option<&str>) -> DriverResult<V
                     "ACP `acr_world` MCP server entry missing `command`".into(),
                 )
             })?;
-        // P1.13 / #3: Require an existing verified canonical native executable (no shims/symlinks/reparse).
-        crate::discovery::validate_verified_native_binary(Path::new(command))?;
+        crate::discovery::validate_executable(Path::new(command))?;
         let args = cfg.get("args").cloned().unwrap_or_else(|| json!([]));
         let env_list: Vec<Value> = cfg
             .get("env")

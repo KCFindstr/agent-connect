@@ -175,10 +175,8 @@ impl Drop for Scratch {
 }
 
 pub(crate) fn git_binary() -> CoreResult<PathBuf> {
-    let roots = acr_drivers::discovery::trusted_install_roots();
-    let candidate =
-        acr_drivers::discovery::search_trusted_path("git", &roots).ok_or_else(unavailable)?;
-    acr_drivers::discovery::validate_explicit_executable(&candidate, true)
+    let candidate = acr_drivers::discovery::search_path("git").ok_or_else(unavailable)?;
+    acr_drivers::discovery::validate_executable(&candidate)
         .map(|exe| exe.canonical_path)
         .map_err(|_| unavailable())
 }

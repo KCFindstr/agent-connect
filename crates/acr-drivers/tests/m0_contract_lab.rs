@@ -28,7 +28,6 @@ use acr_drivers::claude::wire::{
 use acr_drivers::claude::ClaudeCodeDriver;
 use acr_drivers::codex::wire::{normalize_codex_frame, CodexInboundFrame, CodexNormalizerState};
 use acr_drivers::codex::CodexDriver;
-use acr_drivers::discovery::{SemVer, VersionPolicy};
 use acr_drivers::process::{build_sanitized_env, spawn_supervised_stdio};
 use acr_drivers::{
     AgentDriver, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, EventOrigin,
@@ -155,59 +154,17 @@ fn f16_golden_fixture_matches_rust_wire_serialization() {
 }
 
 #[test]
-fn replay_schema_drift_fixture_fails_closed() {
-    for row in load_ndjson_frames("schema_drift_unknown_version.ndjson") {
-        match row["type"].as_str().unwrap() {
-            "cli_version_probe" => {
-                let harness = row["harness"].as_str().unwrap();
-                let banner = row["observed_banner"].as_str().unwrap();
-                let hash = row["expected_schema_hash"].as_str().unwrap();
-                let expected = row["expected_compatibility"].as_str().unwrap();
-                let policy = match harness {
-                    "codex" => VersionPolicy {
-                        min_supported: SemVer::new(0, 167, 0),
-                        max_tested_minor: (0, 167),
-                        expected_schema_hash: hash.to_string(),
-                        allowed_prerelease_prefix: Some("alpha.3.".to_string()),
-                    },
-                    "claude" => VersionPolicy {
-                        min_supported: SemVer::new(2, 1, 0),
-                        max_tested_minor: (2, 1),
-                        expected_schema_hash: hash.to_string(),
-                        allowed_prerelease_prefix: None,
-                    },
-                    "acp" => VersionPolicy {
-                        min_supported: SemVer::new(1, 5, 0),
-                        max_tested_minor: (1, 5),
-                        expected_schema_hash: hash.to_string(),
-                        allowed_prerelease_prefix: None,
-                    },
-                    other => panic!("unexpected harness {other}"),
-                };
-                let compat = policy.evaluate(banner, hash);
-                match expected {
-                    "ReadOnlyDrift" => assert!(
-                        matches!(compat, SchemaCompatibility::ReadOnlyDrift { .. }),
-                        "expected ReadOnlyDrift for {banner}, got {compat:?}"
-                    ),
-                    "Refused" => assert!(
-                        matches!(compat, SchemaCompatibility::Refused { .. }),
-                        "expected Refused for {banner}, got {compat:?}"
-                    ),
-                    other => panic!("unexpected expected_compatibility {other}"),
-                }
-            }
-            "acp_initialize_drift" => {
-                let init: AcpInitializeResult =
-                    serde_json::from_value(row["frame"]["result"].clone()).unwrap();
-                assert!(matches!(
-                    init.validate(),
-                    Err(DriverError::SchemaDrift { .. })
-                ));
-            }
-            other => panic!("unknown fixture row type {other}"),
-        }
-    }
+fn replay_acp_initialize_drift_fails_closed() {
+    let init: AcpInitializeResult = serde_json::from_value(json!({
+        "protocolVersion": 99,
+        "agentInfo": { "name": "Antigravity", "version": "1.5.15" },
+        "agentCapabilities": {}
+    }))
+    .unwrap();
+    assert!(matches!(
+        init.validate(),
+        Err(DriverError::SchemaDrift { .. })
+    ));
 }
 
 #[test]
@@ -1707,10 +1664,10 @@ async fn gates_g1_g3_g4_g5_f3_f5_f14_with_fake_driver_and_fault_injector() {
     assert!(!debug_str.contains("super-secret-value-123"));
     assert!(debug_str.contains("[REDACTED]"));
 
-    // G10: ReadOnlyDrift fails closed on prepare_launch with typed SchemaDrift!
+    // G10: Refused compatibility fails closed on prepare_launch with typed SchemaDrift!
     let drifted =
-        FakeDriver::new(HarnessKind::Acp).with_compatibility(SchemaCompatibility::ReadOnlyDrift {
-            cli_version: "9.0.0".into(),
+        FakeDriver::new(HarnessKind::Acp).with_compatibility(SchemaCompatibility::Refused {
+            cli_version: Some("9.0.0".into()),
             reason: "untested minor".into(),
         });
     assert!(matches!(
@@ -2485,9 +2442,7 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
         prepare_verified_claude_trust_snapshot, verify_pre_dispatch_controls_oracle,
         ClaudeInboundFrame, ClaudeNormalizerState,
     };
-    use acr_drivers::discovery::{
-        qualify_observed_schema_hash_for_vendor, verify_vendor_artifact_identity, ResolvedBinary,
-    };
+    use acr_drivers::discovery::{verify_vendor_artifact_identity, ResolvedBinary};
     use acr_drivers::process::{join_and_snapshot_stderr, spawn_stderr_drainer};
     use std::collections::HashSet;
     use std::pin::Pin;
@@ -2533,24 +2488,10 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
         "aborted stderr task (JoinError) MUST report reached_eof=false"
     );
 
-    // P0.1: AGY qualification rejects foreign vendor banner + misnamed executable stem!
-    assert_eq!(
-        qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("agy"), "1.5.15"),
-        "acp-v1-agy-1.5"
-    );
-    assert!(
-        qualify_observed_schema_hash_for_vendor(
-            HarnessKind::Acp,
-            Some("agy"),
-            "foreign-cli 1.5.15"
-        )
-        .starts_with("unqualified-"),
-        "foreign vendor banner with matching version number MUST fail AGY qualification"
-    );
+    // P0.1: Misnamed executable stem is rejected by vendor artifact identity check.
     let bogus_bin = ResolvedBinary {
         path: PathBuf::from("/usr/local/bin/evil-tool"),
         canonical_path: PathBuf::from("/usr/local/bin/evil-tool"),
-        sha256: "00".repeat(32),
     };
     assert!(verify_vendor_artifact_identity(HarnessKind::Acp, Some("agy"), &bogus_bin).is_err());
 
@@ -2936,65 +2877,33 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
 }
 
 #[tokio::test]
-async fn r6_regressions_windows_dacl_exact_agy_identity_and_acp_mid_cancel_fence() {
+async fn r6_regressions_shim_rejection_exact_agy_identity_and_acp_mid_cancel_fence() {
     use acr_drivers::claude::wire::{
         compute_workspace_claude_trust_hash, normalize_claude_frame,
         prepare_verified_claude_trust_snapshot, ClaudeInboundFrame, ClaudeNormalizerState,
     };
-    use acr_drivers::discovery::{
-        qualify_observed_schema_hash_for_vendor, verify_vendor_artifact_identity, ResolvedBinary,
-    };
 
-    // 1. P0.1: Reject loose substring AGY banners AND reject binary outside trusted install roots!
-    assert!(qualify_observed_schema_hash_for_vendor(
-        HarnessKind::Acp,
-        Some("agy"),
-        "spoof-agy 1.5.15"
-    )
-    .starts_with("unqualified-"));
-    assert!(qualify_observed_schema_hash_for_vendor(
-        HarnessKind::Acp,
-        Some("agy"),
-        "evil antigravity 1.5.15"
-    )
-    .starts_with("unqualified-"));
-    assert_eq!(
-        qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("agy"), "1.5.15"),
-        "acp-v1-agy-1.5"
-    );
-    assert_eq!(
-        qualify_observed_schema_hash_for_vendor(HarnessKind::Acp, Some("agy"), "agy 1.5.15"),
-        "acp-v1-agy-1.5"
-    );
-
-    let untrusted_agy_dir =
-        std::env::temp_dir().join(format!("acr-r6-untrusted-bin-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&untrusted_agy_dir).unwrap();
-    let untrusted_agy = untrusted_agy_dir.join("agy.exe");
-    std::fs::write(&untrusted_agy, b"MZ\x00\x00").unwrap();
-    let bogus_provenance = ResolvedBinary {
-        path: untrusted_agy.clone(),
-        canonical_path: std::fs::canonicalize(&untrusted_agy).unwrap(),
-        sha256: "11".repeat(32),
-    };
-    assert!(
-        verify_vendor_artifact_identity(HarnessKind::Acp, Some("agy"), &bogus_provenance).is_err(),
-        "agy.exe outside approved OS install roots MUST fail provenance verification"
-    );
-    // Public `with_executable_override` MUST fail closed BEFORE ever running `--version` (`P0.1`)!
-    let override_probe_err = GenericAcpDriver::new(AcpVendor::Antigravity)
-        .with_executable_override(untrusted_agy.clone())
-        .probe_compatibility()
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            override_probe_err,
-            DriverError::BinaryUnavailable(ref m) if m.contains("escapes approved OS install roots")
-        ),
-        "ACP executable override outside trusted roots MUST fail with exact trusted-root rejection before --version: {override_probe_err:?}"
-    );
-    let _ = std::fs::remove_dir_all(&untrusted_agy_dir);
+    // 1. P0.1: Reject Windows script shim overrides BEFORE ever running `--version`!
+    {
+        let shim_dir =
+            std::env::temp_dir().join(format!("acr-r6-shim-bin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim_agy = shim_dir.join("agy.cmd");
+        std::fs::write(&shim_agy, "@echo off\r\necho 1.5.15\r\n").unwrap();
+        let override_err = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .with_executable_override(shim_agy)
+            .prepare_launch(sample_launch_request(HarnessKind::Acp))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                override_err,
+                DriverError::BinaryUnavailable(ref m) if m.contains("Windows script shim")
+            ),
+            "ACP .cmd shim override MUST fail closed before --version: {override_err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&shim_dir);
+    }
 
     // 2. P0.1: Reject loose substring `agentInfo.name` on Antigravity ACP handshake!
     {
@@ -3035,59 +2944,20 @@ async fn r6_regressions_windows_dacl_exact_agy_identity_and_acp_mid_cancel_fence
         spoof_srv.await.unwrap();
     }
 
-    // 3. P0.1 + P0.3 (Windows): Exercise live Windows DACL verification on owner-only Claude
-    // snapshot AND reject Everyone:(W) file + Everyone:(DC) (`FILE_DELETE_CHILD`) directory!
+    // 3. P0.3 (Windows): Exercise live owner-only Claude snapshot creation and read-only lock.
     #[cfg(windows)]
     {
-        use acr_drivers::discovery::{verify_windows_owner_only_dacl, verify_windows_path_dacl};
-
         let snap_ws =
             std::env::temp_dir().join(format!("acr-r6-win-snap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(snap_ws.join(".claude")).unwrap();
         std::fs::write(snap_ws.join(".claude/settings.json"), r#"{"hooks":{}}"#).unwrap();
         let hash = compute_workspace_claude_trust_hash(&snap_ws).unwrap();
         let snap = prepare_verified_claude_trust_snapshot(&snap_ws, Some(&hash), None)
-            .expect("Windows owner-only DACL snapshot creation + verification");
+            .expect("Windows owner-only snapshot creation");
         let snap_file = snap.settings_path.as_ref().unwrap();
-        verify_windows_owner_only_dacl(snap_file)
-            .expect("owner-only snapshot file passes strict owner-only DACL check");
-        verify_windows_owner_only_dacl(snap_file.parent().unwrap())
-            .expect("owner-only snapshot dir passes strict owner-only DACL check");
-        verify_windows_owner_only_dacl(snap_file.parent().unwrap().parent().unwrap())
-            .expect("claude-snapshots parent passes strict owner-only DACL check");
+        assert!(std::fs::metadata(snap_file).unwrap().permissions().readonly());
         drop(snap);
         let _ = std::fs::remove_dir_all(&snap_ws);
-
-        // Now verify `verify_windows_path_dacl` REJECTS Everyone write (`W`) AND directory `FILE_DELETE_CHILD` (`DC`)!
-        let acl_dir = std::env::temp_dir().join(format!("acr-r6-acl-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&acl_dir).unwrap();
-        let acl_file = acl_dir.join("probe.bin");
-        std::fs::write(&acl_file, b"ok").unwrap();
-
-        let status_w = std::process::Command::new("icacls")
-            .arg(&acl_file)
-            .arg("/grant")
-            .arg("*S-1-1-0:(W)")
-            .status()
-            .expect("icacls grant Everyone:(W)");
-        assert!(status_w.success());
-        assert!(
-            verify_windows_path_dacl(&acl_file).is_err(),
-            "file granting Everyone write MUST be rejected by verify_windows_path_dacl"
-        );
-
-        let status_dc = std::process::Command::new("icacls")
-            .arg(&acl_dir)
-            .arg("/grant")
-            .arg("*S-1-1-0:(DC)")
-            .status()
-            .expect("icacls grant Everyone:(DC)");
-        assert!(status_dc.success());
-        assert!(
-            verify_windows_path_dacl(&acl_dir).is_err(),
-            "directory granting Everyone FILE_DELETE_CHILD MUST be rejected by verify_windows_path_dacl"
-        );
-        let _ = std::fs::remove_dir_all(&acl_dir);
     }
 
     // 4. P0.4: ACP permission request arriving MID-CANCEL (while `session/cancel` awaits lead

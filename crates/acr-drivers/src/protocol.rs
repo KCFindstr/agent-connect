@@ -31,9 +31,6 @@ pub enum DriverError {
     #[error("harness binary not found")]
     HarnessNotFound,
 
-    #[error("harness binary DACL is unsafe")]
-    UnsafeDacl,
-
     #[error("schema drift or init verification oracle failed: {0}")]
     VerificationFailed(String),
 
@@ -171,7 +168,7 @@ impl DriverError {
                 RejectionCode::ServiceUnavailable,
                 "harness driver operation timed out",
             ),
-            Self::BinaryUnavailable(_) | Self::HarnessNotFound | Self::UnsafeDacl => {
+            Self::BinaryUnavailable(_) | Self::HarnessNotFound => {
                 CoreError::rejected(
                     RejectionCode::ServiceUnavailable,
                     "verified harness binary unavailable",
@@ -306,7 +303,6 @@ impl std::fmt::Debug for DriverLaunchRequest {
 pub(crate) struct LaunchVerificationProof {
     pub(crate) driver_id: String,
     pub(crate) canonical_executable_path: Option<String>,
-    pub(crate) executable_sha256: Option<String>,
     pub(crate) policy_revision: PolicyRevision,
 }
 
@@ -333,7 +329,6 @@ impl VerifiedLaunchPlan {
         driver_id: impl Into<String>,
         executable_path: String,
         canonical_executable_path: Option<String>,
-        executable_sha256: Option<String>,
         verified_cli_version: String,
         verified_schema_hash: String,
         negotiated_capabilities: DriverCapabilities,
@@ -351,7 +346,6 @@ impl VerifiedLaunchPlan {
             proof: LaunchVerificationProof {
                 driver_id: driver_id.into(),
                 canonical_executable_path,
-                executable_sha256,
                 policy_revision,
             },
         }
@@ -383,10 +377,6 @@ impl VerifiedLaunchPlan {
         self.proof.canonical_executable_path.as_deref()
     }
 
-    pub fn executable_sha256(&self) -> Option<&str> {
-        self.proof.executable_sha256.as_deref()
-    }
-
     pub fn verified_cli_version(&self) -> &str {
         &self.verified_cli_version
     }
@@ -407,8 +397,7 @@ impl VerifiedLaunchPlan {
         self.proof.policy_revision
     }
 
-    /// Re-verifies driver ownership, canonical path, and full streaming SHA-256 digest
-    /// right before `spawn_session` executes (`P0.1`, `F5`).
+    /// Re-verifies driver ownership and canonical path right before `spawn_session` executes.
     pub(crate) fn verify_for_driver(&self, expected_driver_id: &str) -> DriverResult<()> {
         if self.proof.driver_id != expected_driver_id {
             return Err(DriverError::VerificationFailed(format!(
@@ -429,16 +418,6 @@ impl VerifiedLaunchPlan {
             if &current_canonical != expected_canonical {
                 return Err(DriverError::VerificationFailed(format!(
                     "executable canonical path changed between prepare_launch and spawn (`{expected_canonical}` -> `{current_canonical}`)"
-                )));
-            }
-        }
-        if let Some(expected_sha) = &self.proof.executable_sha256 {
-            let actual_sha =
-                crate::discovery::compute_file_sha256(std::path::Path::new(&self.executable_path))?;
-            if &actual_sha != expected_sha {
-                return Err(DriverError::VerificationFailed(format!(
-                    "executable SHA-256 changed between prepare_launch and spawn for `{}`",
-                    self.executable_path
                 )));
             }
         }

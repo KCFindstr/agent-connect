@@ -37,10 +37,10 @@ use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::discovery::{
-    discover_binary, qualify_observed_schema_hash, validate_explicit_executable,
-    verify_vendor_artifact_identity, ResolvedBinary, SemVer, VersionPolicy,
+    discover_binary, validate_executable, verify_vendor_artifact_identity, ResolvedBinary, SemVer,
+    VersionPolicy,
 };
-use crate::manifest::{DriverCapabilities, DriverManifest, SchemaCompatibility};
+use crate::manifest::{DriverCapabilities, DriverManifest};
 use crate::ndjson::{compose_literal_prompt, sanitize_outbound_text};
 use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, SupervisedChild};
 use crate::protocol::{
@@ -119,9 +119,6 @@ impl CodexDriver {
             },
             version_policy: VersionPolicy {
                 min_supported: SemVer::new(0, 167, 0),
-                max_tested_minor: (0, 167),
-                expected_schema_hash: CODEX_SCHEMA_HASH.to_string(),
-                allowed_prerelease_prefix: Some("alpha.3".to_string()),
             },
             executable_override: None,
             live_probe: Default::default(),
@@ -135,8 +132,7 @@ impl CodexDriver {
 
     fn resolve_executable(&self) -> DriverResult<ResolvedBinary> {
         let resolved = if let Some(overridden) = &self.executable_override {
-            // P0.1: Enforce identical trusted-root + DACL + native-header checks on explicit overrides!
-            validate_explicit_executable(overridden, true)?
+            validate_executable(overridden)?
         } else {
             discover_binary(HarnessKind::Codex, &[])?
         };
@@ -158,7 +154,6 @@ impl CodexDriver {
             manifest: &self.manifest,
             policy: &self.version_policy,
             cache: &self.live_probe,
-            observe_schema: |banner| qualify_observed_schema_hash(HarnessKind::Codex, banner),
         }
     }
 
@@ -1414,15 +1409,6 @@ impl AgentDriver for CodexDriver {
         &self.manifest
     }
 
-    async fn probe_compatibility(&self) -> DriverResult<SchemaCompatibility> {
-        let resolved = self.resolve_executable()?;
-        self.probe()
-            .compatibility(&resolved, || async {
-                Ok(self.probe_at(&resolved, false, false, None).await?.2)
-            })
-            .await
-    }
-
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
         self.probe()
             .health(self.resolve_executable(), |resolved| async move {
@@ -1514,7 +1500,6 @@ impl AgentDriver for CodexDriver {
             self.manifest.driver_id.clone(),
             resolved.canonical_path.to_string_lossy().into_owned(),
             Some(resolved.canonical_path.to_string_lossy().into_owned()),
-            Some(resolved.sha256),
             cli_version,
             schema_hash,
             self.manifest.capabilities.clone(),
@@ -3304,7 +3289,7 @@ pub(crate) fn load_verified_world_entry(
         .ok_or_else(|| {
             DriverError::VerificationFailed("`acr_world` MCP entry missing `command`".into())
         })?;
-    crate::discovery::validate_verified_native_binary(Path::new(cmd))?;
+    crate::discovery::validate_executable(Path::new(cmd))?;
     Ok(Some(entry))
 }
 
