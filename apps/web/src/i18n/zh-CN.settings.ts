@@ -74,6 +74,10 @@ export const zhCNSettings: { readonly [K in keyof typeof enSettings]: string } =
   "settings.swarm.debounce.description": "这段时间内到达的消息会一并送达。",
   "settings.swarm.seconds": "{value} 秒",
   "settings.swarm.atOnce": "立即",
+  "settings.swarm.scope.on": "代理只在本项目内活动",
+  "settings.swarm.scope.off": "代理可以触达整个公会小屋",
+  "settings.swarm.scope.description":
+    "开启时，代理看到的其他项目代理是匿名的，也只能给本项目发消息。关闭时，代理能看到所有代理的名字，并可跨项目发消息。代理始终不会走上其他项目的地毯。",
 
   // ── 外观与音效 ───────────────────────────────────────────────
   "settings.theme": "公会主题与场景",

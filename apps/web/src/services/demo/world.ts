@@ -64,6 +64,7 @@ export const DEMO_SETTINGS: GuildSettings = {
   defaultCollaborationMode: "guild_swarm",
   remoteApprovalPolicy: "low_and_medium_only",
   allowWorldLookScreenshots: false,
+  scopeAgentsToProjects: true,
   wakeDebounceSeconds: 5,
   activityRetention: 20_000,
   usageRetentionDays: 0,

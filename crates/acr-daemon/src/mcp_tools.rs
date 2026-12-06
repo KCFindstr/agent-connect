@@ -15,7 +15,9 @@ use acr_core::activity::ActivityKind;
 use acr_core::artifact_fs::{
     content_addressed_blob_path, read_contained_workspace_artifact, MAX_PINNED_ARTIFACT_BYTES,
 };
-use acr_core::domain::{AutonomyMode, CollaborationMode, SeatLifecycleState, SeatRole};
+use acr_core::domain::{
+    AutonomyMode, CollaborationMode, SeatInstance, SeatLifecycleState, SeatRole, TownObject,
+};
 use acr_core::error::CoreResult;
 use acr_core::ids::SeatId;
 use acr_core::inbox::InboxKind;
@@ -30,7 +32,15 @@ use tokio::sync::broadcast;
 
 use crate::activity::record_and_broadcast_activity;
 use crate::events::DaemonEvent;
-use crate::world_room::{walk_target, RoomAction, RoomLimits, EMOTES, EMOTIONS};
+use crate::world_room::{
+    walk_target, walkable_objects, RoomAction, RoomDeed, RoomLimits, RoomLog, WalkRefusal, EMOTES,
+    EMOTIONS, ROOM_LOG_PAGE,
+};
+
+/// How another project's agent is named while the Guild scopes agents to projects.
+const OTHER_POD_PEER: &str = "Guild Peer (Other Pod)";
+/// Most shared furniture or other-pod entries one `world_look` lists.
+const LOOK_LIST_CAP: usize = 48;
 
 /// Outcome of invoking an `acr_world` MCP tool (always includes human/model text + structured JSON).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,17 +109,18 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_look",
-            "Return a compact structured spatial summary of this seat's own Project Pod.",
+            "Return a compact structured spatial summary of this seat's own Project Pod, its stations, and the shared furniture it may walk to. scope campus adds the rest of the Guild (anonymized while the Guild scopes agents to projects).",
             json!({
                 "type": "object",
                 "properties": {
-                    "include_screenshot": { "type": "boolean" }
+                    "include_screenshot": { "type": "boolean" },
+                    "scope": { "type": "string", "enum": ["project", "campus"] }
                 }
             }),
         ),
         tool_def(
             "world_list_agents",
-            "List agents in this Project Pod (or anonymized campus availability).",
+            "List agents in this Project Pod, or the whole campus (anonymized for other pods while the Guild scopes agents to projects).",
             json!({
                 "type": "object",
                 "properties": {
@@ -142,7 +153,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_move_to",
-            "Walk in Living mode: desk (your own), a station kind or object id of this project, or the seat id of a teammate in it.",
+            "Walk in Living mode: desk (your own), a station kind, object id or shared decor asset id of this project or the shared floor, or the seat id of a teammate in it. Other projects' carpets are off limits.",
             json!({
                 "type": "object",
                 "properties": {
@@ -152,8 +163,20 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             }),
         ),
         tool_def(
+            "world_recent_events",
+            "Read what agents recently said (world_speak), emoted (world_emote) and walked to (world_move_to), oldest first; your own events are marked self. Pass after_seq from the previous latestSeq to get only newer events. scope campus includes other pods (anonymized while the Guild scopes agents to projects).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": { "type": "string", "enum": ["project", "campus"] },
+                    "after_seq": { "type": "integer" },
+                    "limit": { "type": "integer" }
+                }
+            }),
+        ),
+        tool_def(
             "world_message_agent",
-            "Send a same-project peer message. Use ask for a question, answer to reply, handoff to pass work, and notify when no reply is needed. Messages longer than 4000 characters are truncated.",
+            "Send a peer message. Use ask for a question, answer to reply, handoff to pass work, and notify when no reply is needed. Messages longer than 4000 characters are truncated. Peers of other projects are reachable only when the Guild does not scope agents to projects.",
             json!({
                 "type": "object",
                 "properties": {
@@ -325,6 +348,7 @@ pub struct WorldToolHandler {
     blobs_dir: std::path::PathBuf,
     events_tx: broadcast::Sender<DaemonEvent>,
     room_limits: RoomLimits,
+    room_log: RoomLog,
     dispatch_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     look_screenshot_rate: Mutex<HashMap<SeatId, Instant>>,
 }
@@ -340,6 +364,7 @@ impl WorldToolHandler {
             blobs_dir,
             events_tx,
             room_limits: RoomLimits::default(),
+            room_log: RoomLog::default(),
             dispatch_notify: None,
             look_screenshot_rate: Mutex::new(HashMap::new()),
         }
@@ -435,49 +460,105 @@ impl WorldToolHandler {
                         screenshot_note = "text_only_in_headless_daemon";
                     }
                 }
-                let peers: Vec<Value> = self
+                let campus = args.get("scope").and_then(Value::as_str) == Some("campus");
+                let scoped = settings.scope_agents_to_projects;
+                let seats: Vec<SeatInstance> = self
                     .store
                     .list_seats()
                     .await?
                     .into_iter()
-                    .filter(|s| {
-                        s.project_id == seat.project_id
-                            && s.seat_id != seat.seat_id
-                            && s.lifecycle_state == SeatLifecycleState::Active
-                    })
-                    .map(|s| {
-                        json!({
-                            "seatId": s.seat_id,
-                            "displayName": s.display_name,
-                            "role": s.seat_role,
-                            "stopped": s.user_paused
-                        })
-                    })
+                    .filter(|s| s.lifecycle_state == SeatLifecycleState::Active)
                     .collect();
-                let stations: Vec<Value> = self
-                    .store
-                    .list_objects()
-                    .await?
-                    .into_iter()
+                let objects = self.store.list_objects().await?;
+                let peer_entry = |s: &SeatInstance| {
+                    json!({
+                        "seatId": s.seat_id,
+                        "displayName": s.display_name,
+                        "role": s.seat_role,
+                        "stopped": s.user_paused
+                    })
+                };
+                let peers: Vec<Value> = seats
+                    .iter()
+                    .filter(|s| s.project_id == seat.project_id && s.seat_id != seat.seat_id)
+                    .map(peer_entry)
+                    .collect();
+                let stations: Vec<Value> = objects
+                    .iter()
                     .filter(|o| o.project_id.as_deref() == Some(project.id.as_str()))
-                    .map(|o| json!({ "id": o.id, "kind": o.kind, "gx": o.gx, "gz": o.gz }))
+                    .map(object_entry)
                     .collect();
-                Ok(McpToolOutcome::ok(json!({
+                // Shared furniture this seat may walk to (`world_move_to`): no project, and not on
+                // another project's carpet.
+                let shared: Vec<Value> = walkable_objects(&seat, &objects)
+                    .into_iter()
+                    .filter(|o| o.project_id.is_none())
+                    .take(LOOK_LIST_CAP)
+                    .map(object_entry)
+                    .collect();
+                let mut out = json!({
                     "projectId": project.id,
                     "projectName": project.name,
+                    "scope": if campus { "campus" } else { "project" },
+                    "projectScoped": scoped,
                     "peers": peers,
                     "stations": stations,
+                    "sharedFurniture": shared,
                     "screenshotStatus": screenshot_note
-                })))
+                });
+                if campus {
+                    let others = seats.iter().filter(|s| s.project_id != seat.project_id);
+                    if scoped {
+                        // Availability only: no names, roles or places of other pods (§6.3).
+                        let anon: Vec<Value> = others
+                            .take(LOOK_LIST_CAP)
+                            .map(|s| json!({ "seatId": s.seat_id, "displayName": OTHER_POD_PEER, "sameProject": false }))
+                            .collect();
+                        out["otherPods"] = Value::Array(anon);
+                    } else {
+                        let pods: Vec<Value> = self
+                            .store
+                            .list_projects()
+                            .await?
+                            .into_iter()
+                            .filter(|p| p.id != project.id && p.orphaned_at.is_none())
+                            .take(LOOK_LIST_CAP)
+                            .map(|p| {
+                                json!({
+                                    "projectId": p.id,
+                                    "projectName": p.name,
+                                    "peers": others
+                                        .clone()
+                                        .filter(|s| s.project_id == p.id)
+                                        .map(peer_entry)
+                                        .collect::<Vec<_>>(),
+                                    "stations": objects
+                                        .iter()
+                                        .filter(|o| o.project_id.as_deref() == Some(p.id.as_str()))
+                                        .take(LOOK_LIST_CAP)
+                                        .map(object_entry)
+                                        .collect::<Vec<_>>(),
+                                })
+                            })
+                            .collect();
+                        out["otherProjects"] = Value::Array(pods);
+                    }
+                }
+                Ok(McpToolOutcome::ok(out))
             }
             "world_list_agents" => {
                 let scope = args
                     .get("scope")
                     .and_then(Value::as_str)
                     .unwrap_or("project");
+                let scoped = self
+                    .store
+                    .load_guild_settings()
+                    .await?
+                    .scope_agents_to_projects;
                 let mut seats = self.store.list_seats().await?;
                 seats.retain(|s| s.lifecycle_state == SeatLifecycleState::Active);
-                if scope == "campus" {
+                if scope == "campus" && scoped {
                     // Anonymized availability only for cross-project peers (§6.3).
                     let anon: Vec<Value> = seats
                         .into_iter()
@@ -485,12 +566,37 @@ impl WorldToolHandler {
                             if s.project_id == seat.project_id {
                                 json!({ "seatId": s.seat_id, "displayName": s.display_name, "sameProject": true })
                             } else {
-                                json!({ "seatId": s.seat_id, "displayName": "Guild Peer (Other Pod)", "sameProject": false })
+                                json!({ "seatId": s.seat_id, "displayName": OTHER_POD_PEER, "sameProject": false })
                             }
                         })
                         .collect();
                     Ok(McpToolOutcome::ok(
-                        json!({ "scope": "campus", "agents": anon }),
+                        json!({ "scope": "campus", "projectScoped": true, "agents": anon }),
+                    ))
+                } else if scope == "campus" {
+                    let names: HashMap<String, String> = self
+                        .store
+                        .list_projects()
+                        .await?
+                        .into_iter()
+                        .map(|p| (p.id, p.name))
+                        .collect();
+                    let agents: Vec<Value> = seats
+                        .into_iter()
+                        .map(|s| {
+                            json!({
+                                "seatId": s.seat_id,
+                                "displayName": s.display_name,
+                                "role": s.seat_role,
+                                "modelFamily": s.canonical_model_family,
+                                "projectId": s.project_id,
+                                "projectName": names.get(&s.project_id),
+                                "sameProject": s.project_id == seat.project_id
+                            })
+                        })
+                        .collect();
+                    Ok(McpToolOutcome::ok(
+                        json!({ "scope": "campus", "projectScoped": false, "agents": agents }),
                     ))
                 } else {
                     let peers: Vec<Value> = seats
@@ -506,7 +612,7 @@ impl WorldToolHandler {
                         })
                         .collect();
                     Ok(McpToolOutcome::ok(
-                        json!({ "scope": "project", "agents": peers }),
+                        json!({ "scope": "project", "projectScoped": scoped, "agents": peers }),
                     ))
                 }
             }
@@ -523,6 +629,13 @@ impl WorldToolHandler {
                     .and_then(Value::as_str)
                     .filter(|emotion| EMOTIONS.contains(emotion))
                     .map(ToString::to_string);
+                self.room_log.record(
+                    &seat,
+                    RoomDeed::Speak {
+                        text: text.clone(),
+                        emotion: emotion.clone(),
+                    },
+                );
                 let _ = self.events_tx.send(DaemonEvent::SeatSpeechBubble {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
@@ -543,6 +656,7 @@ impl WorldToolHandler {
                 if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Emote) {
                     return Ok(denied);
                 }
+                self.room_log.record(&seat, RoomDeed::Emote(emote.clone()));
                 let _ = self.events_tx.send(DaemonEvent::SeatEmote {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
@@ -570,17 +684,87 @@ impl WorldToolHandler {
                     target,
                 ) {
                     Ok(target) => target,
-                    Err(valid) => return Ok(McpToolOutcome::denied("unknown_target", &valid)),
+                    Err(WalkRefusal::Unknown(valid)) => {
+                        return Ok(McpToolOutcome::denied("unknown_target", &valid))
+                    }
+                    Err(WalkRefusal::OtherProject) => {
+                        return Ok(McpToolOutcome::denied(
+                            "other_project_area",
+                            "walk_to_your_project_or_shared_furniture_from_world_look",
+                        ))
+                    }
                 };
                 if let Some(denied) = self.over_room_limit(seat_id, RoomAction::Move) {
                     return Ok(denied);
                 }
+                self.room_log.record(&seat, RoomDeed::Move(target.clone()));
                 let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
                     daemon_epoch: self.store.daemon_epoch(),
                     seat_id: seat.seat_id.clone(),
                     target: target.clone(),
                 });
                 Ok(McpToolOutcome::ok(json!({ "movingTo": target })))
+            }
+            "world_recent_events" => {
+                let campus = args.get("scope").and_then(Value::as_str) == Some("campus");
+                let scoped = self
+                    .store
+                    .load_guild_settings()
+                    .await?
+                    .scope_agents_to_projects;
+                let after_seq = args
+                    .get("after_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map_or(ROOM_LOG_PAGE, |limit| {
+                        usize::try_from(limit).unwrap_or(ROOM_LOG_PAGE).clamp(1, ROOM_LOG_PAGE)
+                    });
+                let (events, latest_seq) = self.room_log.read(after_seq, limit, |event| {
+                    campus || event.project_id == seat.project_id
+                });
+                let names: HashMap<String, String> = if campus && !scoped {
+                    self.store
+                        .list_projects()
+                        .await?
+                        .into_iter()
+                        .map(|p| (p.id, p.name))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+                let events: Vec<Value> = events
+                    .into_iter()
+                    .map(|event| {
+                        let same = event.project_id == seat.project_id;
+                        let mut entry = serde_json::to_value(&event).unwrap_or(Value::Null);
+                        if let Value::Object(map) = &mut entry {
+                            map.insert("sameProject".into(), Value::Bool(same));
+                            map.insert("self".into(), Value::Bool(event.seat_id == seat.seat_id));
+                            if same {
+                                map.remove("projectId");
+                            } else if scoped {
+                                // Another pod while agents are scoped to projects: that something
+                                // happened, never who, what was said or where they went.
+                                map.remove("projectId");
+                                map.remove("text");
+                                map.remove("target");
+                                map.insert("displayName".into(), OTHER_POD_PEER.into());
+                            } else if let Some(name) = names.get(&event.project_id) {
+                                map.insert("projectName".into(), name.clone().into());
+                            }
+                        }
+                        entry
+                    })
+                    .collect();
+                Ok(McpToolOutcome::ok(json!({
+                    "scope": if campus { "campus" } else { "project" },
+                    "projectScoped": scoped,
+                    "latestSeq": latest_seq,
+                    "events": events
+                })))
             }
             "world_get_my_stats" | "world_get_leaderboard" => {
                 // Anti-reward-gaming invariant (§6.3, §8.2): strictly denied in Work-Focused!
@@ -666,22 +850,44 @@ impl WorldToolHandler {
                         ))
                     }
                 };
-                if target.project_id != seat.project_id {
+                let cross_project = target.project_id != seat.project_id;
+                if cross_project
+                    && self
+                        .store
+                        .load_guild_settings()
+                        .await?
+                        .scope_agents_to_projects
+                {
                     return Ok(McpToolOutcome::plain(
                         "Messages can only be sent within the same project.",
                     ));
                 }
-                let written = self
-                    .store
-                    .post_inbox_board_message(
-                        &principal,
-                        &project.id,
-                        &seat.display_name,
-                        text,
-                        std::slice::from_ref(&target.seat_id),
-                        mode,
-                    )
-                    .await;
+                let written = if cross_project {
+                    // The Guild lets agents reach other projects: the message lands on the target
+                    // project's Whiteboard and wakes the target under that project's own gates.
+                    self.store
+                        .post_cross_project_message(
+                            &seat.seat_id,
+                            connection_id,
+                            &project.id,
+                            &seat.display_name,
+                            text,
+                            &target.seat_id,
+                            mode,
+                        )
+                        .await
+                } else {
+                    self.store
+                        .post_inbox_board_message(
+                            &principal,
+                            &project.id,
+                            &seat.display_name,
+                            text,
+                            std::slice::from_ref(&target.seat_id),
+                            mode,
+                        )
+                        .await
+                };
                 let post = match written {
                     Ok(Some((post, _))) => post,
                     Ok(None) => return Ok(McpToolOutcome::plain("inbox full, try again later")),
@@ -702,16 +908,23 @@ impl WorldToolHandler {
                             "Messages can only be sent within the same project.",
                         ));
                     }
+                    Err(acr_core::error::CoreError::NotFound(_)) if cross_project => {
+                        return Ok(McpToolOutcome::denied(
+                            "target_not_found",
+                            "check_world_list_agents",
+                        ))
+                    }
                     Err(error) => return Err(error),
                 };
                 self.notify_inbox();
                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
-                    project_id: project.id.clone(),
+                    project_id: post.project_id.clone(),
                 });
                 Ok(McpToolOutcome::ok(json!({
                     "delivered": false,
                     "deliveryPostId": post.post_id,
                     "toSeatId": target.seat_id,
+                    "crossProject": cross_project,
                     "mode": mode,
                     "wakeStatus": "pending",
                     "truncated": truncated,
@@ -1108,6 +1321,21 @@ fn room_text(raw: Option<&str>, max: usize) -> String {
         .chars()
         .take(max)
         .collect()
+}
+
+/// A piece of furniture as `world_look` shows it; `id` (or `assetId` for decor) is a walk target.
+fn object_entry(object: &TownObject) -> Value {
+    let mut entry = json!({
+        "id": object.id,
+        "kind": object.kind,
+        "assetId": object.asset_id,
+        "gx": object.gx,
+        "gz": object.gz
+    });
+    if let Some(label) = object.metadata.get("label").and_then(Value::as_str) {
+        entry["label"] = room_text(Some(label), 80).into();
+    }
+    entry
 }
 
 fn check_rate_limit(

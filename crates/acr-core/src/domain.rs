@@ -298,6 +298,15 @@ pub struct ProjectRugBounds {
     pub h: u32,
 }
 
+impl ProjectRugBounds {
+    /// Whether the grid cell `(gx, gz)` lies on this carpet.
+    pub fn contains(&self, gx: i32, gz: i32) -> bool {
+        let (gx, gz) = (i64::from(gx), i64::from(gz));
+        let (left, top) = (i64::from(self.gx), i64::from(self.gz));
+        gx >= left && gz >= top && gx < left + i64::from(self.w) && gz < top + i64::from(self.h)
+    }
+}
+
 /// First-class Project Carpet workspace projection for the Project Showcase & Management panel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

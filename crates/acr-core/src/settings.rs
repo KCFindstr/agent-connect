@@ -29,6 +29,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// User-configurable Guild settings persisted in SQLite `daemon_meta` (`guild_settings`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +55,11 @@ pub struct GuildSettings {
     pub remote_approval_policy: RemoteApprovalPolicy,
     #[serde(default)]
     pub allow_world_look_screenshots: bool,
+    /// When true, `acr_world` tools only show and reach agents of the caller's own project: a
+    /// `campus` scope anonymizes other projects and peer messages stay inside the project.
+    /// When false, `campus` scope names every agent and peer messages may cross projects.
+    #[serde(default = "default_true")]
+    pub scope_agents_to_projects: bool,
     #[serde(default = "default_wake_debounce_seconds")]
     pub wake_debounce_seconds: u32,
     #[serde(default = "default_activity_retention")]
@@ -71,6 +80,7 @@ impl Default for GuildSettings {
             default_collaboration_mode: CollaborationMode::GuildSwarm,
             remote_approval_policy: RemoteApprovalPolicy::LowAndMediumOnly,
             allow_world_look_screenshots: false,
+            scope_agents_to_projects: true,
             wake_debounce_seconds: 5,
             activity_retention: DEFAULT_ACTIVITY_RETENTION,
             usage_retention_days: 0,

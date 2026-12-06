@@ -967,8 +967,9 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
         "world_speak" => &["text", "emotion"],
         "world_emote" => &["emote"],
         "world_move_to" => &["target"],
-        "world_look" => &["include_screenshot"],
+        "world_look" => &["include_screenshot", "scope"],
         "world_list_agents" => &["scope"],
+        "world_recent_events" => &["scope", "after_seq", "limit"],
         "board_read" => &["cursor"],
         "board_post" => &["message", "mention_seat_ids", "root_id"],
         "board_claim_task" => &["task_id", "expected_version"],
@@ -986,7 +987,7 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
                 "toolAction" | "toolSummary" => value.is_string(),
                 _ if !known.contains(&key) => false,
                 "include_screenshot" | "multiSelect" | "allowFreeform" => value.is_boolean(),
-                "cursor" | "expected_version" => value.as_i64().is_some(),
+                "cursor" | "expected_version" | "after_seq" | "limit" => value.as_i64().is_some(),
                 "mention_seat_ids" | "options" => value
                     .as_array()
                     .is_some_and(|items| items.iter().all(Value::is_string)),

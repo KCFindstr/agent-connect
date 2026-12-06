@@ -58,7 +58,7 @@ mod tests {
     #[test]
     fn frozen_mcp_tool_manifest_obeys_flat_lcd_schema_and_stable_hash() {
         let tools = frozen_world_tool_manifest();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         for t in &tools {
             let name = t.get("name").and_then(serde_json::Value::as_str).unwrap();
             assert!(
@@ -70,9 +70,9 @@ mod tests {
             assert!(!schema_str.contains("anyOf"), "disallowed anyOf in {name}");
             assert!(!schema_str.contains("oneOf"), "disallowed oneOf in {name}");
         }
-        // Golden pinned SHA-256 hash of the frozen 15-tool `acr_world` MCP manifest (P1-16).
+        // Golden pinned SHA-256 hash of the frozen 16-tool `acr_world` MCP manifest (P1-16).
         const GOLDEN_FROZEN_MCP_SCHEMA_HASH: &str =
-            "9c46f57aa67ee9e4f710a7b2b3edb6c4e174c1c4ce20860aae1ac228de7fa821";
+            "f3fc8653389dde8d9cb9bae11c30ce0efb5dfa497e2d88555b894f21e8e559fe";
         let h1 = frozen_tool_schema_hash();
         assert_eq!(h1, GOLDEN_FROZEN_MCP_SCHEMA_HASH);
         assert_eq!(h1.len(), 64);

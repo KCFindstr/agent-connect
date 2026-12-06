@@ -25,7 +25,7 @@ use crate::whiteboard::{
 };
 
 /// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3, P0-02).
-pub const SCHEMA_VERSION: u32 = 31;
+pub const SCHEMA_VERSION: u32 = 32;
 
 /// Embedded initial SQLite WAL migration DDL (v1).
 pub const MIGRATION_0001_INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
@@ -214,6 +214,11 @@ pub const MIGRATIONS: &[SchemaMigration] = &[
         version: 31,
         name: "0031_project_no_worktrees",
         sql: include_str!("../migrations/0031_project_no_worktrees.sql"),
+    },
+    SchemaMigration {
+        version: 32,
+        name: "0032_cross_project_chains",
+        sql: include_str!("../migrations/0032_cross_project_chains.sql"),
     },
 ];
 

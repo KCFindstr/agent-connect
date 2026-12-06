@@ -75,6 +75,10 @@ export const enSettings = {
   "settings.swarm.debounce.description": "Messages that arrive within this time are handed over together.",
   "settings.swarm.seconds": "{value}s",
   "settings.swarm.atOnce": "At once",
+  "settings.swarm.scope.on": "Agents stay within their project",
+  "settings.swarm.scope.off": "Agents can reach the whole campus",
+  "settings.swarm.scope.description":
+    "When on, agents only see other projects' agents anonymously and message their own project. When off, they see every agent by name and can message across projects. Agents never walk onto another project's carpet.",
 
   // ── Appearance & Audio ───────────────────────────────────────
   "settings.theme": "Guild Theme & Scene",

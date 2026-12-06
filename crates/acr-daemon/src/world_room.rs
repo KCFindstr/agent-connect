@@ -1,11 +1,14 @@
-//! What an agent may do in its room: how often, and where it can walk.
+//! What an agent may do in its room: how often, where it can walk, and what it recently did.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use acr_core::domain::{SeatInstance, SeatLifecycleState, StationKind, TownObject};
-use acr_core::ids::SeatId;
+use acr_core::ids::{ProjectId, SeatId};
+use acr_core::sqlite::world::extract_rug_bounds;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 /// The emotes a character can play, in the order of `RIG_EMOTES` in the web app.
 pub const EMOTES: [&str; 8] = [
@@ -80,21 +83,66 @@ fn kind_name(kind: StationKind) -> Option<&'static str> {
 
 const MAX_LISTED: usize = 16;
 
-/// Where `target` leads: `desk`, `object:<id>` or `seat:<id>`. `Err` is a short list of targets.
+/// Why `world_move_to` will not walk somewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WalkRefusal {
+    /// Nothing by that name; holds a short list of valid targets.
+    Unknown(String),
+    /// It is another project's: its object, its seat, or something standing on its carpet.
+    OtherProject,
+}
+
+/// Objects a seat may walk up to: its own project's, and shared ones (no project) that do not
+/// stand on another project's carpet. Carpets themselves are floor, never a destination.
+pub(crate) fn walkable_objects<'a>(
+    seat: &SeatInstance,
+    objects: &'a [TownObject],
+) -> Vec<&'a TownObject> {
+    let foreign_rugs: Vec<_> = objects
+        .iter()
+        .filter(|object| {
+            object.kind == StationKind::RugPod
+                && object
+                    .project_id
+                    .as_deref()
+                    .is_some_and(|project| project != seat.project_id)
+        })
+        .map(extract_rug_bounds)
+        .collect();
+    let mut own: Vec<&TownObject> = Vec::new();
+    let mut shared: Vec<&TownObject> = Vec::new();
+    for object in objects {
+        if object.kind == StationKind::RugPod {
+            continue;
+        }
+        match object.project_id.as_deref() {
+            Some(project) if project == seat.project_id => own.push(object),
+            None if !foreign_rugs
+                .iter()
+                .any(|rug| rug.contains(object.gx, object.gz)) =>
+            {
+                shared.push(object)
+            }
+            _ => {}
+        }
+    }
+    // The seat's own project comes first, so a station kind finds its own whiteboard.
+    own.extend(shared);
+    own
+}
+
+/// Where `target` leads: `desk`, `object:<id>` or `seat:<id>`.
 pub(crate) fn walk_target(
     seat: &SeatInstance,
     seats: &[SeatInstance],
     objects: &[TownObject],
     target: &str,
-) -> Result<String, String> {
+) -> Result<String, WalkRefusal> {
     let target = target.trim();
     if target == "desk" {
         return Ok("desk".into());
     }
-    let objects: Vec<&TownObject> = objects
-        .iter()
-        .filter(|object| object.project_id.as_deref() == Some(seat.project_id.as_str()))
-        .collect();
+    let reachable = walkable_objects(seat, objects);
     let peers: Vec<&SeatInstance> = seats
         .iter()
         .filter(|peer| {
@@ -107,29 +155,191 @@ pub(crate) fn walk_target(
         .strip_prefix("object:")
         .or_else(|| target.strip_prefix("seat:"))
         .unwrap_or(target);
-    if let Some(object) = objects.iter().find(|object| object.id == plain) {
+    if let Some(object) = reachable.iter().find(|object| object.id == plain) {
         return Ok(format!("object:{}", object.id));
     }
-    if let Some(object) = objects
+    if objects
+        .iter()
+        .any(|object| object.id == plain && object.kind != StationKind::RugPod)
+    {
+        return Err(WalkRefusal::OtherProject);
+    }
+    if let Some(object) = reachable
         .iter()
         .find(|object| kind_name(object.kind) == Some(plain))
+    {
+        return Ok(format!("object:{}", object.id));
+    }
+    // Shared decor has no station kind; its asset id (`prop_cafe`) names it.
+    if let Some(object) = reachable
+        .iter()
+        .find(|object| object.kind == StationKind::Decor && object.asset_id == plain)
     {
         return Ok(format!("object:{}", object.id));
     }
     if let Some(peer) = peers.iter().find(|peer| peer.seat_id == plain) {
         return Ok(format!("seat:{}", peer.seat_id));
     }
+    if plain != seat.seat_id
+        && seats.iter().any(|other| {
+            other.seat_id == plain
+                && other.project_id != seat.project_id
+                && other.lifecycle_state == SeatLifecycleState::Active
+        })
+    {
+        return Err(WalkRefusal::OtherProject);
+    }
     let mut valid = vec!["desk".to_owned()];
-    for object in &objects {
-        if let Some(kind) = kind_name(object.kind) {
-            if !valid.iter().any(|entry| entry == kind) {
-                valid.push(kind.into());
-            }
+    let mut add = |name: &str| {
+        if !valid.iter().any(|entry| entry == name) {
+            valid.push(name.to_owned());
+        }
+    };
+    // Own stations, then teammates, then shared furniture: the closest things first.
+    for object in reachable.iter().filter(|object| object.project_id.is_some()) {
+        if let Some(name) = kind_name(object.kind) {
+            add(name);
         }
     }
-    valid.extend(peers.iter().map(|peer| peer.seat_id.clone()));
+    for peer in &peers {
+        add(&peer.seat_id);
+    }
+    for object in reachable.iter().filter(|object| object.project_id.is_none()) {
+        let name = kind_name(object.kind)
+            .or_else(|| (object.kind == StationKind::Decor).then_some(object.asset_id.as_str()));
+        if let Some(name) = name {
+            add(name);
+        }
+    }
     valid.truncate(MAX_LISTED);
-    Err(valid.join(", "))
+    Err(WalkRefusal::Unknown(valid.join(", ")))
+}
+
+/// The reader of the room log sees this many events at most per call.
+pub(crate) const ROOM_LOG_PAGE: usize = 30;
+const ROOM_LOG_CAPACITY: usize = 256;
+const ROOM_LOG_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+
+/// What a seat did in the room. Only one of the detail fields is set, per `kind`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RoomEvent {
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub kind: RoomEventKind,
+    pub seat_id: SeatId,
+    pub display_name: String,
+    pub project_id: ProjectId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emotion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip)]
+    recorded: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RoomEventKind {
+    Speak,
+    Emote,
+    Move,
+}
+
+/// What happened, before the log numbers it.
+pub(crate) enum RoomDeed {
+    Speak {
+        text: String,
+        emotion: Option<String>,
+    },
+    Emote(String),
+    Move(String),
+}
+
+#[derive(Default)]
+struct RoomLogInner {
+    last_seq: u64,
+    events: VecDeque<RoomEvent>,
+}
+
+/// The last few minutes of speech, emotes and walks, kept in memory for `world_recent_events`.
+/// A restart forgets them, like the bubbles on screen.
+#[derive(Default)]
+pub(crate) struct RoomLog(Mutex<RoomLogInner>);
+
+impl RoomLog {
+    pub(crate) fn record(&self, seat: &SeatInstance, deed: RoomDeed) {
+        let Ok(mut log) = self.0.lock() else {
+            return;
+        };
+        log.last_seq += 1;
+        let mut event = RoomEvent {
+            seq: log.last_seq,
+            at: Utc::now(),
+            kind: RoomEventKind::Speak,
+            seat_id: seat.seat_id.clone(),
+            display_name: seat.display_name.clone(),
+            project_id: seat.project_id.clone(),
+            text: None,
+            emotion: None,
+            emote: None,
+            target: None,
+            recorded: Some(Instant::now()),
+        };
+        match deed {
+            RoomDeed::Speak { text, emotion } => {
+                event.text = Some(text);
+                event.emotion = emotion;
+            }
+            RoomDeed::Emote(emote) => {
+                event.kind = RoomEventKind::Emote;
+                event.emote = Some(emote);
+            }
+            RoomDeed::Move(target) => {
+                event.kind = RoomEventKind::Move;
+                event.target = Some(target);
+            }
+        }
+        log.events.push_back(event);
+        while log.events.len() > ROOM_LOG_CAPACITY {
+            log.events.pop_front();
+        }
+    }
+
+    /// Events newer than `after_seq` that `keep` accepts, oldest first, at most `limit` of the most
+    /// recent ones; with the newest sequence number in the log.
+    pub(crate) fn read(
+        &self,
+        after_seq: u64,
+        limit: usize,
+        keep: impl Fn(&RoomEvent) -> bool,
+    ) -> (Vec<RoomEvent>, u64) {
+        let Ok(mut log) = self.0.lock() else {
+            return (Vec::new(), 0);
+        };
+        while log
+            .events
+            .front()
+            .and_then(|event| event.recorded)
+            .is_some_and(|at| at.elapsed() > ROOM_LOG_MAX_AGE)
+        {
+            log.events.pop_front();
+        }
+        let mut picked: Vec<RoomEvent> = log
+            .events
+            .iter()
+            .rev()
+            .filter(|event| event.seq > after_seq && keep(event))
+            .take(limit)
+            .cloned()
+            .collect();
+        picked.reverse();
+        (picked, log.last_seq)
+    }
 }
 
 #[cfg(test)]
@@ -162,5 +372,105 @@ mod tests {
             assert!(limits.take("a", RoomAction::Speak, much_later).is_ok());
         }
         assert!(limits.take("a", RoomAction::Speak, much_later).is_err());
+    }
+
+    /// The starter campus plus another project: its carpet at (20, 20), a bay on it, a shared sofa
+    /// standing on that carpet, a shared sofa on open floor, and one of its seats.
+    fn campus() -> (SeatInstance, Vec<SeatInstance>, Vec<TownObject>) {
+        let seed = acr_core::settings::StarterCampusSeed::build();
+        let me = seed
+            .seats
+            .iter()
+            .find(|seat| seat.seat_id == "seat-claude-lead")
+            .unwrap()
+            .clone();
+        let mut seats = seed.seats.clone();
+        let mut stranger = me.clone();
+        stranger.seat_id = "seat-other".into();
+        stranger.project_id = "proj-other".into();
+        seats.push(stranger);
+        let mut objects = seed.objects.clone();
+        let mut place = |id: &str, kind: StationKind, asset: &str, gx: i32, gz: i32, project: Option<&str>| {
+            let mut metadata = serde_json::Map::new();
+            if kind == StationKind::RugPod {
+                metadata.insert("w".into(), 4.into());
+                metadata.insert("h".into(), 4.into());
+            }
+            objects.push(TownObject {
+                id: id.into(),
+                kind,
+                asset_id: asset.into(),
+                gx,
+                gz,
+                rot: 0,
+                project_id: project.map(Into::into),
+                metadata,
+            });
+        };
+        place("obj-rug-other", StationKind::RugPod, "rug_pod", 20, 20, Some("proj-other"));
+        place("obj-bay-other", StationKind::BrowserBay, "browser_bay", 21, 21, Some("proj-other"));
+        place("obj-sofa-on-other-rug", StationKind::Decor, "prop_sofa", 23, 23, None);
+        place("obj-sofa-shared", StationKind::Decor, "prop_sofa", 12, 12, None);
+        (me, seats, objects)
+    }
+
+    #[test]
+    fn shared_furniture_is_reachable_and_other_carpets_are_not() {
+        let (me, seats, objects) = campus();
+        let go = |target: &str| walk_target(&me, &seats, &objects, target);
+        let ok = |led: &str| Ok(led.to_owned());
+        assert_eq!(go("desk"), ok("desk"));
+        // Shared, by id, object form, asset id or station kind.
+        assert_eq!(go("obj-cafe-1"), ok("object:obj-cafe-1"));
+        assert_eq!(go("object:obj-cafe-1"), ok("object:obj-cafe-1"));
+        assert_eq!(go("prop_cafe"), ok("object:obj-cafe-1"));
+        assert_eq!(go("research_nook"), ok("object:obj-research-nook-1"));
+        // Shared but standing on the seat's own carpet.
+        assert_eq!(go("quest_bell"), ok("object:obj-quest-bell-1"));
+        // A kind finds the seat's own station first, never another project's.
+        assert_eq!(go("browser_bay"), ok("object:obj-browser-bay-1"));
+        assert_eq!(go("prop_sofa"), ok("object:obj-sofa-shared"));
+        assert_eq!(go("seat:seat-gpt-lead"), ok("seat:seat-gpt-lead"));
+        // Another project's object, seat, or anything on its carpet.
+        for target in ["obj-bay-other", "object:obj-sofa-on-other-rug", "seat-other", "seat:seat-other"] {
+            assert_eq!(go(target), Err(WalkRefusal::OtherProject), "{target}");
+        }
+        // Carpets are floor, not a destination; nor is the seat itself.
+        for target in ["obj-rug-other", "obj-rug-starter-guild", "seat-claude-lead", "the moon"] {
+            assert!(matches!(go(target), Err(WalkRefusal::Unknown(_))), "{target}");
+        }
+        let Err(WalkRefusal::Unknown(valid)) = go("nowhere") else {
+            panic!("a list of valid targets");
+        };
+        assert!(valid.starts_with("desk, coding_desk"), "{valid}");
+        let at = |name: &str| valid.find(name).unwrap_or_else(|| panic!("{name} in {valid}"));
+        assert!(at("seat-gpt-lead") < at("research_nook"), "teammates before shared furniture");
+        assert!(at("prop_cafe") > 0);
+        assert!(!valid.contains("other"), "{valid}");
+    }
+
+    #[test]
+    fn the_room_log_keeps_the_newest_events_in_order() {
+        let (me, ..) = campus();
+        let log = RoomLog::default();
+        for index in 0..(ROOM_LOG_CAPACITY + 10) {
+            log.record(&me, RoomDeed::Emote(format!("e{index}")));
+        }
+        log.record(
+            &me,
+            RoomDeed::Speak {
+                text: "hi".into(),
+                emotion: None,
+            },
+        );
+        let (events, latest) = log.read(0, 3, |_| true);
+        assert_eq!(latest, (ROOM_LOG_CAPACITY + 11) as u64);
+        let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, [latest - 2, latest - 1, latest]);
+        assert_eq!(events[2].kind, RoomEventKind::Speak);
+        assert!(log.read(latest, 3, |_| true).0.is_empty());
+        let (all, _) = log.read(0, usize::MAX, |_| true);
+        assert_eq!(all.len(), ROOM_LOG_CAPACITY, "the oldest are forgotten");
+        assert!(log.read(0, 5, |event| event.kind == RoomEventKind::Move).0.is_empty());
     }
 }

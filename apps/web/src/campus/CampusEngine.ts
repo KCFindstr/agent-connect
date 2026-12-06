@@ -843,7 +843,13 @@ export class CampusEngine {
         return;
       case "move": {
         const target = this.index ? resolveErrandTarget(action.target, action.seatId, this.index.seats, this.index.objects) : null;
-        if (target) characters.requestErrand(action.seatId, target);
+        if (target?.kind === "objects") {
+          // Shared furniture may sit at the edge of another project's carpet: stand beside it, never on that carpet.
+          const avoidCells = this.foreignCarpetCells(action.seatId);
+          characters.requestErrand(action.seatId, avoidCells.size > 0 ? { ...target, avoidCells } : target);
+        } else if (target) {
+          characters.requestErrand(action.seatId, target);
+        }
         return;
       }
       case "talk": {
@@ -2865,6 +2871,19 @@ export class CampusEngine {
       for (const cell of cellsOfBounds(rugBounds(object, furniture))) occupancy.set(cellKey(cell.gx, cell.gz), object.id);
     }
     return occupancy;
+  }
+
+  /** Cells of the carpets of projects other than this seat's (an agent's errand never ends there). */
+  private foreignCarpetCells(seatId: SeatId): Set<string> {
+    const cells = new Set<string>();
+    const furniture = this.pack?.furniture;
+    const projectId = this.index.seatsById.get(seatId)?.projectId;
+    if (!furniture || !projectId) return cells;
+    for (const object of this.index.objects) {
+      if (object.kind !== "rug_pod" || object.projectId === null || object.projectId === projectId) continue;
+      for (const cell of cellsOfBounds(rugBounds(object, furniture))) cells.add(cellKey(cell.gx, cell.gz));
+    }
+    return cells;
   }
 
   private resetTileBrushState(hideGhost: boolean): void {

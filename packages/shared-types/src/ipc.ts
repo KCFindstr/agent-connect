@@ -315,6 +315,12 @@ export interface GuildSettings {
   defaultCollaborationMode: CollaborationMode;
   remoteApprovalPolicy: RemoteApprovalPolicy;
   allowWorldLookScreenshots: boolean;
+  /**
+   * When true (default) `acr_world` tools keep agents inside their project: `campus` scope is
+   * anonymized and peer messages stay in the project. When false, agents see and message the
+   * whole campus by name.
+   */
+  scopeAgentsToProjects: boolean;
   wakeDebounceSeconds: number;
   activityRetention: number;
   usageRetentionDays: number;

@@ -1095,7 +1095,9 @@ mod vfs_guard_tests {
         store.seed_starter_campus_if_empty().await.unwrap();
         let mut tx = store.pool().begin().await.unwrap();
         sqlx::raw_sql(
-            "ALTER TABLE projects DROP COLUMN no_worktrees;
+            "DROP INDEX idx_causal_roots_origin;
+             ALTER TABLE causal_roots DROP COLUMN origin_root_id;
+             ALTER TABLE projects DROP COLUMN no_worktrees;
              ALTER TABLE projects DROP COLUMN default_approval_mode;
              DROP TRIGGER trg_project_active_agent_cap_insert;
              DROP TRIGGER trg_project_active_agent_cap_update;
@@ -1210,7 +1212,9 @@ mod vfs_guard_tests {
             .await
             .unwrap();
         sqlx::raw_sql(
-            "ALTER TABLE projects DROP COLUMN no_worktrees;
+            "DROP INDEX idx_causal_roots_origin;
+             ALTER TABLE causal_roots DROP COLUMN origin_root_id;
+             ALTER TABLE projects DROP COLUMN no_worktrees;
              ALTER TABLE projects DROP COLUMN default_approval_mode;
              DROP TRIGGER trg_project_active_agent_cap_insert;
              DROP TRIGGER trg_project_active_agent_cap_update;

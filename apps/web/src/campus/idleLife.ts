@@ -156,8 +156,11 @@ interface SeatStrollState {
   errand?: boolean;
 }
 
-/** Where an errand goes: beside one of these objects, or back to the seat's own place. */
-export type ErrandTarget = { kind: "objects"; objectIds: readonly ObjectId[] } | { kind: "home" };
+/**
+ * Where an errand goes: beside one of these objects, or back to the seat's own place. `avoidCells`
+ * are standing spots the errand must not end on (another project's carpet).
+ */
+export type ErrandTarget = { kind: "objects"; objectIds: readonly ObjectId[]; avoidCells?: ReadonlySet<string> } | { kind: "home" };
 
 function hashSeatStep(seatId: string, step: number): number {
   let h = 2166136261 ^ Math.imul(step + 1, 2654435761);
@@ -908,7 +911,16 @@ export class IdleLifePlanner {
           state.errand = state.phase === "returning";
         } else {
           const wanted = new Set<ObjectId>(errand.target.objectIds);
-          const picked = this.pickReachableSpot(seat.seatId, state.step, null, currentTile, world, seatBlocked, (spot) => wanted.has(spot.objectId));
+          const avoid = errand.target.avoidCells;
+          const picked = this.pickReachableSpot(
+            seat.seatId,
+            state.step,
+            null,
+            currentTile,
+            world,
+            seatBlocked,
+            (spot) => wanted.has(spot.objectId) && !avoid?.has(cellKey(spot.tile.gx, spot.tile.gz)),
+          );
           if (picked) {
             reservedSpotBySeat.set(seat.seatId, cellKey(picked.spot.tile.gx, picked.spot.tile.gz));
             state.phase = "visiting";

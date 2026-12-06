@@ -1657,3 +1657,320 @@ async fn claude_changes_isolate_each_turn_until_the_combined_hash_is_accepted() 
     );
     daemon.graceful_shutdown().await.unwrap();
 }
+
+// ── Room log, project scope and the shared floor ────────────────────────────
+
+const OTHER_PROJECT: &str = "proj-other-pod";
+const OTHER_SEAT: &str = "seat-other-pod";
+
+impl Fixture {
+    async fn tool_as(
+        &self,
+        seat: &str,
+        connection: &str,
+        name: &str,
+        args: serde_json::Value,
+    ) -> McpToolOutcome {
+        self.daemon
+            .tools()
+            .handle_call(
+                &seat.to_owned(),
+                connection,
+                name,
+                args.as_object().expect("an object"),
+            )
+            .await
+            .expect("a refusal is a result and never an error")
+    }
+
+    async fn scope_agents(&self, scoped: bool) {
+        let mut settings = self.daemon.get_settings().await.unwrap();
+        settings.scope_agents_to_projects = scoped;
+        self.daemon.update_settings(&settings).await.unwrap();
+    }
+
+    /// A second project: its carpet at (20, 20) with a bay on it, a shared sofa standing on that
+    /// carpet, and one active seat copied from GPT's.
+    async fn other_pod(&self) {
+        let pool = self.daemon.db_pool();
+        sqlx::query(
+            "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
+             VALUES (?, 'Other Pod', '#38BDF8', '◆', 'guild_swarm', 1, 1, '2026-11-24T00:00:00Z', 1)",
+        )
+        .bind(OTHER_PROJECT)
+        .execute(pool)
+        .await
+        .unwrap();
+        for (id, kind, asset, gx, gz, project, metadata) in [
+            ("obj-rug-other", "rug_pod", "rug_pod", 20, 20, Some(OTHER_PROJECT), r#"{"w":4,"h":4}"#),
+            ("obj-bay-other", "browser_bay", "browser_bay", 21, 21, Some(OTHER_PROJECT), "{}"),
+            ("obj-sofa-on-other-rug", "decor", "prop_sofa", 23, 23, None, "{}"),
+        ] {
+            sqlx::query(
+                "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
+                 VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(asset)
+            .bind(gx)
+            .bind(gz)
+            .bind(project)
+            .bind(metadata)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('seat_instances')")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        let values: Vec<String> = columns
+            .iter()
+            .map(|column| match column.as_str() {
+                "seat_id" => format!("'{OTHER_SEAT}'"),
+                "project_id" => format!("'{OTHER_PROJECT}'"),
+                "display_name" => "'Other Pod Dev'".to_owned(),
+                "seat_object_id" => "NULL".to_owned(),
+                other => other.to_owned(),
+            })
+            .collect();
+        sqlx::query(&format!(
+            "INSERT INTO seat_instances ({}) SELECT {} FROM seat_instances WHERE seat_id = ?",
+            columns.join(", "),
+            values.join(", ")
+        ))
+        .bind(GPT)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+fn events_of(outcome: &McpToolOutcome) -> Vec<serde_json::Value> {
+    assert!(!outcome.denied, "{}", outcome.text_content);
+    outcome.structured_content["events"]
+        .as_array()
+        .expect("events")
+        .clone()
+}
+
+fn agent<'a>(outcome: &'a McpToolOutcome, seat: &str) -> &'a serde_json::Value {
+    outcome.structured_content["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["seatId"] == seat)
+        .unwrap_or_else(|| panic!("{seat} listed"))
+}
+
+#[tokio::test]
+async fn other_agents_read_what_was_said_emoted_and_walked() {
+    let fixture = boot().await;
+    let said = json!({ "text": "Coffee?", "emotion": "happy" });
+    assert!(!fixture.tool("world_speak", said).await.denied);
+    assert!(!fixture.tool("world_emote", json!({ "emote": "wave" })).await.denied);
+    let walked = fixture
+        .tool("world_move_to", json!({ "target": "research_nook" }))
+        .await;
+    assert!(!walked.denied, "{}", walked.text_content);
+    // A refusal is not an event.
+    assert!(fixture.tool("world_emote", json!({ "emote": "moonwalk" })).await.denied);
+
+    let read = fixture
+        .tool_as(GPT, "conn-gpt", "world_recent_events", json!({}))
+        .await;
+    let events = events_of(&read);
+    let kinds: Vec<_> = events.iter().map(|event| event["kind"].clone()).collect();
+    assert_eq!(kinds, [json!("speak"), json!("emote"), json!("move")]);
+    assert_eq!(events[0]["seatId"], CLAUDE);
+    assert_eq!(events[0]["text"], "Coffee?");
+    assert_eq!(events[0]["emotion"], "happy");
+    assert_eq!(events[0]["sameProject"], true);
+    assert_eq!(events[0]["self"], false);
+    assert!(events[0].get("projectId").is_none());
+    assert_eq!(events[1]["emote"], "wave");
+    assert_eq!(events[2]["target"], "object:obj-research-nook-1");
+    assert_eq!(read.structured_content["projectScoped"], true);
+
+    let latest = read.structured_content["latestSeq"].as_u64().unwrap();
+    let newer = fixture
+        .tool_as(GPT, "conn-gpt", "world_recent_events", json!({ "after_seq": latest }))
+        .await;
+    assert!(events_of(&newer).is_empty());
+    let last = fixture
+        .tool_as(GPT, "conn-gpt", "world_recent_events", json!({ "limit": 1 }))
+        .await;
+    assert_eq!(events_of(&last)[0]["kind"], "move");
+    // The speaker reads its own events back, marked as its own.
+    let own = events_of(&fixture.tool("world_recent_events", json!({})).await);
+    assert_eq!(own.len(), 3);
+    assert!(own.iter().all(|event| event["self"] == true && event["seatId"] == CLAUDE));
+}
+
+#[tokio::test]
+async fn campus_scope_follows_the_guild_setting() {
+    let fixture = boot().await;
+    fixture.other_pod().await;
+    let secret = json!({ "text": "secret plan" });
+    assert!(!fixture.tool_as(OTHER_SEAT, "conn-other", "world_speak", secret).await.denied);
+
+    // Scoped (the default): other pods are anonymous and their words stay with them.
+    let agents = fixture.tool("world_list_agents", json!({ "scope": "campus" })).await;
+    assert_eq!(agents.structured_content["projectScoped"], true);
+    let stranger = agent(&agents, OTHER_SEAT);
+    assert_eq!(stranger["displayName"], "Guild Peer (Other Pod)");
+    assert!(stranger.get("projectId").is_none());
+    let look = fixture.tool("world_look", json!({ "scope": "campus" })).await;
+    assert!(look.structured_content.get("otherProjects").is_none());
+    assert_eq!(
+        look.structured_content["otherPods"],
+        json!([{ "seatId": OTHER_SEAT, "displayName": "Guild Peer (Other Pod)", "sameProject": false }])
+    );
+    let heard = events_of(&fixture.tool("world_recent_events", json!({ "scope": "campus" })).await);
+    assert_eq!(heard.len(), 1);
+    assert_eq!(heard[0]["kind"], "speak");
+    assert_eq!(heard[0]["displayName"], "Guild Peer (Other Pod)");
+    assert_eq!(heard[0]["sameProject"], false);
+    assert_eq!(heard[0]["self"], false);
+    assert!(heard[0].get("text").is_none() && heard[0].get("projectId").is_none());
+    assert!(events_of(&fixture.tool("world_recent_events", json!({})).await).is_empty());
+
+    // Unscoped: the whole campus by name.
+    fixture.scope_agents(false).await;
+    let agents = fixture.tool("world_list_agents", json!({ "scope": "campus" })).await;
+    assert_eq!(agents.structured_content["projectScoped"], false);
+    let stranger = agent(&agents, OTHER_SEAT);
+    assert_eq!(stranger["displayName"], "Other Pod Dev");
+    assert_eq!(stranger["projectId"], OTHER_PROJECT);
+    assert_eq!(stranger["projectName"], "Other Pod");
+    assert_eq!(stranger["sameProject"], false);
+    let look = fixture.tool("world_look", json!({ "scope": "campus" })).await;
+    let pods = look.structured_content["otherProjects"].as_array().unwrap();
+    let pod = pods
+        .iter()
+        .find(|pod| pod["projectId"] == OTHER_PROJECT)
+        .expect("the other pod");
+    assert_eq!(pod["peers"][0]["seatId"], OTHER_SEAT);
+    assert!(pod["stations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|station| station["id"] == "obj-bay-other"));
+    let heard = events_of(&fixture.tool("world_recent_events", json!({ "scope": "campus" })).await);
+    assert_eq!(heard[0]["text"], "secret plan");
+    assert_eq!(heard[0]["projectName"], "Other Pod");
+    // A project scope is the same in both settings.
+    let own = fixture.tool("world_list_agents", json!({})).await;
+    let listed = own.structured_content["agents"].as_array().unwrap();
+    assert!(listed.iter().all(|agent| agent["seatId"] != OTHER_SEAT));
+    let look = fixture.tool("world_look", json!({})).await;
+    assert!(look.structured_content.get("otherProjects").is_none());
+}
+
+#[tokio::test]
+async fn agents_walk_to_shared_furniture_but_never_onto_another_carpet() {
+    let fixture = boot().await;
+    fixture.other_pod().await;
+    let look = fixture.tool("world_look", json!({})).await;
+    let shared = look.structured_content["sharedFurniture"].as_array().unwrap();
+    let ids: Vec<_> = shared.iter().map(|object| object["id"].clone()).collect();
+    assert!(ids.contains(&json!("obj-cafe-1")) && ids.contains(&json!("obj-research-nook-1")));
+    assert!(!ids.contains(&json!("obj-sofa-on-other-rug")) && !ids.contains(&json!("obj-bay-other")));
+    let cafe = shared.iter().find(|object| object["id"] == "obj-cafe-1").unwrap();
+    assert_eq!(cafe["assetId"], "prop_cafe");
+    assert_eq!(cafe["label"], "Guild Café Table");
+
+    let mut events = fixture.daemon.subscribe_events();
+    let walked = fixture
+        .tool("world_move_to", json!({ "target": "prop_cafe" }))
+        .await;
+    assert!(!walked.denied, "{}", walked.text_content);
+    assert_eq!(next(&mut events).await["target"], "object:obj-cafe-1");
+    // Refused in either scope setting, and a refusal costs no walk.
+    fixture.scope_agents(false).await;
+    for target in ["obj-sofa-on-other-rug", "obj-bay-other", OTHER_SEAT] {
+        let refused = fixture.tool("world_move_to", json!({ "target": target })).await;
+        assert_eq!(refused.reason.as_deref(), Some("other_project_area"), "{target}");
+    }
+    assert!(!fixture
+        .tool("world_move_to", json!({ "target": "desk" }))
+        .await
+        .denied);
+}
+
+#[tokio::test]
+async fn peer_messages_cross_projects_only_when_the_guild_allows_it() {
+    let fixture = boot().await;
+    fixture.other_pod().await;
+    let pool = fixture.daemon.db_pool();
+    fixture.hold_next.store(true, Ordering::Relaxed);
+    let operation_id = submit(&fixture.daemon, "cross-project").await;
+    let connection = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let op = fixture
+                .daemon
+                .store()
+                .get_operation(&operation_id)
+                .await
+                .unwrap();
+            if op.state == OperationState::Accepted {
+                break op.connection_id.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let chain: String = sqlx::query_scalar("SELECT root_causal_id FROM operations WHERE op_id = ?")
+        .bind(&operation_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let message = json!({ "to_seat_id": OTHER_SEAT, "message": "Can you review the API?", "mode": "ask" });
+
+    let refused = fixture
+        .tool_as(CLAUDE, &connection, "world_message_agent", message.clone())
+        .await;
+    assert_eq!(
+        refused.text_content,
+        "Messages can only be sent within the same project."
+    );
+
+    fixture.scope_agents(false).await;
+    let mut posts = Vec::new();
+    for _ in 0..2 {
+        let sent = fixture
+            .tool_as(CLAUDE, &connection, "world_message_agent", message.clone())
+            .await;
+        assert!(!sent.denied, "{}", sent.text_content);
+        assert_eq!(sent.structured_content["crossProject"], true);
+        posts.push(sent.structured_content["deliveryPostId"].as_str().unwrap().to_owned());
+    }
+    for post in &posts {
+        let board: String = sqlx::query_scalar("SELECT project_id FROM whiteboard_posts WHERE post_id = ?")
+            .bind(post)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(board, OTHER_PROJECT, "the post is on the target's board");
+    }
+    // Both deliveries continue the sender's chain in one bridge root of the other project.
+    let roots: Vec<(String, String, Option<String>, String, i64)> = sqlx::query_as(
+        "SELECT DISTINCT c.root_id, c.project_id, c.origin_root_id, c.starter_kind, i.depth
+         FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id WHERE i.target_seat_id = ?",
+    )
+    .bind(OTHER_SEAT)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(roots.len(), 1, "{roots:?}");
+    let (bridge, project, origin, starter, depth) = &roots[0];
+    assert_ne!(bridge, &chain);
+    assert_eq!(project, OTHER_PROJECT);
+    assert_eq!(origin.as_deref(), Some(chain.as_str()));
+    assert_eq!(starter, "agent");
+    assert!(*depth >= 1);
+    fixture.daemon.graceful_shutdown().await.unwrap();
+}

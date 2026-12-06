@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useHarnessHealth } from "../../stores";
-import { GuildSelect, GuildSlider, useLatestRef } from "../../ui";
+import { GuildSelect, GuildSlider, GuildToggle, useLatestRef } from "../../ui";
 import { AUTONOMY_CHOICES } from "../agents/agentDraft";
 import { approvalChoices, approvalEffectText, smartApprovalOf } from "../shared/approvalModes";
 import { ChainList } from "../chains";
@@ -47,6 +47,7 @@ export function TeamworkTab(): ReactElement {
   });
   const autonomy = settings?.defaultAutonomyMode ?? "work_focused";
   const collaboration = settings?.defaultCollaborationMode ?? "guild_swarm";
+  const scoped = settings?.scopeAgentsToProjects ?? true;
 
   return (
     <div className="flex flex-col gap-3">
@@ -93,6 +94,14 @@ export function TeamworkTab(): ReactElement {
           tone="lavender"
         />
         <p className="text-[12px] leading-snug text-ink-muted">{t("settings.swarm.debounce.description")}</p>
+        <GuildToggle
+          tone="lavender"
+          checked={scoped}
+          disabled={disabled}
+          onChange={(scopeAgentsToProjects) => void updateSettings({ scopeAgentsToProjects })}
+          label={scoped ? t("settings.swarm.scope.on") : t("settings.swarm.scope.off")}
+          description={t("settings.swarm.scope.description")}
+        />
         <ChainList projectId={null} />
       </SettingsSection>
     </div>

@@ -732,7 +732,8 @@ pub fn detect_git_branch_safe(repo_path: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
+/// Grid footprint of a Project Carpet object (quarter turns swap width and height).
+pub fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
     let read_dim = |key: &str, alt: &str| -> u32 {
         obj.metadata
             .get(key)

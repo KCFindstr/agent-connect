@@ -95,6 +95,167 @@ impl SqliteStore {
         .await
     }
 
+    /// A peer message from a seat to a seat of another project (only when the Guild does not scope
+    /// agents to projects; the caller checks that setting). The post lands on the target project's
+    /// Whiteboard and the delivery continues the sender's chain in a bridge root of the target
+    /// project, so the target's wake obeys that project's own wake switch, rate and trust gates.
+    /// `None` means the target's inbox is full.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_cross_project_message(
+        &self,
+        sender_seat_id: &SeatId,
+        connection_id: &str,
+        sender_project_id: &ProjectId,
+        author_label: &str,
+        content: &str,
+        target_seat_id: &SeatId,
+        kind: InboxKind,
+    ) -> CoreResult<Option<(WhiteboardPost, Vec<crate::inbox::InboxItem>)>> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let Some((sender_root, sender_depth)) = super::inbox::sender_lineage(
+            &mut tx,
+            sender_seat_id,
+            sender_project_id,
+            connection_id,
+            self.daemon_epoch,
+        )
+        .await?
+        else {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "an active turn is required to message a peer",
+            ));
+        };
+        let target_project: Option<String> = sqlx::query_scalar(
+            "SELECT project_id FROM seat_instances WHERE seat_id = ? AND lifecycle_state = 'active'",
+        )
+        .bind(target_seat_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let Some(target_project) = target_project else {
+            return Err(CoreError::NotFound(format!("seat `{target_seat_id}`")));
+        };
+        if &target_project == sender_project_id || target_seat_id == sender_seat_id {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "a cross-project message needs a seat of another project",
+            ));
+        }
+        if !super::inbox::inbox_has_room(&mut tx, target_seat_id).await? {
+            return Ok(None);
+        }
+
+        // The chain family is the root the conversation started in; one root per project in it.
+        let (family, family_project): (String, Option<String>) = sqlx::query_as(
+            "SELECT f.root_id, f.project_id FROM causal_roots r
+             JOIN causal_roots f ON f.root_id = COALESCE(r.origin_root_id, r.root_id)
+             WHERE r.root_id = ?",
+        )
+        .bind(&sender_root)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .unwrap_or_else(|| (sender_root.clone(), Some(sender_project_id.clone())));
+        let now = Utc::now();
+        let text = super::inbox::prepare_peer_message(content).0;
+        let root = if family_project.as_deref() == Some(target_project.as_str()) {
+            family
+        } else {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT root_id FROM causal_roots WHERE origin_root_id = ? AND project_id = ?
+                 ORDER BY created_at_ms LIMIT 1",
+            )
+            .bind(&family)
+            .bind(&target_project)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            match existing {
+                Some(root) => root,
+                None => {
+                    let root = Uuid::new_v4().to_string();
+                    sqlx::query(
+                        "INSERT INTO causal_roots (root_id, project_id, starter_kind, starter_seat_id, preview,
+                             origin_root_id, created_at, created_at_ms, activity_ms)
+                         VALUES (?, ?, 'agent', ?, NULLIF(?, ''), ?, ?, ?, ?)",
+                    )
+                    .bind(&root)
+                    .bind(&target_project)
+                    .bind(sender_seat_id)
+                    .bind(super::inbox::chain_preview(&text))
+                    .bind(&family)
+                    .bind(now.to_rfc3339())
+                    .bind(now.timestamp_millis())
+                    .bind(now.timestamp_millis())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CoreError::Storage(e.to_string()))?;
+                    root
+                }
+            }
+        };
+
+        let next_seq = allocate_next_whiteboard_seq_tx(&mut tx, &target_project).await?;
+        let post_id = Uuid::new_v4().to_string();
+        let targets = vec![target_seat_id.clone()];
+        sqlx::query(
+            "INSERT INTO whiteboard_posts (post_id, seq, project_id, channel, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at, created_at_ms)
+             VALUES (?, ?, ?, 'guild', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&post_id)
+        .bind(next_seq)
+        .bind(&target_project)
+        .bind(sender_seat_id)
+        .bind(author_label)
+        .bind(&text)
+        .bind(serde_json::to_string(&targets)?)
+        .bind(&root)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let items = super::inbox::NewInboxMessage {
+            project: &target_project,
+            sender: Some(sender_seat_id.as_str()),
+            name: author_label,
+            text: &text,
+            post: &post_id,
+            root: &root,
+            depth: sender_depth.saturating_add(1),
+            kind,
+            now,
+        }
+        .enqueue(&mut tx, &targets)
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(Some((
+            WhiteboardPost {
+                post_id,
+                seq: next_seq,
+                project_id: target_project,
+                channel: WhiteboardChannel::Guild,
+                source_instance_id: None,
+                native_object_id: None,
+                native_watermark: None,
+                author_seat_id: Some(sender_seat_id.clone()),
+                author_label: author_label.to_string(),
+                content_md: text,
+                mention_seat_ids: targets,
+                root_causal_id: Some(root),
+                created_at: now,
+            },
+            items,
+        )))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn write_guild_post(
         &self,

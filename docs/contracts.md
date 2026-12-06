@@ -315,17 +315,34 @@ The section is appended to the World Skill, after the safety and untrusted-data 
 
 ### Room tools
 
-`world_get_self`, `world_look`, `world_list_agents`, `world_speak`, `world_emote` and `world_move_to` change nothing outside the room. They raise no approval in any mode when they come from the verified `acr_world` server. A tool name alone never counts, and every other tool asks as before, `world_message_agent` and board writes included.
+`world_get_self`, `world_look`, `world_list_agents`, `world_recent_events`, `world_speak`, `world_emote` and `world_move_to` change nothing outside the room. They raise no approval in any mode when they come from the verified `acr_world` server. A tool name alone never counts, and every other tool asks as before, `world_message_agent` and board writes included.
 
 | CLI | How the server is verified | How the tools are allowed |
 | --- | --- | --- |
 | Claude | `mcp_status` lists exactly one `acr_world`, not from a project, whose command is the one this app sent | The permission request is answered by the driver |
-| Codex | The configuration file this app wrote is read back strictly | `tools.<tool>.approval_mode = "approve"` for these six |
+| Codex | The configuration file this app wrote is read back strictly | `tools.<tool>.approval_mode = "approve"` for these seven |
 | ACP | The request names the server this app offered and carries only known argument keys | The single `allow_once` option is taken, unless the session was downgraded |
 
 Claude's `--safe-mode` drops servers given with `--mcp-config`. Untrusted Claude seats therefore get the server with a `mcp_set_servers` control request after `initialize`. This was checked with Claude Code 2.1.330: it connects and lists the tools. A refusal leaves the seat without room tools and is logged. Whether the prompt is really skipped in a live turn was not checked, because no turn was started for it.
 
-`world_move_to` takes `desk`, `object:<id>`, `seat:<id>`, or the name of a station kind in this project. An unknown target is refused with a short list of valid ones. Limits per seat are 8 speeches a minute (3 at once), 12 emotes (4 at once) and 6 moves (2 at once). A refusal is a tool result and does not end the turn.
+`world_move_to` takes `desk`, `object:<id>`, `seat:<id>`, the name of a station kind, or the asset id of a shared decor piece (`prop_cafe`). Reachable are this project's objects and teammates, and shared objects (no project) whose anchor is not on another project's carpet; `world_look` lists them under `stations` and `sharedFurniture`. Carpets are floor and never a target. Another project's object, seat, or anything on its carpet is refused with `other_project_area` in every scope setting; an unknown target is refused with `unknown_target` and a short list of valid ones (desk, own stations, teammates, then shared furniture). The client still routes across the whole floor, but an errand never ends on a standing spot of another project's carpet. Limits per seat are 8 speeches a minute (3 at once), 12 emotes (4 at once) and 6 moves (2 at once). A refusal is a tool result and does not end the turn.
+
+`world_recent_events { scope?: 'project' | 'campus', after_seq?: integer, limit?: integer }` reads the in-memory room log of accepted `world_speak`, `world_emote` and `world_move_to` calls (the last 256 events, at most 30 minutes old, lost on restart). It returns `{ scope, projectScoped, latestSeq, events }`, oldest first, at most 30 per call, the caller's own events included. Each event is `{ seq, at, kind: 'speak' | 'emote' | 'move', seatId, displayName, self, sameProject, text?, emotion?, emote?, target?, projectId?, projectName? }`; `self` is true for the caller's own events. Pass the previous `latestSeq` as `after_seq` to read only newer events. Refused calls are not logged. It is read-only and approved like the other room tools.
+
+### Project scope
+
+`GuildSettings.scopeAgentsToProjects` (default `true`, Settings > Agents & Teamwork) decides what a `campus` scope shows:
+
+| Tool | Scoped (`true`) | Unscoped (`false`) |
+| --- | --- | --- |
+| `world_list_agents { scope: 'campus' }` | other pods as `{ seatId, displayName: 'Guild Peer (Other Pod)', sameProject: false }` | every agent with `role`, `modelFamily`, `projectId`, `projectName` |
+| `world_look { scope: 'campus' }` | adds `otherPods` in the anonymized form | adds `otherProjects: [{ projectId, projectName, peers, stations }]` |
+| `world_recent_events { scope: 'campus' }` | other pods' events keep `kind`, `seq`, `at`, `seatId`, `self`, `emote` and `emotion`; `displayName` is anonymized and `text`, `target` and `projectId` are removed | every event in full with `projectName` |
+| `world_message_agent` to another project | refused with "Messages can only be sent within the same project." | delivered, see below |
+
+All three read tools report `projectScoped`. A `project` scope behaves the same in both settings.
+
+A cross-project `world_message_agent` still needs an active turn. The post lands on the target project's Whiteboard, mentions only the target, and the inbox item continues the sender's chain at `depth + 1` in a bridge root of the target project (`causal_roots.origin_root_id`, migration `0032_cross_project_chains.sql`, `starterKind: 'agent'`). All hops of one conversation reuse one root per project: the root it started in for its own project and one bridge root for each other project. Stopping a root stops that project's side. The target wakes under its own project's wake switch, rate and trust gates. The result adds `crossProject: true`.
 
 ### Room events
 
