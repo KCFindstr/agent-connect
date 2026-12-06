@@ -9,10 +9,28 @@ struct Tree(PathBuf);
 
 impl Tree {
     fn new() -> Self {
-        // The target folder is usually outside the real home, unlike the system temp folder.
-        let root = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap()
-            .join(format!("acr-home-{}", uuid::Uuid::new_v4()));
+        // Build the tree where no folder above it holds a Claude configuration, except the real
+        // home. The target folder is usually outside home, but a checkout may carry its own
+        // `.claude`; the system temp folder is usually inside home, which the check skips.
+        let real_home = acr_drivers::home::os_home_dir();
+        let bases = [
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+            std::env::temp_dir(),
+        ];
+        let mut roots = bases.iter().map(|base| {
+            let root = fs::canonicalize(base)
+                .unwrap()
+                .join(format!("acr-home-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            root
+        });
+        let first = roots.next().unwrap();
+        let root = if verify(&first, real_home.as_deref()).is_ok() {
+            first
+        } else {
+            let _ = fs::remove_dir_all(&first);
+            roots.next().unwrap()
+        };
         fs::create_dir_all(root.join("home/.claude")).unwrap();
         fs::write(root.join("home/.claude/settings.json"), "{}").unwrap();
         fs::write(root.join("home/.claude.json"), "{}").unwrap();
@@ -101,7 +119,10 @@ fn home_is_skipped_and_everything_else_is_checked() {
     if !surroundings_are_clean(&tree) {
         // The real home holds `.claude`: name it as home to see the rest of the walk.
         let real = acr_drivers::home::os_home_dir().expect("home");
-        assert!(verify(&tree.dir("plain"), Some(&real)).is_ok());
+        if verify(&tree.dir("plain"), Some(&real)).is_err() {
+            // Another folder above both bases holds a configuration: nothing more to see here.
+            return;
+        }
         assert!(
             verify(&direct, Some(&real)).is_err(),
             "another user's home is an ordinary ancestor"
