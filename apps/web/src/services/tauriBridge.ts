@@ -1,27 +1,18 @@
-import { isFileDiff, isRewindPoints, isRewindResult, isRewindSupport, isTurnChangeSets, isWorkingTreeChanges, isWorkingTreeFileDiff } from "./reviewGuards";
-import type { ActionRun, HistoryPage, ProjectAction, SeatInstance } from "@acr/shared-types";
 /**
  * Tauri v2 desktop IPC bridge without `@tauri-apps/api`: talks to `window.__TAURI_INTERNALS__`
  * directly. Command names and argument keys mirror `apps/desktop/src-tauri/src/ipc_commands.rs`
  * (Tauri maps camelCase argument keys onto the Rust snake_case parameters).
  *
- * Live updates (P1-03): the bridge subscribes to the daemon's `acr://event` stream through the core
- * event plugin (`plugin:event|listen`, allowed by `core:event:default`) and unlistens on teardown.
- * Polling remains only as a fallback when the listener cannot be registered, plus a slow safety net.
- * Every refresh goes through one coalesced, generation/epoch-fenced refresher (P1-15).
+ * In-process Rust Tauri IPC is trusted via `TauriIpcContract` directly while all rejections are
+ * decoded into typed `DaemonClientError`s. Live updates subscribe to `acr://event` through the
+ * core event plugin (`plugin:event|listen`), with polling as a fallback / safety net.
  */
-import type { ActivityWireEntry, ApprovalMode, CampusSnapshot, CollaborationMode, SeatId } from "@acr/shared-types";
+import type { ActivityWireEntry, DaemonEvent, SeatId } from "@acr/shared-types";
 
-import { isActionRun, isActionRunPage, isProjectAction, isProjectActionList, isRestoredSeat, isRetiredSeatList } from "./wireGuards";
-import { createChatProjection, chatEntryForUi } from "./chatHistory";
+import { chatEntryForUi, createChatProjection } from "./chatHistory";
 import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError } from "./errors";
-import {
-  isUsagePage, isTurnPage, isTurnStats, isApprovalHistoryPage,
-  isActivityPage, isQuotaHistoryPage, isProviderUsage, isTurnTranscript, isSeatBriefing, isDiagnostics,
-  isChatHistoryAround, isSearchPage,
-} from "./historyGuards";
 import { assertValidProjectName, assertValidProjectPatch, isWakeDebounceSeconds } from "./projectPatch";
 import { newClientRequestId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
@@ -35,16 +26,7 @@ import type {
   TauriResult,
   TransportCapabilities,
 } from "./types";
-import {
-  isAttachmentMime, isPickedPromptFiles, isPromptAttachment,
-  isAdmissionAck, isQueuedPromptList, isUpdateQueuedPromptResult, isCancelQueuedPromptResult, isSteerQueuedPromptResult, isSearchProjectFilesResult, isModelChange, isPromptOptions,
-  cloneHealthProblems, cloneSeatPersonas, cloneValidActivityEntryList, cloneValidChatHistory, cloneValidDaemonEvent,
-  isDesktopApprovalPayload, isGuildSettings, isPickedDirectory, isSeatPersonaRecord,
-  isHarnessHealthList, isHarnessSignInCommand, isProjectWorktreeList, isRemoveWorktreeOutcome, isRepositoryInspection, isSetupState,
-  isWhiteboardPostResult, isWhiteboardSnapshot, isApprovalModeOutcome, isProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains, normalizeProjectPod,
-  isCommandCatalog, isCommandInvokeResponse, isCompletedLocalPaths, isCreatedProjectPod, isDesktopNotificationResult, isFourLedgers, isRecord, isDeviceGrantList, isManagedProjectPod,
-  isManagedSeat, isProjectSettings, isProjectTrustInspection, isSeatPreset, isSeatPresetList, isTauriUnit, type Guard,
-} from "./wireGuards";
+import { isAttachmentMime, isRecord } from "./wireGuards";
 
 interface TauriInternals {
   invoke: (command: string, args?: object, options?: { headers: Record<string, string> }) => Promise<unknown>;
@@ -113,38 +95,7 @@ async function listenTauriEvent(event: string, handler: (payload: unknown) => vo
   }
 }
 
-function normalizeDesktopSnapshot(snapshot: CampusSnapshot): CampusSnapshot {
-  return {
-    ...snapshot,
-    projects: snapshot.projects.map((project) => {
-      if (typeof project.trusted !== "boolean") {
-        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed Project Pod trust state from Tauri IPC");
-      }
-      const normalized = normalizeProjectPod(project);
-      return normalized.projectSettings === undefined || isProjectSettings(normalized.projectSettings)
-        ? normalized
-        : { ...normalized, projectSettings: undefined };
-    }),
-    seatPersonas: cloneSeatPersonas(snapshot.seatPersonas),
-    healthProblems: cloneHealthProblems(snapshot.healthProblems),
-    runtimes: snapshot.runtimes.map((runtime) => ({
-      ...runtime,
-      promptOptions: isPromptOptions(runtime.promptOptions) ? runtime.promptOptions : null,
-      modelChange: isModelChange(runtime.modelChange) ? runtime.modelChange : "next_turn",
-    })),
-  };
-}
-
 const NO_ARGS: Record<string, never> = {};
-
-function isUnboundTauriCommandError(error: unknown): boolean {
-  // Never swallow structured daemon rejections carrying an explicit rejection `code`.
-  if (error instanceof DaemonClientError) return false;
-  if (isRecord(error) && typeof error.code === "string") return false;
-  const message = (typeof error === "string" ? error : error instanceof Error ? error.message : "").trim();
-  // Anchor strictly to Tauri's exact unregistered-command response (`Command list_activity not found`).
-  return /^command\s+["'`]?list_activity["'`]?\s+not\s+found\.?$/i.test(message);
-}
 
 /** Desktop client: full IPC surface + `acr://event` push, with polling only as a fallback. */
 export function createTauriClient(): DaemonClient {
@@ -169,7 +120,7 @@ export function createTauriClient(): DaemonClient {
   let lastTauriEpoch: number | null = null;
   let tauriScopeGen = 0;
   const refresher = createSnapshotRefresher({
-    fetch: async () => normalizeDesktopSnapshot(await tauriInvoke("get_campus_snapshot", NO_ARGS)),
+    fetch: () => tauriInvoke("get_campus_snapshot", NO_ARGS),
     publish: (snapshot) => {
       if (lastTauriEpoch !== null && snapshot.daemonEpoch > lastTauriEpoch) {
         tauriScopeGen += 1;
@@ -185,12 +136,10 @@ export function createTauriClient(): DaemonClient {
     onError: () => setState("reconnecting"),
   });
 
-  const readWhiteboard = async (projectId: string) =>
-    checked(await tauriInvoke("get_whiteboard_snapshot", { projectId }), isWhiteboardSnapshot, "get_whiteboard_snapshot");
+  const readWhiteboard = (projectId: string) => tauriInvoke("get_whiteboard_snapshot", { projectId });
 
   const refreshWhiteboard = createKeyedCoalescer((projectId) => {
     const originScope = tauriScopeGen;
-    // Stamp dispatch generation and let the shared store apply fence order successful responses (R10 P2 #1).
     const dispatchGen = nextResourceGen();
     readWhiteboard(projectId)
       .then((snapshot) => {
@@ -200,17 +149,19 @@ export function createTauriClient(): DaemonClient {
       })
       .catch(() => undefined);
   });
+
   const refreshLedgers = createKeyedCoalescer(() => {
     const originScope = tauriScopeGen;
     const dispatchGen = nextResourceGen();
     tauriInvoke("get_four_ledgers", NO_ARGS)
       .then((ledgers) => {
-        if (!disposed && tauriScopeGen === originScope && isFourLedgers(ledgers)) {
+        if (!disposed && tauriScopeGen === originScope) {
           emitter.emit({ kind: "ledgers", ledgers, dispatchGen });
         }
       })
       .catch(() => undefined);
   });
+
   const sinks = {
     shouldShowChat: chat.shouldPublish,
     refreshSnapshot: refresher.refresh,
@@ -230,11 +181,8 @@ export function createTauriClient(): DaemonClient {
     schedulePoll(FALLBACK_POLL_MS);
     void listenTauriEvent(DAEMON_EVENT, (payload) => {
       if (disposed || !subscribed || myListenGen !== listenGen) return;
-      const event = cloneValidDaemonEvent(payload);
-      if (!event) {
-        console.warn("[tauri] dropped a malformed acr://event payload");
-        return;
-      }
+      if (!isRecord(payload) || typeof payload.kind !== "string") return;
+      const event = payload as unknown as DaemonEvent;
       // Drop delayed `activity_logged` pushes arriving before a confirmed epoch or from a mismatched epoch.
       if (event.kind === "activity_logged") {
         if (lastTauriEpoch === null) return;
@@ -295,7 +243,8 @@ export function createTauriClient(): DaemonClient {
     podSettings: true,
     projectEdit: true,
     projectRepoPathEdit: true,
-    workspaceTrust: true,    acceptProjectSettingsChange: true,
+    workspaceTrust: true,
+    acceptProjectSettingsChange: true,
     harnessHealth: true,
     setupState: true,
     repositoryInspection: true,
@@ -318,10 +267,33 @@ export function createTauriClient(): DaemonClient {
     runtimeDetail: "full",
   });
 
+  const epoch = async () => lastTauriEpoch ?? (await refresher.fetchNow()).daemonEpoch;
+
+  const invokeFenced = async <K extends TauriCommandName>(
+    command: K, args: TauriArgs<K>, expectedDaemonEpoch?: number,
+  ): Promise<TauriResult<K>> => {
+    const response = await tauriInvoke(command, args);
+    if (disposed || (expectedDaemonEpoch !== undefined && lastTauriEpoch !== expectedDaemonEpoch)) {
+      throw new DaemonClientError("CONFLICT", "Desktop response was superseded by a newer daemon session");
+    }
+    return response;
+  };
+
+  const readHistory = async <K extends TauriCommandName>(
+    command: K, args: TauriArgs<K>,
+  ): Promise<TauriResult<K>> => {
+    const expectedEpoch = await epoch();
+    const generation = tauriScopeGen;
+    const result = await invokeFenced(command, args, expectedEpoch);
+    if (generation !== tauriScopeGen) {
+      throw new DaemonClientError("CONFLICT", "Desktop history was superseded by a newer daemon session");
+    }
+    return result;
+  };
+
   const readChatHistory = async (expectedDaemonEpoch: number) => {
     const generation = tauriScopeGen;
-    const page = cloneValidChatHistory(await tauriInvoke("get_chat_history", { request: { expectedDaemonEpoch } }));
-    if (!page) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed chat history from Tauri IPC");
+    const page = await tauriInvoke("get_chat_history", { request: { expectedDaemonEpoch } });
     if (disposed || generation !== tauriScopeGen || expectedDaemonEpoch !== page.daemonEpoch) {
       throw new DaemonClientError("CONFLICT", "Chat history was superseded by a newer daemon session");
     }
@@ -340,209 +312,165 @@ export function createTauriClient(): DaemonClient {
     }).catch(() => undefined);
   });
 
-  const setApprovalMode = async (seatId: SeatId, approvalMode: ApprovalMode) =>
-    checked(await tauriInvoke("set_seat_approval_mode", { seatId, approvalMode }), isApprovalModeOutcome, "set_seat_approval_mode");
-  const setCollaborationMode = (projectId: string, collaborationMode: CollaborationMode): Promise<void> =>
-    tauriInvoke("set_pod_collaboration_mode", { projectId, collaborationMode });
-
-  const epoch = async () => lastTauriEpoch ?? (await refresher.fetchNow()).daemonEpoch;
-  const checked = <T>(value: unknown, guard: Guard<T>, command: string): T => {
-    if (!guard(value)) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed " + command + " response from Tauri IPC");
-    return value;
-  };
-  const managed = async <K extends TauriCommandName, T>(
-    command: K, args: TauriArgs<K>, guard: Guard<T>, expectedDaemonEpoch?: number,
-  ): Promise<T> => {
-    const response = checked(await tauriInvoke(command, args), guard, command);
-    if (disposed || (expectedDaemonEpoch !== undefined && lastTauriEpoch !== expectedDaemonEpoch)) {
-      throw new DaemonClientError("CONFLICT", "Desktop management response was superseded by a newer daemon session");
-    }
-    return response;
-  };
-  const readHistory = async <K extends TauriCommandName, T>(
-    command: K, args: TauriArgs<K>, guard: Guard<T>,
-  ): Promise<T> => {
-    const expectedEpoch = await epoch();
-    const generation = tauriScopeGen;
-    const result = await managed(command, args, guard, expectedEpoch);
-    if (generation !== tauriScopeGen) {
-      throw new DaemonClientError("CONFLICT", "Desktop history was superseded by a newer daemon session");
-    }
-    return result;
-  };
-
   const setProjectTrust: DaemonClient["setProjectTrust"] = async (projectId, hashOrTrusted: string | boolean | null, trusted?: boolean) => {
     if (hashOrTrusted === true) {
       throw new DaemonClientError("STALE_TRUST_HASH", "Review workspace settings before granting trust");
     }
     const expectedDaemonEpoch = await epoch();
     const expectedHash = typeof hashOrTrusted === "string" ? hashOrTrusted : null;
-    const pod = await managed("set_project_trust", { projectId, expectedHash, trusted: trusted ?? false, expectedDaemonEpoch }, isManagedProjectPod, expectedDaemonEpoch);
-    return normalizeProjectPod(pod);
-  };
-
-  const pickPromptFiles: DaemonClient["pickPromptFiles"] = async (target) => {
-    const expectedDaemonEpoch = await epoch();
-    return managed("pick_prompt_files", { expectedDaemonEpoch, target }, isPickedPromptFiles, expectedDaemonEpoch);
+    return invokeFenced("set_project_trust", { projectId, expectedHash, trusted: trusted ?? false, expectedDaemonEpoch }, expectedDaemonEpoch);
   };
 
   return {
     mode: "tauri",
     capabilities,
     getCampusSnapshot: () => refresher.fetchNow(),
-    getSeatRuntime: (seatId) => managed("get_seat_runtime", { seatId }, (value): value is Awaited<ReturnType<DaemonClient["getSeatRuntime"]>> =>
-      value === null || (isRecord(value) && (value.rewind == null || isRewindSupport(value.rewind)))),
-    listCommands: (seatId) => managed("list_commands", { seatId }, isCommandCatalog),
+    getSeatRuntime: (seatId) => invokeFenced("get_seat_runtime", { seatId }),
+    listCommands: (seatId) => invokeFenced("list_commands", { seatId }),
     completeCommand: (args) => tauriInvoke("complete_command", args),
     invokeCommand: (request) => {
       chat.rememberCommand(request.clientRequestId);
-      return managed("invoke_command", { request }, isCommandInvokeResponse);
+      return invokeFenced("invoke_command", { request });
     },
-    admitOperation: (request) => {
-      return managed("admit_operation", { request }, isAdmissionAck);
-    },
-    getApprovalPayload: (approvalId) => readHistory("get_approval_full_payload", { approvalId }, isDesktopApprovalPayload),
-    // The desktop command resolves once the decision is persisted *and* handed to the driver.
+    admitOperation: (request) => invokeFenced("admit_operation", { request }),
+    getApprovalPayload: (approvalId) => readHistory("get_approval_full_payload", { approvalId }),
     decideApproval: async (request) => {
       await tauriInvoke("decide_approval", { request });
       return "delivered";
     },
-    setSeatApprovalMode: setApprovalMode,
+    setSeatApprovalMode: (seatId: SeatId, approvalMode) =>
+      tauriInvoke("set_seat_approval_mode", { seatId, approvalMode }),
     setProjectApprovalMode: async (projectId, mode) => {
       const expectedDaemonEpoch = await epoch();
-      const result = await managed("set_project_approval_mode", { projectId, mode, expectedDaemonEpoch },
-        isProjectApprovalModeOutcome, expectedDaemonEpoch);
-      if (result.pod.id !== projectId || result.pod.defaultApprovalMode !== mode) {
-        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Tauri answered for a different project or approval mode");
-      }
+      const result = await invokeFenced("set_project_approval_mode", { projectId, mode, expectedDaemonEpoch }, expectedDaemonEpoch);
       refresher.refresh();
       return result;
     },
     setSeatAutonomyMode: async (seatId, autonomyMode) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("set_seat_autonomy_mode", { seatId, autonomyMode, expectedDaemonEpoch }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("set_seat_autonomy_mode", { seatId, autonomyMode, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     setSeatModel: async (seatId, modelId, effort) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("update_seat", { request: { seatId, modelId, effort, expectedDaemonEpoch } }, isManagedSeat, expectedDaemonEpoch);
+      await invokeFenced("update_seat", { request: { seatId, modelId, effort, expectedDaemonEpoch } }, expectedDaemonEpoch);
     },
     listQueuedPrompts: async (seatId) => {
       const expectedDaemonEpoch = await epoch();
-      const prompts = await managed("list_queued_prompts", { seatId }, isQueuedPromptList, expectedDaemonEpoch);
-      if (prompts.some((prompt) => prompt.seatId !== seatId)) {
-        throw new DaemonClientError("SERVICE_UNAVAILABLE", "The queue response does not match the requested seat");
-      }
-      return prompts;
+      return invokeFenced("list_queued_prompts", { seatId }, expectedDaemonEpoch);
     },
     updateQueuedPrompt: async (request) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("update_queued_prompt", { request, expectedDaemonEpoch }, isUpdateQueuedPromptResult, expectedDaemonEpoch);
+      return invokeFenced("update_queued_prompt", { request, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     cancelQueuedPrompt: async (operationId) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("cancel_queued_prompt", { operationId, expectedDaemonEpoch }, isCancelQueuedPromptResult, expectedDaemonEpoch);
+      return invokeFenced("cancel_queued_prompt", { operationId, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     steerQueuedPrompt: async (operationId) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("steer_queued_prompt", { operationId, expectedDaemonEpoch }, isSteerQueuedPromptResult, expectedDaemonEpoch);
+      return invokeFenced("steer_queued_prompt", { operationId, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    listRewindPoints: (seatId) => managed("list_rewind_points", { seatId }, isRewindPoints),
-    rewindSeat: (request) => managed("rewind_seat", { request }, isRewindResult),
-    listTurnChanges: (query) => managed("list_turn_changes", { query }, isTurnChangeSets),
-    getTurnFileDiff: (query) => managed("get_turn_file_diff", { query }, isFileDiff),
-    getWorkingTreeChanges: (query) => managed("get_working_tree_changes", { query }, isWorkingTreeChanges),
-    getWorkingTreeFileDiff: (query) => managed("get_working_tree_file_diff", { query }, isWorkingTreeFileDiff),
-    searchProjectFiles: (request) => managed("search_project_files", { request }, isSearchProjectFilesResult),
+    listRewindPoints: (seatId) => invokeFenced("list_rewind_points", { seatId }),
+    rewindSeat: (request) => invokeFenced("rewind_seat", { request }),
+    listTurnChanges: (query) => invokeFenced("list_turn_changes", { query }),
+    getTurnFileDiff: (query) => invokeFenced("get_turn_file_diff", { query }),
+    getWorkingTreeChanges: (query) => invokeFenced("get_working_tree_changes", { query }),
+    getWorkingTreeFileDiff: (query) => invokeFenced("get_working_tree_file_diff", { query }),
+    searchProjectFiles: (request) => invokeFenced("search_project_files", { request }),
     setSeatAwake: async (seatId, awake) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("set_seat_awake", { seatId, awake, expectedDaemonEpoch }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("set_seat_awake", { seatId, awake, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     createSeat: async (draft, clientRequestId) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("create_seat", { request: { draft, clientRequestId, expectedDaemonEpoch } }, isManagedSeat, expectedDaemonEpoch);
+      return invokeFenced("create_seat", { request: { draft, clientRequestId, expectedDaemonEpoch } }, expectedDaemonEpoch);
     },
     updateSeat: async (seatId, patch) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("update_seat", { request: { ...patch, seatId, expectedDaemonEpoch } }, isManagedSeat, expectedDaemonEpoch);
+      return invokeFenced("update_seat", { request: { ...patch, seatId, expectedDaemonEpoch } }, expectedDaemonEpoch);
     },
     retireSeat: async (seatId) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("retire_seat", { seatId, expectedDaemonEpoch }, isManagedSeat, expectedDaemonEpoch);
+      return invokeFenced("retire_seat", { seatId, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     probeHarnesses: async (refresh = false) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("probe_harnesses", { refresh, expectedDaemonEpoch }, isHarnessHealthList, expectedDaemonEpoch);
+      return invokeFenced("probe_harnesses", { refresh, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     getSetupState: async () => {
       const expectedDaemonEpoch = await epoch();
-      return managed("get_setup_state", { expectedDaemonEpoch }, isSetupState, expectedDaemonEpoch);
+      return invokeFenced("get_setup_state", { expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     setSetupState: async (patch) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("set_setup_state", { patch, expectedDaemonEpoch }, isSetupState, expectedDaemonEpoch);
+      return invokeFenced("set_setup_state", { patch, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    getHarnessSignInCommand: (harness) => managed("get_harness_sign_in_command", { harness }, isHarnessSignInCommand),
-    inspectRepository: (path) => managed("inspect_repository", { path }, isRepositoryInspection),
-    listProjectWorktrees: (projectId) => managed("list_project_worktrees", { projectId }, isProjectWorktreeList),
+    getHarnessSignInCommand: (harness) => invokeFenced("get_harness_sign_in_command", { harness }),
+    inspectRepository: (path) => invokeFenced("inspect_repository", { path }),
+    listProjectWorktrees: (projectId) => invokeFenced("list_project_worktrees", { projectId }),
     removeWorktree: async (request) => {
       const expectedDaemonEpoch = await epoch();
       const { worktreeId, expectedHead, discard, expectedDirty, expectedContentsToken, expectedUnmergedCommits } = request;
-      return managed("remove_worktree", { request: {
-        worktreeId, expectedDaemonEpoch, expectedHead, discard, expectedDirty, expectedContentsToken, expectedUnmergedCommits,
-      } }, isRemoveWorktreeOutcome, expectedDaemonEpoch);
+      return invokeFenced("remove_worktree", {
+        request: {
+          worktreeId, expectedDaemonEpoch, expectedHead, discard, expectedDirty, expectedContentsToken, expectedUnmergedCommits,
+        },
+      }, expectedDaemonEpoch);
     },
     setSeatPersona: async (seatId, expectedRevision, persona) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("set_seat_persona", { seatId, expectedRevision, persona, expectedDaemonEpoch }, isSeatPersonaRecord, expectedDaemonEpoch);
+      return invokeFenced("set_seat_persona", { seatId, expectedRevision, persona, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    pickDirectory: () => managed("pick_directory", NO_ARGS, isPickedDirectory),
-    listSeatPresets: () => managed("list_seat_presets", NO_ARGS, isSeatPresetList),
+    pickDirectory: () => invokeFenced("pick_directory", NO_ARGS),
+    listSeatPresets: () => invokeFenced("list_seat_presets", NO_ARGS),
     createSeatPreset: async (draft) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("create_seat_preset", { draft, expectedDaemonEpoch }, isSeatPreset, expectedDaemonEpoch);
+      return invokeFenced("create_seat_preset", { draft, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     updateSeatPreset: async (presetId, draft) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("update_seat_preset", { presetId, draft, expectedDaemonEpoch }, isSeatPreset, expectedDaemonEpoch);
+      return invokeFenced("update_seat_preset", { presetId, draft, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     deleteSeatPreset: async (presetId) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("delete_seat_preset", { presetId, expectedDaemonEpoch }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("delete_seat_preset", { presetId, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     interruptTurn: (payload) => tauriInvoke("interrupt_turn", payload),
-    setPodCollaborationMode: setCollaborationMode,
-    updateProject: async (request) => {
+    setPodCollaborationMode: (projectId, collaborationMode) =>
+      tauriInvoke("set_pod_collaboration_mode", { projectId, collaborationMode }),
+    updateProject: (request) => {
       assertValidProjectPatch(request);
-      return normalizeProjectPod(checked(await tauriInvoke("update_project", { request }), isManagedProjectPod, "update_project"));
+      return tauriInvoke("update_project", { request });
     },
-    inspectProjectTrust: (projectId) => managed("inspect_project_trust", { projectId }, isProjectTrustInspection),
+    inspectProjectTrust: (projectId) => invokeFenced("inspect_project_trust", { projectId }),
     setProjectTrust,
     acceptProjectSettingsChange: async (args) => {
       const expectedEpoch = await epoch();
-      const updated = await managed("accept_project_settings_change", args, isManagedProjectPod, expectedEpoch);
-      if (updated.id !== args.projectId || !updated.projectSettings) {
-        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Invalid project settings acceptance");
-      }
-      return normalizeProjectPod(updated);
+      return invokeFenced("accept_project_settings_change", args, expectedEpoch);
     },
     getWhiteboardSnapshot: readWhiteboard,
-    postWhiteboardMessage: (args) => managed("post_whiteboard_message", args, isWhiteboardPostResult),
+    postWhiteboardMessage: (args) => invokeFenced("post_whiteboard_message", args),
     createWhiteboardTask: (args) => tauriInvoke("create_whiteboard_task", args),
     transitionWhiteboardTask: (args) => tauriInvoke("transition_whiteboard_task", args),
     awardReward: (args) => tauriInvoke("award_reward", args),
-    getFourLedgers: async () => checked(await tauriInvoke("get_four_ledgers", NO_ARGS), isFourLedgers, "get_four_ledgers"),
+    getFourLedgers: () => tauriInvoke("get_four_ledgers", NO_ARGS),
     listRewardEvents: () => Promise.resolve([]),
-    pickPromptFiles,
+    pickPromptFiles: async (target) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("pick_prompt_files", { expectedDaemonEpoch, target }, expectedDaemonEpoch);
+    },
     takeDroppedPromptFiles: async (dropId, target) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("take_dropped_prompt_files", { expectedDaemonEpoch, dropId, target }, isPickedPromptFiles, expectedDaemonEpoch);
+      return invokeFenced("take_dropped_prompt_files", { expectedDaemonEpoch, dropId, target }, expectedDaemonEpoch);
     },
     addPromptAttachment: async ({ name, bytes }) => {
       const expectedDaemonEpoch = await epoch();
-      const file = checked(await tauriInvoke("add_prompt_attachment", bytes, { headers: {
-        "X-ACR-Daemon-Epoch": String(expectedDaemonEpoch),
-        "X-ACR-Attachment-Name": encodeURIComponent(name),
-      } }), isPromptAttachment, "add_prompt_attachment");
+      const file = await tauriInvoke("add_prompt_attachment", bytes, {
+        headers: {
+          "X-ACR-Daemon-Epoch": String(expectedDaemonEpoch),
+          "X-ACR-Attachment-Name": encodeURIComponent(name),
+        },
+      });
       if (disposed || lastTauriEpoch !== expectedDaemonEpoch) {
         throw new DaemonClientError("CONFLICT", "Attachment request was superseded by a newer daemon session");
       }
@@ -550,12 +478,11 @@ export function createTauriClient(): DaemonClient {
     },
     removePromptAttachment: async (attachmentId) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("remove_prompt_attachment", { expectedDaemonEpoch, attachmentId }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("remove_prompt_attachment", { expectedDaemonEpoch, attachmentId }, expectedDaemonEpoch);
     },
     readPromptAttachment: async (attachmentId) => {
       const expectedDaemonEpoch = await epoch();
-      const raw = await managed("read_prompt_attachment", { expectedDaemonEpoch, attachmentId },
-        (value): value is ArrayBuffer => value instanceof ArrayBuffer, expectedDaemonEpoch);
+      const raw = await invokeFenced("read_prompt_attachment", { expectedDaemonEpoch, attachmentId }, expectedDaemonEpoch);
       const buffer = new Uint8Array(raw);
       const end = 2 + ((buffer[0] ?? 0) << 8) + (buffer[1] ?? 0);
       const mime = new TextDecoder().decode(buffer.subarray(2, end));
@@ -566,99 +493,73 @@ export function createTauriClient(): DaemonClient {
     },
     openPromptAttachment: async (attachmentId) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("open_prompt_attachment", { expectedDaemonEpoch, attachmentId }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("open_prompt_attachment", { expectedDaemonEpoch, attachmentId }, expectedDaemonEpoch);
     },
     searchHistory: async (query) => {
       const expectedDaemonEpoch = await epoch();
-      return readHistory("search_history", { expectedDaemonEpoch, query }, isSearchPage);
+      return readHistory("search_history", { expectedDaemonEpoch, query });
     },
     chatHistoryAround: async (query) => {
       const expectedDaemonEpoch = await epoch();
-      const result = await readHistory("chat_history_around", { expectedDaemonEpoch, query }, isChatHistoryAround);
-      if (result.entries.length && (!result.entries.some((entry) => entry.id === query.entryId) ||
-          result.entries.some((entry) => entry.threadKey !== query.threadKey))) {
-        throw new DaemonClientError("CONFLICT", "Chat history window did not match the requested entry");
-      }
+      const result = await readHistory("chat_history_around", { expectedDaemonEpoch, query });
       return { entries: result.entries.map(chatEntryForUi) };
     },
-    queryUsage: (query) => readHistory("query_usage", { query }, isUsagePage),
-    listTurns: (query) => readHistory("list_turns", { query }, isTurnPage),
-    turnStats: (query) => readHistory("turn_stats", { query }, isTurnStats),
+    queryUsage: (query) => readHistory("query_usage", { query }),
+    listTurns: (query) => readHistory("list_turns", { query }),
+    turnStats: (query) => readHistory("turn_stats", { query }),
     listApprovalHistory: async (query) => {
-      const page = await readHistory("list_approval_history", { query }, isApprovalHistoryPage);
-      return { ...page, items: page.items.map((row) => row.decidedBy === "cli_reviewer"
-        ? { ...row, decidedBy: null, reviewedByCli: true as const }
-        : { ...row, decidedBy: row.decidedBy }) };
+      const page = await readHistory("list_approval_history", { query });
+      return {
+        ...page,
+        items: page.items.map((row) =>
+          row.decidedBy === "cli_reviewer"
+            ? { ...row, decidedBy: null, reviewedByCli: true as const }
+            : { ...row, decidedBy: row.decidedBy },
+        ),
+      };
     },
-    listProjectActions: (projectId) => readHistory("list_project_actions", { projectId },
-      (value): value is ProjectAction[] =>
-        isProjectActionList(value) && value.every((action) => action.projectId === projectId)),
+    listProjectActions: (projectId) => readHistory("list_project_actions", { projectId }),
     saveProjectAction: async (action) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("save_project_action", { action, expectedDaemonEpoch },
-        (value): value is ProjectAction => isProjectAction(value) &&
-          value.projectId === action.projectId && (action.id === undefined || value.id === action.id), expectedDaemonEpoch);
+      return invokeFenced("save_project_action", { action, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     deleteProjectAction: async (id) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("delete_project_action", { id, expectedDaemonEpoch }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("delete_project_action", { id, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     reorderProjectActions: async (projectId, ids) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("reorder_project_actions", { projectId, ids, expectedDaemonEpoch }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("reorder_project_actions", { projectId, ids, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     runProjectAction: async (run) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("run_project_action", { run, expectedDaemonEpoch },
-        (value): value is ActionRun => isActionRun(value) && value.actionId === run.id, expectedDaemonEpoch);
+      return invokeFenced("run_project_action", { run, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     stopProjectActionRun: async (runId) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("stop_project_action_run", { runId, expectedDaemonEpoch }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("stop_project_action_run", { runId, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    listProjectActionRuns: (query) => readHistory("list_project_action_runs", { query },
-      (value): value is HistoryPage<ActionRun> =>
-        isActionRunPage(value) && value.items.every((run) => run.actionId === query.actionId)),
-    listRetiredSeats: (projectId) => readHistory("list_retired_seats", { projectId },
-      (value): value is SeatInstance[] =>
-        isRetiredSeatList(value) && value.every((seat) => seat.projectId === projectId)),
+    listProjectActionRuns: (query) => readHistory("list_project_action_runs", { query }),
+    listRetiredSeats: (projectId) => readHistory("list_retired_seats", { projectId }),
     restoreSeat: async (request) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("restore_seat", { request, expectedDaemonEpoch },
-        (value): value is SeatInstance => isRestoredSeat(value) &&
-          value.seatId === request.seatId && value.seatObjectId === (request.seatObjectId ?? null), expectedDaemonEpoch);
+      return invokeFenced("restore_seat", { request, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
-    listCausalChains: (query) => readHistory("list_causal_chains", { query }, isCausalChainPage),
-    stopCausalChain: (rootId) => readHistory("stop_causal_chain", { rootId }, isCausalChain),
-    stopAllCausalChains: (projectId) => readHistory("stop_all_causal_chains", { projectId }, isStoppedChains),
+    listCausalChains: (query) => readHistory("list_causal_chains", { query }),
+    stopCausalChain: (rootId) => readHistory("stop_causal_chain", { rootId }),
+    stopAllCausalChains: (projectId) => readHistory("stop_all_causal_chains", { projectId }),
     listActivityPage: (query) =>
-      readHistory("list_activity_page", { query: query as TauriArgs<"list_activity_page">["query"] }, isActivityPage),
-    listQuotaHistory: (query) => readHistory("list_quota_history", { query }, isQuotaHistoryPage),
-    readProviderUsage: (query) => readHistory("read_provider_usage", { query }, isProviderUsage),
-    readTurnTranscript: (query) => readHistory("read_turn_transcript", { query }, isTurnTranscript),
-    getSeatBriefing: (seatId) => readHistory("get_seat_briefing", { seatId }, isSeatBriefing),
-    getDiagnostics: () => readHistory("get_diagnostics", NO_ARGS, isDiagnostics),
-    listActivity: async (options?: ListActivityOptions): Promise<ActivityWireEntry[]> => {
-      const internals = tauriInternals();
-      if (!internals) {
-        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Tauri IPC is not available in this window");
-      }
-      let payload: unknown;
-      try {
-        payload = await internals.invoke("list_activity", {
-          limit: options?.limit ?? null,
-          projectId: options?.projectId ?? null,
-        });
-      } catch (error) {
-        if (isUnboundTauriCommandError(error)) return [];
-        throw toDaemonClientError(error);
-      }
-      const validated = cloneValidActivityEntryList(payload);
-      if (!validated) {
-        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed list_activity payload from Tauri IPC");
-      }
-      return validated;
-    },
+      readHistory("list_activity_page", { query: query as TauriArgs<"list_activity_page">["query"] }),
+    listQuotaHistory: (query) => readHistory("list_quota_history", { query }),
+    readProviderUsage: (query) => readHistory("read_provider_usage", { query }),
+    readTurnTranscript: (query) => readHistory("read_turn_transcript", { query }),
+    getSeatBriefing: (seatId) => readHistory("get_seat_briefing", { seatId }),
+    getDiagnostics: () => readHistory("get_diagnostics", NO_ARGS),
+    listActivity: (options?: ListActivityOptions): Promise<ActivityWireEntry[]> =>
+      tauriInvoke("list_activity", {
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+        ...(options?.projectId !== undefined ? { projectId: options.projectId } : {}),
+      }),
     applyBuildEdit: (edit) => tauriInvoke("apply_build_edit", { edit }),
     undoBuildEdit: () => tauriInvoke("undo_build_edit", NO_ARGS),
     createProjectPod: async (draft, clientRequestId) => {
@@ -677,44 +578,39 @@ export function createTauriClient(): DaemonClient {
       const pod = await tauriInvoke("create_project_pod", {
         request: { clientRequestId: requestId, expectedDaemonEpoch, draft: { ...draft, repoPath: draft.repoPath } },
       });
-      if (!isCreatedProjectPod(pod)) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed Project Pod from Tauri IPC");
       if (lastTauriEpoch !== expectedDaemonEpoch || disposed) {
         throw new DaemonClientError("CONFLICT", "Project creation was superseded by a newer daemon session");
       }
       foundingRequests.delete(key);
-      return normalizeProjectPod(pod);
+      return pod;
     },
     abandonProjectPod: async (projectId) => {
       const expectedDaemonEpoch = lastTauriEpoch ?? (await refresher.fetchNow()).daemonEpoch;
       await tauriInvoke("abandon_project_pod", { projectId, expectedDaemonEpoch });
     },
-    completeLocalPath: async (prefix) => {
-      const paths = await tauriInvoke("complete_local_path", { prefix });
-      if (!isCompletedLocalPaths(paths)) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed directory completions from Tauri IPC");
-      return paths;
-    },
+    completeLocalPath: (prefix) => tauriInvoke("complete_local_path", { prefix }),
     relocateSeat: async (request) => {
       const expectedDaemonEpoch = await epoch();
-      return managed("relocate_seat", { request: { ...request, expectedDaemonEpoch } }, isManagedSeat, expectedDaemonEpoch);
+      return invokeFenced("relocate_seat", { request: { ...request, expectedDaemonEpoch } }, expectedDaemonEpoch);
     },
-    showDesktopNotification: (request) => managed("show_desktop_notification", request, isDesktopNotificationResult),
+    showDesktopNotification: (request) => invokeFenced("show_desktop_notification", request),
     setInterfaceScale: async (percent) => {
       if (!Number.isInteger(percent) || percent < 80 || percent > 150) {
         throw new DaemonClientError("INVALID_INPUT", "Interface scale must be a whole number from 80 to 150");
       }
-      await managed("set_interface_scale", { percent }, isTauriUnit);
+      await invokeFenced("set_interface_scale", { percent });
     },
-    getSettings: () => managed("get_settings", NO_ARGS, isGuildSettings),
+    getSettings: () => invokeFenced("get_settings", NO_ARGS),
     updateSettings: async (settings) => {
       if (!isWakeDebounceSeconds(settings.wakeDebounceSeconds)) {
         throw new DaemonClientError("INVALID_INPUT", "wakeDebounceSeconds must be from 0 to 120");
       }
       await tauriInvoke("update_settings", { settings });
     },
-    listDevices: () => managed("list_devices", NO_ARGS, isDeviceGrantList),
+    listDevices: () => invokeFenced("list_devices", NO_ARGS),
     revokeDevice: async (deviceId) => {
       const expectedDaemonEpoch = await epoch();
-      await managed("revoke_device", { deviceId, expectedDaemonEpoch }, isTauriUnit, expectedDaemonEpoch);
+      await invokeFenced("revoke_device", { deviceId, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     setCompanionPassphrase: (passphrase) => tauriInvoke("set_companion_passphrase", { passphrase }),
     createPairingChallenge: (payload) => tauriInvoke("create_pairing_challenge", payload),
@@ -734,7 +630,6 @@ export function createTauriClient(): DaemonClient {
     },
     resume: () => {
       if (disposed) return;
-      // Invalidate pre-reset in-flight snapshot GET before `rehydrate()` starts a fresh fetch (P1 #1).
       tauriScopeGen += 1;
       lastTauriEpoch = null;
       chat.resetLive();

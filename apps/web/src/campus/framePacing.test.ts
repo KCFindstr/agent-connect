@@ -8,7 +8,7 @@ import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestio
 import { transitionsFor } from "../features/whiteboard/whiteboardMeta";
 import { DemoScheduler } from "../services/demo/scheduler";
 import { createDemoSandboxClient } from "../services/demoSandbox";
-import { loadPersistedUi, parsePersistedUi, UI_PREF_KEYS, useUiStore } from "../stores/uiStore";
+import { loadPersistedUi, parsePersistedUi, UI_STORAGE_KEY, useUiStore } from "../stores/uiStore";
 import { applyGraphicsQuality, DEFAULT_GRAPHICS_QUALITY, isGraphicsQuality } from "../ui/lib/theme";
 import { Texture } from "three";
 
@@ -180,8 +180,7 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
   {
     assert(DEFAULT_GRAPHICS_QUALITY === "balanced", "default graphics quality is balanced");
     assert(isGraphicsQuality("eco") && !isGraphicsQuality("ultra"), "isGraphicsQuality validates exact union");
-    assert(UI_PREF_KEYS.graphicsQuality === "acr.ui.graphicsQuality", "dedicated graphicsQuality storage key");
-    assert(UI_PREF_KEYS.enterToSend === "acr.ui.enterToSend", "dedicated enterToSend storage key");
+    assert(UI_STORAGE_KEY === "acr.ui", "single JSON ui storage key");
 
     const parsedDefault = parsePersistedUi(null);
     assert(parsedDefault.graphicsQuality === "balanced", "default persisted graphicsQuality is balanced");
@@ -444,8 +443,8 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
       const live = useUiStore.getState();
       assert(!live.idleWanderingEnabled && !live.showSpeechBubbles && !live.showMinimap && live.showNameplates === "hover", "actions update campus and HUD state");
       const loaded = loadPersistedUi();
-      assert(!loaded.idleWanderingEnabled && !loaded.showSpeechBubbles && !loaded.showMinimap && loaded.showNameplates === "hover", "separate localStorage keys round-trip the four settings");
-      assert(storage.size === 4, "each setting owns one storage key");
+      assert(!loaded.idleWanderingEnabled && !loaded.showSpeechBubbles && !loaded.showMinimap && loaded.showNameplates === "hover", "single JSON localStorage key round-trips the four settings");
+      assert(storage.size === 1 && storage.has(UI_STORAGE_KEY), "all UI settings share one acr.ui storage key");
     } finally {
       if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor);
       else Reflect.deleteProperty(globalThis, "window");

@@ -49,7 +49,6 @@ import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
 import { randomId } from "./requestId";
 import { findApproval, patchPod, patchRuntime, patchSeat } from "./snapshotPatch";
 import { podThreadKey, seatThreadKey, threadKeyForTarget } from "./threadKeys";
-import { cloneValidSeatPersona, isSetupState } from "./wireGuards";
 import type { DaemonClient, TransportCapabilities } from "./types";
 
 const LATENCY_MS = 120;
@@ -389,11 +388,11 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     const excerpt = request.input.kind === "literal_prompt" ? request.input.text.trim().slice(0, 72) : null;
     const isZh = useLocaleStore.getState().locale === "zh-CN";
     logActivity({ kind: "turn_started", projectId: seat.projectId, seatId,
-      title: isZh ? seat.displayName + " ??????" : seat.displayName + " started a turn", detail: excerpt });
+      title: isZh ? `${seat.displayName} 开始了一个轮次` : `${seat.displayName} started a turn`, detail: excerpt });
     scheduler.after(5200, () => {
       const zhNow = useLocaleStore.getState().locale === "zh-CN";
       logActivity({ kind: "turn_completed", projectId: seat.projectId, seatId,
-        title: zhNow ? seat.displayName + " ?????" : seat.displayName + " finished a turn", detail: excerpt });
+        title: zhNow ? `${seat.displayName} 完成了本轮` : `${seat.displayName} finished a turn`, detail: excerpt });
     }, seatId);
   };
 
@@ -813,7 +812,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         completedAt: patch.completedAt === undefined ? setup.completedAt : patch.completedAt,
         lastStep: patch.lastStep === undefined ? setup.lastStep : patch.lastStep,
       };
-      if (!isSetupState(next)) throw new DaemonClientError("INVALID_INPUT", "Invalid setup state");
+      if (
+        (next.completedAt !== null && !Number.isFinite(Date.parse(next.completedAt))) ||
+        (next.lastStep !== null && !/^[A-Za-z0-9_-]{1,32}$/.test(next.lastStep))
+      ) {
+        throw new DaemonClientError("INVALID_INPUT", "Invalid setup state");
+      }
       setup = next;
       return { ...setup };
     }),
@@ -868,8 +872,10 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       const worn = world.snapshot.seatPersonas ?? {};
       const current = Object.hasOwn(worn, seatId) ? worn[seatId] : undefined;
       if ((current?.revision ?? 0) !== expectedRevision) throw new DaemonClientError("REVISION_CONFLICT", "The persona was changed meanwhile");
-      const clean = persona === null ? null : cloneValidSeatPersona(persona);
-      if (persona !== null && !clean) throw new DaemonClientError("INVALID_PERSONA", "The persona is not valid");
+      const clean = persona === null ? null : cloneOut(persona);
+      if (clean !== null && (!clean.personaId || (!clean.name.en && !clean.name.zh))) {
+        throw new DaemonClientError("INVALID_PERSONA", "The persona is not valid");
+      }
       if (current && JSON.stringify(current.persona) === JSON.stringify(clean)) return current;
       const record = { persona: clean, revision: expectedRevision + 1 };
       world.snapshot = { ...world.snapshot, seatPersonas: { ...worn, [seatId]: record } };

@@ -13,9 +13,8 @@ import {
   mergeActivityEntries,
   type ActivityFilterKind,
 } from "../features/activity/activityUtils";
-import { DaemonClientError, toDaemonClientError } from "../services/errors";
+import { toDaemonClientError } from "../services/errors";
 import type { DaemonClient, ListActivityOptions } from "../services/types";
-import { cloneValidActivityEntry, cloneValidActivityEntryList } from "../services/wireGuards";
 
 export interface ActivityHydrateOptions extends ListActivityOptions {
   /** Explicit `(sessionGen:daemonEpoch)` scope identity fencing in-flight fetches across rollovers. */
@@ -143,12 +142,8 @@ export const useActivityStore = create<ActivityStore>()((set, get) => ({
           ...(options?.projectId ? { projectId: options.projectId } : {}),
         });
         if (!isStillCurrent()) return;
-        const validated = cloneValidActivityEntryList(fetched);
-        if (!validated) {
-          throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed activity timeline payload");
-        }
         set((state) => {
-          const { entries, addedCount } = mergeActivityEntries(state.entries, validated, ACTIVITY_MAX_ENTRIES);
+          const { entries, addedCount } = mergeActivityEntries(state.entries, fetched, ACTIVITY_MAX_ENTRIES);
           const unreadCount =
             options?.countNewAsUnread && state.hydrated && !state.open
               ? state.unreadCount + addedCount
@@ -221,10 +216,8 @@ export const useActivityStore = create<ActivityStore>()((set, get) => ({
   },
 
   pushEntry: (entry, options) => {
-    const validated = cloneValidActivityEntry(entry);
-    if (!validated) return;
     set((state) => {
-      const { entries, isNew } = insertActivityEntry(state.entries, validated, ACTIVITY_MAX_ENTRIES);
+      const { entries, isNew } = insertActivityEntry(state.entries, entry, ACTIVITY_MAX_ENTRIES);
       return {
         entries,
         unreadCount: computeNextUnreadCount(state.unreadCount, state.open, options?.silent ? false : isNew),

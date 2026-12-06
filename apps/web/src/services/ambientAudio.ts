@@ -4,7 +4,7 @@
  * Guarantees:
  * - Zero external audio assets or network fetches (100% CSP `default-src 'self'` compliant).
  * - OFF by default (`enabled: false`, `volume: 0.25`) so audio never starts unsolicited.
- * - Atomic `localStorage` persistence under one JSON key `acr.audio.ambient` (with read fallback from legacy keys).
+ * - Atomic `localStorage` persistence under one JSON key `acr.audio.ambient`.
  * - Smooth linear fade-in (700 ms) and fade-out (450 ms) with full node/timer teardown on stop/dispose.
  * - Automatic fade-out & suspend when `document.visibilityState === "hidden"`, resuming when visible.
  */
@@ -12,9 +12,6 @@ import type { GuildTheme, LightingMood } from "../ui/lib/theme";
 import { DEFAULT_GUILD_THEME } from "../ui/lib/theme";
 
 export const AMBIENT_STORAGE_KEY = "acr.audio.ambient";
-/** Legacy per-field keys kept as read-only migration fallbacks. */
-export const AMBIENT_ENABLED_STORAGE_KEY = "acr.audio.ambientEnabled";
-export const AMBIENT_VOLUME_STORAGE_KEY = "acr.audio.ambientVolume";
 
 export const AMBIENT_FADE_IN_SEC = 0.7;
 export const AMBIENT_FADE_OUT_SEC = 0.45;
@@ -242,7 +239,7 @@ function defaultBrowserStorage(): AmbientStorage | null {
   }
 }
 
-/** Read atomic ambient preferences safely from storage (JSON key with legacy key fallback). */
+/** Read atomic ambient preferences safely from storage. */
 export function loadAmbientConfig(storage: AmbientStorage | null | undefined = defaultBrowserStorage()): AmbientConfig {
   if (!storage) return { ...DEFAULT_AMBIENT_CONFIG };
   try {
@@ -262,28 +259,9 @@ export function loadAmbientConfig(storage: AmbientStorage | null | undefined = d
       }
     }
   } catch {
-    // Restricted storage or malformed JSON: fall through to legacy keys / defaults.
+    // Restricted storage or malformed JSON: fall back to defaults.
   }
-
-  let enabled = DEFAULT_AMBIENT_CONFIG.enabled;
-  let volume = DEFAULT_AMBIENT_CONFIG.volume;
-  try {
-    const rawEnabled = storage.getItem(AMBIENT_ENABLED_STORAGE_KEY);
-    if (rawEnabled === "true") enabled = true;
-    else if (rawEnabled === "false") enabled = false;
-  } catch {
-    // Restricted storage: keep default OFF state.
-  }
-  try {
-    const rawVolume = storage.getItem(AMBIENT_VOLUME_STORAGE_KEY);
-    if (rawVolume !== null && rawVolume.trim() !== "") {
-      const parsed = Number(rawVolume);
-      volume = clampAmbientVolume(parsed, DEFAULT_AMBIENT_CONFIG.volume);
-    }
-  } catch {
-    // Restricted storage: keep default volume.
-  }
-  return { enabled, volume };
+  return { ...DEFAULT_AMBIENT_CONFIG };
 }
 
 /** Persist patched ambient preferences atomically under one JSON key without throwing on storage errors. */

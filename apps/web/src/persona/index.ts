@@ -1,4 +1,4 @@
-export { DEFAULT_PERSONA_ID, PERSONA_PRESETS, RETIRED_PRESET_IDS } from "./presets";
+export { DEFAULT_PERSONA_ID, PERSONA_PRESETS } from "./presets";
 export {
   DEFAULT_ASSIGNMENT,
   PERSONA_LIMITS,

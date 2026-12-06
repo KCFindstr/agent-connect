@@ -25,7 +25,6 @@ import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import { hudText } from "../../i18n/zh-CN.hud";
 import { useGuildStore, useUiStore } from "../../stores";
 import { HudOrbButton } from "./HudOrbButton";
 import { LanguageMenu } from "./LanguageMenu";
@@ -61,7 +60,7 @@ export function TopRightOrbCluster({
   activityUnread = 0,
   onToggleActivity,
 }: TopRightOrbClusterProps = {}): ReactElement {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const projectShowcaseOpen = useUiStore((state) => state.projectShowcaseOpen);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
   const showMinimap = useUiStore((state) => state.showMinimap);
@@ -74,7 +73,7 @@ export function TopRightOrbCluster({
 
   return (
     <div role="toolbar" aria-label={t("hud.toolbar")} className="pcr-hud-rail pointer-events-none">
-      <div role="group" aria-label={hudText(locale, "hud.rail.views")} className="pcr-hud-rail-group pointer-events-auto">
+      <div role="group" aria-label={t("hud.rail.views")} className="pcr-hud-rail-group pointer-events-auto">
         <HudOrbButton
           label={t("hud.projects")}
           icon={FolderKanban}
@@ -94,7 +93,7 @@ export function TopRightOrbCluster({
         />
         {onToggleActivity ? (
           <HudOrbButton
-            label={hudText(locale, "hud.activity")}
+            label={t("hud.activity")}
             icon={Activity}
             pressed={activityOpen}
             badge={activityUnread}
@@ -110,17 +109,17 @@ export function TopRightOrbCluster({
         <HudOrbButton label={t("hud.treasury")} icon={Trophy} onClick={() => ui().setStatsOpen(true)} />
         <HudOrbButton label={t("hud.roster")} icon={Users} onClick={() => ui().setRosterOpen(true)} />
       </div>
-      <div role="group" aria-label={hudText(locale, "hud.rail.canvas")} className="pcr-hud-rail-group pointer-events-auto">
+      <div role="group" aria-label={t("hud.rail.canvas")} className="pcr-hud-rail-group pointer-events-auto">
         {showMinimap ? <HudOrbButton label={t("hud.minimap")} icon={MapIcon} pressed={minimapOpen} onClick={() => ui().toggleMinimap()} /> : null}
         <HudOrbButton
-          label={zenMode ? hudText(locale, "hud.zen.exit") : hudText(locale, "hud.zen.enter")}
+          label={zenMode ? t("hud.zen.exit") : t("hud.zen.enter")}
           icon={zenMode ? Eye : EyeOff}
           pressed={zenMode}
           aria-keyshortcuts="H"
           onClick={() => ui().toggleZenMode()}
         />
       </div>
-      <div role="group" aria-label={hudText(locale, "hud.rail.system")} className="pcr-hud-rail-group pointer-events-auto">
+      <div role="group" aria-label={t("hud.rail.system")} className="pcr-hud-rail-group pointer-events-auto">
         <HudOrbButton
           label={activeDevices > 0 ? t("hud.companion.on", { count: activeDevices }) : t("hud.companion.off")}
           icon={Smartphone}

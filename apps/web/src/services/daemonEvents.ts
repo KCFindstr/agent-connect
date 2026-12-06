@@ -7,7 +7,7 @@ import type { ChatWireEntry, DaemonEvent, ProjectId } from "@acr/shared-types";
 
 import { chatEntryForUi } from "./chatHistory";
 import type { ClientEventEmitter } from "./emitter";
-import { cloneValidDaemonEvent } from "./wireGuards";
+import { seatNoticeCode } from "./seatNotices";
 
 export interface DaemonEventSinks {
   shouldShowChat?: (entry: ChatWireEntry) => boolean;
@@ -17,9 +17,7 @@ export interface DaemonEventSinks {
   refreshLedgers: () => void;
 }
 
-export function dispatchDaemonEvent(rawEvent: DaemonEvent, emitter: ClientEventEmitter, sinks: DaemonEventSinks): void {
-  const event = cloneValidDaemonEvent(rawEvent);
-  if (!event) return;
+export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmitter, sinks: DaemonEventSinks): void {
   switch (event.kind) {
     case "command_catalog_updated":
     case "turn_changes_updated":
@@ -34,10 +32,13 @@ export function dispatchDaemonEvent(rawEvent: DaemonEvent, emitter: ClientEventE
     case "prompt_queue_updated":
       emitter.emit(event);
       return;
-    case "seat_notice":
-      emitter.emit(event);
-      if (event.code === "project_settings_changed") sinks.refreshSnapshot();
+    case "seat_notice": {
+      const code = seatNoticeCode(event.code);
+      if (!code) return;
+      emitter.emit(code === event.code ? event : { ...event, code });
+      if (code === "project_settings_changed") sinks.refreshSnapshot();
       return;
+    }
     case "chat_upsert":
       for (const entry of event.entries) {
         if (sinks.shouldShowChat?.(entry) !== false) {

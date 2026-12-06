@@ -5,10 +5,10 @@
  */
 import type { ActivityWireEntry, ActivityWireKind, ProjectId } from "@acr/shared-types";
 
-import type { Locale, TranslationParams } from "../../i18n/types";
-import { EN_ACTIVITY, type ActivityTranslationKey } from "../../i18n/en.activity";
-import { ZH_CN_ACTIVITY } from "../../i18n/zh-CN.activity";
+import { translate, type Locale, type TranslationKey, type TranslationParams } from "../../i18n";
 import type { ToneName } from "../../ui/lib/tones";
+
+export type ActivityTranslationKey = Extract<TranslationKey, `activity.${string}`>;
 
 export const ACTIVITY_MAX_ENTRIES = 200;
 
@@ -214,25 +214,13 @@ export function computeNextUnreadCount(currentUnread: number, isOpen: boolean, i
   return isNew ? currentUnread + 1 : currentUnread;
 }
 
-const TOKEN_PATTERN = /\{(\w+)\}/g;
-
-/**
- * Format an activity i18n message directly against `EN_ACTIVITY` / `ZH_CN_ACTIVITY` so the
- * activity feature compiles standalone before and after the dictionaries are spread into `en.ts`.
- */
+/** Format an activity i18n message for the given locale. */
 export function formatActivityMessage(
   locale: Locale,
   key: ActivityTranslationKey,
   params?: TranslationParams,
 ): string {
-  const dict = locale === "zh-CN" ? ZH_CN_ACTIVITY : EN_ACTIVITY;
-  const template = dict[key];
-  if (!params) return template;
-  return template.replace(TOKEN_PATTERN, (match: string, name: string) => {
-    const value = params[name];
-    if (value === undefined) return match;
-    return typeof value === "number" ? String(value) : value;
-  });
+  return translate(locale, key, params);
 }
 
 const MINUTE_MS = 60_000;

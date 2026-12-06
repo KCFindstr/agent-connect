@@ -3,7 +3,7 @@ import type { AutonomyMode, SeatId } from "@acr/shared-types";
 
 import type { Locale } from "../i18n";
 import { PORTRAIT_FAMILIES, resolvePortraitFamily } from "../ui/lib/assets";
-import { DEFAULT_PERSONA_ID, PERSONA_PRESETS, RETIRED_PRESET_IDS } from "./presets";
+import { DEFAULT_PERSONA_ID, PERSONA_PRESETS } from "./presets";
 import type { LocalizedText, Persona, PersonaAssignment, PersonaLineKind, PersonaStrength } from "./types";
 import { PERSONA_LINE_KINDS, PERSONA_STRENGTHS } from "./types";
 
@@ -96,7 +96,7 @@ export function parsePersonaData(raw: string | null): PersonaData {
     if (!isRecord(entry)) continue;
     const strength = PERSONA_STRENGTHS.find((s) => s === entry.strength) ?? DEFAULT_STRENGTH;
     const rawId = typeof entry.personaId === "string" ? entry.personaId.slice(0, 64) : null;
-    seats[seatId] = { personaId: rawId && !RETIRED_PRESET_IDS.has(rawId) ? rawId : null, strength };
+    seats[seatId] = { personaId: rawId || null, strength };
   }
   return { customs: [...customs.values()], seats };
 }

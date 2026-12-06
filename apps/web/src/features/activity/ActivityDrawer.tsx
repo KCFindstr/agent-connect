@@ -27,8 +27,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
-import type { ActivityTranslationKey } from "../../i18n/en.activity";
-import type { TranslationParams } from "../../i18n/types";
 import { ACTIVITY_DRAWER_WIDTH_PX, useActivityStore } from "../../stores/activityStore";
 import { seatNoticeCode, seatNoticeText } from "../../services/seatNotices";
 import { getClient } from "../../stores/guild/support";
@@ -50,7 +48,6 @@ import {
   activityKindLabelKey,
   activityToneOf,
   filterActivityEntries,
-  formatActivityMessage,
   formatRelativeTimestamp,
   searchActivityEntries,
   type ActivityFilterKind,
@@ -223,12 +220,6 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [query, setQuery] = useState("");
 
-  const ta = useCallback(
-    (key: ActivityTranslationKey, params?: TranslationParams): string =>
-      formatActivityMessage(locale, key, params),
-    [locale],
-  );
-
   const handleRefresh = useCallback((): void => {
     try {
       const client = getClient();
@@ -281,10 +272,10 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
 
   const projectOptions = useMemo<GuildSelectOption<ProjectId | "all">[]>(
     () => [
-      { value: "all", label: ta("activity.projectFilter.all") },
+      { value: "all", label: t("activity.projectFilter.all") },
       ...pods.map((pod) => ({ value: pod.id, label: pod.name })),
     ],
-    [pods, ta],
+    [pods, t],
   );
 
   const hasActiveFilter = filterKind !== "all" || effectiveProjectId !== "all" || query.trim() !== "";
@@ -310,33 +301,33 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
       }
       pushToast({
         tone: "warning",
-        title: ta("activity.title"),
+        title: t("activity.title"),
         message: locale === "zh-CN" ? "目标角色或项目小队已不存在。" : "That companion or project pod is no longer active.",
       });
     },
-    [onFocusSeat, onFocusProject, isDesktop, closeDrawer, locale, ta],
+    [onFocusSeat, onFocusProject, isDesktop, closeDrawer, locale, t],
   );
 
   const resolveJump = useCallback(
     (entry: ActivityWireEntry, seat: SeatInstance | null, pod: ProjectPod | null): ActivityJump | null => {
       if (entry.seatId && seat && onFocusSeat) {
-        return { label: ta("activity.jump.seat", { name: seat.displayName }), target: "seat" };
+        return { label: t("activity.jump.seat", { name: seat.displayName }), target: "seat" };
       }
       if (entry.projectId && pod && onFocusProject) {
-        return { label: ta("activity.jump.project", { name: pod.name }), target: "project" };
+        return { label: t("activity.jump.project", { name: pod.name }), target: "project" };
       }
       return null;
     },
-    [onFocusSeat, onFocusProject, ta],
+    [onFocusSeat, onFocusProject, t],
   );
 
   return (
     <GuildDrawer
       open={open}
       onClose={closeDrawer}
-      title={ta("activity.title")}
-      subtitle={ta("activity.subtitle")}
-      aria-label={ta("activity.ariaLabel")}
+      title={t("activity.title")}
+      subtitle={t("activity.subtitle")}
+      aria-label={t("activity.ariaLabel")}
       icon={<Activity size={18} strokeWidth={2.3} />}
       modal={false}
       defaultWidth={ACTIVITY_DRAWER_WIDTH_PX}
@@ -350,8 +341,8 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
           variant="ghost"
           iconOnly
           loading={loading}
-          aria-label={ta("activity.refresh")}
-          title={ta("activity.refresh")}
+          aria-label={t("activity.refresh")}
+          title={t("activity.refresh")}
           onClick={handleRefresh}
         >
           <RefreshCw size={14} strokeWidth={2.4} />
@@ -364,11 +355,11 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
         padding="sm"
         flourishes={false}
         innerBorder={false}
-        aria-label={ta("activity.filter.ariaLabel")}
+        aria-label={t("activity.filter.ariaLabel")}
         bodyClassName="flex flex-col gap-2"
       >
-        <GuildTextField size="sm" type="search" aria-label={ta("activity.search")} placeholder={ta("activity.search")} leadingIcon={<Search size={14} />} value={query} maxLength={120} onValueChange={setQuery} />
-        <div role="group" aria-label={ta("activity.filter.ariaLabel")} className="pcr-filter-chips">
+        <GuildTextField size="sm" type="search" aria-label={t("activity.search")} placeholder={t("activity.search")} leadingIcon={<Search size={14} />} value={query} maxLength={120} onValueChange={setQuery} />
+        <div role="group" aria-label={t("activity.filter.ariaLabel")} className="pcr-filter-chips">
           {ACTIVITY_FILTER_KINDS.map((kind: ActivityFilterKind) => {
             const active = filterKind === kind;
             const KindIcon = FILTER_ICON[kind];
@@ -381,7 +372,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
                 className="pcr-filter-chip"
               >
                 {KindIcon ? <KindIcon size={12} strokeWidth={2.4} aria-hidden="true" /> : null}
-                <span className="leading-none">{ta(activityFilterLabelKey(kind))}</span>
+                <span className="leading-none">{t(activityFilterLabelKey(kind))}</span>
               </button>
             );
           })}
@@ -391,19 +382,19 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
           <div className="flex items-center justify-between gap-2">
             <GuildSelect<ProjectId | "all">
               size="sm"
-              aria-label={ta("activity.projectFilter.ariaLabel")}
+              aria-label={t("activity.projectFilter.ariaLabel")}
               value={effectiveProjectId}
               onChange={setFilterProject}
               options={projectOptions}
               className="min-w-0 flex-1"
             />
             <span className="flex-none text-[11px] font-semibold text-ink-muted tabular-nums">
-              {ta("activity.count", { shown: visibleEntries.length, total: totalCount })}
+              {t("activity.count", { shown: visibleEntries.length, total: totalCount })}
             </span>
           </div>
         ) : entries.length > 0 ? (
           <p className="text-end text-[11px] font-semibold text-ink-muted tabular-nums">
-            {ta("activity.count", { shown: visibleEntries.length, total: totalCount })}
+            {t("activity.count", { shown: visibleEntries.length, total: totalCount })}
           </p>
         ) : null}
       </GuildPanel>
@@ -427,7 +418,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
 
       {loading && entries.length === 0 ? (
         <GuildPanel variant="vellum" padding="md" flourishes={false} innerBorder={false}>
-          <p className="text-center text-[13px] font-semibold text-ink-muted">{ta("activity.loading")}</p>
+          <p className="text-center text-[13px] font-semibold text-ink-muted">{t("activity.loading")}</p>
         </GuildPanel>
       ) : visibleEntries.length === 0 && !error ? (
         <GuildPanel
@@ -437,9 +428,9 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
           innerBorder={false}
           bodyClassName="flex flex-col items-center gap-2 text-center"
         >
-          <p className="pcr-display text-[14px] text-ink">{ta("activity.empty.title")}</p>
+          <p className="pcr-display text-[14px] text-ink">{t("activity.empty.title")}</p>
           <p className="text-[12px] leading-relaxed text-ink-muted">
-            {hasActiveFilter ? ta("activity.empty.filtered") : ta("activity.empty.all")}
+            {hasActiveFilter ? t("activity.empty.filtered") : t("activity.empty.all")}
           </p>
           {hasActiveFilter ? (
             <GuildButton
@@ -451,12 +442,12 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
                 setQuery("");
               }}
             >
-              {ta("activity.empty.reset")}
+              {t("activity.empty.reset")}
             </GuildButton>
           ) : null}
         </GuildPanel>
       ) : (
-        <ol aria-label={ta("activity.ariaLabel")} className="flex flex-col gap-2">
+        <ol aria-label={t("activity.ariaLabel")} className="flex flex-col gap-2">
           {visibleEntries.map((entry) => {
             const seat = entry.seatId ? (seatsById.get(entry.seatId) ?? null) : null;
             const pod = entry.projectId ? (podsById.get(entry.projectId) ?? null) : null;
@@ -468,7 +459,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
                 seat={seat}
                 pod={pod}
                 relativeTime={formatRelativeTimestamp(entry.createdAt, locale, nowMs)}
-                kindLabel={ta(activityKindLabelKey(entry.kind))}
+                kindLabel={t(activityKindLabelKey(entry.kind))}
                 jump={jump}
                 onJump={jump ? () => handleJump(entry) : null}
               />
@@ -479,7 +470,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
       {older.error ? <p role="alert" className="text-center text-[12.5px] font-semibold text-rose-deep">{older.error}</p> : null}
       {older.available || older.loading ? (
         <GuildButton size="xs" variant="ghost" loading={older.loading} onClick={older.showOlder} className="self-center">
-          {ta(hasActiveFilter ? "activity.older.filtered" : "activity.older")}
+          {t(hasActiveFilter ? "activity.older.filtered" : "activity.older")}
         </GuildButton>
       ) : null}
     </GuildDrawer>

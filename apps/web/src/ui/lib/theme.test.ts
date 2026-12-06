@@ -1,12 +1,10 @@
 /**
  * Unit tests for Guild theme model, pack ID mapping, SSR-safe root appliers, dynamic meta sync,
- * themed asset URL routing, and uiStore atomic per-key persistence / cross-tab live sync / storage resilience.
+ * themed asset URL routing, and uiStore single-key JSON persistence / cross-tab live sync / storage resilience.
  */
 import {
-  UI_PREF_KEYS,
   UI_STORAGE_KEY,
   attachUiStorageSync,
-  clearUiFailedWriteBaselines,
   loadPersistedUi,
   parsePersistedUi,
   useUiStore,
@@ -167,7 +165,6 @@ function withMockBrowser<T>(
 }
 
 function resetUiStoreDefaults(): void {
-  clearUiFailedWriteBaselines();
   useUiStore.setState({
     guildTheme: DEFAULT_GUILD_THEME,
     lightingMood: "morning",
@@ -295,34 +292,30 @@ export function runThemeTests(): { passed: number } {
   });
   passed += 1;
 
-  // 7. Atomic per-preference keys & legacy fallback (concurrent cross-tab writes touch disjoint keys).
-  const atomicDoc = createMockDocument();
-  const atomicStorage = createMockStorage({
+  // 7. Single-key JSON persistence under `acr.ui`.
+  const persistDoc = createMockDocument();
+  const persistStorage = createMockStorage({
     [UI_STORAGE_KEY]: JSON.stringify({ guildTheme: "fantasy", lightingMood: "morning", minimapOpen: true }),
   });
-  const atomicWin = createMockWindow(atomicStorage);
-  withMockBrowser(atomicDoc, atomicWin, () => {
+  const persistWin = createMockWindow(persistStorage);
+  withMockBrowser(persistDoc, persistWin, () => {
     resetUiStoreDefaults();
-    // Legacy acr.ui fallback loads seamlessly when independent keys are absent.
-    const migrated = loadPersistedUi();
-    assert(migrated.guildTheme === "fantasy", "legacy fallback loads guildTheme");
-    assert(migrated.minimapOpen === true, "legacy fallback loads minimapOpen");
+    const initial = loadPersistedUi();
+    assert(initial.guildTheme === "fantasy", "loads guildTheme from acr.ui");
+    assert(initial.minimapOpen === true, "loads minimapOpen from acr.ui");
 
-    // Simulate Tab A saving cyberpunk under its own key while Tab B saves afternoon under its own key.
-    atomicStorage.setItem(UI_PREF_KEYS.guildTheme, "cyberpunk");
+    useUiStore.getState().setGuildTheme("cyberpunk");
     useUiStore.getState().setLightingMood("afternoon");
-    assert(atomicStorage.getItem(UI_PREF_KEYS.guildTheme) === "cyberpunk", "mood write must not touch theme key");
-    assert(atomicStorage.getItem(UI_PREF_KEYS.lightingMood) === "afternoon", "mood write updates mood key");
+    assert(persistStorage.data.size === 1 && persistStorage.data.has(UI_STORAGE_KEY), "stores all prefs under one acr.ui JSON key");
     const combined = loadPersistedUi();
-    assert(combined.guildTheme === "cyberpunk", "combined load preserves Tab A cyberpunk");
-    assert(combined.lightingMood === "afternoon", "combined load preserves Tab B afternoon");
-    assert(combined.minimapOpen === true, "combined load preserves legacy minimapOpen");
+    assert(combined.guildTheme === "cyberpunk", "round-trips guildTheme");
+    assert(combined.lightingMood === "afternoon", "round-trips lightingMood");
 
-    // Corrupted legacy JSON does not block atomic writes or reads of independent keys.
-    atomicStorage.setItem(UI_STORAGE_KEY, "{not-valid-json");
+    // Corrupted JSON falls back cleanly and subsequent writes recover the key.
+    persistStorage.setItem(UI_STORAGE_KEY, "{not-valid-json");
+    assert(loadPersistedUi().guildTheme === DEFAULT_GUILD_THEME, "corrupt acr.ui falls back to default theme");
     useUiStore.getState().setGuildTheme("fantasy");
-    assert(atomicStorage.getItem(UI_PREF_KEYS.guildTheme) === "fantasy", "atomic write succeeds with corrupt legacy key");
-    assert(loadPersistedUi().guildTheme === "fantasy", "atomic read ignores corrupt legacy key");
+    assert(loadPersistedUi().guildTheme === "fantasy", "write recovers corrupt acr.ui key");
     resetUiStoreDefaults();
   });
   passed += 1;
@@ -345,23 +338,14 @@ export function runThemeTests(): { passed: number } {
       });
       assert(useUiStore.getState().guildTheme === "modern", "unrelated storage key must be ignored");
 
-      // Cross-tab updates on independent keys sync store + DOM + meta with zero echo writes.
-      syncStorage.data.set(UI_PREF_KEYS.guildTheme, "cyberpunk");
-      syncStorage.data.set(UI_PREF_KEYS.lightingMood, "lantern-evening");
-      syncStorage.data.set(UI_PREF_KEYS.reduceMotionOverride, "reduce");
+      // Cross-tab update on `acr.ui` syncs store + DOM + meta with zero echo writes.
+      syncStorage.data.set(
+        UI_STORAGE_KEY,
+        JSON.stringify({ guildTheme: "cyberpunk", lightingMood: "lantern-evening", reduceMotionOverride: true }),
+      );
       syncWin.dispatchStorage({
-        key: UI_PREF_KEYS.guildTheme,
-        newValue: "cyberpunk",
-        storageArea: syncStorage as unknown as Storage,
-      });
-      syncWin.dispatchStorage({
-        key: UI_PREF_KEYS.lightingMood,
-        newValue: "lantern-evening",
-        storageArea: syncStorage as unknown as Storage,
-      });
-      syncWin.dispatchStorage({
-        key: UI_PREF_KEYS.reduceMotionOverride,
-        newValue: "reduce",
+        key: UI_STORAGE_KEY,
+        newValue: syncStorage.data.get(UI_STORAGE_KEY) ?? null,
         storageArea: syncStorage as unknown as Storage,
       });
       assert(useUiStore.getState().guildTheme === "cyberpunk", "storage event syncs guildTheme");
@@ -377,16 +361,6 @@ export function runThemeTests(): { passed: number } {
       // Queued stale storage event must NOT revert a newer local selection in live storage!
       useUiStore.getState().setLightingMood("afternoon");
       const writesAfterLocal = syncStorage.writeCount;
-      assert(syncStorage.getItem(UI_PREF_KEYS.lightingMood) === "afternoon", "local save updated live mood key");
-      syncWin.dispatchStorage({
-        key: UI_PREF_KEYS.lightingMood,
-        newValue: "morning",
-        storageArea: syncStorage as unknown as Storage,
-      });
-      assert(
-        useUiStore.getState().lightingMood === "afternoon",
-        "stale queued storage event must not revert newer live lightingMood",
-      );
       syncWin.dispatchStorage({
         key: UI_STORAGE_KEY,
         newValue: JSON.stringify({ guildTheme: "modern", lightingMood: "morning" }),
@@ -394,7 +368,7 @@ export function runThemeTests(): { passed: number } {
       });
       assert(
         useUiStore.getState().lightingMood === "afternoon" && useUiStore.getState().guildTheme === "cyberpunk",
-        "stale legacy storage event must not override live independent keys",
+        "stale queued storage event must not revert newer live acr.ui",
       );
       assert(syncStorage.writeCount === writesAfterLocal, "queued storage handling must not echo-write");
 
@@ -408,25 +382,6 @@ export function runThemeTests(): { passed: number } {
       assert(useUiStore.getState().guildTheme === DEFAULT_GUILD_THEME, "storage clear resets guildTheme to default");
       assert(useUiStore.getState().lightingMood === "morning", "storage clear resets lightingMood to morning");
       assert(syncStorage.writeCount === writesAfterLocal, "storage clear sync must not echo-write to localStorage");
-
-      // P1-1 regression: explicit selection matching in-memory state still writes against live storage.
-      // Tab A is on "morning"; Tab B writes "afternoon"; Tab A clicks "morning" BEFORE queued event arrives.
-      syncStorage.data.set(UI_PREF_KEYS.lightingMood, "afternoon");
-      assert(useUiStore.getState().lightingMood === "morning", "Tab A still holds morning in memory");
-      useUiStore.getState().setLightingMood("morning");
-      assert(
-        syncStorage.getItem(UI_PREF_KEYS.lightingMood) === "morning",
-        "explicit selection matching local state must overwrite stale live storage",
-      );
-      syncWin.dispatchStorage({
-        key: UI_PREF_KEYS.lightingMood,
-        newValue: "afternoon",
-        storageArea: syncStorage as unknown as Storage,
-      });
-      assert(
-        useUiStore.getState().lightingMood === "morning",
-        "queued storage event must not override Tab A newer explicit morning selection",
-      );
     } finally {
       detach();
       resetUiStoreDefaults();
@@ -434,7 +389,7 @@ export function runThemeTests(): { passed: number } {
   });
   passed += 1;
 
-  // 9. Corrupt / prototype-property strings, strict acr.ui.motion allowlist, & split read/write-denied storage.
+  // 9. Corrupt / prototype-property values & read/write-denied storage safety.
   const badParsed = parsePersistedUi(
     JSON.stringify({ guildTheme: "constructor", lightingMood: "__proto__", reduceMotionOverride: "yes" }),
   );
@@ -443,35 +398,6 @@ export function runThemeTests(): { passed: number } {
   assert(badParsed.reduceMotionOverride === null, "non-boolean reduceMotionOverride falls back to null");
   const malformedParsed = parsePersistedUi("{broken");
   assert(malformedParsed.guildTheme === DEFAULT_GUILD_THEME, "malformed JSON falls back to default");
-
-  const corruptKeyStorage = createMockStorage({
-    [UI_PREF_KEYS.guildTheme]: "constructor",
-    [UI_PREF_KEYS.lightingMood]: "toString",
-    [UI_PREF_KEYS.reduceMotionOverride]: "__proto__",
-  });
-  withMockBrowser(createMockDocument(), createMockWindow(corruptKeyStorage), () => {
-    const loaded = loadPersistedUi();
-    assert(loaded.guildTheme === DEFAULT_GUILD_THEME, "corrupt theme key falls back to default");
-    assert(loaded.lightingMood === "morning", "corrupt mood key falls back to morning");
-    assert(loaded.reduceMotionOverride === null, "corrupt motion key falls back to null");
-  });
-
-  // P2-2 regression: atomic acr.ui.motion strictly rejects "true"/"false" (legacy JSON still accepts booleans).
-  const strictMotionStorage = createMockStorage({
-    [UI_STORAGE_KEY]: JSON.stringify({ reduceMotionOverride: true }),
-    [UI_PREF_KEYS.reduceMotionOverride]: "true",
-  });
-  withMockBrowser(createMockDocument(), createMockWindow(strictMotionStorage), () => {
-    assert(loadPersistedUi().reduceMotionOverride === null, 'atomic acr.ui.motion rejects "true"');
-    strictMotionStorage.data.set(UI_PREF_KEYS.reduceMotionOverride, "false");
-    assert(loadPersistedUi().reduceMotionOverride === null, 'atomic acr.ui.motion rejects "false"');
-    strictMotionStorage.data.set(UI_PREF_KEYS.reduceMotionOverride, "reduce");
-    assert(loadPersistedUi().reduceMotionOverride === true, 'atomic acr.ui.motion accepts "reduce"');
-    strictMotionStorage.data.set(UI_PREF_KEYS.reduceMotionOverride, "full");
-    assert(loadPersistedUi().reduceMotionOverride === false, 'atomic acr.ui.motion accepts "full"');
-    strictMotionStorage.data.delete(UI_PREF_KEYS.reduceMotionOverride);
-    assert(loadPersistedUi().reduceMotionOverride === true, "legacy acr.ui boolean still works when atomic key is absent");
-  });
 
   // 9a. Read-denied storage (getItem throws, setItem succeeds).
   const readDeniedDoc = createMockDocument();
@@ -492,24 +418,16 @@ export function runThemeTests(): { passed: number } {
     assert(loaded.lightingMood === "morning", "throwing getItem falls back to morning mood");
   });
 
-  // 9b. Write-denied storage + R3 P1-2 / R4 P1-1 & P2-1 regressions.
+  // 9b. Write-denied storage updates in-memory store & DOM safely without throwing.
   const writeDeniedDoc = createMockDocument();
-  const backing = createMockStorage({
-    [UI_PREF_KEYS.guildTheme]: "modern",
-    [UI_PREF_KEYS.lightingMood]: "afternoon",
-  });
   let writeDeniedSetAttempts = 0;
-  let denyWrites = true;
-  let denyReads = false;
   const writeDeniedStorage = {
-    getItem(key: string) {
-      if (denyReads) throw new Error("SecurityError: transient read failure");
-      return backing.getItem(key);
+    getItem() {
+      throw new Error("SecurityError: read blocked");
     },
-    setItem(key: string, value: string) {
+    setItem() {
       writeDeniedSetAttempts += 1;
-      if (denyWrites) throw new Error("QuotaExceededError: write blocked");
-      backing.setItem(key, value);
+      throw new Error("QuotaExceededError: write blocked");
     },
   };
   const writeDeniedWin = createMockWindow(writeDeniedStorage);
@@ -525,55 +443,15 @@ export function runThemeTests(): { passed: number } {
       assert(writeDeniedDoc.documentElement.dataset.guildTheme === "cyberpunk", "DOM updates when setItem throws");
       assert(writeDeniedDoc.themeColorMeta.content === "#070A18", "meta theme-color updates when setItem throws");
 
-      // R4 P1-1 regression: transient read error during a queued storage event must NOT clear baseline or reset UI.
-      denyReads = true;
+      // Transient read failure during a storage event preserves in-memory choices.
       writeDeniedWin.dispatchStorage({
-        key: UI_PREF_KEYS.lightingMood,
-        newValue: "afternoon",
+        key: UI_STORAGE_KEY,
+        newValue: null,
         storageArea: writeDeniedStorage as unknown as Storage,
       });
       assert(
         useUiStore.getState().lightingMood === "lantern-evening",
-        "transient read error must preserve session-only lightingMood",
-      );
-      denyReads = false;
-
-      // Subsequent readable storage event rereading the exact same stored baseline ("afternoon") STILL preserves "lantern-evening"!
-      writeDeniedWin.dispatchStorage({
-        key: UI_PREF_KEYS.lightingMood,
-        newValue: "afternoon",
-        storageArea: writeDeniedStorage as unknown as Storage,
-      });
-      assert(
-        useUiStore.getState().lightingMood === "lantern-evening",
-        "unchanged storage baseline must still preserve session-only lightingMood after transient read outage",
-      );
-
-      // When another tab genuinely changes live storage to a different value ("morning"), clear baseline & sync!
-      backing.data.set(UI_PREF_KEYS.lightingMood, "morning");
-      writeDeniedWin.dispatchStorage({
-        key: UI_PREF_KEYS.lightingMood,
-        newValue: "morning",
-        storageArea: writeDeniedStorage as unknown as Storage,
-      });
-      assert(
-        useUiStore.getState().lightingMood === "morning",
-        "genuinely different cross-tab value clears failed-write baseline and syncs",
-      );
-
-      // R4 P2-1 regression: after write recovery deletes the baseline, a later cross-tab event back to the old baseline ("modern") IS adopted!
-      denyWrites = false;
-      useUiStore.getState().setGuildTheme("fantasy");
-      assert(backing.getItem(UI_PREF_KEYS.guildTheme) === "fantasy", "recovered write persists theme cleanly");
-      backing.data.set(UI_PREF_KEYS.guildTheme, "modern");
-      writeDeniedWin.dispatchStorage({
-        key: UI_PREF_KEYS.guildTheme,
-        newValue: "modern",
-        storageArea: writeDeniedStorage as unknown as Storage,
-      });
-      assert(
-        useUiStore.getState().guildTheme === "modern",
-        "recovered write must delete failed-write baseline so later cross-tab revert to old baseline is adopted",
+        "read failure during storage event preserves session-only lightingMood",
       );
     } finally {
       detach();

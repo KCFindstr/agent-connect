@@ -39,9 +39,8 @@ export function signOutThisTab(): void {
   clearCompanionSession();
 }
 
-/** Pairing challenge id carried by the QR link (`?challenge=<id>`, with `?c=<id>` fallback). */
+/** Pairing challenge id carried by the QR link (`?challenge=<id>`). */
 export function challengeFromLocation(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  const value = params.get("challenge") ?? params.get("c");
+  const value = new URLSearchParams(window.location.search).get("challenge");
   return value && /^[\w.-]{4,128}$/.test(value) ? value : null;
 }

@@ -40,7 +40,6 @@ import { createChatProjection, chatEntryForUi } from "./chatHistory";
 import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
-import { isActivityPage, isQuotaHistoryPage, isUsagePage, isChatHistoryAround, isSearchPage } from "./historyGuards";
 import { assertValidProjectPatch } from "./projectPatch";
 import { newClientRequestId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
@@ -48,26 +47,31 @@ import { createSnapshotRefresher } from "./snapshotRefresher";
 import type { ApprovalDeliveryOutcome, ConnectionState, DaemonClient, ListActivityOptions, TransportCapabilities } from "./types";
 import type { Guard } from "./wireGuards";
 import {
-  cloneValidCompanionWsFrame,
   isActivityEntryList,
+  isActivityPage,
   isPromptAttachment,
   isAttachmentMime,
   isAdmissionAck,
   isQueuedPromptList, isUpdateQueuedPromptResult, isCancelQueuedPromptResult, isSteerQueuedPromptResult,
   isApprovalFullPayloadView,
   isChatHistory,
+  isChatHistoryAround,
   isCommandCatalog,
   isCommandInvokeResponse,
   isCompanionProjectSummary,
   isCompanionSnapshot,
   isCompanionHarnessHealthList,
+  isCompanionWsFrame,
   isDeviceGrantList,
   isFourLedgers,
   isGuildSettings,
   isInterruptResponse,
+  isQuotaHistoryPage,
   isRecord,
   isNoContent,
   isRewardEvent,
+  isSearchPage,
+  isUsagePage,
   isWhiteboardPostResult,
   isWhiteboardSnapshot,
   isWhiteboardTask,
@@ -620,13 +624,12 @@ export function createCompanionClient(): DaemonClient {
     ws.onmessage = (message: MessageEvent<unknown>) => {
       if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
       const rawFrame = typeof message.data === "string" ? safeJson(message.data) : undefined;
-      const frame = cloneValidCompanionWsFrame(rawFrame);
-      if (!frame) {
+      if (!isCompanionWsFrame(rawFrame)) {
         console.warn("[companion] dropped a malformed WebSocket frame");
         return;
       }
-      if (!greeted && frame.kind !== "hello") return;
-      handleFrame(frame, () => {
+      if (!greeted && rawFrame.kind !== "hello") return;
+      handleFrame(rawFrame, () => {
         if (socket !== ws || mySocketGen !== socketGen || disposed || unauthorized) return;
         greeted = true;
         attempt = 0;
@@ -930,19 +933,7 @@ export function createCompanionClient(): DaemonClient {
       if (options?.projectId) {
         query.set("projectId", options.projectId);
       }
-      try {
-        return await send("GET /api/v1/activity", { query }, isActivityEntryList);
-      } catch (error) {
-        const typed = toDaemonClientError(error);
-        if (
-          typed.code === "NOT_FOUND" ||
-          typed.code === "UNAVAILABLE_ON_REMOTE" ||
-          (typed.code === "SERVICE_UNAVAILABLE" && /^HTTP (404|405|501)$/.test(typed.message))
-        ) {
-          return [];
-        }
-        throw error;
-      }
+      return send("GET /api/v1/activity", { query }, isActivityEntryList);
     },
     applyBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),
     undoBuildEdit: () => unsupported(TRANSPORT, "Build Mode"),

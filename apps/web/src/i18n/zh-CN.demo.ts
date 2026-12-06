@@ -1,8 +1,11 @@
 import type { enDemo } from "./en.demo";
 
-/** 简体中文演示沙盒文案（键必须与英文演示词典完全一致，由 TypeScript 强制校验）。 */
-export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
-  // ── 公会小屋与席位 ───────────────────────────────────────────
+/** 交互式演示沙盒的内置数据、示例对话、任务与模拟活动。 */
+export const zhCNDemo = {
+  // ── demo ──────────────────────────────────────────────────
+  "demo.obj.loungeSofa": "休闲沙发",
+  "demo.obj.coffeeBar": "浓缩咖啡吧",
+  "demo.obj.catTree": "暖阳猫爬架",
   "demo.pod.core": "Agent Connect · 核心",
   "demo.pod.art": "公会美术与研究",
   "demo.seat.archivist": "档案官",
@@ -22,8 +25,6 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.obj.teaTable": "茶歇桌",
   "demo.obj.lanternTerrace": "露台灯笼",
   "demo.obj.plantTerrace": "露台橄榄树",
-
-  // ── 运行时与子代理 ───────────────────────────────────────────
   "demo.op.gemini": "打磨边缘 HUD 胶囊栏",
   "demo.op.claude": "设计远程随行审批流程",
   "demo.op.gpt": "运行完整工作区验证流程",
@@ -33,15 +34,11 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.subagent.exploreScout.name": "侦察队员",
   "demo.subagent.exploreScout.role": "侦察兵",
   "demo.subagent.exploreScout.status": "正在梳理远程随行路由",
-
-  // ── 气泡与日常台词 ───────────────────────────────────────────
   "demo.hint.gemini": "正在打磨 HUD 胶囊…",
   "demo.ambient.1": "品尝蜂蜜茶 ☕",
   "demo.ambient.2": "轻哼公会小调 ♪",
   "demo.ambient.3": "整理书桌 ✨",
   "demo.ambient.4": "伸个懒腰 🙆",
-
-  // ── 待处理审批与交互提问 ─────────────────────────────────────
   "demo.approval.tool.title": "运行完整工作区测试与构建流程",
   "demo.approval.tool.choice.allowOnce": "是的，允许运行",
   "demo.approval.tool.choice.allowAlways": "本次会话始终允许",
@@ -61,21 +58,17 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.approval.q2.opt.whiteboard": "白板任务清单",
   "demo.approval.q2.opt.notices": "公告栏通知提示",
   "demo.approval.q3.prompt": "粘贴预发环境的远程随行配对密钥（仅保存在保险库中）。",
-
-  // ── 预置任务对话线程 ─────────────────────────────────────────
   "demo.chat.gemini.1": "Gemini，能把左上角的公会徽章做得更像真正的 PCR 游戏胶囊吗？",
   "demo.chain.running": "对比各工作区的检查结果。",
   "demo.chain.finished": "查看测试结果。",
   "demo.chat.gemini.plan": "1. 找到公会徽章组件。\n2. 调整间距和边框。\n3. 运行网页端检查。",
-  "demo.chat.gemini.2":
-    "交给我吧！✨ 计划如下：\n- 带金币图标的紧凑 **公会徽章** 胶囊\n- 实时 `守护进程 / 远程随行 / 演示` 模式标签\n- 让公会画布保持 *开阔通透*",
+  "demo.chat.gemini.2": "交给我吧！✨ 计划如下：\n- 带金币图标的紧凑 **公会徽章** 胶囊\n- 实时 `守护进程 / 远程随行 / 演示` 模式标签\n- 让公会画布保持 *开阔通透*",
   "demo.chat.gemini.tool1Title": "读取 TopLeftGuildCrest.tsx",
   "demo.chat.gemini.tool1Output": "42 行 · 1.3 KB",
   "demo.chat.gemini.xchg1": "左上角徽章需要放远程随行图标吗，还是只留在右上角工具栏？",
   "demo.chat.gemini.xchg2": "只留在右上角工具栏即可，左上角徽章保持简洁。",
   "demo.chat.claude.1": "请设计远程随行审批流程，确保手机端绝不会误批准被截断的命令。",
-  "demo.chat.claude.2":
-    "我的方案如下：\n\n1. 摘要列表绝不携带命令原文。\n2. `GET /approvals/:id/payload` 返回**完整请求负载**及一次性 `remoteChallengeToken`。\n3. 手机端在展开**查看完整命令**前锁定 *批准* 按钮。\n\n我已派出侦察队员梳理全部路由。",
+  "demo.chat.claude.2": "我的方案如下：\n\n1. 摘要列表绝不携带命令原文。\n2. `GET /approvals/:id/payload` 返回**完整请求负载**及一次性 `remoteChallengeToken`。\n3. 手机端在展开**查看完整命令**前锁定 *批准* 按钮。\n\n我已派出侦察队员梳理全部路由。",
   "demo.chat.claude.tool1Title": "搜索远程随行路由",
   "demo.chat.claude.sys1": "Claude 提出了 3 个问题，请在「审批」页中回复。",
   "demo.chat.gpt.1": "GPT，合并 Phase C 之前，请跑一遍完整验证流程。",
@@ -92,8 +85,6 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.chat.podCore.author": "Claude · 项目总管",
   "demo.chat.podCore.1": "分工：**Gemini** → HUD，**GPT** → 验证，我 → 审批。评审完成后由整合者统一合并。",
   "demo.chat.podArt.sys1": "混合隔离：每位伙伴在独立 Worktree 中作业，并以产物形式共享成果。",
-
-  // ── 预置白板留言、任务与产物 ─────────────────────────────────
   "demo.wb.author.guildMaster": "公会会长",
   "demo.wb.author.gptPlan": "GPT · Codex 计划",
   "demo.wb.author.claudeTodo": "Claude · 待办清单",
@@ -125,8 +116,6 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.wb.art.task2.title": "绘制子代理迷你 Q 版姿势",
   "demo.wb.art.task2.desc": "0.58× 比例，剪影清晰可辨。",
   "demo.wb.art.art1": "光照情绪板",
-
-  // ── 命令目录说明与提示 ───────────────────────────────────────
   "demo.cmd.guild.whiteboard.desc": "在该小队的公会白板上贴一张便签",
   "demo.cmd.guild.whiteboard.hint": "<便签内容>",
   "demo.cmd.guild.handoff.desc": "将当前任务交接给另一位公会伙伴",
@@ -156,15 +145,11 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.cmd.acp.chat.hint": "save <标签> | resume <标签>",
   "demo.cmd.acp.stats.desc": "查看会话统计信息",
   "demo.cmd.acp.auth.desc": "认证由保险库统一管理",
-
-  // ── 账本、奖励与设备 ─────────────────────────────────────────
   "demo.reward.note1": "测试样例排查很迅速。",
   "demo.reward.note2": "精准拦下了 P0 审批竞态。",
   "demo.reward.note3": "丝带标题栏超精致！",
   "demo.device.iphone": "会长的 iPhone",
   "demo.device.ipad": "工作室 iPad",
-
-  // ── 动态沙盒回复与系统提示 ───────────────────────────────────
   "demo.sys.approvalMode": "审批模式 → **{mode}**",
   "demo.sys.collaborationMode": "协作模式 → **{mode}**",
   "demo.sys.interrupted": "公会会长已中断本轮操作。",
@@ -189,12 +174,10 @@ export const zhCNDemo: { readonly [K in keyof typeof enDemo]: string } = {
   "demo.reply.editing": "正在修改…",
   "demo.reply.thinkingItalic": "_思考中…_",
   "demo.reply.thinking": "思考中…",
-  "demo.reply.final":
-    "好的！关于「{quoted}」：\n\n- 已在独立 Worktree 中处理\n- 结果已同步到**公会白板**\n- 需要审批时我会举起印章 ✋",
+  "demo.reply.final": "好的！关于「{quoted}」：\n\n- 已在独立 Worktree 中处理\n- 结果已同步到**公会白板**\n- 需要审批时我会举起印章 ✋",
   "demo.reply.mentionNeedsMe": "{name} 找我？",
   "demo.reply.mentionDone": "收到，我这边已经处理好了！",
   "demo.reply.planning": "规划中…",
   "demo.reply.chiefAuthor": "{name} · 项目总管",
-  "demo.reply.chiefPlan":
-    "目标已收到：「{quoted}」\n\n1. 拆分为公会任务并贴到白板\n2. 按家族分派给空闲伙伴\n3. 由项目整合者统一合并",
-};
+  "demo.reply.chiefPlan": "目标已收到：「{quoted}」\n\n1. 拆分为公会任务并贴到白板\n2. 按家族分派给空闲伙伴\n3. 由项目整合者统一合并",
+} as const satisfies Readonly<Record<keyof typeof enDemo, string>>;

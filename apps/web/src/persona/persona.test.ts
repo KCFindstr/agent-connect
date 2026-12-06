@@ -3,9 +3,6 @@ import type { CampusSnapshot, SeatInstance, SeatPersona, TownObject } from "@acr
 
 import { SPEECH_MAX_MS, SPEECH_MIN_MS, emoteForEmotion, emoteFromName, resolveErrandTarget, speechDurationMs } from "../campus/agentActions";
 import { seedProjects, seedSeats } from "../services/demo/seedCampus";
-import { dispatchDaemonEvent, fencedEventEpoch } from "../services/daemonEvents";
-import type { DaemonClientEvent } from "../services/types";
-import { cloneHealthProblems, cloneSeatPersonas, cloneValidDaemonEvent, cloneValidSeatPersona } from "../services/wireGuards";
 import { useAgentPresence } from "../stores/agentPresenceStore";
 import { adoptWorn, customFromSeatPersona, planPersonaUploads, toSeatPersona } from "./personaSync";
 import { PORTRAIT_FAMILIES } from "../ui/lib/assets";
@@ -21,7 +18,7 @@ import {
   personasForFamily,
   resolvePersona,
 } from "./personaModel";
-import { DEFAULT_PERSONA_ID, PERSONA_PRESETS, RETIRED_PRESET_IDS } from "./presets";
+import { DEFAULT_PERSONA_ID, PERSONA_PRESETS } from "./presets";
 import type { LocalizedText, Persona } from "./types";
 import { PERSONA_LINE_KINDS, PERSONA_STRENGTHS } from "./types";
 import { mergeAgentSpeech, mergeVoiceHints } from "./usePersonaVoice";
@@ -83,10 +80,9 @@ function testUntrustedInput(): void {
   assert(hostile.lines.done.en === "", "missing lines are blank");
   assert(parsePersonaData("{oops").customs.length === 0 && parsePersonaData("[]").customs.length === 0, "corrupt storage is empty");
   const many = Array.from({ length: 60 }, (_, i) => ({ ...base, id: `custom.many-${i}` }));
-  const data = parsePersonaData(JSON.stringify({ customs: [...many, { id: "bad" }], seats: { s1: { personaId: 4, strength: "loud" }, s2: null, s3: { personaId: "claude.daisy-archivist", strength: "subtle" } } }));
+  const data = parsePersonaData(JSON.stringify({ customs: [...many, { id: "bad" }], seats: { s1: { personaId: 4, strength: "loud" }, s2: null } }));
   assert(data.customs.length === PERSONA_LIMITS.customs, "the custom collection is capped");
   assert(data.seats.s1?.personaId === null && data.seats.s1.strength === "normal" && data.seats.s2 === undefined, "bad seat entries fall back");
-  assert(data.seats.s3?.personaId === null && data.seats.s3.strength === "subtle", "retired preset ids in local storage fall back to family default while keeping strength");
 }
 
 function testResolutionAndStrength(): void {
@@ -200,8 +196,7 @@ function testAgentPresence(): void {
 function testPersonaSync(): void {
   for (const preset of PERSONA_PRESETS) {
     const worn = toSeatPersona(preset, "normal");
-    assert(cloneValidSeatPersona(worn) !== null, `${preset.id} fits the daemon's limits`);
-    assert(worn.examples.en.length === 7 && worn.examples.en[3] === preset.lines.done.en, "sample lines keep their order");
+    assert(worn.personaId === preset.id && worn.examples.en.length === 7 && worn.examples.en[3] === preset.lines.done.en, "sample lines keep their order");
   }
   const mine = customFrom(PERSONA_PRESETS.find((p) => p.family === "claude")!, "custom.mine-0001");
   const wornMine = toSeatPersona(mine, "full");
@@ -236,75 +231,12 @@ function testPersonaSync(): void {
   const other = { customs: [], seats: { [claude.seatId]: { personaId: null, strength: "off" as const } } };
   assert(planPersonaUploads(other, stored(wornMine, 4), none).length === 0 && planPersonaUploads(other, stored(wornMine, 4), chosen)[0]?.persona.strength === "off", "only a choice replaces another persona");
   assert(planPersonaUploads(EMPTY_PERSONA_DATA, stored(null, 2), none).length === 0, "a persona that was taken off stays off");
-  // A seat wearing a retired built-in preset auto-migrates to the new family default, keeping its strength.
-  const retiredWorn: SeatPersona = { ...toSeatPersona(PERSONA_PRESETS.find((p) => p.id === DEFAULT_PERSONA_ID.claude)!, "subtle"), personaId: "claude.daisy-archivist" };
-  assert(RETIRED_PRESET_IDS.has(retiredWorn.personaId), "retired set includes replaced presets");
-  const retiredSnap = stored(retiredWorn, 3);
-  const migratedLocal = adoptWorn(EMPTY_PERSONA_DATA, retiredSnap, none);
-  assert(migratedLocal.seats[claude.seatId]?.personaId === null && migratedLocal.seats[claude.seatId]?.strength === "subtle", "retired preset adopts as default with strength kept");
-  assert(migratedLocal.customs.length === 0, "retired built-in presets never pollute custom personas");
-  assert(adoptWorn(migratedLocal, retiredSnap, none) === migratedLocal, "adopting a retired preset twice is idempotent");
-  const migratedUploads = planPersonaUploads(migratedLocal, retiredSnap, none);
-  assert(
-    migratedUploads.length === 1 &&
-      migratedUploads[0]?.expectedRevision === 3 &&
-      migratedUploads[0].persona.personaId === DEFAULT_PERSONA_ID.claude &&
-      migratedUploads[0].persona.strength === "subtle",
-    "retired built-in preset auto-migrates to the new family default",
-  );
   const phone = { ...base, seatPersonas: undefined, seats: [{ ...claude, persona: { personaId: DEFAULT_PERSONA_ID.claude, strength: "subtle" } }] } as unknown as CampusSnapshot;
   assert(adoptWorn(EMPTY_PERSONA_DATA, phone, none).seats[claude.seatId]?.strength === "subtle", "a Companion shows what is worn");
 }
 
-function testPersonaWire(): void {
-  const good = toSeatPersona(PERSONA_PRESETS[0]!, "normal");
-  const bad: unknown[] = [
-    null,
-    { ...good, extra: 1 },
-    { ...good, personaId: "a b" },
-    { ...good, strength: "loud" },
-    { ...good, name: { en: "", zh: "" } },
-    { ...good, name: { en: "x".repeat(41), zh: "" } },
-    { ...good, voice: { en: "x".repeat(1201), zh: "" } },
-    { ...good, selfName: { en: "a\nb", zh: "" } },
-    { ...good, userTitle: { en: "a\u202eb", zh: "" } },
-    { ...good, examples: { en: Array.from({ length: 8 }, () => "x"), zh: [] } },
-    { ...good, examples: { en: ["x".repeat(121)], zh: [] } },
-  ];
-  for (const value of bad) assert(cloneValidSeatPersona(value) === null, `refuses ${JSON.stringify(value)?.slice(0, 60)}`);
-  assert(cloneValidSeatPersona({ ...good, voice: { en: "two\nlines", zh: "" } }) !== null, "the voice may have several lines");
-  const records = cloneSeatPersonas({ a: { persona: good, revision: 2 }, b: { persona: { ...good, strength: 3 }, revision: 1 }, c: { persona: null, revision: 5 } });
-  assert(Object.keys(records).join() === "a,c", "a damaged record is left out");
-  assert(cloneHealthProblems(["room_tools_missing", "room_tools_missing", "other", 4]).join() === "room_tools_missing", "unknown problems are left out");
-
-  const epoch = { daemonEpoch: 7 };
-  const room: unknown[] = [
-    { kind: "seat_speech_bubble", ...epoch, seatId: "s", text: "hi", emotion: null },
-    { kind: "seat_emote", ...epoch, seatId: "s", emote: "wave" },
-    { kind: "seat_move_requested", ...epoch, seatId: "s", target: "object:board" },
-    { kind: "agent_message_sent", ...epoch, fromSeatId: "s", toSeatId: "t", mode: "ask", preview: "look" },
-  ];
-  const seen: DaemonClientEvent[] = [];
-  const emitter = { emit: (event: DaemonClientEvent) => seen.push(event) } as unknown as Parameters<typeof dispatchDaemonEvent>[1];
-  const sinks = { refreshSnapshot: () => undefined, refreshWhiteboard: () => undefined, refreshLedgers: () => undefined };
-  for (const raw of room) {
-    const event = cloneValidDaemonEvent(raw);
-    assert(event !== null && fencedEventEpoch(event) === 7, "room events carry their daemon epoch");
-    dispatchDaemonEvent(event, emitter, sinks);
-  }
-  assert(seen.map((event) => event.kind).join() === "agent_speech,agent_emote,agent_move,agent_message", "each becomes its own client event");
-  for (const raw of [
-    { ...(room[0] as object), daemonEpoch: undefined },
-    { ...(room[0] as object), text: "x".repeat(241) },
-    { ...(room[0] as object), text: "a\u0007" },
-    { ...(room[1] as object), emote: "" },
-    { ...(room[2] as object), target: "the moon" },
-    { ...(room[3] as object), mode: "order" },
-  ]) assert(cloneValidDaemonEvent(raw) === null, "a malformed room event is dropped");
-}
-
 export function runPersonaTests(): { passed: number } {
-  const groups = [testPersonaSync, testPersonaWire, testPresets, testUntrustedInput, testResolutionAndStrength, testVoiceTracker, testMergeHints, testAgentActions, testAgentPresence];
+  const groups = [testPersonaSync, testPresets, testUntrustedInput, testResolutionAndStrength, testVoiceTracker, testMergeHints, testAgentActions, testAgentPresence];
   for (const group of groups) group();
   return { passed: groups.length };
 }

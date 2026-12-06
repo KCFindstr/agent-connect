@@ -3,10 +3,10 @@
  * grid clamping, Project Carpet corner projection), Wave 3 HUD i18n parity, and Zen Mode store semantics.
  */
 import type { GridBounds, GridPoint } from "../../campus";
-import { EN_HUD } from "../../i18n/en.hud";
-import { ZH_CN_HUD, hudText } from "../../i18n/zh-CN.hud";
+import { en, translate, zhCN } from "../../i18n";
+import type { TranslationKey } from "../../i18n";
 import { useActivityStore } from "../../stores/activityStore";
-import { UI_PREF_KEYS, UI_STORAGE_KEY, useUiStore } from "../../stores/uiStore";
+import { UI_STORAGE_KEY, loadPersistedUi, useUiStore } from "../../stores/uiStore";
 import {
   MINIMAP_PADDING,
   MINIMAP_WIDTH,
@@ -144,28 +144,36 @@ export function runMinimapMathTests(): { passed: number } {
   }
   passed += 1;
 
-  // 6. Wave 3 HUD i18n parity & zero U+2014 em-dashes.
+  // 6. HUD i18n interpolation & zero U+2014 em-dashes.
   {
-    const enKeys = Object.keys(EN_HUD) as Array<keyof typeof EN_HUD>;
-    const zhKeys = Object.keys(ZH_CN_HUD);
-    assert(enKeys.length === zhKeys.length, `HUD i18n key count mismatch: en=${enKeys.length} zh=${zhKeys.length}`);
+    const hudKeys: readonly TranslationKey[] = [
+      "hud.zen.enter",
+      "hud.zen.exit",
+      "hud.zen.exitShort",
+      "hud.zen.exitLabel",
+      "hud.zen.toolbar",
+      "hud.zen.pendingApprovals",
+      "hud.zen.pendingApprovalsLabel",
+      "hud.activity",
+      "hud.minimap.dragLabel",
+      "hud.minimap.hide",
+      "hud.rail.views",
+      "hud.rail.canvas",
+      "hud.rail.system",
+    ];
     const placeholders = (text: string): string =>
       [...text.matchAll(/\{(\w+)\}/g)]
         .map((m) => m[1])
         .sort()
         .join(",");
     const emDash = String.fromCharCode(0x2014);
-    for (const key of enKeys) {
-      assert(key in ZH_CN_HUD, `missing zh-CN HUD key: ${key}`);
-      assert(!EN_HUD[key].includes(emDash), `EN_HUD[${key}] must not contain U+2014 em-dash`);
-      assert(!ZH_CN_HUD[key].includes(emDash), `ZH_CN_HUD[${key}] must not contain U+2014 em-dash`);
-      assert(
-        placeholders(EN_HUD[key]) === placeholders(ZH_CN_HUD[key]),
-        `placeholder mismatch for ${key}`,
-      );
+    for (const key of hudKeys) {
+      assert(!en[key].includes(emDash), `en[${key}] must not contain U+2014 em-dash`);
+      assert(!zhCN[key].includes(emDash), `zhCN[${key}] must not contain U+2014 em-dash`);
+      assert(placeholders(en[key]) === placeholders(zhCN[key]), `placeholder mismatch for ${key}`);
     }
-    assert(hudText("en", "hud.zen.pendingApprovals", { count: 3 }) === "3 pending", "en hudText interpolation");
-    assert(hudText("zh-CN", "hud.zen.pendingApprovals", { count: 3 }) === "3 项待批", "zh-CN hudText interpolation");
+    assert(translate("en", "hud.zen.pendingApprovals", { count: 3 }) === "3 pending", "en translate interpolation");
+    assert(translate("zh-CN", "hud.zen.pendingApprovals", { count: 3 }) === "3 项待批", "zh-CN translate interpolation");
   }
   passed += 1;
 
@@ -173,8 +181,8 @@ export function runMinimapMathTests(): { passed: number } {
   {
     useActivityStore.getState().reset();
     useUiStore.setState({ zenMode: false, buildModeEnabled: false, paletteOpen: false, inspectorOpen: false, projectTalkPodId: null });
-    assert(!("zenMode" in UI_PREF_KEYS), "zenMode must NOT be in UI_PREF_KEYS");
-    assert(UI_STORAGE_KEY === "acr.ui", "legacy storage key untouched");
+    assert(!("zenMode" in loadPersistedUi()), "zenMode must NOT be persisted in uiStore");
+    assert(UI_STORAGE_KEY === "acr.ui", "storage key is acr.ui");
     useUiStore.getState().toggleZenMode();
     assert(useUiStore.getState().zenMode === true, "toggleZenMode enters Zen Mode");
     useUiStore.getState().setBuildMode(true);
@@ -233,7 +241,7 @@ export function runMinimapMathTests(): { passed: number } {
     );
     assert(tiny.startsWith("M3.0,3.0L0.0,0.0L3.0,0.0"), `ticks cap at 30% of short edges (got ${tiny.slice(0, 32)})`);
     assert(reticleCornerPath([{ x: 1, y: 1 }]) === "", "fewer than 3 points renders no reticle");
-    assert(EN_HUD["hud.minimap.hide"].length > 0 && ZH_CN_HUD["hud.minimap.hide"].length > 0, "minimap hide label in both locales");
+    assert(en["hud.minimap.hide"].length > 0 && zhCN["hud.minimap.hide"].length > 0, "minimap hide label in both locales");
   }
   passed += 1;
 

@@ -1,10 +1,9 @@
-/**
- * English demo sandbox strings (campus seeds, runtimes, approvals, chat, whiteboard, commands,
- * ledgers, ambient speech bubbles, and scripted replies).
- * Spread into `en`; `zh-CN.demo.ts` must mirror every key (TypeScript-enforced).
- */
+/** Interactive demo sandbox fixtures, seeded conversations, quests, and simulated campus activity. */
 export const enDemo = {
-  // ── Campus & seats ───────────────────────────────────────────
+  // ── demo ──────────────────────────────────────────────────
+  "demo.obj.loungeSofa": "Lounge Sofa",
+  "demo.obj.coffeeBar": "Espresso Bar",
+  "demo.obj.catTree": "Cozy Cat Tree",
   "demo.pod.core": "Agent Connect · Core",
   "demo.pod.art": "Guild Art & Research",
   "demo.seat.archivist": "Archivist",
@@ -24,8 +23,6 @@ export const enDemo = {
   "demo.obj.teaTable": "Tea Table",
   "demo.obj.lanternTerrace": "Terrace Lantern",
   "demo.obj.plantTerrace": "Terrace Olive",
-
-  // ── Runtimes & subagents ─────────────────────────────────────
   "demo.op.gemini": "Polish the edge HUD pills",
   "demo.op.claude": "Design the Companion approval flow",
   "demo.op.gpt": "Run the full verification pipeline",
@@ -35,15 +32,11 @@ export const enDemo = {
   "demo.subagent.exploreScout.name": "Explore Scout",
   "demo.subagent.exploreScout.role": "Explorer",
   "demo.subagent.exploreScout.status": "Mapping the Companion routes",
-
-  // ── Speech bubbles & ambient lines ───────────────────────────
   "demo.hint.gemini": "Polishing HUD pills…",
   "demo.ambient.1": "Sipping honey tea ☕",
   "demo.ambient.2": "Humming a guild tune ♪",
   "demo.ambient.3": "Tidying the desk ✨",
   "demo.ambient.4": "Stretching 🙆",
-
-  // ── Pending approvals & interactive questions ────────────────
   "demo.approval.tool.title": "Run the full workspace test & build pipeline",
   "demo.approval.tool.choice.allowOnce": "Yes, run it",
   "demo.approval.tool.choice.allowAlways": "Always allow in this session",
@@ -63,21 +56,17 @@ export const enDemo = {
   "demo.approval.q2.opt.whiteboard": "Whiteboard quests",
   "demo.approval.q2.opt.notices": "Notice board toasts",
   "demo.approval.q3.prompt": "Paste the staging Companion pairing secret (stored only in the vault).",
-
-  // ── Seeded Quest chat threads ────────────────────────────────
   "demo.chat.gemini.1": "Gemini, can you make the top-left crest feel like a real PCR game pill?",
   "demo.chain.running": "Compare the workspace checks.",
   "demo.chain.finished": "Review the test results.",
   "demo.chat.gemini.plan": "1. Locate the crest component.\n2. Update its spacing and border.\n3. Run the web checks.",
-  "demo.chat.gemini.2":
-    "On it! ✨ Plan:\n- Compact **Guild Crest** pill with the coin icon\n- Live `Daemon / Companion / Demo` mode chip\n- Keep the canvas *wide open*",
+  "demo.chat.gemini.2": "On it! ✨ Plan:\n- Compact **Guild Crest** pill with the coin icon\n- Live `Daemon / Companion / Demo` mode chip\n- Keep the canvas *wide open*",
   "demo.chat.gemini.tool1Title": "Read TopLeftGuildCrest.tsx",
   "demo.chat.gemini.tool1Output": "42 lines · 1.3 KB",
   "demo.chat.gemini.xchg1": "Does the crest need the Companion orb too, or only the top-right cluster?",
   "demo.chat.gemini.xchg2": "Top-right cluster only. Keep the crest minimal.",
   "demo.chat.claude.1": "Design the Companion approval flow so phones can never approve a truncated command.",
-  "demo.chat.claude.2":
-    "Here's the shape I'd propose:\n\n1. Summary rows never carry the payload.\n2. `GET /approvals/:id/payload` returns the **full** canonical payload + a one-use `remoteChallengeToken`.\n3. The phone UI gates *Approve* behind **View Full Command**.\n\nI dispatched Explore Scout to map the routes.",
+  "demo.chat.claude.2": "Here's the shape I'd propose:\n\n1. Summary rows never carry the payload.\n2. `GET /approvals/:id/payload` returns the **full** canonical payload + a one-use `remoteChallengeToken`.\n3. The phone UI gates *Approve* behind **View Full Command**.\n\nI dispatched Explore Scout to map the routes.",
   "demo.chat.claude.tool1Title": "Search Companion routes",
   "demo.chat.claude.sys1": "Claude asked 3 questions. Answer them in the Approvals tab.",
   "demo.chat.gpt.1": "GPT, run the whole verification pipeline before we merge Phase C.",
@@ -94,8 +83,6 @@ export const enDemo = {
   "demo.chat.podCore.author": "Claude · Chief of Staff",
   "demo.chat.podCore.1": "Split: **Gemini** → HUD, **GPT** → verification, me → approvals. Integrator merges after review.",
   "demo.chat.podArt.sys1": "Hybrid Isolated: each companion works in a private worktree and shares artifacts.",
-
-  // ── Seeded Whiteboard posts, tasks & artifacts ───────────────
   "demo.wb.author.guildMaster": "Guild Master",
   "demo.wb.author.gptPlan": "GPT · Codex plan",
   "demo.wb.author.claudeTodo": "Claude · TodoWrite",
@@ -127,8 +114,6 @@ export const enDemo = {
   "demo.wb.art.task2.title": "Sketch subagent mini-chibi poses",
   "demo.wb.art.task2.desc": "0.58× scale, readable silhouettes.",
   "demo.wb.art.art1": "Lighting mood board",
-
-  // ── Command catalog descriptions & hints ─────────────────────
   "demo.cmd.guild.whiteboard.desc": "Pin a note to this pod's Guild Whiteboard",
   "demo.cmd.guild.whiteboard.hint": "<note>",
   "demo.cmd.guild.handoff.desc": "Hand the current quest to another guildmate",
@@ -158,15 +143,11 @@ export const enDemo = {
   "demo.cmd.acp.chat.hint": "save <tag> | resume <tag>",
   "demo.cmd.acp.stats.desc": "Session statistics",
   "demo.cmd.acp.auth.desc": "Auth is managed by the vault",
-
-  // ── Ledgers, rewards & devices ───────────────────────────────
   "demo.reward.note1": "Fast fixture triage.",
   "demo.reward.note2": "Caught the P0 approval race.",
   "demo.reward.note3": "Gorgeous ribbon headers!",
   "demo.device.iphone": "Guild Master's iPhone",
   "demo.device.ipad": "Studio iPad",
-
-  // ── Dynamic sandbox responses & system notices ───────────────
   "demo.sys.approvalMode": "Approval mode → **{mode}**",
   "demo.sys.collaborationMode": "Collaboration mode → **{mode}**",
   "demo.sys.interrupted": "Turn interrupted by the Guild Master.",
@@ -191,12 +172,10 @@ export const enDemo = {
   "demo.reply.editing": "Editing…",
   "demo.reply.thinkingItalic": "_Thinking it through…_",
   "demo.reply.thinking": "Thinking…",
-  "demo.reply.final":
-    "Done! Re: _“{quoted}”_\n\n- Worked inside my own worktree\n- Synced the result to the **Guild Whiteboard**\n- I'll raise a seal if I need your approval ✋",
+  "demo.reply.final": "Done! Re: _“{quoted}”_\n\n- Worked inside my own worktree\n- Synced the result to the **Guild Whiteboard**\n- I'll raise a seal if I need your approval ✋",
   "demo.reply.mentionNeedsMe": "{name} needs me?",
   "demo.reply.mentionDone": "Got it, handled on my side!",
   "demo.reply.planning": "Planning…",
   "demo.reply.chiefAuthor": "{name} · Chief of Staff",
-  "demo.reply.chiefPlan":
-    "Goal received: _“{quoted}”_\n\n1. Split into Quest tasks on the whiteboard\n2. Assign to free companions per family\n3. The Pod Integrator merges the results",
+  "demo.reply.chiefPlan": "Goal received: _“{quoted}”_\n\n1. Split into Quest tasks on the whiteboard\n2. Assign to free companions per family\n3. The Pod Integrator merges the results",
 } as const satisfies Readonly<Record<string, string>>;

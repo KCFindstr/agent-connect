@@ -17,7 +17,6 @@ import type { CampusCanvasHandle, GridPoint, MinimapState, MinimapStatusTone } f
 import { gridToWorld } from "../../campus/IsoMath";
 import { useReducedMotion, useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { hudText } from "../../i18n/zh-CN.hud";
 import { useCanvasRightInset, useUiStore } from "../../stores";
 import { GuildPanel, cx } from "../../ui";
 import { clampGridPoint, floorGridPath, frameFor, polygon, project, reticleCornerPath, rugCorners, unproject } from "./minimapMath";
@@ -34,7 +33,7 @@ const TONE_COLOR_VAR: Readonly<Record<MinimapStatusTone, string>> = {
 };
 
 export function CampusMinimap({ canvasRef }: { canvasRef: RefObject<CampusCanvasHandle | null> }): ReactElement | null {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const { isDesktop } = useViewport();
   const reducedMotion = useReducedMotion();
   const open = useUiStore((state) => state.minimapOpen);
@@ -169,8 +168,8 @@ export function CampusMinimap({ canvasRef }: { canvasRef: RefObject<CampusCanvas
       <button
         type="button"
         className="pcr-minimap-close"
-        aria-label={hudText(locale, "hud.minimap.hide")}
-        title={hudText(locale, "hud.minimap.hide")}
+        aria-label={t("hud.minimap.hide")}
+        title={t("hud.minimap.hide")}
         onClick={() => useUiStore.getState().toggleMinimap()}
       >
         <X size={12} strokeWidth={2.8} aria-hidden="true" />
@@ -178,7 +177,7 @@ export function CampusMinimap({ canvasRef }: { canvasRef: RefObject<CampusCanvas
       <svg
         ref={svgRef}
         role="img"
-        aria-label={hudText(locale, "hud.minimap.dragLabel")}
+        aria-label={t("hud.minimap.dragLabel")}
         width={frame.width}
         height={frame.height}
         viewBox={`0 0 ${frame.width} ${frame.height}`}

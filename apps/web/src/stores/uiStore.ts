@@ -39,52 +39,8 @@ export const DEFAULT_INTERFACE_SCALE = 100;
 export const INTERFACE_SCALES = [80, 90, 100, 110, 120, 130, 140, 150] as const;
 const clampInterfaceScale = (percent: number): number => Math.round(Math.min(Math.max(percent, Math.min(...INTERFACE_SCALES)), Math.max(...INTERFACE_SCALES)));
 export const PROJECT_TALK_DRAWER_WIDTH_PX = 480;
-/** Legacy single-JSON storage key retained as a read-only migration fallback. */
+/** Single JSON `localStorage` key holding durable UI shell preferences. */
 export const UI_STORAGE_KEY = "acr.ui";
-
-/** Independent per-preference localStorage keys so concurrent cross-tab writes never clobber unrelated settings. */
-export const UI_PREF_KEYS = {
-  guildTheme: "acr.ui.guildTheme",
-  lightingMood: "acr.ui.lightingMood",
-  reduceMotionOverride: "acr.ui.motion",
-  graphicsQuality: "acr.ui.graphicsQuality",
-  enterToSend: "acr.ui.enterToSend",
-  idleWanderingEnabled: "acr.ui.idleWanderingEnabled",
-  showSpeechBubbles: "acr.ui.showSpeechBubbles",
-  showNameplates: "acr.ui.showNameplates",
-  showMinimap: "acr.ui.showMinimap",
-  inspectorWidthPx: "acr.ui.inspectorWidthPx",
-  minimapOpen: "acr.ui.minimapOpen",
-  hoverTipDelayMs: "acr.ui.hoverTipDelayMs",
-  interfaceScale: "acr.ui.interfaceScale",
-  devWalkOnDrop: "acr.ui.devWalkOnDrop",
-} as const;
-
-export type UiPrefField = keyof typeof UI_PREF_KEYS;
-export type UiPrefStorageKey = (typeof UI_PREF_KEYS)[UiPrefField];
-
-const PREF_KEY_TO_FIELD: Readonly<Record<UiPrefStorageKey, UiPrefField>> = {
-  [UI_PREF_KEYS.guildTheme]: "guildTheme",
-  [UI_PREF_KEYS.lightingMood]: "lightingMood",
-  [UI_PREF_KEYS.reduceMotionOverride]: "reduceMotionOverride",
-  [UI_PREF_KEYS.graphicsQuality]: "graphicsQuality",
-  [UI_PREF_KEYS.enterToSend]: "enterToSend",
-  [UI_PREF_KEYS.idleWanderingEnabled]: "idleWanderingEnabled",
-  [UI_PREF_KEYS.showSpeechBubbles]: "showSpeechBubbles",
-  [UI_PREF_KEYS.showNameplates]: "showNameplates",
-  [UI_PREF_KEYS.showMinimap]: "showMinimap",
-  [UI_PREF_KEYS.inspectorWidthPx]: "inspectorWidthPx",
-  [UI_PREF_KEYS.minimapOpen]: "minimapOpen",
-  [UI_PREF_KEYS.hoverTipDelayMs]: "hoverTipDelayMs",
-  [UI_PREF_KEYS.interfaceScale]: "interfaceScale",
-  [UI_PREF_KEYS.devWalkOnDrop]: "devWalkOnDrop",
-};
-
-function fieldForPrefKey(key: string): UiPrefField | null {
-  return Object.prototype.hasOwnProperty.call(PREF_KEY_TO_FIELD, key)
-    ? PREF_KEY_TO_FIELD[key as UiPrefStorageKey]
-    : null;
-}
 
 export interface PersistedUi {
   guildTheme: GuildTheme;
@@ -237,8 +193,6 @@ function defaultPersistedUi(): PersistedUi {
   };
 }
 
-const hasOwn = Object.prototype.hasOwnProperty;
-
 export function parsePersistedUi(raw: string | null): PersistedUi {
   const fallback = defaultPersistedUi();
   if (!raw) return fallback;
@@ -246,30 +200,31 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
     const record = parsed as Partial<Record<keyof PersistedUi, unknown>>;
-    const rawTheme = hasOwn.call(record, "guildTheme") ? record.guildTheme : undefined;
-    const rawMood = hasOwn.call(record, "lightingMood") ? record.lightingMood : undefined;
-    const rawMotion = hasOwn.call(record, "reduceMotionOverride") ? record.reduceMotionOverride : undefined;
-    const rawGraphics = hasOwn.call(record, "graphicsQuality") ? record.graphicsQuality : undefined;
-    const rawEnterToSend = hasOwn.call(record, "enterToSend") ? record.enterToSend : undefined;
-    const idleWanderingEnabled = hasOwn.call(record, "idleWanderingEnabled") ? record.idleWanderingEnabled : undefined;
-    const showSpeechBubbles = hasOwn.call(record, "showSpeechBubbles") ? record.showSpeechBubbles : undefined;
-    const showNameplates = hasOwn.call(record, "showNameplates") ? record.showNameplates : undefined;
-    const showMinimap = hasOwn.call(record, "showMinimap") ? record.showMinimap : undefined;
-    const rawWidth = hasOwn.call(record, "inspectorWidthPx") ? record.inspectorWidthPx : undefined;
-    const rawMinimap = hasOwn.call(record, "minimapOpen") ? record.minimapOpen : undefined;
-    const rawHover = hasOwn.call(record, "hoverTipDelayMs") ? record.hoverTipDelayMs : undefined;
-    const rawScale = hasOwn.call(record, "interfaceScale") ? record.interfaceScale : undefined;
-    const rawDevWalk = hasOwn.call(record, "devWalkOnDrop") ? record.devWalkOnDrop : undefined;
+    const own = <K extends keyof PersistedUi>(key: K): unknown => (Object.hasOwn(record, key) ? record[key] : undefined);
+    const rawTheme = own("guildTheme");
+    const rawMood = own("lightingMood");
+    const rawMotion = own("reduceMotionOverride");
+    const rawGraphics = own("graphicsQuality");
+    const rawEnterToSend = own("enterToSend");
+    const rawIdle = own("idleWanderingEnabled");
+    const rawBubbles = own("showSpeechBubbles");
+    const rawNameplates = own("showNameplates");
+    const rawShowMinimap = own("showMinimap");
+    const rawWidth = own("inspectorWidthPx");
+    const rawMinimap = own("minimapOpen");
+    const rawHover = own("hoverTipDelayMs");
+    const rawScale = own("interfaceScale");
+    const rawDevWalk = own("devWalkOnDrop");
     return {
       guildTheme: isGuildTheme(rawTheme) ? rawTheme : fallback.guildTheme,
       lightingMood: isLightingMood(rawMood) ? rawMood : fallback.lightingMood,
       reduceMotionOverride: typeof rawMotion === "boolean" ? rawMotion : null,
       graphicsQuality: isGraphicsQuality(rawGraphics) ? rawGraphics : fallback.graphicsQuality,
       enterToSend: typeof rawEnterToSend === "boolean" ? rawEnterToSend : fallback.enterToSend,
-      idleWanderingEnabled: typeof idleWanderingEnabled === "boolean" ? idleWanderingEnabled : fallback.idleWanderingEnabled,
-      showSpeechBubbles: typeof showSpeechBubbles === "boolean" ? showSpeechBubbles : fallback.showSpeechBubbles,
-      showNameplates: showNameplates === "hover" ? "hover" : fallback.showNameplates,
-      showMinimap: typeof showMinimap === "boolean" ? showMinimap : fallback.showMinimap,
+      idleWanderingEnabled: typeof rawIdle === "boolean" ? rawIdle : fallback.idleWanderingEnabled,
+      showSpeechBubbles: typeof rawBubbles === "boolean" ? rawBubbles : fallback.showSpeechBubbles,
+      showNameplates: rawNameplates === "hover" ? "hover" : fallback.showNameplates,
+      showMinimap: typeof rawShowMinimap === "boolean" ? rawShowMinimap : fallback.showMinimap,
       inspectorWidthPx: typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : fallback.inspectorWidthPx,
       minimapOpen: rawMinimap === true,
       hoverTipDelayMs: typeof rawHover === "number" && Number.isFinite(rawHover) ? clampHoverTipDelayMs(rawHover) : fallback.hoverTipDelayMs,
@@ -281,149 +236,38 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
   }
 }
 
-type StorageReadResult = { ok: true; value: string | null } | { ok: false };
-
-function readStorageItemResult(key: string): StorageReadResult {
-  try {
-    if (typeof window === "undefined") return { ok: false };
-    return { ok: true, value: window.localStorage.getItem(key) };
-  } catch {
-    return { ok: false };
-  }
-}
-
-function parseFiniteNumber(raw: string, fallback: number): number {
-  if (raw.trim() === "") return fallback;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-function parseMotionOverrideKey(raw: string): boolean | null {
-  if (raw === "reduce") return true;
-  if (raw === "full") return false;
-  return null;
-}
-
-function parsePrefKeyValue<F extends UiPrefField>(field: F, raw: string): PersistedUi[F] {
-  const defaults = defaultPersistedUi();
-  switch (field) {
-    case "guildTheme":
-      return (isGuildTheme(raw) ? raw : defaults.guildTheme) as PersistedUi[F];
-    case "lightingMood":
-      return (isLightingMood(raw) ? raw : defaults.lightingMood) as PersistedUi[F];
-    case "reduceMotionOverride":
-      return parseMotionOverrideKey(raw) as PersistedUi[F];
-    case "graphicsQuality":
-      return (isGraphicsQuality(raw) ? raw : defaults.graphicsQuality) as PersistedUi[F];
-    case "enterToSend":
-      return (raw !== "false") as PersistedUi[F];
-    case "idleWanderingEnabled":
-    case "showSpeechBubbles":
-    case "showMinimap":
-      return (raw !== "false") as PersistedUi[F];
-    case "showNameplates":
-      return (raw === "hover" ? "hover" : defaults.showNameplates) as PersistedUi[F];
-    case "inspectorWidthPx":
-      return parseFiniteNumber(raw, defaults.inspectorWidthPx) as PersistedUi[F];
-    case "minimapOpen":
-      return (raw === "true") as PersistedUi[F];
-    case "hoverTipDelayMs":
-      return clampHoverTipDelayMs(parseFiniteNumber(raw, defaults.hoverTipDelayMs)) as PersistedUi[F];
-    case "interfaceScale":
-      return clampInterfaceScale(parseFiniteNumber(raw, defaults.interfaceScale)) as PersistedUi[F];
-    case "devWalkOnDrop":
-      return (DEV_TOGGLES_ENABLED && raw === "true") as PersistedUi[F];
-  }
-}
-
-type PrefReadSnapshot<F extends UiPrefField = UiPrefField> =
-  | { ok: true; token: string; value: PersistedUi[F] }
-  | { ok: false };
-
-function readPrefSnapshot<F extends UiPrefField>(field: F, legacyRead?: StorageReadResult): PrefReadSnapshot<F> {
-  const keyRead = readStorageItemResult(UI_PREF_KEYS[field]);
-  if (!keyRead.ok) return { ok: false };
-  if (keyRead.value !== null) {
-    const value = parsePrefKeyValue(field, keyRead.value);
-    return { ok: true, token: JSON.stringify([keyRead.value, value]), value };
-  }
-  const legacyResult = legacyRead ?? readStorageItemResult(UI_STORAGE_KEY);
-  if (!legacyResult.ok) return { ok: false };
-  const legacy = parsePersistedUi(legacyResult.value);
-  const value = legacy[field];
-  return { ok: true, token: JSON.stringify([null, value]), value };
-}
-
-function loadPrefFieldWithFallback<F extends UiPrefField>(field: F, legacyFallback: PersistedUi): PersistedUi[F] {
-  const keyRead = readStorageItemResult(UI_PREF_KEYS[field]);
-  if (!keyRead.ok || keyRead.value === null) return legacyFallback[field];
-  return parsePrefKeyValue(field, keyRead.value);
-}
-
 export function loadPersistedUi(): PersistedUi {
-  const legacyRead = readStorageItemResult(UI_STORAGE_KEY);
-  const legacy = legacyRead.ok ? parsePersistedUi(legacyRead.value) : defaultPersistedUi();
-  return {
-    guildTheme: loadPrefFieldWithFallback("guildTheme", legacy),
-    lightingMood: loadPrefFieldWithFallback("lightingMood", legacy),
-    reduceMotionOverride: loadPrefFieldWithFallback("reduceMotionOverride", legacy),
-    graphicsQuality: loadPrefFieldWithFallback("graphicsQuality", legacy),
-    enterToSend: loadPrefFieldWithFallback("enterToSend", legacy),
-    idleWanderingEnabled: loadPrefFieldWithFallback("idleWanderingEnabled", legacy),
-    showSpeechBubbles: loadPrefFieldWithFallback("showSpeechBubbles", legacy),
-    showNameplates: loadPrefFieldWithFallback("showNameplates", legacy),
-    showMinimap: loadPrefFieldWithFallback("showMinimap", legacy),
-    inspectorWidthPx: loadPrefFieldWithFallback("inspectorWidthPx", legacy),
-    minimapOpen: loadPrefFieldWithFallback("minimapOpen", legacy),
-    hoverTipDelayMs: loadPrefFieldWithFallback("hoverTipDelayMs", legacy),
-    interfaceScale: loadPrefFieldWithFallback("interfaceScale", legacy),
-    devWalkOnDrop: loadPrefFieldWithFallback("devWalkOnDrop", legacy),
-  };
+  try {
+    if (typeof window === "undefined") return defaultPersistedUi();
+    return parsePersistedUi(window.localStorage.getItem(UI_STORAGE_KEY));
+  } catch {
+    return defaultPersistedUi();
+  }
 }
 
-/**
- * Per-preference baseline token captured when `localStorage.setItem` throws so subsequent `storage`
- * events that re-read the exact same unchanged stored value do not erase a session-only local choice.
- * A `null` entry records a write failure that occurred while reads were also unavailable.
- */
-const failedWriteBaselines = new Map<UiPrefField, string | null>();
-
-const ALL_PREF_FIELDS: readonly UiPrefField[] = [
-  "guildTheme",
-  "lightingMood",
-  "reduceMotionOverride",
-  "graphicsQuality",
-  "enterToSend",
-  "idleWanderingEnabled",
-  "showSpeechBubbles",
-  "showNameplates",
-  "showMinimap",
-  "inspectorWidthPx",
-  "minimapOpen",
-  "hoverTipDelayMs",
-  "interfaceScale",
-  "devWalkOnDrop",
-];
-
-function persistExplicitPref(field: UiPrefField, value: string): void {
+function savePersistedUi(state: PersistedUi): void {
   try {
     if (typeof window === "undefined") return;
-    window.localStorage.setItem(UI_PREF_KEYS[field], value);
-    failedWriteBaselines.delete(field);
+    const payload: PersistedUi = {
+      guildTheme: state.guildTheme,
+      lightingMood: state.lightingMood,
+      reduceMotionOverride: state.reduceMotionOverride,
+      graphicsQuality: state.graphicsQuality,
+      enterToSend: state.enterToSend,
+      idleWanderingEnabled: state.idleWanderingEnabled,
+      showSpeechBubbles: state.showSpeechBubbles,
+      showNameplates: state.showNameplates,
+      showMinimap: state.showMinimap,
+      inspectorWidthPx: state.inspectorWidthPx,
+      minimapOpen: state.minimapOpen,
+      hoverTipDelayMs: state.hoverTipDelayMs,
+      interfaceScale: state.interfaceScale,
+      devWalkOnDrop: state.devWalkOnDrop,
+    };
+    window.localStorage.setItem(UI_STORAGE_KEY, JSON.stringify(payload));
   } catch {
-    // Storage unavailable or write-denied: preserve session-only preference against unchanged live reads.
-    const snapshot = readPrefSnapshot(field);
-    if (snapshot.ok) {
-      failedWriteBaselines.set(field, snapshot.token);
-    } else if (!failedWriteBaselines.has(field)) {
-      failedWriteBaselines.set(field, null);
-    }
+    // Storage unavailable or write-denied: keep session-only preferences in memory.
   }
-}
-
-/** Reset recorded failed-write baselines (for isolated unit tests). */
-export function clearUiFailedWriteBaselines(): void {
-  failedWriteBaselines.clear();
 }
 
 export function motionPreferenceOf(override: boolean | null): MotionPreference {
@@ -471,7 +315,12 @@ applyLightingMood(persisted.lightingMood);
 applyMotionPreference(motionPreferenceOf(persisted.reduceMotionOverride));
 applyGraphicsQuality(persisted.graphicsQuality);
 
-export const useUiStore = create<UiStore>()((set) => ({
+export const useUiStore = create<UiStore>()((set, get) => {
+  const setPersisted = (patch: Partial<PersistedUi>): void => {
+    set(patch);
+    savePersistedUi(get());
+  };
+  return {
   ...persisted,
   inspectorOpen: false,
   selectedSeatId: null,
@@ -525,11 +374,7 @@ export const useUiStore = create<UiStore>()((set) => ({
   clearFocusedApproval: () => set({ focusedApprovalId: null }),
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
   selectChild: (childId) => set({ selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null }),
-  setInspectorWidth: (px) => {
-    const next = Math.round(px);
-    set({ inspectorWidthPx: next });
-    persistExplicitPref("inspectorWidthPx", String(next));
-  },
+  setInspectorWidth: (px) => setPersisted({ inspectorWidthPx: Math.round(px) }),
   // One right-hand drawer at a time: Project Talk, Inspector, and Activity replace each other (and exit Build Mode).
   openProjectTalk: (projectId) => {
     useActivityStore.getState().closeDrawer();
@@ -657,67 +502,24 @@ export const useUiStore = create<UiStore>()((set) => ({
     const next = !useUiStore.getState().zenMode;
     useUiStore.getState().setZenMode(next);
   },
-  toggleMinimap: () =>
-    set((state) => {
-      const next = !state.minimapOpen;
-      persistExplicitPref("minimapOpen", next ? "true" : "false");
-      return { minimapOpen: next };
-    }),
-  setGuildTheme: (theme) => {
-    set({ guildTheme: theme });
-    persistExplicitPref("guildTheme", theme);
-  },
-  setLightingMood: (mood) => {
-    set({ lightingMood: mood });
-    persistExplicitPref("lightingMood", mood);
-  },
-  setReduceMotionOverride: (override) => {
-    set({ reduceMotionOverride: override });
-    persistExplicitPref("reduceMotionOverride", motionPreferenceOf(override));
-  },
-  setGraphicsQuality: (quality) => {
-    set({ graphicsQuality: quality });
-    persistExplicitPref("graphicsQuality", quality);
-  },
-  setEnterToSend: (enabled) => {
-    set({ enterToSend: enabled });
-    persistExplicitPref("enterToSend", enabled ? "true" : "false");
-  },
-  setIdleWanderingEnabled: (value) => {
-    set({ idleWanderingEnabled: value });
-    persistExplicitPref("idleWanderingEnabled", String(value));
-  },
-  setShowSpeechBubbles: (value) => {
-    set({ showSpeechBubbles: value });
-    persistExplicitPref("showSpeechBubbles", String(value));
-  },
-  setShowNameplates: (value) => {
-    set({ showNameplates: value });
-    persistExplicitPref("showNameplates", value);
-  },
-  setShowMinimap: (value) => {
-    set({ showMinimap: value });
-    persistExplicitPref("showMinimap", String(value));
-  },
-  setHoverTipDelayMs: (ms) => {
-    const clamped = clampHoverTipDelayMs(ms);
-    set({ hoverTipDelayMs: clamped });
-    persistExplicitPref("hoverTipDelayMs", String(clamped));
-  },
-  setInterfaceScale: (percent) => {
-    const clamped = clampInterfaceScale(percent);
-    set({ interfaceScale: clamped });
-    persistExplicitPref("interfaceScale", String(clamped));
-  },
-  setDevWalkOnDrop: (enabled) => {
-    const next = DEV_TOGGLES_ENABLED && enabled;
-    set({ devWalkOnDrop: next });
-    persistExplicitPref("devWalkOnDrop", next ? "true" : "false");
-  },
+  toggleMinimap: () => setPersisted({ minimapOpen: !get().minimapOpen }),
+  setGuildTheme: (guildTheme) => setPersisted({ guildTheme }),
+  setLightingMood: (lightingMood) => setPersisted({ lightingMood }),
+  setReduceMotionOverride: (reduceMotionOverride) => setPersisted({ reduceMotionOverride }),
+  setGraphicsQuality: (graphicsQuality) => setPersisted({ graphicsQuality }),
+  setEnterToSend: (enterToSend) => setPersisted({ enterToSend }),
+  setIdleWanderingEnabled: (idleWanderingEnabled) => setPersisted({ idleWanderingEnabled }),
+  setShowSpeechBubbles: (showSpeechBubbles) => setPersisted({ showSpeechBubbles }),
+  setShowNameplates: (showNameplates) => setPersisted({ showNameplates }),
+  setShowMinimap: (showMinimap) => setPersisted({ showMinimap }),
+  setHoverTipDelayMs: (ms) => setPersisted({ hoverTipDelayMs: clampHoverTipDelayMs(ms) }),
+  setInterfaceScale: (percent) => setPersisted({ interfaceScale: clampInterfaceScale(percent) }),
+  setDevWalkOnDrop: (enabled) => setPersisted({ devWalkOnDrop: DEV_TOGGLES_ENABLED && enabled }),
   setMobileTab: (tab) => set({ mobileTab: tab }),
   setCompanionUnlocked: (unlocked) => set(unlocked ? { companionUnlocked: true, companionLockPreview: false } : { companionUnlocked: false }),
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
-}));
+  };
+});
 
 // Mirror ambient presentation onto <html> whenever theme, mood, or motion preference changes.
 useUiStore.subscribe((state, previous) => {
@@ -755,57 +557,14 @@ useActivityStore.subscribe((state, previous) => {
   }
 });
 
-/** Re-read live localStorage for a changed key (or all keys on clear/legacy) without echoing a write back. */
-export function syncUiStoreFromLiveStorage(changedKey: string | null = null): void {
-  const fields: readonly UiPrefField[] =
-    changedKey === null || changedKey === UI_STORAGE_KEY
-      ? ALL_PREF_FIELDS
-      : (() => {
-          const single = fieldForPrefKey(changedKey);
-          return single ? [single] : [];
-        })();
-  if (fields.length === 0) return;
-
-  let cachedLegacyRead: StorageReadResult | undefined;
-  const getLegacyRead = (): StorageReadResult => {
-    if (cachedLegacyRead === undefined) {
-      cachedLegacyRead = readStorageItemResult(UI_STORAGE_KEY);
-    }
-    return cachedLegacyRead;
-  };
-
-  const patch: Partial<Record<UiPrefField, PersistedUi[UiPrefField]>> = {};
-  let hasUpdate = false;
-  for (const field of fields) {
-    // Single read snapshot per pref; unavailable reads never clear baselines or reset local choices.
-    const keyRead = readStorageItemResult(UI_PREF_KEYS[field]);
-    if (!keyRead.ok) continue;
-
-    let live: PrefReadSnapshot;
-    if (keyRead.value !== null) {
-      const value = parsePrefKeyValue(field, keyRead.value);
-      live = { ok: true, token: JSON.stringify([keyRead.value, value]), value };
-    } else {
-      const legacyRead = getLegacyRead();
-      if (!legacyRead.ok) continue;
-      const legacy = parsePersistedUi(legacyRead.value);
-      const value = legacy[field];
-      live = { ok: true, token: JSON.stringify([null, value]), value };
-    }
-
-    if (failedWriteBaselines.has(field)) {
-      const baseline = failedWriteBaselines.get(field);
-      if (baseline !== null && live.token === baseline) {
-        // Live storage still holds the same value present when our write failed: preserve session-only choice.
-        continue;
-      }
-      failedWriteBaselines.delete(field);
-    }
-    patch[field] = live.value;
-    hasUpdate = true;
+/** Re-read live `localStorage` for `acr.ui` without echoing a write back. */
+export function syncUiStoreFromLiveStorage(): void {
+  try {
+    if (typeof window === "undefined") return;
+    useUiStore.setState(parsePersistedUi(window.localStorage.getItem(UI_STORAGE_KEY)));
+  } catch {
+    // Storage read unavailable: keep current in-memory preferences.
   }
-  if (!hasUpdate) return;
-  useUiStore.setState(patch as Partial<PersistedUi>);
 }
 
 /** Subscribe to cross-tab `storage` events so theme, mood, and UI preferences stay in sync live. */
@@ -814,13 +573,13 @@ export function attachUiStorageSync(): () => void {
     return () => {};
   }
   const onStorage = (event: StorageEvent): void => {
-    if (event.key !== null && event.key !== UI_STORAGE_KEY && fieldForPrefKey(event.key) === null) return;
+    if (event.key !== null && event.key !== UI_STORAGE_KEY) return;
     try {
       if (event.storageArea && event.storageArea !== window.localStorage) return;
     } catch {
       return;
     }
-    syncUiStoreFromLiveStorage(event.key);
+    syncUiStoreFromLiveStorage();
   };
   window.addEventListener("storage", onStorage);
   return () => {

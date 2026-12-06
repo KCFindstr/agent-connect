@@ -234,16 +234,3 @@ export const DEFAULT_PERSONA_ID: Readonly<Record<PortraitFamily, string>> = {
   claude: "claude.dawnlight-saint",
   gpt: "gpt.pioneer-dragon",
 };
-
-/** Built-in preset IDs replaced during the persona refresh, auto-migrated to the new family default. */
-export const RETIRED_PRESET_IDS: ReadonlySet<string> = new Set([
-  "gemini.prism-idol",
-  "gemini.astral-chunni",
-  "gemini.catnap-critic",
-  "claude.daisy-archivist",
-  "claude.lace-aristocrat",
-  "claude.timid-scribe",
-  "gpt.dragon-elder",
-  "gpt.frost-sentinel",
-  "gpt.hoard-dreamer",
-]);

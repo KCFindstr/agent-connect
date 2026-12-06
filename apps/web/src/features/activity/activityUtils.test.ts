@@ -10,15 +10,9 @@
  */
 import type { ActivityEntry, ActivityKind, CampusSnapshot } from "@acr/shared-types";
 
-import { translate } from "../../i18n";
-import { EN_ACTIVITY } from "../../i18n/en.activity";
-import { ZH_CN_ACTIVITY } from "../../i18n/zh-CN.activity";
+import { en, translate, zhCN } from "../../i18n";
 import type { DaemonClient } from "../../services/types";
 import {
-  ACTIVITY_LIST_MAX_ITEMS,
-  cloneValidActivityEntry,
-  cloneValidActivityEntryList,
-  cloneValidDaemonEvent,
   isActivityEntry,
   isActivityEntryList,
   isDaemonEvent,
@@ -200,123 +194,49 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 6. EN_ACTIVITY and ZH_CN_ACTIVITY key, placeholder, and em-dash parity.
+  // 6. Activity i18n key, placeholder, and em-dash parity across en and zh-CN.
   {
-    const enKeys = Object.keys(EN_ACTIVITY).sort();
-    const zhKeys = Object.keys(ZH_CN_ACTIVITY).sort();
-    assert(enKeys.length === zhKeys.length, "EN_ACTIVITY and ZH_CN_ACTIVITY key counts match");
+    const enKeys = (Object.keys(en) as Array<keyof typeof en>).filter((k) => k.startsWith("activity.")).sort();
+    const zhKeys = (Object.keys(zhCN) as Array<keyof typeof zhCN>).filter((k) => k.startsWith("activity.")).sort();
+    assert(enKeys.length > 0 && enKeys.length === zhKeys.length, "en and zhCN activity key counts match");
     const placeholders = (text: string): string =>
       [...text.matchAll(/\{(\w+)\}/g)]
         .map((match) => match[1])
         .sort()
         .join(",");
     const emDash = String.fromCharCode(0x2014);
-    for (const key of enKeys as (keyof typeof EN_ACTIVITY)[]) {
-      assert(key in ZH_CN_ACTIVITY, `missing zh-CN key ${key}`);
+    for (const key of enKeys) {
+      assert(key in zhCN, `missing zh-CN key ${key}`);
       assert(
-        placeholders(EN_ACTIVITY[key]) === placeholders(ZH_CN_ACTIVITY[key]),
+        placeholders(en[key]) === placeholders(zhCN[key]),
         `placeholder mismatch for ${key}`,
       );
-      assert(!EN_ACTIVITY[key].includes(emDash), `em-dash forbidden in EN_ACTIVITY[${key}]`);
-      assert(!ZH_CN_ACTIVITY[key].includes(emDash), `em-dash forbidden in ZH_CN_ACTIVITY[${key}]`);
+      assert(!en[key].includes(emDash), `em-dash forbidden in en[${key}]`);
+      assert(!zhCN[key].includes(emDash), `em-dash forbidden in zhCN[${key}]`);
     }
     passed += 1;
   }
 
-  // 7. Strict bounded Activity ingress validation & store boundary enforcement (P1-2, P2-1).
+  // 7. Activity shape guard & silent store push behavior.
   {
     const valid = makeEntry("valid-1", "turn_started", "2026-12-01T10:00:00.000Z");
     assert(isActivityEntry(valid), "valid RFC 3339 entry passes");
     assert(
       isActivityEntry(makeEntry("valid-offset", "build_edited", "2026-12-01T10:00:00+08:00", { projectId: null, seatId: null, detail: "" })),
-      "valid RFC 3339 entry with timezone offset and nullable fields passes",
+      "valid entry with timezone offset and nullable fields passes",
     );
-
-    // Invalid timestamps + years 0000..0099 (must not remap to 1900..1999).
     assert(!isActivityEntry(makeEntry("bad-ts-1", "turn_started", "not-a-date")), "rejects garbage timestamp");
-    assert(!isActivityEntry(makeEntry("bad-ts-2", "turn_started", "2026-02-30T10:00:00Z")), "rejects impossible calendar date");
-    assert(!isActivityEntry(makeEntry("bad-ts-3", "turn_started", "2026-12-01")), "rejects date-only non-RFC3339 string");
-    assert(isActivityEntry(makeEntry("yr-0050", "turn_started", "0050-03-15T10:00:00Z")), "accepts valid year 0050 timestamp");
-    assert(!isActivityEntry(makeEntry("yr-0050-bad", "turn_started", "0050-02-29T10:00:00Z")), "rejects non-leap Feb 29 in year 0050");
-    assert(isActivityEntry(makeEntry("yr-0000-leap", "turn_started", "0000-02-29T10:00:00Z")), "accepts ISO leap Feb 29 in year 0000 (not remapped to 1900)");
-
-    // Rust-aligned Unicode scalar caps (detail <= 1000 scalars, title <= 240 scalars including supplementary-plane emoji).
     assert(!isActivityEntry(makeEntry("", "turn_started", "2026-12-01T10:00:00Z")), "rejects empty id");
-    assert(!isActivityEntry(makeEntry("x".repeat(129), "turn_started", "2026-12-01T10:00:00Z")), "rejects id > 128 chars");
     assert(!isActivityEntry(makeEntry("ok", "turn_started", "2026-12-01T10:00:00Z", { title: "" })), "rejects empty title");
-    assert(isActivityEntry(makeEntry("ok-emoji", "turn_started", "2026-12-01T10:00:00Z", { title: "🚀".repeat(240) })), "accepts 240 supplementary-plane scalars in title");
-    assert(!isActivityEntry(makeEntry("bad-emoji", "turn_started", "2026-12-01T10:00:00Z", { title: "🚀".repeat(241) })), "rejects 241 supplementary-plane scalars in title");
-    assert(isActivityEntry(makeEntry("ok-detail-1000", "turn_started", "2026-12-01T10:00:00Z", { detail: "d".repeat(1000) })), "accepts 1000-char daemon-valid detail");
-    assert(!isActivityEntry(makeEntry("bad-detail-1001", "turn_started", "2026-12-01T10:00:00Z", { detail: "d".repeat(1001) })), "rejects detail > 1000 scalars");
-    assert(!isActivityEntry(makeEntry("ok", "turn_started", "2026-12-01T10:00:00Z", { projectId: "" })), "rejects empty non-null projectId");
-    assert(!isActivityEntry(makeEntry("ok", "turn_started", "2026-12-01T10:00:00Z", { seatId: "s".repeat(129) })), "rejects seatId > 128 chars");
 
-    // Plain-object / getter TOCTOU / custom iterator / inherited key checks (P1-2).
-    const inherited = Object.create(valid) as unknown;
-    assert(!isActivityEntry(inherited), "rejects inherited prototype properties");
-    class CustomActivity {
-      id = valid.id;
-      kind = valid.kind;
-      createdAt = valid.createdAt;
-      projectId = valid.projectId;
-      seatId = valid.seatId;
-      title = valid.title;
-      detail = valid.detail;
-    }
-    assert(!isActivityEntry(new CustomActivity()), "rejects non-plain class instance");
-    let getterReads = 0;
-    const getterToctou: Record<string, unknown> = {
-      id: valid.id,
-      kind: valid.kind,
-      createdAt: valid.createdAt,
-      projectId: valid.projectId,
-      seatId: valid.seatId,
-      detail: valid.detail,
-    };
-    Object.defineProperty(getterToctou, "title", {
-      enumerable: true,
-      get() {
-        getterReads += 1;
-        return getterReads === 1 ? "safe" : 42;
-      },
-    });
-    assert(!isActivityEntry(getterToctou), "rejects accessor/getter TOCTOU property");
-    assert(cloneValidActivityEntry(getterToctou) === null, "cloneValidActivityEntry rejects getter TOCTOU");
-    const extraKey = { ...valid, extra: 1 } as unknown;
-    assert(!isActivityEntry(extraKey), "rejects unknown extra key");
-    const withOwnProto = JSON.parse(
-      `{"id":"p1","kind":"turn_started","createdAt":"2026-12-01T10:00:00Z","projectId":null,"seatId":null,"title":"ok","detail":null,"__proto__":{"polluted":true}}`,
-    ) as unknown;
-    assert(!isActivityEntry(withOwnProto), "rejects own __proto__ key");
-    const withOwnConstructor = { ...valid, constructor: "evil" } as unknown;
-    assert(!isActivityEntry(withOwnConstructor), "rejects own constructor key");
-
-    // Custom [Symbol.iterator] cannot poison cloneValidActivityEntryList.
-    const poisonedArray = [valid] as ActivityEntry[];
-    Object.defineProperty(poisonedArray, Symbol.iterator, {
-      value: function* () {
-        yield { ...valid, title: 42 as unknown as string };
-      },
-    });
-    const safeList = cloneValidActivityEntryList(poisonedArray);
-    assert(safeList !== null && safeList.length === 1 && safeList[0]?.title === valid.title, "cloneValidActivityEntryList ignores poisoned Symbol.iterator and returns fresh array");
-
-    // Sparse arrays & > 200 items rejected BEFORE merge.
-    const sparse = new Array<ActivityEntry>(2);
-    sparse[0] = valid;
-    assert(!isActivityEntryList(sparse), "rejects sparse array");
-    const overCap = Array.from({ length: ACTIVITY_LIST_MAX_ITEMS + 1 }, (_, i) =>
+    const overCap = Array.from({ length: ACTIVITY_MAX_ENTRIES + 1 }, (_, i) =>
       makeEntry(`cap-${i}`, "turn_started", "2026-12-01T10:00:00.000Z"),
     );
-    const atCap = overCap.slice(0, ACTIVITY_LIST_MAX_ITEMS);
-    assert(isActivityEntryList(atCap), "accepts dense 200-item list");
-    assert(!isActivityEntryList(overCap), "rejects list exceeding 200 items before merge");
+    const atCap = overCap.slice(0, ACTIVITY_MAX_ENTRIES);
+    assert(isActivityEntryList(atCap), "accepts 200-item list");
+    assert(!isActivityEntryList(overCap), "rejects list exceeding 200 items");
 
-    // Store boundary rejects malformed & getter pushEntry and supports silent push without unread bump.
     useActivityStore.getState().reset();
-    useActivityStore.getState().pushEntry(extraKey as ActivityEntry);
-    useActivityStore.getState().pushEntry(getterToctou as unknown as ActivityEntry);
-    assert(useActivityStore.getState().entries.length === 0, "store boundary ignores malformed and getter pushEntry");
     useActivityStore.getState().pushEntry(valid, { silent: true });
     assert(useActivityStore.getState().entries.length === 1, "silent push inserts valid entry");
     assert(useActivityStore.getState().unreadCount === 0, "silent push does not bump unreadCount");
@@ -426,16 +346,8 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 10. Unpaired UTF-16 surrogates, sub-millisecond timestamp sort, and getter-TOCTOU daemon event envelopes (P2-1, P2-2).
+  // 10. Sub-millisecond timestamp sort across timezone offsets and variable fractional lengths.
   {
-    const loneHigh = makeEntry("sur-hi", "turn_started", "2026-12-01T10:00:00Z", { title: `bad \ud800 text` });
-    const loneLow = makeEntry("sur-lo", "turn_started", "2026-12-01T10:00:00Z", { detail: `bad \udc00 detail` });
-    const goodPair = makeEntry("sur-ok", "turn_started", "2026-12-01T10:00:00Z", { title: "valid \ud83c\udf89 emoji" });
-    assert(!isActivityEntry(loneHigh), "rejects unpaired high surrogate in title");
-    assert(!isActivityEntry(loneLow), "rejects unpaired low surrogate in detail");
-    assert(isActivityEntry(goodPair), "accepts valid UTF-16 surrogate pair");
-
-    // Sub-millisecond nanosecond ordering across timezone offsets and variable fractional lengths.
     const subA = makeEntry("sub-a", "turn_started", "2026-04-12T10:00:00.123000900Z");
     const subB = makeEntry("sub-b", "turn_started", "2026-04-12T12:00:00.123000100+02:00");
     const subC = makeEntry("sub-c", "turn_started", "2026-04-12T10:00:00.1234Z");
@@ -444,25 +356,6 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     assert(
       sortedSub.map((e) => e.id).join(",") === "sub-d,sub-c,sub-a,sub-b",
       `sub-ms RFC 3339 timestamps preserve nanosecond precision across offsets (got ${sortedSub.map((e) => e.id).join(",")})`,
-    );
-
-    // Getter-based `daemonEpoch` envelope is rejected without invoking the getter (zero TOCTOU).
-    let epochReads = 0;
-    const trickyEvent: Record<string, unknown> = { kind: "activity_logged", entry: goodPair };
-    Object.defineProperty(trickyEvent, "daemonEpoch", {
-      enumerable: true,
-      get() {
-        epochReads += 1;
-        return epochReads === 1 ? 8 : 7;
-      },
-    });
-    assert(cloneValidDaemonEvent(trickyEvent) === null && !isDaemonEvent(trickyEvent), "rejects getter daemonEpoch envelope");
-    assert(epochReads === 0, "cloneValidDaemonEvent never invokes accessor getters on event envelope");
-
-    const clonedOk = cloneValidDaemonEvent({ kind: "activity_logged", entry: goodPair, daemonEpoch: 9 });
-    assert(
-      clonedOk !== null && clonedOk.kind === "activity_logged" && clonedOk.daemonEpoch === 9 && clonedOk.entry !== goodPair,
-      "cloneValidDaemonEvent snapshots plain activity_logged envelope once into fresh object",
     );
     passed += 1;
   }

@@ -4,11 +4,9 @@
  */
 import { GUILD_THEMES, LIGHTING_MOODS } from "../ui/lib/theme";
 import {
-  AMBIENT_ENABLED_STORAGE_KEY,
   AMBIENT_FADE_IN_SEC,
   AMBIENT_FADE_OUT_SEC,
   AMBIENT_STORAGE_KEY,
-  AMBIENT_VOLUME_STORAGE_KEY,
   DEFAULT_AMBIENT_CONFIG,
   clampAmbientVolume,
   configureAmbient,
@@ -85,7 +83,7 @@ export function runAmbientAudioTests(): { passed: number } {
   assert(isAmbientActive() === false, "ambient is inactive initially");
   passed += 1;
 
-  // 2. Atomic single-key JSON storage persistence, legacy fallback, and volume clamping (0..1).
+  // 2. Atomic single-key JSON storage persistence and volume clamping (0..1).
   assert(clampAmbientVolume(-0.5) === 0, "negative volume clamps to 0");
   assert(clampAmbientVolume(0) === 0, "zero volume stays 0");
   assert(clampAmbientVolume(0.6) === 0.6, "mid volume preserved");
@@ -112,18 +110,8 @@ export function runAmbientAudioTests(): { passed: number } {
   const roundTripped = loadAmbientConfig(mem.storage);
   assert(roundTripped.enabled === true && roundTripped.volume === 0.42, "loadAmbientConfig round-trips atomic JSON key");
 
-  // Legacy two-key read migration fallback still works when unified key is absent.
-  const legacyMem = createMemoryStorage({
-    [AMBIENT_ENABLED_STORAGE_KEY]: "true",
-    [AMBIENT_VOLUME_STORAGE_KEY]: "0.65",
-  });
-  const legacyLoaded = loadAmbientConfig(legacyMem.storage);
-  assert(legacyLoaded.enabled === true && legacyLoaded.volume === 0.65, "legacy two-key fallback reads cleanly");
-
   const corrupted = createMemoryStorage({
     [AMBIENT_STORAGE_KEY]: "{bad-json",
-    [AMBIENT_ENABLED_STORAGE_KEY]: "unexpected",
-    [AMBIENT_VOLUME_STORAGE_KEY]: "not-a-number",
   });
   const recovered = loadAmbientConfig(corrupted.storage);
   assert(recovered.enabled === false && recovered.volume === 0.25, "corrupted storage falls back safely to defaults");
