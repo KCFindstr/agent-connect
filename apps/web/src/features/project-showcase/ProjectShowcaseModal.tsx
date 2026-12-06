@@ -90,15 +90,31 @@ function ProjectSettingsNotice({ pod }: { pod: ProjectPod }): ReactElement | nul
   );
 }
 
+/** Distinct React sibling keys for keyed sections inside `ProjectShowcaseBody`. */
+export function showcaseSectionKeys(pod: ProjectPod): {
+  settingsNotice: string;
+  identity: string;
+  approval: string;
+  models: string;
+} {
+  return {
+    settingsNotice: `settings-notice:${pod.id}`,
+    identity: identityDraftKey(pod),
+    approval: `approval:${pod.id}`,
+    models: `models:${pod.id}`,
+  };
+}
+
 function ProjectShowcaseBody({ pod, navigator }: { pod: ProjectPod; navigator: ProjectShowcaseNavigator }): ReactElement | null {
   const { t } = useI18n();
   const metrics = useProjectMetrics(pod);
   if (!metrics) return null;
+  const keys = showcaseSectionKeys(pod);
 
   return (
     <div className="flex flex-col gap-4">
       <ProjectShowcaseHero pod={pod} metrics={metrics} />
-      <ProjectSettingsNotice key={pod.id} pod={pod} />
+      <ProjectSettingsNotice key={keys.settingsNotice} pod={pod} />
       {pod.orphanedAt !== null ? <ArchivedNotice canOpenStorage={navigator.canBuild} /> : null}
       <ProjectActionBar
         pod={pod}
@@ -109,10 +125,10 @@ function ProjectShowcaseBody({ pod, navigator }: { pod: ProjectPod; navigator: P
       />
       <div className="grid items-start gap-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-4">
-          <ProjectIdentityForm key={identityDraftKey(pod)} pod={pod} />
+          <ProjectIdentityForm key={keys.identity} pod={pod} />
           <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
-          <ProjectApprovalSection key={pod.id} pod={pod} />
-          <ProjectModelsSection key={pod.id} pod={pod} />
+          <ProjectApprovalSection key={keys.approval} pod={pod} />
+          <ProjectModelsSection key={keys.models} pod={pod} />
         </div>
         <div className="flex min-w-0 flex-col gap-4">
           <ProjectUsageSection metrics={metrics} />

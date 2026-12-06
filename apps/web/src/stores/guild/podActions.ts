@@ -276,23 +276,33 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
         const previous = new Map(before.seats.filter((seat) => seat.projectId === projectId).map((seat) => [seat.seatId, seat.approvalMode]));
         /** Whether a seat still shows this change or what came before it; anything else is a newer edit, left alone. */
         const untouched = (seatId: SeatId, shown: ApprovalMode | undefined): boolean => shown !== undefined && (shown === targets.get(seatId) || shown === previous.get(seatId));
-        const withModes = (base: CampusSnapshot, podMode: ApprovalMode | null, modes: ReadonlyMap<SeatId, ApprovalMode>): CampusSnapshot => ({
-          ...patchPod(base, projectId, { defaultApprovalMode: podMode }),
+        const withModes = (
+          base: CampusSnapshot,
+          podPatch: Partial<ProjectPod>,
+          modes: ReadonlyMap<SeatId, ApprovalMode>,
+        ): CampusSnapshot => ({
+          ...patchPod(base, projectId, podPatch),
           seats: base.seats.map((seat) => {
             const approvalMode = modes.get(seat.seatId);
             return approvalMode === undefined || approvalMode === seat.approvalMode ? seat : { ...seat, approvalMode };
           }),
         });
-        set({ snapshot: withModes(before, mode, targets) });
+        set({ snapshot: withModes(before, { defaultApprovalMode: mode }, targets) });
         try {
           const outcome = await origin.client.setProjectApprovalMode(projectId, mode);
           const current = get().snapshot;
           if (!current || !isScopeOriginActive(get, origin)) return;
           // Every seat in the answer, skipped ones included: they report the mode they kept.
           const answered = outcome.seats.filter((seat) => untouched(seat.seatId, findSeat(current, seat.seatId)?.approvalMode));
-          const podShown = findPod(current, projectId)?.defaultApprovalMode ?? null;
-          const podMode = podShown === mode || podShown === (pod.defaultApprovalMode ?? null) ? outcome.pod.defaultApprovalMode : podShown;
-          set({ snapshot: withModes(current, podMode, new Map(answered.map((seat) => [seat.seatId, seat.approvalMode]))) });
+          const currentPod = findPod(current, projectId);
+          const podShown = currentPod?.defaultApprovalMode ?? null;
+          const adoptPod = podShown === mode || podShown === (pod.defaultApprovalMode ?? null);
+          const podMode = adoptPod ? outcome.pod.defaultApprovalMode : podShown;
+          const podPatch: Partial<ProjectPod> =
+            adoptPod && currentPod
+              ? { defaultApprovalMode: podMode, policyRevision: Math.max(currentPod.policyRevision, outcome.pod.policyRevision) }
+              : { defaultApprovalMode: podMode };
+          set({ snapshot: withModes(current, podPatch, new Map(answered.map((seat) => [seat.seatId, seat.approvalMode]))) });
           const applied = outcome.seats.filter((seat) => seat.skipped === null);
           // A stopped turn is announced by `turn_policy_interrupted`; only the deferred switch needs a word here.
           const later = applied.filter((seat) => seat.appliesFrom === "next_turn");
@@ -310,7 +320,7 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
             const podNow = findPod(current, projectId);
             const restore = new Map([...previous].filter(([seatId]) => targets.has(seatId) && findSeat(current, seatId)?.approvalMode === targets.get(seatId)));
             const podMode = podNow?.defaultApprovalMode === mode ? pod.defaultApprovalMode : (podNow?.defaultApprovalMode ?? null);
-            set({ snapshot: withModes(current, podMode, restore) });
+            set({ snapshot: withModes(current, { defaultApprovalMode: podMode }, restore) });
           }
           reportError(error);
           // A newer edit to the same value looks like this one, so the daemon's own state settles the screen.

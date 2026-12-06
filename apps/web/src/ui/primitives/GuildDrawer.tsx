@@ -13,6 +13,7 @@ import type { FlourishCorner } from "./CornerFlourish";
 import { CornerFlourishes } from "./CornerFlourish";
 import { GuildButton } from "./GuildButton";
 import { GuildCloseButton } from "./GuildCloseButton";
+import { PanelResizeHandle } from "./PanelResizeHandle";
 
 export type DrawerPlacement = "right" | "bottom" | "auto";
 
@@ -146,16 +147,13 @@ export function GuildDrawer({
       >
         {maximized ? null : <CornerFlourishes corners={isRight ? RIGHT_CORNERS : BOTTOM_CORNERS} />}
         {showResize ? (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label={t("common.resizePanel")}
-            aria-valuenow={width}
-            aria-valuemin={minWidth}
-            aria-valuemax={effectiveMax}
-            tabIndex={0}
-            className="pcr-drawer-resize"
-            {...handleProps}
+          <PanelResizeHandle
+            variant="edge"
+            label={t("common.resizePanel")}
+            value={width}
+            min={minWidth}
+            max={effectiveMax}
+            handleProps={handleProps}
           />
         ) : null}
         <header className="pcr-panel-header pcr-wood-grain">

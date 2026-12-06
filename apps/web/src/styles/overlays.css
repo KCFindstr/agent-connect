@@ -116,6 +116,48 @@
     outline: 3px solid var(--pcr-focus-ring);
     outline-offset: 2px;
   }
+  .pcr-drawer-resize[data-dragging="true"],
+  .pcr-split-divider:hover .pcr-drawer-resize,
+  .pcr-split-divider[data-dragging="true"] .pcr-drawer-resize {
+    filter: brightness(1.06);
+  }
+  .pcr-split-divider {
+    position: relative;
+    z-index: 2;
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 12px;
+    cursor: ew-resize;
+    touch-action: none;
+    user-select: none;
+    outline: none;
+  }
+  .pcr-split-divider::before {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    left: 50%;
+    width: 1px;
+    translate: -50% 0;
+    background: color-mix(in srgb, var(--color-gold) 45%, transparent);
+    transition: background-color 140ms ease;
+  }
+  .pcr-split-divider:hover::before,
+  .pcr-split-divider[data-dragging="true"]::before {
+    background: var(--color-gold-deep);
+  }
+  .pcr-drawer-resize.pcr-split-divider-grip {
+    position: relative;
+    top: auto;
+    left: auto;
+    translate: none;
+    pointer-events: none;
+  }
+  .pcr-split-divider:focus-visible .pcr-split-divider-grip {
+    outline: 3px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
   .pcr-sheet-grabber {
     position: absolute;
     top: 5px;

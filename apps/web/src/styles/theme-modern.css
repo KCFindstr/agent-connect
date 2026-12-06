@@ -598,14 +598,29 @@
     background: var(--m3-surface-container-highest);
     box-shadow: var(--m3-elev-1);
   }
-  :root[data-guild-theme="modern"] .pcr-drawer-resize:hover {
+  :root[data-guild-theme="modern"] .pcr-drawer-resize:hover,
+  :root[data-guild-theme="modern"] .pcr-drawer-resize[data-dragging="true"],
+  :root[data-guild-theme="modern"] .pcr-split-divider:hover .pcr-drawer-resize,
+  :root[data-guild-theme="modern"] .pcr-split-divider[data-dragging="true"] .pcr-drawer-resize {
     background: var(--m3-primary-container);
+    filter: none;
   }
   :root[data-guild-theme="modern"] .pcr-drawer-resize::before {
     width: 2px;
     background: var(--m3-on-surface-variant);
   }
   :root[data-guild-theme="modern"] .pcr-drawer-resize:focus-visible {
+    outline: 2px solid var(--pcr-focus-ring);
+    outline-offset: 2px;
+  }
+  :root[data-guild-theme="modern"] .pcr-split-divider::before {
+    background: var(--m3-outline-variant);
+  }
+  :root[data-guild-theme="modern"] .pcr-split-divider:hover::before,
+  :root[data-guild-theme="modern"] .pcr-split-divider[data-dragging="true"]::before {
+    background: var(--m3-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-split-divider:focus-visible .pcr-split-divider-grip {
     outline: 2px solid var(--pcr-focus-ring);
     outline-offset: 2px;
   }

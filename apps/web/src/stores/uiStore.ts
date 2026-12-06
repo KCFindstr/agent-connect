@@ -38,6 +38,7 @@ export interface SeatMoveRequest {
 
 export { DEFAULT_HOVER_TIP_DELAY_MS };
 export const INSPECTOR_DEFAULT_WIDTH_PX = 460;
+export const INSPECTOR_SPLIT_DEFAULT_WIDTH_PX = 520;
 export const DEFAULT_INTERFACE_SCALE = 100;
 export const INTERFACE_SCALES = [80, 90, 100, 110, 120, 130, 140, 150] as const;
 const clampInterfaceScale = (percent: number): number => Math.round(Math.min(Math.max(percent, Math.min(...INTERFACE_SCALES)), Math.max(...INTERFACE_SCALES)));
@@ -58,6 +59,7 @@ export interface PersistedUi {
   showSpeechBubbles: boolean;
   showNameplates: "always" | "hover";
   inspectorWidthPx: number;
+  inspectorSplitWidthPx: number;
   minimapOpen: boolean;
   hoverTipDelayMs: number;
   /** Size of everything in the window, in percent. */
@@ -128,6 +130,7 @@ export interface UiActions {
   setInspectorTab: (tab: InspectorTab) => void;
   selectChild: (childId: string | null) => void;
   setInspectorWidth: (px: number) => void;
+  setInspectorSplitWidth: (px: number) => void;
   openProjectTalk: (projectId: ProjectId) => void;
   closeProjectTalk: () => void;
   openWhiteboard: (projectId: ProjectId) => void;
@@ -190,6 +193,7 @@ function defaultPersistedUi(): PersistedUi {
     showSpeechBubbles: true,
     showNameplates: "always",
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
+    inspectorSplitWidthPx: INSPECTOR_SPLIT_DEFAULT_WIDTH_PX,
     minimapOpen: false,
     hoverTipDelayMs: DEFAULT_HOVER_TIP_DELAY_MS,
     interfaceScale: DEFAULT_INTERFACE_SCALE,
@@ -215,6 +219,7 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const rawBubbles = own("showSpeechBubbles");
     const rawNameplates = own("showNameplates");
     const rawWidth = own("inspectorWidthPx");
+    const rawSplitWidth = own("inspectorSplitWidthPx");
     const rawMinimap = own("minimapOpen");
     const rawHover = own("hoverTipDelayMs");
     const rawScale = own("interfaceScale");
@@ -230,6 +235,10 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
       showSpeechBubbles: typeof rawBubbles === "boolean" ? rawBubbles : fallback.showSpeechBubbles,
       showNameplates: rawNameplates === "hover" ? "hover" : fallback.showNameplates,
       inspectorWidthPx: typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : fallback.inspectorWidthPx,
+      inspectorSplitWidthPx:
+        typeof rawSplitWidth === "number" && Number.isFinite(rawSplitWidth) && rawSplitWidth > 0
+          ? rawSplitWidth
+          : fallback.inspectorSplitWidthPx,
       minimapOpen: rawMinimap === true,
       hoverTipDelayMs: typeof rawHover === "number" && Number.isFinite(rawHover) ? clampHoverTipDelayMs(rawHover) : fallback.hoverTipDelayMs,
       interfaceScale: typeof rawScale === "number" && Number.isFinite(rawScale) ? clampInterfaceScale(rawScale) : fallback.interfaceScale,
@@ -263,6 +272,7 @@ function savePersistedUi(state: PersistedUi): void {
       showSpeechBubbles: state.showSpeechBubbles,
       showNameplates: state.showNameplates,
       inspectorWidthPx: state.inspectorWidthPx,
+      inspectorSplitWidthPx: state.inspectorSplitWidthPx,
       minimapOpen: state.minimapOpen,
       hoverTipDelayMs: state.hoverTipDelayMs,
       interfaceScale: state.interfaceScale,
@@ -379,6 +389,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
   selectChild: (childId) => set({ selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null }),
   setInspectorWidth: (px) => setPersisted({ inspectorWidthPx: Math.round(px) }),
+  setInspectorSplitWidth: (px) => setPersisted({ inspectorSplitWidthPx: Math.round(px) }),
   // One right-hand drawer at a time: Project Talk, Inspector, and Activity replace each other (and exit Build Mode).
   openProjectTalk: (projectId) => {
     useActivityStore.getState().closeDrawer();

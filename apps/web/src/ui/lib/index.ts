@@ -57,5 +57,5 @@ export type { OverlayOptions } from "./useOverlay";
 export { usePresence } from "./usePresence";
 export type { PresenceState } from "./usePresence";
 
-export { useResizableWidth } from "./useResizableWidth";
+export { clampResizableWidth, useResizableWidth } from "./useResizableWidth";
 export type { ResizableWidth, ResizableWidthOptions, ResizeHandleProps } from "./useResizableWidth";

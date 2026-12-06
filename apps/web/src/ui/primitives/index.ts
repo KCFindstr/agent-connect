@@ -38,6 +38,9 @@ export type { GuildCloseButtonProps } from "./GuildCloseButton";
 export { GuildDrawer } from "./GuildDrawer";
 export type { DrawerPlacement, GuildDrawerProps } from "./GuildDrawer";
 
+export { PanelResizeHandle } from "./PanelResizeHandle";
+export type { PanelResizeHandleProps, PanelResizeVariant } from "./PanelResizeHandle";
+
 export { DEFAULT_GAUGE_THRESHOLDS, GuildGaugeBar } from "./GuildGaugeBar";
 export type { GaugeThresholds, GuildGaugeBarProps } from "./GuildGaugeBar";
 

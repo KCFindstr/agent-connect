@@ -6,18 +6,20 @@
  * chat stays on the left and the other tabs open beside it.
  */
 import type { ReactElement } from "react";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
+import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { InspectorTab } from "../../stores";
 import { useRuntime, useSeat, useSeatApprovals, useSubagent, useUiStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
-import { CharacterPortraitFrame, GuildDrawer, GuildTabPanel, GuildTabs } from "../../ui";
+import { CharacterPortraitFrame, GuildDrawer, GuildTabPanel, GuildTabs, PanelResizeHandle, cx, useResizableWidth } from "../../ui";
 import { ArtifactsTab } from "./ArtifactsTab";
 import { InspectorChromeTitle, InspectorQuickActions } from "./InspectorChrome";
 import { ProfileTab } from "./ProfileTab";
 import { QuestChatTab, QuestComposer } from "./QuestChatTab";
 import { RewardTab } from "./RewardTab";
+import { inspectorSplitBounds } from "./splitLayout";
 import { SubagentsTab } from "./SubagentsTab";
 
 
@@ -27,14 +29,17 @@ const MAX_WIDTH = 1100;
 export function InspectorDrawer(): ReactElement | null {
   const { t } = useI18n();
   const idBase = useId();
+  const viewport = useViewport();
   const open = useUiStore((state) => state.inspectorOpen);
   const seatId = useUiStore((state) => state.selectedSeatId);
   const childId = useUiStore((state) => state.selectedChildId);
   const tab = useUiStore((state) => state.inspectorTab);
   const width = useUiStore((state) => state.inspectorWidthPx);
+  const splitWidth = useUiStore((state) => state.inspectorSplitWidthPx);
   const closeInspector = useUiStore((state) => state.closeInspector);
   const setInspectorTab = useUiStore((state) => state.setInspectorTab);
   const setInspectorWidth = useUiStore((state) => state.setInspectorWidth);
+  const setInspectorSplitWidth = useUiStore((state) => state.setInspectorSplitWidth);
   const seat = useSeat(seatId);
   const runtime = useRuntime(seatId);
   const child = useSubagent(seatId, childId);
@@ -48,6 +53,31 @@ export function InspectorDrawer(): ReactElement | null {
     { id: "reward", label: t("inspector.tab.reward"), disabled: Boolean(child) },
   ];
   const [split, setSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const [measuredSplitWidth, setMeasuredSplitWidth] = useState<number | null>(null);
+  useEffect(() => {
+    if (!split) {
+      setMeasuredSplitWidth(null);
+      return;
+    }
+    const element = splitContainerRef.current;
+    if (!element) return;
+    const sync = (): void => {
+      if (element.clientWidth > 0) setMeasuredSplitWidth(element.clientWidth);
+    };
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [split]);
+  const splitBounds = inspectorSplitBounds(measuredSplitWidth ?? viewport.width);
+  const { width: splitPaneWidth, dragging: splitDragging, handleProps: splitHandleProps } = useResizableWidth({
+    initial: splitWidth,
+    min: splitBounds.min,
+    max: splitBounds.max,
+    onCommit: setInspectorSplitWidth,
+  });
   const shownTabs = split ? tabs.filter(({ id }) => id !== "chat") : tabs;
   const activeTab = shownTabs.find((item) => item.id === tab && !item.disabled)?.id ?? (split ? "profile" : "chat");
 
@@ -82,9 +112,12 @@ export function InspectorDrawer(): ReactElement | null {
       bodyClassName="flex flex-col"
     >
       {seat ? (
-        <div className={split ? "grid min-h-0 flex-1 grid-cols-[minmax(0,1.3fr)_minmax(22rem,1fr)]" : "flex min-h-0 flex-1 flex-col"}>
+        <div ref={splitContainerRef} className={split ? "flex min-h-0 flex-1" : "flex min-h-0 flex-1 flex-col"}>
           {split ? (
-            <section aria-label={t("inspector.tab.chat")} className="flex min-h-0 min-w-0 flex-col border-e border-gold/40">
+            <section
+              aria-label={t("inspector.tab.chat")}
+              className={cx("flex min-h-0 min-w-0 flex-1 flex-col", splitDragging && "pointer-events-none select-none")}
+            >
               <div className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3">
                 <div className="mx-auto w-full max-w-[60rem]">
                   <QuestChatTab seat={seat} child={child} />
@@ -97,7 +130,24 @@ export function InspectorDrawer(): ReactElement | null {
               </div>
             </section>
           ) : null}
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {split ? (
+            <PanelResizeHandle
+              variant="divider"
+              label={t("common.resizePanel")}
+              value={splitPaneWidth}
+              min={splitBounds.min}
+              max={splitBounds.max}
+              handleProps={splitHandleProps}
+            />
+          ) : null}
+          <div
+            style={split ? { width: splitPaneWidth } : undefined}
+            className={cx(
+              "flex min-h-0 min-w-0 flex-col",
+              split ? "flex-none" : "flex-1",
+              splitDragging && "pointer-events-none select-none",
+            )}
+          >
             <GuildTabs
               idBase={idBase}
               items={shownTabs}

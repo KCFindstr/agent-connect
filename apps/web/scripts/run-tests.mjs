@@ -86,6 +86,9 @@ try {
   const undoMod = await server.ssrLoadModule("/src/features/inspector/undoModel.test.tsx");
   console.log(`PASS undoModel.test.tsx (${undoMod.runUndoModelTests().passed} groups)`);
 
+  const splitMod = await server.ssrLoadModule("/src/features/inspector/splitLayout.test.tsx");
+  console.log(`PASS splitLayout.test.tsx (${splitMod.runSplitLayoutTests().passed} groups)`);
+
   const agentCapMod = await server.ssrLoadModule("/src/services/demo/projectAgentCap.test.ts");
   console.log(`PASS projectAgentCap.test.ts (${agentCapMod.runProjectAgentCapTests().passed} groups)`);
 

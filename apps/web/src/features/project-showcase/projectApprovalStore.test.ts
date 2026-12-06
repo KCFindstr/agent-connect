@@ -3,6 +3,8 @@
  * deferred switches, skipped agents on the mode they kept, and the daemon's own state after a refusal.
  */
 import type { ApprovalMode, CampusSnapshot, ProjectApprovalModeOutcome, ProjectId } from "@acr/shared-types";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 import { translateCurrent } from "../../i18n";
 import { createDemoSandboxClient } from "../../services/demoSandbox";
@@ -11,6 +13,8 @@ import type { DaemonClient } from "../../services/types";
 import { installClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
 import { useToastStore } from "../../ui";
+import { ApprovalModeChips } from "../shared/ApprovalModeChips";
+import { showcaseSectionKeys } from "./ProjectShowcaseModal";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`projectApprovalStore: ${message}`);
@@ -111,6 +115,88 @@ export async function runProjectApprovalStoreTests(): Promise<{ passed: number }
     await new Promise((settled) => setTimeout(settled, 0));
     assert(modes() === [null, "manual", ...rest.map(() => "auto_workspace")].join(), "after a refusal the screen settles on the daemon's own state");
     passed += 1;
+
+    // A confirmed project approval mode bumps policyRevision so a stale in-flight snapshot cannot revert it.
+    reset();
+    const bumpedRev = pod.policyRevision + 1;
+    answer = async (projectId) => ({
+      pod: { ...pod, id: projectId, defaultApprovalMode: "auto_workspace", policyRevision: bumpedRev },
+      seats: ids.map((seatId) => ({ seatId, approvalMode: "auto_workspace", appliesFrom: "now", skipped: null })),
+    });
+    await store().setProjectApprovalMode(pod.id, "auto_workspace");
+    store().setSnapshot(room);
+    const fencedPod = store().snapshot?.projects.find((project) => project.id === pod.id);
+    assert(
+      fencedPod?.defaultApprovalMode === "auto_workspace" && fencedPod.policyRevision === bumpedRev,
+      "a stale lower-revision snapshot cannot revert a confirmed project approval mode",
+    );
+    passed += 1;
+
+    // End-to-end live demoSandbox path with live event subscription wired to the store.
+    const demo = createDemoSandboxClient();
+    try {
+      installClient(demo, (event) => store().applyClientEvent(event));
+      const demoStart = await demo.getCampusSnapshot();
+      const demoSettings = await demo.getSettings();
+      useGuildStore.setState({
+        capabilities: demo.capabilities,
+        transportMode: "demo",
+        confirmedEpoch: demoStart.daemonEpoch,
+        snapshot: demoStart,
+        settings: demoSettings,
+        confirmedSettings: demoSettings,
+      });
+      useToastStore.getState().clearToasts();
+      const demoPod = demoStart.projects[0];
+      assert(demoPod, "live demo exposes a first project");
+      const activeIds = demoStart.seats.filter((seat) => seat.projectId === demoPod.id && seat.lifecycleState === "active").map((seat) => seat.seatId);
+      for (const nextMode of ["auto_workspace", "smart", "full_control", "manual"] as const) {
+        await store().setProjectApprovalMode(demoPod.id, nextMode);
+        const currentPod = store().snapshot?.projects.find((project) => project.id === demoPod.id);
+        assert(currentPod?.defaultApprovalMode === nextMode, `live demo updates defaultApprovalMode to ${nextMode}`);
+        assert(
+          activeIds.every((seatId) => store().snapshot?.seats.find((seat) => seat.seatId === seatId)?.approvalMode === nextMode),
+          `live demo updates active seats to ${nextMode}`,
+        );
+      }
+      passed += 1;
+
+      // ProjectShowcaseBody sibling keys stay strictly distinct across pods, and ApprovalModeChips visually flips checked/solid styling.
+      for (const project of demoStart.projects) {
+        const keys = showcaseSectionKeys(project);
+        const leftColumnKeys = [keys.identity, keys.approval, keys.models];
+        assert(
+          new Set(leftColumnKeys).size === leftColumnKeys.length,
+          `ProjectShowcaseBody left-column sibling keys must be unique for ${project.id}: ${leftColumnKeys.join(", ")}`,
+        );
+      }
+      const chipProps = {
+        modes: ["manual", "auto_workspace", "smart", "full_control"] as const,
+        label: "Approval mode",
+        blockFor: () => null,
+        onChoose: () => undefined,
+        onPreview: () => undefined,
+      };
+      const manualHtml = renderToStaticMarkup(createElement(ApprovalModeChips, { ...chipProps, value: "manual" }));
+      assert((manualHtml.match(/aria-checked="true"/g) ?? []).length === 1, "exactly one chip is checked initially");
+      assert(
+        /aria-checked="true"[^>]*class="[^"]*pcr-badge--solid[^"]*"[^>]*>.*?Manual/s.test(manualHtml),
+        "manual chip renders solid when selected",
+      );
+      const autoHtml = renderToStaticMarkup(createElement(ApprovalModeChips, { ...chipProps, value: "auto_workspace" }));
+      assert((autoHtml.match(/aria-checked="true"/g) ?? []).length === 1, "exactly one chip is checked after switch");
+      assert(
+        /aria-checked="false"[^>]*class="[^"]*pcr-badge--outline[^"]*"[^>]*>.*?Manual/s.test(autoHtml),
+        "manual chip returns to outline after switching to auto_workspace",
+      );
+      assert(
+        /aria-checked="true"[^>]*class="[^"]*pcr-badge--solid[^"]*"[^>]*>.*?Auto Workspace/s.test(autoHtml),
+        "auto_workspace chip renders checked solid style when selected",
+      );
+      passed += 1;
+    } finally {
+      demo.dispose();
+    }
   } finally {
     client.dispose();
     useGuildStore.setState(initialState);

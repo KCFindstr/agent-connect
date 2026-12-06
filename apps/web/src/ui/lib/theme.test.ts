@@ -346,7 +346,7 @@ export function runThemeTests(): { passed: number } {
       // Cross-tab update on `acr.ui` syncs store + DOM + meta with zero echo writes.
       syncStorage.data.set(
         UI_STORAGE_KEY,
-        JSON.stringify({ guildTheme: "cyberpunk", lightingMood: "lantern-evening", reduceMotionOverride: true }),
+        JSON.stringify({ guildTheme: "cyberpunk", lightingAuto: false, lightingMood: "lantern-evening", reduceMotionOverride: true }),
       );
       syncWin.dispatchStorage({
         key: UI_STORAGE_KEY,

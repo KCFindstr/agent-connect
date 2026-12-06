@@ -701,6 +701,22 @@
   :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize:focus-visible {
     outline: 2px solid var(--pcr-focus-ring);
   }
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize[data-dragging="true"],
+  :root[data-guild-theme="cyberpunk"] .pcr-split-divider:hover .pcr-drawer-resize,
+  :root[data-guild-theme="cyberpunk"] .pcr-split-divider[data-dragging="true"] .pcr-drawer-resize {
+    box-shadow: 0 0 14px rgb(0 240 255 / 0.85);
+    filter: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-split-divider::before {
+    background: rgb(0 240 255 / 0.28);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-split-divider:hover::before,
+  :root[data-guild-theme="cyberpunk"] .pcr-split-divider[data-dragging="true"]::before {
+    background: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-split-divider:focus-visible .pcr-split-divider-grip {
+    outline: 2px solid var(--pcr-focus-ring);
+  }
 
   /* ==========================================================================
    * 5. Dialog header (`.pcr-ribbon`): left laser bar, signal rail, uppercase telemetry subtitle
