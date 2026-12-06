@@ -296,7 +296,7 @@ export function runPaletteItemsTests(): { passed: number } {
     const ambientOnCatalogEn = buildPaletteCatalog({ t: enT, locale: "en", snapshot: null, canvas: NOOP_CANVAS });
     const ambientOnCatalogZh = buildPaletteCatalog({ t: zhT, locale: "zh-CN", snapshot: null, canvas: NOOP_CANVAS });
     assert(findById(ambientOnCatalogEn, "action:ambient").title === "Disable Ambient Soundscape", "EN shows Disable Ambient Soundscape when enabled");
-    assert(findById(ambientOnCatalogZh, "action:ambient").title === "关闭环境氛围音景", "zh-CN shows 关闭环境氛围音景 when enabled");
+    assert(findById(ambientOnCatalogZh, "action:ambient").title === "关闭环境氛围音", "zh-CN shows 关闭环境氛围音 when enabled");
 
     findById(ambientOnCatalogEn, "action:ambient").run();
     assert(getAmbientConfig().enabled === false, "explicit action:ambient run disables ambient audio");

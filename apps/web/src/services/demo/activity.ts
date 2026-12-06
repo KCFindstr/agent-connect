@@ -47,7 +47,7 @@ const SEED_SPECS: readonly SeedSpec[] = [
       detail: "Applying theme-aware surface tokens to the Guildhouse HUD",
     },
     zhCN: {
-      title: "Gemini 开始了界面打磨回合",
+      title: "Gemini 开始了界面打磨轮次",
       detail: "正在为公会小屋 HUD 接入主题自适应样式 Token",
     },
   },
@@ -77,8 +77,8 @@ const SEED_SPECS: readonly SeedSpec[] = [
       detail: "Verified IPC event guards and snapshot epoch fencing",
     },
     zhCN: {
-      title: "侦察助手完成了架构巡检",
-      detail: "已核对 IPC 事件守卫与快照纪元栅栏",
+      title: "侦察队员完成了架构巡检",
+      detail: "已核对 IPC 事件守卫与快照 Epoch 隔离标识",
     },
   },
   {
@@ -93,7 +93,7 @@ const SEED_SPECS: readonly SeedSpec[] = [
     },
     zhCN: {
       title: "Claude 在核心白板发布了阶段笔记",
-      detail: "整理了第 3 波次动态流、禅意模式与环境音清单",
+      detail: "整理了第 3 阶段动态流、沉浸模式与环境音清单",
     },
   },
   {
@@ -107,7 +107,7 @@ const SEED_SPECS: readonly SeedSpec[] = [
       detail: "All 9 ActivityWireKind variants validated with zero warnings",
     },
     zhCN: {
-      title: "Claude 完成了审批载荷守卫审查",
+      title: "Claude 完成了审批负载守卫审查",
       detail: "9 种动态类型已全部校验通过，无告警",
     },
   },
@@ -123,7 +123,7 @@ const SEED_SPECS: readonly SeedSpec[] = [
     },
     zhCN: {
       title: "GPT 派发了测试运行子代理",
-      detail: "正在执行远端伴侣快照适配器的回归测试",
+      detail: "正在执行远程随行快照适配器的回归测试",
     },
   },
   {

@@ -42,7 +42,7 @@ export const enPersona = {
   "persona.field.selfName": "Calls herself",
   "persona.field.userTitle": "Calls you",
   "persona.field.voice": "Way of talking",
-  "persona.field.accent": "Accent colour",
+  "persona.field.accent": "Accent color",
   "persona.field.lines": "Sample lines",
   "persona.line.greet": "Hello",
   "persona.line.start": "Starting work",

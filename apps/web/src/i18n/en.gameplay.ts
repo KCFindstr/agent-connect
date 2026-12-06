@@ -11,7 +11,7 @@ export const enGameplay = {
   "errors.code.QUEUE_FULL": "Too much work is already waiting for this workspace. Try again when some of it is done.",
   "errors.code.REVISION_CONFLICT": "Someone changed this meanwhile. The newest version is shown now.",
   "errors.code.INVALID_PERSONA": "This persona could not be stored. Check its name and the length of its text.",
-  "errors.code.SEAT_NOT_FOUND": "This agent does not exist any more.",
+  "errors.code.SEAT_NOT_FOUND": "This agent does not exist anymore.",
   "errors.notConnected": "The guildhouse isn't connected yet.",
   "time.justNow": "just now",
   "time.minutesAgo": "{count}m ago",

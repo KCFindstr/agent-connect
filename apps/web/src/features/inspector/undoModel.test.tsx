@@ -76,7 +76,7 @@ export function runUndoModelTests(): { passed: number } {
   assert(pruned.includes(gone) && !pruned.includes(translate("en", "common.loading")), "a pruned row says its diff is no longer kept, with nothing loading");
   assert(body({ diff: { diff: "", truncated: false, pruned: true } }).includes(gone), "so does a diff the daemon answers as pruned");
   assert(!body({ diff: { diff: "@@ -1 +1 @@\n-a\n+b\n", truncated: false, pruned: false } }).includes(gone), "a kept diff shows as before");
-  assert(translate("zh-CN", "changes.pruned") === "这个回合早于最近 200 个回合，差异已不再保留。", "zh-CN pruned");
+  assert(translate("zh-CN", "changes.pruned") === "这个轮次早于最近 200 个轮次，差异已不再保留。", "zh-CN pruned");
   passed += 1;
 
   return { passed };

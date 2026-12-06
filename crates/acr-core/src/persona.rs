@@ -457,7 +457,7 @@ mod tests {
             "zh_CN",
         );
         let zh = zh.unwrap();
-        assert!(zh.contains("你现在的角色是 米卡，平时自称“咱”，称呼用户为“会长”"));
+        assert!(zh.contains("你现在的角色是 米卡，平时自称「咱」，称呼用户为「会长」"));
         assert!(zh.contains("> 轻快简短。") && zh.contains("- 马上就来！"));
 
         let mut other = persona(PersonaStrength::Full);
@@ -467,7 +467,7 @@ mod tests {
         other.voice.zh.clear();
         other.examples.zh.clear();
         let zh = render_section(&other, AutonomyMode::Living, "zh-CN").unwrap();
-        assert!(zh.contains("你现在的角色是 Mika，平时自称“Mika”，称呼用户为“用户”"));
+        assert!(zh.contains("你现在的角色是 Mika，平时自称「Mika」，称呼用户为「用户」"));
         assert!(zh.contains("> Short and bright.") && zh.contains("- On it!"));
 
         other.examples.en.clear();

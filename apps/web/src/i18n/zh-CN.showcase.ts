@@ -13,26 +13,26 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "showcase.archived": "已归档",
   "showcase.newProject": "新建项目",
   "showcase.newProject.hint": "在建造模式中铺一张项目地毯，即可创建新小队",
-  "showcase.newProject.unavailable": "创建项目需要在桌面端园区使用建造模式",
+  "showcase.newProject.unavailable": "创建项目需要在桌面端公会小屋使用建造模式",
   "showcase.empty.title": "还没有项目",
   "showcase.empty.body": "在建造模式中铺一张项目地毯，创建你的第一个公会项目吧！",
-  "showcase.archivedNote": "该项目正在项目仓库中休息。铺一张项目地毯或放一张书桌即可让它回归。",
-  "showcase.openStorage": "打开项目仓库",
+  "showcase.archivedNote": "该项目正在项目收纳架中休息。铺一张项目地毯或放一张书桌即可让它回归。",
+  "showcase.openStorage": "打开项目收纳架",
   "showcase.unavailable": "当前连接暂不支持编辑项目。",
 
   // ── 实时工作区遥测 ───────────────────────────────────────────
   "showcase.hero.telemetry": "实时工作区",
   "showcase.hero.branch": "Git 分支：{branch}",
   "showcase.hero.noBranch": "未检测到分支",
-  "showcase.hero.worktrees": "{count} 个活跃工作树",
-  "showcase.hero.worktreesUnknown": "工作树请在桌面端查看",
+  "showcase.hero.worktrees": "{count} 个活跃 Worktree",
+  "showcase.hero.worktreesUnknown": "Worktree 请在桌面端查看",
   "showcase.hero.quests": "{count} 个进行中的任务",
   "showcase.hero.approvals": "{count} 项待你处理",
   "showcase.hero.carpet": "地毯 {w} × {h}",
-  "showcase.hero.summaryNote": "远程摘要：分支与工作树详情请在桌面应用中查看。",
+  "showcase.hero.summaryNote": "远程摘要：分支与 Worktree 详情请在桌面应用中查看。",
 
-  // ── 身份与仓库 ───────────────────────────────────────────────
-  "showcase.identity.title": "身份与仓库",
+  // ── 基本信息与仓库 ───────────────────────────────────────────
+  "showcase.identity.title": "基本信息与仓库",
   "showcase.identity.description": "重命名项目、挑选强调色与徽记，并绑定仓库文件夹。",
   "showcase.identity.repoDesktopOnly": "仅限桌面端",
   "showcase.identity.repoHidden": "远程设备上已隐藏",
@@ -44,7 +44,7 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   // ── 工作区预算 ───────────────────────────────────────────────
   "showcase.usage.title": "用量",
   "showcase.usage.more": "全部统计",
-  "showcase.worktrees.title": "独立工作树",
+  "showcase.worktrees.title": "独立 Worktree",
   "showcase.worktrees.description": "为了让多个代理同时写代码而互不影响，应用创建的仓库副本。",
   "showcase.worktrees.off": "不使用 Worktree",
   "showcase.worktrees.off.on": "所有代理都在你的文件夹中工作，轮流进行。已有 Worktree 的代理会继续使用它，直到你将其移除。",
@@ -59,14 +59,14 @@ export const zhCNShowcase: { readonly [K in keyof typeof enShowcase]: string } =
   "showcase.worktrees.removeRisky": "仍然移除",
   "showcase.worktrees.ask": "要移除此文件夹吗？它的分支会保留在仓库中。",
   "showcase.worktrees.askRisky": "此文件夹里可能有别处没有的工作。移除会永久删除未提交的修改，已提交的内容仍保留在分支上。",
-  "showcase.worktrees.removed": "已移除工作树 {branch}",
-  "showcase.worktrees.removedKeptBranch": "已移除工作树，保留分支 {branch}",
+  "showcase.worktrees.removed": "已移除 Worktree {branch}",
+  "showcase.worktrees.removedKeptBranch": "已移除 Worktree，保留分支 {branch}",
   "showcase.budgets.unknown": "未知",
 
   // ── 就座的代理 ─────────────────────────────────────────────
   "showcase.roster.title": "就座的代理",
   "showcase.roster.empty": "这个项目还没有伙伴就座。",
-  "showcase.roster.open": "在检查器中打开 {name}",
+  "showcase.roster.open": "在伙伴详情中打开 {name}",
 
   // ── 快捷操作与小队整合官 ─────────────────────────────────────
   "showcase.actions.title": "快捷操作",

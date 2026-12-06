@@ -89,7 +89,7 @@ export const en = {
   "campus.station.decor": "Decoration",
   "campus.station.rug_pod": "Project Carpet",
   "campus.canvasLabel":
-    "2.5D Guildhouse campus. Drag or right-drag to pan, scroll or pinch to zoom, WASD or arrow keys to move the camera.",
+    "3D Guildhouse campus. Drag or right-drag to pan, scroll or pinch to zoom, WASD or arrow keys to move the camera.",
   "campus.renderer.contextLost": "Repainting the guildhouse…",
   "campus.renderer.failed": "The campus canvas couldn't start: WebGL is unavailable on this device.",
   "campus.overlay.openApprovals": "{name}: {count} waiting on you · open Approvals",

@@ -10,7 +10,7 @@ export const EN_ACTIVITY = {
   "activity.openButton": "Activity",
   "activity.unreadBadge": "{count} unread",
   "activity.refresh": "Refresh",
-  "activity.loading": "Loading activity...",
+  "activity.loading": "Loading activity…",
   "activity.search": "Search titles, agents and projects",
   "activity.filter.ariaLabel": "Filter activity by category",
   "activity.filter.all": "All",

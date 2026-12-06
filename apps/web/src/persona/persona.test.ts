@@ -21,7 +21,7 @@ import {
   personasForFamily,
   resolvePersona,
 } from "./personaModel";
-import { DEFAULT_PERSONA_ID, PERSONA_PRESETS } from "./presets";
+import { DEFAULT_PERSONA_ID, PERSONA_PRESETS, RETIRED_PRESET_IDS } from "./presets";
 import type { LocalizedText, Persona } from "./types";
 import { PERSONA_LINE_KINDS, PERSONA_STRENGTHS } from "./types";
 import { mergeAgentSpeech, mergeVoiceHints } from "./usePersonaVoice";
@@ -66,7 +66,7 @@ function testUntrustedInput(): void {
   const canonical = (p: Persona): string => JSON.stringify(Object.entries(p).sort(([a], [b]) => a.localeCompare(b)));
   assert(round !== null && canonical(round) === canonical(base), "a saved persona survives a round trip");
   assert(!round.builtIn && round.id === "custom.abcd-1234", "copies are never built in");
-  for (const bad of [null, 7, "x", [], {}, { ...base, id: "gemini.prism-idol" }, { ...base, id: "custom.<b>" }, { ...base, family: "other" }, { ...base, name: { en: " ", zh: "" } }]) {
+  for (const bad of [null, 7, "x", [], {}, { ...base, id: DEFAULT_PERSONA_ID.gemini }, { ...base, id: "custom.<b>" }, { ...base, family: "other" }, { ...base, name: { en: " ", zh: "" } }]) {
     assert(parseCustomPersona(bad) === null, `rejects ${JSON.stringify(bad)?.slice(0, 40)}`);
   }
   const hostile = parseCustomPersona({
@@ -83,9 +83,10 @@ function testUntrustedInput(): void {
   assert(hostile.lines.done.en === "", "missing lines are blank");
   assert(parsePersonaData("{oops").customs.length === 0 && parsePersonaData("[]").customs.length === 0, "corrupt storage is empty");
   const many = Array.from({ length: 60 }, (_, i) => ({ ...base, id: `custom.many-${i}` }));
-  const data = parsePersonaData(JSON.stringify({ customs: [...many, { id: "bad" }], seats: { s1: { personaId: 4, strength: "loud" }, s2: null } }));
+  const data = parsePersonaData(JSON.stringify({ customs: [...many, { id: "bad" }], seats: { s1: { personaId: 4, strength: "loud" }, s2: null, s3: { personaId: "claude.daisy-archivist", strength: "subtle" } } }));
   assert(data.customs.length === PERSONA_LIMITS.customs, "the custom collection is capped");
   assert(data.seats.s1?.personaId === null && data.seats.s1.strength === "normal" && data.seats.s2 === undefined, "bad seat entries fall back");
+  assert(data.seats.s3?.personaId === null && data.seats.s3.strength === "subtle", "retired preset ids in local storage fall back to family default while keeping strength");
 }
 
 function testResolutionAndStrength(): void {
@@ -235,7 +236,23 @@ function testPersonaSync(): void {
   const other = { customs: [], seats: { [claude.seatId]: { personaId: null, strength: "off" as const } } };
   assert(planPersonaUploads(other, stored(wornMine, 4), none).length === 0 && planPersonaUploads(other, stored(wornMine, 4), chosen)[0]?.persona.strength === "off", "only a choice replaces another persona");
   assert(planPersonaUploads(EMPTY_PERSONA_DATA, stored(null, 2), none).length === 0, "a persona that was taken off stays off");
-  const phone = { ...base, seatPersonas: undefined, seats: [{ ...claude, persona: { personaId: "claude.daisy-archivist", strength: "subtle" } }] } as unknown as CampusSnapshot;
+  // A seat wearing a retired built-in preset auto-migrates to the new family default, keeping its strength.
+  const retiredWorn: SeatPersona = { ...toSeatPersona(PERSONA_PRESETS.find((p) => p.id === DEFAULT_PERSONA_ID.claude)!, "subtle"), personaId: "claude.daisy-archivist" };
+  assert(RETIRED_PRESET_IDS.has(retiredWorn.personaId), "retired set includes replaced presets");
+  const retiredSnap = stored(retiredWorn, 3);
+  const migratedLocal = adoptWorn(EMPTY_PERSONA_DATA, retiredSnap, none);
+  assert(migratedLocal.seats[claude.seatId]?.personaId === null && migratedLocal.seats[claude.seatId]?.strength === "subtle", "retired preset adopts as default with strength kept");
+  assert(migratedLocal.customs.length === 0, "retired built-in presets never pollute custom personas");
+  assert(adoptWorn(migratedLocal, retiredSnap, none) === migratedLocal, "adopting a retired preset twice is idempotent");
+  const migratedUploads = planPersonaUploads(migratedLocal, retiredSnap, none);
+  assert(
+    migratedUploads.length === 1 &&
+      migratedUploads[0]?.expectedRevision === 3 &&
+      migratedUploads[0].persona.personaId === DEFAULT_PERSONA_ID.claude &&
+      migratedUploads[0].persona.strength === "subtle",
+    "retired built-in preset auto-migrates to the new family default",
+  );
+  const phone = { ...base, seatPersonas: undefined, seats: [{ ...claude, persona: { personaId: DEFAULT_PERSONA_ID.claude, strength: "subtle" } }] } as unknown as CampusSnapshot;
   assert(adoptWorn(EMPTY_PERSONA_DATA, phone, none).seats[claude.seatId]?.strength === "subtle", "a Companion shows what is worn");
 }
 

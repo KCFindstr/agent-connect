@@ -58,7 +58,7 @@ export const enInspect = {
   "data.keep.activity": "Activity",
   "data.keep.entries": "Newest {count} entries",
   "data.keep.usage": "Tokens and costs",
-  "data.keep.forever": "For ever",
+  "data.keep.forever": "Forever",
   "data.keep.days": "{count} days",
   "data.keep.quota": "Account limits are kept for {count} days.",
   "transcript.title": "{name}: the whole turn",

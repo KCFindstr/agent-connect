@@ -21,7 +21,7 @@ export function runProjectApprovalTests(): { passed: number } {
   assert(translate("en", "showcase.permissions.others.one", { count: 1 }) === "1 agent here uses another mode.", "one agent");
   assert(translate("zh-CN", "showcase.permissions.others", { count: 2 }) === "此处有 2 个代理使用其他模式。", "zh-CN count");
   assert(translate("en", "approvalMode.nextTurn.many", { count: 3 }) === "3 agents switch mode from the next turn", "several deferred switches");
-  assert(translate("zh-CN", "approvalMode.nextTurn.many", { count: 3 }) === "3 个代理将从下一回合起切换模式", "zh-CN deferred switches");
+  assert(translate("zh-CN", "approvalMode.nextTurn.many", { count: 3 }) === "3 个代理将从下一轮次起切换模式", "zh-CN deferred switches");
   assert(translate("zh-CN", "showcase.permissions.description") === "此项目中的所有代理都以此模式运行，新代理也从此模式开始。", "zh-CN description");
   passed += 1;
 
