@@ -139,10 +139,12 @@ Per-seat rate limits prevent spam (8 speeches/min, 12 emotes/min, 6 moves/min). 
 
 ## 5. Desktop Shell (`apps/desktop/src-tauri`) & Web Frontend (`apps/web`)
 
-### Tauri v2 Security Boundary
+### Tauri v2 Security Boundary & Window Management
 
 - `build.rs` generates individual permission TOML files for every registered IPC command; `capabilities/default.json` grants them exclusively to `windows: ["main"]`.
 - `tests/command_permissions.rs` fails `cargo test -p acr-desktop` if any command is missing from the manifest or granted incorrectly.
+- `WindowStateManager` (`apps/desktop/src-tauri/src/window_settings.rs`) enforces safe `960x600` logical minimum bounds (dynamically shrunk on smaller displays, 8K sanity ceiling), persists normal bounds + maximized/fullscreen state to `<data-dir>/window-state.json` with multi-monitor work-area clamping, and exposes main-window-only `get_window_fullscreen` / `set_window_fullscreen` commands synced with `acr://window-fullscreen` events.
+- `updater.rs` exposes main-window-only `check_for_updates` over HTTPS with 512 KiB bounded reads and strict `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` URL validation.
 - Secondary `preview-*` WebViews run with zero Tauri permissions, incognito storage, locked navigation (`on_navigation`), and blocked popups (`on_new_window`).
 - External URLs (`open_external_url`) only allow compact, credential-free `https://` addresses.
 
@@ -153,5 +155,7 @@ Per-seat rate limits prevent spam (8 speeches/min, 12 emotes/min, 6 moves/min). 
   - **Tauri Desktop Adapter:** Direct typed IPC to the embedded Rust daemon.
   - **Remote Companion Adapter:** Authenticated HTTPS + read-only WebSocket client with runtime wire guards (`wireGuards.ts`).
   - **Demo Sandbox Adapter:** Self-contained in-browser simulation for `pnpm dev:web` and visual verification.
-- **3D Guildhouse Engine (`apps/web/src/campus/`):** Three.js isometric orthographic renderer supporting 4-direction furniture sprites (`SE`, `SW`, `NW`, `NE`), layered skeletal character rigs (`RigAnimator`), modular theme packs (`pack-default`, `pack-modern`, `pack-cyberpunk`), dynamic lighting moods, Build Mode ghost previews, and adaptive GPU frame pacing (`High` / `Balanced` / `GPU Saver`, auto-throttling when hidden or unfocused).
-- **Unified Artifact Preview:** Shared component used by both the Guild Whiteboard and the Inspector's Changes & Artifacts tab, supporting Markdown, code/text, image/video/audio, sandboxed HTML iframes (`sandbox="allow-scripts"` without `allow-same-origin`), and 1-click fullscreen viewing.
+- **3D Guildhouse Engine (`apps/web/src/campus/`):** Three.js isometric orthographic renderer supporting 4-direction furniture sprites (`SE`, `SW`, `NW`, `NE`), layered skeletal character rigs (`RigAnimator`), modular theme packs (`pack-default`, `pack-modern`, `pack-cyberpunk`), dynamic lighting moods, Build Mode ghost previews, WebGL `maxTextureSize` pixel-ratio capping (`pixelRatioForViewport`), and adaptive GPU frame pacing (`High` / `Balanced` / `GPU Saver`, auto-throttling when hidden or unfocused).
+- **Unified Artifact Preview & Movable Split Layout:**
+  - `ArtifactCard` / `ArtifactList` (`apps/web/src/features/shared/ArtifactCard.tsx`) unifies artifact display across both the Guild Whiteboard (`PinnedArtifactsPane.tsx`) and Inspector (`ArtifactsTab.tsx`), supporting MIME inference/sniffing (`crates/acr-core/src/artifact_fs.rs`), Markdown, code/text, image/video/audio, sandboxed HTML iframes (`sandbox="allow-scripts"`, `referrerPolicy="no-referrer"`, defense-in-depth `<meta>` CSP, **Rendered / Source** toggle), and direct 1-click fullscreen viewing.
+  - `PanelResizeHandle` (`apps/web/src/ui/primitives/PanelResizeHandle.tsx`) provides the shared resize handle across `GuildDrawer` (clamped by `drawerBounds.ts` to keep a `320px` campus gutter) and maximized `InspectorDrawer` split view (bounded by `splitLayout.ts` and persisted via `inspectorSplitWidthPx` in `uiStore`).

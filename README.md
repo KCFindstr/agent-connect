@@ -26,7 +26,7 @@ Organize repositories as **Project Pods** on customizable carpets, watch compani
 
 ### Companion Inspector, Split Chat & Inline Approvals
 
-Click any companion to open the resizable **Companion Inspector** drawer, or expand it to fill the window in a side-by-side **Split View** with a draggable divider between the conversation and secondary tabs (**Profile**, **Subagents**, **Changes & Artifacts**, and **Reward**).
+Click any companion to open the resizable **Companion Inspector** drawer, or expand it to fill the window in a side-by-side **Split View** with a movable, persisted divider between the conversation and secondary tabs (**Profile**, **Subagents**, **Changes & Artifacts**, and **Reward**).
 
 ![Companion Inspector Split View with Chat, Approvals, and Changes](./docs/images/en-inspector-split.png)
 
@@ -40,8 +40,8 @@ Pin repository files or generated outputs to a project's **Guild Whiteboard** an
 
 ![Inline and Fullscreen Artifact Preview](./docs/images/en-artifact-preview.png)
 
-- Supports **Markdown**, **code / plain text**, **images**, **video**, **audio**, and **sandboxed HTML** previews (`sandbox="allow-scripts"` with strict isolation from the desktop app).
-- Expand any visual or document artifact into a distraction-free **1-click fullscreen viewer**.
+- Supports **Markdown**, **code / plain text**, **images**, **video**, **audio**, and **sandboxed HTML** previews (`sandbox="allow-scripts"`, `referrerPolicy="no-referrer"`, defense-in-depth CSP, and a **Rendered / Source** toggle).
+- Every supported artifact card includes a direct **1-click Full screen** button alongside inline preview and details across both the Whiteboard and Inspector.
 
 ### Build Mode & Room Customization
 
@@ -57,9 +57,9 @@ Tune every visual and desktop behavior inside **Guildhouse Settings** (`Ctrl/Cmd
 
 ![Guildhouse Settings: Themes, Graphics, and Window Controls](./docs/images/en-settings-appearance.png)
 
-- **Display & Window Controls:** Freely resize the desktop window down to safe minimum bounds, toggle **Native Fullscreen**, scale the entire interface (`80%` to `150%`), and pick High / Balanced / GPU Saver frame pacing.
+- **Display & Window Controls:** Freely resize the desktop window down to safe minimum bounds (`960x600`, persisted across restarts with multi-monitor clamping), toggle **Native Fullscreen** (`F11` / `Ctrl+Cmd+F` or in **Settings -> Appearance & Audio -> Window**), scale the interface (`80%` to `150%`), and pick High / Balanced / GPU Saver frame pacing.
 - **Audio & Background Alerts:** Optional theme-matched ambient soundscapes, per-event chimes, background desktop notifications, and Windows AC Keep-Awake while turns run.
-- **Automatic Update Checks:** On startup, the desktop app checks GitHub Releases for newer versions and surfaces a clickable indicator that opens **Settings -> About**, where you can inspect build details and download updates.
+- **Automatic Update Checks:** On startup (configurable), the desktop app checks GitHub Releases for newer versions and surfaces a clickable **`Update vX.Y.Z`** HUD indicator that opens **Settings -> About**, where you can inspect release notes, check manually, and download verified installers.
 
 ![Guildhouse Settings: About, Version Info, and Updates](./docs/images/en-settings-about.png)
 
@@ -82,7 +82,7 @@ Monitor active companions, answer approvals, send prompts, and stop runaway agen
 
 ### Option 2: Run From Source
 
-Prerequisites: **Rust** (stable toolchain), **Node.js 22+**, **pnpm 12+**, and platform Tauri v2 dependencies (see [Developer Guide](./docs/dev-guide.md#prerequisites)).
+Prerequisites: **Rust** (stable toolchain), **Node.js 22+**, **pnpm 12+**, and platform Tauri v2 dependencies (see [Developer Guide](./docs/dev-guide.md#1-prerequisites)).
 
 ```bash
 git clone https://github.com/KCFindstr/agent-connect.git
@@ -130,6 +130,7 @@ Press `Ctrl/Cmd+K` anytime to open the **Command Palette**, or view all shortcut
 | **Everywhere** | Toggle Quick Prompt | ``Ctrl+` `` / ``Cmd+` `` |
 | **Everywhere** | Toggle Build Mode | `Ctrl+Shift+B` / `Cmd+Shift+B` |
 | **Everywhere** | Interface Scale / Reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` (`Cmd` on macOS) |
+| **Everywhere** | Toggle Native Fullscreen *(Desktop)* | `F11` / `Ctrl+Cmd+F` |
 | **Guildhouse** | Open Quick Prompt | `/` |
 | **Guildhouse** | Toggle Zen Mode (hide HUD) | `H` (`Esc` to exit) |
 | **Guildhouse** | Pan / Zoom / Drag Camera | `WASD` or Arrow keys / `+` `-` / Hold `Space` |

@@ -137,10 +137,12 @@
 
 ## 5. 桌面外壳（`apps/desktop/src-tauri`）与前端（`apps/web`）
 
-### Tauri v2 安全边界
+### Tauri v2 安全边界与窗口管理
 
 - `build.rs` 为每个注册的 IPC 命令生成独立权限清单，由 `capabilities/default.json` 严格限定仅授予 `windows: ["main"]`。
 - `tests/command_permissions.rs` 在 `cargo test -p acr-desktop` 中强制校验命令注册与权限清单完全一致。
+- `WindowStateManager`（`apps/desktop/src-tauri/src/window_settings.rs`）维护 `960x600` 的安全逻辑最小尺寸（小屏动态收缩、8K 安全上限），将窗口位置、尺寸、最大化与全屏状态防抖持久化至 `<data-dir>/window-state.json` 并适配多显示器工作区，同时暴露仅限主窗口调用的 `get_window_fullscreen` / `set_window_fullscreen` 命令与 `acr://window-fullscreen` 状态同步事件。
+- `updater.rs` 提供仅限主窗口的 `check_for_updates` 命令，通过仅 HTTPS 请求（512 KiB 读取上限）检查更新并严格校验 `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` 地址。
 - 二级 `preview-*` WebView 不拥有任何 Tauri 能力，启用无痕存储，锁定导航源并禁止弹窗。
 - 外部链接命令（`open_external_url`）仅允许无凭据的紧凑 `https://` 地址。
 
@@ -151,5 +153,7 @@
   - **Tauri 桌面适配器**：直连内嵌 Rust 守护进程。
   - **远程随行适配器**：经认证 HTTPS + 只读 WebSocket，配精简运行时守卫（`wireGuards.ts`）。
   - **演示沙盒适配器**：纯浏览器本地模拟，支撑 `pnpm dev:web` 与视觉验证。
-- **3D 公会小屋引擎（`apps/web/src/campus/`）**：Three.js 等距正交渲染器，支持四向家具贴图（`SE`、`SW`、`NW`、`NE`）、分层骨骼角色动画器（`RigAnimator`）、模块化主题美术包（`pack-default`、`pack-modern`、`pack-cyberpunk`）、动态光照氛围、建造模式虚影预览，以及自适应 GPU 帧率节流（高画质 / 均衡 / GPU 节能，窗口隐藏或失焦时自动降帧）。
-- **统一产物预览**：公会白板与伙伴详情「更改与产物」共用同一组件，支持 Markdown、代码/文本、图片/视频/音频、严格沙盒隔离的 HTML 预览（`sandbox="allow-scripts"`，禁用 `allow-same-origin`）以及一键全屏查看。
+- **3D 公会小屋引擎（`apps/web/src/campus/`）**：Three.js 等距正交渲染器，支持四向家具贴图（`SE`、`SW`、`NW`、`NE`）、分层骨骼角色动画器（`RigAnimator`）、模块化主题美术包（`pack-default`、`pack-modern`、`pack-cyberpunk`）、动态光照氛围、建造模式虚影预览、基于 WebGL `maxTextureSize` 的像素倍率上限保护（`pixelRatioForViewport`），以及自适应 GPU 帧率节流（高画质 / 均衡 / GPU 节能，窗口隐藏或失焦时自动降帧）。
+- **统一产物预览与可移动分栏布局**：
+  - `ArtifactCard` / `ArtifactList`（`apps/web/src/features/shared/ArtifactCard.tsx`）统一了公会白板（`PinnedArtifactsPane.tsx`）与伙伴详情（`ArtifactsTab.tsx`）的产物展示，结合后端 MIME 推断与嗅探（`crates/acr-core/src/artifact_fs.rs`），支持 Markdown、代码/文本、图片/视频/音频、严格沙盒隔离的 HTML 预览（`sandbox="allow-scripts"`、`referrerPolicy="no-referrer"`、纵深 `<meta>` CSP、「渲染预览 / 源代码」切换）以及卡片级一键全屏查看。
+  - `PanelResizeHandle`（`apps/web/src/ui/primitives/PanelResizeHandle.tsx`）在 `GuildDrawer`（经 `drawerBounds.ts` 限制保留 `320px` 画布宽度）与铺满窗口的 `InspectorDrawer` 分栏视图（经 `splitLayout.ts` 约束边界并持久化至 `uiStore.inspectorSplitWidthPx`）中复用同一拖动分隔手柄。

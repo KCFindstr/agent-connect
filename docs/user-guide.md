@@ -163,9 +163,9 @@ Click **Review folder** (in Setup, Project Showcase, or **Settings -> Harnesses 
 
 ### Resizable Drawer & Full-Window Split View
 
-- Drag the left edge of the **Companion Inspector** drawer to resize it between `360px` and `1100px` (the 3D campus automatically pans to keep your selected companion centered).
+- Drag the left edge of the **Companion Inspector** drawer to resize it between `360px` and `1100px` (automatically clamped so at least `320px` of the 3D campus remains visible while the camera pans to keep your selected companion centered).
 - Click **Fill the window** in the drawer header to expand into a side-by-side **Split View**: **Chat** stays open on the left while **Profile**, **Subagents**, **Changes & Artifacts**, and **Reward** open on the right.
-- Drag the **split divider** between the chat pane and the right tab pane to adjust the layout balance to fit long code diffs or artifact previews.
+- Drag the movable **split divider** (or focus it and use `Left` / `Right` arrow keys) between the chat pane and the right tab pane to adjust the layout balance. Both panes enforce safe minimum widths (`360px` chat / `340px` tabs), and your chosen split width is automatically saved across sessions.
 
 ### Chat Composer Features
 
@@ -186,13 +186,13 @@ Open the **Changes & Artifacts** tab to review:
 
 ![Inline and Fullscreen Artifact Preview](./images/en-artifact-preview.png)
 
-Artifacts pinned to a project's Whiteboard appear in both the **Guild Whiteboard** and the Inspector's **Changes & Artifacts** tab using the same unified preview viewer:
+Artifacts pinned to a project's Whiteboard appear in both the **Guild Whiteboard** and the Inspector's **Changes & Artifacts** tab through one unified artifact card component:
 
 - **Markdown (`.md`, `.mdx`):** Formatted document reading view.
 - **Code & Plain Text:** Monospace scrollable console view.
 - **Images, Video & Audio:** Native inline media players.
-- **HTML Artifacts (`.html`, `.htm`, `text/html`):** Rendered inside a strictly isolated iframe (`sandbox="allow-scripts"`, with **no** `allow-same-origin` privilege, preventing any access to the Tauri IPC bridge or parent UI).
-- **One-Click Fullscreen:** Click the fullscreen button directly on an artifact card or preview to inspect wide diagrams, documents, media, or interactive HTML pages across the entire window.
+- **HTML Artifacts (`.html`, `.htm`, `.xhtml`, `text/html`):** Rendered inside a strictly isolated iframe (`sandbox="allow-scripts"`, `referrerPolicy="no-referrer"`, with **no** `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms` privileges, plus a defense-in-depth Content Security Policy blocking network/frame/form access). Switch anytime between **Rendered** and **Source** view using the toolbar above the preview.
+- **Direct One-Click Fullscreen:** Every supported artifact card (all types except audio) includes a direct **Full screen** button right beside **Preview** and **Details**, so you can open wide diagrams, documents, media, or HTML reports fullscreen in one click.
 
 ### Subagents & Rewards
 
@@ -224,9 +224,9 @@ Open **Settings -> Appearance & Audio** (`Ctrl/Cmd+,`) to customize the desktop 
 
 - **Guild Theme & Scene:** Switch UI skin and 3D furniture packs together between **Modern Studio**, **Sunlit Fantasy**, and **Cyberpunk Loft**.
 - **Lighting Mood:** Choose **Sunlit Morning**, **Honey Afternoon**, **Lantern Evening**, or **Auto** (follows time of day).
-- **Window Controls & Native Fullscreen:**
-  - Drag any window edge or corner to resize freely down to the safe minimum dimensions so panels never clip or collapse.
-  - Toggle **Fullscreen** in Settings to switch the desktop app into or out of OS native fullscreen mode (kept automatically in sync with window state).
+- **Window Controls & Native Fullscreen *(Desktop app)*:**
+  - Drag any window edge or corner to resize freely down to the safe minimum logical bounds (`960x600`, automatically reduced on smaller laptop displays) so panels never clip or collapse. Normal window position, size, maximized state, and fullscreen state are persisted to `<data-dir>/window-state.json` with multi-monitor work-area clamping.
+  - Toggle **Window -> Full screen** in **Settings -> Appearance & Audio** (or press **`F11`** on Windows/Linux, **`Ctrl+Cmd+F`** on macOS) to enter or leave OS native fullscreen mode; exiting fullscreen cleanly restores your prior normal or maximized geometry.
   - Adjust **Interface Scale** (`80%` to `150%`, or `Ctrl/Cmd+=`, `Ctrl/Cmd+-`, `Ctrl/Cmd+0`) to scale text, controls, and the room together.
 - **Graphics & GPU Budget:** Choose **High** (60 FPS, up to 2x DPR, full glass blur), **Balanced** (60 FPS active / 30 FPS idle, 1.5x DPR), or **GPU Saver** (20-30 FPS, 1x DPR, no glass blur for heavy local GPU workloads). Frame pacing automatically throttles when the window is unfocused or hidden.
 - **Campus & HUD:** Toggle idle wandering, speech bubbles, nameplate visibility (`Always` vs `On hover or selection`), hover tip delay, Enter-to-send behavior, and Reduce Motion.
@@ -238,10 +238,10 @@ Open **Settings -> Appearance & Audio** (`Ctrl/Cmd+,`) to customize the desktop 
 
 ![Guildhouse Settings: About and Updates](./images/en-settings-about.png)
 
-- On desktop startup, Agent Connect: Re:Code checks the official **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** endpoint (`https://github.com/KCFindstr/agent-connect`) for a newer version.
-- If you are offline or no release is published yet, the check fails silently and never interrupts your work.
-- When an update is available, a clickable update badge appears in the UI and takes you directly to **Settings -> About**.
-- Inside **Settings -> About**, you can inspect the app version, daemon version, exact Git commit hash (click to copy), copy a full build summary for bug reports, trigger a manual update check, or open the verified GitHub release download page in your browser.
+- On desktop startup (controlled by **Check for updates on startup** in **Settings -> About**), Agent Connect: Re:Code checks the official **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** endpoint (`https://github.com/KCFindstr/agent-connect`) for a newer version.
+- If you are offline, rate-limited, or no release is published yet, the check handles it gracefully without interrupting your work.
+- When an update is available, a clickable **`Update vX.Y.Z`** pill appears in the top-right HUD toolbar (alongside an indicator dot on Settings and About) and opens **Settings -> About** directly.
+- Inside **Settings -> About -> Updates**, you can inspect release notes, trigger a manual **Check for updates**, view in-place upgrade instructions (your local projects, chat history, and settings are preserved), copy build/commit info, or open the strictly validated GitHub Release download URL in your browser.
 
 ---
 
@@ -288,6 +288,7 @@ All shortcuts are also listed in **Settings -> Shortcuts**. On macOS, use `Cmd` 
 | Show or hide Quick Prompt | ``Ctrl+` `` |
 | Enter or leave Build Mode | `Ctrl+Shift+B` |
 | Increase / decrease / reset interface scale | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` |
+| Toggle native full screen *(Desktop app)* | `F11` *(macOS: `Ctrl+Cmd+F`)* |
 | Close open modal, drawer, or Zen Mode | `Esc` |
 
 ### On the Guildhouse Canvas

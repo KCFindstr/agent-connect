@@ -131,11 +131,12 @@ cargo tauri build --config apps/desktop/src-tauri/tauri.bundle.conf.json
 
 ### 自动化发布流水线（`.github/workflows/release.yml`）
 
-项目通过 GitHub Actions 自动化构建与发布桌面安装包：
+项目通过 GitHub Actions（`permissions: contents: write`）自动化构建与发布桌面安装包：
 
-- **触发方式**：推送形如 `v*` 的版本标签（例如 `v0.2.0`），或在 GitHub Actions 页面通过 **`workflow_dispatch`** 手动触发。
-- **构建步骤**：安装 Rust、Node.js/pnpm 及各平台 Tauri 依赖，编译 `@acr/web` 与 `acr` 侧车（`pnpm build:sidecar`），调用 `tauri build --config apps/desktop/src-tauri/tauri.bundle.conf.json` 生成多平台安装包，并自动发布至 GitHub Releases。
-- **应用内更新检查**：桌面应用会在启动时与用户点击 **设置 -> 关于** 检查更新时请求官方 GitHub Releases 接口（`https://github.com/KCFindstr/agent-connect`），并在外部打开下载链接前执行严格的官方域名校验。
+- **发版前版本号同步**：打标签前需同步更新 `Cargo.toml`（`[workspace.package].version`）、`apps/desktop/src-tauri/tauri.conf.json`、`apps/web/package.json` 及根目录 `package.json` 的版本号。
+- **触发方式**：推送符合 SemVer 规范的 `v*` 标签（例如 `v0.2.0` 或 `v0.2.0-rc.1`），或在 GitHub Actions 页面通过 **`workflow_dispatch`** 手动触发（支持可选参数 `tag`、`prerelease`、`draft`）。
+- **多平台构建与发布**：编译 `@acr/web`，运行 `node tools/desktop/prepare-sidecar.mjs <target>` 打包 `acr` 侧车，构建 **Windows x64**、**macOS arm64 + x64** 与 **Linux x64** 四个目标平台的 Tauri 安装包（`tauri.bundle.conf.json` 使用文件系统安全的 `productName: "Agent Connect ReCode"`），规范化安装包文件名并生成 `SHA256SUMS.txt`，随后通过 `gh release` 发布。默认支持无签名发布，可选的 Apple 公证与 Windows 代码签名密钥配置已注释在 `.github/workflows/release.yml` 中。
+- **应用内更新检查**：桌面端提供仅限主窗口调用的 `check_for_updates` 命令（`apps/desktop/src-tauri/src/updater.rs`），通过仅 HTTPS 客户端（512 KiB 响应上限）请求 `https://api.github.com/repos/KCFindstr/agent-connect/releases/latest`，比较 SemVer 并严格校验 `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` 下载地址，联动顶部更新胶囊提示与 **设置 -> 关于 -> 应用更新**（`AppUpdateSection.tsx`）。
 
 ---
 
@@ -175,9 +176,9 @@ cargo tauri build --config apps/desktop/src-tauri/tauri.bundle.conf.json
 
 1. **Tauri 命令 ACL 一致性**：`apps/desktop/src-tauri/src/lib.rs` 中注册的每一个 `#[tauri::command]` 都必须出现在 `build.rs`（`AppManifest::commands`）与 `capabilities/default.json`（仅授权给 `main` 窗口）中，并通过 `cargo test -p acr-desktop`。
 2. **HTML 产物与预览隔离**：
-   - 内联与全屏 HTML 产物预览必须在严格沙盒 `<iframe>`（`sandbox="allow-scripts"`）中运行，**绝不可**同时启用 `allow-same-origin`，防止脚本触达 Tauri IPC 或宿主 DOM。
+   - 内联与全屏 HTML 产物预览（`apps/web/src/features/shared/artifactPreview.tsx`，通过统一的 `ArtifactCard` / `ArtifactList` 展示）必须使用 `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={...} />` 并注入纵深 `<meta http-equiv="Content-Security-Policy">`，**绝不可**启用 `allow-same-origin`、`allow-top-navigation`、`allow-popups` 或 `allow-forms`，彻底阻断访问 Tauri IPC 或宿主 DOM。
    - 二级 `preview-*` WebView 不具备任何 Tauri 能力，严格锁定至守护进程注册的精确源，禁用弹窗并运行于无痕模式。
-3. **外链与更新地址校验**：所有外部链接与更新下载地址必须通过无凭据的 `https://` 校验（更新链接需额外匹配 `https://github.com/KCFindstr/agent-connect/...`）。
+3. **外链与更新地址校验**：所有外部链接（`open_external_url`）与更新下载地址（`updater.rs` + `services/updater.ts`）必须通过无凭据的 `https://` 校验（更新操作需精确匹配 `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...`）。
 4. **安全失效关闭默认项与审批完整性**：新仓库默认未信任（「手动审批」）；远程随行默认关闭；长命令审批保留滚动到底部确认门禁（`FullCommandGate.tsx`）与双向控制字符清理（`bidiSafe.tsx`）。
 5. **进程与路径隔离**：直接启动原生可执行文件而非 Shell 包装器（在 Windows 上拒绝 `.cmd` / `.bat` / `.ps1` 包装脚本），使用 Win32 Job Object / POSIX 进程组管控子进程树，工作区检查期间禁用 Git Hook 与 fsmonitor，读取产物和提供美术包静态文件时拒绝符号链接/重解析点穿越。
 6. **凭据与隐私保护**：所有 Token 与口令使用 `RedactedSecret` 包装，远程随行口令经 Argon2id 哈希存储，绝不向日志或远程随行接口泄露宿主机路径、人设原文或密钥类用户回答。

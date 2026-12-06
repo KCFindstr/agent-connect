@@ -131,11 +131,12 @@ cargo tauri build --config apps/desktop/src-tauri/tauri.bundle.conf.json
 
 ### Automated Release Pipeline (`.github/workflows/release.yml`)
 
-Releases are automated via GitHub Actions:
+Releases are automated via GitHub Actions with `permissions: contents: write`:
 
-- **Triggers:** Pushing a version tag matching `v*` (for example `v0.2.0`) or triggering the workflow manually via **`workflow_dispatch`** in the GitHub Actions UI.
-- **Build Steps:** Installs Rust + Node/pnpm + OS Tauri dependencies, builds `@acr/web`, builds and stages the `acr` sidecar (`pnpm build:sidecar`), runs `tauri build` with `apps/desktop/src-tauri/tauri.bundle.conf.json`, and uploads platform installers to the corresponding GitHub Release.
-- **In-App Update Checks:** Desktop builds query the official GitHub Releases API (`https://github.com/KCFindstr/agent-connect`) on startup and when triggered from **Settings -> About**, strictly validating release URLs before opening them externally.
+- **Version Bump Checklist:** Before tagging a release, bump the version in `Cargo.toml` (`[workspace.package].version`), `apps/desktop/src-tauri/tauri.conf.json`, `apps/web/package.json`, and root `package.json`.
+- **Triggers:** Pushing a SemVer tag matching `v*` (for example `v0.2.0` or `v0.2.0-rc.1`) or triggering the workflow manually via **`workflow_dispatch`** (supporting optional `tag`, `prerelease`, and `draft` inputs).
+- **Build & Publish Matrix:** Builds `@acr/web`, runs `node tools/desktop/prepare-sidecar.mjs <target>`, builds Tauri bundles across **Windows x64**, **macOS arm64 + x64**, and **Linux x64** (`apps/desktop/src-tauri/tauri.bundle.conf.json` sets filesystem-safe `productName: "Agent Connect ReCode"`), normalizes installer filenames, generates `SHA256SUMS.txt`, and publishes via `gh release`. Unsigned builds work out of the box; optional Apple notarization and Windows signing secrets are documented in `.github/workflows/release.yml`.
+- **In-App Update Checks:** Desktop builds expose main-window-only `check_for_updates` (`apps/desktop/src-tauri/src/updater.rs`), which fetches `https://api.github.com/repos/KCFindstr/agent-connect/releases/latest` (HTTPS-only, 512 KiB read cap), compares SemVer, strictly validates `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` URLs, and wires into the clickable HUD `Update vX.Y.Z` pill and **Settings -> About -> Updates** (`AppUpdateSection.tsx`).
 
 ---
 
@@ -175,9 +176,9 @@ Every PR touching IPC, drivers, previews, updates, or Remote Companion must pres
 
 1. **Tauri Command ACL Parity:** Every `#[tauri::command]` registered in `apps/desktop/src-tauri/src/lib.rs` must be listed in `build.rs` (`AppManifest::commands`), explicitly granted to `main` in `capabilities/default.json`, and pass `cargo test -p acr-desktop`.
 2. **HTML Artifact & Preview Isolation:**
-   - Inline/fullscreen HTML artifact previews must render inside a sandboxed `<iframe>` (`sandbox="allow-scripts"`) and must **never** include `allow-same-origin` alongside `allow-scripts`, blocking all access to Tauri IPC and parent DOM.
+   - Inline/fullscreen HTML artifact previews (`apps/web/src/features/shared/artifactPreview.tsx`, rendered via unified `ArtifactCard` / `ArtifactList`) must use `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={...} />` with injected defense-in-depth `<meta http-equiv="Content-Security-Policy">` and must **never** include `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms`, blocking all access to Tauri IPC and parent DOM.
    - Secondary `preview-*` WebViews carry zero Tauri capabilities, lock navigation to a daemon-registered origin, deny popups, and run incognito.
-3. **External Link & Update URL Validation:** External links and update download URLs must pass strict credential-free `https://` validation (and official `https://github.com/KCFindstr/agent-connect/...` prefix checks for update links).
+3. **External Link & Update URL Validation:** External links (`open_external_url`) and update URLs (`updater.rs` + `services/updater.ts`) must pass strict credential-free `https://` validation (and exact `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` validation for update actions).
 4. **Fail-Closed Defaults & Approval Integrity:** New repositories start untrusted (`manual` approval mode); Remote Companion starts `disabled`; long approval commands keep the scroll-to-end gate (`FullCommandGate.tsx`) and bidi control stripping (`bidiSafe.tsx`).
 5. **Process & Path Containment:** Spawn native binaries directly without shell wrappers (reject Windows `.cmd`/`.bat`/`.ps1` shims), isolate child process trees with Win32 Job Objects / POSIX process groups, keep Git hooks/fsmonitor disabled during workspace inspection, and reject symlink/reparse traversal when reading artifacts or serving asset packs.
 6. **Secret Hygiene:** Wrap tokens/passphrases in `RedactedSecret`, hash Companion passphrases with Argon2id, and never leak host paths, persona text, or secret user answers into logs or Remote Companion payloads.

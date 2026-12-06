@@ -337,6 +337,7 @@ async function captureLocale(cdp, baseUrl, locale, outDir, width, height, isFirs
       showSpeechBubbles: true,
       showNameplates: "always",
       inspectorWidthPx: 460,
+      inspectorSplitWidthPx: 540,
       minimapOpen: true,
       hoverTipDelayMs: 300,
       interfaceScale: 100,
@@ -378,9 +379,11 @@ async function captureLocale(cdp, baseUrl, locale, outDir, width, height, isFirs
     const dialog = document.querySelector("[role='dialog']");
     if (!dialog) return 0;
     const rows = Array.from(dialog.querySelectorAll("li"));
-    // Prefer an HTML artifact row if present, plus expand up to 2 artifacts so preview is rich.
+    // Prefer an HTML artifact row if present so the sandboxed Rendered/Source preview is showcased.
+    const htmlRows = rows.filter((li) => /text\\/html|\\.html?\\b/i.test(li.textContent || ""));
+    const targetLimit = htmlRows.length > 0 ? 1 : 2;
     const ordered = [
-      ...rows.filter((li) => /text\\/html|\\.html?\\b/i.test(li.textContent || "")),
+      ...htmlRows,
       ...rows.filter((li) => !/text\\/html|\\.html?\\b/i.test(li.textContent || "")),
     ];
     let clicked = 0;
@@ -392,7 +395,7 @@ async function captureLocale(cdp, baseUrl, locale, outDir, width, height, isFirs
       if (btn) {
         btn.click();
         clicked += 1;
-        if (clicked >= 2) break;
+        if (clicked >= targetLimit) break;
       }
     }
     return clicked;
@@ -400,7 +403,7 @@ async function captureLocale(cdp, baseUrl, locale, outDir, width, height, isFirs
   if (previewCount === 0) {
     throw new Error(`Could not find artifact preview button "${cfg.previewBtn}" in Whiteboard`);
   }
-  await sleep(600);
+  await sleep(900);
   await cdp.screenshot(out("artifact-preview"));
   await cdp.pressEscape(2);
   await cdp.waitFor(`document.querySelector("[role='dialog']") === null`, "Whiteboard closed");
