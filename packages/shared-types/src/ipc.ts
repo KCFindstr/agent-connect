@@ -413,6 +413,29 @@ export type DesktopNotificationResult =
   | { shown: true }
   | { shown: false; reason: "focused" | "rate_limited" };
 
+export type UpdateCheckStatus = "update_available" | "up_to_date" | "unavailable";
+
+export type UpdateUnavailableReason =
+  | "not_published"
+  | "rate_limited"
+  | "network"
+  | "invalid_response"
+  | "unsupported_transport";
+
+export interface UpdateCheckResult {
+  status: UpdateCheckStatus;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  downloadAssetName?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  unavailableReason?: UpdateUnavailableReason;
+  checkedAt: string;
+}
+
 /** Typed registry of Tauri desktop IPC commands for client wrappers (P1-02). */
 export interface TauriIpcContract {
   show_desktop_notification: { args: DesktopNotificationRequest; result: DesktopNotificationResult };
@@ -592,6 +615,10 @@ export interface TauriIpcContract {
   open_external_url: {
     args: { url: string };
     result: void;
+  };
+  check_for_updates: {
+    args: Record<string, never>;
+    result: UpdateCheckResult;
   };
   set_companion_passphrase: {
     args: SetCompanionPassphrasePayload;

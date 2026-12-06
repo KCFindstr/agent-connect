@@ -8,6 +8,7 @@
  */
 import {
   Activity,
+  ArrowUpCircle,
   ClipboardList,
   Command,
   Eye,
@@ -24,8 +25,10 @@ import {
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
+import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
-import { useGuildStore, useUiStore } from "../../stores";
+import { useGuildStore, useUiStore, useUpdateStore } from "../../stores";
+import { GuildButton, GuildTooltip } from "../../ui";
 import { HudOrbButton } from "./HudOrbButton";
 import { LanguageMenu } from "./LanguageMenu";
 
@@ -55,6 +58,32 @@ function useWhiteboardPod(): { podId: string | null; unread: number; latestSeq: 
   }, [selectedSeatId, seenSeq, snapshot, boards]);
 }
 
+export function UpdateAvailablePill({
+  version,
+  t,
+  onClick,
+}: {
+  version: string;
+  t: TranslateFn;
+  onClick: () => void;
+}): ReactElement {
+  const hint = t("hud.updateAvailableHint", { version });
+  return (
+    <GuildTooltip content={hint} side="bottom">
+      <GuildButton
+        size="xs"
+        variant="mint"
+        leadingIcon={<ArrowUpCircle size={14} strokeWidth={2.3} />}
+        aria-label={hint}
+        onClick={onClick}
+        className="pointer-events-auto shrink-0 shadow-md"
+      >
+        <span className="pcr-tabular leading-none">{t("hud.updateAvailable", { version })}</span>
+      </GuildButton>
+    </GuildTooltip>
+  );
+}
+
 export function TopRightOrbCluster({
   activityOpen = false,
   activityUnread = 0,
@@ -69,6 +98,9 @@ export function TopRightOrbCluster({
   const activeDevices = useGuildStore((state) => state.companionDevices.filter((device) => device.revokedAt === null).length);
   const whiteboard = useWhiteboardPod();
   const canSearch = useGuildStore((state) => state.capabilities.historySearch);
+  const updateVersion = useUpdateStore((state) =>
+    state.result?.status === "update_available" ? (state.result.latestVersion ?? null) : null,
+  );
 
   return (
     <div role="toolbar" aria-label={t("hud.toolbar")} className="pcr-hud-rail pointer-events-none">
@@ -118,6 +150,13 @@ export function TopRightOrbCluster({
           onClick={() => ui().toggleZenMode()}
         />
       </div>
+      {updateVersion ? (
+        <UpdateAvailablePill
+          version={updateVersion}
+          t={t}
+          onClick={() => ui().setSettingsOpen(true, "about")}
+        />
+      ) : null}
       <div role="group" aria-label={t("hud.rail.system")} className="pcr-hud-rail-group pointer-events-auto">
         <HudOrbButton
           label={activeDevices > 0 ? t("hud.companion.on", { count: activeDevices }) : t("hud.companion.off")}
@@ -127,7 +166,12 @@ export function TopRightOrbCluster({
         />
         {canSearch ? <HudOrbButton label={`${t("search.title")} (Ctrl+Shift+F)`} icon={Search} aria-keyshortcuts="Control+Shift+F Meta+Shift+F" onClick={() => ui().setSearchOpen(true)} /> : null}
         <HudOrbButton label={`${t("hud.openPalette")} (Ctrl+K)`} icon={Command} aria-keyshortcuts="Control+K Meta+K" onClick={() => ui().setPaletteOpen(true)} />
-        <HudOrbButton label={t("hud.openSettings")} icon={Settings} onClick={() => ui().setSettingsOpen(true)} />
+        <HudOrbButton
+          label={t("hud.openSettings")}
+          icon={Settings}
+          statusDot={updateVersion !== null}
+          onClick={() => ui().setSettingsOpen(true)}
+        />
         <LanguageMenu />
       </div>
     </div>

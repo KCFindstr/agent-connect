@@ -5,6 +5,7 @@ mod preview;
 #[cfg(windows)]
 mod prompt_drop;
 mod tray;
+mod updater;
 mod window_settings;
 
 use acr_daemon::{DaemonConfig, DaemonHandle};
@@ -164,6 +165,7 @@ pub fn run() {
             ipc_commands::stop_all_causal_chains,
             preview::open_preview_webview,
             preview::close_preview_webview,
+            updater::check_for_updates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Agent Connect desktop shell");

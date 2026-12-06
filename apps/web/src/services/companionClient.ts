@@ -21,6 +21,7 @@ import type {
   UpdateProjectRequest,
 } from "@acr/shared-types";
 
+import { APP_INFO } from "../app/appInfo";
 import { remoteApprovalModeBlock } from "./approvalModePolicy";
 import {
   companionRequest,
@@ -161,6 +162,7 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   providerUsage: false,
   desktopNotifications: false,
   interfaceScale: false,
+  appUpdates: false,
   keepAwake: false,
   turnTranscript: false,
   seatBriefing: false,
@@ -940,6 +942,13 @@ export function createCompanionClient(): DaemonClient {
     relocateSeat: () => unsupported(TRANSPORT, "Seat relocation"),
     showDesktopNotification: () => unsupported(TRANSPORT, "Desktop notifications"),
     setInterfaceScale: () => unsupported(TRANSPORT, "Native interface scale"),
+    checkForUpdates: () =>
+      Promise.resolve({
+        status: "unavailable",
+        currentVersion: APP_INFO.version,
+        unavailableReason: "unsupported_transport",
+        checkedAt: new Date().toISOString(),
+      }),
     getSettings: () => send("GET /api/v1/settings", {}, isGuildSettings),
     updateSettings: () => unsupported(TRANSPORT, "Settings changes"),
     listDevices: () => send("GET /api/v1/devices", {}, isDeviceGrantList),

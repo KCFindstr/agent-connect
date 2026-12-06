@@ -5,7 +5,7 @@ import { useId } from "react";
 
 import { useI18n } from "../../i18n";
 import type { SettingsTab } from "../../stores";
-import { useGuildStore, useUiStore } from "../../stores";
+import { useGuildStore, useUiStore, useUpdateStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
 import { GuildAssetIcon, GuildModal, GuildTabPanel, GuildTabs } from "../../ui";
 import { AboutTab } from "./AboutTab";
@@ -22,6 +22,7 @@ export function SettingsModal(): ReactElement {
   const open = useUiStore((state) => state.settingsOpen);
   const requested = useUiStore((state) => state.settingsTab);
   const hasData = useGuildStore((state) => state.capabilities.diagnostics);
+  const hasUpdate = useUpdateStore((state) => state.result?.status === "update_available");
   const tab: SettingsTab = requested === "data" && !hasData ? "harnesses" : requested;
   const setSettingsOpen = useUiStore((state) => state.setSettingsOpen);
 
@@ -32,7 +33,7 @@ export function SettingsModal(): ReactElement {
     { id: "shortcuts", label: t("settings.tab.shortcuts"), icon: <Keyboard size={14} /> },
     { id: "companion", label: t("settings.tab.companion"), icon: <Smartphone size={14} /> },
     ...(hasData ? [{ id: "data" as const, label: t("settings.tab.data"), icon: <Database size={14} /> }] : []),
-    { id: "about", label: t("settings.tab.about"), icon: <Info size={14} /> },
+    { id: "about", label: t("settings.tab.about"), icon: <Info size={14} />, badge: hasUpdate ? 1 : null },
   ];
 
   return (

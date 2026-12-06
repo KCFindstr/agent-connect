@@ -73,6 +73,9 @@ version = "0.1.0"
 dependencies = [
  "acr-core",
  "acr-daemon",
+ "chrono",
+ "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "tauri",

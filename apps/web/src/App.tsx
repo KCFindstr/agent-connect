@@ -18,6 +18,7 @@ import { useDesktopNotices } from "./features/notices";
 import type { CanvasActions } from "./features/palette";
 import { useCommandPaletteHotkey, useIdeShortcuts } from "./features/palette";
 import { useInterfaceScale } from "./features/settings/useInterfaceScale";
+import { useAutoUpdateCheck } from "./features/updates/useAutoUpdateCheck";
 import { isDesktopViewport, useViewport } from "./hooks";
 import { DesignSystemPreview } from "./preview/DesignSystemPreview";
 import { usePersonaSync } from "./persona";
@@ -58,6 +59,7 @@ function GuildApp(): ReactElement {
   usePersonaSync();
   useDesktopNotices();
   useInterfaceScale();
+  useAutoUpdateCheck();
 
   useEffect(() => {
     void hydrate();

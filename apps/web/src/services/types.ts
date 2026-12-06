@@ -76,6 +76,7 @@ import type {
   UpdateQueuedPrompt,
   UpdateQueuedPromptResult,
   TauriIpcContract,
+  UpdateCheckResult,
   UpdateProjectRequest,
   WhiteboardPost,
   WhiteboardPostResult,
@@ -94,6 +95,9 @@ export type {
   EnrollDeviceResponse,
   FourLedgersSnapshot,
   GuildSettings,
+  UpdateCheckResult,
+  UpdateCheckStatus,
+  UpdateUnavailableReason,
 } from "@acr/shared-types";
 
 export type WhiteboardFeedPost = WhiteboardPost & Partial<Pick<WhiteboardPostResult, "undelivered">>;
@@ -184,6 +188,7 @@ export interface TransportCapabilities {
   providerUsage: boolean;
   desktopNotifications: boolean;
   interfaceScale: boolean;
+  appUpdates: boolean;
   keepAwake: boolean;
   turnTranscript: boolean;
   seatBriefing: boolean;
@@ -454,6 +459,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   relocateSeat(request: SeatRelocationRequest): Promise<SeatInstance>;
   showDesktopNotification(request: TauriArgs<"show_desktop_notification">): Promise<TauriResult<"show_desktop_notification">>;
   setInterfaceScale(percent: number): Promise<void>;
+  checkForUpdates(): Promise<UpdateCheckResult>;
   getSettings(): Promise<GuildSettings>;
   updateSettings(settings: GuildSettings): Promise<void>;
   listDevices(): Promise<DeviceGrant[]>;

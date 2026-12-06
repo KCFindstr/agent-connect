@@ -9,6 +9,7 @@ import { openExternalUrl } from "../../services/externalLinks";
 import { useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton, GuildPanel, cx, pushToast } from "../../ui";
 import { useClientQuery } from "../shared/useClientQuery";
+import { AppUpdateSection } from "./AppUpdateSection";
 import { SettingsSection } from "./SettingsSection";
 
 function InfoRow({ label, children, mono = false }: { label: string; children: ReactNode; mono?: boolean }): ReactElement {
@@ -192,6 +193,8 @@ export function AboutTab(): ReactElement {
           </GuildButton>
         </div>
       </GuildPanel>
+
+      <AppUpdateSection currentVersion={appVersion} />
 
       <div className="grid min-w-0 gap-3 lg:grid-cols-2">
         {/* Credits & Attributions */}

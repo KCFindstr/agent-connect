@@ -108,6 +108,7 @@
     "allow-stop-causal-chain",
     "allow-stop-all-causal-chains",
     "allow-open-preview-webview",
-    "allow-close-preview-webview"
+    "allow-close-preview-webview",
+    "allow-check-for-updates"
   ]
 }

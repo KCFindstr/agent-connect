@@ -21,9 +21,11 @@ import type {
   SeatId,
   SeatInstance,
   SeatRuntimeSnapshot,
+  UpdateCheckResult,
   UpdateProjectRequest,
 } from "@acr/shared-types";
 
+import { APP_INFO } from "../app/appInfo";
 import { readDemoArtifact } from "./demo/demoArtifactContent";
 import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import type { Locale, TranslationKey } from "../i18n";
@@ -102,6 +104,7 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   providerUsage: true,
   desktopNotifications: true,
   interfaceScale: false,
+  appUpdates: true,
   keepAwake: false,
   turnTranscript: true,
   seatBriefing: true,
@@ -1144,6 +1147,33 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       return { shown: true };
     }),
     setInterfaceScale: () => Promise.reject(new DaemonClientError("SERVICE_UNAVAILABLE", "Native interface scale requires the desktop app")),
+    checkForUpdates: () =>
+      respond((): UpdateCheckResult => {
+        const previewUpdate =
+          typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demoUpdate") === "1";
+        if (previewUpdate) {
+          return {
+            status: "update_available",
+            currentVersion: APP_INFO.version,
+            latestVersion: "0.2.0",
+            releaseName: "Agent Connect: Re:Code v0.2.0",
+            releaseUrl: `${APP_INFO.repoUrl}/releases/tag/v0.2.0`,
+            downloadUrl: `${APP_INFO.repoUrl}/releases/download/v0.2.0/Agent-Connect-ReCode_0.2.0_x64-setup.exe`,
+            downloadAssetName: "Agent-Connect-ReCode_0.2.0_x64-setup.exe",
+            releaseNotes:
+              "- Added in-app GitHub Releases update checks and Settings > About update card.\n- Improved sandboxed HTML artifact fullscreen preview.\n- Added native fullscreen toggle and smooth resizable split panes.",
+            publishedAt: nowIso(),
+            checkedAt: nowIso(),
+          };
+        }
+        return {
+          status: "up_to_date",
+          currentVersion: APP_INFO.version,
+          latestVersion: APP_INFO.version,
+          releaseUrl: `${APP_INFO.repoUrl}/releases/tag/v${APP_INFO.version}`,
+          checkedAt: nowIso(),
+        };
+      }),
     getSettings: () => respond(() => world.settings),
     updateSettings: (settings) =>
       respond(() => {

@@ -45,6 +45,7 @@ export const NO_TRANSPORT_CAPABILITIES: Readonly<TransportCapabilities> = Object
   providerUsage: false,
   desktopNotifications: false,
   interfaceScale: false,
+  appUpdates: false,
   keepAwake: false,
   turnTranscript: false,
   seatBriefing: false,

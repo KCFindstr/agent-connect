@@ -74,5 +74,8 @@ export type {
   QuestionSelections,
 } from "./questionDraftStore";
 
+export { AUTO_UPDATE_STORAGE_KEY, parseAutoCheckPreference, useUpdateStore } from "./updateStore";
+export type { CheckUpdatesOptions, UpdateActions, UpdateState, UpdateStore } from "./updateStore";
+
 export * from "./selectors";
 export * from "./hooks";

@@ -70,4 +70,13 @@ export {
   isValidProjectName,
 } from "./projectPatch";
 
+export {
+  isTrustedReleaseUrl,
+  makeUnavailableUpdateResult,
+  normalizeTrustedReleaseUrl,
+  resolveReleasePageUrl,
+  resolveUpdateActionUrl,
+  sanitizeUpdateCheckResult,
+} from "./updater";
+
 export type * from "./types";

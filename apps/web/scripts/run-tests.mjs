@@ -126,6 +126,10 @@ try {
   const ambientRes = ambientMod.runAmbientAudioTests();
   console.log(`PASS ambientAudio.test.ts (${ambientRes.passed} groups)`);
 
+  const updaterMod = await server.ssrLoadModule("/src/services/updater.test.tsx");
+  const updaterRes = await updaterMod.runUpdaterTests();
+  console.log(`PASS updater.test.tsx (${updaterRes.passed} groups)`);
+
   const paletteMod = await server.ssrLoadModule("/src/features/palette/paletteItems.test.ts");
   const paletteRes = paletteMod.runPaletteItemsTests();
   console.log(`PASS paletteItems.test.ts (${paletteRes.passed} groups)`);

@@ -104,6 +104,7 @@ fn main() {
             "stop_all_causal_chains",
             "open_preview_webview",
             "close_preview_webview",
+            "check_for_updates",
         ]),
     ))
     .expect("failed to run tauri-build with explicit app-command manifest");

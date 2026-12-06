@@ -90,6 +90,8 @@ export const zhCNCore = {
   "hud.rail.views": "公会视图",
   "hud.rail.canvas": "画布控制",
   "hud.rail.system": "系统",
+  "hud.updateAvailable": "更新 v{version}",
+  "hud.updateAvailableHint": "Agent Connect: Re:Code v{version} 已发布，点击打开「设置 > 关于」查看更新。",
   "hud.daemon.unauthorized": "随行会话已过期 · 请重新解锁",
 
   // ── activity ──────────────────────────────────────────────

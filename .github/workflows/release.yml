@@ -1,0 +1,379 @@
+name: Release
+
+# Builds cross-platform desktop bundles (Windows, macOS arm64 + x64, Linux)
+# with the embedded `acr` CLI sidecar and publishes them to GitHub Releases.
+#
+# Target repository: https://github.com/KCFindstr/agent-connect
+#
+# Triggers:
+#   1. Pushing a version tag matching `v*` (e.g. `git tag v0.2.0 && git push origin v0.2.0`).
+#   2. Manual dispatch from the GitHub Actions UI (`workflow_dispatch`).
+#
+# Before tagging a new release, bump the version in:
+#   - Cargo.toml ([workspace.package].version)
+#   - apps/desktop/src-tauri/tauri.conf.json (version)
+#   - apps/web/package.json (version)
+#   - package.json (version)
+#
+# Optional code signing (unsigned releases work out of the box):
+#   To enable macOS signing and notarization, add repository secrets and pass them
+#   into the "Build Tauri bundles" step env:
+#     APPLE_CERTIFICATE                  Base64-encoded .p12 Developer ID certificate
+#     APPLE_CERTIFICATE_PASSWORD         Password for the .p12 certificate
+#     APPLE_SIGNING_IDENTITY             Developer ID Application identity string
+#     APPLE_ID                           Apple ID email for notarization
+#     APPLE_PASSWORD                     App-specific password for notarization
+#     APPLE_TEAM_ID                      Apple Developer Team ID
+#
+#   To enable Windows code signing (e.g. Azure Trusted Signing or signtool), configure
+#   `bundle.windows.signCommand` in `apps/desktop/src-tauri/tauri.bundle.conf.json`
+#   and provide the corresponding certificate/vault secrets in the build job env.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty to use v<version> from tauri.conf.json."
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      commit_short: ${{ steps.meta.outputs.commit_short }}
+      commit_full: ${{ steps.meta.outputs.commit_full }}
+      commit_date: ${{ steps.meta.outputs.commit_date }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+
+          TAURI_VERSION="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version)')"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG_NAME="$REF_NAME"
+            DRAFT="false"
+            if [[ "$TAG_NAME" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            if [ -n "$INPUT_TAG" ]; then
+              TAG_NAME="$INPUT_TAG"
+            else
+              TAG_NAME="v${TAURI_VERSION}"
+            fi
+            DRAFT="$INPUT_DRAFT"
+            if [ "$INPUT_PRERELEASE" = "true" ] || [[ "$TAG_NAME" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '${TAG_NAME}' must match vX.Y.Z or vX.Y.Z-prerelease."
+            exit 1
+          fi
+
+          VERSION="${TAG_NAME#v}"
+          BASE_VERSION="${VERSION%%-*}"
+          if [ "$BASE_VERSION" != "$TAURI_VERSION" ]; then
+            echo "::warning::Release tag version (${VERSION}) differs from apps/desktop/src-tauri/tauri.conf.json (${TAURI_VERSION}). Update Cargo.toml, tauri.conf.json, and package.json before publishing a final release."
+          fi
+
+          COMMIT_FULL="$(git rev-parse HEAD)"
+          COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          COMMIT_DATE="$(git show -s --format=%cs HEAD)"
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "draft=${DRAFT}"
+            echo "commit_short=${COMMIT_SHORT}"
+            echo "commit_full=${COMMIT_FULL}"
+            echo "commit_date=${COMMIT_DATE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Prepared release: tag=${TAG_NAME}, version=${VERSION}, prerelease=${PRERELEASE}, draft=${DRAFT}, commit=${COMMIT_SHORT}"
+
+  build:
+    name: Build (${{ matrix.artifact }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: macos-aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: macos-x86_64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      ACR_APP_VERSION: ${{ needs.prepare.outputs.version }}
+      ACR_GIT_COMMIT: ${{ needs.prepare.outputs.commit_short }}
+      ACR_GIT_COMMIT_FULL: ${{ needs.prepare.outputs.commit_full }}
+      ACR_GIT_COMMIT_DATE: ${{ needs.prepare.outputs.commit_date }}
+      TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            file \
+            libappindicator3-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libjavascriptcoregtk-4.1-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            patchelf \
+            pkg-config \
+            wget \
+            xdg-utils
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.artifact }}
+
+      - name: Install workspace dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web frontend
+        shell: bash
+        run: pnpm --filter @acr/web build
+
+      - name: Build and place acr CLI sidecar
+        shell: bash
+        run: node tools/desktop/prepare-sidecar.mjs "$TAURI_ENV_TARGET_TRIPLE"
+
+      - name: Build Tauri bundles
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        # Uncomment optional signing secrets below after adding them in GitHub repository settings:
+        # env:
+        #   APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        #   APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        #   APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        #   APPLE_ID: ${{ secrets.APPLE_ID }}
+        #   APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        #   APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          pnpm dlx --package @tauri-apps/cli@2 tauri build \
+            --target "$TAURI_ENV_TARGET_TRIPLE" \
+            --config tauri.bundle.conf.json
+
+      - name: Collect release bundles
+        shell: bash
+        env:
+          ARTIFACT_LABEL: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          STAGING_DIR="release-staging"
+          rm -rf "$STAGING_DIR"
+          mkdir -p "$STAGING_DIR"
+
+          BUNDLE_DIR="target/${TAURI_ENV_TARGET_TRIPLE}/release/bundle"
+          if [ ! -d "$BUNDLE_DIR" ] && [ -d "target/release/bundle" ]; then
+            BUNDLE_DIR="target/release/bundle"
+          fi
+
+          if [ ! -d "$BUNDLE_DIR" ]; then
+            echo "::error::Expected Tauri bundle directory not found at ${BUNDLE_DIR}."
+            exit 1
+          fi
+
+          shopt -s nullglob
+          COPIED=0
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            # Replace spaces with hyphens so GitHub Release URLs match SHA256SUMS.txt verbatim.
+            safe_name="${base// /-}"
+            cp "$file" "${STAGING_DIR}/${safe_name}"
+            echo "Staged (${ARTIFACT_LABEL}): ${safe_name}"
+            COPIED=$((COPIED + 1))
+          done < <(find "$BUNDLE_DIR" -type f \( \
+            -name "*.exe" -o \
+            -name "*.msi" -o \
+            -name "*.dmg" -o \
+            -name "*.AppImage" -o \
+            -name "*.deb" -o \
+            -name "*.rpm" \
+          \) -print0)
+
+          if [ "$COPIED" -eq 0 ]; then
+            echo "::error::No installer bundles were found under ${BUNDLE_DIR}."
+            ls -laR "$BUNDLE_DIR"
+            exit 1
+          fi
+
+      - name: Upload platform bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.artifact }}
+          path: release-staging/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download platform bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          mapfile -t FILES < <(find . -maxdepth 1 -type f -printf "%f\n" | LC_ALL=C sort)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "::error::No release assets found to publish."
+            exit 1
+          fi
+          sha256sum "${FILES[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.prepare.outputs.draft }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          cat > "$NOTES_FILE" <<EOF
+          ## Agent Connect: Re:Code ${TAG_NAME}
+
+          Cross-platform desktop installers for Windows, macOS (Apple Silicon and Intel), and Linux.
+
+          ### Downloads & Verification
+
+          Verify installer integrity with \`SHA256SUMS.txt\`:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          \`\`\`
+
+          To upgrade an existing installation, close Agent Connect: Re:Code and run the new installer for your platform. Your local projects, chat history, and settings are preserved.
+          EOF
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Updating existing release ${TAG_NAME}..."
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+            gh release edit "$TAG_NAME" \
+              --title "Agent Connect: Re:Code ${TAG_NAME}" \
+              --prerelease="$IS_PRERELEASE" \
+              --draft="$IS_DRAFT"
+          else
+            CREATE_FLAGS=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_FLAGS+=(--prerelease)
+            fi
+            if [ "$IS_DRAFT" = "true" ]; then
+              CREATE_FLAGS+=(--draft)
+            fi
+            echo "Creating release ${TAG_NAME}..."
+            gh release create "$TAG_NAME" \
+              release-assets/* \
+              --target "$TARGET_SHA" \
+              --title "Agent Connect: Re:Code ${TAG_NAME}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes \
+              "${CREATE_FLAGS[@]}"
+          fi

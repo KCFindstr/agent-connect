@@ -282,6 +282,7 @@ export function createTauriClient(): DaemonClient {
     providerUsage: true,
     desktopNotifications: true,
     interfaceScale: true,
+    appUpdates: true,
     keepAwake: isWindows,
     turnTranscript: true,
     seatBriefing: true,
@@ -618,6 +619,7 @@ export function createTauriClient(): DaemonClient {
       }
       await invokeFenced("set_interface_scale", { percent });
     },
+    checkForUpdates: () => tauriInvoke("check_for_updates", NO_ARGS),
     getSettings: () => invokeFenced("get_settings", NO_ARGS),
     updateSettings: async (settings) => {
       if (!isWakeDebounceSeconds(settings.wakeDebounceSeconds)) {

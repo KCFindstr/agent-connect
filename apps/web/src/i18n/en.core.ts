@@ -88,6 +88,8 @@ export const enCore = {
   "hud.rail.views": "Guild views",
   "hud.rail.canvas": "Canvas controls",
   "hud.rail.system": "System",
+  "hud.updateAvailable": "Update v{version}",
+  "hud.updateAvailableHint": "Agent Connect: Re:Code v{version} is available. Click to open Settings > About.",
   "hud.daemon.unauthorized": "Companion session expired · unlock again",
 
   // ── activity ──────────────────────────────────────────────
