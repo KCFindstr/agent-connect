@@ -1,9 +1,8 @@
 /**
- * Loads the active theme pack's `{manifest,rigs,furniture}.json` + every referenced WebP (floor tiles,
- * carpets, back-wall art, furniture and chair art, character rigs; decoded as same-origin `<img>`
- * elements, allowed by the packaged `img-src 'self'` CSP) into Three.js textures, substituting
- * validated built-in manifests and procedural canvas art whenever anything fails, so the campus
- * always renders. Theme swaps stage every theme-owned texture (tiles, walls, furniture) atomically.
+ * Loads the active theme pack's bundled WebP art (floor tiles, carpets, back-wall art, furniture
+ * and chair art, shared character rigs; decoded as same-origin `<img>` elements, allowed by the
+ * packaged `img-src 'self'` CSP) into Three.js textures, using the statically bundled `rigs.json`
+ * and per-theme `furniture.json`. Theme swaps stage every theme-owned texture atomically.
  *
  * Ownership: decoded images are shared through a ref-counted module cache (StrictMode remounts reuse
  * them); every GPU `Texture` is owned by this loader and disposed with it. Textures keep their image
@@ -18,65 +17,27 @@ import {
   Texture,
 } from "three";
 
-import { DEFAULT_GUILD_THEME, PACK_BASE_URL, packAssetUrl, packBaseUrlForTheme } from "../ui";
-import { createFallbackFurnitureManifest, createFallbackRigManifest } from "./fallbackManifests";
-import { parseFurnitureManifest, parsePackManifest, parseRigManifest } from "./manifestParsers";
+import { DEFAULT_GUILD_THEME, packAssetUrl } from "../ui";
+import { BUNDLED_RIGS, getFurnitureManifest } from "./assetPacks";
 import type { CampusPalette } from "./palette";
-import { palettesEqual, parseHexColor } from "./palette";
 import {
   createBlobShadowCanvas,
   createCanvasTexture,
   createDashCanvas,
+  createMissingTextureCanvas,
   createRadialGlowCanvas,
   createSparkleCanvas,
   createSunShaftCanvas,
   createZzzCanvas,
-  drawFallbackArt,
 } from "./ProceduralTextures";
 import { computeArtScale } from "./spritePlanes";
-import type {
-  AssetLoadReport,
-  FurnitureLayerSpec,
-  FurnitureManifest,
-  GuildTheme,
-  ManifestName,
-  PackManifest,
-  RigManifest,
-  TileSpec,
-  Vec2,
-} from "./types";
-
-const FALLBACK_ACCENT_TILE_SPEC: TileSpec = Object.freeze({
-  id: "tile_accent",
-  name: "tile_accent",
-  kind: "floor",
-  side: null,
-  file: "tiles/tile_accent.webp",
-  size: [416, 222] as const,
-  footprint: { w: 1, h: 1 },
-  anchor: { px: 0.5, py: 0.48 },
-  verticalStrips: [],
-});
-
-/** Ensure older custom furniture manifests lacking `tiles.tile_accent` still expose its fallback spec. */
-function ensureAccentTileSpec(furniture: FurnitureManifest): FurnitureManifest {
-  if (furniture.tiles.tile_accent?.kind === "floor") return furniture;
-  return {
-    ...furniture,
-    tiles: {
-      ...furniture.tiles,
-      tile_accent: FALLBACK_ACCENT_TILE_SPEC,
-    },
-  };
-}
+import type { FurnitureLayerSpec, FurnitureManifest, GuildTheme, RigManifest } from "./types";
 
 export interface LoadedAssetPack {
-  manifest: PackManifest | null;
   rigs: RigManifest;
   furniture: FurnitureManifest;
   /** Furniture art px → iso world px (`tileWidthPx / floor art width`, 128 / 416 for the shipped packs). */
   artScale: number;
-  report: AssetLoadReport;
 }
 
 export interface PreparedThemeSwap {
@@ -91,30 +52,16 @@ interface TextureRequest {
   file: string;
   width: number;
   height: number;
-  accent: number;
-  pivot: Vec2 | undefined;
-  /** True for shared rig art when the active scene-only theme manifest omits `manifests.rigs`. */
+  /** True for shared rig art, which always lives in `pack-default`. */
   defaultPackOnly?: boolean;
 }
 
-/** Resolve ordered fetch URLs for a pack asset (shared rigs or fallback-geometry scenes route straight to `pack-default`). */
+/** Resolve ordered fetch URLs for a pack asset (shared rigs route straight to `pack-default`). */
 export function resolveAssetCandidates(file: string, theme: GuildTheme, defaultPackOnly = false): string[] {
   const defaultUrl = packAssetUrl(file);
   if (defaultPackOnly) return [defaultUrl];
   const primaryUrl = packAssetUrl(file, theme);
   return primaryUrl === defaultUrl ? [defaultUrl] : [primaryUrl, defaultUrl];
-}
-
-/**
- * True when scene art must load exclusively from `pack-default` (or procedural fallback) because the
- * resolved furniture geometry itself came from `pack-default` / built-in fallback rather than `theme`'s pack.
- */
-export function shouldUseDefaultScenePack(
-  theme: GuildTheme,
-  furniture: Pick<FurnitureManifest, "packId">,
-): boolean {
-  if (theme === "fantasy") return true;
-  return furniture.packId === "pack-default";
 }
 
 interface LoadedSlotBatch {
@@ -125,13 +72,10 @@ interface LoadedSlotBatch {
   dispose: () => void;
 }
 
-type LoadedTextureSource = "pack" | "fallback-pack" | "procedural";
-
 interface LoadedTextureSlot {
   request: TextureRequest;
   texture: Texture;
   url: string | null;
-  source: LoadedTextureSource;
   fallback: boolean;
 }
 
@@ -146,7 +90,6 @@ interface AlphaMask {
   height: number;
   alpha: Uint8Array;
 }
-
 
 // ── Shared ref-counted decoded-image cache ─────────────────────────────────
 
@@ -214,8 +157,6 @@ export class AssetPackLoader {
   private readonly activeBatchCleanups = new Set<() => void>();
   private palette: CampusPalette;
   private theme: GuildTheme;
-  private rigsManifest: RigManifest | null = null;
-  private rigsFallback = false;
   private anisotropy = 1;
   private pack: LoadedAssetPack | null = null;
   private destroyed = false;
@@ -234,34 +175,18 @@ export class AssetPackLoader {
   }
 
   async load(): Promise<LoadedAssetPack> {
-    const manifestFallbacks: ManifestName[] = [];
-    const manifest = await this.fetchThemeManifest("manifest.json", parsePackManifest, this.theme);
-    if (!manifest) manifestFallbacks.push("manifest");
-    // Scene-only theme packs omit `manifests.rigs`; shared character rigs always come from `pack-default`.
-    const rigsPath = manifest?.manifests.rigs ?? "rigs.json";
-    const rigs = await this.fetchUrlManifest(`${PACK_BASE_URL}/${rigsPath}`, "rigs.json", parseRigManifest);
-    if (!rigs) manifestFallbacks.push("rigs");
-    const furniture = await this.fetchThemeManifest(manifest?.manifests.furniture ?? "furniture.json", parseFurnitureManifest, this.theme);
-    if (!furniture) manifestFallbacks.push("furniture");
+    const rigManifest = BUNDLED_RIGS;
+    const furnitureManifest = getFurnitureManifest(this.theme);
 
-    const rigManifest = rigs ?? createFallbackRigManifest();
-    const furnitureManifest = ensureAccentTileSpec(furniture ?? createFallbackFurnitureManifest());
-    this.rigsManifest = rigManifest;
-    this.rigsFallback = !rigs;
-
-    // Scene-only theme packs omit `manifests.rigs`; route shared character rig art directly to `pack-default`.
-    const sharedDefaultRigs = !manifest?.manifests.rigs;
-    const defaultSceneOnly = shouldUseDefaultScenePack(this.theme, furnitureManifest);
-    const rigRequests = this.collectRigRequests(rigManifest, this.palette, sharedDefaultRigs);
-    const sceneRequests = this.collectSceneRequests(furnitureManifest, this.palette, defaultSceneOnly);
+    const rigRequests = this.collectRigRequests(rigManifest);
+    const sceneRequests = this.collectSceneRequests(furnitureManifest, this.theme === "fantasy");
     for (const [file, req] of rigRequests) this.requests.set(file, req);
     for (const [file, req] of sceneRequests) {
       this.requests.set(file, req);
       this.sceneFiles.add(file);
     }
 
-    const allRequests = Array.from(this.requests.values());
-    const batch = await this.loadSlotsSafely(allRequests, this.theme, this.palette);
+    const batch = await this.loadSlotsSafely(Array.from(this.requests.values()), this.theme);
     if (this.destroyed) {
       batch.dispose();
       throw new LoaderDestroyedError();
@@ -274,39 +199,25 @@ export class AssetPackLoader {
     batch.adopt();
 
     const pack: LoadedAssetPack = {
-      manifest,
       rigs: rigManifest,
       furniture: furnitureManifest,
       artScale: computeArtScale(furnitureManifest),
-      report: {
-        texturesLoaded: this.textures.size - this.fallbackFiles.size,
-        textureFallbacks: Array.from(this.fallbackFiles).sort(),
-        manifestFallbacks,
-      },
     };
     this.pack = pack;
     return pack;
   }
 
   /**
-   * Preload a new theme's manifests & every theme-owned texture (floor tiles, carpets, back-wall art,
-   * furniture and chairs) into a staging buffer without touching live GPU textures. Call `commit()`
-   * right after destroying the old room/furniture/ghost layers, or `discard()` if a newer theme switch
+   * Preload a new theme's textures (floor tiles, carpets, back-wall art, furniture and chairs)
+   * into a staging buffer without touching live GPU textures. Call `commit()` right after
+   * destroying the old room/furniture/ghost layers, or `discard()` if a newer theme switch
    * superseded this one.
    */
   async prepareThemeSwap(theme: GuildTheme, nextPalette: CampusPalette): Promise<PreparedThemeSwap> {
-    const manifestFallbacks: ManifestName[] = [];
-    if (this.rigsFallback) manifestFallbacks.push("rigs");
-    const manifest = await this.fetchThemeManifest("manifest.json", parsePackManifest, theme);
-    if (!manifest) manifestFallbacks.push("manifest");
-    const furniture = await this.fetchThemeManifest(manifest?.manifests.furniture ?? "furniture.json", parseFurnitureManifest, theme);
-    if (!furniture) manifestFallbacks.push("furniture");
-
-    const rigManifest = this.rigsManifest ?? this.pack?.rigs ?? createFallbackRigManifest();
-    const furnitureManifest = ensureAccentTileSpec(furniture ?? createFallbackFurnitureManifest());
-    const defaultSceneOnly = shouldUseDefaultScenePack(theme, furnitureManifest);
-    const sceneRequests = this.collectSceneRequests(furnitureManifest, nextPalette, defaultSceneOnly);
-    const batch = await this.loadSlotsSafely(Array.from(sceneRequests.values()), theme, nextPalette);
+    const rigManifest = BUNDLED_RIGS;
+    const furnitureManifest = getFurnitureManifest(theme);
+    const sceneRequests = this.collectSceneRequests(furnitureManifest, theme === "fantasy");
+    const batch = await this.loadSlotsSafely(Array.from(sceneRequests.values()), theme);
     const staged = batch.slots;
 
     if (this.destroyed) {
@@ -315,22 +226,10 @@ export class AssetPackLoader {
     }
 
     let settled = false;
-    const nextFallbackSet = new Set(this.fallbackFiles);
-    for (const file of this.sceneFiles) nextFallbackSet.delete(file);
-    for (const slot of staged) {
-      if (slot.fallback) nextFallbackSet.add(slot.request.file);
-    }
-    const nextTextureCount = this.textures.size - this.sceneFiles.size + staged.length;
     const pack: LoadedAssetPack = {
-      manifest,
       rigs: rigManifest,
       furniture: furnitureManifest,
       artScale: computeArtScale(furnitureManifest),
-      report: {
-        texturesLoaded: nextTextureCount - nextFallbackSet.size,
-        textureFallbacks: Array.from(nextFallbackSet).sort(),
-        manifestFallbacks,
-      },
     };
 
     return {
@@ -348,8 +247,6 @@ export class AssetPackLoader {
           return;
         }
         batch.adopt();
-        const livePalette = commitPalette ?? nextPalette;
-        // Release the old theme's tile/wall/furniture textures & palette-tinted room utility textures.
         for (const file of this.sceneFiles) {
           this.alphaMasks.delete(file);
           this.textures.get(file)?.dispose();
@@ -364,25 +261,13 @@ export class AssetPackLoader {
         }
         this.sceneFiles.clear();
 
-        // Install staged scene textures and update live palette & theme. Compare palettes by value
-        // and only regenerate truly procedural placeholders (never replace valid decoded fallback-pack
-        // images or leak their image refs!).
         this.theme = theme;
-        this.palette = livePalette;
-        const paletteChanged = commitPalette !== undefined && !palettesEqual(livePalette, nextPalette);
+        this.palette = commitPalette ?? nextPalette;
         for (const slot of staged) {
           const { file } = slot.request;
-          let texture = slot.texture;
-          let request = slot.request;
-          if (slot.source === "procedural" && paletteChanged) {
-            const accent = file.startsWith("tiles/") ? livePalette.gold : livePalette.lavender;
-            request = { ...slot.request, accent };
-            texture.dispose();
-            texture = this.buildFallbackTexture(request, livePalette);
-          }
           this.sceneFiles.add(file);
-          this.requests.set(file, request);
-          this.textures.set(file, texture);
+          this.requests.set(file, slot.request);
+          this.textures.set(file, slot.texture);
           if (slot.url) this.textureUrls.set(file, slot.url);
           if (slot.fallback) this.fallbackFiles.add(file);
         }
@@ -391,7 +276,7 @@ export class AssetPackLoader {
     };
   }
 
-  /** Adopt a new live palette (procedural fallback art drawn from now on uses it). */
+  /** Adopt a new live palette for utility textures drawn from now on. */
   refreshPalette(nextPalette: CampusPalette): void {
     this.palette = nextPalette;
   }
@@ -405,7 +290,7 @@ export class AssetPackLoader {
     }
   }
 
-  /** Texture for a pack-relative file (procedural fallback if it never loaded). */
+  /** Texture for a pack-relative file (minimal placeholder if it failed to load). */
   getTexture(file: string): Texture {
     return this.textures.get(file) ?? this.createFallback(this.requestFor(file));
   }
@@ -449,8 +334,6 @@ export class AssetPackLoader {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    // Immediately cancel & release any already-fulfilled slots from in-flight load batches without
-    // waiting for stalled sibling requests to settle.
     for (const cleanup of [...this.activeBatchCleanups]) cleanup();
     this.activeBatchCleanups.clear();
     for (const texture of this.textures.values()) texture.dispose();
@@ -468,119 +351,59 @@ export class AssetPackLoader {
 
   // ── internals ─────────────────────────────────────────────────────────────
 
-  private assertAlive(): void {
-    if (this.destroyed) throw new LoaderDestroyedError();
-  }
-
-  private async fetchThemeManifest<T>(path: string, parse: (json: unknown) => T, theme: GuildTheme): Promise<T | null> {
-    const normalized = path.replace(/^\/+/, "");
-    const primaryUrl = `${packBaseUrlForTheme(theme)}/${normalized}`;
-    const primary = await this.fetchUrlManifest(primaryUrl, normalized, parse, theme !== "fantasy");
-    if (primary !== null) return primary;
-    if (theme === "fantasy") return null;
-    const fallbackUrl = `${PACK_BASE_URL}/${normalized}`;
-    return this.fetchUrlManifest(fallbackUrl, normalized, parse, false);
-  }
-
-  private async fetchUrlManifest<T>(url: string, label: string, parse: (json: unknown) => T, quiet = false): Promise<T | null> {
-    try {
-      const response = await fetch(url, { cache: "no-cache" });
-      this.assertAlive();
-      if (!response.ok) return null;
-      const json: unknown = await response.json();
-      this.assertAlive();
-      return parse(json);
-    } catch (error) {
-      if (isLoaderDestroyedError(error)) throw error;
-      if (!quiet) console.warn(`[campus] ${label} unavailable: using built-in defaults`, error);
-      return null;
-    }
-  }
-
-  private collectRigRequests(
-    rigs: RigManifest,
-    palette: CampusPalette,
-    defaultPackOnly: boolean,
-  ): Map<string, TextureRequest> {
+  private collectRigRequests(rigs: RigManifest): Map<string, TextureRequest> {
     const map = new Map<string, TextureRequest>();
-    const add = (file: string, width: number, height: number, accent: number, pivot?: Vec2): void => {
-      if (!map.has(file)) map.set(file, { file, width, height, accent, pivot, defaultPackOnly });
+    const add = (file: string, width: number, height: number): void => {
+      if (!map.has(file)) map.set(file, { file, width, height, defaultPackOnly: true });
     };
     for (const character of Object.values(rigs.characters)) {
-      const accent = parseHexColor(character.accentColor) ?? palette.gold;
       for (const view of [character.front, character.back]) {
         for (const spec of Object.values(view.parts)) {
-          add(spec.file, spec.width, spec.height, accent);
-          if (spec.leftFile) add(spec.leftFile, spec.width, spec.height, accent);
+          add(spec.file, spec.width, spec.height);
+          if (spec.leftFile) add(spec.leftFile, spec.width, spec.height);
         }
       }
-      add(character.drag.file, character.drag.width, character.drag.height, accent);
+      add(character.drag.file, character.drag.width, character.drag.height);
       for (const expr of Object.values(character.expressions)) {
         if (!expr) continue;
-        add(expr.src, Math.max(1, Math.round(expr.rect.w)), Math.max(1, Math.round(expr.rect.h)), accent);
+        add(expr.src, Math.max(1, Math.round(expr.rect.w)), Math.max(1, Math.round(expr.rect.h)));
         if (expr.leftSrc) {
           const lr = expr.leftRect ?? expr.rect;
-          add(expr.leftSrc, Math.max(1, Math.round(lr.w)), Math.max(1, Math.round(lr.h)), accent);
+          add(expr.leftSrc, Math.max(1, Math.round(lr.w)), Math.max(1, Math.round(lr.h)));
         }
       }
       for (const variant of Object.values(character.armVariants)) {
         if (!variant) continue;
-        add(variant.file, variant.width, variant.height, accent);
+        add(variant.file, variant.width, variant.height);
       }
-      if (character.cup) add(character.cup.file, character.cup.width, character.cup.height, accent);
     }
     return map;
   }
 
-  /** Theme-owned art: floor tiles, carpets, back-wall art, every furniture layer and chair. */
-  private collectSceneRequests(
-    furniture: FurnitureManifest,
-    palette: CampusPalette,
-    defaultPackOnly = false,
-  ): Map<string, TextureRequest> {
+  /** Theme-owned art: floor tiles, carpets, back-wall art, every rendered furniture layer and chair. */
+  private collectSceneRequests(furniture: FurnitureManifest, defaultPackOnly = false): Map<string, TextureRequest> {
     const map = new Map<string, TextureRequest>();
     for (const tile of Object.values(furniture.tiles)) {
       if (!map.has(tile.file)) {
-        map.set(tile.file, {
-          file: tile.file,
-          width: tile.size[0],
-          height: tile.size[1],
-          accent: palette.gold,
-          pivot: { x: tile.anchor.px, y: tile.anchor.py },
-          defaultPackOnly,
-        });
+        map.set(tile.file, { file: tile.file, width: tile.size[0], height: tile.size[1], defaultPackOnly });
       }
-    }
-    if (!map.has("tiles/tile_accent.webp")) {
-      map.set("tiles/tile_accent.webp", {
-        file: "tiles/tile_accent.webp",
-        width: 416,
-        height: 222,
-        accent: palette.gold,
-        pivot: { x: 0.5, y: 0.48 },
-        defaultPackOnly,
-      });
     }
     const addLayer = (layer: FurnitureLayerSpec | null): void => {
       if (!layer) return;
       for (const file of [layer.file, layer.seatBaseFile]) {
         if (!file || map.has(file)) continue;
-        map.set(file, {
-          file,
-          width: layer.width,
-          height: layer.height,
-          accent: palette.lavender,
-          pivot: { x: layer.pivot.px, y: layer.pivot.py },
-          defaultPackOnly,
-        });
+        map.set(file, { file, width: layer.width, height: layer.height, defaultPackOnly });
       }
     };
     for (const item of Object.values(furniture.items)) {
-      addLayer(item.layers.front);
-      addLayer(item.layers.back);
-      for (const rotation of Object.values(item.rotations ?? {})) {
-        addLayer(rotation.frontLayer);
-        addLayer(rotation.backLayer);
+      if (item.rotations) {
+        for (const rotation of Object.values(item.rotations)) {
+          addLayer(rotation.frontLayer);
+          addLayer(rotation.backLayer);
+        }
+      } else {
+        addLayer(item.layers.front);
+        addLayer(item.layers.back);
       }
     }
     return map;
@@ -616,7 +439,7 @@ export class AssetPackLoader {
   }
 
   private requestFor(file: string): TextureRequest {
-    return this.requests.get(file) ?? { file, width: 128, height: 128, accent: this.palette.gold, pivot: undefined };
+    return this.requests.get(file) ?? { file, width: 128, height: 128 };
   }
 
   /**
@@ -627,7 +450,6 @@ export class AssetPackLoader {
   private async loadSlotsSafely(
     requests: readonly TextureRequest[],
     theme: GuildTheme,
-    palette: CampusPalette,
   ): Promise<LoadedSlotBatch> {
     let aborted = false;
     const owned: LoadedTextureSlot[] = [];
@@ -642,7 +464,7 @@ export class AssetPackLoader {
     };
     this.activeBatchCleanups.add(disposeOwned);
     const tasks = requests.map(async (req): Promise<LoadedTextureSlot> => {
-      const slot = await this.loadTextureSlot(req, theme, palette, () => aborted || this.destroyed);
+      const slot = await this.loadTextureSlot(req, theme, () => aborted || this.destroyed);
       if (aborted || this.destroyed) {
         slot.texture.dispose();
         if (slot.url) releaseImage(slot.url);
@@ -661,8 +483,6 @@ export class AssetPackLoader {
       disposeOwned();
       throw rejected.reason;
     }
-    // Keep `disposeOwned` registered across the async return handoff until the caller synchronously
-    // calls `adopt()` (after taking ownership) or `dispose()`.
     const slots = results.map((entry) => (entry as PromiseFulfilledResult<LoadedTextureSlot>).value);
     return {
       slots,
@@ -676,38 +496,24 @@ export class AssetPackLoader {
   private async loadTextureSlot(
     request: TextureRequest,
     theme: GuildTheme,
-    palette: CampusPalette,
     isCancelled: () => boolean = () => this.destroyed,
   ): Promise<LoadedTextureSlot> {
     const candidates = resolveAssetCandidates(request.file, theme, request.defaultPackOnly);
     for (let i = 0; i < candidates.length; i += 1) {
       const url = candidates[i]!;
-      const isCrossPackFallback = i > 0;
       try {
         const image = await retainImage(url);
         if (isCancelled()) {
           releaseImage(url);
           throw new LoaderDestroyedError();
         }
-        // Never pair a pack-default sprite with mismatched themed pixel geometry (e.g. 486x509
-        // stretched into 486x389): fall through to a geometry-matched procedural placeholder.
-        if (isCrossPackFallback && request.width > 0 && request.height > 0) {
-          const reqRatio = request.width / request.height;
-          const imgRatio = image.width / Math.max(1, image.height);
-          const ratioDelta = Math.abs(reqRatio - imgRatio) / reqRatio;
-          if (ratioDelta > 0.05) {
-            releaseImage(url);
-            continue;
-          }
-        }
-        const source: LoadedTextureSource = isCrossPackFallback ? "fallback-pack" : "pack";
-        return { request, texture: this.configure(new Texture(image), request.file), url, source, fallback: isCrossPackFallback };
+        return { request, texture: this.configure(new Texture(image), request.file), url, fallback: i > 0 };
       } catch (error) {
         if (isLoaderDestroyedError(error)) throw error;
       }
     }
     if (isCancelled()) throw new LoaderDestroyedError();
-    return { request, texture: this.buildFallbackTexture(request, palette), url: null, source: "procedural", fallback: true };
+    return { request, texture: this.buildFallbackTexture(request), url: null, fallback: true };
   }
 
   private configure(texture: Texture, label: string): Texture {
@@ -723,17 +529,13 @@ export class AssetPackLoader {
     return texture;
   }
 
-  private buildFallbackTexture(request: TextureRequest, palette: CampusPalette): Texture {
-    const canvas = drawFallbackArt(request.file, request.width, request.height, {
-      palette,
-      accent: request.accent,
-      pivot: request.pivot,
-    });
+  private buildFallbackTexture(request: TextureRequest): Texture {
+    const canvas = createMissingTextureCanvas(request.width, request.height);
     return this.configure(createCanvasTexture(canvas, `fallback:${request.file}`), `fallback:${request.file}`);
   }
 
   private createFallback(request: TextureRequest): Texture {
-    const texture = this.buildFallbackTexture(request, this.palette);
+    const texture = this.buildFallbackTexture(request);
     this.textures.set(request.file, texture);
     this.fallbackFiles.add(request.file);
     return texture;

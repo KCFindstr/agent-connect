@@ -15,14 +15,11 @@
  */
 import type { GridCoord, StationKind } from "@acr/shared-types";
 
-import cyberpunkFurnitureJson from "../../public/assets/pack-cyberpunk/furniture.json";
-import fantasyFurnitureJson from "../../public/assets/pack-default/furniture.json";
-import modernFurnitureJson from "../../public/assets/pack-modern/furniture.json";
+import { BUNDLED_FURNITURE_BY_THEME } from "./assetPacks";
 import { CameraController } from "./CameraController";
 import { STATION_ITEM_BY_KIND } from "./constants";
 import { crewSlotPoint, itemAnchorPoint } from "./furnitureGeometry";
 import { cellKey, DEFAULT_ISO, gridToWorld } from "./IsoMath";
-import { parseFurnitureManifest } from "./manifestParsers";
 import { RIG_LAYER_STEP_UNITS } from "./RigAnimator";
 import {
   computeArtScale,
@@ -30,7 +27,7 @@ import {
   pointInTile,
   SEAT_FACE_GAP_TILES,
   wallSpecFor,
-  wallSprites,
+  wallSpritesInSpan,
   type ArtRect,
   type SpritePlane,
 } from "./spritePlanes";
@@ -51,7 +48,6 @@ import {
   type TransparentRenderItem,
 } from "./world3d";
 import { resolveAssetCandidates } from "./AssetPackLoader";
-import { createFallbackFurnitureManifest } from "./fallbackManifests";
 import { APPROVAL_SEAL_HALF_W_PX, APPROVAL_SEAL_HEIGHT_PX, resolveApprovalSealAnchor } from "./overlayProjection";
 import { palettesEqual, resolveCampusPalette } from "./palette";
 import { Object3D } from "three";
@@ -63,9 +59,9 @@ function assert(condition: boolean, message: string): asserts condition {
 }
 
 const PACKS: ReadonlyArray<readonly [string, FurnitureManifest]> = [
-  ["pack-modern", parseFurnitureManifest(modernFurnitureJson)],
-  ["pack-default", parseFurnitureManifest(fantasyFurnitureJson)],
-  ["pack-cyberpunk", parseFurnitureManifest(cyberpunkFurnitureJson)],
+  ["pack-modern", BUNDLED_FURNITURE_BY_THEME.modern],
+  ["pack-default", BUNDLED_FURNITURE_BY_THEME.fantasy],
+  ["pack-cyberpunk", BUNDLED_FURNITURE_BY_THEME.cyberpunk],
 ];
 const ROOM = { minGx: 0, minGz: 0, maxGx: 14, maxGz: 12 };
 const AT = { gx: 6, gz: 5 };
@@ -337,7 +333,9 @@ export function runDepthOrdering3dTests(): { passed: number } {
       const spec = wallSpecFor(furniture.tiles, side);
       assert(spec !== null, `${packId}: ships ${side} wall art`);
       assert(spec.file === (side === "nw" ? "tiles/wall_window.webp" : "tiles/wall_wood.webp"), `${packId}: ${side} wall uses ${spec.file}`);
-      const sprites = wallSprites(spec, side, ROOM, proj).sort((a, b) => a.rect.x - b.rect.x);
+      const spanStart = side === "ne" ? ROOM.minGx : ROOM.minGz;
+      const spanEnd = side === "ne" ? ROOM.maxGx : ROOM.maxGz;
+      const sprites = wallSpritesInSpan(spec, side, ROOM, spanStart, spanEnd, proj).sort((a, b) => a.rect.x - b.rect.x);
       const far = side === "nw" ? gridToWorld(ROOM.minGx, ROOM.maxGz, 0, proj) : gridToWorld(ROOM.maxGx, ROOM.minGz, 0, proj);
       const x0 = Math.min(corner.x, far.x);
       const x1 = Math.max(corner.x, far.x);
@@ -604,11 +602,7 @@ export function runDepthOrdering3dTests(): { passed: number } {
 
   // 13. 1x2 lounge/decor props (prop_sofa, prop_coffee_bar, prop_divider): w=1,h=2 footprint at rot 0,
   // distinct 2-strip depth planes across all 4 rotations, and bounding box centered on the 2 footprint cells.
-  const allManifests: ReadonlyArray<readonly [string, FurnitureManifest]> = [
-    ...PACKS,
-    ["fallback", createFallbackFurnitureManifest()],
-  ];
-  for (const [packId, furniture] of allManifests) {
+  for (const [packId, furniture] of PACKS) {
     const artScale = computeArtScale(furniture);
     for (const id of ["prop_sofa", "prop_coffee_bar", "prop_divider"] as const) {
       const item = furniture.items[id];

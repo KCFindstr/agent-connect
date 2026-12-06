@@ -2,16 +2,14 @@
  * Curated Build Mode Room Layout Presets: computes a safe, atomic diff of floor tiles and `decor`
  * objects ONLY against the live `CampusSnapshot`. Never moves, removes, or touches desks, stations,
  * whiteboards, quest bells, Project Carpets, Guild Tables, or seated/standing agents. Matches and
- * retains unchanged existing decor FIRST (0 churn on round-trip), uses the active renderer's
- * `FurnitureManifest` when supplied, validates all new additions against BOTH current AND projected
- * post-edit Guild Tables / seat homes / manual floor landings via a fixpoint loop, and never
- * silently truncates an oversized batch.
+ * retains unchanged existing decor first (0 churn on round-trip), runs a single occupied-cell pass
+ * for new additions using the active `FurnitureManifest`, and never silently truncates oversized batches.
  */
 import type { AxialRotation, CampusSnapshot, GridCoord, ProjectId, TownObject } from "@acr/shared-types";
 
-import { cellKey, cellsOfBounds, footprintCells } from "../../campus/IsoMath";
-import { createFallbackFurnitureManifest } from "../../campus/fallbackManifests";
+import { getFurnitureManifest } from "../../campus/assetPacks";
 import { placementCells, resolveItemSpec, rugBounds, seatPlacementFor } from "../../campus/furnitureGeometry";
+import { cellKey, cellsOfBounds, footprintCells } from "../../campus/IsoMath";
 import { computePodLayouts, computeSeatHome, indexScene } from "../../campus/sceneModel";
 import type { FurnitureManifest, GridPoint } from "../../campus/types";
 import type { TranslationKey } from "../../i18n";
@@ -19,7 +17,7 @@ import { translateCurrent } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
 import { randomId } from "../../services";
 import type { AllowedDecorAssetId, AllowedFloorTileKind } from "./buildCatalog";
-import { catalogItemFor, isAllowedFloorTileKind } from "./buildCatalog";
+import { catalogItemFor } from "./buildCatalog";
 
 export type RoomPresetId = "cozy_studio" | "focus_atelier" | "arcade_cafe";
 
@@ -48,8 +46,6 @@ export interface LayoutDiffPlan {
   skippedDecorCount: number;
   /** True when applying the full layout diff would exceed `MAX_LAYOUT_BATCH_EDITS` (edits is empty). */
   exceedsBatchLimit: boolean;
-  /** True when mutating decor would shift a Guild Table or companion home onto retained decor (edits is empty). */
-  blockedBySeatCollision: boolean;
   /** Total edit operations required before enforcing `MAX_LAYOUT_BATCH_EDITS`. */
   requiredEditCount: number;
 }
@@ -74,7 +70,7 @@ export const ROOM_PRESETS: readonly RoomPresetMeta[] = [
   },
 ];
 
-const FALLBACK_FURNITURE = createFallbackFurnitureManifest();
+const DEFAULT_FURNITURE = getFurnitureManifest("fantasy");
 
 /** Exact rotated footprint cells for a decor catalog item (handles 2x1 pieces like sofa, coffee bar, divider). */
 export function decorFootprintCells(
@@ -84,12 +80,10 @@ export function decorFootprintCells(
   rot: AxialRotation,
   furniture?: FurnitureManifest | null,
 ): GridCoord[] {
-  const manifestItem = furniture?.items[assetId];
-  if (manifestItem) {
+  if (furniture?.items[assetId]) {
     return placementCells(furniture, { kind: "decor", assetId, gx, gz, rot, metadata: {} });
   }
-  const item = catalogItemFor(assetId);
-  const fp = item?.footprint ?? { w: 1, h: 1 };
+  const fp = catalogItemFor(assetId)?.footprint ?? { w: 1, h: 1 };
   return footprintCells({ gx, gz }, fp.w, fp.h, rot);
 }
 
@@ -98,7 +92,7 @@ export function objectFootprintCells(
   obj: Pick<TownObject, "kind" | "assetId" | "gx" | "gz" | "rot" | "metadata">,
   furniture?: FurnitureManifest | null,
 ): GridCoord[] {
-  const activeFurniture = furniture ?? FALLBACK_FURNITURE;
+  const activeFurniture = furniture ?? DEFAULT_FURNITURE;
   if (obj.kind === "decor") {
     return decorFootprintCells(obj.assetId, obj.gx, obj.gz, obj.rot, activeFurniture);
   }
@@ -107,122 +101,49 @@ export function objectFootprintCells(
 
 function decorDisplayMetadata(assetId: AllowedDecorAssetId): Record<string, unknown> {
   const item = catalogItemFor(assetId);
-  if (!item) return {};
-  return { label: translateCurrent(item.labelKey) };
+  return item ? { label: translateCurrent(item.labelKey) } : {};
 }
 
 /**
- * Normalize a persisted tile's `tileKind` to its canonical exportable floor kind (`tile_wood` | `tile_stone` | `tile_accent`).
- * Shared between layout export and round-trip diffing so legacy starter-room `"rug_pod"` floor tiles round-trip with 0 edits.
- */
-export function normalizeFloorKindForExport(tileKind: string): AllowedFloorTileKind {
-  if (isAllowedFloorTileKind(tileKind)) return tileKind;
-  if (/stone|terrace|court/i.test(tileKind)) return "tile_stone";
-  if (/accent|border|trim/i.test(tileKind)) return "tile_accent";
-  return "tile_wood";
-}
-
-function tileMatchesDesiredFloor(tile: { tileKind: string; variant: string | null }, wanted: AllowedFloorTileKind): boolean {
-  if (tile.variant !== null) return false;
-  if (tile.tileKind === wanted) return true;
-  // Legacy non-catalog floor kinds (such as starter-room `"rug_pod"` tiles) normalize on export and should not churn on round-trip.
-  return !isAllowedFloorTileKind(tile.tileKind) && normalizeFloorKindForExport(tile.tileKind) === wanted;
-}
-
-function collectDynamicAnchorCells(
-  snapshot: CampusSnapshot,
-  furniture: FurnitureManifest,
-  extraSeatPoints: readonly GridPoint[] = [],
-): Map<string, string> {
-  const anchors = new Map<string, string>();
-  const index = indexScene(snapshot, furniture);
-  const layouts = computePodLayouts(index, furniture);
-  for (const layout of layouts) {
-    if (layout.tableTile) {
-      anchors.set(`pod:${layout.projectId}`, cellKey(layout.tableTile.gx, layout.tableTile.gz));
-    }
-  }
-  const podById = new Map(layouts.map((layout) => [layout.projectId, layout] as const));
-  const loungeSlots = new Map<ProjectId, number>();
-  for (const seat of index.seats) {
-    const slot = loungeSlots.get(seat.projectId) ?? 0;
-    const home = computeSeatHome(seat, index, furniture, podById, slot);
-    if (!home.placement) loungeSlots.set(seat.projectId, slot + 1);
-    anchors.set(`seat:${seat.seatId}`, cellKey(Math.floor(home.point.gx), Math.floor(home.point.gz)));
-  }
-  for (let i = 0; i < extraSeatPoints.length; i += 1) {
-    const point = extraSeatPoints[i]!;
-    if (Number.isFinite(point.gx) && Number.isFinite(point.gz)) {
-      anchors.set(`manual:${i}`, cellKey(Math.floor(point.gx), Math.floor(point.gz)));
-    }
-  }
-  return anchors;
-}
-
-function addSceneProtectedCells(
-  blocked: Set<string>,
-  snapshot: CampusSnapshot,
-  furniture: FurnitureManifest,
-): void {
-  const index = indexScene(snapshot, furniture);
-  const layouts = computePodLayouts(index, furniture);
-  for (const layout of layouts) {
-    for (const cell of cellsOfBounds(layout.rug)) {
-      blocked.add(cellKey(cell.gx, cell.gz));
-    }
-    if (layout.tableTile) {
-      blocked.add(cellKey(layout.tableTile.gx, layout.tableTile.gz));
-    }
-  }
-  const podById = new Map(layouts.map((layout) => [layout.projectId, layout] as const));
-  const loungeSlots = new Map<ProjectId, number>();
-  for (const seat of index.seats) {
-    const slot = loungeSlots.get(seat.projectId) ?? 0;
-    const home = computeSeatHome(seat, index, furniture, podById, slot);
-    if (!home.placement) loungeSlots.set(seat.projectId, slot + 1);
-    blocked.add(cellKey(Math.floor(home.point.gx), Math.floor(home.point.gz)));
-  }
-}
-
-/**
- * Every grid cell protected from preset/imported decor placement:
- * 1. Rotated footprints of ALL non-decor stations using the active `FurnitureManifest`.
- * 2. ALL `rug_pod` Project Carpet rectangles (explicit carpets and station-derived pod rugs).
- * 3. ALL computed Guild Table cells (live and decor-free, using the active `FurnitureManifest`).
- * 4. ALL seat tiles (station seat anchors, computed seat homes, and live manual floor landings).
+ * Every grid cell protected from preset/imported decor placement (single scene pass):
+ * 1. Rotated footprints of non-decor stations and their seat anchors.
+ * 2. Project Carpet rectangles (explicit carpets and station-derived pod rugs) and Guild Tables.
+ * 3. Seat home cells and live manual floor landings.
  */
 export function collectProtectedStationCells(
   snapshot: CampusSnapshot,
   extraSeatPoints: readonly GridPoint[] = [],
   furniture?: FurnitureManifest | null,
 ): Set<string> {
-  const activeFurniture = furniture ?? FALLBACK_FURNITURE;
+  const activeFurniture = furniture ?? DEFAULT_FURNITURE;
   const blocked = new Set<string>();
 
   for (const obj of snapshot.objects) {
     if (obj.kind === "decor") continue;
     if (obj.kind === "rug_pod") {
-      for (const cell of cellsOfBounds(rugBounds(obj, activeFurniture))) {
-        blocked.add(cellKey(cell.gx, cell.gz));
-      }
+      for (const cell of cellsOfBounds(rugBounds(obj))) blocked.add(cellKey(cell.gx, cell.gz));
       continue;
     }
-    for (const cell of objectFootprintCells(obj, activeFurniture)) {
-      blocked.add(cellKey(cell.gx, cell.gz));
-    }
+    for (const cell of objectFootprintCells(obj, activeFurniture)) blocked.add(cellKey(cell.gx, cell.gz));
     const spec = resolveItemSpec(activeFurniture, obj.kind, obj.assetId);
     const seat = spec ? seatPlacementFor(spec, obj) : null;
-    if (seat) {
-      blocked.add(cellKey(Math.floor(seat.point.gx), Math.floor(seat.point.gz)));
-    }
+    if (seat) blocked.add(cellKey(Math.floor(seat.point.gx), Math.floor(seat.point.gz)));
   }
 
-  addSceneProtectedCells(blocked, snapshot, activeFurniture);
-  const decorFreeSnapshot: CampusSnapshot = {
-    ...snapshot,
-    objects: snapshot.objects.filter((obj) => obj.kind !== "decor"),
-  };
-  addSceneProtectedCells(blocked, decorFreeSnapshot, activeFurniture);
+  const index = indexScene(snapshot, activeFurniture);
+  const layouts = computePodLayouts(index, activeFurniture);
+  for (const layout of layouts) {
+    for (const cell of cellsOfBounds(layout.rug)) blocked.add(cellKey(cell.gx, cell.gz));
+    if (layout.tableTile) blocked.add(cellKey(layout.tableTile.gx, layout.tableTile.gz));
+  }
+  const podById = new Map(layouts.map((layout) => [layout.projectId, layout] as const));
+  const loungeSlots = new Map<ProjectId, number>();
+  for (const seat of index.seats) {
+    const slot = loungeSlots.get(seat.projectId) ?? 0;
+    const home = computeSeatHome(seat, index, activeFurniture, podById, slot);
+    if (!home.placement) loungeSlots.set(seat.projectId, slot + 1);
+    blocked.add(cellKey(Math.floor(home.point.gx), Math.floor(home.point.gz)));
+  }
 
   for (const point of extraSeatPoints) {
     if (Number.isFinite(point.gx) && Number.isFinite(point.gz)) {
@@ -240,14 +161,10 @@ function decorSignature(assetId: string, gx: number, gz: number, rot: AxialRotat
 /**
  * Build an ordered `BuildEditRequest[]` diff replacing changed floor tiles and `decor`
  * objects while leaving all non-decor stations, Project Carpets, Guild Tables, projects, and seats
- * completely untouched:
- * - Step 1: Match & retain exact unchanged existing decor `(assetId, gx, gz, rot)` FIRST so
- *   exporting & re-importing a room (even one with pre-existing decor on a carpet) emits 0 edits.
- * - Step 2: Filter genuinely NEW additions against walkable tiles, retained decor, stations,
- *   carpets, Guild Tables, seat homes, and live manual floor landings (using active pack geometry).
- * - Step 3: Run a bounded fixpoint check against the projected post-edit scene (both without new
- *   additions and with new additions) so removing old decor never shifts a Guild Table or unseated
- *   companion home underneath a newly added decor piece.
+ * untouched:
+ * 1. Retain exact unchanged existing decor `(assetId, gx, gz, rot)` first (0 churn on round-trip).
+ * 2. Filter new additions in a single occupied-cell pass against walkable floor, protected cells,
+ *    retained decor, and already-accepted additions.
  */
 export function buildSafeLayoutDiff(
   snapshot: CampusSnapshot,
@@ -259,24 +176,20 @@ export function buildSafeLayoutDiff(
   furniture?: FurnitureManifest | null,
   importOptions?: { replaceFootprint: boolean; tileLimit: number },
 ): LayoutDiffPlan {
-  const activeFurniture = furniture ?? FALLBACK_FURNITURE;
+  const activeFurniture = furniture ?? DEFAULT_FURNITURE;
   const replaceFootprint = importOptions?.replaceFootprint === true;
   const currentTiles = new Map(snapshot.tiles.map((tile) => [cellKey(tile.gx, tile.gz), tile]));
   const walkable = replaceFootprint ? desiredTiles : currentTiles;
   const tileEdits: BuildEditRequest[] = [];
   const removeTileEdits: BuildEditRequest[] = [];
-  const projectedTiles: CampusSnapshot["tiles"] = [];
   let removalsForCapacity = 0;
+
   for (const [key, tile] of currentTiles) {
     const wanted = desiredTiles.get(key)?.tileKind;
     if (replaceFootprint && !wanted) {
       removeTileEdits.push({ kind: "remove_tile", gx: tile.gx, gz: tile.gz });
-    } else if (wanted && !tileMatchesDesiredFloor(tile, wanted)) {
-      const next = { gx: tile.gx, gz: tile.gz, tileKind: wanted, variant: null };
-      projectedTiles.push(next);
-      tileEdits.push({ kind: "set_tile", tile: next });
-    } else {
-      projectedTiles.push(tile);
+    } else if (wanted && (tile.tileKind !== wanted || tile.variant !== null)) {
+      tileEdits.push({ kind: "set_tile", tile: { gx: tile.gx, gz: tile.gz, tileKind: wanted, variant: null } });
     }
   }
   if (importOptions?.replaceFootprint) {
@@ -288,14 +201,12 @@ export function buildSafeLayoutDiff(
         tileEdits.push(removeTileEdits[removalsForCapacity++]!);
         tileCount -= 1;
       }
-      const tile = { ...planned, variant: null };
-      projectedTiles.push(tile);
-      tileEdits.push({ kind: "set_tile", tile });
+      tileEdits.push({ kind: "set_tile", tile: { ...planned, variant: null } });
       tileCount += 1;
     }
   }
 
-  // Step 1: Match & retain unchanged existing decor BEFORE running protected-cell filters.
+  // Match and retain unchanged existing decor first so identical round-trips emit 0 edits.
   const existingDecorBySig = new Map<string, TownObject[]>();
   const allExistingDecor: TownObject[] = [];
   for (const obj of snapshot.objects) {
@@ -308,66 +219,38 @@ export function buildSafeLayoutDiff(
   }
 
   const keptExistingIds = new Set<string>();
-  const retainedDecorObjects: TownObject[] = [];
-  const retainedDecorCells = new Set<string>();
+  const occupied = collectProtectedStationCells(snapshot, extraSeatPoints, activeFurniture);
   const newCandidates: PlannedDecorPlacement[] = [];
 
   for (const item of desiredDecor) {
     const sig = decorSignature(item.assetId, item.gx, item.gz, item.rot);
-    const bucket = existingDecorBySig.get(sig);
-    const reusable = bucket?.shift();
+    const reusable = existingDecorBySig.get(sig)?.shift();
     if (reusable) {
       keptExistingIds.add(reusable.id);
-      retainedDecorObjects.push(reusable);
       for (const cell of decorFootprintCells(item.assetId, item.gx, item.gz, item.rot, activeFurniture)) {
-        retainedDecorCells.add(cellKey(cell.gx, cell.gz));
+        occupied.add(cellKey(cell.gx, cell.gz));
       }
-      continue;
+    } else {
+      newCandidates.push(item);
     }
-    newCandidates.push(item);
   }
 
-  // Step 2: Filter genuinely NEW additions against base protected cells + post-removal scene.
-  const nonDecorObjects = snapshot.objects.filter((obj) => obj.kind !== "decor");
-  const baseProtected = collectProtectedStationCells(snapshot, extraSeatPoints, activeFurniture);
-  const postRemovalSnapshot: CampusSnapshot = {
-    ...snapshot,
-    tiles: projectedTiles,
-    objects: [...nonDecorObjects, ...retainedDecorObjects],
-  };
-  addSceneProtectedCells(baseProtected, postRemovalSnapshot, activeFurniture);
-
-  interface AcceptedAddition {
-    item: PlannedDecorPlacement;
-    cells: GridCoord[];
-    object: TownObject;
-  }
-
-  let acceptedAdditions: AcceptedAddition[] = [];
-  const plannedAdditionCells = new Set<string>();
+  // Single occupied-cell pass for genuinely new decor additions.
+  const placeDecorEdits: BuildEditRequest[] = [];
   let skippedDecorCount = 0;
-
   for (const item of newCandidates) {
     const cells = decorFootprintCells(item.assetId, item.gx, item.gz, item.rot, activeFurniture);
     const fits = cells.every((cell) => {
       const key = cellKey(cell.gx, cell.gz);
-      return (
-        walkable.has(key) &&
-        !baseProtected.has(key) &&
-        !retainedDecorCells.has(key) &&
-        !plannedAdditionCells.has(key)
-      );
+      return walkable.has(key) && !occupied.has(key);
     });
     if (!fits) {
       skippedDecorCount += 1;
       continue;
     }
-    for (const cell of cells) {
-      plannedAdditionCells.add(cellKey(cell.gx, cell.gz));
-    }
-    acceptedAdditions.push({
-      item,
-      cells,
+    for (const cell of cells) occupied.add(cellKey(cell.gx, cell.gz));
+    placeDecorEdits.push({
+      kind: "place_object",
       object: {
         id: makeId(),
         kind: "decor",
@@ -381,94 +264,11 @@ export function buildSafeLayoutDiff(
     });
   }
 
-  // Step 3: Bounded fixpoint validation against the projected post-edit scene (with updated tiles!)
-  // so no newly added decor ever covers a shifted Guild Table or unseated companion home.
-  const maxIterations = acceptedAdditions.length + 1;
-  for (let iter = 0; iter < maxIterations && acceptedAdditions.length > 0; iter += 1) {
-    const projectedSnapshot: CampusSnapshot = {
-      ...snapshot,
-      tiles: projectedTiles,
-      objects: [...nonDecorObjects, ...retainedDecorObjects, ...acceptedAdditions.map((entry) => entry.object)],
-    };
-    const projectedProtected = new Set<string>(baseProtected);
-    addSceneProtectedCells(projectedProtected, projectedSnapshot, activeFurniture);
-
-    const remaining: AcceptedAddition[] = [];
-    let droppedAny = false;
-    for (const entry of acceptedAdditions) {
-      const collides = entry.cells.some((cell) => projectedProtected.has(cellKey(cell.gx, cell.gz)));
-      if (collides) {
-        skippedDecorCount += 1;
-        droppedAny = true;
-      } else {
-        remaining.push(entry);
-      }
-    }
-    acceptedAdditions = remaining;
-    if (!droppedAny) break;
-  }
-
-  const removeDecorEdits: BuildEditRequest[] = [];
-  for (const obj of allExistingDecor) {
-    if (!keptExistingIds.has(obj.id)) {
-      removeDecorEdits.push({ kind: "remove_object", objectId: obj.id });
-    }
-  }
-
-  const placeDecorEdits: BuildEditRequest[] = acceptedAdditions.map((entry) => ({
-    kind: "place_object",
-    object: entry.object,
-  }));
+  const removeDecorEdits: BuildEditRequest[] = allExistingDecor
+    .filter((obj) => !keptExistingIds.has(obj.id))
+    .map((obj) => ({ kind: "remove_object", objectId: obj.id }));
 
   const allEdits = [...removeDecorEdits, ...tileEdits, ...removeTileEdits.slice(removalsForCapacity), ...placeDecorEdits];
-
-  // Step 4: Validate the FINAL projected scene against ALL decor (retained + added) per anchor identity!
-  // Preserve unchanged 0-edit round-trips intact; reject any mutation that shifts ANY companion home
-  // or Guild Table onto retained or added decor (even if another anchor previously occupied that cell).
-  if (allEdits.length > 0) {
-    const beforeAnchors = collectDynamicAnchorCells(snapshot, activeFurniture, extraSeatPoints);
-    const finalProjectedSnapshot: CampusSnapshot = {
-      ...snapshot,
-      tiles: projectedTiles,
-      objects: [...nonDecorObjects, ...retainedDecorObjects, ...acceptedAdditions.map((entry) => entry.object)],
-    };
-    const afterAnchors = collectDynamicAnchorCells(finalProjectedSnapshot, activeFurniture, extraSeatPoints);
-
-    const finalDecorCellKind = new Map<string, "retained" | "added">();
-    for (const obj of retainedDecorObjects) {
-      for (const cell of decorFootprintCells(obj.assetId, obj.gx, obj.gz, obj.rot, activeFurniture)) {
-        finalDecorCellKind.set(cellKey(cell.gx, cell.gz), "retained");
-      }
-    }
-    for (const entry of acceptedAdditions) {
-      for (const cell of entry.cells) {
-        finalDecorCellKind.set(cellKey(cell.gx, cell.gz), "added");
-      }
-    }
-
-    let introducedCollision = false;
-    for (const [anchorId, afterKey] of afterAnchors) {
-      const decorKind = finalDecorCellKind.get(afterKey);
-      if (!decorKind) continue;
-      if (decorKind === "added" || beforeAnchors.get(anchorId) !== afterKey) {
-        introducedCollision = true;
-        break;
-      }
-    }
-
-    if (introducedCollision) {
-      return {
-        label,
-        edits: [],
-        appliedTileCount: 0,
-        appliedDecorCount: 0,
-        skippedDecorCount,
-        exceedsBatchLimit: false,
-        blockedBySeatCollision: true,
-        requiredEditCount: allEdits.length,
-      };
-    }
-  }
 
   if (!importOptions && allEdits.length > MAX_LAYOUT_BATCH_EDITS) {
     return {
@@ -478,7 +278,6 @@ export function buildSafeLayoutDiff(
       appliedDecorCount: 0,
       skippedDecorCount,
       exceedsBatchLimit: true,
-      blockedBySeatCollision: false,
       requiredEditCount: allEdits.length,
     };
   }
@@ -487,10 +286,9 @@ export function buildSafeLayoutDiff(
     label,
     edits: allEdits,
     appliedTileCount: tileEdits.length + removeTileEdits.length - removalsForCapacity,
-    appliedDecorCount: retainedDecorObjects.length + acceptedAdditions.length,
+    appliedDecorCount: keptExistingIds.size + placeDecorEdits.length,
     skippedDecorCount,
     exceedsBatchLimit: false,
-    blockedBySeatCollision: false,
     requiredEditCount: allEdits.length,
   };
 }
@@ -606,7 +404,6 @@ export function planRoomPreset(
       appliedDecorCount: 0,
       skippedDecorCount: 0,
       exceedsBatchLimit: false,
-      blockedBySeatCollision: false,
       requiredEditCount: 0,
     };
   }

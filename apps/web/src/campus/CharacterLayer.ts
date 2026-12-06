@@ -729,23 +729,6 @@ export class CharacterLayer {
     return null;
   }
 
-  /** Screen-space fallback hit test (canvas-local CSS px). */
-  hitTestScreen(sx: number, sy: number, project: CharacterFrameContext["project"]): CampusHitResult | null {
-    let best: { entity: CharacterEntity; depth: number } | null = null;
-    for (const entity of this.entities.values()) {
-      if (entity.dragging || entity.kind === "dock_ghost") continue;
-      const rect = this.screenRect(entity, project, 0.12);
-      if (!rect || sx < rect.x0 || sx > rect.x1 || sy < rect.y0 || sy > rect.y1 + 6) continue;
-      const depth = project(entity.feet.x, entity.feet.y, entity.feet.z).depth;
-      if (!best || depth < best.depth) best = { entity, depth };
-    }
-    if (!best) return null;
-    const { entity } = best;
-    return entity.kind === "subagent" && entity.childId
-      ? { kind: "subagent", parentSeatId: entity.seatId, childId: entity.childId }
-      : { kind: "seat", seatId: entity.seatId };
-  }
-
   /** True when the canvas-local rect overlaps any visible character's projected silhouette. */
   intersectsScreenRect(x0: number, y0: number, x1: number, y1: number, project: CharacterFrameContext["project"]): boolean {
     for (const entity of this.entities.values()) {

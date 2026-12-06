@@ -1,7 +1,6 @@
 import type { LucideIcon } from "lucide-react";
 import { Coins, Cookie, Croissant, Crown, Hammer, ScrollText, Shield } from "lucide-react";
 import type { ReactElement } from "react";
-import { useCallback, useEffect, useState } from "react";
 
 import { useUiStore } from "../../stores/uiStore";
 import type { AssetIconName } from "../lib/assets";
@@ -27,7 +26,7 @@ export interface GuildAssetIconProps {
   className?: string;
 }
 
-/** Art-pack icon (`icon_<name>.webp`) with theme-aware Guild Crest + pack-default and Lucide fallbacks. */
+/** Art-pack icon (`icon_<name>.webp`) with theme-aware Guild Crest and Lucide fallback. */
 export function GuildAssetIcon({
   name,
   size = 24,
@@ -35,25 +34,8 @@ export function GuildAssetIcon({
   className,
 }: GuildAssetIconProps): ReactElement {
   const guildTheme = useUiStore((state) => state.guildTheme);
-  const primarySrc = name === "shield" ? iconSrc(name, guildTheme) : iconSrc(name);
-  const defaultSrc = iconSrc(name);
-
-  const [fallbackForPrimary, setFallbackForPrimary] = useState<string | null>(null);
-  useEffect(() => {
-    setFallbackForPrimary(null);
-  }, [primarySrc]);
-
-  const useDefaultFallback = primarySrc !== defaultSrc && fallbackForPrimary === primarySrc;
-  const activeSrc = useDefaultFallback ? defaultSrc : primarySrc;
-  const { failed, onError: onActiveError } = useImageFallback(activeSrc);
-
-  const handleError = useCallback(() => {
-    if (!useDefaultFallback && primarySrc !== defaultSrc) {
-      setFallbackForPrimary(primarySrc);
-      return;
-    }
-    onActiveError();
-  }, [useDefaultFallback, primarySrc, defaultSrc, onActiveError]);
+  const src = name === "shield" ? iconSrc(name, guildTheme) : iconSrc(name);
+  const { failed, onError } = useImageFallback(src);
 
   if (failed) {
     const Fallback = FALLBACK_ICONS[name];
@@ -71,14 +53,14 @@ export function GuildAssetIcon({
 
   return (
     <img
-      key={activeSrc}
-      src={activeSrc}
+      key={src}
+      src={src}
       alt={alt ?? ""}
       width={size}
       height={size}
       draggable={false}
       decoding="async"
-      onError={handleError}
+      onError={onError}
       className={cx("inline-block flex-none select-none object-contain", className)}
     />
   );

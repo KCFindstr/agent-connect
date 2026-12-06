@@ -328,7 +328,7 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
     const queuedPreset = useGuildStore.getState().applyPlannedBuildChunks((live) => {
       plannedPresetSnapshotTileCount = live.tiles.length;
       const p = planRoomPreset("cozy_studio", live, "Cozy Studio");
-      if (p.blockedBySeatCollision || p.exceedsBatchLimit) return null;
+      if (p.exceedsBatchLimit) return null;
       return { label: p.label, chunks: p.edits.length > 0 ? [p.edits] : [] };
     });
     undoGate.release?.();

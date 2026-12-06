@@ -1,6 +1,6 @@
 /**
  * Thin React bridge for the 3D campus: mounts `CampusEngine` (Three.js) into a div, forwards props as
- * imperative calls, exposes `CampusCanvasHandle`, hosts the DOM overlay and handles HTML5 dock drops.
+ * imperative calls, exposes `CampusCanvasHandle`, and hosts the DOM overlay.
  * No Three.js object ever enters React state.
  */
 import type { SeatId } from "@acr/shared-types";
@@ -10,7 +10,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type DragEvent,
   type ReactElement,
   type Ref,
 } from "react";
@@ -22,7 +21,6 @@ import { useUiStore } from "../stores/uiStore";
 import { DEFAULT_GRAPHICS_QUALITY, DEFAULT_GUILD_THEME, cx, useLatestRef, type GraphicsQuality } from "../ui";
 import type { CampusEngine } from "./CampusEngine";
 import { DomOverlayBridge, type DomOverlayActions } from "./DomOverlayBridge";
-import { CROSSPET_DRAG_MIME, parseExternalDragPayload } from "./dragPayload";
 import { DEFAULT_HOVER_TIP_DELAY_MS } from "./hoverTiming";
 import type {
   BuildModeState,
@@ -43,8 +41,6 @@ export interface CampusCanvasHandle {
   focusSeat: (seatId: SeatId, rightInsetPx?: number) => boolean;
   focusWorldPoint: (wx: number, wy: number, rightInsetPx?: number) => void;
   zoomBy: (steps: number) => void;
-  /** No-op kept for API compatibility: the 2.5D campus uses a fixed 2:1 isometric camera. */
-  rotateCamera: (steps: number) => void;
   resetCamera: () => void;
   launchPaperAirplane: (fromSeatId: SeatId, toSeatId: SeatId) => PaperAirplaneFlight | null;
   triggerCelebration: (seatId: SeatId) => void;
@@ -144,7 +140,6 @@ export function CampusCanvas({
       onBuildCancel: () => callbacksRef.current?.onBuildCancel?.(),
       onHoverChange: (hit) => callbacksRef.current?.onHoverChange?.(hit),
       onCameraChange: (view) => callbacksRef.current?.onCameraChange?.(view),
-      onAssetsReady: (report) => callbacksRef.current?.onAssetsReady?.(report),
     }),
     [callbacksRef],
   );
@@ -217,7 +212,6 @@ export function CampusCanvas({
       focusSeat: (seatId, inset) => engine?.focusSeat(seatId, inset) ?? false,
       focusWorldPoint: (wx, wy, inset) => engine?.focusWorldPoint(wx, wy, inset),
       zoomBy: (steps) => engine?.zoomBy(steps),
-      rotateCamera: (steps) => engine?.rotateCamera(steps),
       resetCamera: () => engine?.resetCamera(),
       launchPaperAirplane: (from, to) => engine?.launchPaperAirplane(from, to) ?? null,
       triggerCelebration: (seatId) => engine?.triggerCelebration(seatId),
@@ -269,9 +263,6 @@ export function CampusCanvas({
     [callbacksRef, engine],
   );
 
-  const acceptsDrop = (event: DragEvent<HTMLDivElement>): boolean =>
-    Array.from(event.dataTransfer.types).includes(CROSSPET_DRAG_MIME);
-
   return (
     <div className={cx("relative isolate overflow-hidden bg-[var(--pcr-backdrop-base)]", className)}>
       <div aria-hidden="true" className="pcr-sunlit pointer-events-none absolute inset-0" />
@@ -281,27 +272,6 @@ export function CampusCanvas({
         aria-label={t("campus.canvasLabel")}
         tabIndex={status === "ready" ? 0 : -1}
         className="absolute inset-0 outline-none focus-visible:ring-[3px] focus-visible:ring-inset focus-visible:ring-sky"
-        onDragOver={(event) => {
-          if (status !== "ready" || !characterDropEnabled || !acceptsDrop(event)) return;
-          event.preventDefault();
-          event.dataTransfer.dropEffect = "move";
-          engine?.previewExternalDrop(event.clientX, event.clientY);
-        }}
-        onDragLeave={() => engine?.clearExternalDropPreview()}
-        onDrop={(event) => {
-          if (status !== "ready" || !characterDropEnabled || !acceptsDrop(event)) {
-            engine?.clearExternalDropPreview();
-            return;
-          }
-          try {
-            const payload = parseExternalDragPayload(event.dataTransfer.getData(CROSSPET_DRAG_MIME));
-            if (!payload) return;
-            event.preventDefault();
-            engine?.dropExternalPayload(payload, event.clientX, event.clientY);
-          } finally {
-            engine?.clearExternalDropPreview();
-          }
-        }}
       />
       {engine ? <DomOverlayBridge channel={engine.overlay} disabled={status !== "ready"} {...overlayActions} /> : null}
       {status !== "ready" ? <CampusStatusVeil status={status} /> : null}

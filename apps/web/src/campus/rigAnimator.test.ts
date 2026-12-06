@@ -31,13 +31,11 @@ import {
   type WebGLRenderer,
 } from "three";
 
-import rigsJson from "../../public/assets/pack-default/rigs.json";
 import type { AssetPackLoader } from "./AssetPackLoader";
+import { BUNDLED_RIGS, getFurnitureManifest } from "./assetPacks";
 import { CharacterLayer } from "./CharacterLayer";
-import { createFallbackFurnitureManifest } from "./fallbackManifests";
 import { DEFAULT_ISO } from "./IsoMath";
 import { LightingRig } from "./LightingRig";
-import { parseRigManifest } from "./manifestParsers";
 import { resolveCampusPalette } from "./palette";
 import { indexScene, type SeatHome } from "./sceneModel";
 import { seedProjects, seedSeats } from "../services/demo/seedCampus";
@@ -160,7 +158,6 @@ function phase4Files(spec: RigCharacterSpec): Set<string> {
   for (const arm of Object.values(spec.armVariants)) {
     if (arm) files.add(arm.file);
   }
-  if (spec.cup) files.add(spec.cup.file);
   return files;
 }
 
@@ -620,21 +617,7 @@ function testRound4DragDeformParserAndDtSafety(manifest: RigManifest): void {
   assert(Math.abs(bookDist - expectedOffset) < 0.75, `book detached from undeformed openArmNear socket: err=${Math.abs(bookDist - expectedOffset).toFixed(3)}`);
   openRig.destroy();
 
-  // 3. P1-4(b) & P2-1: manifestParsers strictly rejects armVariants.*.scale outside [0.05, 10] (including subnormal 5e-324),
-  //    and attachToSocket never divides by parent scale even with tiny scales!
-  for (const badScale of [0, -0.5, 5e-324, 0.01, 10.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-    const cloned = structuredClone(rigsJson) as Record<string, unknown>;
-    const chars = cloned.characters as Record<string, Record<string, unknown>>;
-    const variants = chars.gemini!.armVariants as Record<string, Record<string, unknown>>;
-    variants.openArmNear = { ...variants.openArmNear!, scale: badScale };
-    let threw = false;
-    try {
-      parseRigManifest(cloned);
-    } catch {
-      threw = true;
-    }
-    assert(threw, `parseRigManifest must reject armVariants.openArmNear.scale=${String(badScale)}`);
-  }
+  // 3. P2-1: attachToSocket never divides by parent scale even with tiny subnormal scales.
   const tinyScaleRig = createRig(manifest, "claude", makeStubLoader(new Set([openArmFile])), (spec) => ({
     ...spec,
     armVariants: {
@@ -891,19 +874,6 @@ function besideBody(hand: HandProbe, torsoX: number): boolean {
 function testHandsStayInFront(manifest: RigManifest): void {
   assert(RAISE_NEAR_DEG < 0 && RAISE_REACH_DEG < 0, "lifted hands must travel forward (negative angles)");
   assert(RAISE_NEAR_DEG + RAISE_REACH_DEG > -75, "the default reach must stop before the hand slips behind the head");
-  for (const bad of [133, 0, -9.5, -75.5, Number.NaN]) {
-    const cloned = structuredClone(rigsJson) as Record<string, unknown>;
-    const chars = cloned.characters as Record<string, Record<string, unknown>>;
-    const variants = chars.gemini!.armVariants as Record<string, Record<string, unknown>>;
-    variants.openArmNear = { ...variants.openArmNear!, raiseDeg: bad };
-    let threw = false;
-    try {
-      parseRigManifest(cloned);
-    } catch {
-      threw = true;
-    }
-    assert(threw, `raiseDeg ${bad} must be rejected: it would put the hand behind the back or the head`);
-  }
   const styles = ["typing", "reading", "sketching", "writing"] as const;
   const visits = ["sip", "lounge", "play", "admire"] as const;
   const seen = new Set<string>();
@@ -1028,33 +998,9 @@ function testRequestedEmotes(manifest: RigManifest): void {
 
 /** Overhead arms, the hand at the mouth and the held cup (art package ART1). */
 function testOverheadMouthAndCup(manifest: RigManifest): void {
-  const withVariant = (key: string, patch: Record<string, unknown>): unknown => {
-    const cloned = structuredClone(rigsJson) as Record<string, unknown>;
-    const chars = cloned.characters as Record<string, Record<string, unknown>>;
-    const variants = chars.gemini!.armVariants as Record<string, Record<string, unknown>>;
-    variants[key] = { ...variants[key]!, ...patch };
-    return cloned;
-  };
-  for (const [key, patch] of [
-    ["raisedArmNear", { raiseDeg: 31 }],
-    ["raisedArmFar", { raiseDeg: -31 }],
-    ["raisedBackArmNear", { raiseDeg: 90 }],
-    ["mouthArm", { raiseDeg: 60 }],
-    ["mouthArm", { frontFrom: 1.5 }],
-    ["raisedArmNear", { frontFrom: -0.1 }],
-    ["mouthArm", { hand: { x: "a", y: 0 } }],
-  ] as const) {
-    let threw = false;
-    try {
-      parseRigManifest(withVariant(key, patch));
-    } catch {
-      threw = true;
-    }
-    assert(threw, `${key} ${JSON.stringify(patch)} must be rejected`);
-  }
   for (const id of ["gemini", "claude", "gpt"] as const) {
     const spec = manifest.characters[id];
-    assert(spec !== undefined && spec.cup !== null, `${id} needs a cup`);
+    assert(spec !== undefined, `missing ${id}`);
     const make = (): RigAnimator => createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
     const eyes = spec.expressions.alert!.rect;
     const faceBox = (rig: RigAnimator): { left: number; right: number; eyeLine: number } => {
@@ -1111,59 +1057,37 @@ function testOverheadMouthAndCup(manifest: RigManifest): void {
     drawnShade.destroy();
 
     // Sipping. The drawn rest arm holds the cup at the waist, behind the face; the sip arm holds it at the lips, in
-    // front of the face and below the eyes. Without the rest drawing the mouth arm carries the loose cup between
-    // sips, and without any drawn cup the loose cup rides in the mouth arm throughout.
+    // front of the face and below the eyes.
     const sipFile = spec.armVariants.sipArm?.file;
     const holdFile = spec.armVariants.holdArm?.file;
     assert(sipFile !== undefined && holdFile !== undefined, `${id}: the pack ships the arms that hold the cup`);
-    for (const how of ["drawn cup arms", "sip art only", "loose cup"] as const) {
-      const files = phase4Files(spec);
-      if (how !== "drawn cup arms") files.delete(holdFile);
-      if (how === "loose cup") files.delete(sipFile);
-      const sip = createRig(manifest, id, makeStubLoader(files), undefined, { idleGestures: false });
-      let atMouth = 0;
-      let lowered = 0;
-      let mouthArm = 0;
-      for (let i = 0; i < 420; i += 1) {
-        sip.update(baseFrame({ visit: "sip" }));
-        if (i < 60) continue;
-        const held = sip.heldProbe();
-        const hand = probeHand(sip, id, spec, "armNear");
-        const eyeLine = faceBox(sip).eyeLine;
-        const headZ = sip.partPose("head")!.mesh.matrix.elements[14]!;
-        if (hand.variant === "sipArm") {
-          atMouth += 1;
-          assert(how !== "loose cup" && held.cup === null && held.forearmInFront, `${id} ${how}: the hand at the mouth holds its own cup, in front of the face`);
-          assert(hand.y > eyeLine + 4, `${id} ${how}: the sipping hand stays below the eyes (${(hand.y - eyeLine).toFixed(1)})`);
-          continue;
-        }
-        if (hand.variant === "holdArm") {
-          lowered += 1;
-          assert(how === "drawn cup arms" && held.cup === null && !held.forearmInFront && hand.z < headZ, `${id} ${how}: the cup drawn in the lowered hand stays behind the face`);
-          continue;
-        }
-        assert(how !== "drawn cup arms", `${id} ${how}: with the drawn cup arms, drinking shows only them (${String(hand.variant)})`);
-        assert(hand.variant === "mouthArm", `${id} ${how}: the loose cup rides in the bent mouth arm (${String(hand.variant)})`);
-        mouthArm += 1;
-        assert(held.cup !== null && held.cup.opacity > 0.99, `${id} ${how}: the cup stays in her hand`);
-        assert(held.forearmInFront && held.cup.z > headZ, `${id} ${how}: forearm and cup draw in front of the face`);
-        const arm = sip.partPose("armNear")!;
-        const grip = spec.armVariants.mouthArm!.hand ?? { x: HAND_CENTROID[id]!.mouthArm[0], y: HAND_CENTROID[id]!.mouthArm[1] };
-        const at = applyPosed(arm.posed, (grip.x - arm.spec.pivot.x) * arm.spec.width, (grip.y - arm.spec.pivot.y) * arm.spec.height);
-        assert(Math.hypot(held.cup.x - at.x, held.cup.y - at.y) < 1, `${id} ${how}: the cup follows the grip`);
-        assert(Math.hypot(held.cup.x - hand.x, held.cup.y - hand.y) < 9, `${id} ${how}: the grip is on the hand`);
-        assert(held.cup.y > eyeLine + 4 && hand.y > eyeLine + 4, `${id} ${how}: cup and hand stay below the eyes (${(held.cup.y - eyeLine).toFixed(1)}, ${(hand.y - eyeLine).toFixed(1)})`);
+    const sip = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
+    let atMouth = 0;
+    let lowered = 0;
+    for (let i = 0; i < 420; i += 1) {
+      sip.update(baseFrame({ visit: "sip" }));
+      if (i < 60) continue;
+      const held = sip.heldProbe();
+      const hand = probeHand(sip, id, spec, "armNear");
+      const eyeLine = faceBox(sip).eyeLine;
+      const headZ = sip.partPose("head")!.mesh.matrix.elements[14]!;
+      if (hand.variant === "sipArm") {
+        atMouth += 1;
+        assert(held.forearmInFront, `${id}: the hand at the mouth holds its own cup, in front of the face`);
+        assert(hand.y > eyeLine + 4, `${id}: the sipping hand stays below the eyes (${(hand.y - eyeLine).toFixed(1)})`);
+        continue;
       }
-      if (how === "drawn cup arms") assert(atMouth > 30 && lowered > 200 && mouthArm === 0, `${id} ${how}: she sips and rests (${atMouth}, ${lowered})`);
-      else if (how === "sip art only") assert(atMouth > 20 && mouthArm > 200, `${id} ${how}: she sips and rests (${atMouth}, ${mouthArm})`);
-      else assert(atMouth === 0 && mouthArm > 300, `${id} ${how}: the mouth arm carries the cup (${mouthArm})`);
-      for (let i = 0; i < 90; i += 1) sip.update(baseFrame());
-      assert(sip.heldProbe().cup === null && !sip.heldProbe().forearmInFront, `${id} ${how}: the cup goes away after the visit`);
-      sip.setView(true);
-      for (let i = 0; i < 90; i += 1) sip.update(baseFrame({ visit: "sip" }));
-      assert(!sip.probe().back || sip.heldProbe().cup === null, `${id} ${how}: no floating cup from behind`);
-      sip.destroy();
+      assert(hand.variant === "holdArm", `${id}: drinking shows only drawn cup arms (${String(hand.variant)})`);
+      lowered += 1;
+      assert(!held.forearmInFront && hand.z < headZ, `${id}: the cup drawn in the lowered hand stays behind the face`);
     }
+    assert(atMouth > 30 && lowered > 200, `${id}: she sips and rests (${atMouth}, ${lowered})`);
+    for (let i = 0; i < 90; i += 1) sip.update(baseFrame());
+    assert(!sip.heldProbe().forearmInFront, `${id}: the cup goes away after the visit`);
+    sip.setView(true);
+    for (let i = 0; i < 90; i += 1) sip.update(baseFrame({ visit: "sip" }));
+    assert(!sip.probe().back || !sip.heldProbe().forearmInFront, `${id}: no floating cup from behind`);
+    sip.destroy();
 
     // Without the art, the older poses still work.
     const plain = createRig(manifest, id, makeStubLoader(openPalmFiles(spec)), undefined, { idleGestures: false });
@@ -1174,16 +1098,23 @@ function testOverheadMouthAndCup(manifest: RigManifest): void {
 }
 
 /** Short chibi arms: only the hand of a raised arm passes over the hair, and a hanging far arm stays put. */
-function testSplitRaisedArm(): void {
-  const cloned = structuredClone(rigsJson) as Record<string, unknown>;
-  const characters = cloned.characters as Record<string, Record<string, unknown>>;
-  const arms = characters.gemini!.armVariants as Record<string, Record<string, unknown>>;
-  arms.raisedArmNear = { ...arms.raisedArmNear, frontFrom: 0.4, inFront: true, raiseDeg: -50 };
-  const front = (characters.gemini!.front as Record<string, Record<string, Record<string, unknown>>>).parts!;
-  front.armFar = { ...front.armFar, restDeg: -6, restBendDeg: 30 };
-  const manifest = parseRigManifest(cloned);
-  const spec = manifest.characters.gemini!;
-  const make = (): RigAnimator => createRig(manifest, "gemini", makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
+function testSplitRaisedArm(manifest: RigManifest): void {
+  const baseSpec = manifest.characters.gemini!;
+  const spec: RigCharacterSpec = {
+    ...baseSpec,
+    armVariants: {
+      ...baseSpec.armVariants,
+      raisedArmNear: { ...baseSpec.armVariants.raisedArmNear!, frontFrom: 0.4, inFront: true, raiseDeg: -50 },
+    },
+    front: {
+      ...baseSpec.front,
+      parts: {
+        ...baseSpec.front.parts,
+        armFar: { ...baseSpec.front.parts.armFar!, restDeg: -6, restBendDeg: 30 },
+      },
+    },
+  };
+  const make = (): RigAnimator => createRig(manifest, "gemini", makeStubLoader(phase4Files(spec)), () => spec, { idleGestures: false });
 
   const rig = make();
   for (let i = 0; i < 40; i += 1) rig.update(baseFrame());
@@ -1218,18 +1149,6 @@ function testSplitRaisedArm(): void {
   }
   assert(sips > 30, `she sips (${sips} frames)`);
   rest.destroy();
-
-  for (const value of [61, -61, "20"]) {
-    const bad = structuredClone(cloned) as { characters: Record<string, { front: { parts: Record<string, Record<string, unknown>> } }> };
-    bad.characters.gemini!.front.parts.armFar!.restBendDeg = value;
-    let threw = false;
-    try {
-      parseRigManifest(bad);
-    } catch {
-      threw = true;
-    }
-    assert(threw, `restBendDeg ${String(value)} must be rejected`);
-  }
 }
 
 /**
@@ -1270,7 +1189,6 @@ function testSipArmOf(manifest: RigManifest, id: string, spec: RigCharacterSpec)
       const held = rig.heldProbe();
       const fadeIn = held.crossfading;
       assert(arm.spec.file !== mouthArm.file, `${id} ${how}: drinking never shows the empty hand at the mouth`);
-      assert(held.cup === null, `${id} ${how}: the cup drawn in the hand replaces the loose cup, from the moment she takes it`);
       const at = cupFiles.indexOf(arm.spec.file);
       if (at < 0) {
         // Taking the cup: the rest drawing crossfades in over the plain arm.
@@ -1363,7 +1281,7 @@ function testOpenPalmRaiseInFront(manifest: RigManifest): void {
     const claudeSpec = manifest.characters.claude!;
     const backFiles = new Set([claudeSpec.armVariants.backArmNear!.file, claudeSpec.armVariants.raisedBackArmNear!.file]);
     const stubLoader = makeStubLoader(phase4Files(claudeSpec)) as unknown as AssetPackLoader;
-    const furniture = createFallbackFurnitureManifest();
+    const furniture = getFurnitureManifest("fantasy");
     const palette = resolveCampusPalette();
 
     const baseProj = seedProjects("en")[0]!;
@@ -1701,7 +1619,7 @@ function testRimLightContinuity(): void {
 
 function testCharacterLayerFallbackReturnIntegration(manifest: RigManifest): void {
   const palette = resolveCampusPalette();
-  const furniture = createFallbackFurnitureManifest();
+  const furniture = getFurnitureManifest("fantasy");
   const layer = new CharacterLayer({
     loader: makeStubLoader(new Set()) as unknown as AssetPackLoader,
     rigs: manifest,
@@ -1917,21 +1835,10 @@ function testWorkingHandsClearTheChin(manifest: RigManifest): void {
       rig.destroy();
     }
   }
-  for (const value of [61, -11, "20"]) {
-    const bad = structuredClone(rigsJson) as unknown as { characters: Record<string, { front: { parts: Record<string, Record<string, unknown>> } }> };
-    bad.characters.claude!.front.parts.armNear!.workDeg = value;
-    let threw = false;
-    try {
-      parseRigManifest(bad);
-    } catch {
-      threw = true;
-    }
-    assert(threw, `workDeg ${String(value)} must be rejected`);
-  }
 }
 
 export function runRigAnimatorTests(): { passed: number } {
-  const manifest = parseRigManifest(rigsJson);
+  const manifest = BUNDLED_RIGS;
   testManifestCalibrationAndPersonalities(manifest);
   testSmoothMoodPhaseContinuity(manifest);
   testClaudeBookHandAttachment(manifest);
@@ -1944,7 +1851,7 @@ export function runRigAnimatorTests(): { passed: number } {
   testHandsStayInFront(manifest);
   testRequestedEmotes(manifest);
   testOverheadMouthAndCup(manifest);
-  testSplitRaisedArm();
+  testSplitRaisedArm(manifest);
   testSipArmHoldsTheCup(manifest);
   testOpenPalmRaiseInFront(manifest);
   testLightingCalibrationAllCombos();

@@ -9,8 +9,6 @@ export type { DomOverlayActions, DomOverlayBridgeProps } from "./DomOverlayBridg
 export { OverlayChannel } from "./OverlayChannel";
 export type { OverlayFrame, OverlayFrameSink } from "./OverlayChannel";
 
-export { CROSSPET_DRAG_MIME, parseExternalDragPayload, serializeExternalDragPayload } from "./dragPayload";
-
 export {
   DEFAULT_ISO,
   boundsContainTile,
@@ -51,8 +49,6 @@ export {
   evalLeg,
   shouldFreezeSprings,
 } from "./SpringPhysics";
-
-export { parseFurnitureManifest, parsePackManifest, parseRigManifest } from "./manifestParsers";
 
 export {
   itemCells,

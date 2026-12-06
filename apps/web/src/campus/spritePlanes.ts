@@ -55,8 +55,6 @@ export const SEAT_FACE_GAP_TILES = 0.18;
 /** Chair backrest offset (tiles) from the seat along the camera depth axis. */
 export const CHAIR_BACKREST_OFFSET_TILES = 0.12;
 const CHAIR_SEAT_BASE_OFFSET_TILES = 0.08;
-/** Hard budget for back-wall spans (sparse or distant coordinates never stall the GPU). */
-export const MAX_WALL_SPAN_TILES = 96;
 
 /** Rectangle in iso world px (zoom 1): top-left corner + size. */
 export interface ArtRect {
@@ -272,7 +270,6 @@ export interface GlowAnchorSpec {
 
 const DEFAULT_GLOW_ANCHORS: Readonly<Record<string, GlowAnchorSpec>> = {
   "furniture/prop_lantern.webp": { u: 0.5, v: 0.14, radiusPx: 150, hue: "primary" },
-  "furniture/desk_front.webp": { u: 0.22, v: 0.2, radiusPx: 80, hue: "primary" },
   "furniture/desk_front_se.webp": { u: 0.22, v: 0.2, radiusPx: 80, hue: "primary" },
   "furniture/desk_front_nw.webp": { u: 0.79, v: 0.2, radiusPx: 80, hue: "primary" },
 };
@@ -376,16 +373,6 @@ export function wallSpritesInSpan(
     });
   }
   return out;
-}
-
-/**
- * Tile a wall along a back edge exactly like the 2D campus: NE runs along `+gx` at `gz = minGz`
- * (art reads upper-left → lower-right), NW along `+gz` at `gx = minGx` (lower-left → upper-right).
- */
-export function wallSprites(spec: TileSpec, side: WallSide, bounds: GridBounds, proj: IsoProjection): WallSprite[] {
-  const start = side === "ne" ? bounds.minGx : bounds.minGz;
-  const end = Math.min(side === "ne" ? bounds.maxGx : bounds.maxGz, start + MAX_WALL_SPAN_TILES);
-  return wallSpritesInSpan(spec, side, bounds, start, end, proj);
 }
 
 /** UV rectangle of a source rect (three.js `flipY`: `v = 1` at the image top), mirror-aware. */

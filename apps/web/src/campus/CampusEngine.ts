@@ -80,7 +80,6 @@ import { clamp } from "./SpringPhysics";
 import { TileMapLayer } from "./TileMapLayer";
 import {
   EMPTY_CAMPUS_SELECTION,
-  type AssetLoadReport,
   type BuildModeState,
   type BellTagOverlayItem,
   type BuildPlacementDraft,
@@ -332,7 +331,6 @@ export class CampusEngine {
   private minimapDirty = true;
   private minimapTimer = 0;
   private dragCompat: Map<ObjectId, boolean> | null = null;
-  private html5DragActive = false;
   private externalDragCleanup: (() => void) | null = null;
   /** Project Carpet hover sources: the canvas (`pod_rug` hit) and the floating DOM tag. */
   private rugHoverPodId: ProjectId | null = null;
@@ -384,10 +382,6 @@ export class CampusEngine {
 
   get rendererStatus(): RendererStatus {
     return this.status;
-  }
-
-  get assetReport(): AssetLoadReport | null {
-    return this.pack?.report ?? null;
   }
 
   /** Live manual floor-drop coordinates and active pack furniture manifest (for Build Mode presets & imports). */
@@ -471,10 +465,8 @@ export class CampusEngine {
       const onCanvasActivity = (): void => {
         this.markRenderDirty(true);
       };
-      const onWindowDragEnd = (): void => this.clearExternalDropPreview();
       window.addEventListener("blur", onWindowBlur);
       window.addEventListener("focus", onWindowFocus);
-      window.addEventListener("dragend", onWindowDragEnd);
       document.addEventListener("visibilitychange", onVisibilityChange);
       canvas.addEventListener("pointerdown", onCanvasActivity, { passive: true });
       canvas.addEventListener("wheel", onCanvasActivity, { passive: true });
@@ -484,7 +476,6 @@ export class CampusEngine {
         this.attachDprWatcher(),
         () => window.removeEventListener("blur", onWindowBlur),
         () => window.removeEventListener("focus", onWindowFocus),
-        () => window.removeEventListener("dragend", onWindowDragEnd),
         () => document.removeEventListener("visibilitychange", onVisibilityChange),
         () => canvas.removeEventListener("pointerdown", onCanvasActivity),
         () => canvas.removeEventListener("wheel", onCanvasActivity),
@@ -511,7 +502,6 @@ export class CampusEngine {
       } else {
         this.enterReadyState();
       }
-      this.callbacks.onAssetsReady?.(pack.report);
       if (this.guildTheme !== bootTheme) {
         void this.applyThemeSwap(this.guildTheme, ++this.themeGen);
       }
@@ -879,11 +869,6 @@ export class CampusEngine {
     this.markRenderDirty(true);
   }
 
-  /** The 2.5D view is a fixed 2:1 isometric camera: kept as a harmless no-op for existing callers. */
-  rotateCamera(steps: number): void {
-    this.camera.rotateBy(steps);
-  }
-
   zoomBy(steps: number): void {
     this.clearHoverState();
     this.camera.zoomBy(steps);
@@ -913,39 +898,20 @@ export class CampusEngine {
 
   getMinimapState(): MinimapState {
     const layers = this.layers;
-    const pack = this.pack;
     const markers: MinimapMarker[] = [];
     const rugs: MinimapRug[] = [];
     const coveredProjects = new Set<ProjectId>();
 
     for (const obj of this.index.objects) {
       if (obj.kind !== "rug_pod") continue;
-      let gx = obj.gx;
-      let gz = obj.gz;
-      let w: number;
-      let h: number;
-      if (pack) {
-        const bounds = rugBounds(obj, pack.furniture);
-        gx = bounds.minGx;
-        gz = bounds.minGz;
-        w = Math.max(1, bounds.maxGx - bounds.minGx);
-        h = Math.max(1, bounds.maxGz - bounds.minGz);
-      } else {
-        const rawW = obj.metadata.w ?? obj.metadata.width;
-        const rawH = obj.metadata.h ?? obj.metadata.height;
-        const spanW = typeof rawW === "number" && Number.isInteger(rawW) && rawW >= 1 && rawW <= 32 ? rawW : 4;
-        const spanH = typeof rawH === "number" && Number.isInteger(rawH) && rawH >= 1 && rawH <= 32 ? rawH : 4;
-        const quarterTurn = normalizeRot(obj.rot) % 2 === 1;
-        w = quarterTurn ? spanH : spanW;
-        h = quarterTurn ? spanW : spanH;
-      }
+      const bounds = rugBounds(obj);
       if (obj.projectId) coveredProjects.add(obj.projectId);
       rugs.push({
         id: obj.id,
-        gx,
-        gz,
-        w,
-        h,
+        gx: bounds.minGx,
+        gz: bounds.minGz,
+        w: Math.max(1, bounds.maxGx - bounds.minGx),
+        h: Math.max(1, bounds.maxGz - bounds.minGz),
         color: (obj.projectId && this.index.podsById.get(obj.projectId)?.accentColor) || "#c99342",
       });
     }
@@ -1078,8 +1044,8 @@ export class CampusEngine {
     return occluded;
   }
 
-  /** True when a non-HTML5 pointer drag (campus seat, dock pointer, build object, or floor brush stroke) owns the drag state. */
-  private hasPointerDrag(): boolean {
+  /** True when any campus seat drag, dock drag, build-mode object drag, or floor brush stroke is active. */
+  private hasActiveDrag(): boolean {
     return (
       this.dragSource !== null ||
       this.externalDragCleanup !== null ||
@@ -1090,15 +1056,9 @@ export class CampusEngine {
     );
   }
 
-  /** True when any campus seat drag, dock drag, HTML5 drag preview, or build-mode object drag is active. */
-  private hasActiveDrag(): boolean {
-    return this.hasPointerDrag() || this.html5DragActive;
-  }
-
-  /** Idempotently cancel every active pointer gesture (including armed Build presses & floor brush strokes), dock drag, and HTML5 preview. */
+  /** Idempotently cancel every active pointer gesture (including armed Build presses & floor brush strokes) and dock drag. */
   private cancelAllDrags(): void {
     this.cancelExternalDrag();
-    this.clearExternalDropPreview();
     this.input?.cancel();
     this.resetTileBrushState(true);
     this.rugDraw = null;
@@ -1222,45 +1182,6 @@ export class CampusEngine {
     this.endCharacterDrag();
   }
 
-  /** HTML5 drag-over: highlight compatible stations for a dock drag without a ghost. */
-  previewExternalDrop(clientX: number, clientY: number): CampusDropTarget {
-    if (this.status !== "ready" || !this.characterDropEnabled || this.hasPointerDrag() || !this.isInsideCanvas(clientX, clientY)) {
-      return { kind: "none" };
-    }
-    this.clearHoverState();
-    this.html5DragActive = true;
-    if (!this.dragCompat) {
-      this.dragCompat = this.computeCompatibility(null);
-      this.layers?.furniture.setDragCompatibility(this.dragCompat);
-    }
-    const local = this.clientToLocal(clientX, clientY);
-    return this.dropTargetAt(local.x, local.y);
-  }
-
-  /** HTML5 drop: resolve the target against the live snapshot, apply unified landing, and report it. */
-  dropExternalPayload(payload: ExternalDragPayload, clientX: number, clientY: number): void {
-    if (this.status !== "ready" || !this.characterDropEnabled || this.hasPointerDrag() || !this.isInsideCanvas(clientX, clientY)) {
-      this.clearExternalDropPreview();
-      return;
-    }
-    this.clearHoverState();
-    this.html5DragActive = false;
-    const seat = payload.seatId ? this.index.seatsById.get(payload.seatId) ?? null : null;
-    const freshCompat = this.computeCompatibility(seat);
-    const local = this.clientToLocal(clientX, clientY);
-    const release = this.camera.screenToGround(local.x, local.y);
-    const target = this.dropTargetAt(local.x, local.y, freshCompat);
-    this.endCharacterDrag();
-    if (payload.seatId) this.applyDropHome(payload.seatId, target, release);
-    this.finishDrop({ kind: "dock", payload }, target);
-  }
-
-  /** HTML5 drag left the canvas or ended without dropping. */
-  clearExternalDropPreview(): void {
-    this.html5DragActive = false;
-    if (!this.dragSource) this.endCharacterDrag();
-  }
-
   /**
    * Dev-only switch (always forced `false` in production builds): when enabled, releasing a dragged
    * character plays a walk animation from their previous position to the drop target.
@@ -1284,9 +1205,6 @@ export class CampusEngine {
         return;
       case "zoom_by":
         this.zoomBy(command.steps);
-        return;
-      case "rotate_camera":
-        this.rotateCamera(command.steps);
         return;
       case "reset_camera":
         this.resetCamera();
@@ -1357,7 +1275,6 @@ export class CampusEngine {
       // Resolve live CSS palette at commit time so any mood change during async pack loading is preserved.
       const commitPalette = resolveCampusPalette();
       this.rebuildThemedLayers(prepared.pack, commitPalette, () => prepared.commit(commitPalette), true);
-      this.callbacks.onAssetsReady?.(prepared.pack.report);
     } catch (error) {
       if (isLoaderDestroyedError(error) || this.destroyed) return;
       console.warn(`[campus] failed to switch theme pack to ${theme}`, error);
@@ -2547,7 +2464,7 @@ export class CampusEngine {
     if (!pack) return null;
     const g = this.camera.screenToGround(sx, sy);
     const carpet = this.index.objects.find(
-      (o) => o.kind === "rug_pod" && o.projectId === projectId && boundsContainTile(rugBounds(o, pack.furniture), g.gx, g.gz),
+      (o) => o.kind === "rug_pod" && o.projectId === projectId && boundsContainTile(rugBounds(o), g.gx, g.gz),
     );
     return carpet?.id ?? null;
   }
@@ -2864,11 +2781,11 @@ export class CampusEngine {
   }
 
   /** Cells under every other Project Carpet: carpets may touch but never overlap, so each tile belongs to one project. */
-  private carpetOccupancy(furniture: FurnitureManifest, excludeObjectId: ObjectId | null): Map<string, ObjectId> {
+  private carpetOccupancy(_furniture: FurnitureManifest, excludeObjectId: ObjectId | null): Map<string, ObjectId> {
     const occupancy = new Map<string, ObjectId>();
     for (const object of this.index.objects) {
       if (object.kind !== "rug_pod" || object.id === excludeObjectId) continue;
-      for (const cell of cellsOfBounds(rugBounds(object, furniture))) occupancy.set(cellKey(cell.gx, cell.gz), object.id);
+      for (const cell of cellsOfBounds(rugBounds(object))) occupancy.set(cellKey(cell.gx, cell.gz), object.id);
     }
     return occupancy;
   }
@@ -2876,12 +2793,11 @@ export class CampusEngine {
   /** Cells of the carpets of projects other than this seat's (an agent's errand never ends there). */
   private foreignCarpetCells(seatId: SeatId): Set<string> {
     const cells = new Set<string>();
-    const furniture = this.pack?.furniture;
     const projectId = this.index.seatsById.get(seatId)?.projectId;
-    if (!furniture || !projectId) return cells;
+    if (!projectId) return cells;
     for (const object of this.index.objects) {
       if (object.kind !== "rug_pod" || object.projectId === null || object.projectId === projectId) continue;
-      for (const cell of cellsOfBounds(rugBounds(object, furniture))) cells.add(cellKey(cell.gx, cell.gz));
+      for (const cell of cellsOfBounds(rugBounds(object))) cells.add(cellKey(cell.gx, cell.gz));
     }
     return cells;
   }

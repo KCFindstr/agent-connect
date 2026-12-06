@@ -178,24 +178,17 @@ interface SeatSpec {
 
 const NO_SIT_OFFSET = Object.freeze({ dx: 0, dy: 0 });
 
-/** A direction's own seat when the pack authors per-direction art (authoritative), else the legacy seat. */
+/** Per-direction seat anchor for a rotatable station (`null` for non-seatable items). */
 function seatSpecFor(item: FurnitureItemSpec, rot: number): SeatSpec | null {
   const spec = rotationSpecFor(item, rot);
-  if (spec) {
-    const { seatAnchorGrid, sitFacing } = spec;
-    if (!seatAnchorGrid || !sitFacing) return null;
-    return {
-      anchor: seatAnchorGrid,
-      isBack: sitFacing.isBack,
-      facing: sitFacing.facing,
-      sitOffsetPx: spec.sitOffsetPx ?? NO_SIT_OFFSET,
-      chaired: spec.backLayer !== null,
-    };
-  }
-  const seat = item.layers.seat;
-  if (!seat) return null;
-  const anchor = seat.anchorByRotation[rotationKey(rot)];
-  return { anchor, isBack: anchor.isBack, facing: anchor.facing, sitOffsetPx: seat.sitOffsetPx, chaired: item.layers.back !== null };
+  if (!spec?.seatAnchorGrid || !spec.sitFacing) return null;
+  return {
+    anchor: spec.seatAnchorGrid,
+    isBack: spec.sitFacing.isBack,
+    facing: spec.sitFacing.facing,
+    sitOffsetPx: spec.sitOffsetPx ?? NO_SIT_OFFSET,
+    chaired: spec.backLayer !== null,
+  };
 }
 
 export function seatPlacementFor(
@@ -267,8 +260,8 @@ export function draftRugFootprint(furniture: FurnitureManifest): FootprintSpec {
   return rugTileSpec(furniture)?.footprint ?? DEFAULT_DRAFT_RUG_FOOTPRINT;
 }
 
-function rugSpan(metadata: Readonly<Record<string, unknown>>, key: "w" | "h", alias: "width" | "height"): number | null {
-  const raw = metadata[key] ?? metadata[alias];
+function rugSpan(metadata: Readonly<Record<string, unknown>>, key: "w" | "h"): number | null {
+  const raw = metadata[key];
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= RUG_MAX_SPAN ? raw : null;
 }
 
@@ -278,33 +271,28 @@ function rugSpan(metadata: Readonly<Record<string, unknown>>, key: "w" | "h", al
  */
 export function rugBounds(
   rug: Pick<TownObject, "gx" | "gz" | "rot" | "metadata">,
-  _furniture: FurnitureManifest,
   fallback: FootprintSpec = DEFAULT_STORED_RUG_FOOTPRINT,
 ): GridBounds {
-  return carpetBounds(rug, fallback);
+  const w = rugSpan(rug.metadata, "w") ?? fallback.w;
+  const h = rugSpan(rug.metadata, "h") ?? fallback.h;
+  const quarterTurn = normalizeRot(rug.rot) % 2 === 1;
+  return { minGx: rug.gx, minGz: rug.gz, maxGx: rug.gx + (quarterTurn ? h : w), maxGz: rug.gz + (quarterTurn ? w : h) };
 }
 
 /** The Project Carpet lying under tile `(gx, gz)` (the latest placed one where older layouts overlap), else null. */
 export function carpetAt(objects: readonly TownObject[], gx: number, gz: number): TownObject | null {
   let found: TownObject | null = null;
   for (const object of objects) {
-    if (object.kind === "rug_pod" && boundsContainTile(carpetBounds(object, DEFAULT_STORED_RUG_FOOTPRINT), gx + 0.5, gz + 0.5)) found = object;
+    if (object.kind === "rug_pod" && boundsContainTile(rugBounds(object), gx + 0.5, gz + 0.5)) found = object;
   }
   return found;
-}
-
-function carpetBounds(rug: Pick<TownObject, "gx" | "gz" | "rot" | "metadata">, fallback: FootprintSpec): GridBounds {
-  const w = rugSpan(rug.metadata, "w", "width") ?? fallback.w;
-  const h = rugSpan(rug.metadata, "h", "height") ?? fallback.h;
-  const quarterTurn = normalizeRot(rug.rot) % 2 === 1;
-  return { minGx: rug.gx, minGz: rug.gz, maxGx: rug.gx + (quarterTurn ? h : w), maxGz: rug.gz + (quarterTurn ? w : h) };
 }
 
 type PlacedShape = Pick<TownObject, "kind" | "assetId" | "gx" | "gz" | "rot" | "metadata">;
 
 /** Cells an object (or a Build Mode draft) covers: a carpet spans its rug, furniture its rotated footprint. */
 export function placementCells(furniture: FurnitureManifest, shape: PlacedShape): GridCoord[] {
-  if (shape.kind === "rug_pod") return cellsOfBounds(rugBounds(shape, furniture));
+  if (shape.kind === "rug_pod") return cellsOfBounds(rugBounds(shape));
   const item = resolveItemSpec(furniture, shape.kind, shape.assetId);
   return item ? itemCells(item, shape.gx, shape.gz, shape.rot) : [{ gx: shape.gx, gz: shape.gz }];
 }

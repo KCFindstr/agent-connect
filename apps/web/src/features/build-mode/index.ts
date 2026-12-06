@@ -21,8 +21,8 @@ export type { LayoutDiffPlan, RoomPresetId, RoomPresetMeta } from "./roomPresets
 export {
   LAYOUT_SCHEMA_VERSION,
   downloadLayoutJson,
-  exportLayoutSnapshot,
   parseLayoutImportText,
+  tryExportLayoutSnapshot,
   validateLayoutImport,
 } from "./layoutTransfer";
 export type {

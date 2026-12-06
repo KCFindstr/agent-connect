@@ -42,11 +42,10 @@ import { useI18n } from "../../i18n";
 import { isProjectAnchorKind } from "../../services";
 import { useGuildCoins, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTheme } from "../../ui";
-import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx, pushToast } from "../../ui";
+import { CountBubble, GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildToggle, GuildTooltip, cx, pushToast, useImageFallback } from "../../ui";
 import type { BuildCatalogCategory, BuildCatalogItem } from "./buildCatalog";
 import {
   BUILD_CATALOG_CATEGORIES,
-  catalogFallbackThumbnailUrl,
   catalogItemFor,
   catalogItemsForCategory,
   catalogThumbnailUrl,
@@ -68,30 +67,6 @@ import { useBuildHotkeys } from "./useBuildHotkeys";
 /** Gap between the dock's top edge and the floating Layouts popover. */
 const LAYOUTS_MENU_GAP_PX = 12;
 
-export interface BuildModeSessionFence {
-  /** Capture the current Build Mode session token before awaiting an async operation. */
-  current(): number;
-  /** True only while the captured token still belongs to the unbroken Build Mode session. */
-  isCurrent(token: number): boolean;
-  /** Call when `buildModeEnabled` transitions to `false` or the dock unmounts. */
-  invalidate(): void;
-}
-
-/**
- * Pure monotonic Build Mode session fence: allocated once per mount and invalidated strictly on
- * Build Mode exit or unmount (never on ordinary React rerenders such as `setBusyLayout(true)`).
- */
-export function createBuildModeSessionFence(initialToken = 1): BuildModeSessionFence {
-  let active = initialToken;
-  return {
-    current: () => active,
-    isCurrent: (token: number) => token === active,
-    invalidate: () => {
-      active += 1;
-    },
-  };
-}
-
 /** Per-preset glyph + jewel tone so each Room Preset reads at a glance in every theme. */
 const PRESET_ICON: Readonly<Record<RoomPresetId, { icon: LucideIcon; toneClass: string }>> = {
   cozy_studio: { icon: Sofa, toneClass: "pcr-tone-gold" },
@@ -100,20 +75,10 @@ const PRESET_ICON: Readonly<Record<RoomPresetId, { icon: LucideIcon; toneClass: 
 };
 
 function CatalogThumbnail({ item, theme }: { item: BuildCatalogItem; theme: GuildTheme }): ReactElement {
-  const primaryUrl = catalogThumbnailUrl(item, theme);
-  const fallbackUrl = catalogFallbackThumbnailUrl(item);
-  const [stage, setStage] = useState<"theme" | "default" | "placeholder">("theme");
-  const activeSrc = stage === "theme" ? primaryUrl : stage === "default" ? fallbackUrl : null;
+  const src = catalogThumbnailUrl(item, theme);
+  const { failed, onError } = useImageFallback(src);
 
-  const onThumbnailError = (): void => {
-    if (stage === "theme" && fallbackUrl !== primaryUrl) {
-      setStage("default");
-    } else {
-      setStage("placeholder");
-    }
-  };
-
-  if (!activeSrc) {
+  if (failed) {
     return (
       <span
         aria-hidden="true"
@@ -126,11 +91,11 @@ function CatalogThumbnail({ item, theme }: { item: BuildCatalogItem; theme: Guil
 
   return (
     <img
-      src={activeSrc}
+      src={src}
       alt=""
       draggable={false}
       decoding="async"
-      onError={onThumbnailError}
+      onError={onError}
       className="size-14 object-contain"
     />
   );
@@ -190,7 +155,6 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   const { t } = useI18n();
   const coins = useGuildCoins();
   const guildTheme = useUiStore((state) => state.guildTheme);
-  const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
   const draft = useUiStore((state) => state.buildDraft);
   const creative = useUiStore((state) => state.creativeModeUnlocked);
   const snapshot = useGuildStore((state) => state.snapshot);
@@ -217,21 +181,11 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   const importInputRef = useRef<HTMLInputElement>(null);
   const campusReadyRef = useRef(campusReady);
   campusReadyRef.current = campusReady;
-  const sessionFenceRef = useRef<BuildModeSessionFence | null>(null);
-  if (sessionFenceRef.current === null) {
-    sessionFenceRef.current = createBuildModeSessionFence();
-  }
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!buildModeEnabled) {
-      sessionFenceRef.current?.invalidate();
-    }
-  }, [buildModeEnabled]);
-
-  useEffect(() => {
-    const fence = sessionFenceRef.current;
     return () => {
-      fence?.invalidate();
+      mountedRef.current = false;
     };
   }, []);
 
@@ -446,16 +400,12 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
         const nextPlan = planRoomPreset(presetId, liveSnapshot, title, undefined, manualFloorPoints, furnitureManifest);
         planned.value = nextPlan;
-        if (nextPlan.blockedBySeatCollision || nextPlan.exceedsBatchLimit) return null;
+        if (nextPlan.exceedsBatchLimit) return null;
         if (nextPlan.edits.length === 0) return { label: nextPlan.label, chunks: [] };
         return { label: nextPlan.label, chunks: [nextPlan.edits] };
       });
       const plan = planned.value;
       if (!plan) return;
-      if (plan.blockedBySeatCollision) {
-        pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t("build.invalidPlacement") });
-        return;
-      }
       if (plan.exceedsBatchLimit) {
         pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t("build.layout.importTooLarge") });
         return;
@@ -518,21 +468,13 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t("build.layout.importTooLarge") });
       return;
     }
-    const fence = sessionFenceRef.current;
-    const originSession = fence?.current() ?? 0;
     setBusyLayout(true);
     try {
       const text = await file.text();
-      // Abort if Build Mode exited (even if re-entered mid-read!), renderer lost readiness, or capability revoked.
-      const sameSession = fence !== null && fence.isCurrent(originSession);
+      if (!mountedRef.current) return;
       const liveReady = campusReadyRef.current && isDesktopCampusReady();
-      const liveInBuildMode = ui().buildModeEnabled;
-      const liveEditable = guild().capabilities.buildEdit;
-      const latestSnapshot = guild().snapshot;
-      if (!sameSession || !liveReady || !liveInBuildMode || !liveEditable || !latestSnapshot) {
-        if (sameSession) {
-          pushToast({ tone: "warning", title: t("build.layout.importFailed"), message: t("build.unavailable") });
-        }
+      if (!liveReady || !ui().buildModeEnabled || !guild().capabilities.buildEdit || !guild().snapshot) {
+        pushToast({ tone: "warning", title: t("build.layout.importFailed"), message: t("build.unavailable") });
         return;
       }
       const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
@@ -554,7 +496,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         skippedDecorCount = validated.plan.skippedDecorCount;
         return { label: validated.plan.label, chunks: validated.plan.chunks };
       });
-      if (fence === null || !fence.isCurrent(originSession) || result.stopped === "scope_changed") return;
+      if (!mountedRef.current || result.stopped === "scope_changed") return;
       if (validationErrorKey !== null) {
         pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t(validationErrorKey) });
         return;
@@ -581,11 +523,11 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         });
       }
     } catch {
-      if (fence !== null && fence.isCurrent(originSession)) {
+      if (mountedRef.current) {
         pushToast({ tone: "danger", title: t("build.layout.importFailed"), message: t("build.layout.importInvalid") });
       }
     } finally {
-      setBusyLayout(false);
+      if (mountedRef.current) setBusyLayout(false);
     }
   };
 

@@ -25,7 +25,7 @@ import type {
   TownObject,
 } from "@acr/shared-types";
 
-import { cellKey, footprintCells } from "./IsoMath";
+import { cellKey } from "./IsoMath";
 import { placementCells } from "./furnitureGeometry";
 import type { FurnitureManifest, GridPoint } from "./types";
 
@@ -56,9 +56,6 @@ export const IDLE_LOUNGE_ASSET_IDS: ReadonlySet<string> = new Set([
   "prop_cafe",
   "prop_plant",
 ]);
-
-/** Known 1x2 decor footprints used when a fallback manifest omits Wave 2 entries. */
-const WIDE_DECOR_IDS: ReadonlySet<string> = new Set(["prop_sofa", "prop_coffee_bar", "prop_divider"]);
 
 export interface IdleDecorSpot {
   objectId: ObjectId;
@@ -460,16 +457,6 @@ export function idlePathToWaypoints(path: readonly GridCoord[], finalPoint: Grid
   return out;
 }
 
-function decorCellsOf(obj: TownObject, furniture: FurnitureManifest): GridCoord[] {
-  if (furniture.items[obj.assetId]) {
-    return placementCells(furniture, obj);
-  }
-  if (obj.kind === "decor" && WIDE_DECOR_IDS.has(obj.assetId)) {
-    return footprintCells({ gx: obj.gx, gz: obj.gz }, 1, 2, obj.rot);
-  }
-  return placementCells(furniture, obj);
-}
-
 /**
  * Collect every walkable, unobstructed floor tile directly adjacent to an interesting lounge/decor
  * piece. Guarantees no returned tile ever lies inside any furniture footprint or Guild Table cell.
@@ -501,7 +488,7 @@ function collectSpots(
 ): IdleDecorSpot[] {
   const spots: IdleDecorSpot[] = [];
   for (const obj of objects) {
-    const cells = decorCellsOf(obj, furniture);
+    const cells = placementCells(furniture, obj);
     if (cells.length === 0) continue;
     const cx = cells.reduce((sum, c) => sum + c.gx + 0.5, 0) / cells.length;
     const cz = cells.reduce((sum, c) => sum + c.gz + 0.5, 0) / cells.length;
@@ -729,11 +716,11 @@ export class IdleLifePlanner {
     dt: number,
     seats: readonly IdleSeatInput[],
     world: IdleWorldContext,
-    motionOrOptions: boolean | IdleUpdateOptions,
+    options: IdleUpdateOptions,
   ): Map<SeatId, IdleSeatDirective> {
-    const reduceMotion = typeof motionOrOptions === "boolean" ? motionOrOptions : motionOrOptions.reduceMotion;
-    const pausedForBuild = typeof motionOrOptions === "boolean" ? false : (motionOrOptions.pausedForBuild ?? false);
-    const wanderingDisabled = typeof motionOrOptions !== "boolean" && motionOrOptions.wanderingEnabled === false;
+    const reduceMotion = options.reduceMotion;
+    const pausedForBuild = options.pausedForBuild ?? false;
+    const wanderingDisabled = options.wanderingEnabled === false;
     const globalSuspended = reduceMotion || pausedForBuild || wanderingDisabled;
 
     const directives = new Map<SeatId, IdleSeatDirective>();

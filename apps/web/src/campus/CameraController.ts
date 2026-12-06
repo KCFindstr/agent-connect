@@ -294,14 +294,6 @@ export class CameraController {
     this.velocity = { x: -d.x, z: -d.z };
   }
 
-  /**
-   * The 2.5D view is fixed (the anime art is authored for it): rotation requests are accepted and
-   * ignored so existing callers and commands stay valid.
-   */
-  rotateBy(_steps: number): void {
-    // Intentionally a no-op.
-  }
-
   // ── zoom ──────────────────────────────────────────────────────────────────
 
   /** Step through the quantized zoom levels, keeping the floor point under the cursor fixed. */

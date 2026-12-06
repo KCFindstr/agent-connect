@@ -60,10 +60,6 @@ export function catalogThumbnailUrl(item: BuildCatalogItem, theme: GuildTheme): 
   return packAssetUrl(item.packPath, theme);
 }
 
-export function catalogFallbackThumbnailUrl(item: BuildCatalogItem): string {
-  return packAssetUrl(item.packPath, "fantasy");
-}
-
 const furniture = (file: string): string => `furniture/${file}.webp`;
 const tile = (file: string): string => `tiles/${file}.webp`;
 

@@ -107,18 +107,6 @@ const SLAB_TOP_LINE_PX = 2.5;
 const SLAB_GROOVE_PX = 1.5;
 const SLAB_BOTTOM_LINE_PX = 2;
 
-const FALLBACK_ACCENT_TILE_SPEC: TileSpec = Object.freeze({
-  id: "tile_accent",
-  name: "tile_accent",
-  kind: "floor",
-  side: null,
-  file: "tiles/tile_accent.webp",
-  size: [416, 222] as const,
-  footprint: { w: 1, h: 1 },
-  anchor: { px: 0.5, py: 0.48 },
-  verticalStrips: [],
-});
-
 interface PodVisual {
   projectId: ProjectId;
   bounds: GridBounds;
@@ -471,18 +459,9 @@ export class TileMapLayer {
 
   private floorSpecFor(tileKind: string): TileSpec | null {
     const tiles = this.deps.furniture.tiles;
-    if (tileKind === "tile_accent") {
-      const accent = tiles.tile_accent;
-      return accent?.kind === "floor" ? accent : FALLBACK_ACCENT_TILE_SPEC;
-    }
     const direct = tiles[tileKind];
     if (direct?.kind === "floor") return direct;
-    if (/accent/i.test(tileKind)) {
-      const accent = tiles.tile_accent;
-      return accent?.kind === "floor" ? accent : FALLBACK_ACCENT_TILE_SPEC;
-    }
-    const wanted = /stone|terrace|courtyard|court/i.test(tileKind) ? "tile_stone" : "tile_wood";
-    return tiles[wanted] ?? tiles.tile_wood ?? Object.values(tiles).find((t) => t.kind === "floor") ?? null;
+    return tiles.tile_wood ?? Object.values(tiles).find((t) => t.kind === "floor") ?? null;
   }
 
   private buildFloorChunk(key: string, tiles: readonly TownTile[]): void {

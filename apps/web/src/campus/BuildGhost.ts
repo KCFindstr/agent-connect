@@ -15,7 +15,7 @@ import type { CampusPalette } from "./palette";
 import { rugSliceGeometry } from "./rugSlices";
 import { furnitureSpritePlanes, srcUv } from "./spritePlanes";
 import { FLOOR_TILE_UV_SHRINK } from "./TileMapLayer";
-import type { BuildPlacementPreview, FurnitureItemSpec, FurnitureManifest, GridBounds, GridPoint, TileSpec } from "./types";
+import type { BuildPlacementPreview, FurnitureItemSpec, FurnitureManifest, GridBounds, GridPoint } from "./types";
 import {
   artMaterial,
   DashedTube,
@@ -51,18 +51,6 @@ const CARPET_GHOST_OPACITY = 0.58;
 const TILE_GHOST_OPACITY = 0.78;
 const INVALID_TINT = 0xffb3c8;
 const CELL_Y = ROOM_HEIGHTS.decal * 3;
-
-const FALLBACK_ACCENT_TILE_SPEC: TileSpec = Object.freeze({
-  id: "tile_accent",
-  name: "tile_accent",
-  kind: "floor",
-  side: null,
-  file: "tiles/tile_accent.webp",
-  size: [416, 222] as const,
-  footprint: { w: 1, h: 1 },
-  anchor: { px: 0.5, py: 0.48 },
-  verticalStrips: [],
-});
 
 export class BuildGhost {
   /** Translucent art sprites (world pass overlay). */
@@ -194,11 +182,7 @@ export class BuildGhost {
     const direct = tiles[preview.assetId];
     const spec =
       (direct?.kind === "floor" ? direct : null) ??
-      (preview.assetId === "tile_accent"
-        ? FALLBACK_ACCENT_TILE_SPEC
-        : preview.assetId === "tile_stone"
-          ? tiles.tile_stone
-          : tiles.tile_wood) ??
+      tiles.tile_wood ??
       Object.values(tiles).find((candidate) => candidate.kind === "floor") ??
       null;
     const x0 = preview.gx;

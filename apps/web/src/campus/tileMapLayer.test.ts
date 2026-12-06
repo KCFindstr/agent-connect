@@ -1,16 +1,15 @@
 import type { AxialRotation, TownObject, TownTile } from "@acr/shared-types";
 import { LineSegments, Texture } from "three";
 
-import shippedFurniture from "../../../../assets/pack-default/furniture.json";
 import { AssetPackLoader } from "./AssetPackLoader";
-import { createFallbackFurnitureManifest } from "./fallbackManifests";
-import { DEFAULT_ISO, cellKey } from "./IsoMath";
-import { parseFurnitureManifest } from "./manifestParsers";
-import { resolveCampusPalette } from "./palette";
-import { rugAxisSegments } from "./rugSlices";
+import { BUNDLED_FURNITURE_BY_THEME, BUNDLED_RIGS, getFurnitureManifest } from "./assetPacks";
 import { carpetAt } from "./furnitureGeometry";
+import { DEFAULT_ISO, cellKey } from "./IsoMath";
+import { resolveCampusPalette } from "./palette";
 import { fitProjectTagBetweenHud } from "./projectTagPlacement";
+import { rugAxisSegments } from "./rugSlices";
 import { TileMapLayer } from "./TileMapLayer";
+import type { FurnitureLayerSpec, RigArmVariantKey, RotationKey } from "./types";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -22,13 +21,123 @@ class TestAssetLoader extends AssetPackLoader {
   override utilityTexture(): Texture { return this.stub; }
 }
 
-export function runTileMapLayerTests(): { passed: number } {
-  const furniture = createFallbackFurnitureManifest();
-  const shipped = parseFurnitureManifest(shippedFurniture);
-  for (const [id, item] of Object.entries(shipped.items)) {
-    assert(JSON.stringify(furniture.items[id]) === JSON.stringify(item), "Fallback geometry differs for " + id);
+const ROTATION_KEYS: readonly RotationKey[] = ["0", "1", "2", "3"];
+const RAISE_DEG_BOUNDS: Readonly<Partial<Record<RigArmVariantKey, readonly [number, number]>>> = {
+  raisedArmNear: [-75, 30],
+  raisedArmFar: [-30, 75],
+  raisedBackArmNear: [-30, 75],
+  raisedBackArmFar: [-75, 30],
+  mouthArm: [-75, 20],
+  sipArm: [-75, 20],
+  holdArm: [-30, 30],
+};
+
+function validateStaticAssetPacks(): void {
+  // Validate bundled rigs.json: all 3 characters, finite dims/scales, acyclic sockets, unit deform axes, and cup/arm variants.
+  assert(BUNDLED_RIGS.packId === "pack-default", "rigs.json packId is pack-default");
+  assert(BUNDLED_RIGS.kinematics.walkCurves.pyCurve.length >= 2, "pyCurve has >= 2 keyframes");
+  assert(BUNDLED_RIGS.kinematics.walkCurves.squashCurve.length >= 2, "squashCurve has >= 2 keyframes");
+  assert(BUNDLED_RIGS.kinematics.walkCurves.legCurveDeg.length >= 2, "legCurveDeg has >= 2 keyframes");
+  for (const id of ["gemini", "claude", "gpt"] as const) {
+    const c = BUNDLED_RIGS.characters[id];
+    assert(c !== undefined, `rigs.json ships ${id}`);
+    assert(c.drag.width > 0 && c.drag.height > 0 && Number.isFinite(c.drag.scale), `${id}.drag has valid dims`);
+    for (const viewName of ["front", "back"] as const) {
+      const view = c[viewName];
+      assert(view.zOrder.length > 0, `${id}.${viewName} has non-empty zOrder`);
+      for (const zKey of view.zOrder) {
+        assert(zKey in view.parts, `${id}.${viewName}.zOrder key "${zKey}" exists in parts`);
+      }
+      for (const [partKey, part] of Object.entries(view.parts)) {
+        assert(part.width >= 1 && part.width <= 8192 && part.height >= 1 && part.height <= 8192, `${id}.${viewName}.${partKey} dims valid`);
+        assert(Number.isFinite(part.scale) && part.scale > 0, `${id}.${viewName}.${partKey} scale valid`);
+        if (part.restDeg !== null) assert(part.restDeg >= -90 && part.restDeg <= 90, `${id}.${viewName}.${partKey}.restDeg in [-90, 90]`);
+        if (part.restBendDeg !== null) assert(part.restBendDeg >= -60 && part.restBendDeg <= 60, `${id}.${viewName}.${partKey}.restBendDeg in [-60, 60]`);
+        if (part.workDeg !== null) assert(part.workDeg >= -10 && part.workDeg <= 60, `${id}.${viewName}.${partKey}.workDeg in [-10, 60]`);
+        if (part.parentPart !== null) {
+          assert(part.parentPart in view.parts && part.socket !== null, `${id}.${viewName}.${partKey} socketed to existing part`);
+          const seen = new Set<string>([partKey]);
+          let cursor: string | null = part.parentPart;
+          while (cursor !== null) {
+            assert(!seen.has(cursor), `${id}.${viewName}.${partKey} has parent cycle through ${cursor}`);
+            seen.add(cursor);
+            cursor = view.parts[cursor]?.parentPart ?? null;
+          }
+        }
+        if (part.deform) {
+          const d = part.deform;
+          assert(Math.abs(Math.hypot(d.axis.x, d.axis.y) - 1) < 1e-6, `${id}.${viewName}.${partKey} deform axis normalized`);
+          assert(d.segments.x >= 1 && d.segments.x <= 32 && d.segments.y >= 1 && d.segments.y <= 32, `${id}.${viewName}.${partKey} deform segments in 1..32`);
+          assert(d.stiffness >= 0 && d.stiffness <= 1 && d.weightPower >= 0.1 && d.weightPower <= 8, `${id}.${viewName}.${partKey} deform params valid`);
+          if (d.band) assert(d.band.from >= 0 && d.band.to <= 1 && d.band.from < d.band.to, `${id}.${viewName}.${partKey} deform band valid`);
+        }
+      }
+    }
+    assert(c.armVariants.holdArm !== undefined && c.armVariants.sipArm !== undefined, `${id} ships holdArm + sipArm`);
+    for (const [vk, variant] of Object.entries(c.armVariants)) {
+      if (!variant) continue;
+      assert(variant.width >= 1 && variant.height >= 1, `${id}.armVariants.${vk} dims valid`);
+      if (variant.scale !== null) assert(variant.scale >= 0.05 && variant.scale <= 10, `${id}.armVariants.${vk}.scale in [0.05, 10]`);
+      if (variant.raiseDeg !== null) {
+        const [min, max] = RAISE_DEG_BOUNDS[vk as RigArmVariantKey] ?? [-75, -10];
+        assert(variant.raiseDeg >= min && variant.raiseDeg <= max, `${id}.armVariants.${vk}.raiseDeg in [${min}, ${max}]`);
+      }
+      if (variant.frontFrom !== null) assert(variant.frontFrom >= 0 && variant.frontFrom <= 1, `${id}.armVariants.${vk}.frontFrom in [0, 1]`);
+    }
   }
-  assert(JSON.stringify(furniture) === JSON.stringify(shipped), "The full default furniture manifest matches the shipped pack");
+
+  // Validate all 3 bundled theme furniture.json packs.
+  const checkLayer = (layer: FurnitureLayerSpec, label: string): void => {
+    assert(layer.width >= 1 && layer.width <= 8192 && layer.height >= 1 && layer.height <= 8192, `${label} dims valid`);
+    assert(layer.verticalStrips.length > 0, `${label} has verticalStrips`);
+    for (const s of layer.verticalStrips) {
+      assert(
+        Number.isInteger(s.x) && Number.isInteger(s.y) && Number.isInteger(s.width) && Number.isInteger(s.height) &&
+          s.x >= 0 && s.y >= 0 && s.width >= 1 && s.height >= 1 && s.x + s.width <= layer.width && s.y + s.height <= layer.height,
+        `${label} strip ${s.stripIndex} fits inside ${layer.width}x${layer.height}`,
+      );
+      assert(Number.isInteger(s.tileAnchor.dx) && Number.isInteger(s.tileAnchor.dz), `${label} strip anchor is integer`);
+    }
+  };
+  for (const [theme, furniture] of Object.entries(BUNDLED_FURNITURE_BY_THEME)) {
+    assert(furniture.projection.tileWidthPx > 0 && furniture.projection.tileHeightPx > 0, `${theme} projection valid`);
+    for (const requiredTile of ["tile_wood", "tile_stone", "tile_accent", "rug_pod", "wall_window", "wall_wood"] as const) {
+      assert(furniture.tiles[requiredTile] !== undefined, `${theme} ships ${requiredTile}`);
+    }
+    assert(furniture.tiles.tile_stone?.size[0] === 416 && furniture.tiles.tile_stone?.size[1] === 222, `${theme} tile_stone is 416x222`);
+    for (const [itemId, item] of Object.entries(furniture.items)) {
+      const base = item.footprint;
+      assert(Number.isInteger(base.w) && base.w >= 1 && base.w <= 32 && Number.isInteger(base.h) && base.h >= 1 && base.h <= 32, `${theme}.${itemId} footprint valid`);
+      for (const rk of ROTATION_KEYS) {
+        const expected = rk === "0" || rk === "2" ? base : { w: base.h, h: base.w };
+        const fp = item.footprintsByRotation[rk];
+        assert(fp.w === expected.w && fp.h === expected.h, `${theme}.${itemId}.footprintsByRotation.${rk} matches ${expected.w}x${expected.h}`);
+        if (item.rotations) {
+          const rot = item.rotations[rk];
+          assert(rot.footprint.w === expected.w && rot.footprint.h === expected.h, `${theme}.${itemId}.rotations.${rk}.footprint matches`);
+          checkLayer(rot.frontLayer, `${theme}.${itemId}.rotations.${rk}.frontLayer`);
+          if (rot.backLayer) checkLayer(rot.backLayer, `${theme}.${itemId}.rotations.${rk}.backLayer`);
+        }
+      }
+      if (!item.rotations) {
+        assert(item.layers.front !== null, `${theme}.${itemId} non-rotatable prop has layers.front`);
+        checkLayer(item.layers.front, `${theme}.${itemId}.layers.front`);
+      }
+    }
+    for (const stationId of ["coding_desk", "browser_bay", "drawing_corner", "research_nook", "whiteboard"] as const) {
+      const station = furniture.items[stationId];
+      assert(station?.rotations !== null && station?.rotations !== undefined, `${theme}.${stationId} defines per-direction rotations`);
+      for (const rk of ROTATION_KEYS) {
+        const rot = station.rotations[rk];
+        assert(rot.seatAnchorGrid !== null && rot.sitFacing !== null, `${theme}.${stationId}.rotations.${rk} defines seatAnchorGrid + sitFacing`);
+      }
+    }
+  }
+}
+
+export function runTileMapLayerTests(): { passed: number } {
+  validateStaticAssetPacks();
+  const furniture = getFurnitureManifest("fantasy");
 
   const palette = resolveCampusPalette();
   const loader = new TestAssetLoader(palette);
@@ -139,14 +248,12 @@ export function runTileMapLayerTests(): { passed: number } {
     carpet("wide", 2, 2, 0, { w: 5, h: 3 }),
     carpet("turned", 10, 2, 1, { w: 5, h: 3 }),
     carpet("default", 0, 10, 0, {}),
-    carpet("aliased", 20, 20, 0, { width: 2, height: 1 }),
     { id: "desk", kind: "coding_desk", assetId: "coding_desk", gx: 3, gz: 3, rot: 0, projectId: "desk", metadata: {} },
   ];
   const under = (gx: number, gz: number): string | null => carpetAt(rugs, gx, gz)?.id ?? null;
   assert(under(2, 2) === "wide" && under(6, 4) === "wide" && under(7, 2) === null && under(2, 5) === null, "A 5 by 3 carpet covers exactly its cells");
   assert(under(12, 6) === "turned" && under(13, 2) === null && under(12, 7) === null, "A quarter turn swaps the carpet's sides");
   assert(under(3, 13) === "default" && under(4, 10) === null, "A carpet without a size is 4 by 4");
-  assert(under(21, 20) === "aliased" && under(20, 21) === null, "width and height are read like w and h");
   assert(under(3, 3) === "wide", "Other furniture never counts as a carpet");
   assert(carpetAt([...rugs, carpet("top", 4, 3, 0, { w: 1, h: 1 })], 4, 3)?.id === "top", "The carpet laid last wins where two meet");
   return { passed: 6 };

@@ -384,7 +384,7 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
     const smallTiles = [];
     for (let gz = 0; gz < 10; gz += 1) {
       for (let gx = 0; gx < 12; gx += 1) {
-        smallTiles.push({ gx, gz, tileKind: gz >= 8 ? "stone" : "wood", variant: null });
+        smallTiles.push({ gx, gz, tileKind: gz >= 8 ? "tile_stone" : "tile_wood", variant: null });
       }
     }
     const south = planRoomExpansion(smallTiles, "south", 4);
@@ -399,7 +399,7 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
     const bigTiles = [];
     for (let gz = 0; gz < 40; gz += 1) {
       for (let gx = 0; gx < 40; gx += 1) {
-        bigTiles.push({ gx, gz, tileKind: "wood", variant: null });
+        bigTiles.push({ gx, gz, tileKind: "tile_wood", variant: null });
       }
     }
     const allBig = planRoomExpansion(bigTiles, "all", 8);

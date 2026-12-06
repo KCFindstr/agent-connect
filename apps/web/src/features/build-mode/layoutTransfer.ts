@@ -2,9 +2,8 @@
  * Safe Layout JSON Export & Import: strictly floor tiles + `decor` objects only (schemaVersion 1).
  * Never exports or touches projects, repo paths, seats, stations, whiteboards, quest bells,
  * Project Carpets, or free-text decor metadata. Validation fails closed on malformed, oversized,
- * unknown-key, prototype-key, non-decor, overlapping, or out-of-bounds
- * payloads, and gracefully skips imported decor colliding with protected stations, carpets,
- * Guild Tables, or seats.
+ * unknown-key, non-decor, overlapping, or out-of-bounds payloads, and skips imported decor
+ * colliding with protected stations, carpets, Guild Tables, or seats.
  */
 import type { AxialRotation, CampusSnapshot } from "@acr/shared-types";
 
@@ -12,10 +11,11 @@ import { cellKey } from "../../campus/IsoMath";
 import type { FurnitureManifest, GridPoint } from "../../campus/types";
 import type { TranslationKey } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
+import { downloadText } from "../shared/download";
 import type { AllowedDecorAssetId, AllowedFloorTileKind } from "./buildCatalog";
-import { DECOR_ASSET_IDS, FLOOR_TILE_KINDS } from "./buildCatalog";
+import { DECOR_ASSET_IDS, FLOOR_TILE_KINDS, isAllowedFloorTileKind } from "./buildCatalog";
 import type { LayoutDiffPlan, PlannedDecorPlacement } from "./roomPresets";
-import { MAX_LAYOUT_BATCH_EDITS, buildSafeLayoutDiff, collectProtectedStationCells, decorFootprintCells, normalizeFloorKindForExport } from "./roomPresets";
+import { MAX_LAYOUT_BATCH_EDITS, buildSafeLayoutDiff, collectProtectedStationCells, decorFootprintCells } from "./roomPresets";
 
 export const LAYOUT_SCHEMA_VERSION = 1 as const;
 /** Aligned with Rust `MAX_LAYOUT_IMPORT_BYTES` (1 MiB). */
@@ -46,15 +46,8 @@ export interface GuildhouseLayoutFile {
 }
 
 export type LayoutExportResult =
-  | {
-      ok: true;
-      layout: GuildhouseLayoutFile;
-    }
-  | {
-      ok: false;
-      errorKey: TranslationKey;
-      detail: string;
-    };
+  | { ok: true; layout: GuildhouseLayoutFile }
+  | { ok: false; errorKey: TranslationKey; detail: string };
 
 export type LayoutImportValidationResult =
   | {
@@ -74,34 +67,17 @@ const DECOR_ASSET_SET: ReadonlySet<string> = new Set(DECOR_ASSET_IDS);
 const ROOT_ALLOWED_KEYS: ReadonlySet<string> = new Set(["schemaVersion", "exportedAt", "tiles", "decor"]);
 const TILE_ALLOWED_KEYS: ReadonlySet<string> = new Set(["gx", "gz", "tileKind"]);
 const DECOR_ALLOWED_KEYS: ReadonlySet<string> = new Set(["assetId", "gx", "gz", "rot"]);
-const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 const UTF8_ENCODER = new TextEncoder();
 
-function hasOwn(record: object, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(record, key);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isStrictPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function validateOwnKeys(
-  record: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
-  context: string,
-): { ok: true } | { ok: false; detail: string } {
-  const keys = Object.getOwnPropertyNames(record);
-  for (const key of keys) {
-    if (FORBIDDEN_OWN_KEYS.has(key)) {
-      return { ok: false, detail: `${context} contains forbidden key "${key}"` };
-    }
-    if (!allowed.has(key)) {
-      return { ok: false, detail: `${context} contains unknown key "${key}"` };
-    }
+function unknownKey(record: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) return key;
   }
-  return { ok: true };
+  return null;
 }
 
 export function isLayoutCoordinate(value: unknown): value is number {
@@ -123,8 +99,7 @@ export function utf8ByteLength(text: string): number {
 
 /**
  * Serialize ONLY the room's floor tiles and allowlisted `decor` objects into a portable layout file.
- * Strips ALL free-text metadata/labels, repo paths, projects, seats, stations, carpets, and secrets.
- * Fails closed instead of silently truncating when tile or decor counts exceed export limits.
+ * Strips all free-text metadata/labels, repo paths, projects, seats, stations, carpets, and secrets.
  */
 export function tryExportLayoutSnapshot(
   snapshot: CampusSnapshot,
@@ -137,14 +112,13 @@ export function tryExportLayoutSnapshot(
       detail: `Room has ${snapshot.tiles.length} floor tiles (export limit ${MAX_LAYOUT_TILES})`,
     };
   }
-
   if (snapshot.tiles.some(({ gx, gz }) => !isLayoutCoordinate(gx) || !isLayoutCoordinate(gz))) {
     return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: "Room has tiles outside [-512, 512]" };
   }
+
   const decor: ExportedLayoutDecor[] = [];
   for (const obj of snapshot.objects) {
-    if (obj.kind !== "decor") continue;
-    if (!isAllowedDecorAssetId(obj.assetId)) continue;
+    if (obj.kind !== "decor" || !isAllowedDecorAssetId(obj.assetId)) continue;
     if (!isLayoutCoordinate(obj.gx) || !isLayoutCoordinate(obj.gz)) {
       return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: "Room has decor outside [-512, 512]" };
     }
@@ -155,19 +129,14 @@ export function tryExportLayoutSnapshot(
         detail: `Room has more than ${MAX_IMPORT_DECOR} decor pieces (export limit ${MAX_IMPORT_DECOR})`,
       };
     }
-    decor.push({
-      assetId: obj.assetId,
-      gx: obj.gx,
-      gz: obj.gz,
-      rot: obj.rot,
-    });
+    decor.push({ assetId: obj.assetId, gx: obj.gx, gz: obj.gz, rot: obj.rot });
   }
 
   const tiles: ExportedLayoutTile[] = snapshot.tiles
     .map((tile) => ({
       gx: tile.gx,
       gz: tile.gz,
-      tileKind: normalizeFloorKindForExport(tile.tileKind),
+      tileKind: isAllowedFloorTileKind(tile.tileKind) ? tile.tileKind : "tile_wood",
     }))
     .sort((a, b) => a.gz - b.gz || a.gx - b.gx);
 
@@ -175,28 +144,8 @@ export function tryExportLayoutSnapshot(
 
   return {
     ok: true,
-    layout: {
-      schemaVersion: LAYOUT_SCHEMA_VERSION,
-      exportedAt,
-      tiles,
-      decor,
-    },
+    layout: { schemaVersion: LAYOUT_SCHEMA_VERSION, exportedAt, tiles, decor },
   };
-}
-
-/**
- * Serialize ONLY the room's floor tiles and allowlisted `decor` objects into a portable layout file.
- * Throws if the snapshot exceeds export limits rather than silently dropping tiles or decor.
- */
-export function exportLayoutSnapshot(
-  snapshot: CampusSnapshot,
-  exportedAt: string = new Date().toISOString(),
-): GuildhouseLayoutFile {
-  const result = tryExportLayoutSnapshot(snapshot, exportedAt);
-  if (!result.ok) {
-    throw new Error(result.detail);
-  }
-  return result.layout;
 }
 
 /** Validate a portable layout and plan ordered atomic batches for the destination. */
@@ -208,69 +157,47 @@ export function validateLayoutImport(
   extraSeatPoints?: readonly GridPoint[],
   furniture?: FurnitureManifest | null,
 ): LayoutImportValidationResult {
-  if (!isStrictPlainRecord(raw)) {
+  if (!isRecord(raw)) {
     return { ok: false, errorKey: "build.layout.importInvalid", detail: "Root value must be a JSON object" };
   }
-  const rootKeys = validateOwnKeys(raw, ROOT_ALLOWED_KEYS, "Root");
-  if (!rootKeys.ok) {
-    return { ok: false, errorKey: "build.layout.importInvalid", detail: rootKeys.detail };
+  const badRootKey = unknownKey(raw, ROOT_ALLOWED_KEYS);
+  if (badRootKey !== null) {
+    return { ok: false, errorKey: "build.layout.importInvalid", detail: `Root contains unknown key "${badRootKey}"` };
   }
-  const schemaVersion = hasOwn(raw, "schemaVersion") ? raw.schemaVersion : undefined;
-  if (schemaVersion !== LAYOUT_SCHEMA_VERSION) {
-    const versionSummary =
-      typeof schemaVersion === "number" || typeof schemaVersion === "string" || typeof schemaVersion === "boolean" || schemaVersion === null
-        ? String(schemaVersion)
-        : typeof schemaVersion;
+  if (raw.schemaVersion !== LAYOUT_SCHEMA_VERSION) {
     return {
       ok: false,
       errorKey: "build.layout.importUnsupportedVersion",
-      detail: `Unsupported schemaVersion: ${versionSummary}`,
+      detail: `Unsupported schemaVersion: ${typeof raw.schemaVersion === "object" && raw.schemaVersion !== null ? "object" : String(raw.schemaVersion)}`,
     };
   }
-  if (hasOwn(raw, "exportedAt")) {
-    if (typeof raw.exportedAt !== "string" || raw.exportedAt.length > MAX_EXPORTED_AT_LEN) {
-      return { ok: false, errorKey: "build.layout.importInvalid", detail: "exportedAt must be a short string" };
-    }
+  if (raw.exportedAt !== undefined && (typeof raw.exportedAt !== "string" || raw.exportedAt.length > MAX_EXPORTED_AT_LEN)) {
+    return { ok: false, errorKey: "build.layout.importInvalid", detail: "exportedAt must be a short string" };
   }
-  const rawTiles = hasOwn(raw, "tiles") ? raw.tiles : undefined;
-  const rawDecor = hasOwn(raw, "decor") ? raw.decor : undefined;
-  if (!Array.isArray(rawTiles) || !Array.isArray(rawDecor)) {
+  if (!Array.isArray(raw.tiles) || !Array.isArray(raw.decor)) {
     return { ok: false, errorKey: "build.layout.importInvalid", detail: "tiles and decor must both be arrays" };
   }
-  if (rawTiles.length > MAX_LAYOUT_TILES || rawDecor.length > MAX_IMPORT_DECOR) {
+  if (raw.tiles.length > MAX_LAYOUT_TILES || raw.decor.length > MAX_IMPORT_DECOR) {
     return {
       ok: false,
       errorKey: "build.layout.importTooLarge",
-      detail: `Layout exceeds limit (${rawTiles.length}/${MAX_LAYOUT_TILES} tiles, ${rawDecor.length}/${MAX_IMPORT_DECOR} decor)`,
+      detail: `Layout exceeds limit (${raw.tiles.length}/${MAX_LAYOUT_TILES} tiles, ${raw.decor.length}/${MAX_IMPORT_DECOR} decor)`,
     };
   }
 
   const desiredTiles = new Map<string, ExportedLayoutTile>();
-
-  for (let i = 0; i < rawTiles.length; i += 1) {
-    if (!hasOwn(rawTiles, String(i))) {
-      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} is sparse` };
-    }
-    const entry: unknown = rawTiles[i];
-    if (!isStrictPlainRecord(entry)) {
+  for (let i = 0; i < raw.tiles.length; i += 1) {
+    const entry: unknown = raw.tiles[i];
+    if (!isRecord(entry)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} is not an object` };
     }
-    const tileKeys = validateOwnKeys(entry, TILE_ALLOWED_KEYS, `Tile #${i}`);
-    if (!tileKeys.ok) {
-      return { ok: false, errorKey: "build.layout.importInvalid", detail: tileKeys.detail };
+    const badKey = unknownKey(entry, TILE_ALLOWED_KEYS);
+    if (badKey !== null) {
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} contains unknown key "${badKey}"` };
     }
-    if (!hasOwn(entry, "gx") || !hasOwn(entry, "gz") || !hasOwn(entry, "tileKind")) {
-      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} is missing required fields` };
-    }
-    const gx = entry.gx;
-    const gz = entry.gz;
-    const tileKind = entry.tileKind;
+    const { gx, gz, tileKind } = entry;
     if (!isLayoutCoordinate(gx) || !isLayoutCoordinate(gz)) {
-      return {
-        ok: false,
-        errorKey: "build.layout.importOutOfBounds",
-        detail: `Tile #${i} must have integer coordinates within [-512, 512]`,
-      };
+      return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: `Tile #${i} must have integer coordinates within [-512, 512]` };
     }
     if (typeof tileKind !== "string" || !FLOOR_KIND_SET.has(tileKind)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Tile #${i} has unknown tileKind` };
@@ -305,62 +232,39 @@ export function validateLayoutImport(
 
   const desiredDecor: PlannedDecorPlacement[] = [];
   const incomingDecorCells = new Set<string>();
-  for (let i = 0; i < rawDecor.length; i += 1) {
-    if (!hasOwn(rawDecor, String(i))) {
-      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} is sparse` };
-    }
-    const entry: unknown = rawDecor[i];
-    if (!isStrictPlainRecord(entry)) {
+  for (let i = 0; i < raw.decor.length; i += 1) {
+    const entry: unknown = raw.decor[i];
+    if (!isRecord(entry)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} is not an object` };
     }
-    if (hasOwn(entry, "kind") && entry.kind !== "decor") {
+    if ("kind" in entry && entry.kind !== "decor") {
       return { ok: false, errorKey: "build.layout.importInvalidDecor", detail: `Decor #${i} has non-decor kind` };
     }
-    const decorKeys = validateOwnKeys(entry, DECOR_ALLOWED_KEYS, `Decor #${i}`);
-    if (!decorKeys.ok) {
-      return { ok: false, errorKey: "build.layout.importInvalid", detail: decorKeys.detail };
+    const badKey = unknownKey(entry, DECOR_ALLOWED_KEYS);
+    if (badKey !== null) {
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} contains unknown key "${badKey}"` };
     }
-    if (!hasOwn(entry, "assetId") || !hasOwn(entry, "gx") || !hasOwn(entry, "gz") || !hasOwn(entry, "rot")) {
-      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} is missing required fields` };
-    }
-    const assetId = entry.assetId;
-    const gx = entry.gx;
-    const gz = entry.gz;
-    const rot = entry.rot;
+    const { assetId, gx, gz, rot } = entry;
     if (typeof assetId !== "string" || !isAllowedDecorAssetId(assetId)) {
       return { ok: false, errorKey: "build.layout.importInvalidDecor", detail: `Decor #${i} has disallowed assetId` };
     }
     if (!isLayoutCoordinate(gx) || !isLayoutCoordinate(gz)) {
-      return {
-        ok: false,
-        errorKey: "build.layout.importInvalid",
-        detail: `Decor #${i} must have integer coordinates within [-512, 512]`,
-      };
+      return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} must have integer coordinates within [-512, 512]` };
     }
     if (!isAxialRot(rot)) {
       return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} has invalid rotation` };
     }
     const cells = decorFootprintCells(assetId, gx, gz, rot, furniture);
     if (!cells.every((cell) => isLayoutCoordinate(cell.gx) && isLayoutCoordinate(cell.gz) && walkable.has(cellKey(cell.gx, cell.gz)))) {
-      return {
-        ok: false,
-        errorKey: "build.layout.importOutOfBounds",
-        detail: `Decor ${assetId} at (${gx}, ${gz}) extends outside the room grid`,
-      };
+      return { ok: false, errorKey: "build.layout.importOutOfBounds", detail: `Decor ${assetId} at (${gx}, ${gz}) extends outside the room grid` };
     }
     for (const cell of cells) {
       const key = cellKey(cell.gx, cell.gz);
       if (incomingDecorCells.has(key)) {
-        return {
-          ok: false,
-          errorKey: "build.layout.importInvalid",
-          detail: `Decor #${i} (${assetId}) overlaps another imported decor item at (${cell.gx}, ${cell.gz})`,
-        };
+        return { ok: false, errorKey: "build.layout.importInvalid", detail: `Decor #${i} (${assetId}) overlaps another imported decor item at (${cell.gx}, ${cell.gz})` };
       }
     }
-    for (const cell of cells) {
-      incomingDecorCells.add(cellKey(cell.gx, cell.gz));
-    }
+    for (const cell of cells) incomingDecorCells.add(cellKey(cell.gx, cell.gz));
     desiredDecor.push({ assetId, gx, gz, rot });
   }
 
@@ -368,13 +272,6 @@ export function validateLayoutImport(
     replaceFootprint,
     tileLimit: MAX_LAYOUT_TILES,
   });
-  if (plan.blockedBySeatCollision) {
-    return {
-      ok: false,
-      errorKey: "build.layout.importInvalid",
-      detail: "Layout mutation would move a companion or Guild Table onto existing decor",
-    };
-  }
   const chunks: BuildEditRequest[][] = [];
   for (let start = 0; start < plan.edits.length; start += MAX_LAYOUT_BATCH_EDITS) {
     chunks.push(plan.edits.slice(start, start + MAX_LAYOUT_BATCH_EDITS));
@@ -410,15 +307,5 @@ export function parseLayoutImportText(
 
 /** Trigger a browser download of `guildhouse-layout.json`. */
 export function downloadLayoutJson(layout: GuildhouseLayoutFile, filename = "guildhouse-layout.json"): void {
-  const json = `${JSON.stringify(layout, null, 2)}\n`;
-  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.rel = "noopener";
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadText(`${JSON.stringify(layout, null, 2)}\n`, filename, "application/json");
 }

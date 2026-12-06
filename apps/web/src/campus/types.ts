@@ -3,7 +3,7 @@
  *
  * Domain/runtime DTOs (`CampusSnapshot`, `TownObject`, `SeatRuntimeSnapshot`, …) come exclusively
  * from `@acr/shared-types`; this module only declares scene I/O contracts and the typed shape of the
- * art-pack JSON manifests (`manifest.json`, `rigs.json`, `furniture.json`).
+ * art-pack JSON manifests (`rigs.json`, `furniture.json`).
  */
 import type {
   AxialRotation,
@@ -283,18 +283,6 @@ export interface RigArmVariantSpec {
   inFront: boolean;
 }
 
-/** A cup held in the near hand while sipping. */
-export interface RigCupSpec {
-  file: string;
-  width: number;
-  height: number;
-  scale: number;
-  /** Where the fingers hold it (normalized texture px). */
-  grip: Vec2;
-  /** Fist position on the hanging `armNear` art (normalized texture px). */
-  fist: Vec2;
-}
-
 export type RigArmVariantMap = Readonly<Partial<Record<RigArmVariantKey, RigArmVariantSpec>>>;
 
 export interface RigViewSpec {
@@ -346,7 +334,6 @@ export interface RigCharacterSpec {
   expressions: RigExpressionMap;
   /** Arm art variants (empty until the Phase 4 sprites land). */
   armVariants: RigArmVariantMap;
-  cup: RigCupSpec | null;
 }
 
 /** `[t, value]` keyframes over one normalized cycle. */
@@ -469,18 +456,6 @@ export interface FurnitureLayerSpec {
   depthOffset: number;
 }
 
-export interface SeatAnchorSpec {
-  dx: number;
-  dz: number;
-  isBack: boolean;
-  facing: 1 | -1;
-}
-
-export interface SeatLayerSpec {
-  anchorByRotation: Readonly<Record<RotationKey, SeatAnchorSpec>>;
-  sitOffsetPx: { dx: number; dy: number };
-}
-
 /** Screen compass direction of an authored station view (`0=SE, 1=SW, 2=NW, 3=NE`). */
 export type FurnitureDirection = "SE" | "SW" | "NW" | "NE";
 
@@ -523,7 +498,6 @@ export interface FurnitureItemSpec {
   footprintsByRotation: Readonly<Record<RotationKey, FootprintSpec>>;
   layers: {
     back: FurnitureLayerSpec | null;
-    seat: SeatLayerSpec | null;
     front: FurnitureLayerSpec | null;
   };
   shadow: { rx: number; ry: number; offsetY: number };
@@ -537,44 +511,6 @@ export interface FurnitureManifest {
   projection: FurnitureProjection;
   tiles: Readonly<Record<string, TileSpec>>;
   items: Readonly<Record<string, FurnitureItemSpec>>;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// manifest.json
-// ─────────────────────────────────────────────────────────────────────────────
-
-export interface PackAssetEntry {
-  id: string;
-  file: string;
-  width: number;
-  height: number;
-  bytes: number;
-  sha256: string;
-}
-
-export interface PackManifest {
-  schemaVersion: string;
-  packId: string;
-  name: string;
-  license: string;
-  style: string;
-  manifests: { rigs: string | null; furniture: string };
-  stats: {
-    totalWebpCount: number;
-    totalBytes: number;
-    countsByCategory: Readonly<Record<string, number>>;
-  };
-  assets: Readonly<Record<string, readonly PackAssetEntry[]>>;
-}
-
-export type ManifestName = "manifest" | "rigs" | "furniture";
-
-export interface AssetLoadReport {
-  texturesLoaded: number;
-  /** Pack-relative files that failed and were replaced by procedural art. */
-  textureFallbacks: readonly string[];
-  /** Manifests that failed to load/validate and were replaced by built-in defaults. */
-  manifestFallbacks: readonly ManifestName[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -958,7 +894,6 @@ export interface CampusActionCallbacks {
   onBuildCancel?: () => void;
   onHoverChange?: (hit: CampusHitResult | null) => void;
   onCameraChange?: (view: CameraViewState) => void;
-  onAssetsReady?: (report: AssetLoadReport) => void;
   onRendererStatusChange?: (status: RendererStatus) => void;
 }
 
@@ -966,7 +901,6 @@ export type CampusEngineCommand =
   | { kind: "focus_seat"; seatId: SeatId; rightInsetPx?: number }
   | { kind: "focus_world_point"; wx: number; wy: number; rightInsetPx?: number }
   | { kind: "zoom_by"; steps: number }
-  | { kind: "rotate_camera"; steps: number }
   | { kind: "reset_camera" }
   | { kind: "save_bookmark"; id: string; label?: string | null }
   | { kind: "go_to_bookmark"; id: string }

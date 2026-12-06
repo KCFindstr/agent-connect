@@ -12,7 +12,7 @@ import type { TownObject } from "@acr/shared-types";
 import { cellKey } from "./IsoMath";
 import { hasStationChairForHome, resolveBuildPauseTransition, resolveSyncRestingTarget } from "./CharacterLayer";
 import type { GridPoint } from "./types";
-import { createFallbackFurnitureManifest } from "./fallbackManifests";
+import { getFurnitureManifest } from "./assetPacks";
 import { buildOccupancy, seatPlacementFor } from "./furnitureGeometry";
 import {
   ERRAND_PAUSE_S,
@@ -37,7 +37,7 @@ function assert(condition: boolean, message: string): asserts condition {
 }
 
 function makeWorld(objects: TownObject[], width = 10, depth = 8): IdleWorldContext {
-  const furniture = createFallbackFurnitureManifest();
+  const furniture = getFurnitureManifest("fantasy");
   const walkable = new Set<string>();
   for (let gx = 0; gx < width; gx += 1) {
     for (let gz = 0; gz < depth; gz += 1) {
@@ -112,7 +112,7 @@ export function runIdleLifeTests(): { passed: number } {
     const parked = baseSeat({ seatId: "seat-parked", hasManualFloorOverride: true, pos: { gx: 4.5, gz: 4.5 } });
     const focused = baseSeat({ seatId: "seat-focused", autonomyMode: "work_focused" });
     for (let t = 0; t < 60; t += 1) {
-      const directives = planner.update(1, [parked, focused], world, false);
+      const directives = planner.update(1, [parked, focused], world, { reduceMotion: false });
       assert(directives.get("seat-parked")?.kind === "none", "manually parked floor seat never strolls");
       assert(directives.get("seat-focused")?.kind === "none", "work_focused seat never strolls");
     }
@@ -135,7 +135,7 @@ export function runIdleLifeTests(): { passed: number } {
     let s1Target: string | null = null;
     let s2Target: string | null = null;
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const directives = planner.update(1, [s1, s2], world, false);
+      const directives = planner.update(1, [s1, s2], world, { reduceMotion: false });
       const d1 = directives.get(s1.seatId);
       const d2 = directives.get(s2.seatId);
       if (d1?.kind === "stroll") {
@@ -159,7 +159,7 @@ export function runIdleLifeTests(): { passed: number } {
     const startStrolling = (planner: IdleLifePlanner, seat: IdleSeatInput): void => {
       let started = false;
       for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-        const d = planner.update(1, [seat], world, false).get(seat.seatId);
+        const d = planner.update(1, [seat], world, { reduceMotion: false }).get(seat.seatId);
         if (d?.kind === "stroll") {
           started = true;
           break;
@@ -173,7 +173,7 @@ export function runIdleLifeTests(): { passed: number } {
       const planner = new IdleLifePlanner();
       const seat = baseSeat({ seatId: "seat-turn" });
       startStrolling(planner, seat);
-      const d = planner.update(0.016, [{ ...seat, derivedAnimation: "running_turn", hasActiveTurn: true }], world, false).get(seat.seatId);
+      const d = planner.update(0.016, [{ ...seat, derivedAnimation: "running_turn", hasActiveTurn: true }], world, { reduceMotion: false }).get(seat.seatId);
       assert(d?.kind === "preempt_home", "turn start immediately preempts stroll back to desk");
       assert(!planner.isActive(seat.seatId), "stroll state cleared on preemption");
     }
@@ -183,7 +183,7 @@ export function runIdleLifeTests(): { passed: number } {
       const planner = new IdleLifePlanner();
       const seat = baseSeat({ seatId: "seat-approval" });
       startStrolling(planner, seat);
-      const d = planner.update(0.016, [{ ...seat, derivedAnimation: "awaiting_approval", hasPendingApproval: true }], world, false).get(seat.seatId);
+      const d = planner.update(0.016, [{ ...seat, derivedAnimation: "awaiting_approval", hasPendingApproval: true }], world, { reduceMotion: false }).get(seat.seatId);
       assert(d?.kind === "preempt_home", "approval immediately preempts stroll back to desk");
     }
 
@@ -192,7 +192,7 @@ export function runIdleLifeTests(): { passed: number } {
       const planner = new IdleLifePlanner();
       const seat = baseSeat({ seatId: "seat-autonomy" });
       startStrolling(planner, seat);
-      const d = planner.update(0.016, [{ ...seat, autonomyMode: "work_focused" }], world, false).get(seat.seatId);
+      const d = planner.update(0.016, [{ ...seat, autonomyMode: "work_focused" }], world, { reduceMotion: false }).get(seat.seatId);
       assert(d?.kind === "preempt_home", "autonomy change immediately preempts stroll back to desk");
     }
 
@@ -201,7 +201,7 @@ export function runIdleLifeTests(): { passed: number } {
       const planner = new IdleLifePlanner();
       const seat = baseSeat({ seatId: "seat-motion" });
       startStrolling(planner, seat);
-      const d = planner.update(0.016, [seat], world, true).get(seat.seatId);
+      const d = planner.update(0.016, [seat], world, { reduceMotion: true }).get(seat.seatId);
       assert(d?.kind === "preempt_home", "reduceMotion immediately preempts stroll back to desk");
     }
 
@@ -210,7 +210,7 @@ export function runIdleLifeTests(): { passed: number } {
       const planner = new IdleLifePlanner();
       const seat = baseSeat({ seatId: "seat-drag" });
       startStrolling(planner, seat);
-      const d = planner.update(0.016, [{ ...seat, isDragging: true }], world, false).get(seat.seatId);
+      const d = planner.update(0.016, [{ ...seat, isDragging: true }], world, { reduceMotion: false }).get(seat.seatId);
       assert(d?.kind === "none", "drag cancels stroll cleanly without pulling character back to desk");
       assert(!planner.isActive(seat.seatId), "drag clears active stroll");
     }
@@ -226,7 +226,7 @@ export function runIdleLifeTests(): { passed: number } {
     let returnedAtHome = false;
 
     for (let step = 0; step < 90; step += 1) {
-      const d = planner.update(1, [seat], world, false).get(seat.seatId);
+      const d = planner.update(1, [seat], world, { reduceMotion: false }).get(seat.seatId);
       if (d?.kind === "stroll") {
         sawStroll = true;
         // Simulate arriving at the decor spot.
@@ -270,14 +270,14 @@ export function runIdleLifeTests(): { passed: number } {
       metadata: {},
     };
     blocked.add(cellKey(6, 1));
-    const spots = collectIdleDecorSpots([plantObj], createFallbackFurnitureManifest(), walkable, blocked);
+    const spots = collectIdleDecorSpots([plantObj], getFurnitureManifest("fantasy"), walkable, blocked);
     const barrierWorld: IdleWorldContext = { walkable, blocked, spots };
 
     const planner = new IdleLifePlanner();
     const seat = baseSeat({ seatId: "seat-bfs", pos: { gx: 1.5, gz: 1.5 }, homePoint: { gx: 1.5, gz: 1.5 } });
     let strollWaypoints: readonly { gx: number; gz: number }[] = [];
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = planner.update(1, [seat], barrierWorld, false).get(seat.seatId);
+      const d = planner.update(1, [seat], barrierWorld, { reduceMotion: false }).get(seat.seatId);
       if (d?.kind === "stroll") {
         strollWaypoints = d.waypoints;
         break;
@@ -307,7 +307,7 @@ export function runIdleLifeTests(): { passed: number } {
     });
     const sealedPlanner = new IdleLifePlanner();
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 3; t += 1) {
-      const d = sealedPlanner.update(1, [seat, blockerSeat], barrierWorld, false).get(seat.seatId);
+      const d = sealedPlanner.update(1, [seat, blockerSeat], barrierWorld, { reduceMotion: false }).get(seat.seatId);
       assert(d?.kind === "none", "unreachable decor behind void/furniture/other-seat barrier is never selected");
     }
 
@@ -322,7 +322,7 @@ export function runIdleLifeTests(): { passed: number } {
   {
     const startStrolling = (planner: IdleLifePlanner, seat: IdleSeatInput, ctx: IdleWorldContext): { gx: number; gz: number } => {
       for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-        const d = planner.update(1, [seat], ctx, false).get(seat.seatId);
+        const d = planner.update(1, [seat], ctx, { reduceMotion: false }).get(seat.seatId);
         if (d?.kind === "stroll") return d.waypoints[0] ?? d.point;
       }
       throw new Error("expected seat to enter strolling phase");
@@ -378,7 +378,7 @@ export function runIdleLifeTests(): { passed: number } {
       ]);
       const walledWorld: IdleWorldContext = { ...world, blocked: walledBlocked };
       const d = planner
-        .update(0.016, [{ ...seat, pos: { gx: 6.5, gz: 4.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], walledWorld, false)
+        .update(0.016, [{ ...seat, pos: { gx: 6.5, gz: 4.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], walledWorld, { reduceMotion: false })
         .get(seat.seatId);
       assert(d?.kind === "preempt_home" && d.snap === true, "walled-off work turn preemption snaps cleanly instead of walking through walls");
     }
@@ -389,7 +389,7 @@ export function runIdleLifeTests(): { passed: number } {
       const seat = baseSeat({ seatId: "seat-reval" });
       let destTileKey = "";
       for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-        const d = planner.update(1, [seat], world, false).get(seat.seatId);
+        const d = planner.update(1, [seat], world, { reduceMotion: false }).get(seat.seatId);
         if (d?.kind === "stroll") {
           destTileKey = d.tileKey;
           break;
@@ -400,7 +400,7 @@ export function runIdleLifeTests(): { passed: number } {
         ...world,
         blocked: new Set([...world.blocked, destTileKey]),
       };
-      const d = planner.update(0.016, [{ ...seat, pos: { gx: 3.5, gz: 2.5 } }], updatedWorld, false).get(seat.seatId);
+      const d = planner.update(0.016, [{ ...seat, pos: { gx: 3.5, gz: 2.5 } }], updatedWorld, { reduceMotion: false }).get(seat.seatId);
       assert(d?.kind === "return_home", "blocking active stroll destination immediately aborts stroll and returns home via BFS");
     }
 
@@ -425,13 +425,13 @@ export function runIdleLifeTests(): { passed: number } {
     const lWorld: IdleWorldContext = {
       walkable: lWalkable,
       blocked: lBlocked,
-      spots: collectIdleDecorSpots([lPlant], createFallbackFurnitureManifest(), lWalkable, lBlocked),
+      spots: collectIdleDecorSpots([lPlant], getFurnitureManifest("fantasy"), lWalkable, lBlocked),
     };
     const planner = new IdleLifePlanner();
     const lSeat = baseSeat({ seatId: "seat-lturn", pos: { gx: 0.5, gz: 0.5 }, homePoint: { gx: 0.5, gz: 0.5 } });
     let initialWp: readonly { gx: number; gz: number }[] = [];
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = planner.update(1, [lSeat], lWorld, false).get(lSeat.seatId);
+      const d = planner.update(1, [lSeat], lWorld, { reduceMotion: false }).get(lSeat.seatId);
       if (d?.kind === "stroll") {
         initialWp = d.waypoints;
         break;
@@ -442,13 +442,13 @@ export function runIdleLifeTests(): { passed: number } {
       "L-turn starts with waypoints [(1.5,0.5), (1.5,1.5)]",
     );
     // Advance just past tile boundary to (1.02, 0.5): MUST STILL target (1.5, 0.5) and NEVER cut diagonally to (1.5, 1.5)!
-    const midEdge = planner.update(0.016, [{ ...lSeat, pos: { gx: 1.02, gz: 0.5 } }], lWorld, false).get(lSeat.seatId);
+    const midEdge = planner.update(0.016, [{ ...lSeat, pos: { gx: 1.02, gz: 0.5 } }], lWorld, { reduceMotion: false }).get(lSeat.seatId);
     assert(
       midEdge?.kind === "stroll" && midEdge.waypoints[0]?.gx === 1.5 && midEdge.waypoints[0]?.gz === 0.5,
       "reaching (1.02,0.5) keeps (1.5,0.5) as first waypoint without cutting corner early",
     );
     // Once within WAYPOINT_CENTER_EPSILON (0.03) of (1.5, 0.5), NOW advances to (1.5, 1.5)!
-    const atCenter = planner.update(0.016, [{ ...lSeat, pos: { gx: 1.48, gz: 0.5 } }], lWorld, false).get(lSeat.seatId);
+    const atCenter = planner.update(0.016, [{ ...lSeat, pos: { gx: 1.48, gz: 0.5 } }], lWorld, { reduceMotion: false }).get(lSeat.seatId);
     assert(
       atCenter?.kind === "stroll" && atCenter.waypoints.length === 1 && atCenter.waypoints[0]?.gx === 1.5 && atCenter.waypoints[0]?.gz === 1.5,
       "reaching (1.48,0.5) cleanly advances to (1.5,1.5)",
@@ -480,14 +480,14 @@ export function runIdleLifeTests(): { passed: number } {
     const plusWorld: IdleWorldContext = {
       walkable: plusWalkable,
       blocked: plusBlocked,
-      spots: collectIdleDecorSpots(plusDecor, createFallbackFurnitureManifest(), plusWalkable, plusBlocked),
+      spots: collectIdleDecorSpots(plusDecor, getFurnitureManifest("fantasy"), plusWalkable, plusBlocked),
     };
     const plusPlanner = new IdleLifePlanner();
     const seatA = baseSeat({ seatId: "seat-plus-a", pos: { gx: 0.5, gz: 2.5 }, homePoint: { gx: 0.5, gz: 2.5 } });
     const seatB = baseSeat({ seatId: "seat-plus-b", pos: { gx: 2.5, gz: 0.5 }, homePoint: { gx: 2.5, gz: 0.5 } });
     let bothStrolling = false;
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 5; t += 1) {
-      const dirs = plusPlanner.update(1, [seatA, seatB], plusWorld, false);
+      const dirs = plusPlanner.update(1, [seatA, seatB], plusWorld, { reduceMotion: false });
       if (dirs.get(seatA.seatId)?.kind === "stroll" && dirs.get(seatB.seatId)?.kind === "stroll") {
         bothStrolling = true;
         break;
@@ -502,7 +502,7 @@ export function runIdleLifeTests(): { passed: number } {
         { ...seatB, pos: { gx: 2.5, gz: 1.5 } },
       ],
       plusWorld,
-      false,
+      { reduceMotion: false },
     );
     const dA = converged.get(seatA.seatId);
     const dB = converged.get(seatB.seatId);
@@ -532,17 +532,17 @@ export function runIdleLifeTests(): { passed: number } {
     const rowWorld: IdleWorldContext = {
       walkable: rowWalkable,
       blocked: rowBlocked,
-      spots: collectIdleDecorSpots([rowPlant], createFallbackFurnitureManifest(), rowWalkable, rowBlocked),
+      spots: collectIdleDecorSpots([rowPlant], getFurnitureManifest("fantasy"), rowWalkable, rowBlocked),
     };
     const planner = new IdleLifePlanner();
     const runner = baseSeat({ seatId: "seat-runner", pos: { gx: 0.5, gz: 0.5 }, homePoint: { gx: 0.5, gz: 0.5 } });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = planner.update(1, [runner], rowWorld, false).get(runner.seatId);
+      const d = planner.update(1, [runner], rowWorld, { reduceMotion: false }).get(runner.seatId);
       if (d?.kind === "stroll") break;
     }
     // Work turn starts while runner is at (2.5, 0.5) -> starts live-validated preempted return through (1,0) to (0,0).
     const d1 = planner
-      .update(0.016, [{ ...runner, pos: { gx: 2.5, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], rowWorld, false)
+      .update(0.016, [{ ...runner, pos: { gx: 2.5, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], rowWorld, { reduceMotion: false })
       .get(runner.seatId);
     assert(
       d1?.kind === "preempt_home" && !d1.snap && d1.waypoints[0]?.gx === 1.5 && d1.waypoints[0]?.gz === 0.5,
@@ -561,7 +561,7 @@ export function runIdleLifeTests(): { passed: number } {
         0.016,
         [{ ...runner, pos: { gx: 2.5, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }, manualDrop],
         rowWorld,
-        false,
+        { reduceMotion: false },
       )
       .get(runner.seatId);
     assert(d2?.kind === "preempt_home", "preempted return stays active on next tick");
@@ -582,7 +582,7 @@ export function runIdleLifeTests(): { passed: number } {
     assert(voidDirect === null, "findIdleGridPath rejects void home even when allowGoalBlocked is true");
 
     const dVoid = planner
-      .update(0.016, [{ ...runner, pos: { gx: 2.5, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], voidHomeWorld, false)
+      .update(0.016, [{ ...runner, pos: { gx: 2.5, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], voidHomeWorld, { reduceMotion: false })
       .get(runner.seatId);
     assert(dVoid?.kind === "preempt_home" && dVoid.snap === false, "void home does NOT snap into void");
     for (const wp of dVoid.waypoints) {
@@ -601,7 +601,7 @@ export function runIdleLifeTests(): { passed: number } {
         0.016,
         [{ ...runner, pos: { gx: 2.5, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }, homeOccupant],
         rowWorld,
-        false,
+        { reduceMotion: false },
       )
       .get(runner.seatId);
     assert(dOcc?.kind === "preempt_home" && dOcc.snap === false, "occupied home does NOT snap onto another seat");
@@ -624,14 +624,14 @@ export function runIdleLifeTests(): { passed: number } {
       bigBlocked.add(cellKey(gx, gz));
       bigPlants.push({ id: `obj-p-${i}`, kind: "decor", assetId: "prop_plant", gx, gz, rot: 0, projectId: null, metadata: {} });
     }
-    const bigSpots = collectIdleDecorSpots(bigPlants, createFallbackFurnitureManifest(), bigWalkable, bigBlocked);
+    const bigSpots = collectIdleDecorSpots(bigPlants, getFurnitureManifest("fantasy"), bigWalkable, bigBlocked);
     const bigWorld: IdleWorldContext = { walkable: bigWalkable, blocked: bigBlocked, spots: bigSpots };
     const bigPlanner = new IdleLifePlanner();
     const bigSeat = baseSeat({ seatId: "seat-64x64", pos: { gx: 1.5, gz: 1.5 }, homePoint: { gx: 1.5, gz: 1.5 } });
     const t0 = performance.now();
     let bigPicked = false;
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = bigPlanner.update(1, [bigSeat], bigWorld, false).get(bigSeat.seatId);
+      const d = bigPlanner.update(1, [bigSeat], bigWorld, { reduceMotion: false }).get(bigSeat.seatId);
       if (d?.kind === "stroll") {
         bigPicked = true;
         break;
@@ -664,7 +664,7 @@ export function runIdleLifeTests(): { passed: number } {
     const lWorld: IdleWorldContext = {
       walkable: lWalkable,
       blocked: lBlocked,
-      spots: collectIdleDecorSpots([lPlant], createFallbackFurnitureManifest(), lWalkable, lBlocked),
+      spots: collectIdleDecorSpots([lPlant], getFurnitureManifest("fantasy"), lWalkable, lBlocked),
     };
     const planner = new IdleLifePlanner();
     let pos = { gx: 0.5, gz: 0.5 };
@@ -674,7 +674,7 @@ export function runIdleLifeTests(): { passed: number } {
     let started = false;
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
       const d = planner
-        .update(1, [baseSeat({ seatId: "seat-l-50ms", pos, homePoint: home })], lWorld, false)
+        .update(1, [baseSeat({ seatId: "seat-l-50ms", pos, homePoint: home })], lWorld, { reduceMotion: false })
         .get("seat-l-50ms");
       if (d?.kind === "stroll") {
         started = true;
@@ -686,7 +686,7 @@ export function runIdleLifeTests(): { passed: number } {
     let prevProgress = 0;
     for (let frame = 0; frame < 80; frame += 1) {
       const d = planner
-        .update(0.05, [baseSeat({ seatId: "seat-l-50ms", pos, homePoint: home })], lWorld, false)
+        .update(0.05, [baseSeat({ seatId: "seat-l-50ms", pos, homePoint: home })], lWorld, { reduceMotion: false })
         .get("seat-l-50ms");
       assert(d?.kind === "stroll", "seat stays strolling until arrival");
       const wps = [...d.waypoints];
@@ -721,16 +721,16 @@ export function runIdleLifeTests(): { passed: number } {
     const twoCellWorld: IdleWorldContext = {
       walkable: twoCellWalkable,
       blocked: twoCellBlocked,
-      spots: collectIdleDecorSpots([pObj], createFallbackFurnitureManifest(), twoCellWalkable, twoCellBlocked),
+      spots: collectIdleDecorSpots([pObj], getFurnitureManifest("fantasy"), twoCellWalkable, twoCellBlocked),
     };
     const cachedPlanner = new IdleLifePlanner();
     const sRet = baseSeat({ seatId: "seat-cached-1", pos: { gx: 0.5, gz: 0.5 }, homePoint: { gx: 0.5, gz: 0.5 } });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = cachedPlanner.update(1, [sRet], twoCellWorld, false).get(sRet.seatId);
+      const d = cachedPlanner.update(1, [sRet], twoCellWorld, { reduceMotion: false }).get(sRet.seatId);
       if (d?.kind === "stroll") break;
     }
     // Preempt while already 1 cell from home at (0.6, 0.5) so cached return path collapses to 1 cell [(0,0)]:
-    cachedPlanner.update(0.016, [{ ...sRet, pos: { gx: 0.65, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], twoCellWorld, false);
+    cachedPlanner.update(0.016, [{ ...sRet, pos: { gx: 0.65, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }], twoCellWorld, { reduceMotion: false });
     // Now drop another seat directly onto (0,0) while seat is at (1.5, 0.5) or (0.65, 0.5):
     const intruder = baseSeat({
       seatId: "seat-intruder",
@@ -744,7 +744,7 @@ export function runIdleLifeTests(): { passed: number } {
         0.016,
         [{ ...sRet, pos: { gx: 0.65, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }, intruder],
         twoCellWorld,
-        false,
+        { reduceMotion: false },
       )
       .get(sRet.seatId);
     assert(dCachedBlocked?.kind === "preempt_home" && !dCachedBlocked.snap, "occupied 1-cell cached home does not snap onto intruder");
@@ -761,7 +761,7 @@ export function runIdleLifeTests(): { passed: number } {
       homePoint: { gx: 0.5, gz: 0.5 },
     });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = unseatedPlanner.update(1, [unseatedSeat], twoCellWorld, false).get(unseatedSeat.seatId);
+      const d = unseatedPlanner.update(1, [unseatedSeat], twoCellWorld, { reduceMotion: false }).get(unseatedSeat.seatId);
       if (d?.kind === "stroll") break;
     }
     const decorAtUnseatedHomeWorld: IdleWorldContext = {
@@ -773,7 +773,7 @@ export function runIdleLifeTests(): { passed: number } {
         0.016,
         [{ ...unseatedSeat, pos: { gx: 2.5, gz: 0.5 }, derivedAnimation: "running_turn", hasActiveTurn: true }],
         decorAtUnseatedHomeWorld,
-        false,
+        { reduceMotion: false },
       )
       .get(unseatedSeat.seatId);
     assert(dUnseated?.kind === "preempt_home" && !dUnseated.snap, "unseated home blocked by decor does not snap into decor");
@@ -790,7 +790,7 @@ export function runIdleLifeTests(): { passed: number } {
       homePoint: { gx: 0.5, gz: 0.5 },
     });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = buildPlanner.update(1, [buildSeat], twoCellWorld, false).get(buildSeat.seatId);
+      const d = buildPlanner.update(1, [buildSeat], twoCellWorld, { reduceMotion: false }).get(buildSeat.seatId);
       if (d?.kind === "stroll") break;
     }
     const dBuildOcc = buildPlanner
@@ -850,7 +850,7 @@ export function runIdleLifeTests(): { passed: number } {
     let startedA = false;
     let startedB = false;
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const dirs = planner.update(1, makeInputs(), world, false);
+      const dirs = planner.update(1, makeInputs(), world, { reduceMotion: false });
       if (dirs.get("seat-fb-a")?.kind === "stroll") startedA = true;
       if (dirs.get("seat-fb-b")?.kind === "stroll") startedB = true;
       if (startedA && startedB) break;
@@ -939,7 +939,7 @@ export function runIdleLifeTests(): { passed: number } {
     let rmStartedA = false;
     let rmStartedB = false;
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const dirs = rmPlanner.update(1, rmInputs, world, false);
+      const dirs = rmPlanner.update(1, rmInputs, world, { reduceMotion: false });
       if (dirs.get("seat-rm-a")?.kind === "stroll") rmStartedA = true;
       if (dirs.get("seat-rm-b")?.kind === "stroll") rmStartedB = true;
       if (rmStartedA && rmStartedB) break;
@@ -961,7 +961,7 @@ export function runIdleLifeTests(): { passed: number } {
 
   // ── 12. Round 4 P1-2: Standing-station chair rule, Build Mode BFS delegation & sync fallback preservation ──
   {
-    const fallbackF = createFallbackFurnitureManifest();
+    const fallbackF = getFurnitureManifest("fantasy");
     const deskPlacement = seatPlacementFor(fallbackF.items.coding_desk!, {
       kind: "coding_desk",
       gx: 2,
@@ -997,7 +997,7 @@ export function runIdleLifeTests(): { passed: number } {
       homePoint: { gx: 2.5, gz: 0.5 },
     });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = standPlanner.update(1, [standSeat], standWorld, false).get(standSeat.seatId);
+      const d = standPlanner.update(1, [standSeat], standWorld, { reduceMotion: false }).get(standSeat.seatId);
       if (d?.kind === "stroll") break;
     }
     const dStand = standPlanner
@@ -1044,7 +1044,7 @@ export function runIdleLifeTests(): { passed: number } {
       homePoint: { gx: 4.5, gz: 0.5 },
     });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = detourPlanner.update(1, [detourSeat], corridorWorld, false).get(detourSeat.seatId);
+      const d = detourPlanner.update(1, [detourSeat], corridorWorld, { reduceMotion: false }).get(detourSeat.seatId);
       if (d?.kind === "stroll") break;
     }
     const dDetour = detourPlanner
@@ -1074,7 +1074,7 @@ export function runIdleLifeTests(): { passed: number } {
       homePoint: { gx: 4.5, gz: 0.5 },
     });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = trappedPlanner.update(1, [{ ...trappedSeat, pos: { gx: 4.5, gz: 0.5 } }], corridorWorld, false).get(trappedSeat.seatId);
+      const d = trappedPlanner.update(1, [{ ...trappedSeat, pos: { gx: 4.5, gz: 0.5 } }], corridorWorld, { reduceMotion: false }).get(trappedSeat.seatId);
       if (d?.kind === "stroll") break;
     }
     const dTrapped = trappedPlanner
@@ -1110,7 +1110,7 @@ export function runIdleLifeTests(): { passed: number } {
       homePoint: { gx: 4.5, gz: 0.5 },
     });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = isolatedPlanner.update(1, [{ ...isolatedSeat, pos: { gx: 4.5, gz: 0.5 } }], corridorWorld, false).get(isolatedSeat.seatId);
+      const d = isolatedPlanner.update(1, [{ ...isolatedSeat, pos: { gx: 4.5, gz: 0.5 } }], corridorWorld, { reduceMotion: false }).get(isolatedSeat.seatId);
       if (d?.kind === "stroll") break;
     }
     for (let tick = 0; tick < 5; tick += 1) {
@@ -1154,7 +1154,7 @@ export function runIdleLifeTests(): { passed: number } {
       homePoint: { gx: 4.5, gz: 0.5 },
     });
     for (let t = 0; t <= Math.ceil(IDLE_MAX_WAIT_S) + 2; t += 1) {
-      const d = fbPlanner.update(1, [{ ...fbSeat, pos: { gx: 4.5, gz: 0.5 } }], corridorWorld, false).get(fbSeat.seatId);
+      const d = fbPlanner.update(1, [{ ...fbSeat, pos: { gx: 4.5, gz: 0.5 } }], corridorWorld, { reduceMotion: false }).get(fbSeat.seatId);
       if (d?.kind === "stroll") break;
     }
     // Step 1: Under Build Mode with blocked home `(4,0)` and wall `(2,0)+(2,1)`, seat routes to fallback `(1,0)`.
@@ -1208,18 +1208,18 @@ export function runIdleLifeTests(): { passed: number } {
     const world: IdleWorldContext = { walkable: makeWorld([]).walkable, blocked: new Set(), spots: [], errandSpots: [board] };
     const working = baseSeat({ derivedAnimation: "running_turn", hasActiveTurn: true });
     const idle = new IdleLifePlanner();
-    for (let t = 0; t < 60; t += 1) assert(idle.update(1, [baseSeat()], world, false).get("seat-gemini")?.kind === "none", "errand spots never attract idle strolls");
+    for (let t = 0; t < 60; t += 1) assert(idle.update(1, [baseSeat()], world, { reduceMotion: false }).get("seat-gemini")?.kind === "none", "errand spots never attract idle strolls");
 
     const planner = new IdleLifePlanner();
     planner.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
-    const go = planner.update(0.1, [working], world, false).get("seat-gemini");
+    const go = planner.update(0.1, [working], world, { reduceMotion: false }).get("seat-gemini");
     assert(go?.kind === "stroll" && go.objectId === "board" && go.speedMultiplier === 1, "an errand starts during her own turn, at full pace");
     assert(planner.isOnErrand("seat-gemini") && planner.isActive("seat-gemini"), "errand state");
     const there = { ...working, pos: { gx: 6.5, gz: 2.5 } };
-    assert(planner.update(ERRAND_PAUSE_S - 1, [there], world, false).get("seat-gemini")?.kind === "stroll", "she stays a while");
-    assert(planner.update(1.5, [there], world, false).get("seat-gemini")?.kind === "return_home", "then walks back by herself");
-    planner.update(0.1, [working], world, false);
-    assert(!planner.isOnErrand("seat-gemini") && planner.update(0.1, [working], world, false).get("seat-gemini")?.kind === "none", "home again, back at work");
+    assert(planner.update(ERRAND_PAUSE_S - 1, [there], world, { reduceMotion: false }).get("seat-gemini")?.kind === "stroll", "she stays a while");
+    assert(planner.update(1.5, [there], world, { reduceMotion: false }).get("seat-gemini")?.kind === "return_home", "then walks back by herself");
+    planner.update(0.1, [working], world, { reduceMotion: false });
+    assert(!planner.isOnErrand("seat-gemini") && planner.update(0.1, [working], world, { reduceMotion: false }).get("seat-gemini")?.kind === "none", "home again, back at work");
 
     for (const [label, seat, options] of [
       ["an open approval", { ...working, hasPendingApproval: true }, { reduceMotion: false }],
@@ -1233,22 +1233,22 @@ export function runIdleLifeTests(): { passed: number } {
       p.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
       assert(p.update(0.1, [seat], world, options).get("seat-gemini")?.kind !== "stroll", `${label} blocks an errand`);
       p.update(ERRAND_REQUEST_TTL_S, [seat], world, options);
-      assert(p.update(0.1, [working], world, false).get("seat-gemini")?.kind === "none", `${label}: a blocked errand is dropped, not played late`);
+      assert(p.update(0.1, [working], world, { reduceMotion: false }).get("seat-gemini")?.kind === "none", `${label}: a blocked errand is dropped, not played late`);
     }
 
     const called = new IdleLifePlanner();
     called.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
-    called.update(0.1, [working], world, false);
+    called.update(0.1, [working], world, { reduceMotion: false });
     const midway = { ...working, pos: { gx: 4.5, gz: 2.5 } };
-    assert(called.update(0.1, [{ ...midway, hasPendingApproval: true }], world, false).get("seat-gemini")?.kind === "preempt_home", "an approval calls her back");
+    assert(called.update(0.1, [{ ...midway, hasPendingApproval: true }], world, { reduceMotion: false }).get("seat-gemini")?.kind === "preempt_home", "an approval calls her back");
     const homeward = new IdleLifePlanner();
     homeward.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
-    homeward.update(0.1, [working], world, false);
+    homeward.update(0.1, [working], world, { reduceMotion: false });
     homeward.requestErrand("seat-gemini", { kind: "home" });
-    assert(homeward.update(0.1, [midway], world, false).get("seat-gemini")?.kind === "return_home", "asking for the desk ends the errand");
+    assert(homeward.update(0.1, [midway], world, { reduceMotion: false }).get("seat-gemini")?.kind === "return_home", "asking for the desk ends the errand");
     const lost = new IdleLifePlanner();
     lost.requestErrand("seat-gemini", { kind: "objects", objectIds: ["nowhere"] });
-    assert(lost.update(0.1, [working], world, false).get("seat-gemini")?.kind === "none", "unknown places do nothing");
+    assert(lost.update(0.1, [working], world, { reduceMotion: false }).get("seat-gemini")?.kind === "none", "unknown places do nothing");
     passed += 1;
   }
 

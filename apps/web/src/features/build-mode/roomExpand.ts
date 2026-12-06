@@ -6,8 +6,8 @@
  */
 import type { BuildEditRequest, TownTile } from "@acr/shared-types";
 
+import { isAllowedFloorTileKind } from "./buildCatalog";
 import { MAX_LAYOUT_TILES, isLayoutCoordinate } from "./layoutTransfer";
-import { normalizeFloorKindForExport } from "./roomPresets";
 
 export type ExpandDirection = "north" | "south" | "west" | "east" | "all";
 
@@ -105,7 +105,7 @@ export function planRoomExpansion(
   if (tiles.length + addedCount > MAX_LAYOUT_TILES) return { ok: false, errorKey: "build.expand.tooLarge" };
 
   const existing = new Map(tiles.map((tile) => [tileKey(tile.gx, tile.gz), tile.tileKind]));
-  const fallback = normalizeFloorKindForExport(defaultTileKind);
+  const fallback = isAllowedFloorTileKind(defaultTileKind) ? defaultTileKind : "tile_wood";
   const chunks: BuildEditRequest[][] = [];
   let chunk: BuildEditRequest[] = [];
   const appendStrip = (x0: number, x1: number, z0: number, z1: number): void => {
@@ -114,9 +114,10 @@ export function planRoomExpansion(
       for (let gx = x0; gx <= x1; gx += 1) {
         const refGx = clampInt(gx, minGx, maxGx);
         const refGz = clampInt(gz, minGz, maxGz);
-        const tileKind = existing.get(tileKey(refGx, refGz));
+        const rawKind = existing.get(tileKey(refGx, refGz));
+        const tileKind = rawKind && isAllowedFloorTileKind(rawKind) ? rawKind : fallback;
         if (chunk.length === 0) chunks.push(chunk);
-        chunk.push({ kind: "set_tile", tile: { gx, gz, tileKind: tileKind ? normalizeFloorKindForExport(tileKind) : fallback, variant: null } });
+        chunk.push({ kind: "set_tile", tile: { gx, gz, tileKind, variant: null } });
         if (chunk.length === ROOM_EXPAND_CHUNK_LIMIT) chunk = [];
       }
     }

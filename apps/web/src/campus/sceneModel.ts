@@ -53,7 +53,7 @@ export function createDefaultRoomTiles(): TownTile[] {
   for (let gx = 0; gx < DEFAULT_ROOM_TILES.width; gx += 1) {
     for (let gz = 0; gz < DEFAULT_ROOM_TILES.depth; gz += 1) {
       const terrace = gx >= DEFAULT_ROOM_TILES.width - 2 || gz >= DEFAULT_ROOM_TILES.depth - 2;
-      tiles.push({ gx, gz, tileKind: terrace ? "stone" : "wood", variant: null });
+      tiles.push({ gx, gz, tileKind: terrace ? "tile_stone" : "tile_wood", variant: null });
     }
   }
   return tiles;
@@ -72,15 +72,11 @@ export function computeTileBounds(
   let maxGz = base?.maxGz ?? -Infinity;
   for (const obj of objects) {
     if (obj.kind === "rug_pod") {
-      const rawW = obj.metadata.w ?? obj.metadata.width;
-      const rawH = obj.metadata.h ?? obj.metadata.height;
-      const w = typeof rawW === "number" && Number.isInteger(rawW) && rawW >= 1 && rawW <= 32 ? rawW : 4;
-      const h = typeof rawH === "number" && Number.isInteger(rawH) && rawH >= 1 && rawH <= 32 ? rawH : 4;
-      const q = obj.rot % 2 === 1;
-      minGx = Math.min(minGx, obj.gx);
-      minGz = Math.min(minGz, obj.gz);
-      maxGx = Math.max(maxGx, obj.gx + (q ? h : w));
-      maxGz = Math.max(maxGz, obj.gz + (q ? w : h));
+      const rb = rugBounds(obj);
+      minGx = Math.min(minGx, rb.minGx);
+      minGz = Math.min(minGz, rb.minGz);
+      maxGx = Math.max(maxGx, rb.maxGx);
+      maxGz = Math.max(maxGz, rb.maxGz);
     } else if (furniture) {
       for (const cell of placementCells(furniture, obj)) {
         minGx = Math.min(minGx, cell.gx);
@@ -242,7 +238,7 @@ function podRug(
     carpets.sort((a, b) => compareUtf8Bytes(a.id, b.id))[0];
   if (primaryCarpet) {
     // Explicit rugs keep their exact stored bounds (never clipped by a capped floor-sprite budget, P2 #1).
-    return rugBounds(primaryCarpet, furniture);
+    return rugBounds(primaryCarpet);
   }
   const stations = boundsOfCells(podObjects.flatMap((o) => placementCells(furniture, o)));
   const rug = stations && {

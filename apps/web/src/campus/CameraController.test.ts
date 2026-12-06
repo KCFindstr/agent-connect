@@ -196,13 +196,8 @@ export function runCameraControllerTests(): { passed: number } {
   assert(Math.abs(wf.x - VIEW_W / 2) < 1e-6 && Math.abs(wf.y - VIEW_H / 2) < 1e-6, "focusWorldPoint centres an iso world px point");
   passed += 1;
 
-  // 8. Fixed view (rotation is a harmless no-op), bookmarks, and minimap viewport corners.
+  // 8. Bookmarks and minimap viewport corners.
   const fixed = makeCamera();
-  const pinned = fixed.project(3, 0, 8);
-  fixed.rotateBy(1);
-  for (let i = 0; i < 30; i += 1) fixed.update(1 / 60, false);
-  const still = fixed.project(3, 0, 8);
-  assert(Math.abs(still.x - pinned.x) < 1e-9 && Math.abs(still.y - pinned.y) < 1e-9, "rotation requests never move the fixed iso view");
   fixed.focusGridPoint(2, 3, 0, 1.5);
   fixed.update(1 / 60, true);
   fixed.saveBookmark("desk", "Desk");

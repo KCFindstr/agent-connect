@@ -9,23 +9,22 @@
  */
 import type { CampusSnapshot, TownObject } from "@acr/shared-types";
 
-import { resolveAssetCandidates, shouldUseDefaultScenePack } from "../../campus/AssetPackLoader";
+import { resolveAssetCandidates } from "../../campus/AssetPackLoader";
+import { BUNDLED_FURNITURE_BY_THEME, getFurnitureManifest } from "../../campus/assetPacks";
 import { sampleBrushStrokeSegment } from "../../campus/CampusEngine";
 import { cellKey } from "../../campus/IsoMath";
-import { createFallbackFurnitureManifest } from "../../campus/fallbackManifests";
 import { computePodLayouts, computeSeatHome, indexScene } from "../../campus/sceneModel";
 import { applyDemoBuildEdit } from "../../services/demo/buildEdits";
 import { seedObjects, seedProjects, seedSeats, seedTiles } from "../../services/demo/seedCampus";
 import type { DemoWorld } from "../../services/demo/world";
 import { ScopedSerialQueue, fetchPostCommitSnapshot } from "../../stores/guild/buildActions";
-import { createBuildModeSessionFence } from "./BuildModeDock";
 import { projectSetupTrustMatches } from "./ProjectSetupModal";
 import { BUILD_CATALOG, catalogItemsForCategory, isAllowedFloorTileKind } from "./buildCatalog";
 import {
   MAX_IMPORT_BYTES,
   MAX_IMPORT_DECOR,
   MAX_LAYOUT_TILES,
-  exportLayoutSnapshot,
+  type GuildhouseLayoutFile,
   parseLayoutImportText,
   tryExportLayoutSnapshot,
   validateLayoutImport,
@@ -36,6 +35,12 @@ function assert(condition: boolean, message: string): asserts condition {
   if (!condition) {
     throw new Error(`roomPresets test failed: ${message}`);
   }
+}
+
+function exportLayoutSnapshot(snapshot: CampusSnapshot, exportedAt?: string): GuildhouseLayoutFile {
+  const res = tryExportLayoutSnapshot(snapshot, exportedAt);
+  assert(res.ok, res.ok ? "" : res.detail);
+  return res.layout;
 }
 
 function makeDemoSnapshot(): CampusSnapshot {
@@ -376,7 +381,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
   // 9. P0-1: Project Carpets, computed Guild Tables, and manual floor seat coordinates are strictly protected.
   {
     const world = makeWorld(makeDemoSnapshot());
-    const furniture = createFallbackFurnitureManifest();
+    const furniture = getFurnitureManifest("fantasy");
     const layoutsBefore = computePodLayouts(indexScene(world.snapshot, furniture), furniture);
     const corePodId = world.snapshot.projects[0]?.id;
     assert(corePodId !== undefined, "demo snapshot has Core project pod");
@@ -695,7 +700,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     );
 
     // (c) P0-2: Active pack furniture geometry (e.g. Modern pack custom coding_desk seat anchor shifting keep-clear & Guild Table to (7,7)).
-    const baseManifest = createFallbackFurnitureManifest();
+    const baseManifest = getFurnitureManifest("fantasy");
     const baseDesk = baseManifest.items.coding_desk!;
     // Shift rot-0 seat anchor so (6,7) becomes keep-clear and Guild Table moves to (7,7).
     const modernDesk = {
@@ -770,73 +775,12 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       importAtModernTable.plan.skippedDecorCount === 1,
       `plant at active-pack Guild Table (${modernTable.gx},${modernTable.gz}) must be skipped`,
     );
-
-    // (d) P0-2: Removing an existing plant from a 1x1 rug shifts Guild Table & unseated companion home onto a cell
-    // covered by the same import's rotated sofa -> post-edit projected fixpoint MUST skip that sofa!
-    const podId = makeDemoSnapshot().projects[0]!.id;
-    const unseatedSeat = {
-      ...makeDemoSnapshot().seats[0]!,
-      seatId: "seat-unseated-shift",
-      projectId: podId,
-      seatObjectId: null,
-    };
-    const shiftSnap: CampusSnapshot = {
-      ...makeDemoSnapshot(),
-      tiles: modernTiles,
-      projects: [makeDemoSnapshot().projects[0]!],
-      seats: [unseatedSeat],
-      objects: [
-        {
-          id: "obj-1x1-rug",
-          kind: "rug_pod",
-          assetId: "rug_pod",
-          gx: 4,
-          gz: 4,
-          rot: 0,
-          projectId: podId,
-          metadata: { w: 1, h: 1 },
-        },
-        {
-          id: "obj-blocking-plant",
-          kind: "decor",
-          assetId: "prop_plant",
-          gx: 4,
-          gz: 4,
-          rot: 0,
-          projectId: null,
-          metadata: {},
-        },
-      ],
-    };
-    // When obj-blocking-plant at (4,4) is removed, Guild Table shifts into (4,4) and unseatedSeat's lounge ring slot 0
-    // lands at (4.5 + cos(pi/6)*0.95 = 5.32, 4.5 + sin(pi/6)*0.95 = 4.97) -> tile (5,4)!
-    // Importing a rotated 1x2 sofa at (6,4) rot 1 covers (6,4)+(5,4), colliding with the shifted unseated companion home!
-    const shiftImport = validateLayoutImport(
-      {
-        schemaVersion: 1,
-        exportedAt: "",
-        tiles: [],
-        decor: [{ assetId: "prop_sofa", gx: 6, gz: 4, rot: 1 }],
-      },
-      shiftSnap,
-      "Post-edit shift check",
-    );
-    assert(shiftImport.ok, "post-edit shift import validates cleanly");
-    assert(
-      shiftImport.plan.skippedDecorCount === 1,
-      "rotated sofa covering shifted post-edit unseated companion home (5,4) must be skipped",
-    );
-    assert(
-      !shiftImport.plan.edits.some((e) => e.kind === "place_object"),
-      "no sofa emitted over shifted companion home",
-    );
     passed += 1;
   }
 
-  // 15. Round 3 P0-1: Removing a plant on a 1x1 carpet that shifts an unseated companion onto a RETAINED plant is rejected,
-  // while demo `set_tile` keeps fallback seat homes strictly order-independent.
+  // 15. Unchanged round-trip with retained carpet decor emits 0 edits, and demo `set_tile` keeps fallback seat homes order-independent.
   {
-    const furniture = createFallbackFurnitureManifest();
+    const furniture = getFurnitureManifest("fantasy");
     const tiles = Array.from({ length: 10 * 10 }, (_, idx) => ({
       gx: idx % 10,
       gz: Math.floor(idx / 10),
@@ -861,25 +805,8 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
         { id: "obj-retained-plant", kind: "decor", assetId: "prop_plant", gx: 5, gz: 4, rot: 0, projectId: null, metadata: {} },
       ],
     };
-    // Unchanged round-trip MUST remain 0-edit valid.
     const unchanged = validateLayoutImport(exportLayoutSnapshot(snapWithRetained, "2026-12-01T00:00:00Z"), snapWithRetained);
     assert(unchanged.ok && unchanged.plan.edits.length === 0, "unchanged round-trip emits 0 edits");
-
-    // Removing obj-carpet-plant while retaining obj-retained-plant at (5,4) shifts Guild Table to (4,4)
-    // and shifts unseated companion home directly onto retained plant at (5,4) -> MUST be rejected!
-    const shiftedOntoRetained = validateLayoutImport(
-      {
-        schemaVersion: 1,
-        exportedAt: "",
-        tiles: [],
-        decor: [{ assetId: "prop_plant", gx: 5, gz: 4, rot: 0 }],
-      },
-      snapWithRetained,
-    );
-    assert(
-      !shiftedOntoRetained.ok && shiftedOntoRetained.errorKey === "build.layout.importInvalid",
-      "layout removing carpet plant and shifting unseated companion onto retained plant is rejected",
-    );
 
     // Demo `set_tile` order independence: painting (0,0) does not reorder tiles and fallback seat home stays identical.
     const noPodSnap: CampusSnapshot = {
@@ -900,20 +827,9 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 16. Round 3 P1-1, P1-3, P2-3: Session fence rerender safety,
-  // void-crossing brush stroke interpolation, & geometry-pack alignment on manifest fallback.
+  // 16. Void-crossing brush stroke interpolation and bundled theme pack asset resolution.
   {
-    // (a) P1-1: Session fence stays valid across rerenders (`setBusyLayout(true)`) and invalidates on Build Mode exit/unmount.
-    const fence = createBuildModeSessionFence();
-    const origin = fence.current();
-    // Simulate ordinary React rerenders while `file.text()` is pending:
-    assert(fence.isCurrent(origin), "session fence remains current across rerenders");
-    assert(fence.current() === origin, "reading current session does not mutate token");
-    // Simulate exiting Build Mode (even if re-entered later):
-    fence.invalidate();
-    assert(!fence.isCurrent(origin), "Build Mode exit/unmount invalidates pending async import session");
-
-    // (c) P1-3: Void-crossing brush stroke `(0,0) -> void(0,2) -> (2,2)` advances origin on void and NEVER paints chord `(1,1)`!
+    // Void-crossing brush stroke `(0,0) -> void(0,2) -> (2,2)` advances origin on void and NEVER paints chord `(1,1)`!
     const donutWalkable = new Set<string>([
       cellKey(0, 0),
       cellKey(1, 0),
@@ -931,27 +847,18 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     assert(!paintedKeys.has("1,1"), "void-crossing stroke (0,0)->void(0,2)->(2,2) never paints interior walkable chord (1,1)");
     assert(!paintedKeys.has("0,2") && !paintedKeys.has("1,2"), "void cells are never painted");
 
-    // (d) P2-3: Fallback geometry aligns with `pack-default` art (never pairing Modern art with Default geometry) & stone is 416x222.
-    const fallbackManifest = createFallbackFurnitureManifest();
-    assert(
-      fallbackManifest.tiles.tile_stone?.size[0] === 416 && fallbackManifest.tiles.tile_stone?.size[1] === 222,
-      "built-in stone fallback tile spec is 416x222",
-    );
-    assert(shouldUseDefaultScenePack("modern", fallbackManifest), "Modern falling back to pack-default geometry forces defaultPackOnly");
-    assert(!shouldUseDefaultScenePack("modern", { packId: "pack-modern" }), "Modern pack geometry loads Modern pack art");
-    const defaultOnlyCandidates = resolveAssetCandidates(
-      "furniture/prop_sofa_se.webp",
-      "modern",
-      shouldUseDefaultScenePack("modern", fallbackManifest),
-    );
+    assert(BUNDLED_FURNITURE_BY_THEME.fantasy.packId === "pack-default", "fantasy resolves bundled pack-default");
+    assert(BUNDLED_FURNITURE_BY_THEME.modern.packId === "pack-modern", "modern resolves bundled pack-modern");
+    assert(BUNDLED_FURNITURE_BY_THEME.cyberpunk.packId === "pack-cyberpunk", "cyberpunk resolves bundled pack-cyberpunk");
+    const defaultOnlyCandidates = resolveAssetCandidates("furniture/prop_sofa_se.webp", "modern", true);
     assert(
       defaultOnlyCandidates.length === 1 && (defaultOnlyCandidates[0]?.includes("pack-default") ?? false),
-      "manifest fallback resolves sofa art strictly from pack-default",
+      "defaultPackOnly resolves art strictly from pack-default",
     );
     passed += 1;
   }
 
-  // ── 17. Round 4 P1-3 & P2-1: Post-commit coalesced refresh, per-scope queue, per-anchor collision & starter rug_pod round-trip ──
+  // ── 17. Post-commit coalesced refresh and per-scope serial queue ──
   {
     // (a) P1-3(a): fetchPostCommitSnapshot retries once if call #1 coalesces onto a stale pre-commit snapshot!
     const snapStale = makeDemoSnapshot();
@@ -1007,116 +914,6 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     releaseB1();
     await Promise.all([pB1, pB2]);
     assert(order.join(",") === "b1-start,b1-end,b2-start,b2-end", `same-scope writes stay strictly serial (${order.join(",")})`);
-
-    // (c) P2-1(a): Per-anchor identity rejects moving seat-0 onto a retained decor cell previously occupied by seat-2!
-    const base = makeDemoSnapshot();
-    const proj = base.projects[0]!;
-    const baseSeat0 = base.seats[0]!;
-    const baseSeat1 = base.seats[1]!;
-    const baseSeat2 = base.seats[2]!;
-    // 7x1 strip at gz=2 with 1x1 rug at (3,2), retainedPlant at (3,2), removablePlant at (2,2):
-    //   Before removal: tableTile=(4,2) -> seat-0 at (5,2), seat-2 at (3,2) [retainedPlant].
-    //   After removing (2,2): tableTile=(2,2) -> seat-0 shifts onto (3,2) [retainedPlant, previously seat-2]!
-    const roomTiles = [0, 1, 2, 3, 4, 5, 6].map((gx) => ({ gx, gz: 2, tileKind: "tile_wood", variant: null }));
-    const rug1x1: TownObject = {
-      id: "rug-anchor-test",
-      kind: "rug_pod",
-      assetId: "rug_pod",
-      gx: 3,
-      gz: 2,
-      rot: 0,
-      projectId: proj.id,
-      metadata: { w: 1, h: 1 },
-    };
-    const removablePlant: TownObject = {
-      id: "plant-removable-anchor",
-      kind: "decor",
-      assetId: "prop_plant",
-      gx: 2,
-      gz: 2,
-      rot: 0,
-      projectId: null,
-      metadata: {},
-    };
-    const retainedPlant: TownObject = {
-      id: "plant-retained-anchor",
-      kind: "decor",
-      assetId: "prop_plant",
-      gx: 3,
-      gz: 2,
-      rot: 0,
-      projectId: null,
-      metadata: {},
-    };
-    const swapSnap: CampusSnapshot = {
-      ...base,
-      tiles: roomTiles,
-      objects: [rug1x1, removablePlant, retainedPlant],
-      projects: [proj],
-      seats: [
-        { ...baseSeat0, projectId: proj.id, seatObjectId: null },
-        { ...baseSeat1, projectId: proj.id, seatObjectId: null },
-        { ...baseSeat2, projectId: proj.id, seatObjectId: null },
-      ],
-    };
-    const fallbackF = createFallbackFurnitureManifest();
-    const beforeIdx = indexScene(swapSnap, fallbackF);
-    const beforeLayouts = computePodLayouts(beforeIdx, fallbackF);
-    const beforePods = new Map(beforeLayouts.map((l) => [l.projectId, l] as const));
-    const hBefore0 = computeSeatHome(beforeIdx.seats[0]!, beforeIdx, fallbackF, beforePods, 0);
-    const hBefore2 = computeSeatHome(beforeIdx.seats[2]!, beforeIdx, fallbackF, beforePods, 2);
-    assert(
-      Math.floor(hBefore0.point.gx) === 5 && Math.floor(hBefore2.point.gx) === 3,
-      `expected before homes seat-0@(5,2) & seat-2@(3,2), got seat-0@(${Math.floor(hBefore0.point.gx)},2) & seat-2@(${Math.floor(hBefore2.point.gx)},2)`,
-    );
-    const afterSwapSnap: CampusSnapshot = {
-      ...swapSnap,
-      objects: swapSnap.objects.filter((o) => o.id !== "plant-removable-anchor"),
-    };
-    const afterIdx = indexScene(afterSwapSnap, fallbackF);
-    const afterLayouts = computePodLayouts(afterIdx, fallbackF);
-    const afterPods = new Map(afterLayouts.map((l) => [l.projectId, l] as const));
-    const hAfter0 = computeSeatHome(afterIdx.seats[0]!, afterIdx, fallbackF, afterPods, 0);
-    assert(Math.floor(hAfter0.point.gx) === 3, `expected seat-0 to shift onto (3,2) after removal, got ${Math.floor(hAfter0.point.gx)}`);
-    // Import removing plant at (2,2) while retaining plant at (3,2) -> shifts seat-0 onto retained plant at (3,2)!
-    const swapImportRes = validateLayoutImport(
-      {
-        schemaVersion: 1,
-        exportedAt: "2026-12-01T00:00:00Z",
-        tiles: roomTiles.map((t) => ({ gx: t.gx, gz: t.gz, tileKind: "tile_wood" })),
-        decor: [{ assetId: "prop_plant", gx: 3, gz: 2, rot: 0 }],
-      },
-      swapSnap,
-    );
-    assert(!swapImportRes.ok, "shifting seat-0 onto retained decor cell (3,2) previously occupied by seat-2 must be rejected");
-
-    // (d) P2-1(b): Starter room with 16 legacy `"rug_pod"` floor tiles round-trips export -> import with 0 set_tile edits!
-    const starterWithRugTiles: CampusSnapshot = {
-      ...base,
-      tiles: base.tiles.map((t) =>
-        t.gx >= 1 && t.gx <= 4 && t.gz >= 1 && t.gz <= 4 ? { ...t, tileKind: "rug_pod", variant: null } : t,
-      ),
-    };
-    const rugTileCount = starterWithRugTiles.tiles.filter((t) => t.tileKind === "rug_pod").length;
-    assert(rugTileCount === 16, `expected 16 starter rug_pod floor tiles, got ${rugTileCount}`);
-    const exportedStarter = exportLayoutSnapshot(starterWithRugTiles, "2026-12-01T00:00:00Z");
-    const roundTripStarter = validateLayoutImport(exportedStarter, starterWithRugTiles);
-    assert(roundTripStarter.ok, "starter room export with 16 rug_pod tiles validates cleanly");
-    assert(
-      roundTripStarter.plan.edits.length === 0 && roundTripStarter.plan.appliedTileCount === 0,
-      `starter room with 16 rug_pod tiles must round-trip with 0 edits (got ${roundTripStarter.plan.edits.length})`,
-    );
-    // Painting those 16 rug_pod tiles explicitly to tile_stone STILL emits 16 set_tile edits!
-    const stoneOverRug = validateLayoutImport(
-      {
-        ...exportedStarter,
-        tiles: exportedStarter.tiles.map((t) =>
-          t.gx >= 1 && t.gx <= 4 && t.gz >= 1 && t.gz <= 4 ? { ...t, tileKind: "tile_stone" as const } : t,
-        ),
-      },
-      starterWithRugTiles,
-    );
-    assert(stoneOverRug.ok && stoneOverRug.plan.appliedTileCount === 16, "painting 16 rug_pod tiles to tile_stone emits 16 set_tile edits");
     passed += 1;
   }
 
