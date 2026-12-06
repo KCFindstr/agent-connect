@@ -3339,11 +3339,6 @@ pub struct PinnedDbSource {
     pub file_name: std::ffi::OsString,
 }
 
-#[cfg(all(feature = "sqlite", unix))]
-pub(crate) use crate::sqlite::unix_files::DirectSqliteFile;
-#[cfg(all(feature = "sqlite", windows))]
-pub(crate) type DirectSqliteFile = fs::File;
-
 impl PinnedDbSource {
     pub fn child_file_identity_no_follow(
         &self,
@@ -3364,7 +3359,7 @@ impl PinnedDbSource {
     pub(crate) fn open_data_sidecar(
         &self,
         name: &std::ffi::OsStr,
-    ) -> CoreResult<Option<DirectSqliteFile>> {
+    ) -> CoreResult<Option<fs::File>> {
         self.open_verified_child(name, false, false, true)
     }
 
@@ -3376,21 +3371,9 @@ impl PinnedDbSource {
 
     /// Opens the DB for actual data access and verifies it against the original pin.
     #[cfg(feature = "sqlite")]
-    pub(crate) fn open_database_for_read(&self) -> CoreResult<DirectSqliteFile> {
+    pub(crate) fn open_database_for_read(&self) -> CoreResult<fs::File> {
         self.open_verified_child(&self.file_name, false, false, true)?
             .ok_or_else(|| CoreError::NotFound(format!("database `{}`", self.path.display())))
-    }
-
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn open_lease_file(
-        &self,
-        name: &std::ffi::OsStr,
-        create: bool,
-    ) -> CoreResult<DirectSqliteFile> {
-        self.open_verified_child(name, true, create, false)?
-            .ok_or_else(|| {
-                CoreError::NotFound(format!("writer lease file `{}`", name.to_string_lossy()))
-            })
     }
 
     #[cfg(feature = "sqlite")]
@@ -3400,7 +3383,7 @@ impl PinnedDbSource {
         write: bool,
         create: bool,
         share_delete: bool,
-    ) -> CoreResult<Option<DirectSqliteFile>> {
+    ) -> CoreResult<Option<fs::File>> {
         let before = self.child_file_identity_no_follow(name)?;
         #[cfg(windows)]
         let opened = open_windows_child(
@@ -3421,16 +3404,14 @@ impl PinnedDbSource {
         #[cfg(unix)]
         let opened = {
             let _ = share_delete;
-            DirectSqliteFile::open(name, before, || {
-                let access = if write { libc::O_RDWR } else { libc::O_RDONLY };
-                let flags = access
-                    | if create && before.is_none() {
-                        libc::O_CREAT | libc::O_EXCL
-                    } else {
-                        0
-                    };
-                open_db_child(&self.parent_handle, name, flags)
-            })?
+            let access = if write { libc::O_RDWR } else { libc::O_RDONLY };
+            let flags = access
+                | if create && before.is_none() {
+                    libc::O_CREAT | libc::O_EXCL
+                } else {
+                    0
+                };
+            open_db_child(&self.parent_handle, name, flags)?
         };
         if let Some(ref file) = opened {
             self.verify_open_child(file, name, before)?;
@@ -3448,72 +3429,13 @@ impl PinnedDbSource {
         expected: Option<FileIdentity>,
     ) -> CoreResult<FileIdentity> {
         let (id, _) = checked_db_file(file, name)?;
-        self.verify_child_id(name, id, expected)?;
-        Ok(id)
-    }
-
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn verify_child_id(
-        &self,
-        name: &std::ffi::OsStr,
-        id: FileIdentity,
-        expected: Option<FileIdentity>,
-    ) -> CoreResult<()> {
         if expected.is_some_and(|expected| expected != id)
             || (name == self.file_name && self.file_id != id)
             || self.child_file_identity_no_follow(name)? != Some(id)
         {
             return Err(db_child_changed(name));
         }
-        Ok(())
-    }
-
-    #[cfg(feature = "sqlite")]
-    pub(crate) fn try_clone(&self) -> CoreResult<Self> {
-        (|| -> std::io::Result<Self> {
-            Ok(Self {
-                parent_handle: self.parent_handle.try_clone()?,
-                #[cfg(windows)]
-                _ancestors: self
-                    ._ancestors
-                    .iter()
-                    .map(fs::File::try_clone)
-                    .collect::<Result<_, _>>()?,
-                #[cfg(windows)]
-                _file: self._file.try_clone()?,
-                _snapshot_directory: self._snapshot_directory.clone(),
-                path: self.path.clone(),
-                parent_id: self.parent_id,
-                file_id: self.file_id,
-                file_name: self.file_name.clone(),
-            })
-        })()
-        .map_err(|err| CoreError::Storage(format!("duplicating pinned database handles: {err}")))
-    }
-
-    #[cfg(all(feature = "sqlite", unix))]
-    pub(crate) fn parent_fd(&self) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
-        self.parent_handle.as_raw_fd()
-    }
-
-    #[cfg(all(feature = "sqlite", windows))]
-    pub(crate) fn open_windows_vfs_child(
-        &self,
-        name: &std::ffi::OsStr,
-        access: u32,
-        share: u32,
-        disposition: u32,
-    ) -> std::io::Result<Option<fs::File>> {
-        open_windows_child(
-            &self.parent_handle,
-            name,
-            access,
-            share,
-            disposition,
-            0x40,
-            std::ptr::null_mut(),
-        )
+        Ok(id)
     }
 
     pub fn pin(db: &Path) -> CoreResult<Self> {
@@ -3589,18 +3511,6 @@ impl PinnedDbSource {
             use std::os::fd::AsRawFd;
             let parent_handle = open_dir_no_follow_walk(parent, false)?;
             if create && inspect_db_child(&parent_handle, &file_name)?.is_none() {
-                // Create only a fresh inode and retire its descriptor under the active-file
-                // registry lock so a concurrent same-process pager cannot open and acquire
-                // POSIX locks on the new inode before `close()` completes.
-                #[cfg(feature = "sqlite")]
-                crate::sqlite::unix_files::create_closed_under_registry(|| {
-                    open_db_child(
-                        &parent_handle,
-                        &file_name,
-                        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                    )
-                })?;
-                #[cfg(not(feature = "sqlite"))]
                 open_db_child(
                     &parent_handle,
                     &file_name,

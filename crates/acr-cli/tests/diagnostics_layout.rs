@@ -317,18 +317,19 @@ fn child_process_helper() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            for lock_path in [Path::new(&db), Path::new(&legacy_lock)] {
-                let probe = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(lock_path)
-                    .unwrap();
-                assert!(
-                    matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
-                    "expected live writer lock to block external lock probe on {}",
-                    lock_path.display()
-                );
-            }
+            let lock_probe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(Path::new(&legacy_lock))
+                .unwrap();
+            assert!(
+                matches!(
+                    lock_probe.try_lock(),
+                    Err(std::fs::TryLockError::WouldBlock)
+                ),
+                "expected live writer lock to block external lock probe on {}",
+                Path::new(&legacy_lock).display()
+            );
             // Probe SQLite's shared OS byte-range DMS lock at byte 128 of `-shm` BEFORE
             // opening SQLite in the child (on Unix, a missing DMS lock would let SQLite's
             // first-opener path reset `-shm`, and `journal_mode=DELETE` alone only checks the
@@ -432,9 +433,9 @@ async fn doctor_reports_wal_health_under_writer_lock_and_only_scans_path() {
     assert_eq!(sample_file_in_child(&wal), wal_before);
     assert_eq!(sample_file_in_child(&shm), shm_before);
     assert!(SqliteStore::open_for_maintenance(&db).await.is_err());
-    // Verify from a separate process that both writer leases (`guild.sqlite` and `guild.lock`),
-    // SQLite's shared OS byte-range DMS lock at byte 128 of `guild.sqlite-shm`, AND the DB-file
-    // SHARED lock all survived the live probes.
+    // Verify from a separate process that the writer `.lock` lease, SQLite's shared OS
+    // byte-range DMS lock at byte 128 of `guild.sqlite-shm`, AND the DB-file SHARED lock
+    // all survived the live probes.
     assert_writer_locks_held_in_child(&db, &shm, &legacy_lock);
 
     writer.close().await;
@@ -817,42 +818,30 @@ fn doctor_checkpoint_refuses_a_nonempty_rollback_journal() {
 }
 
 #[test]
-fn doctor_checkpoint_respects_a_legacy_writer_lease_and_refuses_a_linked_lock() {
-    let dir = std::env::temp_dir().join(format!("acr-doctor-legacy-lease-{}", Uuid::new_v4()));
+fn doctor_checkpoint_respects_writer_lease() {
+    let dir = std::env::temp_dir().join(format!("acr-doctor-writer-lease-{}", Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     let db = dir.join("guild.sqlite");
     let writer = TestSqlite::open(&db);
     writer.exec("CREATE TABLE projects(id);");
     drop(writer);
     let lock = dir.join("guild.lock");
-    let legacy = std::fs::File::create_new(&lock).unwrap();
-    legacy.try_lock().unwrap();
-    let checkpoint = || {
-        let output = command(&dir)
-            .args(["doctor", "--checkpoint", "--json", "--db"])
-            .arg(&db)
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["databaseReadable"], true);
-        assert!(report["checkpoint"].is_null());
-        report
-    };
-    assert!(checkpoint()["checkpointError"]
+    let held = std::fs::File::create_new(&lock).unwrap();
+    held.try_lock().unwrap();
+    let output = command(&dir)
+        .args(["doctor", "--checkpoint", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["databaseReadable"], true);
+    assert!(report["checkpoint"].is_null());
+    assert!(report["checkpointError"]
         .as_str()
         .unwrap()
         .contains("requires the daemon to be stopped"));
-    drop(legacy);
-    std::fs::remove_file(&lock).unwrap();
-    let unrelated = dir.join("unrelated");
-    std::fs::write(&unrelated, b"unchanged").unwrap();
-    std::fs::hard_link(&unrelated, &lock).unwrap();
-    assert!(checkpoint()["checkpointError"]
-        .as_str()
-        .unwrap()
-        .contains("exactly one hard link"));
-    assert_eq!(std::fs::read(unrelated).unwrap(), b"unchanged");
+    drop(held);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

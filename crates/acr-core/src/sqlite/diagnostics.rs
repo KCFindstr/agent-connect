@@ -9,13 +9,13 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::artifact_fs::{
-    checked_db_file, DirectSqliteFile, FileIdentity, PinnedDbSource, PrivateSqliteDirectory,
+    checked_db_file, FileIdentity, PinnedDbSource, PrivateSqliteDirectory,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
 
 use super::SqliteStore;
 use super::{
-    open_guarded_connection, sidecar_name, sqlite_sidecar_identities, verify_sqlite_sidecars, vfs,
+    open_sqlite_connection, sidecar_name, sqlite_sidecar_identities, verify_sqlite_sidecars,
     DiskWriterLease, SqliteFileHandle,
 };
 
@@ -64,8 +64,8 @@ impl SqliteStore {
     ) -> CoreResult<DatabaseDiagnostics> {
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
         let snapshot = Snapshot::capture(pinned)?;
-        let guard = vfs::GuardedVfs::register(&snapshot.source, vfs::VfsMode::Reader, None)?;
-        let mut conn = open_guarded_connection(&guard, true, !snapshot.has_wal).await?;
+        let mut conn =
+            open_sqlite_connection(&snapshot.source.path, true, !snapshot.has_wal).await?;
         let result = Self::inspect_snapshot(&mut conn, &snapshot).await;
         let closed = conn.close().await;
         let diagnostics = result?;
@@ -174,7 +174,7 @@ impl SqliteStore {
     pub async fn checkpoint_pinned_database(
         pinned: &PinnedDbSource,
     ) -> CoreResult<WalCheckpointOutcome> {
-        let lease = DiskWriterLease::acquire(pinned).map_err(|err| match err {
+        let _lease = DiskWriterLease::acquire(&pinned.path).map_err(|err| match err {
             CoreError::Rejected {
                 code: RejectionCode::WriterLeaseHeld,
                 message,
@@ -184,7 +184,6 @@ impl SqliteStore {
             ),
             other => other,
         })?;
-        let lease = Arc::new(lease);
         let wal_name = sidecar_name(pinned, "-wal");
         let original_wal = pinned.open_data_sidecar(&wal_name)?;
         let wal_sample = original_wal
@@ -201,18 +200,17 @@ impl SqliteStore {
                 ));
             }
         }
-        let wal_mode = read_wal_mode(SqliteFileHandle::from_file(&lease.db))?;
+        let wal_mode = {
+            let db_file = pinned.open_database_for_read()?;
+            read_wal_mode(SqliteFileHandle::from_file(&db_file))?
+        };
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
 
         let before = sqlite_sidecar_identities(pinned)?;
         if before[0] != wal_sample.map(|(id, _)| id) {
             return Err(sidecars_changed());
         }
-        let guard = vfs::GuardedVfs::register(pinned, vfs::VfsMode::Checkpoint, Some(lease))?;
-        if !guard.matches_sidecars(before) {
-            return Err(sidecars_changed());
-        }
-        let mut conn = open_guarded_connection(&guard, !wal_mode, false).await?;
+        let mut conn = open_sqlite_connection(&pinned.path, !wal_mode, false).await?;
         disable_checkpoint_on_close(&mut conn).await?;
         if wal_mode {
             // Initialize the existing WAL pager without changing the journal mode or schema.
@@ -228,16 +226,6 @@ impl SqliteStore {
             .any(|(old, current)| old.is_some() && old != current)
         {
             return Err(sidecars_changed());
-        }
-        if wal_mode {
-            let wal = vfs::file_handle(&mut conn, true).await?.ok_or_else(|| {
-                CoreError::Storage(
-                    "SQLite WAL VFS handle unavailable after pager initialization".into(),
-                )
-            })?;
-            if during[0] != Some(SqliteFileHandle(wal).metadata(&wal_name)?.0) {
-                return Err(sidecars_changed());
-            }
         }
 
         let checkpoint = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -337,10 +325,6 @@ impl SqliteFileHandle {
             use std::os::windows::io::AsRawHandle;
             Self(file.as_raw_handle() as isize)
         }
-    }
-
-    fn from_direct(file: &DirectSqliteFile) -> Self {
-        Self::from_file(file)
     }
 
     fn read_at(self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
@@ -602,8 +586,8 @@ impl Snapshot {
                 .transpose()?;
             let wal_bytes = wal_meta.map(|(_, bytes)| bytes);
             let shm_bytes = shm_meta.map(|(_, bytes)| bytes);
-            let wal = wal_file.as_ref().map(SqliteFileHandle::from_direct);
-            let shm = shm_file.as_ref().map(SqliteFileHandle::from_direct);
+            let wal = wal_file.as_ref().map(SqliteFileHandle::from_file);
+            let shm = shm_file.as_ref().map(SqliteFileHandle::from_file);
             let (published, copy_bytes) = if let Some(shm) = shm {
                 let Some(index) = published_wal_index(shm)? else {
                     continue;
@@ -763,36 +747,6 @@ mod tests {
             freelist_count * diagnostics.page_size
         );
         drop(writer);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn diagnostics_refuse_an_in_process_sqlite_database_until_the_last_close() {
-        let dir = std::env::temp_dir().join(format!("acr-doctor-active-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let db = dir.join("guild.sqlite");
-        let writer = SqliteStore::open(&db, false).await.unwrap();
-        let pinned = PinnedDbSource::pin(&db).unwrap();
-        let reader = vfs::GuardedVfs::register(&pinned, vfs::VfsMode::Reader, None).unwrap();
-        let mut conn = open_guarded_connection(&reader, true, false).await.unwrap();
-        sqlx::query("PRAGMA schema_version")
-            .execute(&mut conn)
-            .await
-            .unwrap();
-        drop(reader);
-
-        for _ in 0..2 {
-            let error = SqliteStore::inspect_database(&db).await.unwrap_err();
-            assert_eq!(error.to_wire_rejection().code, RejectionCode::Conflict);
-            assert!(error
-                .to_string()
-                .contains("SQLite has it open in this process"));
-            writer.close().await;
-        }
-        conn.close().await.unwrap();
-        let diagnostics = SqliteStore::inspect_database(&db).await.unwrap();
-        assert_eq!(diagnostics.quick_check, ["ok"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
