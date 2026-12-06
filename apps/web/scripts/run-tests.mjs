@@ -150,6 +150,14 @@ try {
   const artifactRes = await artifactMod.runArtifactPreviewTests();
   console.log(`PASS artifactPreview.test.tsx (${artifactRes.passed} groups)`);
 
+  const fullscreenMod = await server.ssrLoadModule("/src/features/settings/windowFullscreen.test.ts");
+  const fullscreenRes = await fullscreenMod.runWindowFullscreenTests();
+  console.log(`PASS windowFullscreen.test.ts (${fullscreenRes.passed} groups)`);
+
+  const drawerBoundsMod = await server.ssrLoadModule("/src/ui/lib/drawerBounds.test.ts");
+  const drawerBoundsRes = drawerBoundsMod.runDrawerBoundsTests();
+  console.log(`PASS drawerBounds.test.ts (${drawerBoundsRes.passed} groups)`);
+
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const enKeys = Object.keys(en);
   const zhKeys = Object.keys(zhCN);

@@ -1,11 +1,660 @@
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use acr_core::error::{CoreError, CoreRejection, RejectionCode};
 use serde::{Deserialize, Serialize};
-use tauri::{State, Url, WebviewWindow};
+use tauri::{
+    Emitter, LogicalPosition, LogicalSize, Manager, Monitor, State, Url, WebviewWindow, Window,
+    WindowEvent,
+};
 use tauri_plugin_notification::NotificationExt;
+
+pub(crate) const DEFAULT_WINDOW_WIDTH: u32 = 1440;
+pub(crate) const DEFAULT_WINDOW_HEIGHT: u32 = 900;
+pub(crate) const MIN_WINDOW_WIDTH: u32 = 960;
+pub(crate) const MIN_WINDOW_HEIGHT: u32 = 600;
+pub(crate) const MAX_WINDOW_WIDTH: u32 = 7680;
+pub(crate) const MAX_WINDOW_HEIGHT: u32 = 4320;
+const WINDOW_STATE_SCHEMA_VERSION: u32 = 1;
+const WINDOW_STATE_FILE: &str = "window-state.json";
+const MAX_WINDOW_STATE_BYTES: u64 = 16 * 1024;
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
+pub(crate) const WINDOW_FULLSCREEN_EVENT: &str = "acr://window-fullscreen";
+
+fn default_schema_version() -> u32 {
+    WINDOW_STATE_SCHEMA_VERSION
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LogicalRect {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NormalWindowBounds {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) y: Option<i32>,
+}
+
+impl Default for NormalWindowBounds {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            x: None,
+            y: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PersistedWindowState {
+    #[serde(default = "default_schema_version")]
+    pub(crate) schema_version: u32,
+    #[serde(default)]
+    pub(crate) normal: NormalWindowBounds,
+    #[serde(default)]
+    pub(crate) maximized: bool,
+    #[serde(default)]
+    pub(crate) fullscreen: bool,
+}
+
+impl Default for PersistedWindowState {
+    fn default() -> Self {
+        Self {
+            schema_version: WINDOW_STATE_SCHEMA_VERSION,
+            normal: NormalWindowBounds::default(),
+            maximized: false,
+            fullscreen: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FullscreenEventPayload {
+    fullscreen: bool,
+}
+
+pub(crate) fn window_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(WINDOW_STATE_FILE)
+}
+
+pub(crate) fn effective_min_size(
+    work_area: Option<LogicalRect>,
+    frame_overhead: (u32, u32),
+) -> (u32, u32) {
+    match work_area {
+        Some(area) => {
+            let avail_w = area.width.saturating_sub(frame_overhead.0).max(1);
+            let avail_h = area.height.saturating_sub(frame_overhead.1).max(1);
+            (MIN_WINDOW_WIDTH.min(avail_w), MIN_WINDOW_HEIGHT.min(avail_h))
+        }
+        None => (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
+    }
+}
+
+fn intersection_area(a: LogicalRect, b: LogicalRect) -> u64 {
+    let a_left = i64::from(a.x);
+    let a_top = i64::from(a.y);
+    let a_right = a_left + i64::from(a.width);
+    let a_bottom = a_top + i64::from(a.height);
+
+    let b_left = i64::from(b.x);
+    let b_top = i64::from(b.y);
+    let b_right = b_left + i64::from(b.width);
+    let b_bottom = b_top + i64::from(b.height);
+
+    let overlap_w = (a_right.min(b_right) - a_left.max(b_left)).max(0) as u64;
+    let overlap_h = (a_bottom.min(b_bottom) - a_top.max(b_top)).max(0) as u64;
+    overlap_w.saturating_mul(overlap_h)
+}
+
+pub(crate) fn select_target_work_area(
+    bounds: NormalWindowBounds,
+    monitors: &[LogicalRect],
+    fallback: Option<LogicalRect>,
+) -> Option<LogicalRect> {
+    if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+        let candidate = LogicalRect {
+            x,
+            y,
+            width: bounds.width.clamp(1, MAX_WINDOW_WIDTH),
+            height: bounds.height.clamp(1, MAX_WINDOW_HEIGHT),
+        };
+        if let Some((best, area)) = monitors
+            .iter()
+            .copied()
+            .map(|monitor| (monitor, intersection_area(candidate, monitor)))
+            .max_by_key(|(_, area)| *area)
+        {
+            if area > 0 {
+                return Some(best);
+            }
+        }
+    }
+    fallback.or_else(|| monitors.first().copied())
+}
+
+pub(crate) fn clamp_normal_bounds(
+    bounds: NormalWindowBounds,
+    work_area: Option<LogicalRect>,
+    frame_overhead: (u32, u32),
+) -> NormalWindowBounds {
+    let Some(area) = work_area else {
+        let width = bounds.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        let height = bounds.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        let (x, y) = match (bounds.x, bounds.y) {
+            (Some(px), Some(py)) if (-16_384..=16_384).contains(&px) && (-16_384..=16_384).contains(&py) => {
+                (Some(px), Some(py))
+            }
+            _ => (None, None),
+        };
+        return NormalWindowBounds { width, height, x, y };
+    };
+
+    let avail_inner_w = area.width.saturating_sub(frame_overhead.0).max(1);
+    let avail_inner_h = area.height.saturating_sub(frame_overhead.1).max(1);
+    let max_w = avail_inner_w.min(MAX_WINDOW_WIDTH).max(1);
+    let max_h = avail_inner_h.min(MAX_WINDOW_HEIGHT).max(1);
+    let (min_w, min_h) = effective_min_size(Some(area), frame_overhead);
+    let width = bounds.width.clamp(min_w.min(max_w), max_w);
+    let height = bounds.height.clamp(min_h.min(max_h), max_h);
+
+    let outer_w = width.saturating_add(frame_overhead.0).min(area.width);
+    let outer_h = height.saturating_add(frame_overhead.1).min(area.height);
+    let max_x = i64::from(area.x) + i64::from(area.width.saturating_sub(outer_w));
+    let max_y = i64::from(area.y) + i64::from(area.height.saturating_sub(outer_h));
+    let min_x = i64::from(area.x);
+    let min_y = i64::from(area.y);
+
+    let (x, y) = match (bounds.x, bounds.y) {
+        (Some(px), Some(py)) => {
+            let cx = i64::from(px).clamp(min_x, max_x) as i32;
+            let cy = i64::from(py).clamp(min_y, max_y) as i32;
+            (Some(cx), Some(cy))
+        }
+        _ => (None, None),
+    };
+
+    NormalWindowBounds { width, height, x, y }
+}
+
+fn load_window_state_from_path(path: &Path) -> Option<PersistedWindowState> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_WINDOW_STATE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let parsed: PersistedWindowState = serde_json::from_slice(&bytes).ok()?;
+    if parsed.schema_version != WINDOW_STATE_SCHEMA_VERSION {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn save_window_state_to_path(path: &Path, state: &PersistedWindowState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(state)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    bytes.push(b'\n');
+
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &bytes)?;
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let write_result = std::fs::write(path, &bytes);
+        let _ = std::fs::remove_file(&tmp_path);
+        write_result?;
+    }
+    Ok(())
+}
+
+fn monitor_work_area_logical(monitor: &Monitor) -> LogicalRect {
+    let scale = monitor.scale_factor();
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let area = monitor.work_area();
+    let pos = area.position.to_logical::<f64>(scale);
+    let size = area.size.to_logical::<f64>(scale);
+    LogicalRect {
+        x: pos.x.round() as i32,
+        y: pos.y.round() as i32,
+        width: size.width.floor().max(1.0) as u32,
+        height: size.height.floor().max(1.0) as u32,
+    }
+}
+
+fn collect_monitor_areas(window: &WebviewWindow) -> (Vec<LogicalRect>, Option<LogicalRect>) {
+    let monitors = window
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(monitor_work_area_logical)
+        .collect::<Vec<_>>();
+    let fallback = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map(|monitor| monitor_work_area_logical(&monitor));
+    (monitors, fallback)
+}
+
+fn safe_scale_factor(window: &WebviewWindow) -> f64 {
+    window
+        .scale_factor()
+        .ok()
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0)
+}
+
+fn frame_overhead_logical(window: &WebviewWindow) -> (u32, u32) {
+    let scale = safe_scale_factor(window);
+    let Ok(outer) = window.outer_size() else {
+        return (0, 0);
+    };
+    let Ok(inner) = window.inner_size() else {
+        return (0, 0);
+    };
+    let outer_l = outer.to_logical::<f64>(scale);
+    let inner_l = inner.to_logical::<f64>(scale);
+    let dw = (outer_l.width - inner_l.width).max(0.0).ceil() as u32;
+    let dh = (outer_l.height - inner_l.height).max(0.0).ceil() as u32;
+    (dw.min(64), dh.min(120))
+}
+
+fn capture_live_normal_bounds(window: &WebviewWindow) -> Option<NormalWindowBounds> {
+    if !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let scale = safe_scale_factor(window);
+    let inner = window.inner_size().ok()?.to_logical::<f64>(scale);
+    let width = inner.width.round();
+    let height = inner.height.round();
+    if !width.is_finite() || !height.is_finite() || width < 320.0 || height < 240.0 {
+        return None;
+    }
+    let (x, y) = window
+        .outer_position()
+        .ok()
+        .map(|pos| pos.to_logical::<f64>(scale))
+        .and_then(|pos| {
+            let rx = pos.x.round() as i32;
+            let ry = pos.y.round() as i32;
+            // Ignore Win32 iconic/minimized sentinel coordinates (-32000).
+            if rx <= -16_000 || ry <= -16_000 {
+                None
+            } else {
+                Some((Some(rx), Some(ry)))
+            }
+        })
+        .unwrap_or((None, None));
+    Some(NormalWindowBounds {
+        width: (width as u32).clamp(1, MAX_WINDOW_WIDTH),
+        height: (height as u32).clamp(1, MAX_WINDOW_HEIGHT),
+        x,
+        y,
+    })
+}
+
+fn apply_min_size(window: &WebviewWindow, work_area: Option<LogicalRect>, overhead: (u32, u32)) {
+    let (min_w, min_h) = effective_min_size(work_area, overhead);
+    let _ = window.set_min_size(Some(LogicalSize::new(f64::from(min_w), f64::from(min_h))));
+}
+
+struct WindowStateInner {
+    path: Option<PathBuf>,
+    state: PersistedWindowState,
+    has_persisted_file: bool,
+    last_emitted_fullscreen: Option<bool>,
+    save_generation: u64,
+    dirty: bool,
+    reconciling: bool,
+}
+
+pub(crate) struct WindowStateManager(Mutex<WindowStateInner>);
+
+struct ReconcileGuard<'a>(&'a WindowStateManager);
+
+impl Drop for ReconcileGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.0 .0.lock() {
+            inner.reconciling = false;
+        }
+    }
+}
+
+impl WindowStateManager {
+    pub(crate) fn load(path: PathBuf) -> Self {
+        let loaded = load_window_state_from_path(&path);
+        let has_persisted_file = loaded.is_some();
+        let state = loaded.unwrap_or_default();
+        Self(Mutex::new(WindowStateInner {
+            path: Some(path),
+            state,
+            has_persisted_file,
+            last_emitted_fullscreen: None,
+            save_generation: 0,
+            dirty: false,
+            reconciling: false,
+        }))
+    }
+
+    #[cfg(test)]
+    fn in_memory(state: PersistedWindowState) -> Self {
+        Self(Mutex::new(WindowStateInner {
+            path: None,
+            state,
+            has_persisted_file: true,
+            last_emitted_fullscreen: None,
+            save_generation: 0,
+            dirty: false,
+            reconciling: false,
+        }))
+    }
+
+    fn begin_reconcile(&self) -> Option<ReconcileGuard<'_>> {
+        let mut inner = self.0.lock().ok()?;
+        inner.reconciling = true;
+        Some(ReconcileGuard(self))
+    }
+
+    fn is_reconciling(&self) -> bool {
+        self.0.lock().map(|inner| inner.reconciling).unwrap_or(false)
+    }
+
+    fn record_windowed_geometry(
+        &self,
+        maximized: bool,
+        normal_bounds: Option<NormalWindowBounds>,
+    ) -> Option<u64> {
+        let mut inner = self.0.lock().ok()?;
+        if inner.state.fullscreen {
+            return None;
+        }
+        let mut changed = false;
+        if inner.state.maximized != maximized {
+            inner.state.maximized = maximized;
+            changed = true;
+        }
+        if !maximized {
+            if let Some(bounds) = normal_bounds {
+                if inner.state.normal != bounds {
+                    inner.state.normal = bounds;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        inner.dirty = true;
+        inner.save_generation = inner.save_generation.wrapping_add(1);
+        Some(inner.save_generation)
+    }
+
+    fn reconcile_external_fullscreen(&self, live_fullscreen: bool) -> Option<bool> {
+        let mut inner = self.0.lock().ok()?;
+        let changed_state = inner.state.fullscreen != live_fullscreen;
+        let changed_emit = inner.last_emitted_fullscreen != Some(live_fullscreen);
+        if !changed_state && !changed_emit {
+            return None;
+        }
+        if changed_state {
+            inner.state.fullscreen = live_fullscreen;
+            inner.dirty = true;
+            inner.save_generation = inner.save_generation.wrapping_add(1);
+        }
+        inner.last_emitted_fullscreen = Some(live_fullscreen);
+        Some(live_fullscreen)
+    }
+
+    fn flush_if_generation(&self, generation: u64) {
+        let payload = {
+            let Ok(mut inner) = self.0.lock() else {
+                return;
+            };
+            if !inner.dirty || inner.save_generation != generation {
+                return;
+            }
+            let Some(path) = inner.path.clone() else {
+                inner.dirty = false;
+                return;
+            };
+            inner.dirty = false;
+            (path, inner.state.clone())
+        };
+        let _ = save_window_state_to_path(&payload.0, &payload.1);
+    }
+
+    fn flush_now(&self) {
+        let payload = {
+            let Ok(mut inner) = self.0.lock() else {
+                return;
+            };
+            if !inner.dirty {
+                return;
+            }
+            let Some(path) = inner.path.clone() else {
+                inner.dirty = false;
+                return;
+            };
+            inner.dirty = false;
+            (path, inner.state.clone())
+        };
+        let _ = save_window_state_to_path(&payload.0, &payload.1);
+    }
+
+    pub(crate) fn set_fullscreen(
+        &self,
+        window: &WebviewWindow,
+        target: bool,
+    ) -> Result<bool, CoreRejection> {
+        let currently_fullscreen = window.is_fullscreen().map_err(|_| unavailable())?;
+        if target == currently_fullscreen {
+            if let Some(emitted) = self.reconcile_external_fullscreen(currently_fullscreen) {
+                self.flush_now();
+                let _ = window.emit(
+                    WINDOW_FULLSCREEN_EVENT,
+                    FullscreenEventPayload { fullscreen: emitted },
+                );
+            }
+            return Ok(currently_fullscreen);
+        }
+
+        if target {
+            let was_maximized = window.is_maximized().unwrap_or(false);
+            let captured = if was_maximized {
+                None
+            } else {
+                capture_live_normal_bounds(window)
+            };
+            let _ = self.record_windowed_geometry(was_maximized, captured);
+        }
+
+        let _guard = self.begin_reconcile().ok_or_else(unavailable)?;
+        window.set_fullscreen(target).map_err(|_| unavailable())?;
+        let actual = window.is_fullscreen().unwrap_or(target);
+
+        if !actual {
+            let overhead = frame_overhead_logical(window);
+            let (monitors, fallback) = collect_monitor_areas(window);
+            let (saved_normal, should_maximize) = {
+                let inner = self.0.lock().map_err(|_| unavailable())?;
+                (inner.state.normal, inner.state.maximized)
+            };
+            let target_area = select_target_work_area(saved_normal, &monitors, fallback);
+            apply_min_size(window, target_area, overhead);
+
+            if should_maximize {
+                let _ = window.maximize();
+            } else {
+                if window.is_maximized().unwrap_or(false) {
+                    let _ = window.unmaximize();
+                }
+                let restored = clamp_normal_bounds(saved_normal, target_area, overhead);
+                let _ = window.set_size(LogicalSize::new(
+                    f64::from(restored.width),
+                    f64::from(restored.height),
+                ));
+                if let (Some(x), Some(y)) = (restored.x, restored.y) {
+                    let _ = window.set_position(LogicalPosition::new(f64::from(x), f64::from(y)));
+                }
+                if let Ok(mut inner) = self.0.lock() {
+                    inner.state.normal = restored;
+                }
+            }
+        }
+
+        {
+            let mut inner = self.0.lock().map_err(|_| unavailable())?;
+            inner.state.fullscreen = actual;
+            inner.last_emitted_fullscreen = Some(actual);
+            inner.dirty = true;
+            inner.save_generation = inner.save_generation.wrapping_add(1);
+        }
+        drop(_guard);
+
+        self.flush_now();
+        let _ = window.emit(
+            WINDOW_FULLSCREEN_EVENT,
+            FullscreenEventPayload { fullscreen: actual },
+        );
+        Ok(actual)
+    }
+}
+
+pub(crate) fn init_main_window(window: &WebviewWindow) {
+    let Some(manager) = window.try_state::<WindowStateManager>() else {
+        return;
+    };
+    let Some(_guard) = manager.begin_reconcile() else {
+        return;
+    };
+    let (saved, has_persisted) = {
+        let Ok(inner) = manager.0.lock() else {
+            return;
+        };
+        (inner.state.clone(), inner.has_persisted_file)
+    };
+
+    let overhead = frame_overhead_logical(window);
+    let (monitors, fallback) = collect_monitor_areas(window);
+    let target_area = select_target_work_area(saved.normal, &monitors, fallback);
+    apply_min_size(window, target_area, overhead);
+
+    let clamped = clamp_normal_bounds(saved.normal, target_area, overhead);
+    let size_differs_from_default =
+        clamped.width != DEFAULT_WINDOW_WIDTH || clamped.height != DEFAULT_WINDOW_HEIGHT;
+    if has_persisted || size_differs_from_default {
+        let _ = window.set_size(LogicalSize::new(
+            f64::from(clamped.width),
+            f64::from(clamped.height),
+        ));
+        if let (Some(x), Some(y)) = (clamped.x, clamped.y) {
+            let _ = window.set_position(LogicalPosition::new(f64::from(x), f64::from(y)));
+        } else if size_differs_from_default {
+            let _ = window.center();
+        }
+    }
+
+    if saved.fullscreen {
+        let _ = window.set_fullscreen(true);
+    } else if saved.maximized {
+        let _ = window.maximize();
+    }
+
+    let live_fullscreen = window.is_fullscreen().unwrap_or(saved.fullscreen);
+    if let Ok(mut inner) = manager.0.lock() {
+        inner.state.normal = clamped;
+        inner.state.fullscreen = live_fullscreen;
+        inner.last_emitted_fullscreen = Some(live_fullscreen);
+    };
+}
+
+pub(crate) fn handle_main_window_event(window: &Window, event: &WindowEvent) {
+    let Some(manager) = window.try_state::<WindowStateManager>() else {
+        return;
+    };
+    match event {
+        WindowEvent::CloseRequested { .. }
+        | WindowEvent::Destroyed
+        | WindowEvent::Focused(false) => {
+            manager.flush_now();
+            return;
+        }
+        WindowEvent::Resized(_)
+        | WindowEvent::Moved(_)
+        | WindowEvent::Focused(true)
+        | WindowEvent::ScaleFactorChanged { .. } => {}
+        _ => return,
+    }
+
+    if manager.is_reconciling() {
+        return;
+    }
+
+    let Some(webview) = window.app_handle().get_webview_window("main") else {
+        return;
+    };
+    if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+        let overhead = frame_overhead_logical(&webview);
+        let (_, fallback) = collect_monitor_areas(&webview);
+        apply_min_size(&webview, fallback, overhead);
+    }
+
+    let live_fullscreen = webview.is_fullscreen().unwrap_or(false);
+    if let Some(emitted) = manager.reconcile_external_fullscreen(live_fullscreen) {
+        if !emitted {
+            let overhead = frame_overhead_logical(&webview);
+            let (_, fallback) = collect_monitor_areas(&webview);
+            apply_min_size(&webview, fallback, overhead);
+        }
+        manager.flush_now();
+        let _ = webview.emit(
+            WINDOW_FULLSCREEN_EVENT,
+            FullscreenEventPayload {
+                fullscreen: emitted,
+            },
+        );
+        return;
+    }
+
+    if live_fullscreen
+        || !webview.is_visible().unwrap_or(true)
+        || webview.is_minimized().unwrap_or(false)
+    {
+        return;
+    }
+
+    let live_maximized = webview.is_maximized().unwrap_or(false);
+    let captured = if live_maximized {
+        None
+    } else {
+        capture_live_normal_bounds(&webview)
+    };
+    if let Some(generation) = manager.record_windowed_geometry(live_maximized, captured) {
+        let app_handle = window.app_handle().clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(SAVE_DEBOUNCE).await;
+            if let Some(state_manager) = app_handle.try_state::<WindowStateManager>() {
+                state_manager.flush_if_generation(generation);
+            }
+        });
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +774,22 @@ pub(crate) fn set_interface_scale(
     window
         .set_zoom(interface_zoom(percent)?)
         .map_err(|_| unavailable())
+}
+
+#[tauri::command]
+pub(crate) fn get_window_fullscreen(window: WebviewWindow) -> Result<bool, CoreRejection> {
+    require_main_window(window.label())?;
+    window.is_fullscreen().map_err(|_| unavailable())
+}
+
+#[tauri::command]
+pub(crate) fn set_window_fullscreen(
+    window: WebviewWindow,
+    window_state: State<'_, WindowStateManager>,
+    fullscreen: bool,
+) -> Result<bool, CoreRejection> {
+    require_main_window(window.label())?;
+    window_state.set_fullscreen(&window, fullscreen)
 }
 
 fn interface_zoom(percent: f64) -> Result<f64, CoreRejection> {
@@ -263,5 +928,321 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn tauri_conf_main_window_matches_safe_bounds() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main = conf["app"]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|win| win["label"] == "main")
+            .expect("main window config");
+        assert_eq!(main["resizable"], serde_json::json!(true));
+        assert_eq!(main["width"], serde_json::json!(DEFAULT_WINDOW_WIDTH));
+        assert_eq!(main["height"], serde_json::json!(DEFAULT_WINDOW_HEIGHT));
+        assert_eq!(main["minWidth"], serde_json::json!(MIN_WINDOW_WIDTH));
+        assert_eq!(main["minHeight"], serde_json::json!(MIN_WINDOW_HEIGHT));
+    }
+
+    #[test]
+    fn clamp_normal_bounds_respects_safe_min_max_and_work_area() {
+        let fhd = LogicalRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let overhead = (16, 39);
+
+        let too_small = clamp_normal_bounds(
+            NormalWindowBounds {
+                width: 320,
+                height: 200,
+                x: Some(100),
+                y: Some(80),
+            },
+            Some(fhd),
+            overhead,
+        );
+        assert_eq!(too_small.width, MIN_WINDOW_WIDTH);
+        assert_eq!(too_small.height, MIN_WINDOW_HEIGHT);
+        assert_eq!((too_small.x, too_small.y), (Some(100), Some(80)));
+
+        let too_large = clamp_normal_bounds(
+            NormalWindowBounds {
+                width: 4000,
+                height: 3000,
+                x: Some(500),
+                y: Some(500),
+            },
+            Some(fhd),
+            overhead,
+        );
+        assert_eq!(too_large.width, 1920 - 16);
+        assert_eq!(too_large.height, 1040 - 39);
+        assert_eq!((too_large.x, too_large.y), (Some(0), Some(0)));
+
+        // Common 1080p laptop at 150% DPI scaling (1280x720 logical, 48px taskbar -> 1280x672).
+        let laptop_720 = LogicalRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 672,
+        };
+        let laptop_default =
+            clamp_normal_bounds(NormalWindowBounds::default(), Some(laptop_720), overhead);
+        assert_eq!(laptop_default.width, 1280 - 16);
+        assert_eq!(laptop_default.height, 672 - 39);
+        assert!(laptop_default.width >= MIN_WINDOW_WIDTH);
+        assert!(laptop_default.height >= MIN_WINDOW_HEIGHT);
+
+        // Extreme coordinates and sizes never overflow or push the titlebar off-screen.
+        let extreme = clamp_normal_bounds(
+            NormalWindowBounds {
+                width: u32::MAX,
+                height: u32::MAX,
+                x: Some(i32::MIN),
+                y: Some(i32::MAX),
+            },
+            Some(LogicalRect {
+                x: -1920,
+                y: 0,
+                width: 10_000,
+                height: 6_000,
+            }),
+            overhead,
+        );
+        assert_eq!(extreme.width, MAX_WINDOW_WIDTH);
+        assert_eq!(extreme.height, MAX_WINDOW_HEIGHT);
+        assert_eq!(extreme.x, Some(-1920));
+        assert_eq!(extreme.y, Some((6_000 - (MAX_WINDOW_HEIGHT + 39)) as i32));
+
+        // Partial coordinates reset cleanly to None.
+        let partial = clamp_normal_bounds(
+            NormalWindowBounds {
+                width: 1200,
+                height: 800,
+                x: Some(50),
+                y: None,
+            },
+            Some(fhd),
+            overhead,
+        );
+        assert_eq!((partial.x, partial.y), (None, None));
+    }
+
+    #[test]
+    fn effective_min_size_shrinks_gracefully_for_tiny_displays() {
+        let tiny = LogicalRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 552,
+        };
+        assert_eq!(effective_min_size(Some(tiny), (16, 39)), (784, 513));
+        assert_eq!(
+            effective_min_size(
+                Some(LogicalRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                }),
+                (16, 39),
+            ),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+        );
+        assert_eq!(
+            effective_min_size(None, (16, 39)),
+            (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn select_target_work_area_picks_largest_overlap_or_fallback() {
+        let primary = LogicalRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let secondary = LogicalRect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1400,
+        };
+        let monitors = [primary, secondary];
+
+        let on_secondary = NormalWindowBounds {
+            width: 1400,
+            height: 900,
+            x: Some(2100),
+            y: Some(120),
+        };
+        assert_eq!(
+            select_target_work_area(on_secondary, &monitors, Some(primary)),
+            Some(secondary)
+        );
+
+        let disconnected = NormalWindowBounds {
+            width: 1200,
+            height: 800,
+            x: Some(6000),
+            y: Some(100),
+        };
+        assert_eq!(
+            select_target_work_area(disconnected, &monitors, Some(primary)),
+            Some(primary)
+        );
+    }
+
+    #[test]
+    fn window_state_persists_and_rejects_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "acr-window-state-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = window_state_path(&dir);
+        let state = PersistedWindowState {
+            schema_version: WINDOW_STATE_SCHEMA_VERSION,
+            normal: NormalWindowBounds {
+                width: 1280,
+                height: 760,
+                x: Some(120),
+                y: Some(64),
+            },
+            maximized: false,
+            fullscreen: true,
+        };
+        save_window_state_to_path(&path, &state).unwrap();
+        assert_eq!(load_window_state_from_path(&path), Some(state));
+
+        // Corrupt JSON falls back cleanly.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert_eq!(load_window_state_from_path(&path), None);
+
+        // Unsupported schema version falls back cleanly.
+        std::fs::write(&path, br#"{"schemaVersion":99,"fullscreen":true}"#).unwrap();
+        assert_eq!(load_window_state_from_path(&path), None);
+
+        // Oversized file is ignored before deserialization.
+        let huge = vec![b' '; (MAX_WINDOW_STATE_BYTES as usize) + 16];
+        std::fs::write(&path, huge).unwrap();
+        assert_eq!(load_window_state_from_path(&path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_state_manager_preserves_normal_bounds_across_maximize_and_fullscreen() {
+        let initial_normal = NormalWindowBounds {
+            width: 1280,
+            height: 760,
+            x: Some(120),
+            y: Some(90),
+        };
+        let mgr = WindowStateManager::in_memory(PersistedWindowState {
+            schema_version: WINDOW_STATE_SCHEMA_VERSION,
+            normal: initial_normal,
+            maximized: false,
+            fullscreen: false,
+        });
+
+        // Maximizing must keep the prior normal bounds intact.
+        let gen1 = mgr.record_windowed_geometry(
+            true,
+            Some(NormalWindowBounds {
+                width: 1920,
+                height: 1040,
+                x: Some(0),
+                y: Some(0),
+            }),
+        );
+        assert!(gen1.is_some());
+        {
+            let inner = mgr.0.lock().unwrap();
+            assert!(inner.state.maximized);
+            assert_eq!(inner.state.normal, initial_normal);
+        }
+
+        // Entering fullscreen externally must ignore windowed geometry updates while fullscreen.
+        assert_eq!(mgr.reconcile_external_fullscreen(true), Some(true));
+        assert_eq!(mgr.reconcile_external_fullscreen(true), None);
+        assert_eq!(
+            mgr.record_windowed_geometry(
+                false,
+                Some(NormalWindowBounds {
+                    width: 1920,
+                    height: 1080,
+                    x: Some(0),
+                    y: Some(0),
+                })
+            ),
+            None
+        );
+        {
+            let inner = mgr.0.lock().unwrap();
+            assert!(inner.state.fullscreen);
+            assert!(inner.state.maximized);
+            assert_eq!(inner.state.normal, initial_normal);
+        }
+
+        // Exiting fullscreen preserves both saved normal bounds and prior maximized flag.
+        assert_eq!(mgr.reconcile_external_fullscreen(false), Some(false));
+        {
+            let inner = mgr.0.lock().unwrap();
+            assert!(!inner.state.fullscreen);
+            assert!(inner.state.maximized);
+            assert_eq!(inner.state.normal, initial_normal);
+        }
+    }
+
+    #[test]
+    fn debounced_flush_writes_only_latest_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "acr-window-debounce-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = window_state_path(&dir);
+        let mgr = WindowStateManager::load(path.clone());
+
+        let gen1 = mgr
+            .record_windowed_geometry(
+                false,
+                Some(NormalWindowBounds {
+                    width: 1100,
+                    height: 700,
+                    x: Some(40),
+                    y: Some(40),
+                }),
+            )
+            .unwrap();
+        let gen2 = mgr
+            .record_windowed_geometry(
+                false,
+                Some(NormalWindowBounds {
+                    width: 1320,
+                    height: 820,
+                    x: Some(60),
+                    y: Some(50),
+                }),
+            )
+            .unwrap();
+
+        // Stale generation does not touch disk.
+        mgr.flush_if_generation(gen1);
+        assert!(!path.exists());
+
+        // Latest generation flushes the final geometry.
+        mgr.flush_if_generation(gen2);
+        let reloaded = load_window_state_from_path(&path).unwrap();
+        assert_eq!(reloaded.normal.width, 1320);
+        assert_eq!(reloaded.normal.height, 820);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -587,7 +587,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       flourishes={false}
       role="toolbar"
       aria-label={t("build.title")}
-      className="pointer-events-auto max-w-[calc(100vw_-_1.5rem)] overflow-visible shadow-xl"
+      className="pointer-events-auto max-w-full overflow-visible shadow-xl"
       bodyClassName="flex flex-col gap-1.5 px-3 py-2"
     >
       <div className="flex flex-wrap items-center gap-2">

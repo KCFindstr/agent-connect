@@ -7,7 +7,7 @@ import { QuickPromptPill } from "./QuickPromptPill";
 
 export function BottomPartyAndPromptBar({ canvasRef }: { canvasRef: RefObject<CampusCanvasHandle | null> }): ReactElement {
   return (
-    <div className="pointer-events-none flex flex-col items-center gap-2">
+    <div className="pointer-events-none flex max-w-full flex-col items-center gap-2">
       <QuickPromptPill />
       <PartyStrip canvasRef={canvasRef} />
     </div>

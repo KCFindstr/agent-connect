@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { useReducedMotion, useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { cx } from "../lib/cx";
+import { maxRightDrawerWidth } from "../lib/drawerBounds";
 import { useOverlay } from "../lib/useOverlay";
 import { usePresence } from "../lib/usePresence";
 import { useResizableWidth } from "../lib/useResizableWidth";
@@ -18,7 +19,6 @@ import { PanelResizeHandle } from "./PanelResizeHandle";
 export type DrawerPlacement = "right" | "bottom" | "auto";
 
 const EXIT_MS = 220;
-const VIEWPORT_GUTTER_PX = 48;
 const RIGHT_CORNERS: readonly FlourishCorner[] = ["tl", "bl"];
 const BOTTOM_CORNERS: readonly FlourishCorner[] = ["tl", "tr"];
 
@@ -86,7 +86,7 @@ export function GuildDrawer({
   const viewport = useViewport();
   const reducedMotion = useReducedMotion();
   const side = placement === "auto" ? (viewport.isDesktop ? "right" : "bottom") : placement;
-  const effectiveMax = Math.min(maxWidth, viewport.width - VIEWPORT_GUTTER_PX);
+  const effectiveMax = maxRightDrawerWidth(viewport.width, maxWidth, minWidth, modal);
   const { width, handleProps } = useResizableWidth({
     initial: defaultWidth,
     min: minWidth,

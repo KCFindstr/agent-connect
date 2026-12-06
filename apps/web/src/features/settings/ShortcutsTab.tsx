@@ -4,12 +4,12 @@ import type { ReactElement } from "react";
 import { Fragment } from "react";
 
 import { useI18n } from "../../i18n";
-import { useUiStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 import { SettingsSection } from "./SettingsSection";
 
 type ShortcutId =
   | "palette" | "search" | "close" | "hud"
-  | "settings" | "inspector" | "seat" | "activity" | "quickPrompt" | "buildMode" | "scale" | "scaleReset"
+  | "settings" | "inspector" | "seat" | "activity" | "quickPrompt" | "buildMode" | "scale" | "scaleReset" | "fullscreen"
   | "pan" | "zoom" | "drag" | "prompt"
   | "rotate" | "undo" | "redo" | "cancel"
   | "send" | "newline" | "pick" | "dismiss";
@@ -23,7 +23,7 @@ interface Shortcut {
 const IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.userAgent);
 const MOD = IS_MAC ? "⌘" : "Ctrl";
 
-function groups(enterToSend: boolean): ReadonlyArray<{ id: "everywhere" | "campus" | "build" | "chat"; shortcuts: readonly Shortcut[] }> {
+function groups(enterToSend: boolean, canFullscreen: boolean): ReadonlyArray<{ id: "everywhere" | "campus" | "build" | "chat"; shortcuts: readonly Shortcut[] }> {
   return [
     {
       id: "everywhere",
@@ -38,6 +38,7 @@ function groups(enterToSend: boolean): ReadonlyArray<{ id: "everywhere" | "campu
         { id: "buildMode", keys: [[MOD, "Shift", "B"]] },
         { id: "scale", keys: [[MOD, "="], [MOD, "-"]] },
         { id: "scaleReset", keys: [[MOD, "0"]] },
+        ...(canFullscreen ? [{ id: "fullscreen" as const, keys: [IS_MAC ? ["Ctrl", "⌘", "F"] : ["F11"]] }] : []),
         { id: "close", keys: [["Esc"]] },
       ],
     },
@@ -95,9 +96,10 @@ function Keys({ keys }: { keys: Shortcut["keys"] }): ReactElement {
 export function ShortcutsTab(): ReactElement {
   const { t } = useI18n();
   const enterToSend = useUiStore((state) => state.enterToSend);
+  const canFullscreen = useGuildStore((state) => state.capabilities.windowFullscreen);
   return (
     <div className="grid min-w-0 gap-3 lg:grid-cols-2">
-      {groups(enterToSend).map(({ id, shortcuts }) => (
+      {groups(enterToSend, canFullscreen).map(({ id, shortcuts }) => (
         <SettingsSection key={id} title={t(`shortcuts.group.${id}`)} icon={<Keyboard size={16} />}>
           <dl className="flex flex-col">
             {shortcuts.map((shortcut) => (

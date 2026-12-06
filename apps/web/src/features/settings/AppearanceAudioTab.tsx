@@ -19,6 +19,7 @@ import { LightingChoices, ThemeChoices } from "./AppearanceChoices";
 import { NotificationsSection } from "./NotificationsSection";
 import { SettingsSection } from "./SettingsSection";
 import { SoundChoicesList } from "./SoundChoicesList";
+import { WindowSection } from "./WindowSection";
 
 const GRAPHICS_ICON: Readonly<Record<GraphicsQuality, LucideIcon>> = {
   high: Sparkles,
@@ -157,6 +158,7 @@ export function AppearanceAudioTab(): ReactElement {
           className="max-w-xs"
         />
       </SettingsSection>
+      <WindowSection />
       <SettingsSection title={t("settings.section.accessibility")} icon={<Languages size={16} />}>
         <GuildToggle
           tone="sky"

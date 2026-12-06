@@ -9,16 +9,16 @@ mod updater;
 mod window_settings;
 
 use acr_daemon::{DaemonConfig, DaemonHandle};
-#[cfg(windows)]
-use tauri::Manager;
-use tauri::{Emitter, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Bootstrap SQLite, OS-hardened Local IPC listener, and supervised durable dispatch worker
     // strictly INSIDE Tauri's Tokio runtime so PollEvented registration never panics (P0-11, P1-17).
+    let daemon_config = DaemonConfig::default();
+    let window_state_path = window_settings::window_state_path(&daemon_config.data_dir);
     let daemon = tauri::async_runtime::block_on(async {
-        let daemon = DaemonHandle::bootstrap(DaemonConfig::default()).await?;
+        let daemon = DaemonHandle::bootstrap(daemon_config).await?;
         let ipc_task = daemon.start_local_ipc_server()?;
         daemon.track_background_task(ipc_task).await;
         if let Some(comp_task) = daemon.start_companion_server().await? {
@@ -34,14 +34,18 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(window_settings::NotificationRate::default())
+        .manage(window_settings::WindowStateManager::load(window_state_path))
         .manage(daemon)
         .setup(move |app| {
             tray::setup_tray(app.handle())?;
-            #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
-                let inbox = prompt_drop::DropInbox::default();
-                app.manage(inbox.clone());
-                prompt_drop::install(&window, inbox)?;
+                window_settings::init_main_window(&window);
+                #[cfg(windows)]
+                {
+                    let inbox = prompt_drop::DropInbox::default();
+                    app.manage(inbox.clone());
+                    prompt_drop::install(&window, inbox)?;
+                }
             }
 
             // Stream live daemon events to the privileged `main` window as `acr://event`.
@@ -57,6 +61,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             // Closing the main window minimizes to tray rather than killing live seats (§10.2).
             if window.label() == "main" {
+                window_settings::handle_main_window_event(window, event);
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
@@ -142,6 +147,8 @@ pub fn run() {
             ipc_commands::undo_build_edit,
             window_settings::show_desktop_notification,
             window_settings::set_interface_scale,
+            window_settings::get_window_fullscreen,
+            window_settings::set_window_fullscreen,
             window_settings::open_external_url,
             ipc_commands::get_settings,
             ipc_commands::update_settings,

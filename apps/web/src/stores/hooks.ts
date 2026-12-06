@@ -13,8 +13,10 @@ import type {
 } from "@acr/shared-types";
 import { useMemo } from "react";
 
+import { useViewport } from "../hooks";
 import type { ChatEntry, ChatThreadKey, MentionDirectoryEntry } from "../services";
 import { buildMentionDirectory } from "../services";
+import { NON_MODAL_DRAWER_CAMPUS_GUTTER_PX, clampRightDrawerWidth } from "../ui/lib/drawerBounds";
 import { useGuildStore } from "./guildStore";
 import {
   activeSeatCounts,
@@ -28,7 +30,12 @@ import {
   seatApprovals,
 } from "./selectors";
 import { ACTIVITY_DRAWER_WIDTH_PX, useActivityStore } from "./activityStore";
-import { PROJECT_TALK_DRAWER_WIDTH_PX, useUiStore } from "./uiStore";
+import {
+  INSPECTOR_MAX_WIDTH_PX,
+  INSPECTOR_MIN_WIDTH_PX,
+  PROJECT_TALK_DRAWER_WIDTH_PX,
+  useUiStore,
+} from "./uiStore";
 
 const EMPTY_THREAD: readonly ChatEntry[] = Object.freeze([]);
 
@@ -87,6 +94,7 @@ export function useMentionDirectory(): MentionDirectoryEntry[] {
  * `TopRightOrbCluster`), and minimap panning all read this one value so they shift in lockstep.
  */
 export function useCanvasRightInset(isDesktop: boolean): number {
+  const { width: viewportWidth } = useViewport();
   const inspectorOpen = useUiStore((state) => state.inspectorOpen);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const inspectorWidthPx = useUiStore((state) => state.inspectorWidthPx);
@@ -96,9 +104,17 @@ export function useCanvasRightInset(isDesktop: boolean): number {
   const hasSeat = useGuildStore((state) => findSeat(state.snapshot, selectedSeatId) !== null);
   const hasPod = useGuildStore((state) => findPod(state.snapshot, projectTalkPodId) !== null);
   if (!isDesktop) return 0;
+  const clampedInspectorWidth = clampRightDrawerWidth(
+    inspectorWidthPx,
+    viewportWidth,
+    INSPECTOR_MIN_WIDTH_PX,
+    INSPECTOR_MAX_WIDTH_PX,
+    false,
+  );
   const drawerInset =
-    inspectorOpen && hasSeat ? inspectorWidthPx : projectTalkPodId !== null && hasPod ? PROJECT_TALK_DRAWER_WIDTH_PX : 0;
+    inspectorOpen && hasSeat ? clampedInspectorWidth : projectTalkPodId !== null && hasPod ? PROJECT_TALK_DRAWER_WIDTH_PX : 0;
   // The Activity Drawer is hidden in Zen Mode (and auto-closes there), so it never reserves space then.
   const activityInset = activityOpen && !zenMode ? ACTIVITY_DRAWER_WIDTH_PX : 0;
-  return Math.max(drawerInset, activityInset);
+  const maxSafeInset = Math.max(0, viewportWidth - NON_MODAL_DRAWER_CAMPUS_GUTTER_PX);
+  return Math.min(Math.max(drawerInset, activityInset), maxSafeInset);
 }

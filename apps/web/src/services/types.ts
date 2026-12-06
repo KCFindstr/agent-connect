@@ -189,6 +189,7 @@ export interface TransportCapabilities {
   desktopNotifications: boolean;
   interfaceScale: boolean;
   appUpdates: boolean;
+  windowFullscreen: boolean;
   keepAwake: boolean;
   turnTranscript: boolean;
   seatBriefing: boolean;
@@ -460,6 +461,8 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   showDesktopNotification(request: TauriArgs<"show_desktop_notification">): Promise<TauriResult<"show_desktop_notification">>;
   setInterfaceScale(percent: number): Promise<void>;
   checkForUpdates(): Promise<UpdateCheckResult>;
+  getWindowFullscreen(): Promise<boolean>;
+  setWindowFullscreen(fullscreen: boolean): Promise<boolean>;
   getSettings(): Promise<GuildSettings>;
   updateSettings(settings: GuildSettings): Promise<void>;
   listDevices(): Promise<DeviceGrant[]>;

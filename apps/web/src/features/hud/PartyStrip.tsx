@@ -10,8 +10,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CampusCanvasHandle } from "../../campus";
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { findRuntime, liveSessionContextFor, quotaForSeat, useGuildStore, useLiveSeats, useUiStore } from "../../stores";
+import {
+  INSPECTOR_MAX_WIDTH_PX,
+  INSPECTOR_MIN_WIDTH_PX,
+  findRuntime,
+  liveSessionContextFor,
+  quotaForSeat,
+  useGuildStore,
+  useLiveSeats,
+  useUiStore,
+} from "../../stores";
 import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx } from "../../ui";
+import { clampRightDrawerWidth } from "../../ui/lib/drawerBounds";
 import { AddAgentModal } from "../agents";
 
 const DRAG_THRESHOLD_PX = 6;
@@ -50,7 +60,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
       label: t("hud.party.usage.quota", { percent: percent.format(quota.utilization), bucket: localizedBucket }),
     };
   }
-  const { isDesktop } = useViewport();
+  const { isDesktop, width: viewportWidth } = useViewport();
   const openInspector = useUiStore((state) => state.openInspector);
   const inspectorWidth = useUiStore((state) => state.inspectorWidthPx);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
@@ -59,7 +69,9 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
   const suppressClick = useRef(false);
   const suppressClickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragSession = useRef(0);
-  const inset = isDesktop ? inspectorWidth : 0;
+  const inset = isDesktop
+    ? clampRightDrawerWidth(inspectorWidth, viewportWidth, INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX, false)
+    : 0;
 
   const clearSuppressTimer = (): void => {
     if (suppressClickTimer.current !== null) {
@@ -246,7 +258,7 @@ export function PartyStrip({ canvasRef }: { canvasRef: RefObject<CampusCanvasHan
       padding="none"
       flourishes={false}
       innerBorder={false}
-      className="pointer-events-auto max-w-[calc(100vw_-_1.5rem)] rounded-full shadow-lg"
+      className="pointer-events-auto max-w-full rounded-full shadow-lg"
       style={cssVars({ "--panel-radius": "999px" })}
       bodyClassName="p-0"
     >

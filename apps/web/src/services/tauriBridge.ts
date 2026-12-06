@@ -98,7 +98,7 @@ export async function tauriInvoke<K extends TauriCommandName>(
  * Register a Tauri v2 event listener (`@tauri-apps/api/event#listen` equivalent). Resolves with an
  * unlisten function, or `null` when the event plugin is unavailable / not permitted.
  */
-async function listenTauriEvent<T>(event: string, handler: (payload: T) => void): Promise<(() => void) | null> {
+export async function listenTauriEvent<T>(event: string, handler: (payload: T) => void): Promise<(() => void) | null> {
   const internals = tauriInternals();
   if (!internals || typeof internals.transformCallback !== "function") return null;
   const callbackId = internals.transformCallback<TauriEventMessage<T>>((message) => {
@@ -114,7 +114,7 @@ async function listenTauriEvent<T>(event: string, handler: (payload: T) => void)
       void internals.invoke("plugin:event|unlisten", { event, eventId }).catch(() => undefined);
     };
   } catch (error) {
-    console.warn("[tauri] acr://event listener unavailable; falling back to polling", error);
+    console.warn(`[tauri] ${event} listener unavailable`, error);
     return null;
   }
 }
@@ -283,6 +283,7 @@ export function createTauriClient(): DaemonClient {
     desktopNotifications: true,
     interfaceScale: true,
     appUpdates: true,
+    windowFullscreen: true,
     keepAwake: isWindows,
     turnTranscript: true,
     seatBriefing: true,
@@ -620,6 +621,8 @@ export function createTauriClient(): DaemonClient {
       await invokeFenced("set_interface_scale", { percent });
     },
     checkForUpdates: () => tauriInvoke("check_for_updates", NO_ARGS),
+    getWindowFullscreen: () => invokeFenced("get_window_fullscreen", NO_ARGS),
+    setWindowFullscreen: (fullscreen) => invokeFenced("set_window_fullscreen", { fullscreen }),
     getSettings: () => invokeFenced("get_settings", NO_ARGS),
     updateSettings: async (settings) => {
       if (!isWakeDebounceSeconds(settings.wakeDebounceSeconds)) {

@@ -86,6 +86,8 @@
     "allow-undo-build-edit",
     "allow-show-desktop-notification",
     "allow-set-interface-scale",
+    "allow-get-window-fullscreen",
+    "allow-set-window-fullscreen",
     "allow-open-external-url",
     "allow-get-settings",
     "allow-update-settings",

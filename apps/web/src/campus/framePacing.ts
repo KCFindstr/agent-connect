@@ -51,6 +51,23 @@ export function maxPixelRatioFor(quality: GraphicsQuality, deviceDpr: number): n
   }
 }
 
+/**
+ * Effective WebGL pixel ratio capped for both graphics quality and GPU surface limits so huge
+ * ultrawide or 4K/8K windows never exceed the WebGL max texture or renderbuffer dimension.
+ */
+export function pixelRatioForViewport(
+  quality: GraphicsQuality,
+  deviceDpr: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  maxSurfaceDim: number,
+): number {
+  const desired = maxPixelRatioFor(quality, deviceDpr);
+  if (!Number.isFinite(maxSurfaceDim) || maxSurfaceDim <= 0) return desired;
+  const maxEdge = Math.max(1, viewportWidth, viewportHeight);
+  return Math.max(0.25, Math.min(desired, maxSurfaceDim / maxEdge));
+}
+
 // Snap deadlines just ahead of a rAF timestamp to that frame, including at 59.94 Hz.
 const FRAME_SNAP_MS = 0.75;
 

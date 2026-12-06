@@ -37,7 +37,9 @@ export interface SeatMoveRequest {
 }
 
 export { DEFAULT_HOVER_TIP_DELAY_MS };
+export const INSPECTOR_MIN_WIDTH_PX = 360;
 export const INSPECTOR_DEFAULT_WIDTH_PX = 460;
+export const INSPECTOR_MAX_WIDTH_PX = 1100;
 export const INSPECTOR_SPLIT_DEFAULT_WIDTH_PX = 520;
 export const DEFAULT_INTERFACE_SCALE = 100;
 export const INTERFACE_SCALES = [80, 90, 100, 110, 120, 130, 140, 150] as const;

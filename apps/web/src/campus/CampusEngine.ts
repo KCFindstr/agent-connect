@@ -32,7 +32,7 @@ import { CameraController, type ScreenPoint } from "./CameraController";
 import { CharacterLayer, type DropMarker } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
 import { nearestFreeFloorPoint, planDragLanding, type DragLanding } from "./dragLanding";
-import { advanceFrameDeadline, maxPixelRatioFor, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
+import { advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer, type PodTablePlacement } from "./FurnitureLayer";
 import {
   baseFootprint,
@@ -424,8 +424,18 @@ export class CampusEngine {
       if (!this.destroyed) this.setStatus("failed");
       throw error;
     }
-    renderer.setPixelRatio(maxPixelRatioFor(this.graphicsQuality, window.devicePixelRatio || 1));
-    renderer.setSize(Math.max(1, host.clientWidth), Math.max(1, host.clientHeight));
+    const initialWidth = Math.max(1, Math.floor(host.clientWidth));
+    const initialHeight = Math.max(1, Math.floor(host.clientHeight));
+    renderer.setPixelRatio(
+      pixelRatioForViewport(
+        this.graphicsQuality,
+        window.devicePixelRatio || 1,
+        initialWidth,
+        initialHeight,
+        renderer.capabilities.maxTextureSize,
+      ),
+    );
+    renderer.setSize(initialWidth, initialHeight);
     renderer.setClearColor(0x000000, 0);
     // Hand-drawn anime art is authored in sRGB: no tone mapping (never washed out or darkened).
     renderer.outputColorSpace = SRGBColorSpace;
@@ -2291,7 +2301,15 @@ export class CampusEngine {
     this.hudObstacleCache = null;
     this.occlusionCache.clear();
     this.markRenderDirty(true);
-    renderer.setPixelRatio(maxPixelRatioFor(this.graphicsQuality, window.devicePixelRatio || 1));
+    renderer.setPixelRatio(
+      pixelRatioForViewport(
+        this.graphicsQuality,
+        window.devicePixelRatio || 1,
+        width,
+        height,
+        renderer.capabilities.maxTextureSize,
+      ),
+    );
     renderer.setSize(width, height);
     this.camera.setViewport(width, height);
     if (this.layers) this.applyViewportCulling(this.layers);

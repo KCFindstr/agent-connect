@@ -81,6 +81,8 @@ fn main() {
             "undo_build_edit",
             "show_desktop_notification",
             "set_interface_scale",
+            "get_window_fullscreen",
+            "set_window_fullscreen",
             "open_external_url",
             "get_settings",
             "update_settings",

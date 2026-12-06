@@ -9,6 +9,7 @@ import { getActiveFocusScope, isImeComposing } from "../../hooks";
 import { isTauriAvailable } from "../../services";
 import { INTERFACE_SCALES, liveSeats, useGuildStore, useUiStore } from "../../stores";
 import { useActivityStore } from "../../stores/activityStore";
+import { useWindowFullscreenStore } from "../settings/windowFullscreen";
 
 /** Desktop WebView accelerators with no meaning here: save, find next, history, view source, open, new window. */
 const NATIVE_CHORDS = new Set(["s", "g", "h", "u", "o", "n", "shift+s", "shift+o", "shift+n"]);
@@ -92,6 +93,14 @@ export function useIdeShortcuts(): void {
       if (scope === "terminal") return;
       // Exactly one: Ctrl+Cmd+F is the Mac's full screen.
       const mod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      const isFullscreenKey = IS_MAC
+        ? event.ctrlKey && event.metaKey && !event.shiftKey && event.key.toLowerCase() === "f"
+        : !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === "F11";
+      if (isFullscreenKey && useGuildStore.getState().capabilities.windowFullscreen) {
+        event.preventDefault();
+        if (!event.repeat) void useWindowFullscreenStore.getState().toggle();
+        return;
+      }
       if (event.key === "F1") {
         event.preventDefault();
         if (scope !== "modal") useUiStore.getState().setPaletteOpen(true);

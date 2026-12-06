@@ -1,7 +1,7 @@
 export { connectDaemonClient } from "./daemonClient";
 export type { ConnectOptions } from "./daemonClient";
 
-export { createTauriClient, isTauriAvailable, tauriInvoke } from "./tauriBridge";
+export { createTauriClient, isTauriAvailable, listenTauriEvent, tauriInvoke } from "./tauriBridge";
 export {
   COMPANION_CSRF_HEADER,
   clearCompanionSession,

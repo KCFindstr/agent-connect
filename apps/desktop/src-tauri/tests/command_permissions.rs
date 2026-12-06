@@ -37,4 +37,7 @@ fn app_handler_manifest_and_main_permissions_match() {
     assert!(!invoked.is_empty());
     assert_eq!(invoked, manifest);
     assert_eq!(invoked, allowed);
+    assert!(allowed.contains("get_window_fullscreen"));
+    assert!(allowed.contains("set_window_fullscreen"));
+    assert_eq!(capability["windows"], serde_json::json!(["main"]));
 }

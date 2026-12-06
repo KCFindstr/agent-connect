@@ -134,7 +134,7 @@ export function QuickPromptPill(): ReactElement {
       variant="glass"
       padding="sm"
       flourishes={false}
-      className="pcr-quick-prompt pointer-events-auto w-[min(560px,calc(100vw_-_1.5rem))] shadow-xl"
+      className="pcr-quick-prompt pointer-events-auto w-[min(560px,calc(100vw_-_1.5rem))] max-w-full shadow-xl"
       bodyClassName="flex flex-col gap-2"
       onBlur={(event) => {
         // Clicks land here with no next target; only focus moving to another control (Tab) counts.

@@ -105,6 +105,7 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   desktopNotifications: true,
   interfaceScale: false,
   appUpdates: true,
+  windowFullscreen: false,
   keepAwake: false,
   turnTranscript: true,
   seatBriefing: true,
@@ -1174,6 +1175,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           checkedAt: nowIso(),
         };
       }),
+    getWindowFullscreen: () => Promise.resolve(false),
+    setWindowFullscreen: () => Promise.reject(new DaemonClientError("SERVICE_UNAVAILABLE", "Native fullscreen requires the desktop app")),
     getSettings: () => respond(() => world.settings),
     updateSettings: (settings) =>
       respond(() => {

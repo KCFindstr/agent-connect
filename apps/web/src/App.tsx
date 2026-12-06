@@ -18,12 +18,14 @@ import { useDesktopNotices } from "./features/notices";
 import type { CanvasActions } from "./features/palette";
 import { useCommandPaletteHotkey, useIdeShortcuts } from "./features/palette";
 import { useInterfaceScale } from "./features/settings/useInterfaceScale";
+import { useWindowFullscreen } from "./features/settings/windowFullscreen";
 import { useAutoUpdateCheck } from "./features/updates/useAutoUpdateCheck";
 import { isDesktopViewport, useViewport } from "./hooks";
 import { DesignSystemPreview } from "./preview/DesignSystemPreview";
 import { usePersonaSync } from "./persona";
-import { useGuildStore, useUiStore } from "./stores";
+import { INSPECTOR_MAX_WIDTH_PX, INSPECTOR_MIN_WIDTH_PX, useGuildStore, useUiStore } from "./stores";
 import { GuildToastStack, RewardBurstOverlay } from "./ui";
+import { clampRightDrawerWidth } from "./ui/lib/drawerBounds";
 
 const SHOW_DESIGN_PREVIEW = new URLSearchParams(window.location.search).has("design");
 const GuildPlayground = lazy(() => import("./app/GuildPlayground").then(({ GuildPlayground }) => ({ default: GuildPlayground })));
@@ -35,7 +37,15 @@ function useCanvasActions(): { canvasRef: RefObject<CampusCanvasHandle | null>; 
   const canvas = useMemo<CanvasActions>(
     () => ({
       focusSeat: (seatId) => {
-        const inset = isDesktopViewport() && useUiStore.getState().inspectorOpen ? useUiStore.getState().inspectorWidthPx : 0;
+        const inset = isDesktopViewport() && useUiStore.getState().inspectorOpen
+          ? clampRightDrawerWidth(
+              useUiStore.getState().inspectorWidthPx,
+              window.innerWidth,
+              INSPECTOR_MIN_WIDTH_PX,
+              INSPECTOR_MAX_WIDTH_PX,
+              false,
+            )
+          : 0;
         canvasRef.current?.focusSeat(seatId, inset);
       },
       resetCamera: () => canvasRef.current?.resetCamera(),
@@ -59,6 +69,7 @@ function GuildApp(): ReactElement {
   usePersonaSync();
   useDesktopNotices();
   useInterfaceScale();
+  useWindowFullscreen();
   useAutoUpdateCheck();
 
   useEffect(() => {
@@ -73,12 +84,15 @@ function GuildApp(): ReactElement {
   // A live Companion session stays fully hidden until the daemon accepts it; the preview lock only overlays.
   if (transportMode === "companion" && (!unlocked || sessionRejected)) return <CompanionUnlockGate />;
 
+  // Desktop Tauri windows always keep the 3D Guildhouse campus even at 150% interface scale.
+  const showPocketCompanion = isPhone && transportMode !== "tauri";
+
   return (
     <>
       <Suspense fallback={null}>
-        {isPhone ? <PocketCompanionShell /> : <GuildPlayground canvasRef={canvasRef} />}
+        {showPocketCompanion ? <PocketCompanionShell /> : <GuildPlayground canvasRef={canvasRef} />}
       </Suspense>
-      <ModalLayer canvas={canvas} campus={!isPhone} />
+      <ModalLayer canvas={canvas} campus={!showPocketCompanion} />
       {lockPreview && transportMode !== "companion" ? <CompanionUnlockGate /> : null}
     </>
   );

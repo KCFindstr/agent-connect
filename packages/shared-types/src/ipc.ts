@@ -440,6 +440,8 @@ export interface UpdateCheckResult {
 export interface TauriIpcContract {
   show_desktop_notification: { args: DesktopNotificationRequest; result: DesktopNotificationResult };
   set_interface_scale: { args: { percent: number }; result: void };
+  get_window_fullscreen: { args: Record<string, never>; result: boolean };
+  set_window_fullscreen: { args: { fullscreen: boolean }; result: boolean };
   set_seat_autonomy_mode: { args: { seatId: SeatId; autonomyMode: AutonomyMode; expectedDaemonEpoch: DaemonEpoch }; result: void };
   list_queued_prompts: { args: { seatId: SeatId }; result: QueuedPrompt[] };
   update_queued_prompt: { args: { request: UpdateQueuedPrompt; expectedDaemonEpoch: DaemonEpoch }; result: UpdateQueuedPromptResult };

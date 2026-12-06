@@ -12,9 +12,17 @@ import { InspectorDrawer } from "../features/inspector";
 import { ProjectTalkDrawer } from "../features/project-talk";
 import { useCampusSceneState } from "../features/shared/useCampusScene";
 import { getActiveFocusScope, isEditableElement, isImeComposing, useFocusScopeStore, useViewport } from "../hooks";
-import { PROJECT_TALK_DRAWER_WIDTH_PX, useCanvasRightInset, useGuildStore, useUiStore } from "../stores";
+import {
+  INSPECTOR_MAX_WIDTH_PX,
+  INSPECTOR_MIN_WIDTH_PX,
+  PROJECT_TALK_DRAWER_WIDTH_PX,
+  useCanvasRightInset,
+  useGuildStore,
+  useUiStore,
+} from "../stores";
 import { useActivityStore } from "../stores/activityStore";
 import { pushToast } from "../ui";
+import { clampRightDrawerWidth } from "../ui/lib/drawerBounds";
 import { useCampusCallbacks } from "./useCampusCallbacks";
 
 function isTypingTarget(element: Element | null): boolean {
@@ -105,7 +113,16 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
       }
       closeActivity();
       useUiStore.getState().openInspector(seatId);
-      canvasRef.current?.focusSeat(seatId, isDesktop ? useUiStore.getState().inspectorWidthPx : 0);
+      const inspectorInset = isDesktop
+        ? clampRightDrawerWidth(
+            useUiStore.getState().inspectorWidthPx,
+            window.innerWidth,
+            INSPECTOR_MIN_WIDTH_PX,
+            INSPECTOR_MAX_WIDTH_PX,
+            false,
+          )
+        : 0;
+      canvasRef.current?.focusSeat(seatId, inspectorInset);
     },
     [canvasRef, closeActivity, isDesktop],
   );
