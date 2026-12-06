@@ -273,7 +273,8 @@ pub async fn run_stdio_mcp_shim(
                         },
                         "capabilities": {
                             "tools": { "listChanged": false }
-                        }
+                        },
+                        "instructions": "Agent Connect: Re:Code Guildhouse MCP server. Use world_* tools to inspect the shared room, list active agents, read recent room events, move between workstations, show brief speech bubbles or emotes, and message other agents (world_message_agent). Use board_* tools to read/post on the shared project Whiteboard and update quests."
                     }),
                 )
                 .await?;

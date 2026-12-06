@@ -24,6 +24,7 @@ import { NoToneMapping, SRGBColorSpace, Scene, WebGLRenderer } from "three";
 
 import { isCanvasHotkeyAllowed } from "../hooks";
 import { translateCurrent } from "../i18n";
+import { isProjectAnchorKind } from "../services";
 import { DEFAULT_GUILD_THEME, DEFAULT_GRAPHICS_QUALITY, pushToast, type GraphicsQuality } from "../ui";
 import { AssetPackLoader, isLoaderDestroyedError, type LoadedAssetPack } from "./AssetPackLoader";
 import { BuildGhost, type GhostPodSnap } from "./BuildGhost";
@@ -34,6 +35,7 @@ import { nearestFreeFloorPoint, planDragLanding, type DragLanding } from "./drag
 import { advanceFrameDeadline, maxPixelRatioFor, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
 import { FurnitureLayer, type PodTablePlacement } from "./FurnitureLayer";
 import {
+  baseFootprint,
   buildOccupancy,
   carpetAt,
   draftRugFootprint,
@@ -50,6 +52,7 @@ import { collectErrandSpots, collectIdleDecorSpots } from "./idleLife";
 import { InputRouter } from "./InputRouter";
 import {
   DEFAULT_ISO,
+  anchorTurnedInPlace,
   boundsContainTile,
   cellKey,
   cellsOfBounds,
@@ -92,6 +95,7 @@ import {
   type CameraBookmark,
   type CharacterDragSource,
   type ExternalDragPayload,
+  type FurnitureItemSpec,
   type FurnitureManifest,
   type GridPoint,
   type GuildTheme,
@@ -163,6 +167,10 @@ const HIDDEN_ANCHOR: Readonly<OverlayAnchor> = Object.freeze({ x: 0, y: 0, visib
  * its floating DOM tag (which fires the canvas `pointerleave` first) without dismissing the tag.
  */
 const POD_HOVER_GRACE_MS = 320;
+/** Time to move the pointer from a piece of furniture up onto its quick actions. */
+const BUILD_ACTIONS_GRACE_MS = 400;
+/** How long a blocked turn shows its red footprint. */
+const BLOCKED_TURN_FLASH_MS = 900;
 /** Short hover grace (ms) while crossing between a character rig and its expanded DOM stats card. */
 const SEAT_HOVER_GRACE_MS = 250;
 /** Max CSS width and viewport gutter for expanded character hover cards. */
@@ -338,6 +346,11 @@ export class CampusEngine {
   private hoveredPodId: ProjectId | null = null;
   /** Quest Bell under the pointer (outside Build Mode): shows which project's quests it rings. */
   private hoveredBellId: ObjectId | null = null;
+  /** Build Mode: the furniture whose quick actions are showing, and whether the pointer is on them. */
+  private buildActionsObjectId: ObjectId | null = null;
+  private buildActionsHovered = false;
+  private buildActionsTimer: ReturnType<typeof setTimeout> | null = null;
+  private blockedTurnTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly podHover = new HoverCardController<ProjectId>();
   /** Character hover/focus sources: 3D character billboard, DOM nameplate pointer hover, and keyboard focus. */
   private rigHoverSeatId: SeatId | null = null;
@@ -563,6 +576,8 @@ export class CampusEngine {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    if (this.buildActionsTimer !== null) clearTimeout(this.buildActionsTimer);
+    if (this.blockedTurnTimer !== null) clearTimeout(this.blockedTurnTimer);
     this.cancelExternalDrag();
     this.input?.destroy();
     this.input = null;
@@ -681,8 +696,11 @@ export class CampusEngine {
 
   setBuildMode(state: BuildModeState): void {
     this.build = state;
+    // Leaving Build Mode or picking something up drops the quick actions, so they never come back stale.
+    if (!state.enabled || state.draft) this.dismissBuildActions();
     if (!state.enabled) {
       this.localDraft = null;
+      this.endBlockedTurn();
       this.cancelTileBrush();
     } else {
       this.clearHoverState();
@@ -698,6 +716,7 @@ export class CampusEngine {
     this.layers?.characters.setIdlePausedForBuild(state.enabled, this.reduceMotion);
     this.layers?.furniture.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
     this.refreshBuildPreview();
+    this.refreshOverlayItems();
     this.markRenderDirty(true);
   }
 
@@ -720,6 +739,8 @@ export class CampusEngine {
     this.layers?.furniture.setHover(null);
     this.clearPodHover();
     this.clearSeatHover();
+    // The quick actions go too: a pan, blur or press elsewhere would leave them pinned with no pointer-leave.
+    this.dismissBuildActions();
     const canvas = this.renderer?.domElement;
     if (canvas && !(this.build.enabled && this.activeDraft())) canvas.style.cursor = "grab";
     if (hadHover) this.callbacks.onHoverChange?.(null);
@@ -1370,6 +1391,7 @@ export class CampusEngine {
     this.markRenderDirty(false);
     const { furniture } = pack;
     this.index = indexScene(this.scene.snapshot, furniture);
+    if (this.buildActionsObjectId !== null && !this.index.objectsById.has(this.buildActionsObjectId)) this.dismissBuildActions();
     this.podLayouts = computePodLayouts(this.index, furniture);
     this.podTables = this.podLayouts.flatMap((p) => (p.tableTile ? [{ projectId: p.projectId, tile: p.tableTile }] : []));
 
@@ -1434,6 +1456,15 @@ export class CampusEngine {
     const items = buildOverlayItems(this.index, this.scene, this.layers?.fx.mentionTarget ?? null, this.hoveredPodId, this.hoveredSeatId);
     const bellTag = this.bellTagItem();
     if (bellTag) items.push(bellTag);
+    const actionsFor = this.build.enabled && !this.activeDraft() ? this.index.objectsById.get(this.buildActionsObjectId ?? "") : undefined;
+    if (actionsFor) {
+      items.push({
+        key: `build-actions:${actionsFor.id}`,
+        kind: "build_actions",
+        objectId: actionsFor.id,
+        sendsToStorage: isProjectAnchorKind(actionsFor.kind) && actionsFor.projectId !== null,
+      });
+    }
     this.overlay.setItems(items.filter((item) => {
       if (item.kind === "bubble") return this.showSpeechBubbles;
       if (item.kind !== "nameplate" || this.showNameplates === "always") return true;
@@ -2066,6 +2097,10 @@ export class CampusEngine {
         this.placeProjectTag(item.key, item.projectId, viewport);
         continue;
       }
+      if (item.kind === "build_actions") {
+        place(item.key, layers.furniture.getObjectTop(item.objectId), 0, -4);
+        continue;
+      }
       if (item.kind === "bell_tag") {
         // Under the bell's base, like a character's nameplate.
         const center = layers.furniture.getObjectCenter(item.objectId);
@@ -2395,7 +2430,41 @@ export class CampusEngine {
         ? hit.objectId
         : null,
     );
+    this.setBuildActionsTarget(this.build.enabled && !this.activeDraft() && hit?.kind === "object" ? hit.objectId : null);
     this.callbacks.onHoverChange?.(hit);
+  }
+
+  /** Show quick actions over `objectId` now; hide them after a short grace unless the pointer is on them. */
+  private setBuildActionsTarget(objectId: ObjectId | null, immediate = false): void {
+    if (objectId !== null || immediate) {
+      if (this.buildActionsTimer !== null) clearTimeout(this.buildActionsTimer);
+      this.buildActionsTimer = null;
+      if (immediate) this.buildActionsHovered = false;
+      if (objectId === this.buildActionsObjectId) return;
+      this.buildActionsObjectId = objectId;
+      this.refreshOverlayItems();
+      return;
+    }
+    if (this.buildActionsObjectId === null || this.buildActionsHovered || this.buildActionsTimer !== null) return;
+    this.buildActionsTimer = setTimeout(() => {
+      this.buildActionsTimer = null;
+      if (!this.buildActionsHovered) this.setBuildActionsTarget(null, true);
+    }, BUILD_ACTIONS_GRACE_MS);
+  }
+
+  /** The pointer entered or left the quick actions over a piece of furniture. */
+  setBuildActionsHover(hovered: boolean): void {
+    this.buildActionsHovered = hovered;
+    if (hovered && this.buildActionsTimer !== null) {
+      clearTimeout(this.buildActionsTimer);
+      this.buildActionsTimer = null;
+    }
+    if (!hovered) this.setBuildActionsTarget(null);
+  }
+
+  /** Hide the quick actions at once (an action was taken). */
+  dismissBuildActions(): void {
+    this.setBuildActionsTarget(null, true);
   }
 
   private setHoveredBell(objectId: ObjectId | null): void {
@@ -2541,7 +2610,7 @@ export class CampusEngine {
     const target: CampusDropTarget = dropCancelled ? { kind: "none" } : this.dropTargetAt(sx, sy, freshCompat);
     const held = layers?.characters.dragPoint ?? null;
     const release: GridPoint = held ? { gx: held.x, gz: held.z } : this.camera.screenToGround(sx, sy);
-    layers?.characters.endDrag(this.landingFor(target, release, draggedSeatId), this.reduceMotion);
+    layers?.characters.endDrag(this.landingFor(target, release), this.reduceMotion);
     this.dragScreen = null;
     this.endCharacterDrag();
     this.markRenderDirty(true);
@@ -2566,8 +2635,10 @@ export class CampusEngine {
         if (this.localDraft) {
           this.localDraft = { ...this.localDraft, rot: nextRot(this.localDraft.rot) };
           this.refreshBuildPreview();
-        } else {
+        } else if (this.build.draft) {
           this.callbacks.onBuildRotate?.();
+        } else {
+          this.rotateHoveredObject();
         }
       }
     };
@@ -2660,7 +2731,7 @@ export class CampusEngine {
   }
 
   /** Where a released campus character touches down and whether it lands directly or walks there. */
-  private landingFor(target: CampusDropTarget, release: GridPoint, seatId: SeatId | null): DragLanding {
+  private landingFor(target: CampusDropTarget, release: GridPoint): DragLanding {
     const pack = this.pack;
     const blocked = pack ? this.furnitureOccupancy(pack.furniture, null) : new Map<string, ObjectId>();
     const isFree = (gx: number, gz: number): boolean => this.index.walkable.has(cellKey(gx, gz)) && !blocked.has(cellKey(gx, gz));
@@ -2668,7 +2739,7 @@ export class CampusEngine {
       seatOf: (objectId) => this.layers?.furniture.getSeatAnchor(objectId) ?? null,
       freeFloor: (point) => nearestFreeFloorPoint(point, this.index.tiles, isFree, this.index.bounds),
       walkOnDrop: this.walkOnDrop,
-      currentHomePoint: seatId ? this.layers?.characters.getSeatHomePoint(seatId) ?? null : null,
+      originPoint: this.layers?.characters.dragOrigin ?? null,
     });
   }
 
@@ -2676,7 +2747,7 @@ export class CampusEngine {
   private applyDropHome(seatId: SeatId, target: CampusDropTarget, release: GridPoint): void {
     const layers = this.layers;
     if (!layers || !this.characterDropEnabled) return;
-    const landing = this.landingFor(target, release, seatId);
+    const landing = this.landingFor(target, release);
     if (!landing.home) return;
     if (landing.mode === "walk") {
       layers.characters.setPendingHome(seatId, landing.home.home, landing.home.kind, "walk");
@@ -3023,6 +3094,66 @@ export class CampusEngine {
     this.setBuildPreview(preview);
   }
 
+  /** Build mode with nothing in hand: R turns the furniture under the pointer where it stands. */
+  private rotateHoveredObject(): void {
+    const hit = this.lastPointer ? this.hitTestScreen(this.lastPointer.x, this.lastPointer.y) : null;
+    const objectId = hit?.kind === "object" ? hit.objectId : this.buildActionsObjectId;
+    if (objectId) this.turnObject(objectId, 1);
+  }
+
+  /**
+   * Turns a placed piece where it stands, a quarter turn clockwise or a flip, keeping the footprint's
+   * top corner: a flip covers the same tiles, and two quarter turns equal a flip. Returns whether it
+   * fits; a blocked turn shows its footprint in red for a moment.
+   */
+  turnObject(objectId: ObjectId, quarterTurns: 1 | 2): boolean {
+    const pack = this.pack;
+    const obj = this.index.objectsById.get(objectId);
+    if (!pack || !obj || obj.kind === "rug_pod") return false;
+    const rot = normalizeRot(normalizeRot(obj.rot) + quarterTurns);
+    const item = resolveItemSpec(pack.furniture, obj.kind, obj.assetId);
+    const base = item ? baseFootprint(item) : { w: 1, h: 1 };
+    const { gx, gz } = anchorTurnedInPlace(obj, base.w, base.h, obj.rot, rot);
+    const cells = placementCells(pack.furniture, { kind: obj.kind, assetId: obj.assetId, gx, gz, rot, metadata: obj.metadata });
+    const { valid, blockedReason } = validatePlacement(cells, this.furnitureOccupancy(pack.furniture, obj.id), this.index.walkable);
+    const preview: BuildPlacementPreview = {
+      assetId: obj.assetId,
+      stationKind: obj.kind,
+      gx,
+      gz,
+      rot,
+      cells,
+      valid,
+      blockedReason,
+      // A move keeps the piece's project.
+      snappedProjectId: null,
+      movingObjectId: obj.id,
+    };
+    if (valid) {
+      this.endBlockedTurn();
+      this.callbacks.onBuildPlace?.(preview);
+    } else {
+      this.flashBlockedTurn(preview, item);
+    }
+    return valid;
+  }
+
+  private flashBlockedTurn(preview: BuildPlacementPreview, item: FurnitureItemSpec | null): void {
+    const layers = this.layers;
+    if (!layers || this.activeDraft()) return;
+    layers.ghost.show(preview, item, null);
+    if (this.blockedTurnTimer !== null) clearTimeout(this.blockedTurnTimer);
+    this.blockedTurnTimer = setTimeout(() => this.endBlockedTurn(), BLOCKED_TURN_FLASH_MS);
+  }
+
+  /** Clears a blocked turn's red footprint early (a turn that fits, leaving Build Mode). */
+  private endBlockedTurn(): void {
+    if (this.blockedTurnTimer === null) return;
+    clearTimeout(this.blockedTurnTimer);
+    this.blockedTurnTimer = null;
+    if (!this.activeDraft()) this.layers?.ghost.hide();
+  }
+
   /** Cells claimed by solid furniture and the Pods' Guild Tables. */
   private furnitureOccupancy(furniture: FurnitureManifest, excludeObjectId: ObjectId | null): Map<string, ObjectId> {
     const occupancy = buildOccupancy(this.index.objects, furniture, excludeObjectId);
@@ -3031,7 +3162,8 @@ export class CampusEngine {
   }
 
   private setBuildPreview(preview: BuildPlacementPreview | null): void {
-    if (!preview) this.layers?.ghost.hide();
+    // A blocked turn's red footprint stays its full time through scene updates.
+    if (!preview && this.blockedTurnTimer === null) this.layers?.ghost.hide();
     const before = JSON.stringify(this.buildPreview);
     this.buildPreview = preview;
     if (JSON.stringify(preview) !== before) this.callbacks.onBuildPreviewChange?.(preview);

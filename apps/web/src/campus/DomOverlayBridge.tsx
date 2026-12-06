@@ -6,13 +6,14 @@
  * `transform: translate3d(x, y, 0)` (and `--arrow-angle`) straight onto element refs, skipping
  * elements whose anchor did not move.
  */
-import type { ProjectId, SeatId } from "@acr/shared-types";
+import type { ObjectId, ProjectId, SeatId } from "@acr/shared-types";
 import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ReactElement } from "react";
 
 import { cx } from "../ui";
 import type { OverlayChannel, OverlayFrame } from "./OverlayChannel";
 import { OverlayApprovalSeal } from "./overlay/OverlayApprovalSeal";
 import { OverlayBellTag } from "./overlay/OverlayBellTag";
+import { OverlayBuildActions } from "./overlay/OverlayBuildActions";
 import { OverlayEdgeArrow } from "./overlay/OverlayEdgeArrow";
 import { OverlayNameplate } from "./overlay/OverlayNameplate";
 import { OverlayProjectTag } from "./overlay/OverlayProjectTag";
@@ -38,6 +39,12 @@ export interface DomOverlayActions {
   onPointerDownNameplate?: () => void;
   /** Measured CSS size of an expanded character stats card for clean viewport clamping. */
   onMeasureNameplate?: (seatId: SeatId, width: number, height: number) => void;
+  /** Build Mode quick actions over a piece of furniture. */
+  /** A quarter turn or a flip; `false` when the turned piece does not fit. */
+  onBuildTurn: (objectId: ObjectId, quarterTurns: 1 | 2) => boolean;
+  onBuildMove: (objectId: ObjectId) => void;
+  onBuildRemove: (objectId: ObjectId) => void;
+  onHoverBuildActions: (hovered: boolean) => void;
 }
 
 export interface DomOverlayBridgeProps extends DomOverlayActions {
@@ -56,6 +63,7 @@ const Z_BY_KIND: Readonly<Record<OverlayItemKind, string>> = {
   bubble: "z-30",
   approval_seal: "z-40",
   edge_arrow: "z-50",
+  build_actions: "z-50",
 };
 
 function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): ReactElement {
@@ -84,6 +92,16 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
       );
     case "bell_tag":
       return <OverlayBellTag item={item} />;
+    case "build_actions":
+      return (
+        <OverlayBuildActions
+          item={item}
+          onTurn={actions.onBuildTurn}
+          onMove={actions.onBuildMove}
+          onRemove={actions.onBuildRemove}
+          onHoverChange={actions.onHoverBuildActions}
+        />
+      );
   }
 }
 

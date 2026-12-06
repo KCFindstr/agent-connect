@@ -8,7 +8,7 @@ import type { DaemonClient } from "../../services/types";
 import { installClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
 import { MAX_LAYOUT_TILES, parseLayoutImportText, tryExportLayoutSnapshot } from "./layoutTransfer";
-import { planRoomExpansion } from "./roomExpand";
+import { planRoomExpansion, planRoomShrink } from "./roomExpand";
 import { planRoomPreset } from "./roomPresets";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -41,6 +41,23 @@ export async function runRoomExpansionTests(): Promise<{ passed: number }> {
   const oob = planRoomExpansion([tileAt(-512, 0)], "west", 2);
   assert(!oob.ok && oob.errorKey === "build.expand.outOfBounds", "West expansion stops before -513");
   assert(!planRoomExpansion(sparse, "north", Number.NaN).ok, "An invalid step is rejected");
+
+  // Shrinking removes only empty edges and keeps at least 4 x 4.
+  const square = Array.from({ length: 100 }, (_, i) => tileAt(i % 10, Math.floor(i / 10)));
+  const lamp = { kind: "decor" as const, assetId: "decor_lamp", gx: 9, gz: 5, rot: 0 as const, metadata: {} };
+  const west = planRoomShrink(square, [lamp], "west", 2);
+  assert(west.ok && west.removedCount === 20 && west.nextWidth === 8, "An empty west edge comes off");
+  assert(west.ok && west.chunks.flat().every((edit) => edit.kind === "remove_tile" && edit.gx < 2), "Only the west strip is removed");
+  const east = planRoomShrink(square, [lamp], "east", 2);
+  assert(!east.ok && east.errorKey === "build.shrink.notEmpty", "An edge with furniture on it stays");
+  const seatSpot = planRoomShrink(square, [], "west", 2, new Set([cellKey(1, 4)]));
+  assert(!seatSpot.ok && seatSpot.errorKey === "build.shrink.notEmpty", "A seat spot or carpet on the edge keeps it");
+  const ell = [...square.filter(({ gz }) => gz < 4), ...Array.from({ length: 6 }, (_, i) => tileAt(0, 4 + i))];
+  const wing = planRoomShrink(ell, [], "north", 4);
+  assert(!wing.ok && wing.errorKey === "build.shrink.tooSmall", "Shrinking measures the floor that stays, not the old bounds");
+  assert(!planRoomShrink([], [], "west", 2).ok, "An empty floor has nothing to shrink");
+  const tiny = planRoomShrink(square, [], "all", 4);
+  assert(!tiny.ok && tiny.errorKey === "build.shrink.tooSmall", "The room keeps at least 4 x 4");
 
   const world = createDemoWorld("en");
   const portable = {

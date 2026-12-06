@@ -28,7 +28,7 @@ export const AGENT_LIMITS = { nameBytes: 128, modelId: 160, effort: 80 } as cons
 /** Full Control is chosen later in the Inspector, behind its own warning. */
 const DEFAULT_MODES: readonly ApprovalMode[] = ["manual", "auto_workspace", SMART_MODE];
 export const AUTONOMY_CHOICES: readonly AutonomyMode[] = ["living", "work_focused", "silent"];
-export type AgentDefaults = Pick<GuildSettings, "defaultApprovalMode" | "defaultAutonomyMode">;
+export type AgentDefaults = Pick<GuildSettings, "defaultApprovalMode" | "defaultAutonomyMode"> & Partial<Pick<GuildSettings, "defaultModels">>;
 
 export interface AgentForm {
   presetId: string;
@@ -87,12 +87,19 @@ export function defaultAgentName(preset: SeatPreset, seats: readonly SeatInstanc
 }
 
 /**
- * Built-in presets take the modes chosen in Settings; a preset the user saved keeps its own. A project's
- * saved mode wins over both, as the daemon does. An untrusted project starts at Manual, a CLI without Smart
- * at Auto Workspace.
+ * Built-in presets take the modes and the CLI's starting model chosen in Settings, and the project's starting
+ * model over that; a preset the user saved keeps its own. A project's saved mode wins over both, as the daemon
+ * does. An untrusted project starts at Manual, a CLI without Smart at Auto Workspace.
  */
-function settingsFor(preset: SeatPreset, defaults: AgentDefaults | null, projectMode: ApprovalMode | null, trusted: boolean, smart: boolean): SeatSettings {
+function settingsFor(preset: SeatPreset, defaults: AgentDefaults | null, pod: ProjectPod, smart: boolean): SeatSettings {
   const base = { ...preset.settings };
+  const projectMode = pod.defaultApprovalMode ?? null;
+  const trusted = isProjectTrusted(pod);
+  const model = preset.builtIn ? (pod.defaultModels[preset.settings.harness] ?? defaults?.defaultModels?.[preset.settings.harness]) : undefined;
+  if (model) {
+    base.modelId = model.modelId;
+    base.effort = model.effort;
+  }
   if (preset.builtIn && defaults !== null) {
     const mode = defaults.defaultApprovalMode;
     if (DEFAULT_MODES.includes(mode)) base.approvalMode = seatModeFor(mode, { available: smart, reason: null });
@@ -117,7 +124,7 @@ export function formForPreset(preset: SeatPreset, snapshot: CampusSnapshot, pod:
     name: defaultAgentName(preset, snapshot.seats),
     role: openRoles(snapshot.seats, pod, preset.settings.family)[0] ?? "worker",
     stationId: freeStations(snapshot, pod.id)[0]?.id ?? null,
-    settings: settingsFor(preset, defaults, pod.defaultApprovalMode ?? null, isProjectTrusted(pod), smart),
+    settings: settingsFor(preset, defaults, pod, smart),
   };
 }
 

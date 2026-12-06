@@ -319,6 +319,7 @@ impl CompanionUpdateProjectBody {
             agent_wakes: self.agent_wakes,
             agent_turns_per_minute: self.agent_turns_per_minute,
             no_worktrees: self.no_worktrees,
+            default_models: None,
             expected_daemon_epoch: self.expected_daemon_epoch,
         }
     }

@@ -102,12 +102,12 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
     vec![
         tool_def(
             "world_get_self",
-            "Return this seat's identity, Project Pod, coordinates, and autonomy mode.",
+            "Return this agent's identity, Project Pod, coordinates, and autonomy mode.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool_def(
             "world_look",
-            "Return a compact structured spatial summary of this seat's own Project Pod, its stations, and the shared furniture it may walk to. scope campus adds the rest of the Guild (anonymized while the Guild scopes agents to projects).",
+            "Return a compact structured spatial summary of this agent's Project Pod, its stations, and the shared furniture it may walk to. scope campus adds the rest of the Guild (anonymized while the Guild scopes agents to projects).",
             json!({
                 "type": "object",
                 "properties": {
@@ -151,7 +151,7 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "world_move_to",
-            "Walk in Living mode: desk (your own), a station kind, object id or shared decor asset id of this project or the shared floor, or the seat id of a teammate in it. Other projects' carpets are off limits.",
+            "Walk in Living mode: desk (your own), a station kind, object id or shared decor asset id of this project or the shared floor, or the seat id of another agent in it. Other projects' carpets are off limits.",
             json!({
                 "type": "object",
                 "properties": {

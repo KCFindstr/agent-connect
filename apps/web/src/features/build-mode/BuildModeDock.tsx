@@ -24,6 +24,7 @@ import {
   LayoutGrid,
   LockKeyhole,
   Maximize2,
+  Minimize2,
   Package,
   Redo2,
   RotateCw,
@@ -59,9 +60,9 @@ import {
 import { getDesktopCampusLayoutContext, isDesktopCampusReady } from "./campusReadiness";
 import { facingLabelKey, facingNameKey } from "./projectFounding";
 import type { RoomPresetId } from "./roomPresets";
-import { ROOM_PRESETS, planRoomPreset } from "./roomPresets";
+import { ROOM_PRESETS, collectProtectedStationCells, planRoomPreset } from "./roomPresets";
 import type { ExpandDirection, ExpandStep } from "./roomExpand";
-import { EXPAND_STEPS, computeRoomSummary, planRoomExpansion } from "./roomExpand";
+import { EXPAND_STEPS, computeRoomSummary, planRoomExpansion, planRoomShrink } from "./roomExpand";
 import { useBuildHotkeys } from "./useBuildHotkeys";
 
 /** Gap between the dock's top edge and the floating Layouts popover. */
@@ -169,6 +170,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   const [layoutsOpen, setLayoutsOpen] = useState(false);
   const [expandOpen, setExpandOpen] = useState(false);
   const [expandStep, setExpandStep] = useState<ExpandStep>(4);
+  const [shrinking, setShrinking] = useState(false);
   const [busyLayout, setBusyLayout] = useState(false);
   const [layoutsLeftPx, setLayoutsLeftPx] = useState(0);
   const [expandLeftPx, setExpandLeftPx] = useState(0);
@@ -286,6 +288,40 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
   }, [expandOpen]);
 
   const roomSummary = computeRoomSummary(snapshot?.tiles ?? []);
+
+  const shrinkRoom = async (direction: ExpandDirection): Promise<void> => {
+    if (!canMutate || !guild().snapshot || busyLayout) return;
+    setBusyLayout(true);
+    try {
+      const planned: { value: ReturnType<typeof planRoomShrink> | null } = { value: null };
+      const result = await guild().applyPlannedBuildChunks((liveSnapshot) => {
+        const { manualFloorPoints, furnitureManifest } = getDesktopCampusLayoutContext();
+        const protectedCells = collectProtectedStationCells(liveSnapshot, manualFloorPoints, furnitureManifest);
+        const nextPlan = planRoomShrink(liveSnapshot.tiles, liveSnapshot.objects, direction, expandStep, protectedCells);
+        planned.value = nextPlan;
+        return nextPlan.ok ? { label: t("build.shrink.batchLabel", { step: expandStep }), chunks: nextPlan.chunks } : null;
+      });
+      const plan = planned.value;
+      if (!plan) return;
+      if (!plan.ok) {
+        pushToast({ tone: "warning", title: t(plan.errorKey) });
+        return;
+      }
+      if (result.stopped) {
+        pushToast({ tone: "warning", title: t("build.shrink.stopped") });
+      } else {
+        pushToast({
+          tone: "success",
+          title: t("build.shrink.done", { width: plan.nextWidth, height: plan.nextHeight }),
+          message: t("build.shrink.removed", { count: plan.removedCount }),
+        });
+      }
+    } finally {
+      setBusyLayout(false);
+    }
+  };
+
+  const resizeRoom = (direction: ExpandDirection): void => void (shrinking ? shrinkRoom(direction) : expandRoom(direction));
 
   const expandRoom = async (direction: ExpandDirection): Promise<void> => {
     if (!canMutate || !guild().snapshot || busyLayout) return;
@@ -539,7 +575,9 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       ? t("build.tileHint")
       : isCarpet
         ? t("build.carpetHint")
-        : t("build.hint");
+        : draft
+          ? t("build.hint")
+          : t("build.idleHint");
 
   return (
     <GuildPanel
@@ -772,6 +810,14 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
                   {t("build.expand.size", { width: roomSummary.width, height: roomSummary.height, count: roomSummary.tileCount })}
                 </span>
               </div>
+              <div className="flex items-center gap-1 px-1 py-1" role="group" aria-label={t("build.expand.title")}>
+                <GuildButton size="xs" variant={shrinking ? "ghost" : "sky"} aria-pressed={!shrinking} leadingIcon={<Maximize2 />} onClick={() => setShrinking(false)} className="flex-1 justify-center">
+                  {t("build.resize.grow")}
+                </GuildButton>
+                <GuildButton size="xs" variant={shrinking ? "sky" : "ghost"} aria-pressed={shrinking} leadingIcon={<Minimize2 />} onClick={() => setShrinking(true)} className="flex-1 justify-center">
+                  {t("build.resize.shrink")}
+                </GuildButton>
+              </div>
               <div className="flex items-center justify-between gap-2 px-1 py-1">
                 <span className="text-[11.5px] font-bold text-ink-muted">{t("build.expand.step")}</span>
                 <div className="flex items-center gap-1" role="group" aria-label={t("build.expand.step")}>
@@ -783,22 +829,22 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
                       aria-pressed={expandStep === step}
                       onClick={() => setExpandStep(step)}
                     >
-                      +{step}
+                      {shrinking ? "-" : "+"}{step}
                     </GuildButton>
                   ))}
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-1.5 px-0.5 py-1">
-                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowUp />} disabled={busyLayout} onClick={() => void expandRoom("north")}>
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowUp />} disabled={busyLayout} onClick={() => resizeRoom("north")}>
                   {t("build.expand.north")}
                 </GuildButton>
-                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowRight />} disabled={busyLayout} onClick={() => void expandRoom("east")}>
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowRight />} disabled={busyLayout} onClick={() => resizeRoom("east")}>
                   {t("build.expand.east")}
                 </GuildButton>
-                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} disabled={busyLayout} onClick={() => void expandRoom("west")}>
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} disabled={busyLayout} onClick={() => resizeRoom("west")}>
                   {t("build.expand.west")}
                 </GuildButton>
-                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowDown />} disabled={busyLayout} onClick={() => void expandRoom("south")}>
+                <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowDown />} disabled={busyLayout} onClick={() => resizeRoom("south")}>
                   {t("build.expand.south")}
                 </GuildButton>
               </div>
@@ -807,13 +853,13 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
                 <GuildButton
                   size="sm"
                   variant="gold"
-                  leadingIcon={<Maximize2 />}
+                  leadingIcon={shrinking ? <Minimize2 /> : <Maximize2 />}
                   loading={busyLayout}
                   disabled={!canMutate || busyLayout}
-                  onClick={() => void expandRoom("all")}
+                  onClick={() => resizeRoom("all")}
                   className="flex-1 justify-center"
                 >
-                  {t("build.expand.all", { step: expandStep })}
+                  {t("build.expand.all", { step: `${shrinking ? "-" : "+"}${expandStep}` })}
                 </GuildButton>
               </div>
             </div>

@@ -9,7 +9,7 @@ export function hasProjectChanges(request: UpdateProjectRequest): boolean {
     request.accentColor !== undefined || request.shapeGlyph !== undefined ||
     request.collaborationMode !== undefined ||
     request.agentWakes !== undefined || request.agentTurnsPerMinute !== undefined ||
-    request.noWorktrees !== undefined;
+    request.noWorktrees !== undefined || request.defaultModels !== undefined;
 }
 
 // ── Project names ────────────────────────────────────────────────────────────

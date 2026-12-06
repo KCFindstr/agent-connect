@@ -854,6 +854,7 @@ export function createCompanionClient(): DaemonClient {
     setProjectTrust: () => unsupported(TRANSPORT, "Workspace trust"),
     acceptProjectSettingsChange: () => unsupported(TRANSPORT, "project settings acceptance"),
     getWhiteboardSnapshot: (projectId) => send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot),
+    readWhiteboardArtifact: () => unsupported(TRANSPORT, "Artifact preview"),
     postWhiteboardMessage: ({ projectId, ...body }) =>
       send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPostResult),
     createWhiteboardTask: ({ projectId, ...body }) =>

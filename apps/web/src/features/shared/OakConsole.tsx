@@ -23,7 +23,7 @@ export interface OakConsoleProps {
 
 export function OakConsole({ children, wrap = false, label, className, maxHeightClassName = "max-h-[50vh]", scrollRef, onScroll }: OakConsoleProps): ReactElement {
   return (
-    <div className={cx("overflow-hidden rounded-xl border-2 border-oak bg-oak-deep shadow-md", className)}>
+    <div className={cx("overflow-hidden rounded-xl border-2 border-oak bg-oak-deep shadow-md selection:bg-sky/60 selection:text-white", className)}>
       {label ? (
         <div className="pcr-wood-grain flex items-center gap-2 px-3 py-1 text-[11px] font-extrabold tracking-wide text-parchment-elevated uppercase">
           {label}

@@ -16,7 +16,7 @@ import type { CampusCanvasHandle } from "./campus/CampusCanvas";
 import { CompanionUnlockGate } from "./features/companion";
 import { useDesktopNotices } from "./features/notices";
 import type { CanvasActions } from "./features/palette";
-import { useCommandPaletteHotkey } from "./features/palette";
+import { useCommandPaletteHotkey, useIdeShortcuts } from "./features/palette";
 import { useInterfaceScale } from "./features/settings/useInterfaceScale";
 import { isDesktopViewport, useViewport } from "./hooks";
 import { DesignSystemPreview } from "./preview/DesignSystemPreview";
@@ -54,6 +54,7 @@ function GuildApp(): ReactElement {
   const lockPreview = useUiStore((state) => state.companionLockPreview);
   const { canvasRef, canvas } = useCanvasActions();
   useCommandPaletteHotkey();
+  useIdeShortcuts();
   usePersonaSync();
   useDesktopNotices();
   useInterfaceScale();

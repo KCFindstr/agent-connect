@@ -59,6 +59,7 @@ export function useCampusCallbacks(): CampusActionCallbacks {
         const object = guild().snapshot?.objects.find((candidate) => candidate.id === objectId);
         if (object) ui().setBuildDraft({ assetId: object.assetId, stationKind: object.kind, rot: normalizeRot(object.rot), movingObjectId: object.id });
       },
+      onBuildRemove: (objectId) => void guild().orphanDesk(objectId),
       onBuildRotate: () => {
         const draft = ui().buildDraft;
         if (draft) ui().setBuildDraft({ ...draft, rot: nextRot(draft.rot) });

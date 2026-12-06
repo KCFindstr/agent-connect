@@ -34,6 +34,7 @@ fn main() {
             "add_prompt_attachment",
             "remove_prompt_attachment",
             "read_prompt_attachment",
+            "read_whiteboard_artifact",
             "open_prompt_attachment",
             "search_history",
             "chat_history_around",

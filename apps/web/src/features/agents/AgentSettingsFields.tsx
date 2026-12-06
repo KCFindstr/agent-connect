@@ -20,9 +20,11 @@ export interface AgentSettingsFieldsProps {
   usedModels: readonly string[];
   /** One patch per choice: a new model drops a level it does not offer. Null is the CLI's own level. */
   onChange: (patch: { modelId?: string; effort?: string | null }) => void;
+  /** Where every change saves at once, a typed model id is sent only when finished (Enter or leaving the field) and valid. */
+  saveTypedOnCommit?: boolean;
 }
 
-export function AgentSettingsFields({ modelId, effort, harness, usedModels, onChange }: AgentSettingsFieldsProps): ReactElement {
+export function AgentSettingsFields({ modelId, effort, harness, usedModels, onChange, saveTypedOnCommit = false }: AgentSettingsFieldsProps): ReactElement {
   const { t } = useI18n();
   const effortId = useId();
   const { known, models, efforts, cliDefault, defaultEffort, patchFor } = useModelChoices(harness, modelId, effort, usedModels);
@@ -38,6 +40,9 @@ export function AgentSettingsFields({ modelId, effort, harness, usedModels, onCh
     onChange(patchFor(value));
   };
   const typed = draft.trim();
+  const commitTyped = (): void => {
+    if (saveTypedOnCommit && typed !== modelId && isValidModelId(typed)) onChange(patchFor(typed));
+  };
   return (
     <div className="grid min-w-0 gap-3 sm:grid-cols-2">
       <div className="flex min-w-0 flex-col gap-2">
@@ -64,8 +69,10 @@ export function AgentSettingsFields({ modelId, effort, harness, usedModels, onCh
             spellCheck={false}
             onValueChange={(value) => {
               setDraft(value);
-              onChange({ modelId: value.trim() });
+              if (!saveTypedOnCommit) onChange({ modelId: value.trim() });
             }}
+            onEnter={commitTyped}
+            onBlur={commitTyped}
             error={isValidModelId(typed) ? null : t("agents.field.model.invalid")}
           />
         ) : null}

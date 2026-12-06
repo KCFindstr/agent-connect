@@ -106,6 +106,17 @@ export function footprintCells(anchor: GridCoord, baseW: number, baseH: number, 
   return cells;
 }
 
+/**
+ * The anchor that turns a `baseW × baseH` footprint from `fromRot` to `toRot` with its top corner kept:
+ * footprints turn around the anchor tile, so without this a half turn lands one footprint over.
+ */
+export function anchorTurnedInPlace(anchor: GridCoord, baseW: number, baseH: number, fromRot: number, toRot: number): GridCoord {
+  const before = boundsOfCells(footprintCells(anchor, baseW, baseH, fromRot));
+  const after = boundsOfCells(footprintCells(anchor, baseW, baseH, toRot));
+  if (!before || !after) return anchor;
+  return { gx: anchor.gx + before.minGx - after.minGx, gz: anchor.gz + before.minGz - after.minGz };
+}
+
 export function cellKey(gx: number, gz: number): string {
   return `${gx},${gz}`;
 }

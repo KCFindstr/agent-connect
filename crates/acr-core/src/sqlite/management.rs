@@ -78,6 +78,20 @@ fn validate_settings(settings: &SeatSettings) -> CoreResult<()> {
     Ok(())
 }
 
+/// Starting models are named for a managed CLI with a well-formed model and level.
+pub(crate) fn validate_model_defaults(defaults: &crate::domain::ModelDefaults) -> CoreResult<()> {
+    for (harness, choice) in defaults {
+        built_in(*harness)?;
+        if !choice.model_id.is_empty() {
+            validate_identifier(&choice.model_id, 160, "modelId")?;
+        }
+        if let Some(effort) = &choice.effort {
+            validate_identifier(effort, 80, "effort")?;
+        }
+    }
+    Ok(())
+}
+
 fn row_to_preset(row: sqlx::sqlite::SqliteRow) -> CoreResult<SeatPreset> {
     let id: String = row.get("id");
     Ok(SeatPreset {

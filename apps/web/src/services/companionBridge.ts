@@ -250,7 +250,7 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
     throw err;
   }
   if (!response.ok) {
-    if (isCoreRejection(parsed)) throw new DaemonClientError(parsed.code, parsed.message);
+    if (isCoreRejection(parsed)) throw new DaemonClientError(parsed.code, parsed.message, true);
     throw new DaemonClientError(STATUS_CODES[response.status] ?? "SERVICE_UNAVAILABLE", `HTTP ${response.status}`);
   }
   if (options.expectedDaemonEpoch !== undefined &&

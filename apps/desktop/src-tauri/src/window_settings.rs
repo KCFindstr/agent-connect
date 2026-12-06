@@ -258,7 +258,10 @@ mod tests {
             "https://user:pass@github.com/KCFindstr/agent-connect",
             "https://github.com/KCFindstr/agent-connect\nnewline",
         ] {
-            assert!(validate_external_url(bad).is_err(), "expected rejection for {bad:?}");
+            assert!(
+                validate_external_url(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
         }
     }
 }

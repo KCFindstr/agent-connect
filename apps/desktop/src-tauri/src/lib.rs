@@ -131,6 +131,7 @@ pub fn run() {
             ipc_commands::list_devices,
             ipc_commands::revoke_device,
             ipc_commands::get_whiteboard_snapshot,
+            ipc_commands::read_whiteboard_artifact,
             ipc_commands::post_whiteboard_message,
             ipc_commands::create_whiteboard_task,
             ipc_commands::transition_whiteboard_task,

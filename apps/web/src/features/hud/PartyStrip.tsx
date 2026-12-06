@@ -4,13 +4,15 @@
  */
 import type { SeatInstance, SeatRuntimeSnapshot } from "@acr/shared-types";
 import type { KeyboardEvent, PointerEvent, ReactElement, RefObject } from "react";
-import { useEffect, useMemo, useRef } from "react";
+import { UserPlus } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { CampusCanvasHandle } from "../../campus";
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { findRuntime, liveSessionContextFor, quotaForSeat, useGuildStore, useLiveSeats, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildPanel, GuildTooltip, cssVars, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx } from "../../ui";
+import { AddAgentModal } from "../agents";
 
 const DRAG_THRESHOLD_PX = 6;
 const LEAD_SIZE = 44;
@@ -207,6 +209,32 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
   );
 }
 
+/** One click to add an agent, to the selected agent's project (or the first one). */
+function AddAgentSlot(): ReactElement | null {
+  const { t } = useI18n();
+  const manageable = useGuildStore((state) => state.capabilities.seatLifecycle);
+  const selectedSeatId = useUiStore((state) => state.selectedSeatId);
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const projects = useMemo(() => snapshot?.projects.filter((project) => project.orphanedAt === null) ?? [], [snapshot]);
+  const [adding, setAdding] = useState(false);
+  const [chosenId, setChosenId] = useState<string | null>(null);
+  const selectedProjectId = snapshot?.seats.find((seat) => seat.seatId === selectedSeatId)?.projectId;
+  const fallback = projects.find((project) => project.id === selectedProjectId) ?? projects[0] ?? null;
+  // Pinned on opening, so selecting another agent behind the modal doesn't move it to that project.
+  const pod = projects.find((project) => project.id === chosenId) ?? fallback;
+  if (!manageable || !pod || !fallback) return null;
+  return (
+    <li className="flex self-center">
+      <GuildTooltip content={t("agents.add")}>
+        <GuildButton size="sm" variant="ghost" iconOnly aria-label={t("agents.add")} className="rounded-full" onClick={() => { setChosenId(fallback.id); setAdding(true); }}>
+          <UserPlus />
+        </GuildButton>
+      </GuildTooltip>
+      <AddAgentModal open={adding} onClose={() => setAdding(false)} pod={pod} projects={projects} onProjectChange={(next) => setChosenId(next.id)} />
+    </li>
+  );
+}
+
 export function PartyStrip({ canvasRef }: { canvasRef: RefObject<CampusCanvasHandle | null> }): ReactElement {
   const { t } = useI18n();
   const seats = useLiveSeats();
@@ -226,6 +254,7 @@ export function PartyStrip({ canvasRef }: { canvasRef: RefObject<CampusCanvasHan
         {seats.map((seat) => (
           <PartyMember key={seat.seatId} seat={seat} runtime={findRuntime(snapshot, seat.seatId)} allSeats={seats} canvasRef={canvasRef} />
         ))}
+        <AddAgentSlot />
       </ul>
     </GuildPanel>
   );

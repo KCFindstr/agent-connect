@@ -14,7 +14,7 @@ export function DraftFiles({ files, options, onRemove }: { files: readonly Draft
   const { t, locale } = useI18n();
   if (files.length === 0) return null;
   return (
-    <ul aria-label={t("composer.files.label")} className="flex min-w-0 flex-wrap gap-1.5">
+    <ul data-draft-files aria-label={t("composer.files.label")} className="flex min-w-0 flex-wrap gap-1.5">
       {files.map((file) => {
         const note = file.state === "failed" ? file.error : handover(options, file.kind) === "none" ? t("composer.files.notTaken") : null;
         return (

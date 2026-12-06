@@ -49,6 +49,7 @@ function makeSnapshotWithPod(): CampusSnapshot {
     agentWakes: true,
     agentTurnsPerMinute: 10,
     noWorktrees: false,
+    defaultModels: {},
     trusted: false,
     defaultApprovalMode: null,
     coordinatorSeatId: null,

@@ -1,7 +1,7 @@
 /**
  * Collapsible Quick-Prompt / Project-Talk pill. Expands on click or `/` while the canvas owns the
- * keyboard (never Ctrl+K — that chord belongs to the command palette alone), collapses after send,
- * Escape, or when focus leaves an empty composer — so the canvas stays wide open.
+ * keyboard (never Ctrl+K: that chord belongs to the command palette alone). An empty composer
+ * collapses after send, Escape, a click outside, or Tab out, so the canvas stays wide open.
  */
 import type { DispatchTarget } from "@acr/shared-types";
 import { ChevronDown, MessageCircle } from "lucide-react";
@@ -20,6 +20,11 @@ type TargetKey = `seat:${string}` | `pod:${string}`;
 
 function toTarget(key: TargetKey): DispatchTarget {
   return key.startsWith("pod:") ? { kind: "project_talk", projectId: key.slice(4) } : { kind: "seat", seatId: key.slice(5) };
+}
+
+/** Typed text or attached files keep the panel open when focus or a click goes elsewhere. */
+function holdsDraft(panel: Element): boolean {
+  return Boolean(panel.querySelector("textarea")?.value.trim()) || panel.querySelector("[data-draft-files]") !== null;
 }
 
 export function QuickPromptPill(): ReactElement {
@@ -96,6 +101,17 @@ export function QuickPromptPill(): ReactElement {
     return () => document.removeEventListener("pointerdown", closeOnOutside, true);
   }, [expanded, menuOpen]);
 
+  useEffect(() => {
+    if (!expanded) return;
+    const collapseOnOutside = (event: PointerEvent): void => {
+      const panel = pickerRef.current?.closest(".pcr-quick-prompt");
+      if (!panel || !(event.target instanceof Node) || panel.contains(event.target)) return;
+      if (!holdsDraft(panel)) setExpanded(false);
+    };
+    document.addEventListener("pointerdown", collapseOnOutside, true);
+    return () => document.removeEventListener("pointerdown", collapseOnOutside, true);
+  }, [expanded, setExpanded]);
+
   if (!expanded || !target || !activeOption) {
     return (
       <GuildButton
@@ -121,9 +137,9 @@ export function QuickPromptPill(): ReactElement {
       className="pcr-quick-prompt pointer-events-auto w-[min(560px,calc(100vw_-_1.5rem))] shadow-xl"
       bodyClassName="flex flex-col gap-2"
       onBlur={(event) => {
+        // Clicks land here with no next target; only focus moving to another control (Tab) counts.
         const next = event.relatedTarget;
-        const composer = event.currentTarget.querySelector("textarea");
-        if (!event.currentTarget.contains(next) && !composer?.value.trim()) setExpanded(false);
+        if (next && !event.currentTarget.contains(next) && !holdsDraft(event.currentTarget)) setExpanded(false);
       }}
     >
       <div ref={pickerRef} className="relative">

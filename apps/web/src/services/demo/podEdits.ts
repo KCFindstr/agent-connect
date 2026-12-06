@@ -28,6 +28,7 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     agentWakes: true,
     agentTurnsPerMinute: 10,
     noWorktrees: false,
+    defaultModels: {},
     accentColor: draft.accentColor,
     shapeGlyph: draft.shapeGlyph,
     collaborationMode: draft.collaborationMode ?? world.settings.defaultCollaborationMode,
@@ -64,7 +65,13 @@ const UPDATABLE_FIELDS = [
   "agentWakes",
   "agentTurnsPerMinute",
   "noWorktrees",
+  "defaultModels",
 ] as const satisfies readonly (keyof ProjectPod)[];
+
+function sortedJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value ?? null);
+  return JSON.stringify(Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))));
+}
 
 function invalid(message: string): DaemonClientError {
   return new DaemonClientError("INVALID_INPUT", message);
@@ -118,8 +125,10 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
     agentWakes: request.agentWakes ?? existing.agentWakes,
     agentTurnsPerMinute: request.agentTurnsPerMinute === undefined ? existing.agentTurnsPerMinute : request.agentTurnsPerMinute,
     noWorktrees: request.noWorktrees ?? existing.noWorktrees,
+    defaultModels: request.defaultModels ?? existing.defaultModels,
   };
-  if (!UPDATABLE_FIELDS.some((key) => !Object.is(next[key] ?? null, existing[key] ?? null))) return existing;
+  // By value, key order aside: `defaultModels` arrives as a fresh object even when nothing in it changed.
+  if (!UPDATABLE_FIELDS.some((key) => sortedJson(next[key]) !== sortedJson(existing[key]))) return existing;
   if (next.name !== existing.name) markProjectFieldUserOwned(world, existing.id, "name");
   const updated: ProjectPod = { ...next, policyRevision: existing.policyRevision + 1 };
   world.snapshot = patchPod(world.snapshot, existing.id, updated);

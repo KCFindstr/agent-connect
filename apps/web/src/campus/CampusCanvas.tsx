@@ -259,6 +259,16 @@ export function CampusCanvas({
       onFocusNameplate: (seatId) => engine?.setNameplateFocus(seatId),
       onPointerDownNameplate: () => engine?.clearHoverState(),
       onMeasureNameplate: (seatId, width, height) => engine?.setHoveredNameplateSize(seatId, width, height),
+      onBuildTurn: (objectId, quarterTurns) => engine?.turnObject(objectId, quarterTurns) ?? false,
+      onBuildMove: (objectId) => {
+        engine?.dismissBuildActions();
+        callbacksRef.current?.onBuildPickUp?.(objectId);
+      },
+      onBuildRemove: (objectId) => {
+        engine?.dismissBuildActions();
+        callbacksRef.current?.onBuildRemove?.(objectId);
+      },
+      onHoverBuildActions: (hovered) => engine?.setBuildActionsHover(hovered),
     }),
     [callbacksRef, engine],
   );

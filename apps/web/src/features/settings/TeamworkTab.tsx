@@ -1,6 +1,6 @@
 /** What new agents and projects start with, and how quickly agents answer each other. */
 import type { ApprovalMode, AutonomyMode, CollaborationMode } from "@acr/shared-types";
-import { UserPlus, Waves } from "lucide-react";
+import { Cpu, UserPlus, Waves } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
@@ -8,6 +8,7 @@ import { useI18n } from "../../i18n";
 import { useGuildStore, useHarnessHealth } from "../../stores";
 import { GuildSelect, GuildSlider, GuildToggle, useLatestRef } from "../../ui";
 import { AUTONOMY_CHOICES } from "../agents/agentDraft";
+import { ModelDefaultsFields } from "../agents/ModelDefaultsFields";
 import { approvalChoices, approvalEffectText, smartApprovalOf } from "../shared/approvalModes";
 import { ChainList } from "../chains";
 import { COLLABORATION_MODES } from "../shared/podIdentityPalette";
@@ -78,6 +79,9 @@ export function TeamworkTab(): ReactElement {
           options={COLLABORATION_MODES.map((value) => ({ value, label: t(`collaborationMode.${value}`) }))}
           onChange={(defaultCollaborationMode) => void updateSettings({ defaultCollaborationMode })}
         />
+      </SettingsSection>
+      <SettingsSection title={t("settings.models.title")} description={t("settings.models.subtitle")} icon={<Cpu size={16} />}>
+        <ModelDefaultsFields value={settings?.defaultModels ?? {}} disabled={!settings} onChange={(defaultModels) => void updateSettings({ defaultModels })} />
       </SettingsSection>
       <SettingsSection title={t("settings.swarm.title")} description={t("settings.swarm.subtitle")} icon={<Waves size={16} />}>
         <GuildSlider

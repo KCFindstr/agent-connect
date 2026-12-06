@@ -1,6 +1,6 @@
 /** Theme and lighting cards, shared by Settings and the first setup step. Each pick applies at once. */
 import type { LucideIcon } from "lucide-react";
-import { Building2, Castle, Coffee, Cpu, Flame, Sun } from "lucide-react";
+import { Building2, Castle, Clock, Coffee, Cpu, Flame, Sun } from "lucide-react";
 import type { CSSProperties, KeyboardEvent, ReactElement, ReactNode } from "react";
 import { useRef } from "react";
 
@@ -54,6 +54,12 @@ const MOOD_PREVIEW: Readonly<Record<LightingMood, PreviewSpec>> = {
   },
 };
 
+const AUTO_PREVIEW: PreviewSpec = {
+  bg: { background: "linear-gradient(110deg, #7ec4fa 0%, #ffd066 50%, #5842a8 100%)" },
+  icon: Clock,
+  badgeStyle: { background: "rgba(255, 255, 255, 0.88)", color: "#4a3a7a", border: "1.5px solid rgba(88, 66, 168, 0.45)" },
+};
+
 interface CardChoice<T extends string> {
   value: T;
   preview: ReactNode;
@@ -90,7 +96,7 @@ function CardRadioGroup<T extends string>({ label, value, choices, onChange }: C
     refs.current[next]?.focus();
   };
   return (
-    <div role="radiogroup" aria-label={label} className="grid gap-2 sm:grid-cols-3">
+    <div role="radiogroup" aria-label={label} className="grid gap-2 sm:grid-cols-[repeat(auto-fit,minmax(9rem,1fr))]">
       {choices.map((choice, index) => {
         const selected = choice.value === value;
         return (
@@ -164,18 +170,28 @@ export function ThemeChoices(): ReactElement {
 export function LightingChoices(): ReactElement {
   const { t } = useI18n();
   const lightingMood = useUiStore((state) => state.lightingMood);
+  const lightingAuto = useUiStore((state) => state.lightingAuto);
   const setLightingMood = useUiStore((state) => state.setLightingMood);
+  const setLightingAuto = useUiStore((state) => state.setLightingAuto);
   return (
-    <CardRadioGroup
+    <CardRadioGroup<LightingMood | "auto">
       label={t("settings.lightingMood")}
-      value={lightingMood}
-      onChange={setLightingMood}
-      choices={LIGHTING_MOODS.map((mood) => ({
-        value: mood,
-        title: t(`settings.lightingMood.${mood}`),
-        description: t(`settings.lightingMood.${mood}.description`),
-        preview: <PreviewBand spec={MOOD_PREVIEW[mood]} />,
-      }))}
+      value={lightingAuto ? "auto" : lightingMood}
+      onChange={(choice) => (choice === "auto" ? setLightingAuto(true) : setLightingMood(choice))}
+      choices={[
+        {
+          value: "auto",
+          title: t("settings.lightingMood.auto"),
+          description: t("settings.lightingMood.auto.description"),
+          preview: <PreviewBand spec={AUTO_PREVIEW} />,
+        },
+        ...LIGHTING_MOODS.map((mood) => ({
+          value: mood,
+          title: t(`settings.lightingMood.${mood}`),
+          description: t(`settings.lightingMood.${mood}.description`),
+          preview: <PreviewBand spec={MOOD_PREVIEW[mood]} />,
+        })),
+      ]}
     />
   );
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-whiteboard-artifact"
+description = "Enables the read_whiteboard_artifact command without any pre-configured scope."
+commands.allow = ["read_whiteboard_artifact"]
+
+[[permission]]
+identifier = "deny-read-whiteboard-artifact"
+description = "Denies the read_whiteboard_artifact command without any pre-configured scope."
+commands.deny = ["read_whiteboard_artifact"]

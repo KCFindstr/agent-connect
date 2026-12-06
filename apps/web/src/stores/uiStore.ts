@@ -7,6 +7,7 @@ import { create } from "zustand";
 
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
+import { prefersReducedMotion } from "../hooks/useReducedMotion";
 import type { GraphicsQuality, GuildTheme, LightingMood, MotionPreference } from "../ui/lib/theme";
 import {
   DEFAULT_GRAPHICS_QUALITY,
@@ -16,8 +17,10 @@ import {
   applyGuildTheme,
   applyLightingMood,
   applyMotionPreference,
+  fadeIntoNextMood,
   isGraphicsQuality,
   isGuildTheme,
+  moodForTime,
 } from "../ui/lib/theme";
 import { useActivityStore } from "./activityStore";
 
@@ -45,6 +48,8 @@ export const UI_STORAGE_KEY = "acr.ui";
 export interface PersistedUi {
   guildTheme: GuildTheme;
   lightingMood: LightingMood;
+  /** Follow the clock: the mood changes with the time of day. */
+  lightingAuto: boolean;
   reduceMotionOverride: boolean | null;
   graphicsQuality: GraphicsQuality;
   /** When true, plain Enter sends messages; when false, Enter inserts a newline and Ctrl/Cmd+Enter sends. */
@@ -52,7 +57,6 @@ export interface PersistedUi {
   idleWanderingEnabled: boolean;
   showSpeechBubbles: boolean;
   showNameplates: "always" | "hover";
-  showMinimap: boolean;
   inspectorWidthPx: number;
   minimapOpen: boolean;
   hoverTipDelayMs: number;
@@ -153,13 +157,13 @@ export interface UiActions {
   toggleMinimap: () => void;
   setGuildTheme: (theme: GuildTheme) => void;
   setLightingMood: (mood: LightingMood) => void;
+  setLightingAuto: (auto: boolean) => void;
   setReduceMotionOverride: (override: boolean | null) => void;
   setGraphicsQuality: (quality: GraphicsQuality) => void;
   setEnterToSend: (enabled: boolean) => void;
   setIdleWanderingEnabled: (value: PersistedUi["idleWanderingEnabled"]) => void;
   setShowSpeechBubbles: (value: PersistedUi["showSpeechBubbles"]) => void;
   setShowNameplates: (value: PersistedUi["showNameplates"]) => void;
-  setShowMinimap: (value: PersistedUi["showMinimap"]) => void;
   setHoverTipDelayMs: (ms: number) => void;
   setInterfaceScale: (percent: number) => void;
   setDevWalkOnDrop: (enabled: boolean) => void;
@@ -177,14 +181,14 @@ function isLightingMood(value: unknown): value is LightingMood {
 function defaultPersistedUi(): PersistedUi {
   return {
     guildTheme: DEFAULT_GUILD_THEME,
-    lightingMood: "morning",
+    lightingMood: moodForTime(),
+    lightingAuto: true,
     reduceMotionOverride: null,
     graphicsQuality: DEFAULT_GRAPHICS_QUALITY,
     enterToSend: true,
     idleWanderingEnabled: true,
     showSpeechBubbles: true,
     showNameplates: "always",
-    showMinimap: true,
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
     minimapOpen: false,
     hoverTipDelayMs: DEFAULT_HOVER_TIP_DELAY_MS,
@@ -203,13 +207,13 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const own = <K extends keyof PersistedUi>(key: K): unknown => (Object.hasOwn(record, key) ? record[key] : undefined);
     const rawTheme = own("guildTheme");
     const rawMood = own("lightingMood");
+    const rawAuto = own("lightingAuto");
     const rawMotion = own("reduceMotionOverride");
     const rawGraphics = own("graphicsQuality");
     const rawEnterToSend = own("enterToSend");
     const rawIdle = own("idleWanderingEnabled");
     const rawBubbles = own("showSpeechBubbles");
     const rawNameplates = own("showNameplates");
-    const rawShowMinimap = own("showMinimap");
     const rawWidth = own("inspectorWidthPx");
     const rawMinimap = own("minimapOpen");
     const rawHover = own("hoverTipDelayMs");
@@ -217,14 +221,14 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const rawDevWalk = own("devWalkOnDrop");
     return {
       guildTheme: isGuildTheme(rawTheme) ? rawTheme : fallback.guildTheme,
-      lightingMood: isLightingMood(rawMood) ? rawMood : fallback.lightingMood,
+      lightingAuto: typeof rawAuto === "boolean" ? rawAuto : fallback.lightingAuto,
+      lightingMood: rawAuto !== false ? fallback.lightingMood : isLightingMood(rawMood) ? rawMood : fallback.lightingMood,
       reduceMotionOverride: typeof rawMotion === "boolean" ? rawMotion : null,
       graphicsQuality: isGraphicsQuality(rawGraphics) ? rawGraphics : fallback.graphicsQuality,
       enterToSend: typeof rawEnterToSend === "boolean" ? rawEnterToSend : fallback.enterToSend,
       idleWanderingEnabled: typeof rawIdle === "boolean" ? rawIdle : fallback.idleWanderingEnabled,
       showSpeechBubbles: typeof rawBubbles === "boolean" ? rawBubbles : fallback.showSpeechBubbles,
       showNameplates: rawNameplates === "hover" ? "hover" : fallback.showNameplates,
-      showMinimap: typeof rawShowMinimap === "boolean" ? rawShowMinimap : fallback.showMinimap,
       inspectorWidthPx: typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : fallback.inspectorWidthPx,
       minimapOpen: rawMinimap === true,
       hoverTipDelayMs: typeof rawHover === "number" && Number.isFinite(rawHover) ? clampHoverTipDelayMs(rawHover) : fallback.hoverTipDelayMs,
@@ -251,13 +255,13 @@ function savePersistedUi(state: PersistedUi): void {
     const payload: PersistedUi = {
       guildTheme: state.guildTheme,
       lightingMood: state.lightingMood,
+      lightingAuto: state.lightingAuto,
       reduceMotionOverride: state.reduceMotionOverride,
       graphicsQuality: state.graphicsQuality,
       enterToSend: state.enterToSend,
       idleWanderingEnabled: state.idleWanderingEnabled,
       showSpeechBubbles: state.showSpeechBubbles,
       showNameplates: state.showNameplates,
-      showMinimap: state.showMinimap,
       inspectorWidthPx: state.inspectorWidthPx,
       minimapOpen: state.minimapOpen,
       hoverTipDelayMs: state.hoverTipDelayMs,
@@ -504,14 +508,14 @@ export const useUiStore = create<UiStore>()((set, get) => {
   },
   toggleMinimap: () => setPersisted({ minimapOpen: !get().minimapOpen }),
   setGuildTheme: (guildTheme) => setPersisted({ guildTheme }),
-  setLightingMood: (lightingMood) => setPersisted({ lightingMood }),
+  setLightingMood: (lightingMood) => setPersisted({ lightingMood, lightingAuto: false }),
+  setLightingAuto: (lightingAuto) => setPersisted(lightingAuto ? { lightingAuto, lightingMood: moodForTime() } : { lightingAuto }),
   setReduceMotionOverride: (reduceMotionOverride) => setPersisted({ reduceMotionOverride }),
   setGraphicsQuality: (graphicsQuality) => setPersisted({ graphicsQuality }),
   setEnterToSend: (enterToSend) => setPersisted({ enterToSend }),
   setIdleWanderingEnabled: (idleWanderingEnabled) => setPersisted({ idleWanderingEnabled }),
   setShowSpeechBubbles: (showSpeechBubbles) => setPersisted({ showSpeechBubbles }),
   setShowNameplates: (showNameplates) => setPersisted({ showNameplates }),
-  setShowMinimap: (showMinimap) => setPersisted({ showMinimap }),
   setHoverTipDelayMs: (ms) => setPersisted({ hoverTipDelayMs: clampHoverTipDelayMs(ms) }),
   setInterfaceScale: (percent) => setPersisted({ interfaceScale: clampInterfaceScale(percent) }),
   setDevWalkOnDrop: (enabled) => setPersisted({ devWalkOnDrop: DEV_TOGGLES_ENABLED && enabled }),
@@ -520,6 +524,18 @@ export const useUiStore = create<UiStore>()((set, get) => {
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
   };
 });
+
+// Auto lighting: check the clock each minute and ease into the next mood when the hour turns over.
+if (typeof window !== "undefined") {
+  const clock = window.setInterval(() => {
+    const { lightingAuto, lightingMood } = useUiStore.getState();
+    const next = moodForTime();
+    if (!lightingAuto || next === lightingMood) return;
+    if (!prefersReducedMotion()) fadeIntoNextMood();
+    useUiStore.setState({ lightingMood: next });
+  }, 60_000);
+  import.meta.hot?.dispose(() => window.clearInterval(clock));
+}
 
 // Mirror ambient presentation onto <html> whenever theme, mood, or motion preference changes.
 useUiStore.subscribe((state, previous) => {

@@ -194,10 +194,13 @@ export const isFourLedgers: Guard<FourLedgersSnapshot> = (v): v is FourLedgersSn
   isRecord(v) && Array.isArray(v.accountQuotas) && Array.isArray(v.usageSamples) &&
   Array.isArray(v.sessionContexts) && Array.isArray(v.modelCareers);
 
+const isModelDefaults = (v: unknown): boolean =>
+  isRecord(v) && Object.values(v).every((entry) => isRecord(entry) && isStr(entry.modelId) && isOptStr(entry.effort));
+
 export const isGuildSettings: Guard<GuildSettings> = (v): v is GuildSettings =>
   isRecord(v) && isStr(v.locale) && isBool(v.reduceMotion) && isBool(v.creativeUnlockAll) &&
   isStr(v.defaultApprovalMode) && isStr(v.defaultCollaborationMode) && isPos(v.activityRetention) &&
-  isCount(v.usageRetentionDays) && isRemotePolicy(v.remoteApprovalPolicy);
+  isCount(v.usageRetentionDays) && isRemotePolicy(v.remoteApprovalPolicy) && isModelDefaults(v.defaultModels);
 
 export const isDeviceGrantList: Guard<DeviceGrant[]> = arrayOf(
   (v): v is DeviceGrant =>

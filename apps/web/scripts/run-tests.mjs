@@ -29,6 +29,10 @@ try {
   const landingRes = landingMod.runDragLandingTests();
   console.log(`PASS dragLanding.test.ts (${landingRes.passed} groups)`);
 
+  const turnMod = await server.ssrLoadModule("/src/campus/turnInPlace.test.ts");
+  const turnRes = turnMod.runTurnInPlaceTests();
+  console.log(`PASS turnInPlace.test.ts (${turnRes.passed} groups)`);
+
   const cameraMod = await server.ssrLoadModule("/src/campus/CameraController.test.ts");
   const cameraRes = cameraMod.runCameraControllerTests();
   console.log(`PASS CameraController.test.ts (${cameraRes.passed} groups)`);

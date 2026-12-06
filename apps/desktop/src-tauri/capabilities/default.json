@@ -76,6 +76,7 @@
     "allow-list-devices",
     "allow-revoke-device",
     "allow-get-whiteboard-snapshot",
+    "allow-read-whiteboard-artifact",
     "allow-post-whiteboard-message",
     "allow-create-whiteboard-task",
     "allow-transition-whiteboard-task",

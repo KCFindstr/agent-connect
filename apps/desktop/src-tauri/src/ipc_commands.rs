@@ -260,6 +260,31 @@ pub async fn get_whiteboard_snapshot(
         .map_err(|e| e.to_wire_rejection())
 }
 
+/// A pinned artifact's verified bytes, as a `mime_framed` binary reply.
+#[tauri::command]
+pub async fn read_whiteboard_artifact(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    artifact_id: String,
+) -> Result<tauri::ipc::Response, CoreRejection> {
+    let (mime, bytes) = daemon
+        .read_whiteboard_artifact(&project_id, &artifact_id)
+        .await
+        .map_err(|e| e.to_wire_rejection())?;
+    Ok(mime_framed(&mime, &bytes))
+}
+
+/// The binary reply shared by file reads: the MIME type's length as two big-endian bytes, the MIME
+/// type, then the bytes. A MIME type too long to frame is sent empty, which the web side reads as unknown.
+fn mime_framed(mime: &str, bytes: &[u8]) -> tauri::ipc::Response {
+    let mime = u16::try_from(mime.len()).map_or("", |_| mime);
+    let mut payload = Vec::with_capacity(2 + mime.len() + bytes.len());
+    payload.extend_from_slice(&(mime.len() as u16).to_be_bytes());
+    payload.extend_from_slice(mime.as_bytes());
+    payload.extend_from_slice(bytes);
+    tauri::ipc::Response::new(payload)
+}
+
 #[tauri::command]
 pub async fn post_whiteboard_message(
     daemon: State<'_, DaemonHandle>,
@@ -1191,11 +1216,7 @@ pub async fn read_prompt_attachment(
         .read_prompt_attachment(&Principal::Desktop, expected_daemon_epoch, &attachment_id)
         .await
         .map_err(|error| error.to_wire_rejection())?;
-    let mut payload = Vec::with_capacity(2 + file.mime.len() + bytes.len());
-    payload.extend_from_slice(&(file.mime.len() as u16).to_be_bytes());
-    payload.extend_from_slice(file.mime.as_bytes());
-    payload.extend_from_slice(&bytes);
-    Ok(tauri::ipc::Response::new(payload))
+    Ok(mime_framed(&file.mime, &bytes))
 }
 
 #[tauri::command]

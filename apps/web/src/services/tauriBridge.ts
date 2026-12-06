@@ -69,6 +69,13 @@ function eventPluginInternals(): TauriEventPluginInternals | null {
   return window.__TAURI_EVENT_PLUGIN_INTERNALS__ ?? null;
 }
 
+/** A binary reply: the MIME type's length as two big-endian bytes, the MIME type (may be empty), then the bytes. */
+function splitMimePayload(buffer: Uint8Array): { mime: string; bytes: Uint8Array } {
+  const end = 2 + ((buffer[0] ?? 0) << 8) + (buffer[1] ?? 0);
+  if (end > buffer.length) throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed binary response");
+  return { mime: new TextDecoder().decode(buffer.subarray(2, end)), bytes: buffer.subarray(end) };
+}
+
 /** True when running inside the Agent Connect desktop shell. */
 export function isTauriAvailable(): boolean {
   return tauriInternals() !== null;
@@ -267,7 +274,7 @@ export function createTauriClient(): DaemonClient {
     projectWorktrees: true,
     seatPersona: true,
     folderPicker: true,
-    artifactPreview: false,
+    artifactPreview: true,
     usageQuery: true,
     turnHistory: true,
     approvalHistory: true,
@@ -461,6 +468,8 @@ export function createTauriClient(): DaemonClient {
       return invokeFenced("accept_project_settings_change", args, expectedEpoch);
     },
     getWhiteboardSnapshot: readWhiteboard,
+    readWhiteboardArtifact: async (projectId, artifactId) =>
+      splitMimePayload(new Uint8Array(await tauriInvoke("read_whiteboard_artifact", { projectId, artifactId }))),
     postWhiteboardMessage: (args) => invokeFenced("post_whiteboard_message", args),
     createWhiteboardTask: (args) => tauriInvoke("create_whiteboard_task", args),
     transitionWhiteboardTask: (args) => tauriInvoke("transition_whiteboard_task", args),
@@ -495,13 +504,11 @@ export function createTauriClient(): DaemonClient {
     readPromptAttachment: async (attachmentId) => {
       const expectedDaemonEpoch = await epoch();
       const raw = await invokeFenced("read_prompt_attachment", { expectedDaemonEpoch, attachmentId }, expectedDaemonEpoch);
-      const buffer = new Uint8Array(raw);
-      const end = 2 + ((buffer[0] ?? 0) << 8) + (buffer[1] ?? 0);
-      const mime = new TextDecoder().decode(buffer.subarray(2, end));
-      if (!isAttachmentMime(mime) || end > buffer.length || buffer.length - end > 25 * 1024 * 1024) {
+      const { mime, bytes } = splitMimePayload(new Uint8Array(raw));
+      if (!isAttachmentMime(mime) || bytes.length > 25 * 1024 * 1024) {
         throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed binary attachment response");
       }
-      return { mime, bytes: buffer.subarray(end) };
+      return { mime, bytes };
     },
     openPromptAttachment: async (attachmentId) => {
       const expectedDaemonEpoch = await epoch();

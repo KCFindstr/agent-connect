@@ -2893,6 +2893,24 @@ async fn r3_p0_01_08_09_and_p1_07_invariants() {
     )
     .is_err());
     assert!(acr_core::artifact_fs::verify_regular_file_sha256(&tmp_blob, &digest, 11, 5).is_err());
+    assert_eq!(
+        acr_core::artifact_fs::read_verified_blob(
+            &tmp_blob,
+            &digest,
+            11,
+            MAX_PINNED_ARTIFACT_BYTES
+        )
+        .unwrap(),
+        b"hello-guild"
+    );
+    let other = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"other-guild"));
+    assert!(acr_core::artifact_fs::read_verified_blob(
+        &tmp_blob,
+        &other,
+        11,
+        MAX_PINNED_ARTIFACT_BYTES
+    )
+    .is_err());
     let _ = std::fs::remove_file(&tmp_blob);
 
     // 4. P1-07: Oversized 48 KiB Guild post is bounded so FULL serialized JSON envelope <= 32 KiB,
@@ -4471,6 +4489,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
 
     let prior_orphan = Utc::now() - Duration::minutes(15);
     let proj2 = ProjectPod {
+        default_models: Default::default(),
         project_settings: Default::default(),
         agent_wakes: true,
         agent_turns_per_minute: Some(10),
@@ -5107,6 +5126,7 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
             daemon
                 .store()
                 .create_project(&ProjectPod {
+                    default_models: Default::default(),
                     project_settings: Default::default(),
                     agent_wakes: true,
                     agent_turns_per_minute: Some(10),
@@ -11669,6 +11689,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
     daemon
         .store()
         .create_project(&ProjectPod {
+            default_models: Default::default(),
             project_settings: Default::default(),
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
@@ -11713,6 +11734,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
     daemon
         .store()
         .create_project(&ProjectPod {
+            default_models: Default::default(),
             project_settings: Default::default(),
             agent_wakes: true,
             agent_turns_per_minute: Some(10),

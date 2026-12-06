@@ -317,6 +317,35 @@ pub fn verify_regular_file_sha256(
     expected_size: u64,
     max_bytes: u64,
 ) -> CoreResult<()> {
+    check_blob(path, expected_sha256_hex, expected_size, max_bytes, None)
+}
+
+/// Reads a blob that must be a regular file of exactly `expected_size` bytes with the given digest.
+pub fn read_verified_blob(
+    path: &Path,
+    expected_sha256_hex: &str,
+    expected_size: u64,
+    max_bytes: u64,
+) -> CoreResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    check_blob(
+        path,
+        expected_sha256_hex,
+        expected_size,
+        max_bytes,
+        Some(&mut bytes),
+    )?;
+    Ok(bytes)
+}
+
+/// The checks behind both: hashes in a fixed buffer, and keeps the bytes only when `out` is given.
+fn check_blob(
+    path: &Path,
+    expected_sha256_hex: &str,
+    expected_size: u64,
+    max_bytes: u64,
+    mut out: Option<&mut Vec<u8>>,
+) -> CoreResult<()> {
     if expected_size > max_bytes {
         return Err(CoreError::rejected(
             RejectionCode::PolicyDenied,
@@ -355,6 +384,9 @@ pub fn verify_regular_file_sha256(
         ));
     }
     let mut hasher = Sha256::new();
+    if let Some(out) = out.as_deref_mut() {
+        out.reserve(usize::try_from(expected_size).unwrap_or(0));
+    }
     let mut buf = [0u8; 16384];
     let mut total: u64 = 0;
     loop {
@@ -372,6 +404,9 @@ pub fn verify_regular_file_sha256(
             ));
         }
         hasher.update(&buf[..n]);
+        if let Some(out) = out.as_deref_mut() {
+            out.extend_from_slice(&buf[..n]);
+        }
     }
     if total != expected_size {
         return Err(CoreError::rejected(
@@ -2791,8 +2826,7 @@ pub fn write_layout_export_atomic(dest: &Path, db_path: &Path, bytes: &[u8]) -> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if let (Ok(canon_db_parent), Some(db_name)) =
-        (fs::canonicalize(db_parent), db_path.file_name())
+    if let (Ok(canon_db_parent), Some(db_name)) = (fs::canonicalize(db_parent), db_path.file_name())
     {
         if canon_dest_parent == canon_db_parent {
             let mut protected = vec![db_name.to_os_string()];

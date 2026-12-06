@@ -12,7 +12,9 @@ import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { newClientRequestId } from "../../services";
 import { healthFor, useGuildStore, useHarnessHealth } from "../../stores";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, GuildSelect, GuildTextField, cx, pushToast } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, GuildSelect, GuildTextField, PodShapeGlyph, cx, pushToast } from "../../ui";
+import { rankMatches } from "../shared/fuzzy";
+import { SearchPickerModal } from "../shared/SearchPicker";
 import { SMART_MODE, approvalEffectText, smartApprovalOf, smartBlockText } from "../shared/approvalModes";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { isProjectTrusted, modeNeedsTrust } from "../shared/projectTrust";
@@ -101,13 +103,60 @@ function RetiredCard({ seat, blocked, busy, disabled, onRestore }: RetiredCardPr
   );
 }
 
+/** The project the agent joins, changed through a searchable list (there may be many projects). */
+function ProjectChoice({ pod, projects, disabled, onChange }: { pod: ProjectPod; projects: readonly ProjectPod[]; disabled: boolean; onChange: (pod: ProjectPod) => void }): ReactElement {
+  const { t } = useI18n();
+  const [picking, setPicking] = useState(false);
+  const labelId = useId();
+  const items = useMemo(
+    () => projects.map((project) => ({ id: project.id, title: project.name, subtitle: project.repoPath ?? t("projectTalk.noRepo"), visual: <PodShapeGlyph pod={project} size={28} className="mx-0.5" />, project })),
+    [projects, t],
+  );
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <span id={labelId} className="pcr-display text-[13px] text-ink-soft">{t("agents.add.project")}</span>
+      <button
+        type="button"
+        aria-labelledby={`${labelId} ${labelId}-name`}
+        aria-haspopup="dialog"
+        disabled={disabled}
+        onClick={() => setPicking(true)}
+        className="flex min-w-0 items-center gap-2.5 rounded-xl border-2 border-gold/50 bg-parchment-elevated px-2.5 py-1.5 text-start outline-none hover:border-sky/60 focus-visible:ring-[3px] focus-visible:ring-sky/40 disabled:opacity-60"
+      >
+        <PodShapeGlyph pod={pod} size={24} className="flex-none" />
+        <span className="min-w-0 flex-1">
+          <span id={`${labelId}-name`} className="block truncate text-[13.5px] font-extrabold text-ink">{pod.name}</span>
+          <span className="block truncate text-[11.5px] text-ink-muted">{pod.repoPath ?? t("projectTalk.noRepo")}</span>
+        </span>
+        <span aria-hidden="true" className="flex-none text-[12px] font-bold text-sky-deep">{t("agents.add.changeProject")}</span>
+      </button>
+      <SearchPickerModal
+        open={picking}
+        onClose={() => setPicking(false)}
+        label={t("agents.add.project")}
+        placeholder={t("agents.add.searchProject")}
+        hint={t("picker.hint")}
+        items={items}
+        rank={(list, query) => rankMatches(list, query, (item) => ({ title: item.title, rest: item.subtitle }))}
+        onPick={(item) => {
+          setPicking(false);
+          onChange(item.project);
+        }}
+      />
+    </div>
+  );
+}
+
 export interface AddAgentModalProps {
   open: boolean;
   onClose: () => void;
   pod: ProjectPod;
+  /** Offered when the modal is opened from outside a project: changing it starts the form over for that project. */
+  projects?: readonly ProjectPod[];
+  onProjectChange?: (pod: ProjectPod) => void;
 }
 
-export function AddAgentModal({ open, onClose, pod }: AddAgentModalProps): ReactElement {
+export function AddAgentModal({ open, onClose, pod, projects, onProjectChange }: AddAgentModalProps): ReactElement {
   const { t, locale } = useI18n();
   const formId = useId();
   const ime = useImeGuard();
@@ -154,15 +203,21 @@ export function AddAgentModal({ open, onClose, pod }: AddAgentModalProps): React
     setPresetName("");
     setRetired([]);
     requestId.current = null;
-    void listRetiredSeats(pod.id).then((list) => setRetired(list ?? []));
+    let alive = true;
+    void listRetiredSeats(pod.id).then((list) => {
+      if (alive) setRetired(list ?? []);
+    });
     void load().then((list) => {
       const current = useGuildStore.getState().snapshot;
-      if (!list || !current) return;
+      if (!alive || !list || !current) return;
       const first = list.find((preset) => openRoles(current.seats, pod, preset.settings.family).length > 0) ?? list[0];
       if (first) choose(first);
     });
-    // Seed once per opening: live snapshot updates must not reset what was typed.
-  }, [open]);
+    return () => {
+      alive = false;
+    };
+    // Seed once per opening or project: live snapshot updates must not reset what was typed.
+  }, [open, pod.id]);
 
   const health = useHarnessHealth((state) => state.health);
   const harness = form === null ? null : healthFor(health, form.settings.harness);
@@ -271,6 +326,12 @@ export function AddAgentModal({ open, onClose, pod }: AddAgentModalProps): React
         </div>
       }
     >
+      {/* Outside the form, which reloads on a project change, so focus can return to it from the picker. */}
+      {projects && onProjectChange && projects.length > 1 ? (
+        <div className="mb-4">
+          <ProjectChoice pod={pod} projects={projects} disabled={busy !== null || restoring !== null} onChange={onProjectChange} />
+        </div>
+      ) : null}
       {form === null || presets === null || snapshot === null ? (
         <div className="flex flex-col items-center gap-2 py-6 text-[13.5px] text-ink-soft" role="status">
           {failed ? (

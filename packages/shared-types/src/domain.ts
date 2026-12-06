@@ -140,12 +140,23 @@ export interface ProjectPod {
   agentTurnsPerMinute: number | null;
   /** Agents share the project folder and take turns instead of each getting a worktree. */
   noWorktrees: boolean;
+  /** Starting model per CLI for agents added to this project, over the guild's. */
+  defaultModels: ModelDefaults;
   coordinatorSeatId: SeatId | null;
   whiteboardObjectId: ObjectId | null;
   policyRevision: PolicyRevision;
   orphanedAt: IsoTimestamp | null;
   createdAt: IsoTimestamp;
 }
+
+/** The model and thinking level a CLI's new agents start with. An empty model leaves it to the CLI. */
+export interface ModelDefault {
+  modelId: string;
+  effort: string | null;
+}
+
+/** Per-CLI starting models, set for the whole guild or for one project. */
+export type ModelDefaults = Partial<Record<Exclude<HarnessKind, "byok">, ModelDefault>>;
 
 /** Grid footprint of a Project Carpet (`rug_pod`) on the continuous Guildhouse floor. */
 export interface ProjectRugBounds {
@@ -181,6 +192,7 @@ export interface UpdateProjectRequest {
   agentWakes?: boolean;
   agentTurnsPerMinute?: number | null;
   noWorktrees?: boolean;
+  defaultModels?: ModelDefaults;
   /** Optional daemon boot epoch fence; rejects stale cross-epoch writes with `CONFLICT` (HTTP 409). */
   expectedDaemonEpoch?: DaemonEpoch;
 }
@@ -188,7 +200,7 @@ export interface UpdateProjectRequest {
 /** Remote Companion project update payload (omits host filesystem `repoPath`, P1-13). */
 export type CompanionUpdateProjectRequest = Omit<
   UpdateProjectRequest,
-  "projectId" | "repoPath"
+  "projectId" | "repoPath" | "defaultModels"
 >;
 
 /** Localized quick-prompt starter template rendered for the user's selected locale. */

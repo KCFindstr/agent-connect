@@ -416,13 +416,13 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
 
   {
     const defaults = parsePersistedUi(null);
-    assert(defaults.idleWanderingEnabled && defaults.showSpeechBubbles && defaults.showMinimap, "campus toggles default on");
+    assert(defaults.idleWanderingEnabled && defaults.showSpeechBubbles, "campus toggles default on");
     assert(defaults.showNameplates === "always", "nameplates default to always");
-    const parsed = parsePersistedUi('{"idleWanderingEnabled":false,"showSpeechBubbles":false,"showNameplates":"hover","showMinimap":false}');
-    assert(!parsed.idleWanderingEnabled && !parsed.showSpeechBubbles && !parsed.showMinimap, "legacy JSON parses disabled campus settings");
+    const parsed = parsePersistedUi('{"idleWanderingEnabled":false,"showSpeechBubbles":false,"showNameplates":"hover"}');
+    assert(!parsed.idleWanderingEnabled && !parsed.showSpeechBubbles, "legacy JSON parses disabled campus settings");
     assert(parsed.showNameplates === "hover", "legacy JSON parses hover mode");
-    const invalid = parsePersistedUi('{"idleWanderingEnabled":"false","showSpeechBubbles":0,"showNameplates":true,"showMinimap":null}');
-    assert(invalid.idleWanderingEnabled && invalid.showSpeechBubbles && invalid.showMinimap, "invalid campus toggles fall back to defaults");
+    const invalid = parsePersistedUi('{"idleWanderingEnabled":"false","showSpeechBubbles":0,"showNameplates":true}');
+    assert(invalid.idleWanderingEnabled && invalid.showSpeechBubbles, "invalid campus toggles fall back to defaults");
     assert(invalid.showNameplates === "always", "invalid nameplate mode falls back to always");
 
     const previous = useUiStore.getState();
@@ -439,11 +439,10 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
       previous.setIdleWanderingEnabled(false);
       previous.setShowSpeechBubbles(false);
       previous.setShowNameplates("hover");
-      previous.setShowMinimap(false);
       const live = useUiStore.getState();
-      assert(!live.idleWanderingEnabled && !live.showSpeechBubbles && !live.showMinimap && live.showNameplates === "hover", "actions update campus and HUD state");
+      assert(!live.idleWanderingEnabled && !live.showSpeechBubbles && live.showNameplates === "hover", "actions update campus and HUD state");
       const loaded = loadPersistedUi();
-      assert(!loaded.idleWanderingEnabled && !loaded.showSpeechBubbles && !loaded.showMinimap && loaded.showNameplates === "hover", "single JSON localStorage key round-trips the four settings");
+      assert(!loaded.idleWanderingEnabled && !loaded.showSpeechBubbles && loaded.showNameplates === "hover", "single JSON localStorage key round-trips the three settings");
       assert(storage.size === 1 && storage.has(UI_STORAGE_KEY), "all UI settings share one acr.ui storage key");
     } finally {
       if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor);
@@ -452,7 +451,6 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
         idleWanderingEnabled: previous.idleWanderingEnabled,
         showSpeechBubbles: previous.showSpeechBubbles,
         showNameplates: previous.showNameplates,
-        showMinimap: previous.showMinimap,
       });
     }
     passed += 1;

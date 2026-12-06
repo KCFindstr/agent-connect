@@ -421,6 +421,8 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   /** Suggest local directory paths matching a typed prefix (optional; host transports only). */
   completeLocalPath?(prefix: string): Promise<string[]>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
+  /** A pinned artifact's bytes, checked against its digest. */
+  readWhiteboardArtifact(projectId: ProjectId, artifactId: string): Promise<{ mime: string; bytes: Uint8Array }>;
   postWhiteboardMessage(args: PostWhiteboardMessageArgs): Promise<WhiteboardPostResult>;
   createWhiteboardTask(args: CreateWhiteboardTaskArgs): Promise<WhiteboardTask>;
   transitionWhiteboardTask(args: TransitionWhiteboardTaskArgs): Promise<WhiteboardTask>;

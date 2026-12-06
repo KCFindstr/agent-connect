@@ -38,7 +38,6 @@ export function AppearanceAudioTab(): ReactElement {
   const idleWanderingEnabled = useUiStore((state) => state.idleWanderingEnabled);
   const showSpeechBubbles = useUiStore((state) => state.showSpeechBubbles);
   const showNameplates = useUiStore((state) => state.showNameplates);
-  const showMinimap = useUiStore((state) => state.showMinimap);
   const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const setReduceMotionOverride = useUiStore((state) => state.setReduceMotionOverride);
   const setGraphicsQuality = useUiStore((state) => state.setGraphicsQuality);
@@ -46,7 +45,6 @@ export function AppearanceAudioTab(): ReactElement {
   const setIdleWanderingEnabled = useUiStore((state) => state.setIdleWanderingEnabled);
   const setShowSpeechBubbles = useUiStore((state) => state.setShowSpeechBubbles);
   const setShowNameplates = useUiStore((state) => state.setShowNameplates);
-  const setShowMinimap = useUiStore((state) => state.setShowMinimap);
   const setHoverTipDelayMs = useUiStore((state) => state.setHoverTipDelayMs);
   const interfaceScale = useUiStore((state) => state.interfaceScale);
   const setInterfaceScale = useUiStore((state) => state.setInterfaceScale);
@@ -158,7 +156,6 @@ export function AppearanceAudioTab(): ReactElement {
           onChange={setShowNameplates}
           className="max-w-xs"
         />
-        <GuildToggle tone="sky" checked={showMinimap} onChange={setShowMinimap} label={t("settings.minimap")} />
       </SettingsSection>
       <SettingsSection title={t("settings.section.accessibility")} icon={<Languages size={16} />}>
         <GuildToggle

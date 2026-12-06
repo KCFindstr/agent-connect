@@ -514,10 +514,6 @@ export class CharacterLayer {
     this.pendingMoved = true;
   }
 
-  getSeatHomePoint(seatId: SeatId): GridPoint | null {
-    return this.homes.get(seatId)?.point ?? null;
-  }
-
   /** Live rig handle for a lead seat (tests / diagnostics). */
   getLeadRig(seatId: SeatId): RigAnimator | null {
     const entity = this.entities.get(seatId);
@@ -634,21 +630,20 @@ export class CharacterLayer {
       this.pendingMoved = true;
       return entity.seatId;
     }
-    const point = landing?.point ?? release;
+    // No new home (invalid or cancelled drop): back to where they stood when picked up, and they stay
+    // there rather than finish a walk the pickup interrupted.
+    const point = landing?.point ?? entity.pos;
     const height = Math.max(0, entity.dragPoint.y);
     const isStation = landing?.home?.kind === "station";
     entity.pos = { ...point };
-    entity.sitBlend = isStation ? 1 : 0;
+    if (landing?.home) entity.sitBlend = isStation ? 1 : 0;
     entity.air = reduceMotion || height < 1e-3 ? null : { height, velocity: 0, startHeight: height, from: release };
     entity.settleT = reduceMotion || isStation ? 0 : LANDING_SETTLE_S;
     if (!entity.air) entity.rig.resetTransientMotion();
     entity.feet = { x: entity.air ? release.gx : point.gx, y: entity.air?.height ?? 0, z: entity.air ? release.gz : point.gz };
     if (!entity.air && !reduceMotion) entity.rig.triggerLand(0.4);
-    if (landing?.home) {
-      this.setPendingHome(entity.seatId, landing.home.home, landing.home.kind, "direct");
-    } else {
-      this.restoreSeatHome(entity.seatId, false);
-    }
+    if (landing?.home) this.setPendingHome(entity.seatId, landing.home.home, landing.home.kind, "direct");
+    else entity.target = { ...point };
     this.anyMoved = true;
     this.pendingMoved = true;
     return entity.seatId;
@@ -656,6 +651,12 @@ export class CharacterLayer {
 
   get isDragging(): boolean {
     return this.dragKey !== null;
+  }
+
+  /** Where the held lead character stood when picked up (its position does not move while held). */
+  get dragOrigin(): GridPoint | null {
+    const entity = this.dragKey ? this.entities.get(this.dragKey) : undefined;
+    return entity && entity.kind === "lead" ? { ...entity.pos } : null;
   }
 
   get draggedSeatId(): SeatId | null {

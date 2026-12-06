@@ -19,6 +19,7 @@ import { ProjectActionBar } from "./ProjectActionBar";
 import { ProjectApprovalSection } from "./ProjectApprovalSection";
 import { identityDraftKey } from "./projectDrafts";
 import { ProjectIdentityForm } from "./ProjectIdentityForm";
+import { ProjectModelsSection } from "./ProjectModelsSection";
 import { useProjectMetrics } from "./projectMetrics";
 import { ProjectRosterSection } from "./ProjectRosterSection";
 import { ProjectSelectorStrip } from "./ProjectSelectorStrip";
@@ -111,6 +112,7 @@ function ProjectShowcaseBody({ pod, navigator }: { pod: ProjectPod; navigator: P
           <ProjectIdentityForm key={identityDraftKey(pod)} pod={pod} />
           <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
           <ProjectApprovalSection key={pod.id} pod={pod} />
+          <ProjectModelsSection key={pod.id} pod={pod} />
         </div>
         <div className="flex min-w-0 flex-col gap-4">
           <ProjectUsageSection metrics={metrics} />

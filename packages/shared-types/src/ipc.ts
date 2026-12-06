@@ -5,7 +5,7 @@ import type { AppDiagnostics, SeatBriefing, TranscriptQuery, TurnTranscript } fr
 import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RunProjectAction, SaveProjectAction } from "./projectActions";
 import type { RestoreSeatRequest, CreateSeatPresetDraft, CreateSeatRequest, ProjectTrustInspection, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest } from "./management";
 import type { CompanionHarnessHealth, HarnessHealth, HarnessSignInCommand, RepositoryInspection, SetupState, SetupStatePatch } from "./harnessHealth";
-import type { HarnessKind } from "./domain";
+import type { HarnessKind, ModelDefaults } from "./domain";
 import type { CompanionSeatPersona, HealthProblem, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
 import type { ModelChange, PromptOptions } from "./runtime";
 import type { PickedPromptFiles, PromptAttachment, PromptFilesTarget, CancelQueuedPromptResult, QueuedPrompt, SearchProjectFilesRequest, SearchProjectFilesResult, SetSeatModelRequest, SteerQueuedPromptResult, UpdateQueuedPrompt, UpdateQueuedPromptResult } from "./policy";
@@ -310,6 +310,8 @@ export interface GuildSettings {
   wakeDebounceSeconds: number;
   activityRetention: number;
   usageRetentionDays: number;
+  /** Starting model per CLI for new agents; a project's own choice wins. */
+  defaultModels: ModelDefaults;
 }
 
 export interface CampusLayoutExport {
@@ -464,6 +466,7 @@ export interface TauriIpcContract {
   add_prompt_attachment: { args: Uint8Array; result: PromptAttachment };
   remove_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: void };
   read_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: ArrayBuffer };
+  read_whiteboard_artifact: { args: { projectId: ProjectId; artifactId: string }; result: ArrayBuffer };
   open_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: void };
   search_history: { args: { expectedDaemonEpoch: DaemonEpoch; query: SearchQuery }; result: SearchPage };
   chat_history_around: { args: { expectedDaemonEpoch: DaemonEpoch; query: ChatHistoryAroundQuery }; result: ChatHistoryAroundWireResult };

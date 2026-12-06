@@ -48,6 +48,7 @@ CREATE TABLE projects (
     agent_wakes INTEGER NOT NULL DEFAULT 1 CHECK (agent_wakes IN (0, 1)),
     agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
     no_worktrees INTEGER NOT NULL DEFAULT 0 CHECK (no_worktrees IN (0, 1)),
+    default_models TEXT NOT NULL DEFAULT '{}',
     coordinator_seat_id TEXT,
     policy_revision INTEGER NOT NULL DEFAULT 1
         CHECK (policy_revision >= 1 AND policy_revision <= 9007199254740991),

@@ -258,6 +258,10 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
     Ok(plain.to_owned())
 }
 
+fn model_defaults_json(defaults: &crate::domain::ModelDefaults) -> CoreResult<String> {
+    serde_json::to_string(defaults).map_err(|e| CoreError::Storage(e.to_string()))
+}
+
 fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
     let mode_str: String = row.get("collaboration_mode");
     let orphaned_raw: Option<String> = row.get("orphaned_at");
@@ -279,6 +283,8 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
         agent_wakes: row.get("agent_wakes"),
         agent_turns_per_minute: row.get("agent_turns_per_minute"),
         no_worktrees: row.get("no_worktrees"),
+        default_models: serde_json::from_str(row.get::<&str, _>("default_models"))
+            .map_err(|e| CoreError::Storage(format!("project default models: {e}")))?,
         accent_color: row.get("accent_color"),
         shape_glyph: row.get("shape_glyph"),
         collaboration_mode: parse_enum(&mode_str)?,
@@ -852,7 +858,7 @@ pub(super) async fn get_project_tx(
     project_id: &str,
 ) -> CoreResult<ProjectPod> {
     let row = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
          FROM projects WHERE id = ?",
     )
     .bind(project_id)
@@ -866,7 +872,7 @@ pub(super) async fn get_project_tx(
 
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
     let rows = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
          FROM projects ORDER BY created_at_ms ASC",
     )
     .fetch_all(&mut *conn)
@@ -1363,6 +1369,7 @@ impl SqliteStore {
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             no_worktrees: false,
+            default_models: Default::default(),
             id: format!("pod-{}", uuid::Uuid::new_v4().simple()),
             name,
             repo_path: Some(repo_path),
@@ -1430,6 +1437,7 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
     let _ = validate_project_name(&project.name)?;
     let _ = validate_accent_color(&project.accent_color)?;
     let _ = validate_shape_glyph(&project.shape_glyph)?;
+    super::management::validate_model_defaults(&project.default_models)?;
     if let Some(mode) = project.default_approval_mode {
         let trust = super::management::trust_from_review_hash(project.repo_trust_hash.as_deref());
         super::seats::require_mode_trust(trust, mode)?;
@@ -1437,8 +1445,8 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
     let created_at = project.created_at.to_rfc3339();
     let created_at_ms = project.created_at.timestamp_millis();
     sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, no_worktrees)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, no_worktrees, default_models)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
         .bind(&project.name)
@@ -1454,6 +1462,7 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
         .bind(project.agent_wakes)
         .bind(project.agent_turns_per_minute)
         .bind(project.no_worktrees)
+        .bind(model_defaults_json(&project.default_models)?)
         .execute(conn)
         .await
         .map_err(storage_error)?;
@@ -1538,7 +1547,7 @@ impl SqliteStore {
         }
 
         let existing_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
              FROM projects WHERE id = ?",
         )
         .bind(&req.project_id)
@@ -1572,6 +1581,13 @@ impl SqliteStore {
             ));
         }
         let next_no_worktrees = req.no_worktrees.unwrap_or(existing.no_worktrees);
+        if let Some(defaults) = &req.default_models {
+            super::management::validate_model_defaults(defaults)?;
+        }
+        let next_default_models = req
+            .default_models
+            .clone()
+            .unwrap_or_else(|| existing.default_models.clone());
         let repo_path_changed = next_repo_path != existing.repo_path;
         let any_field_changed = next_name != existing.name
             || repo_path_changed
@@ -1580,7 +1596,8 @@ impl SqliteStore {
             || next_mode != existing.collaboration_mode
             || next_agent_wakes != existing.agent_wakes
             || next_agent_rate != existing.agent_turns_per_minute
-            || next_no_worktrees != existing.no_worktrees;
+            || next_no_worktrees != existing.no_worktrees
+            || next_default_models != existing.default_models;
 
         // Safe repoPath rebind: reject while any seat has an open session, live operation, or held
         // worktree lease; otherwise clear trust hash & drop stale idle worktree bindings (#6).
@@ -1667,6 +1684,7 @@ impl SqliteStore {
                  agent_wakes = ?,
                  agent_turns_per_minute = ?,
                  no_worktrees = ?,
+                 default_models = ?,
                  policy_revision = policy_revision + 1
              WHERE id = ?",
         )
@@ -1679,13 +1697,14 @@ impl SqliteStore {
         .bind(next_agent_wakes)
         .bind(next_agent_rate)
         .bind(next_no_worktrees)
+        .bind(model_defaults_json(&next_default_models)?)
         .bind(&req.project_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let updated_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
              FROM projects WHERE id = ?",
         )
         .bind(&req.project_id)

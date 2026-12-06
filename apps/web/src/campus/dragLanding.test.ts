@@ -2,7 +2,7 @@
  * Unit tests for the drop-landing policy:
  * - Default (`walkOnDrop === false`, always enforced in production): both open-floor and compatible
  *   station drops land directly at the destination with `mode === "direct"` (zero walk animation),
- *   while invalid/cancelled drops restore the seat's existing home without walking.
+ *   while invalid/cancelled drops put the character back where it was picked up, without walking.
  * - Dev-only toggle (`walkOnDrop === true`): drops emit `mode === "walk"` so the character keeps
  *   their pre-drag position and walks across the 3D room to the drop target.
  */
@@ -39,7 +39,7 @@ function context(walkOnDrop: boolean, blocked: ReadonlySet<string> = new Set()):
     seatOf: (objectId) => (objectId === "desk" ? SEAT : null),
     freeFloor: (point) => nearestFreeFloorPoint(point, tiles, isFree, { minGx: 0, minGz: 0, maxGx: 6, maxGz: 6 }),
     walkOnDrop,
-    currentHomePoint: PRIOR_HOME,
+    originPoint: PRIOR_HOME,
   };
 }
 

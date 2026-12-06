@@ -34,7 +34,7 @@ import { useActivityStore } from "../../stores/activityStore";
 import type { GuildTheme } from "../../ui";
 import { LIGHTING_MOODS } from "../../ui";
 import { beginProjectCarpetPlacement } from "../build-mode";
-import { fuzzyScore } from "./fuzzy";
+import { rankMatches } from "../shared/fuzzy";
 
 export type PaletteGroup = "actions" | "seats" | "subagents" | "pods";
 
@@ -63,8 +63,6 @@ export interface CanvasActions {
 }
 
 export const GROUP_LIMIT = 8;
-/** Scattered subsequence hits below this score per query character are noise, not matches. */
-const MIN_SCORE_PER_CHAR = 6;
 
 const THEME_QUICK_ACTIONS: readonly { theme: GuildTheme; icon: LucideIcon; keywords: string }[] = [
   { theme: "modern", icon: Building2, keywords: "theme modern studio light clean 主题 现代 工作室" },
@@ -132,16 +130,14 @@ function quickActions({ t, locale, snapshot, canvas }: CatalogContext): PaletteI
     ),
     action("mood", t("cmdk.action.mood", { mood: t(`settings.lightingMood.${nextMood}`) }), t("settings.lightingMood"), SunMoon, () => ui().setLightingMood(nextMood), "lighting theme morning afternoon evening"),
     ...themeItems,
-    ...(state.showMinimap ? [
-      action(
-        "minimap",
-        state.minimapOpen ? t("cmdk.action.minimap.hide") : t("cmdk.action.minimap.show"),
-        t("cmdk.action.minimap"),
-        MapIcon,
-        () => ui().toggleMinimap(),
-        "minimap radar map campus 小地图 雷达 地图",
-      ),
-    ] : []),
+    action(
+      "minimap",
+      state.minimapOpen ? t("cmdk.action.minimap.hide") : t("cmdk.action.minimap.show"),
+      t("cmdk.action.minimap"),
+      MapIcon,
+      () => ui().toggleMinimap(),
+      "minimap radar map campus 小地图 雷达 地图",
+    ),
     action(
       "ambient",
       ambientEnabled ? t("cmdk.action.ambient.off") : t("cmdk.action.ambient.on"),
@@ -179,7 +175,7 @@ export function buildPaletteCatalog(context: CatalogContext): PaletteItem[] {
     id: `seat:${seat.seatId}`,
     group: "seats",
     title: seat.displayName,
-    subtitle: `${t(`seat.role.${seat.seatRole}`)} · ${podName(seat.projectId)} · ${seat.modelSlug}`,
+    subtitle: [t(`seat.role.${seat.seatRole}`), podName(seat.projectId), seat.modelSlug].filter(Boolean).join(" · "),
     keywords: `${seat.harness} ${seat.canonicalModelFamily}`,
     visual: { kind: "seat", seat },
     run: () => {
@@ -219,14 +215,10 @@ export function buildPaletteCatalog(context: CatalogContext): PaletteItem[] {
 export function filterPaletteItems(items: readonly PaletteItem[], query: string): PaletteItem[] {
   const needle = query.trim();
   if (!needle) return PALETTE_GROUPS.flatMap((group) => items.filter((item) => item.group === group).slice(0, GROUP_LIMIT));
-  const floor = Array.from(needle).length * MIN_SCORE_PER_CHAR;
-  const scored = items
-    .map((item) => ({ item, score: Math.max(fuzzyScore(needle, item.title) * 2, fuzzyScore(needle, `${item.title} ${item.subtitle} ${item.keywords}`)) }))
-    .filter((entry) => entry.score >= floor)
-    .sort((a, b) => b.score - a.score);
+  const ranked = rankMatches(items, needle, (item) => ({ title: item.title, rest: `${item.subtitle} ${item.keywords}` }));
   // Groups follow their best match, so Enter always runs the strongest hit.
-  const groups = [...new Set(scored.map((entry) => entry.item.group))];
-  return groups.flatMap((group) => scored.filter((entry) => entry.item.group === group).slice(0, GROUP_LIMIT).map((entry) => entry.item));
+  const groups = [...new Set(ranked.map((item) => item.group))];
+  return groups.flatMap((group) => ranked.filter((item) => item.group === group).slice(0, GROUP_LIMIT));
 }
 
 /** Ranked, grouped matches for `query` (empty query → the default catalog order). */
@@ -240,7 +232,6 @@ export function usePaletteResults(query: string, canvas: CanvasActions): Palette
   const rosterOpen = useUiStore((state) => state.rosterOpen);
   const zenMode = useUiStore((state) => state.zenMode);
   const zenBeforePalette = useUiStore((state) => state.zenBeforePalette);
-  const showMinimap = useUiStore((state) => state.showMinimap);
   const minimapOpen = useUiStore((state) => state.minimapOpen);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const items = useMemo(() => {
@@ -251,10 +242,9 @@ export function usePaletteResults(query: string, canvas: CanvasActions): Palette
     void rosterOpen;
     void zenMode;
     void zenBeforePalette;
-    void showMinimap;
     void minimapOpen;
     void selectedSeatId;
     return buildPaletteCatalog({ t, locale, snapshot, canvas });
-  }, [open, guildTheme, lightingMood, buildModeEnabled, rosterOpen, zenMode, zenBeforePalette, showMinimap, minimapOpen, selectedSeatId, t, locale, snapshot, canvas]);
+  }, [open, guildTheme, lightingMood, buildModeEnabled, rosterOpen, zenMode, zenBeforePalette, minimapOpen, selectedSeatId, t, locale, snapshot, canvas]);
   return useMemo(() => filterPaletteItems(items, query), [items, query]);
 }

@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use crate::ids::{ObjectId, PolicyRevision, PresetId, ProjectId, SeatId};
 
 /// Supported agent harness adapters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessKind {
     Codex,
@@ -224,6 +224,18 @@ fn default_agent_turn_rate() -> Option<u32> {
     Some(10)
 }
 
+/// The model and thinking level a CLI's new agents start with. An empty model leaves it to the CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelDefault {
+    pub model_id: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// Per-CLI starting models, set for the whole guild or for one project.
+pub type ModelDefaults = std::collections::BTreeMap<HarnessKind, ModelDefault>;
+
 /// Project Pod domain record (`projects`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -244,6 +256,9 @@ pub struct ProjectPod {
     /// Agents share the project folder and take turns instead of each getting a worktree.
     #[serde(default)]
     pub no_worktrees: bool,
+    /// Starting model per CLI for agents added to this project, over the guild's.
+    #[serde(default)]
+    pub default_models: ModelDefaults,
     pub accent_color: String,
     /// Accessible shape/monogram pairing with accent_color (§8.3).
     pub shape_glyph: String,
@@ -356,6 +371,8 @@ pub struct UpdateProjectRequest {
     pub agent_turns_per_minute: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_worktrees: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_models: Option<ModelDefaults>,
     /// Optional daemon boot epoch fence; if supplied and != active epoch, rejects with Conflict (R4 P1 #2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_daemon_epoch: Option<crate::ids::DaemonEpoch>,

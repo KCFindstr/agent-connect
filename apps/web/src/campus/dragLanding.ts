@@ -6,7 +6,7 @@
  * where dropped with zero walk animation:
  * - compatible station -> lands directly at that station's seat (optimistic until snapshot confirms);
  * - walkable floor -> lands directly at the release point and stays there;
- * - anything else (incompatible station, off the slab, cancelled) -> restores their current home.
+ * - anything else (incompatible station, off the slab, cancelled) -> back where they stood before the drag.
  *
  * When the dev-only `walkOnDrop` switch is enabled, the character keeps their pre-drag position and
  * walks across the 3D room to the drop target so developers can inspect walking and 3D layering.
@@ -34,8 +34,8 @@ export interface LandingContext {
   freeFloor(point: GridPoint): GridPoint;
   /** Dev-only toggle: play a walk animation from the pre-drag spot to the drop destination. */
   walkOnDrop: boolean;
-  /** Seat's existing snapshot home point, used to cleanly restore cancelled/invalid drops. */
-  currentHomePoint?: GridPoint | null;
+  /** Where the character stood when picked up; cancelled and invalid drops put them back there. */
+  originPoint?: GridPoint | null;
 }
 
 export function planDragLanding(target: CampusDropTarget, release: GridPoint, ctx: LandingContext): DragLanding {
@@ -58,7 +58,7 @@ export function planDragLanding(target: CampusDropTarget, release: GridPoint, ct
       mode,
     };
   }
-  const fallbackPoint = mode === "direct" && ctx.currentHomePoint ? { ...ctx.currentHomePoint } : ctx.freeFloor(release);
+  const fallbackPoint = mode === "direct" && ctx.originPoint ? { ...ctx.originPoint } : ctx.freeFloor(release);
   return { point: fallbackPoint, home: null, mode };
 }
 

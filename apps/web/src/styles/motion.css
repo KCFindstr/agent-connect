@@ -7,6 +7,18 @@
  * `.pcr-motion-essential` opts functional motion (toast timers, spinners) out of the guard.
  */
 
+/* Auto lighting eases the interface into the next mood instead of snapping. Unlayered and ahead of the
+   guard below, which therefore still wins when reduced motion is turned on mid-fade. */
+:root.pcr-mood-fade,
+:root.pcr-mood-fade * {
+  transition:
+    background-color 5s ease,
+    color 5s ease,
+    border-color 5s ease,
+    fill 5s ease,
+    stroke 5s ease !important;
+}
+
 @keyframes pcr-float {
   0%,
   100% {

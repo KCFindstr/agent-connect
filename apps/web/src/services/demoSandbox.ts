@@ -24,6 +24,7 @@ import type {
   UpdateProjectRequest,
 } from "@acr/shared-types";
 
+import { readDemoArtifact } from "./demo/demoArtifactContent";
 import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import type { Locale, TranslationKey } from "../i18n";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
@@ -120,6 +121,24 @@ const AMBIENT_KEYS: readonly TranslationKey[] = ["demo.ambient.1", "demo.ambient
 function restingAnimation(runtime: SeatRuntimeSnapshot): DerivedAnimationState {
   if (runtime.pendingApprovals.length > 0) return "awaiting_approval";
   return runtime.transport === "connected" ? "ready_hot" : "idle_sleeping";
+}
+
+/** The demo stands in for the daemon, so what it rejects with reads as the daemon's own message. */
+function asDaemonSide(client: DaemonClient): DaemonClient {
+  const daemonSide = (error: unknown): DaemonClientError => {
+    const typed = toDaemonClientError(error);
+    return typed.fromDaemon ? typed : new DaemonClientError(typed.code, typed.message, true);
+  };
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      const value: unknown = Reflect.get(target, prop, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        const result: unknown = Reflect.apply(value, target, args);
+        return result instanceof Promise ? result.catch((error: unknown) => Promise.reject(daemonSide(error))) : result;
+      };
+    },
+  });
 }
 
 /** Async wrapper with a touch of latency; sync throws become typed rejections. */
@@ -554,7 +573,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     }, AMBIENT_INTERVAL_MS);
   };
 
-  return {
+  return asDaemonSide({
     mode: "demo",
     capabilities,
     getCampusSnapshot: () =>
@@ -960,6 +979,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         return buildLocalPathSuggestions(prefix, seeded, [], 6);
       }),
     getWhiteboardSnapshot: (projectId) => respond(() => demoWhiteboard(ctx, projectId)),
+    readWhiteboardArtifact: (_projectId, artifactId) => readDemoArtifact(artifactId),
     postWhiteboardMessage: (args) =>
       respond(() => {
         const post = postDemoWhiteboard(ctx, args);
@@ -1177,5 +1197,5 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       scheduler.dispose();
       emitter.clear();
     },
-  };
+  });
 }

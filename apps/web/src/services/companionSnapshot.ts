@@ -54,6 +54,7 @@ export function toCompanionPod(summary: CompanionProjectSummary, createdAt: stri
     agentWakes: summary.agentWakes,
     agentTurnsPerMinute: summary.agentTurnsPerMinute,
     noWorktrees: summary.noWorktrees,
+    defaultModels: {},
     accentColor: summary.accentColor,
     shapeGlyph: summary.shapeGlyph,
     collaborationMode: summary.collaborationMode,

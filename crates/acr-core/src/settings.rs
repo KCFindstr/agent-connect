@@ -66,6 +66,9 @@ pub struct GuildSettings {
     pub activity_retention: u32,
     #[serde(default)]
     pub usage_retention_days: u32,
+    /// Starting model per CLI for new agents; a project's own choice wins.
+    #[serde(default)]
+    pub default_models: crate::domain::ModelDefaults,
 }
 
 impl Default for GuildSettings {
@@ -84,6 +87,7 @@ impl Default for GuildSettings {
             wake_debounce_seconds: 5,
             activity_retention: DEFAULT_ACTIVITY_RETENTION,
             usage_retention_days: 0,
+            default_models: Default::default(),
         }
     }
 }
@@ -385,6 +389,7 @@ impl StarterCampusSeed {
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             no_worktrees: false,
+            default_models: Default::default(),
             id: starter_project_id.clone(),
             name: "Guild Starter Atelier".to_string(),
             repo_path: None,

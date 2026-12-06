@@ -202,6 +202,17 @@ export class FurnitureLayer {
     return entry ? itemAnchorPoint(entry.gx, entry.gz) : null;
   }
 
+  /**
+   * Above the top corner tile of a placed object's footprint, at the height of its tallest art (world
+   * space). Turns keep that corner in place (`anchorTurnedInPlace`), so the spot stays under the pointer.
+   */
+  getObjectTop(objectId: ObjectId): Vec3 | null {
+    const entry = this.placed.get(objectId);
+    if (!entry) return null;
+    const height = Math.max(0, ...entry.sprites.map(({ topLeft }) => topLeft.y));
+    return { x: entry.bounds.minGx + 0.5, y: height, z: entry.bounds.minGz + 0.5 };
+  }
+
   /** Placed object (not a Guild Table) whose footprint covers tile `(gx, gz)`. */
   objectAtCell(gx: number, gz: number): ObjectId | null {
     const key = this.cellOwners.get(cellKey(gx, gz));

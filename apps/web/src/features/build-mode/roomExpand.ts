@@ -4,10 +4,12 @@
  * inherits adjacent edge floor styles so wood/stone zones extend naturally, and splits large
  * expansions into atomic `<= 256`-edit chunks compatible with both Rust and Demo Sandbox limits.
  */
-import type { BuildEditRequest, TownTile } from "@acr/shared-types";
+import type { BuildEditRequest, TownObject, TownTile } from "@acr/shared-types";
 
+import { cellKey } from "../../campus/IsoMath";
 import { isAllowedFloorTileKind } from "./buildCatalog";
 import { MAX_LAYOUT_TILES, isLayoutCoordinate } from "./layoutTransfer";
+import { objectFootprintCells } from "./roomPresets";
 
 export type ExpandDirection = "north" | "south" | "west" | "east" | "all";
 
@@ -127,4 +129,50 @@ export function planRoomExpansion(
   appendStrip(nextMinGx, minGx - 1, minGz, maxGz);
   appendStrip(maxGx + 1, nextMaxGx, minGz, maxGz);
   return { ok: true, nextWidth, nextHeight, addedCount, chunks };
+}
+
+/** The room never gets smaller than this on either side. */
+export const MIN_ROOM_SIDE = 4;
+
+export type RoomShrinkResult =
+  | { ok: true; nextWidth: number; nextHeight: number; removedCount: number; chunks: BuildEditRequest[][] }
+  | { ok: false; errorKey: "build.shrink.notEmpty" | "build.shrink.tooSmall" | "build.expand.invalidStep" };
+
+/**
+ * Remove `step` rows or columns of floor from one side (or every side), only when nothing stands on them:
+ * no furniture covers a removed tile, and none is in `protectedCells` (seat spots, carpets, pod tables;
+ * see `collectProtectedStationCells`).
+ */
+export function planRoomShrink(
+  tiles: readonly TownTile[],
+  objects: readonly Pick<TownObject, "kind" | "assetId" | "gx" | "gz" | "rot" | "metadata">[],
+  direction: ExpandDirection,
+  step: number,
+  protectedCells: ReadonlySet<string> = new Set(),
+): RoomShrinkResult {
+  if (!Number.isInteger(step) || step < 1 || step > 32) return { ok: false, errorKey: "build.expand.invalidStep" };
+  const { minGx, maxGx, minGz, maxGz } = computeRoomSummary(tiles);
+  const nextMinGx = direction === "west" || direction === "all" ? minGx + step : minGx;
+  const nextMaxGx = direction === "east" || direction === "all" ? maxGx - step : maxGx;
+  const nextMinGz = direction === "north" || direction === "all" ? minGz + step : minGz;
+  const nextMaxGz = direction === "south" || direction === "all" ? maxGz - step : maxGz;
+  const kept = (gx: number, gz: number): boolean => gx >= nextMinGx && gx <= nextMaxGx && gz >= nextMinGz && gz <= nextMaxGz;
+  // Measured on the floor that stays, so an L-shaped room can't shrink below the minimum through a wing.
+  const { width: nextWidth, height: nextHeight, tileCount } = computeRoomSummary(tiles.filter(({ gx, gz }) => kept(gx, gz)));
+  if (tileCount === 0 || nextWidth < MIN_ROOM_SIDE || nextHeight < MIN_ROOM_SIDE) return { ok: false, errorKey: "build.shrink.tooSmall" };
+  const occupied =
+    objects.some((object) => objectFootprintCells(object).some(({ gx, gz }) => !kept(gx, gz))) ||
+    tiles.some(({ gx, gz }) => !kept(gx, gz) && protectedCells.has(cellKey(gx, gz)));
+  if (occupied) return { ok: false, errorKey: "build.shrink.notEmpty" };
+  const chunks: BuildEditRequest[][] = [];
+  let chunk: BuildEditRequest[] = [];
+  let removedCount = 0;
+  for (const { gx, gz } of tiles) {
+    if (kept(gx, gz)) continue;
+    if (chunk.length === 0) chunks.push(chunk);
+    chunk.push({ kind: "remove_tile", gx, gz });
+    removedCount += 1;
+    if (chunk.length === ROOM_EXPAND_CHUNK_LIMIT) chunk = [];
+  }
+  return { ok: true, nextWidth, nextHeight, removedCount, chunks };
 }

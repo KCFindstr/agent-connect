@@ -846,6 +846,14 @@ export interface BellTagOverlayItem extends OverlayItemBase {
   project: { name: string; accentColor: string; shapeGlyph: string } | null;
 }
 
+/** Quick actions over the furniture under the pointer in Build Mode. */
+export interface BuildActionsOverlayItem extends OverlayItemBase {
+  kind: "build_actions";
+  objectId: ObjectId;
+  /** Project anchors go to storage instead of being removed. */
+  sendsToStorage: boolean;
+}
+
 export type ProjectedOverlayItem =
   | NameplateOverlayItem
   | BubbleOverlayItem
@@ -853,7 +861,8 @@ export type ProjectedOverlayItem =
   | EdgeArrowOverlayItem
   | SubagentBadgeOverlayItem
   | ProjectTagOverlayItem
-  | BellTagOverlayItem;
+  | BellTagOverlayItem
+  | BuildActionsOverlayItem;
 
 export type OverlayItemKind = ProjectedOverlayItem["kind"];
 
@@ -890,6 +899,8 @@ export interface CampusActionCallbacks {
   onBuildPlace?: (preview: BuildPlacementPreview) => void;
   /** Build Mode: an existing object was clicked to be picked up / moved. */
   onBuildPickUp?: (objectId: ObjectId) => void;
+  /** Remove a placed object (project anchors go to storage). */
+  onBuildRemove?: (objectId: ObjectId) => void;
   onBuildRotate?: () => void;
   onBuildCancel?: () => void;
   onHoverChange?: (hit: CampusHitResult | null) => void;

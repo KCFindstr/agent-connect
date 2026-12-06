@@ -84,8 +84,7 @@ export function modelLabel(health: HarnessHealth | null, modelId: string): strin
 
 /** The level the CLI uses for a model when none is set, when it says so. */
 export function defaultEffortOf(health: HarnessHealth | null, modelId: string): string | null {
-  const model = modelOf(health, modelId);
-  return (model as (typeof model & { defaultEffort?: string | null }) | undefined)?.defaultEffort ?? null;
+  return modelOf(health, modelId)?.defaultEffort ?? null;
 }
 
 /** The levels the CLI lists for a model. Empty when it lists none; never made up here. */

@@ -9,6 +9,7 @@ import { SettingsSection } from "./SettingsSection";
 
 type ShortcutId =
   | "palette" | "search" | "close" | "hud"
+  | "settings" | "inspector" | "seat" | "activity" | "quickPrompt" | "buildMode" | "scale" | "scaleReset"
   | "pan" | "zoom" | "drag" | "prompt"
   | "rotate" | "undo" | "redo" | "cancel"
   | "send" | "newline" | "pick" | "dismiss";
@@ -24,7 +25,22 @@ const MOD = IS_MAC ? "⌘" : "Ctrl";
 
 function groups(enterToSend: boolean): ReadonlyArray<{ id: "everywhere" | "campus" | "build" | "chat"; shortcuts: readonly Shortcut[] }> {
   return [
-    { id: "everywhere", shortcuts: [{ id: "palette", keys: [[MOD, "K"]] }, { id: "search", keys: [[MOD, "Shift", "F"]] }, { id: "close", keys: [["Esc"]] }] },
+    {
+      id: "everywhere",
+      shortcuts: [
+        { id: "palette", keys: [[MOD, "K"], [MOD, "Shift", "P"], [MOD, "P"], ["F1"]] },
+        { id: "search", keys: [[MOD, "Shift", "F"], [MOD, "F"]] },
+        { id: "settings", keys: [[MOD, ","]] },
+        { id: "inspector", keys: [[MOD, "B"]] },
+        { id: "seat", keys: [[MOD, "1-9"]] },
+        { id: "activity", keys: [[MOD, "J"]] },
+        { id: "quickPrompt", keys: [[MOD, "`"]] },
+        { id: "buildMode", keys: [[MOD, "Shift", "B"]] },
+        { id: "scale", keys: [[MOD, "="], [MOD, "-"]] },
+        { id: "scaleReset", keys: [[MOD, "0"]] },
+        { id: "close", keys: [["Esc"]] },
+      ],
+    },
     {
       id: "campus",
       shortcuts: [

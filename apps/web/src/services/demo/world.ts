@@ -68,6 +68,7 @@ export const DEMO_SETTINGS: GuildSettings = {
   wakeDebounceSeconds: 5,
   activityRetention: 20_000,
   usageRetentionDays: 0,
+  defaultModels: {},
 };
 
 /** Seeded branches for the starter pods; freshly founded pods start on `main`. */

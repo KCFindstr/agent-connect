@@ -9,7 +9,7 @@ function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`agentManagement: ${message}`);
 }
 
-const pod = { id: "pod-a", repoTrustHash: "reviewed", trusted: true } as ProjectPod;
+const pod = { id: "pod-a", repoTrustHash: "reviewed", trusted: true, defaultModels: {} } as ProjectPod;
 const seat = (over: Partial<SeatInstance>): SeatInstance =>
   ({ seatId: "s1", projectId: "pod-a", canonicalModelFamily: "claude", displayName: "Claude", seatRole: "lead", lifecycleState: "active", seatObjectId: "desk-1", ...over }) as SeatInstance;
 const object = (id: string, kind: TownObject["kind"], projectId: string | null): TownObject => ({ id, kind, projectId }) as TownObject;
@@ -73,6 +73,15 @@ export function runAgentManagementTests(): { passed: number } {
   // Companion never sees the review hash, so trust is the daemon's flag, with or without agents in the project.
   assert(isProjectTrusted({ ...pod, repoTrustHash: null }) && !isProjectTrusted(untrusted), "trust is the daemon's flag, not the hash or the agents");
   assert(!modeNeedsTrust("manual", false) && modeNeedsTrust("auto_workspace", false) && modeNeedsTrust("full_control", false) && !modeNeedsTrust("full_control", true), "only Manual works without trust");
+  passed += 1;
+
+  // Starting models: the project's over Settings', for built-in presets only
+  const guildModels = { ...defaults, defaultModels: { claude_code: { modelId: "opus", effort: "high" } } };
+  assert(formForPreset(preset, { ...snapshot, seats: [] }, pod, guildModels).settings.modelId === "opus", "a built-in preset starts on the guild's model");
+  const projectModels = { ...pod, defaultModels: { claude_code: { modelId: "sonnet", effort: null } } };
+  const onProject = formForPreset(preset, { ...snapshot, seats: [] }, projectModels, guildModels).settings;
+  assert(onProject.modelId === "sonnet" && onProject.effort === null, "the project's model wins, level included");
+  assert(formForPreset({ ...preset, builtIn: false }, { ...snapshot, seats: [] }, projectModels, guildModels).settings.modelId === preset.settings.modelId, "a saved preset keeps its own model");
   passed += 1;
 
   // The project's saved mode

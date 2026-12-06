@@ -1376,6 +1376,42 @@ impl DaemonHandle {
         })
     }
 
+    /// A pinned artifact's MIME type and bytes, read from its blob and checked against its digest.
+    pub async fn read_whiteboard_artifact(
+        &self,
+        project_id: &ProjectId,
+        artifact_id: &str,
+    ) -> CoreResult<(String, Vec<u8>)> {
+        let artifact = self
+            .store
+            .list_whiteboard_artifacts(project_id)
+            .await?
+            .into_iter()
+            .find(|artifact| artifact.artifact_id == artifact_id)
+            .ok_or_else(|| {
+                acr_core::error::CoreError::rejected(
+                    acr_core::error::RejectionCode::NotFound,
+                    "artifact not found",
+                )
+            })?;
+        let path = acr_core::artifact_fs::content_addressed_blob_path(
+            &self.config.blobs_dir,
+            &artifact.sha256,
+        )?;
+        let size = u64::try_from(artifact.byte_size).unwrap_or(u64::MAX);
+        let bytes = tokio::task::spawn_blocking(move || {
+            acr_core::artifact_fs::read_verified_blob(
+                &path,
+                &artifact.sha256,
+                size,
+                acr_core::artifact_fs::MAX_PINNED_ARTIFACT_BYTES,
+            )
+        })
+        .await
+        .map_err(|e| acr_core::error::CoreError::Storage(e.to_string()))??;
+        Ok((artifact.mime_type, bytes))
+    }
+
     pub async fn post_human_whiteboard_message(
         &self,
         project_id: &ProjectId,

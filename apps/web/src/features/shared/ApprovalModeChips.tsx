@@ -56,7 +56,8 @@ export function ApprovalModeChips({ modes, value, label, describedBy, disabled =
               off && "cursor-not-allowed opacity-50",
             )}
           >
-            <ShapeGlyph shape={visual.shape} size={12} />
+            {/* A solid chip is filled with the tone, so its glyph takes the label colour to stay visible. */}
+            <ShapeGlyph shape={visual.shape} size={12} fill={selected ? "currentColor" : undefined} />
             {t(visual.labelKey)}
           </button>
         );

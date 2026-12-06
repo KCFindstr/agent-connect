@@ -1,6 +1,6 @@
 import type { CoreRejection, RejectionCode } from "@acr/shared-types";
 
-import { translateCurrent } from "../i18n";
+import { translateCurrent, useLocaleStore } from "../i18n";
 
 /**
  * Exhaustive by construction: adding a `RejectionCode` to `@acr/shared-types` without listing it here
@@ -62,11 +62,14 @@ export function isRejectionCode(value: unknown): value is RejectionCode {
 /** Typed transport failure, carrying the daemon's canonical `RejectionCode`. */
 export class DaemonClientError extends Error implements CoreRejection {
   readonly code: RejectionCode;
+  /** The daemon wrote the message (in English); otherwise the app did, already in the user's language. */
+  readonly fromDaemon: boolean;
 
-  constructor(code: RejectionCode, message: string) {
+  constructor(code: RejectionCode, message: string, fromDaemon = false) {
     super(message);
     this.name = "DaemonClientError";
     this.code = code;
+    this.fromDaemon = fromDaemon;
   }
 }
 
@@ -79,7 +82,7 @@ export function isCoreRejection(value: unknown): value is CoreRejection {
 /** Normalize Tauri rejections, HTTP bodies, and thrown errors into a `DaemonClientError`. */
 export function toDaemonClientError(error: unknown): DaemonClientError {
   if (error instanceof DaemonClientError) return error;
-  if (isCoreRejection(error)) return new DaemonClientError(error.code, error.message);
+  if (isCoreRejection(error)) return new DaemonClientError(error.code, error.message, true);
   if (error instanceof Error) return new DaemonClientError("SERVICE_UNAVAILABLE", error.message);
   return new DaemonClientError("SERVICE_UNAVAILABLE", typeof error === "string" ? error : "Unknown daemon error");
 }
@@ -91,10 +94,16 @@ export function unsupported(transport: string, operation: string): Promise<never
   );
 }
 
-const EXPLAINED_CODES = ["WORKTREE_LIMIT", "QUEUE_FULL", "REVISION_CONFLICT", "INVALID_PERSONA", "SEAT_NOT_FOUND", "WORKSPACE_UNREADABLE", "model_not_available", "UNSUPPORTED_MODEL"] as const;
+/** Codes whose own sentence beats the daemon's detail in every language. */
+const EXPLAINED_CODES: ReadonlySet<RejectionCode> = new Set(["WORKTREE_LIMIT", "QUEUE_FULL", "REVISION_CONFLICT", "INVALID_PERSONA", "SEAT_NOT_FOUND", "WORKSPACE_UNREADABLE", "model_not_available", "UNSUPPORTED_MODEL"]);
 
-export function rejectionMessage({ code, message }: CoreRejection, agent = translateCurrent("history.agent")): string {
-  const localized = EXPLAINED_CODES.find((known) => known === code);
-  const key = localized === "UNSUPPORTED_MODEL" ? "model_not_available" : localized;
-  return key ? translateCurrent(`errors.code.${key}`, { agent }) : message;
+/**
+ * A message the app wrote is shown as is. The daemon's is English: shown as is in English, and as the
+ * code's own sentence elsewhere.
+ */
+export function rejectionMessage(rejection: CoreRejection, agent = translateCurrent("history.agent")): string {
+  const { code, message } = rejection;
+  if (rejection instanceof DaemonClientError && !rejection.fromDaemon) return message;
+  if (!EXPLAINED_CODES.has(code) && useLocaleStore.getState().locale === "en") return message;
+  return translateCurrent(`errors.code.${code}`, { agent });
 }

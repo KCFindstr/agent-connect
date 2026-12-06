@@ -16,6 +16,7 @@ import {
   LIGHTING_MOODS,
   applyGuildTheme,
   applyLightingMood,
+  moodForTime,
   applyMotionPreference,
   isGuildTheme,
   isLightingMood,
@@ -309,7 +310,11 @@ export function runThemeTests(): { passed: number } {
     assert(persistStorage.data.size === 1 && persistStorage.data.has(UI_STORAGE_KEY), "stores all prefs under one acr.ui JSON key");
     const combined = loadPersistedUi();
     assert(combined.guildTheme === "cyberpunk", "round-trips guildTheme");
-    assert(combined.lightingMood === "afternoon", "round-trips lightingMood");
+    assert(combined.lightingMood === "afternoon" && !combined.lightingAuto, "round-trips lightingMood, and picking one stops following the clock");
+    useUiStore.getState().setLightingAuto(true);
+    assert(loadPersistedUi().lightingAuto && useUiStore.getState().lightingMood === moodForTime(), "Auto follows the clock again");
+    const at = (hour: number) => moodForTime(new Date(2026, 0, 1, hour));
+    assert(at(5) === "lantern-evening" && at(6) === "morning" && at(12) === "afternoon" && at(18) === "lantern-evening", "the clock picks morning from 6, afternoon from 12, evening from 18");
 
     // Corrupted JSON falls back cleanly and subsequent writes recover the key.
     persistStorage.setItem(UI_STORAGE_KEY, "{not-valid-json");
@@ -380,7 +385,7 @@ export function runThemeTests(): { passed: number } {
         storageArea: syncStorage as unknown as Storage,
       });
       assert(useUiStore.getState().guildTheme === DEFAULT_GUILD_THEME, "storage clear resets guildTheme to default");
-      assert(useUiStore.getState().lightingMood === "morning", "storage clear resets lightingMood to morning");
+      assert(useUiStore.getState().lightingAuto && useUiStore.getState().lightingMood === moodForTime(), "storage clear resets lighting to follow the clock");
       assert(syncStorage.writeCount === writesAfterLocal, "storage clear sync must not echo-write to localStorage");
     } finally {
       detach();
@@ -394,7 +399,7 @@ export function runThemeTests(): { passed: number } {
     JSON.stringify({ guildTheme: "constructor", lightingMood: "__proto__", reduceMotionOverride: "yes" }),
   );
   assert(badParsed.guildTheme === DEFAULT_GUILD_THEME, "constructor guildTheme falls back to default");
-  assert(badParsed.lightingMood === "morning", "__proto__ lightingMood falls back to morning");
+  assert(badParsed.lightingAuto && badParsed.lightingMood === moodForTime(), "__proto__ lightingMood falls back to the clock");
   assert(badParsed.reduceMotionOverride === null, "non-boolean reduceMotionOverride falls back to null");
   const malformedParsed = parsePersistedUi("{broken");
   assert(malformedParsed.guildTheme === DEFAULT_GUILD_THEME, "malformed JSON falls back to default");
@@ -415,7 +420,7 @@ export function runThemeTests(): { passed: number } {
     const loaded = loadPersistedUi();
     assert(readDeniedGetAttempts > 0, "read-denied test must attempt getItem");
     assert(loaded.guildTheme === DEFAULT_GUILD_THEME, "throwing getItem falls back to default theme");
-    assert(loaded.lightingMood === "morning", "throwing getItem falls back to morning mood");
+    assert(loaded.lightingAuto && loaded.lightingMood === moodForTime(), "throwing getItem falls back to the clock");
   });
 
   // 9b. Write-denied storage updates in-memory store & DOM safely without throwing.

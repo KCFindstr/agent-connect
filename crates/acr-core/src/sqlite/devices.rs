@@ -296,6 +296,7 @@ impl SqliteStore {
                 "activityRetention must be at least one entry",
             ));
         }
+        super::management::validate_model_defaults(&settings.default_models)?;
         let now = Utc::now();
         let raw = serde_json::to_string(settings)?;
         sqlx::query(
