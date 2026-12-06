@@ -846,7 +846,7 @@ fn doctor_checkpoint_respects_writer_lease() {
 }
 
 #[test]
-fn doctor_rejects_linked_sidecars_before_inspection_or_checkpoint() {
+fn doctor_rejects_symlinked_sidecars_before_inspection_or_checkpoint() {
     let dir = std::env::temp_dir().join(format!("acr-doctor-unsafe-{}", Uuid::new_v4()));
     let outside = dir.join("outside");
     let source = dir.join("source");
@@ -886,11 +886,6 @@ fn doctor_rejects_linked_sidecars_before_inspection_or_checkpoint() {
     };
     for suffix in ["-wal", "-shm", "-journal"] {
         let path = source.join(format!("guild.sqlite{suffix}"));
-        std::fs::hard_link(&target, &path).unwrap();
-        assert_refused(&path, false);
-        assert_refused(&path, true);
-        std::fs::remove_file(&path).unwrap();
-
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &path).unwrap();
         #[cfg(windows)]
@@ -1067,7 +1062,7 @@ async fn layout_cli_exports_with_writer_lock_and_imports_offline() {
 }
 
 #[tokio::test]
-async fn layout_export_rejects_hardlink_alias_and_sqlite_sidecars() {
+async fn layout_export_rejects_sqlite_db_and_sidecars() {
     let dir = std::env::temp_dir().join(format!("acr-export-clobber-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("guild.sqlite");
@@ -1077,6 +1072,7 @@ async fn layout_export_rejects_hardlink_alias_and_sqlite_sidecars() {
     let wal = dir.join("guild.sqlite-wal");
     let shm = dir.join("guild.sqlite-shm");
     let journal = dir.join("guild.sqlite-journal");
+    let lock = dir.join("guild.lock");
     assert!(
         wal.exists(),
         "WAL sidecar should exist while writer is open"
@@ -1095,15 +1091,8 @@ async fn layout_export_rejects_hardlink_alias_and_sqlite_sidecars() {
             target.display()
         );
     };
-    for target in [&db, &wal, &shm, &journal] {
+    for target in [&db, &wal, &shm, &journal, &lock] {
         assert_export_refused(target);
-    }
-    for (source, name) in [(&db, "db-hardlink.json"), (&wal, "wal-hardlink.json")] {
-        let hardlink = dir.join(name);
-        std::fs::hard_link(source, &hardlink).unwrap();
-        assert_export_refused(&hardlink);
-        assert!(SqliteStore::inspect_database(&db).await.is_err());
-        std::fs::remove_file(hardlink).unwrap();
     }
 
     // Close the process-local writer before directly reading its database file.
@@ -1474,7 +1463,7 @@ async fn doctor_exits_nonzero_on_corrupt_sqlite_file() {
 }
 
 #[tokio::test]
-async fn layout_export_non_ascii_sidecar_and_import_symlink_ancestor_and_hardlink_db_guards() {
+async fn layout_export_non_ascii_sidecar_and_import_symlink_ancestor_guards() {
     let dir = std::env::temp_dir().join(format!("acr-r3-fs-guards-{}", Uuid::new_v4()));
     let real_dir = dir.join("real");
     std::fs::create_dir_all(&real_dir).unwrap();
@@ -1612,22 +1601,6 @@ async fn layout_export_non_ascii_sidecar_and_import_symlink_ancestor_and_hardlin
     assert_eq!(doctor_json["database"]["counts"]["town_tiles"], 1);
     live_writer.close().await;
     drop(live_writer);
-
-    // P1-6: Writer opens (`SqliteStore::open` and `open_for_maintenance`) MUST reject multiply
-    // hard-linked DB files (`nlink > 1`) so writer locks and WAL sidecars can never split.
-    let db_hardlink = real_dir.join("hardlinked-copy.sqlite");
-    std::fs::hard_link(&unicode_db, &db_hardlink).unwrap();
-    assert!(
-        SqliteStore::open(&unicode_db, false).await.is_err(),
-        "SqliteStore::open must reject multiply hard-linked DB"
-    );
-    assert!(
-        SqliteStore::open_for_maintenance(&db_hardlink)
-            .await
-            .is_err(),
-        "SqliteStore::open_for_maintenance must reject multiply hard-linked DB"
-    );
-    std::fs::remove_file(&db_hardlink).unwrap();
 
     // P1-8: A valid 4,096-tile + variant campus whose pretty-printed JSON exceeds 1 MiB MUST
     // export via compact fallback <= 1 MiB and re-import cleanly via CLI!

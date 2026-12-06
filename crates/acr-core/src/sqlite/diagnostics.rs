@@ -1,23 +1,16 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Write;
-use std::path::Path;
-use std::sync::Arc;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 
-use crate::artifact_fs::{
-    checked_db_file, FileIdentity, PinnedDbSource, PrivateSqliteDirectory,
-};
+use crate::artifact_fs::{is_symlink_or_reparse, reject_symlink_or_reparse_ancestors_existing};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 
-use super::SqliteStore;
-use super::{
-    open_sqlite_connection, sidecar_name, sqlite_sidecar_identities, verify_sqlite_sidecars,
-    DiskWriterLease, SqliteFileHandle,
-};
+use super::{append_db_suffix, open_sqlite_connection, DiskWriterLease, SqliteStore};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,17 +48,11 @@ pub struct WalCheckpointOutcome {
 
 impl SqliteStore {
     pub async fn inspect_database(path: &Path) -> CoreResult<DatabaseDiagnostics> {
-        let pinned = PinnedDbSource::pin(path)?;
-        Self::inspect_pinned_database(&pinned).await
-    }
-
-    pub async fn inspect_pinned_database(
-        pinned: &PinnedDbSource,
-    ) -> CoreResult<DatabaseDiagnostics> {
+        verify_db_path_no_symlinks(path)?;
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
-        let snapshot = Snapshot::capture(pinned)?;
+        let snapshot = Snapshot::capture(path)?;
         let mut conn =
-            open_sqlite_connection(&snapshot.source.path, true, !snapshot.has_wal).await?;
+            open_sqlite_connection(&snapshot.db_path, true, !snapshot.has_wal).await?;
         let result = Self::inspect_snapshot(&mut conn, &snapshot).await;
         let closed = conn.close().await;
         let diagnostics = result?;
@@ -167,14 +154,8 @@ impl SqliteStore {
 
     /// Runs an offline truncating checkpoint without opening the migrating writer pool.
     pub async fn checkpoint_wal_truncate(path: &Path) -> CoreResult<WalCheckpointOutcome> {
-        let pinned = PinnedDbSource::pin(path)?;
-        Self::checkpoint_pinned_database(&pinned).await
-    }
-
-    pub async fn checkpoint_pinned_database(
-        pinned: &PinnedDbSource,
-    ) -> CoreResult<WalCheckpointOutcome> {
-        let _lease = DiskWriterLease::acquire(&pinned.path).map_err(|err| match err {
+        verify_db_path_no_symlinks(path)?;
+        let _lease = DiskWriterLease::acquire(path).map_err(|err| match err {
             CoreError::Rejected {
                 code: RejectionCode::WriterLeaseHeld,
                 message,
@@ -184,16 +165,12 @@ impl SqliteStore {
             ),
             other => other,
         })?;
-        let wal_name = sidecar_name(pinned, "-wal");
-        let original_wal = pinned.open_data_sidecar(&wal_name)?;
-        let wal_sample = original_wal
-            .as_ref()
-            .map(|file| checked_db_file(file, &wal_name))
-            .transpose()?;
-        let wal_bytes_before = wal_sample.map(|(_, bytes)| bytes);
-        let journal_name = sidecar_name(pinned, "-journal");
-        if let Some(journal) = pinned.open_data_sidecar(&journal_name)? {
-            if checked_db_file(&journal, &journal_name)?.1 != 0 {
+        verify_sqlite_sidecars(path)?;
+        let wal_path = append_db_suffix(path, "-wal");
+        let wal_bytes_before = inspect_regular_no_follow(&wal_path)?;
+        let journal_path = append_db_suffix(path, "-journal");
+        if let Some(journal_bytes) = inspect_regular_no_follow(&journal_path)? {
+            if journal_bytes != 0 {
                 return Err(CoreError::Storage(
                     "SQLite rollback journal is non-empty and requires recovery before checkpoint"
                         .into(),
@@ -201,16 +178,12 @@ impl SqliteStore {
             }
         }
         let wal_mode = {
-            let db_file = pinned.open_database_for_read()?;
-            read_wal_mode(SqliteFileHandle::from_file(&db_file))?
+            let mut db_file = File::open(path).map_err(snapshot_io_error)?;
+            read_wal_mode(&mut db_file)?
         };
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
 
-        let before = sqlite_sidecar_identities(pinned)?;
-        if before[0] != wal_sample.map(|(id, _)| id) {
-            return Err(sidecars_changed());
-        }
-        let mut conn = open_sqlite_connection(&pinned.path, !wal_mode, false).await?;
+        let mut conn = open_sqlite_connection(path, !wal_mode, false).await?;
         disable_checkpoint_on_close(&mut conn).await?;
         if wal_mode {
             // Initialize the existing WAL pager without changing the journal mode or schema.
@@ -218,14 +191,6 @@ impl SqliteStore {
                 .fetch_one(&mut conn)
                 .await
                 .map_err(storage_error)?;
-        }
-        let during = sqlite_sidecar_identities(pinned)?;
-        if before
-            .into_iter()
-            .zip(during)
-            .any(|(old, current)| old.is_some() && old != current)
-        {
-            return Err(sidecars_changed());
         }
 
         let checkpoint = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -242,8 +207,7 @@ impl SqliteStore {
                 wal_bytes_after: None,
             },
             closed,
-            pinned,
-            during,
+            &wal_path,
         ))
     }
 }
@@ -251,25 +215,13 @@ impl SqliteStore {
 fn finish_checkpoint(
     mut report: WalCheckpointReport,
     closed: Result<(), sqlx::Error>,
-    pinned: &PinnedDbSource,
-    during: [Option<FileIdentity>; 3],
+    wal_path: &Path,
 ) -> WalCheckpointOutcome {
     let mut post_errors = Vec::new();
     if let Err(err) = closed {
         post_errors.push(format!("closing SQLite after checkpoint failed: {err}"));
     }
-    let wal_size = (|| {
-        pinned.verify_path()?;
-        if sqlite_sidecar_identities(pinned)? != during {
-            return Err(sidecars_changed());
-        }
-        let sample = pinned.child_file_sample(&sidecar_name(pinned, "-wal"))?;
-        if sample.map(|(id, _)| id) != during[0] {
-            return Err(sidecars_changed());
-        }
-        Ok(sample.map(|(_, bytes)| bytes))
-    })();
-    match wal_size {
+    match inspect_regular_no_follow(wal_path) {
         Ok(bytes) => report.wal_bytes_after = bytes,
         Err(err) => post_errors.push(err.to_string()),
     }
@@ -279,11 +231,79 @@ fn finish_checkpoint(
     }
 }
 
-fn sidecars_changed() -> CoreError {
-    CoreError::rejected(
-        RejectionCode::Conflict,
-        "SQLite sidecar identities changed during checkpoint",
-    )
+fn verify_db_path_no_symlinks(path: &Path) -> CoreResult<()> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound(format!("database `{}`", path.display()))
+        } else {
+            CoreError::Storage(format!("failed inspecting database `{}`: {err}", path.display()))
+        }
+    })?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            format!("blocked symlink/reparse point at `{}`", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("database `{}` is not a regular file", path.display()),
+        ));
+    }
+    reject_symlink_or_reparse_ancestors_existing(path)
+}
+
+fn inspect_regular_no_follow(path: &Path) -> CoreResult<Option<u64>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    format!(
+                        "SQLite entry `{}` must be a regular non-symlink/non-reparse file",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(Some(meta.len()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CoreError::Storage(format!(
+            "failed inspecting `{}`: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn open_regular_no_follow(path: &Path) -> CoreResult<Option<(File, u64)>> {
+    if inspect_regular_no_follow(path)?.is_none() {
+        return Ok(None);
+    }
+    match File::open(path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(snapshot_io_error)?;
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    format!(
+                        "SQLite entry `{}` must be a regular non-symlink/non-reparse file",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(Some((file, meta.len())))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(snapshot_io_error(err)),
+    }
+}
+
+fn verify_sqlite_sidecars(db_path: &Path) -> CoreResult<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        inspect_regular_no_follow(&append_db_suffix(db_path, suffix))?;
+    }
+    Ok(())
 }
 
 async fn disable_checkpoint_on_close(conn: &mut SqliteConnection) -> CoreResult<()> {
@@ -313,77 +333,14 @@ async fn disable_checkpoint_on_close(conn: &mut SqliteConnection) -> CoreResult<
     Ok(())
 }
 
-impl SqliteFileHandle {
-    pub(super) fn from_file(file: &File) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            Self(file.as_raw_fd() as isize)
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            Self(file.as_raw_handle() as isize)
-        }
-    }
-
-    fn read_at(self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        #[cfg(unix)]
-        {
-            loop {
-                let read = unsafe {
-                    libc::pread(
-                        self.0 as libc::c_int,
-                        buffer.as_mut_ptr().cast(),
-                        buffer.len(),
-                        offset as libc::off_t,
-                    )
-                };
-                if read >= 0 {
-                    return Ok(read as usize);
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(err);
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Storage::FileSystem::{SetFilePointerEx, FILE_BEGIN};
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn ReadFile(
-                    handle: isize,
-                    buffer: *mut u8,
-                    bytes: u32,
-                    read: *mut u32,
-                    overlapped: *mut std::ffi::c_void,
-                ) -> i32;
-            }
-            let mut read = 0;
-            let ok = unsafe {
-                SetFilePointerEx(self.0 as _, offset as i64, std::ptr::null_mut(), FILE_BEGIN) != 0
-                    && ReadFile(
-                        self.0,
-                        buffer.as_mut_ptr(),
-                        buffer.len() as u32,
-                        &mut read,
-                        std::ptr::null_mut(),
-                    ) != 0
-            };
-            if ok {
-                Ok(read as usize)
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        }
-    }
+fn read_at(file: &mut File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read(buffer)
 }
 
-fn read_wal_mode(file: SqliteFileHandle) -> CoreResult<bool> {
+fn read_wal_mode(file: &mut File) -> CoreResult<bool> {
     let mut header = [0; 20];
-    let read = file.read_at(&mut header, 0).map_err(snapshot_io_error)?;
+    let read = read_at(file, &mut header, 0).map_err(snapshot_io_error)?;
     Ok(read == header.len() && &header[..16] == b"SQLite format 3\0" && header[18..20] == [2, 2])
 }
 
@@ -394,7 +351,7 @@ fn snapshot_io_error(err: std::io::Error) -> CoreError {
 /// Copies or hashes exactly the sampled length. The second pass detects a WAL reset,
 /// append, or checkpoint during the copy, even when the filesystem doesn't update mtime.
 fn snapshot_digest(
-    file: SqliteFileHandle,
+    file: &mut File,
     bytes: u64,
     mut output: Option<&mut File>,
 ) -> CoreResult<Option<sha2::digest::Output<Sha256>>> {
@@ -403,9 +360,7 @@ fn snapshot_digest(
     let mut offset = 0;
     while offset < bytes {
         let want = (bytes - offset).min(buffer.len() as u64) as usize;
-        let len = file
-            .read_at(&mut buffer[..want], offset)
-            .map_err(snapshot_io_error)?;
+        let len = read_at(file, &mut buffer[..want], offset).map_err(snapshot_io_error)?;
         if len == 0 {
             return Ok(None);
         }
@@ -457,13 +412,9 @@ fn valid_index_header(header: &[u8]) -> bool {
         == [native_u32(header, 40), native_u32(header, 44)]
 }
 
-fn read_at_exact(
-    file: SqliteFileHandle,
-    mut buffer: &mut [u8],
-    mut offset: u64,
-) -> CoreResult<bool> {
+fn read_at_exact(file: &mut File, mut buffer: &mut [u8], mut offset: u64) -> CoreResult<bool> {
     while !buffer.is_empty() {
-        let read = file.read_at(buffer, offset).map_err(snapshot_io_error)?;
+        let read = read_at(file, buffer, offset).map_err(snapshot_io_error)?;
         if read == 0 {
             return Ok(false);
         }
@@ -475,7 +426,7 @@ fn read_at_exact(
 
 /// Returns None for an unpublished or torn sample. SQLite publishes the second
 /// header first and the first header last, separated by a memory barrier.
-fn published_wal_index(shm: SqliteFileHandle) -> CoreResult<Option<[u8; WAL_INDEX_HEADER_BYTES]>> {
+fn published_wal_index(shm: &mut File) -> CoreResult<Option<[u8; WAL_INDEX_HEADER_BYTES]>> {
     let mut first = [0; WAL_INDEX_HEADER_BYTES];
     let mut second = [0; WAL_INDEX_HEADER_BYTES];
     if !read_at_exact(shm, &mut first, 0)?
@@ -510,7 +461,7 @@ fn published_wal_boundary(index: &[u8; WAL_INDEX_HEADER_BYTES], wal_bytes: u64) 
 
 /// Verify the bytes SQLite will recover from, including every frame's rolling checksum.
 fn verify_published_wal(
-    wal: SqliteFileHandle,
+    wal: &mut File,
     index: &[u8; WAL_INDEX_HEADER_BYTES],
     boundary: u64,
 ) -> CoreResult<bool> {
@@ -556,8 +507,33 @@ fn verify_published_wal(
         && checksum == [native_u32(index, 24), native_u32(index, 28)])
 }
 
+struct TempSnapshotDir {
+    path: PathBuf,
+}
+
+impl TempSnapshotDir {
+    fn create() -> CoreResult<Self> {
+        let path = std::env::temp_dir().join(format!("acr-doctor-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path)
+            .map_err(|err| CoreError::Storage(format!("creating diagnostics snapshot dir: {err}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempSnapshotDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 struct Snapshot {
-    source: PinnedDbSource,
+    _dir: TempSnapshotDir,
+    db_path: PathBuf,
     db_bytes: u64,
     wal_bytes: Option<u64>,
     shm_bytes: Option<u64>,
@@ -566,29 +542,18 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn capture(source: &PinnedDbSource) -> CoreResult<Self> {
-        let wal_name = sidecar_name(source, "-wal");
-        let shm_name = sidecar_name(source, "-shm");
+    fn capture(db_path: &Path) -> CoreResult<Self> {
+        let wal_path = append_db_suffix(db_path, "-wal");
+        let shm_path = append_db_suffix(db_path, "-shm");
         for _ in 0..3 {
-            verify_sqlite_sidecars(source)?;
-            let db_file = source.open_database_for_read()?;
-            let wal_file = source.open_data_sidecar(&wal_name)?;
-            let shm_file = source.open_data_sidecar(&shm_name)?;
-            let db = SqliteFileHandle::from_file(&db_file);
-            let (db_id, db_bytes) = db.metadata(&source.file_name)?;
-            let wal_meta = wal_file
-                .as_ref()
-                .map(|file| checked_db_file(file, &wal_name))
-                .transpose()?;
-            let shm_meta = shm_file
-                .as_ref()
-                .map(|file| checked_db_file(file, &shm_name))
-                .transpose()?;
-            let wal_bytes = wal_meta.map(|(_, bytes)| bytes);
-            let shm_bytes = shm_meta.map(|(_, bytes)| bytes);
-            let wal = wal_file.as_ref().map(SqliteFileHandle::from_file);
-            let shm = shm_file.as_ref().map(SqliteFileHandle::from_file);
-            let (published, copy_bytes) = if let Some(shm) = shm {
+            verify_sqlite_sidecars(db_path)?;
+            let mut db_file = File::open(db_path).map_err(snapshot_io_error)?;
+            let db_bytes = db_file.metadata().map_err(snapshot_io_error)?.len();
+            let mut wal_file = open_regular_no_follow(&wal_path)?;
+            let mut shm_file = open_regular_no_follow(&shm_path)?;
+            let wal_bytes = wal_file.as_ref().map(|(_, bytes)| *bytes);
+            let shm_bytes = shm_file.as_ref().map(|(_, bytes)| *bytes);
+            let (published, copy_bytes) = if let Some((ref mut shm, _)) = shm_file {
                 let Some(index) = published_wal_index(shm)? else {
                     continue;
                 };
@@ -599,20 +564,31 @@ impl Snapshot {
             } else {
                 (None, wal_bytes.unwrap_or(0))
             };
-            let wal_mode = read_wal_mode(db)?;
+            let wal_mode = read_wal_mode(&mut db_file)?;
             if !wal_mode {
-                verify_no_hot_journal(source)?;
+                verify_no_hot_journal(db_path)?;
             }
 
-            let directory = Arc::new(PrivateSqliteDirectory::create()?);
-            let mut snapshot_file = directory.create_file("diagnostics.sqlite")?;
-            let snapshot_id = checked_db_file(&snapshot_file, "diagnostics.sqlite".as_ref())?.0;
-            let db_digest = snapshot_digest(db, db_bytes, Some(&mut snapshot_file))?;
-            let wal_copy = wal.zip((copy_bytes > 0).then_some(copy_bytes));
-            let captured_wal = if let Some((wal, bytes)) = wal_copy {
-                let mut snapshot_wal = directory.create_file("diagnostics.sqlite-wal")?;
-                let digest = snapshot_digest(wal, bytes, Some(&mut snapshot_wal))?;
-                if digest.is_none() || digest != snapshot_digest(wal, bytes, None)? {
+            let dir = TempSnapshotDir::create()?;
+            let snapshot_db_path = dir.path.join("diagnostics.sqlite");
+            let mut snapshot_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&snapshot_db_path)
+                .map_err(snapshot_io_error)?;
+            let db_digest = snapshot_digest(&mut db_file, db_bytes, Some(&mut snapshot_file))?;
+            drop(snapshot_file);
+
+            let captured_wal = if let (Some((ref mut wal, _)), true) = (&mut wal_file, copy_bytes > 0)
+            {
+                let mut snapshot_wal = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.path.join("diagnostics.sqlite-wal"))
+                    .map_err(snapshot_io_error)?;
+                let digest = snapshot_digest(wal, copy_bytes, Some(&mut snapshot_wal))?;
+                if digest.is_none() || digest != snapshot_digest(wal, copy_bytes, None)? {
                     continue;
                 }
                 Some(snapshot_wal)
@@ -620,27 +596,22 @@ impl Snapshot {
                 None
             };
             let stable_db =
-                db_digest.is_some() && db_digest == snapshot_digest(db, db_bytes, None)?;
-            source.verify_path()?;
+                db_digest.is_some() && db_digest == snapshot_digest(&mut db_file, db_bytes, None)?;
             if !wal_mode {
-                verify_no_hot_journal(source)?;
+                verify_no_hot_journal(db_path)?;
             }
-            let stable_index = match shm {
-                Some(shm) => published_wal_index(shm)? == published,
+            let stable_index = match shm_file {
+                Some((ref mut shm, _)) => published_wal_index(shm)? == published,
                 None => true,
             };
             if stable_db
                 && stable_index
-                && source.child_file_sample(&source.file_name)? == Some((db_id, db_bytes))
-                && source.child_file_sample(&wal_name)? == wal_meta
-                && source.child_file_sample(&shm_name)? == shm_meta
+                && inspect_regular_no_follow(db_path)? == Some(db_bytes)
+                && inspect_regular_no_follow(&wal_path)? == wal_bytes
+                && inspect_regular_no_follow(&shm_path)? == shm_bytes
             {
-                if let (Some(index), Some(file)) = (published, captured_wal) {
-                    if !verify_published_wal(
-                        SqliteFileHandle::from_file(&file),
-                        &index,
-                        copy_bytes,
-                    )? {
+                if let (Some(index), Some(mut file)) = (published, captured_wal) {
+                    if !verify_published_wal(&mut file, &index, copy_bytes)? {
                         return Err(CoreError::rejected(
                             RejectionCode::Conflict,
                             "SQLite WAL checksum chain or commit does not match the published WAL index",
@@ -648,7 +619,8 @@ impl Snapshot {
                     }
                 }
                 return Ok(Self {
-                    source: directory.pin_snapshot(snapshot_id)?,
+                    _dir: dir,
+                    db_path: snapshot_db_path,
                     db_bytes,
                     wal_bytes,
                     shm_bytes,
@@ -664,13 +636,12 @@ impl Snapshot {
     }
 }
 
-fn verify_no_hot_journal(source: &PinnedDbSource) -> CoreResult<()> {
-    if let Some(journal) = source.open_data_sidecar(&sidecar_name(source, "-journal"))? {
+fn verify_no_hot_journal(db_path: &Path) -> CoreResult<()> {
+    if let Some((mut journal, _)) = open_regular_no_follow(&append_db_suffix(db_path, "-journal"))?
+    {
         // SQLite can leave a persisted journal with a zeroed header after a clean commit.
         let mut first_byte = [0];
-        SqliteFileHandle::from_file(&journal)
-            .read_at(&mut first_byte, 0)
-            .map_err(snapshot_io_error)?;
+        read_at(&mut journal, &mut first_byte, 0).map_err(snapshot_io_error)?;
         if first_byte[0] != 0 {
             return Err(CoreError::Storage(
                 "SQLite rollback journal requires recovery before a read-only inspection".into(),
@@ -683,20 +654,14 @@ fn verify_no_hot_journal(source: &PinnedDbSource) -> CoreResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifact_fs::PinnedDbSource;
 
     #[test]
     fn busy_checkpoint_row_survives_post_checkpoint_stat_failure() {
         let dir =
             std::env::temp_dir().join(format!("acr-doctor-post-stat-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let db = dir.join("guild.sqlite");
-        let wal = dir.join("guild.sqlite-wal");
-        std::fs::write(&db, []).unwrap();
-        std::fs::write(&wal, b"wal").unwrap();
-        let pinned = PinnedDbSource::pin(&db).unwrap();
-        let during = sqlite_sidecar_identities(&pinned).unwrap();
-        std::fs::hard_link(&wal, dir.join("alias")).unwrap();
+        let wal_dir = dir.join("guild.sqlite-wal");
+        std::fs::create_dir(&wal_dir).unwrap();
         let outcome = finish_checkpoint(
             WalCheckpointReport {
                 busy: 1,
@@ -706,8 +671,7 @@ mod tests {
                 wal_bytes_after: None,
             },
             Ok(()),
-            &pinned,
-            during,
+            &wal_dir,
         );
         assert_eq!(outcome.report.busy, 1);
         assert_eq!(outcome.report.log_frames, 3);
@@ -715,7 +679,6 @@ mod tests {
         assert_eq!(outcome.report.wal_bytes_before, Some(3));
         assert_eq!(outcome.report.wal_bytes_after, None);
         assert!(outcome.post_error.is_some());
-        drop(pinned);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -751,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_wal_size_never_follows_links() {
+    fn sidecar_check_never_follows_symlinks_or_junctions() {
         let dir = std::env::temp_dir().join(format!("acr-doctor-sidecar-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("guild.sqlite");
@@ -759,17 +722,9 @@ mod tests {
         let target = dir.join("different-file");
         std::fs::write(&db, b"database").unwrap();
         std::fs::write(&target, b"unrelated file with a different length").unwrap();
-        let pinned = PinnedDbSource::pin(&db.canonicalize().unwrap()).unwrap();
-        let wal_name = sidecar_name(&pinned, "-wal");
-        assert_eq!(pinned.child_file_sample(&wal_name).unwrap(), None);
+        assert_eq!(inspect_regular_no_follow(&wal).unwrap(), None);
         std::fs::write(&wal, b"wal").unwrap();
-        assert_eq!(
-            pinned
-                .child_file_sample(&wal_name)
-                .unwrap()
-                .map(|(_, size)| size),
-            Some(3)
-        );
+        assert_eq!(inspect_regular_no_follow(&wal).unwrap(), Some(3));
         std::fs::remove_file(&wal).unwrap();
 
         #[cfg(unix)]
@@ -789,9 +744,8 @@ mod tests {
                 .status
                 .success());
         }
-        assert!(super::verify_sqlite_sidecars(&pinned).is_err());
-        assert!(pinned.child_file_sample(&wal_name).is_err());
-        drop(pinned);
+        assert!(verify_sqlite_sidecars(&db).is_err());
+        assert!(inspect_regular_no_follow(&wal).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

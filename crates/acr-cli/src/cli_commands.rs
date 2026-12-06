@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use acr_core::artifact_fs::{read_regular_file_bounded, write_layout_export_atomic_safe};
+use acr_core::artifact_fs::{read_regular_file_bounded, write_layout_export_atomic};
 use acr_core::error::{CoreError, RejectionCode};
 use acr_core::settings::{CampusLayoutExport, MAX_LAYOUT_IMPORT_BYTES};
 use acr_core::sqlite::{resolve_existing_canonical_db_path, SqliteStore};
@@ -84,13 +84,10 @@ pub async fn handle_layout(action: LayoutAction) -> Result<(), Box<dyn std::erro
     match action {
         LayoutAction::Export { out, db } => {
             let raw_db = db.unwrap_or(config.database_path);
-            // Pin source DB + parent directory across SQLite open & export and bind protected
-            // identities to the exact SQLite DB file opened (zero swap window between capture & open).
-            let (layout, protected) =
-                SqliteStore::export_campus_layout_read_only_with_protected(&raw_db).await?;
+            let layout = SqliteStore::export_campus_layout_read_only(&raw_db).await?;
             let bytes = layout.to_bounded_json_bytes()?;
             if let Some(out) = out {
-                write_layout_export_atomic_safe(&out, &protected, &bytes)?;
+                write_layout_export_atomic(&out, &raw_db, &bytes)?;
             } else {
                 print!("{}", String::from_utf8_lossy(&bytes));
             }

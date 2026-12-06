@@ -37,122 +37,48 @@ use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Connection, Executor, Row, SqliteConnection, SqlitePool};
 
-use crate::artifact_fs::{checked_db_handle, FileIdentity, PinnedDbSource};
+use crate::artifact_fs::{
+    file_identity_no_follow, is_symlink_or_reparse, reject_symlink_or_reparse_ancestors,
+    FileIdentity,
+};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{DaemonEpoch, MAX_SAFE_JS_INT};
 use crate::settings::StarterCampusSeed;
 use crate::store::{MIGRATIONS, SCHEMA_VERSION};
 
-fn append_db_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn append_db_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut raw = std::ffi::OsString::from(path.as_os_str());
     raw.push(suffix);
     PathBuf::from(raw)
 }
 
-#[derive(Clone, Copy)]
-struct SqliteFileHandle(isize);
-
-impl SqliteFileHandle {
-    fn metadata(self, name: &std::ffi::OsStr) -> CoreResult<(FileIdentity, u64)> {
-        checked_db_handle(self.0, name)
-    }
-}
-
-const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
-
-fn sidecar_name(pinned: &PinnedDbSource, suffix: &str) -> std::ffi::OsString {
-    let mut name = pinned.file_name.clone();
-    name.push(suffix);
-    name
-}
-
-fn sqlite_sidecar_identities(pinned: &PinnedDbSource) -> CoreResult<[Option<FileIdentity>; 3]> {
-    let mut identities = [None; 3];
-    for (identity, suffix) in identities.iter_mut().zip(SQLITE_SIDECAR_SUFFIXES) {
-        *identity = pinned.child_file_identity_no_follow(&sidecar_name(pinned, suffix))?;
-    }
-    Ok(identities)
-}
-
-fn verify_sqlite_sidecars(pinned: &PinnedDbSource) -> CoreResult<()> {
-    sqlite_sidecar_identities(pinned).map(|_| ())
-}
-
-pub(crate) fn refresh_protected_sidecar_identities(
-    pinned: &PinnedDbSource,
-    protected: &mut Vec<crate::artifact_fs::ProtectedExportTarget>,
-) -> CoreResult<()> {
-    for suffix in SQLITE_SIDECAR_SUFFIXES {
-        let name = sidecar_name(pinned, suffix);
-        if let Some(id) = pinned.child_file_identity_no_follow(&name)? {
-            protected.push(crate::artifact_fs::ProtectedExportTarget {
-                parent_id: Some(pinned.parent_id),
-                file_name: name,
-                file_id: Some(id),
-            });
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn connect_read_only_pinned(
-    path: &Path,
-    canonical: &Path,
-) -> CoreResult<(
-    sqlx::SqliteConnection,
-    PinnedDbSource,
-    Vec<crate::artifact_fs::ProtectedExportTarget>,
-)> {
-    let pinned = PinnedDbSource::pin(canonical)?;
-    verify_sqlite_sidecars(&pinned)?;
-    let mut protected_paths = vec![
-        canonical.to_path_buf(),
-        append_db_suffix(canonical, "-wal"),
-        append_db_suffix(canonical, "-shm"),
-        append_db_suffix(canonical, "-journal"),
-        canonical.with_extension("lock"),
-    ];
-    if path != canonical {
-        protected_paths.push(path.to_path_buf());
-        protected_paths.push(append_db_suffix(path, "-wal"));
-        protected_paths.push(append_db_suffix(path, "-shm"));
-        protected_paths.push(append_db_suffix(path, "-journal"));
-        protected_paths.push(path.with_extension("lock"));
-    }
-    let mut protected = crate::artifact_fs::capture_protected_export_targets(&protected_paths)?;
-    // Always bind the pinned DB file & parent identities explicitly from the pinned handles.
-    if let Some(canon_name) = canonical.file_name() {
-        protected.push(crate::artifact_fs::ProtectedExportTarget {
-            parent_id: Some(pinned.parent_id),
-            file_name: canon_name.to_os_string(),
-            file_id: Some(pinned.file_id),
-        });
-        for suffix in SQLITE_SIDECAR_SUFFIXES {
-            let mut s = std::ffi::OsString::from(canon_name);
-            s.push(suffix);
-            protected.push(crate::artifact_fs::ProtectedExportTarget {
-                parent_id: Some(pinned.parent_id),
-                file_name: s,
-                file_id: None,
-            });
-        }
-        if let Some(lock_name) = canonical.with_extension("lock").file_name() {
-            protected.push(crate::artifact_fs::ProtectedExportTarget {
-                parent_id: Some(pinned.parent_id),
-                file_name: lock_name.to_os_string(),
-                file_id: None,
-            });
-        }
-    }
-
-    let conn = open_sqlite_connection(&pinned.path, true, false).await?;
-    refresh_protected_sidecar_identities(&pinned, &mut protected)?;
-    Ok((conn, pinned, protected))
-}
-
-/// Returns the verified path for IPC database identity matching.
+/// Returns the canonical path of an existing database file for IPC database identity matching.
 pub fn resolve_existing_canonical_db_path(database_path: &Path) -> CoreResult<PathBuf> {
-    PinnedDbSource::pin(database_path).map(|pinned| pinned.path)
+    let meta = std::fs::symlink_metadata(database_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound(format!("database `{}`", database_path.display()))
+        } else {
+            CoreError::Storage(format!(
+                "failed inspecting database `{}`: {err}",
+                database_path.display()
+            ))
+        }
+    })?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!(
+                "database `{}` must be a regular non-symlink file",
+                database_path.display()
+            ),
+        ));
+    }
+    std::fs::canonicalize(database_path).map_err(|err| {
+        CoreError::Storage(format!(
+            "failed canonicalizing database `{}`: {err}",
+            database_path.display()
+        ))
+    })
 }
 
 pub(super) struct DiskWriterLease {
@@ -229,7 +155,7 @@ pub struct SqliteStore {
     disk_lease: Option<DiskLeaseSlot>,
     daemon_epoch: DaemonEpoch,
     canonical_database_path: Option<PathBuf>,
-    database_file_identity: Option<crate::artifact_fs::FileIdentity>,
+    database_file_identity: Option<FileIdentity>,
     /// Single-permit store-wide gate bounding detached deadline-aware startup writes to <= 1
     /// queued transaction across concurrent seat drains (R16 P2 #2).
     startup_write_gate: Arc<tokio::sync::Semaphore>,
@@ -258,29 +184,62 @@ impl SqliteStore {
         in_memory: bool,
         run_daemon_startup: bool,
     ) -> CoreResult<Self> {
-        let (canonical_db, database_file_identity, lease) = if in_memory {
-            (None, None, None)
+        let (resolved_db_path, lease) = if in_memory {
+            (None, None)
         } else {
-            let pinned = if run_daemon_startup {
-                match PinnedDbSource::pin_or_create(database_path) {
-                    Err(CoreError::Rejected {
-                        code: RejectionCode::NotFound,
-                        ..
-                    }) => {
-                        let parent = database_path.parent().unwrap_or_else(|| Path::new("."));
-                        crate::artifact_fs::reject_symlink_or_reparse_ancestors(parent)?;
-                        std::fs::create_dir_all(parent).map_err(|err| {
-                            CoreError::Storage(format!("failed creating database directory: {err}"))
-                        })?;
-                        PinnedDbSource::pin_or_create(database_path)?
+            let file_name = database_path.file_name().ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "database path must name a file",
+                )
+            })?;
+            let parent = database_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if run_daemon_startup {
+                reject_symlink_or_reparse_ancestors(parent)?;
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    CoreError::Storage(format!("failed creating database directory: {err}"))
+                })?;
+                if let Ok(meta) = std::fs::symlink_metadata(database_path) {
+                    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                        return Err(CoreError::rejected(
+                            RejectionCode::InvalidInput,
+                            format!(
+                                "database `{}` must be a regular non-symlink file",
+                                database_path.display()
+                            ),
+                        ));
                     }
-                    result => result?,
                 }
             } else {
-                PinnedDbSource::pin(database_path)?
-            };
-            let lease = DiskWriterLease::acquire(&pinned.path)?;
-            (Some(pinned.path.clone()), Some(pinned.file_id), Some(lease))
+                let meta = std::fs::symlink_metadata(database_path).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        CoreError::NotFound(format!("database `{}`", database_path.display()))
+                    } else {
+                        CoreError::Storage(format!(
+                            "failed inspecting database `{}`: {err}",
+                            database_path.display()
+                        ))
+                    }
+                })?;
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        format!(
+                            "database `{}` must be a regular non-symlink file",
+                            database_path.display()
+                        ),
+                    ));
+                }
+            }
+            let canon_parent = std::fs::canonicalize(parent).map_err(|err| {
+                CoreError::Storage(format!("failed resolving database directory: {err}"))
+            })?;
+            let resolved = canon_parent.join(file_name);
+            let lease = DiskWriterLease::acquire(&resolved)?;
+            (Some(resolved), Some(lease))
         };
 
         let (pool, disk_lease) = if in_memory {
@@ -305,10 +264,21 @@ impl SqliteStore {
             (pool, None)
         } else {
             let lease = lease.expect("on-disk store has an acquired writer lease");
-            let (pool, lease_slot) =
-                open_disk_pool(canonical_db.as_deref().expect("DB path"), lease).await?;
+            let (pool, lease_slot) = open_disk_pool(
+                resolved_db_path.as_deref().expect("DB path"),
+                run_daemon_startup,
+                lease,
+            )
+            .await?;
             (pool, Some(lease_slot))
         };
+
+        let canonical_db = resolved_db_path
+            .as_deref()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let database_file_identity = canonical_db
+            .as_deref()
+            .and_then(|p| file_identity_no_follow(p).ok());
 
         // Check existing schema version BEFORE applying any DDL (B1, P0-02).
         let existing_version = read_existing_schema_version(&pool).await?;
@@ -405,7 +375,7 @@ impl SqliteStore {
         self.canonical_database_path.as_deref()
     }
 
-    pub fn database_file_identity(&self) -> Option<crate::artifact_fs::FileIdentity> {
+    pub fn database_file_identity(&self) -> Option<FileIdentity> {
         self.database_file_identity
     }
 
@@ -907,10 +877,12 @@ async fn read_existing_daemon_epoch(pool: &SqlitePool) -> CoreResult<DaemonEpoch
 
 async fn open_disk_pool(
     db_path: &Path,
+    create_if_missing: bool,
     lease: DiskWriterLease,
 ) -> CoreResult<(SqlitePool, DiskLeaseSlot)> {
     let connect_options = SqliteConnectOptions::new()
         .filename(db_path)
+        .create_if_missing(create_if_missing)
         .foreign_keys(false);
     let lease_slot = Arc::new(Mutex::new(Some(lease)));
     let pool_lease = Arc::clone(&lease_slot);

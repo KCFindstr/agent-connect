@@ -31,7 +31,6 @@ pub mod settings;
 pub mod sqlite;
 pub mod store;
 pub mod transcript;
-pub(crate) mod unicode_nfd;
 pub mod whiteboard;
 
 #[cfg(test)]
@@ -193,40 +192,6 @@ mod tests {
             OsStr::new("guild.sqlite-wal"),
             OsStr::new("other.json"),
         ));
-        // Portable Unicode NFD + simple case folding protects case-insensitive & NFD/NFC-normalizing
-        // Unix volumes (APFS/HFS+) including NFC vs NFD diacritics and Hangul syllables.
-        assert!(crate::artifact_fs::unicode_filenames_case_equivalent(
-            "Ä.sqlite-journal",
-            "ä.sqlite-journal",
-        ));
-        assert!(crate::artifact_fs::unicode_filenames_case_equivalent(
-            "Ä.sqlite-journal",
-            "a\u{0308}.sqlite-journal",
-        ));
-        assert!(crate::artifact_fs::unicode_filenames_case_equivalent(
-            "ấ.sqlite-journal",
-            "a\u{0302}\u{0301}.sqlite-journal",
-        ));
-        assert!(crate::artifact_fs::unicode_filenames_case_equivalent(
-            "Ấ.sqlite-wal",
-            "a\u{0302}\u{0301}.sqlite-wal",
-        ));
-        assert!(crate::artifact_fs::unicode_filenames_case_equivalent(
-            "café.sqlite-wal",
-            "CAFE\u{0301}.sqlite-wal",
-        ));
-        assert!(crate::artifact_fs::unicode_filenames_case_equivalent(
-            "한글.sqlite-wal",
-            "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}.sqlite-wal",
-        ));
-        assert!(!crate::artifact_fs::unicode_filenames_case_equivalent(
-            "a.sqlite-journal",
-            "ä.sqlite-journal",
-        ));
-        assert!(crate::artifact_fs::unicode_filenames_case_equivalent(
-            "GUILD.SQLITE-WAL",
-            "guild.sqlite-wal",
-        ));
         #[cfg(windows)]
         {
             assert!(crate::artifact_fs::os_filenames_equivalent(
@@ -241,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn write_layout_export_atomic_safe_blocks_clobber_after_db_dir_rename_and_handles_long_names() {
+    fn write_layout_export_atomic_blocks_db_and_sidecars_and_replaces_atomically() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
         let uniq = format!(
@@ -249,105 +214,49 @@ mod tests {
             std::process::id(),
             TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let base = std::env::temp_dir().join(format!("acr-r4-export-{uniq}"));
-        let dir_a = base.join("dir_a");
-        let dir_b = base.join("dir_b");
-        std::fs::create_dir_all(&dir_a).unwrap();
+        let dir = std::env::temp_dir().join(format!("acr-export-atomic-{uniq}"));
+        std::fs::create_dir_all(&dir).unwrap();
 
-        let db_a = dir_a.join("guild.sqlite");
+        let db = dir.join("guild.sqlite");
         let db_bytes = b"SQLite format 3\0protected-sentinel";
-        std::fs::write(&db_a, db_bytes).unwrap();
-        let protected_paths = vec![
-            db_a.clone(),
-            dir_a.join("guild.sqlite-wal"),
-            dir_a.join("guild.sqlite-shm"),
-            dir_a.join("guild.sqlite-journal"),
-            dir_a.join("guild.lock"),
-        ];
-        // P0-1: Capture DB & parent identities upfront, then rename dir_a -> dir_b!
-        let protected =
-            crate::artifact_fs::capture_protected_export_targets(&protected_paths).unwrap();
-        std::fs::rename(&dir_a, &dir_b).unwrap();
+        std::fs::write(&db, db_bytes).unwrap();
 
-        // Exporting to the relocated DB or its absent sidecar MUST still be blocked by pre-captured identity!
         for target in [
-            dir_b.join("guild.sqlite"),
-            dir_b.join("guild.sqlite-wal"),
-            dir_b.join("guild.sqlite-journal"),
+            dir.join("guild.sqlite"),
+            dir.join("guild.sqlite-wal"),
+            dir.join("guild.sqlite-shm"),
+            dir.join("guild.sqlite-journal"),
+            dir.join("guild.lock"),
         ] {
-            let err = crate::artifact_fs::write_layout_export_atomic_safe(
+            let err = crate::artifact_fs::write_layout_export_atomic(
                 &target,
-                &protected,
+                &db,
                 b"{\"overwrite\":true}",
             )
             .unwrap_err();
             assert_eq!(
                 err.to_wire_rejection().code,
                 crate::error::RejectionCode::InvalidInput,
-                "export to relocated protected path `{}` must be blocked",
+                "export to protected path `{}` must be blocked",
                 target.display()
             );
         }
         assert_eq!(
-            std::fs::read(dir_b.join("guild.sqlite")).unwrap(),
+            std::fs::read(&db).unwrap(),
             db_bytes,
-            "relocated DB bytes must remain untouched"
+            "DB bytes must remain untouched"
         );
 
-        // P0-2 & P2-2: Absent long basename publishes via no-replace, and overwriting that
-        // existing verified non-protected regular file writes directly into the verified handle.
-        let long_name = format!("{}.json", "a".repeat(165));
-        let long_dest = dir_b.join(long_name);
-        crate::artifact_fs::write_layout_export_atomic_safe(&long_dest, &protected, b"{\"v\":1}\n")
+        let dest = dir.join("layout-export.json");
+        crate::artifact_fs::write_layout_export_atomic(&dest, &db, b"{\"v\":1}\n").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"{\"v\":1}\n");
+        crate::artifact_fs::write_layout_export_atomic(&dest, &db, b"{\"v\":2,\"ok\":true}\n")
             .unwrap();
-        assert_eq!(std::fs::read(&long_dest).unwrap(), b"{\"v\":1}\n");
-        crate::artifact_fs::write_layout_export_atomic_safe(
-            &long_dest,
-            &protected,
-            b"{\"v\":2,\"ok\":true}\n",
-        )
-        .unwrap();
-        assert_eq!(
-            std::fs::read(&long_dest).unwrap(),
-            b"{\"v\":2,\"ok\":true}\n"
-        );
-        // Shorter overwrite truncates old trailing bytes cleanly via set_len(0).
-        crate::artifact_fs::write_layout_export_atomic_safe(&long_dest, &protected, b"{}\n")
-            .unwrap();
-        assert_eq!(std::fs::read(&long_dest).unwrap(), b"{}\n");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"{\"v\":2,\"ok\":true}\n");
+        // Shorter overwrite replaces atomically with no trailing bytes.
+        crate::artifact_fs::write_layout_export_atomic(&dest, &db, b"{}\n").unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"{}\n");
 
-        // P2-2: PinnedDbSource::child_file_identity_no_follow rejects non-single-component paths
-        // (absolute paths, traversal segments, nested paths, empty, `.`, `..`) before OS dispatch.
-        let pinned = crate::artifact_fs::PinnedDbSource::pin(&dir_b.join("guild.sqlite")).unwrap();
-        for bad_child in [
-            "/etc/passwd",
-            "../evil",
-            "sub/file.sqlite-wal",
-            "sub\\file.sqlite-wal",
-            "C:foo",
-            "c:bar",
-            "bad\0name",
-            ".",
-            "..",
-            "",
-        ] {
-            let err = pinned
-                .child_file_identity_no_follow(std::ffi::OsStr::new(bad_child))
-                .unwrap_err();
-            assert_eq!(
-                err.to_wire_rejection().code,
-                crate::error::RejectionCode::InvalidInput,
-                "child_file_identity_no_follow must reject non-single-component `{bad_child}`"
-            );
-        }
-        assert_eq!(
-            pinned
-                .child_file_identity_no_follow(std::ffi::OsStr::new("guild.sqlite"))
-                .unwrap(),
-            Some(pinned.file_id)
-        );
-        drop(pinned);
-
-        std::fs::remove_dir_all(&base).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

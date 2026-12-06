@@ -1809,13 +1809,8 @@ impl SqliteStore {
         Ok(layout)
     }
 
-    pub async fn export_campus_layout_read_only_with_protected(
-        path: &Path,
-    ) -> CoreResult<(
-        CampusLayoutExport,
-        Vec<crate::artifact_fs::ProtectedExportTarget>,
-    )> {
-        // Layout export accepts directory aliases. The DB leaf is still pinned no-follow.
+    pub async fn export_campus_layout_read_only(path: &Path) -> CoreResult<CampusLayoutExport> {
+        // Layout export accepts directory aliases, while rejecting symlinked DB leaves.
         let file_name = path.file_name().ok_or_else(|| {
             CoreError::rejected(
                 RejectionCode::InvalidInput,
@@ -1829,8 +1824,24 @@ impl SqliteStore {
         let parent = parent.canonicalize().map_err(|err| {
             CoreError::Storage(format!("resolving layout export database directory: {err}"))
         })?;
-        let (mut conn, pinned, mut protected) =
-            super::connect_read_only_pinned(path, &parent.join(file_name)).await?;
+        let resolved = parent.join(file_name);
+        let meta = std::fs::symlink_metadata(&resolved).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CoreError::NotFound(format!("database `{}`", path.display()))
+            } else {
+                CoreError::Storage(format!("inspecting database `{}`: {err}", path.display()))
+            }
+        })?;
+        if crate::artifact_fs::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!(
+                    "database `{}` must be a regular non-symlink file",
+                    path.display()
+                ),
+            ));
+        }
+        let mut conn = super::open_sqlite_connection(&resolved, true, false).await?;
         let mut tx = conn
             .begin()
             .await
@@ -1839,15 +1850,7 @@ impl SqliteStore {
         tx.commit()
             .await
             .map_err(|err| CoreError::Storage(err.to_string()))?;
-        pinned.verify_path()?;
-        super::refresh_protected_sidecar_identities(&pinned, &mut protected)?;
-        drop(conn);
-        drop(pinned);
-        Ok((layout, protected))
-    }
-
-    pub async fn export_campus_layout_read_only(path: &Path) -> CoreResult<CampusLayoutExport> {
-        let (layout, _) = Self::export_campus_layout_read_only_with_protected(path).await?;
+        let _ = conn.close().await;
         Ok(layout)
     }
 

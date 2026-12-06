@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 
-use acr_core::artifact_fs::PinnedDbSource;
+use acr_core::artifact_fs::{
+    is_symlink_or_reparse, reject_symlink_or_reparse_ancestors_existing,
+};
 use acr_core::error::{CoreError, RejectionCode};
 use acr_core::harness_health::{HarnessAuth, HarnessHealth, HarnessInstallState};
 use acr_core::sqlite::{
@@ -153,59 +155,91 @@ async fn inspect_local(
     let mut checkpoint_report = None;
     let mut checkpoint_error = None;
     let (database_exists, database_readable, database, database_error) =
-        match PinnedDbSource::pin(&database_path) {
-            Ok(pinned) => {
-                if checkpoint {
-                    match SqliteStore::checkpoint_pinned_database(&pinned).await {
-                        Ok(result) => {
-                            let busy = (result.report.busy != 0)
-                                .then_some("WAL checkpoint incomplete because SQLite is busy");
-                            checkpoint_error = match (busy, result.post_error) {
-                                (Some(busy), Some(err)) => Some(format!("{busy}. {err}")),
-                                (None, Some(err)) => Some(err.to_string()),
-                                (Some(busy), None) => Some(busy.to_owned()),
-                                (None, None) => None,
-                            };
-                            checkpoint_report = Some(result.report);
-                        }
-                        Err(err) => checkpoint_error = Some(err.to_string()),
-                    }
-                }
-                match pinned.check_database_readable() {
-                    Ok(()) => match SqliteStore::inspect_pinned_database(&pinned).await {
-                        Ok(diagnostics) => {
-                            let error = (diagnostics.quick_check.as_slice() != ["ok"]).then(|| {
-                                format!(
-                                    "SQLite quick_check failed: {}",
-                                    diagnostics.quick_check.join(", ")
-                                )
-                            });
-                            (true, true, Some(diagnostics), error)
-                        }
-                        Err(err) => (true, true, None, Some(err.to_string())),
-                    },
-                    Err(err) => (true, false, None, Some(err.to_string())),
-                }
-            }
-            Err(
-                CoreError::NotFound(_)
-                | CoreError::Rejected {
-                    code: RejectionCode::NotFound,
-                    ..
-                },
-            ) => {
+        match std::fs::symlink_metadata(&database_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 checkpoint_error = checkpoint.then(|| {
                     format!(
-                "--checkpoint requires an existing SQLite database. Database `{}` does not exist",
-                database_path.display()
-            )
+                        "--checkpoint requires an existing SQLite database. Database `{}` does not exist",
+                        database_path.display()
+                    )
                 });
                 (false, false, None, None)
             }
             Err(err) => {
-                let error = err.to_string();
+                let error = format!(
+                    "failed inspecting database `{}`: {err}",
+                    database_path.display()
+                );
                 checkpoint_error = checkpoint.then(|| error.clone());
                 (true, false, None, Some(error))
+            }
+            Ok(meta) => {
+                let path_check = if is_symlink_or_reparse(&meta) {
+                    Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!(
+                            "blocked symlink/reparse point at `{}`",
+                            database_path.display()
+                        ),
+                    ))
+                } else if !meta.is_file() {
+                    Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        format!("database `{}` is not a regular file", database_path.display()),
+                    ))
+                } else {
+                    reject_symlink_or_reparse_ancestors_existing(&database_path)
+                };
+                match path_check {
+                    Err(err) => {
+                        let error = err.to_string();
+                        checkpoint_error = checkpoint.then(|| error.clone());
+                        (true, false, None, Some(error))
+                    }
+                    Ok(()) => {
+                        if checkpoint {
+                            match SqliteStore::checkpoint_wal_truncate(&database_path).await {
+                                Ok(result) => {
+                                    let busy = (result.report.busy != 0).then_some(
+                                        "WAL checkpoint incomplete because SQLite is busy",
+                                    );
+                                    checkpoint_error = match (busy, result.post_error) {
+                                        (Some(busy), Some(err)) => Some(format!("{busy}. {err}")),
+                                        (None, Some(err)) => Some(err.to_string()),
+                                        (Some(busy), None) => Some(busy.to_owned()),
+                                        (None, None) => None,
+                                    };
+                                    checkpoint_report = Some(result.report);
+                                }
+                                Err(err) => checkpoint_error = Some(err.to_string()),
+                            }
+                        }
+                        match std::fs::File::open(&database_path) {
+                            Ok(_) => match SqliteStore::inspect_database(&database_path).await {
+                                Ok(diagnostics) => {
+                                    let error =
+                                        (diagnostics.quick_check.as_slice() != ["ok"]).then(|| {
+                                            format!(
+                                                "SQLite quick_check failed: {}",
+                                                diagnostics.quick_check.join(", ")
+                                            )
+                                        });
+                                    (true, true, Some(diagnostics), error)
+                                }
+                                Err(err) => (true, true, None, Some(err.to_string())),
+                            },
+                            Err(err) => (
+                                true,
+                                false,
+                                None,
+                                Some(format!(
+                                    "failed opening database `{}`: {err}",
+                                    database_path.display()
+                                )),
+                            ),
+                        }
+                    }
+                }
             }
         };
     DoctorReport {

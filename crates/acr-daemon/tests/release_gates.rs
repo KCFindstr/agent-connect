@@ -16937,9 +16937,8 @@ async fn round6_p0_p1_p2_vfs_identity_head_range_weak_if_range_and_activity_rowi
     use axum::http::{header, Method, Request, StatusCode};
     use tower::ServiceExt;
 
-    // 1. P0-1 & P1-1: On-disk SqliteStore binds VFS handle identity upfront, read-only export
-    //    verifies SQLite's main VFS handle identity directly, and existing-handle overwrite
-    //    rejects a freshly hard-linked live `-wal` file (link_count > 1) without truncating it!
+    // 1. P0-1 & P1-1: On-disk SqliteStore binds file identity upfront, read-only export reads the
+    //    seeded campus, and atomic layout export refuses DB / sidecar targets without modifying them.
     let dir = std::env::temp_dir().join(format!("acr-r6-gate-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("r6-vfs.sqlite");
@@ -16949,124 +16948,39 @@ async fn round6_p0_p1_p2_vfs_identity_head_range_weak_if_range_and_activity_rowi
     assert_eq!(
         store.database_file_identity(),
         Some(expected_id),
-        "SqliteStore::open must bind main VFS handle identity matching on-disk file"
+        "SqliteStore::open must bind file identity matching on-disk file"
     );
 
-    let (exported, protected) =
-        SqliteStore::export_campus_layout_read_only_with_protected(&db_path)
-            .await
-            .unwrap();
+    let exported = SqliteStore::export_campus_layout_read_only(&db_path)
+        .await
+        .unwrap();
     assert!(!exported.tiles.is_empty());
-    assert!(
-        protected.iter().any(|t| t.file_id == Some(expected_id)),
-        "read-only export must protect exact SQLite main VFS file identity"
-    );
 
-    // P0-1 regression: hard-link a live `-wal` file to an export destination AFTER protected
-    // targets were captured (simulate stale targets without that WAL file_id) -> must fail closed
-    // with Conflict due to `link_count > 1` AND preserve every byte of the live `-wal` file!
     let mut wal_path_raw = std::ffi::OsString::from(db_path.as_os_str());
     wal_path_raw.push("-wal");
     let wal_path = std::path::PathBuf::from(wal_path_raw);
     assert!(wal_path.exists(), "WAL file must exist after seeding");
     let wal_before = std::fs::read(&wal_path).unwrap();
     assert!(!wal_before.is_empty());
-    let hardlinked_wal_dest = dir.join("stale-wal-hardlink-export.json");
-    std::fs::hard_link(&wal_path, &hardlinked_wal_dest).unwrap();
-    let stale_protected: Vec<_> = protected
-        .iter()
-        .filter(|t| t.file_id == Some(expected_id))
-        .cloned()
-        .collect();
-    let hl_err = acr_core::artifact_fs::write_layout_export_atomic_safe(
-        &hardlinked_wal_dest,
-        &stale_protected,
+    let wal_err = acr_core::artifact_fs::write_layout_export_atomic(
+        &wal_path,
+        &db_path,
         b"{\"clobber\":true}",
     )
     .unwrap_err();
     assert_eq!(
-        hl_err.to_wire_rejection().code,
-        RejectionCode::Conflict,
-        "multiply hard-linked destination (e.g. live -wal) must fail closed with Conflict"
+        wal_err.to_wire_rejection().code,
+        RejectionCode::InvalidInput,
+        "layout export must refuse overwriting live -wal sidecar"
     );
     assert_eq!(
         std::fs::read(&wal_path).unwrap(),
         wal_before,
-        "live -wal bytes must remain 100% untouched after rejecting hard-linked export destination"
+        "live -wal bytes must remain 100% untouched after rejecting sidecar destination"
     );
-    std::fs::remove_file(&hardlinked_wal_dest).unwrap();
 
-    // P2-2 synchronized post-lock hardlink regression: test thread holds the exclusive OS lock on
-    // `post_lock_dest`, spawns the exporter thread (which passes pre-lock `link_count == 1` and
-    // blocks waiting on the lock), creates a hard link WHILE holding the lock, then releases the
-    // lock -> exporter MUST hit the post-lock `link_count != 1` guard, return `Conflict`, and
-    // leave `post_lock_dest` bytes 100% unmodified!
-    let post_lock_dest = dir.join("post-lock-hardlink-export.json");
-    let post_lock_peer = dir.join("post-lock-hardlink-peer.json");
-    let untouched_bytes = b"{\"postLockUntouched\":true}";
-    std::fs::write(&post_lock_dest, untouched_bytes).unwrap();
-    let lock_holder = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&post_lock_dest)
-        .unwrap();
-    lock_holder.lock().unwrap();
-    let (at_lock_tx, at_lock_rx) = std::sync::mpsc::channel();
-    let dest_for_thread = post_lock_dest.clone();
-    let exporter_thread = std::thread::spawn(move || {
-        // Synchronize strictly AFTER the exporter's pre-lock `link_count == 1` check passes and
-        // immediately BEFORE it enters `verified_file.lock()`, mathematically proving the hard
-        // link is created while the exporter is contending on the exclusive lock.
-        acr_core::artifact_fs::set_before_existing_export_lock_hook_for_test(move || {
-            at_lock_tx.send(()).unwrap();
-        });
-        acr_core::artifact_fs::write_layout_export_atomic_safe(
-            &dest_for_thread,
-            &[],
-            b"{\"clobberAfterLock\":true}",
-        )
-    });
-    at_lock_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("exporter thread must observe exclusive lock contention after pre-lock checks");
-    assert!(
-        !exporter_thread.is_finished(),
-        "exporter thread must be blocked waiting on the exclusive lock after pre-lock checks"
-    );
-    // Create the hard link WHILE the exporter is blocked on the exclusive lock!
-    std::fs::hard_link(&post_lock_dest, &post_lock_peer).unwrap();
-    assert!(
-        !exporter_thread.is_finished(),
-        "exporter thread must remain blocked until exclusive lock is released"
-    );
-    lock_holder.unlock().unwrap();
-    drop(lock_holder);
-    let post_lock_err = exporter_thread.join().unwrap().unwrap_err();
-    let post_lock_wire = post_lock_err.to_wire_rejection();
-    assert_eq!(
-        post_lock_wire.code,
-        RejectionCode::Conflict,
-        "post-lock link_count != 1 check must reject hard link created while waiting for lock"
-    );
-    assert!(
-        post_lock_wire
-            .message
-            .contains("after acquiring exclusive lock (link count 2)"),
-        "expected post-lock link-count rejection detail, got: {}",
-        post_lock_wire.message
-    );
-    assert_eq!(
-        std::fs::read(&post_lock_dest).unwrap(),
-        untouched_bytes,
-        "destination bytes must remain 100% unmodified when rejected by post-lock check"
-    );
-    std::fs::remove_file(&post_lock_peer).unwrap();
-    std::fs::remove_file(&post_lock_dest).unwrap();
-
-    // P2-2 regression: concurrent overwrites to an existing regular destination serialize cleanly
-    // under exclusive file lock with zero interleaved trailing bytes.
-    let race_dest = dir.join("concurrent-export.json");
-    std::fs::write(&race_dest, b"{}").unwrap();
+    // Atomic temp+rename overwrite replaces existing destination cleanly with no trailing bytes.
+    let export_dest = dir.join("atomic-export.json");
     let payload_a = serde_json::to_vec(&serde_json::json!({
         "kind": "payload_a",
         "pad": "A".repeat(4096),
@@ -17077,29 +16991,10 @@ async fn round6_p0_p1_p2_vfs_identity_head_range_weak_if_range_and_activity_rowi
         "pad": "B".repeat(512),
     }))
     .unwrap();
-    let d1 = race_dest.clone();
-    let d2 = race_dest.clone();
-    let pa = payload_a.clone();
-    let pb = payload_b.clone();
-    let p1 = protected.clone();
-    let p2 = protected.clone();
-    let t1 = std::thread::spawn(move || {
-        for _ in 0..16 {
-            acr_core::artifact_fs::write_layout_export_atomic_safe(&d1, &p1, &pa).unwrap();
-        }
-    });
-    let t2 = std::thread::spawn(move || {
-        for _ in 0..16 {
-            acr_core::artifact_fs::write_layout_export_atomic_safe(&d2, &p2, &pb).unwrap();
-        }
-    });
-    t1.join().unwrap();
-    t2.join().unwrap();
-    let final_race_bytes = std::fs::read(&race_dest).unwrap();
-    assert!(
-        final_race_bytes == payload_a || final_race_bytes == payload_b,
-        "exclusive lock must prevent interleaved trailing bytes across concurrent exports"
-    );
+    acr_core::artifact_fs::write_layout_export_atomic(&export_dest, &db_path, &payload_a).unwrap();
+    assert_eq!(std::fs::read(&export_dest).unwrap(), payload_a);
+    acr_core::artifact_fs::write_layout_export_atomic(&export_dest, &db_path, &payload_b).unwrap();
+    assert_eq!(std::fs::read(&export_dest).unwrap(), payload_b);
 
     // 2. P2-2: Monotonic rowid retention survives clock rollback / future-skewed rows!
     let future_dt = Utc::now() + chrono::Duration::days(10);
