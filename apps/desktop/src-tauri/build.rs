@@ -9,7 +9,6 @@ fn main() {
             "complete_command",
             "invoke_command",
             "admit_operation",
-            "submit_prompt",
             "decide_approval",
             "set_seat_approval_mode",
             "set_project_approval_mode",

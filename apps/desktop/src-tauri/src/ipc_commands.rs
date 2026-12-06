@@ -2,11 +2,9 @@ use acr_core::activity::ActivityEntry;
 use acr_core::attachments::{PickedPromptFiles, PromptFilesTarget};
 use acr_core::commands::{
     CommandCatalog, CommandInvokeRequest, CommandInvokeResponse, CompletionCandidate,
-    PromptInputEnvelope,
 };
 use acr_core::domain::{
-    ApprovalMode, ChildAddressHandle, CollaborationMode, CreateProjectPodRequest, DispatchTarget,
-    ProjectPod, UpdateProjectRequest,
+    ApprovalMode, CollaborationMode, CreateProjectPodRequest, ProjectPod, UpdateProjectRequest,
 };
 use acr_core::error::CoreRejection;
 use acr_core::history::*;
@@ -26,7 +24,7 @@ use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
 use acr_core::store::CampusSnapshot;
 use acr_core::whiteboard::{WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus};
 use acr_daemon::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::State;
 
 use acr_core::domain::{AutonomyMode, SeatInstance};
@@ -58,15 +56,6 @@ pub struct CreatePairingChallengeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct InterruptTurnResponse {
     pub interrupted: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SubmitPromptPayload {
-    pub seat_id: SeatId,
-    pub client_request_id: String,
-    pub prompt_text: String,
-    pub target_child_thread_id: Option<String>,
 }
 
 #[tauri::command]
@@ -143,38 +132,6 @@ pub async fn admit_operation(
     daemon: State<'_, DaemonHandle>,
     request: OperationAdmissionRequest,
 ) -> Result<OperationAdmissionAck, CoreRejection> {
-    daemon
-        .admit_operation(&Principal::Desktop, request)
-        .await
-        .map_err(|e| e.to_wire_rejection())
-}
-
-#[tauri::command]
-pub async fn submit_prompt(
-    daemon: State<'_, DaemonHandle>,
-    payload: SubmitPromptPayload,
-) -> Result<OperationAdmissionAck, CoreRejection> {
-    let target = match payload.target_child_thread_id {
-        Some(thread_id) => DispatchTarget::SubagentDirect {
-            parent_seat_id: payload.seat_id,
-            child_id: thread_id.clone(),
-            handle: ChildAddressHandle::CodexThread { thread_id },
-        },
-        None => DispatchTarget::Seat {
-            seat_id: payload.seat_id,
-        },
-    };
-    let request = OperationAdmissionRequest {
-        attachment_ids: Vec::new(),
-        client_request_id: payload.client_request_id,
-        target,
-        input: PromptInputEnvelope::LiteralPrompt {
-            text: payload.prompt_text,
-            attributed_context: Vec::new(),
-        },
-        expected_turn_id: None,
-        mentions: Vec::new(),
-    };
     daemon
         .admit_operation(&Principal::Desktop, request)
         .await

@@ -312,13 +312,9 @@ export function createTauriClient(): DaemonClient {
     }).catch(() => undefined);
   });
 
-  const setProjectTrust: DaemonClient["setProjectTrust"] = async (projectId, hashOrTrusted: string | boolean | null, trusted?: boolean) => {
-    if (hashOrTrusted === true) {
-      throw new DaemonClientError("STALE_TRUST_HASH", "Review workspace settings before granting trust");
-    }
+  const setProjectTrust: DaemonClient["setProjectTrust"] = async (projectId, expectedHash, trusted) => {
     const expectedDaemonEpoch = await epoch();
-    const expectedHash = typeof hashOrTrusted === "string" ? hashOrTrusted : null;
-    return invokeFenced("set_project_trust", { projectId, expectedHash, trusted: trusted ?? false, expectedDaemonEpoch }, expectedDaemonEpoch);
+    return invokeFenced("set_project_trust", { projectId, expectedHash, trusted, expectedDaemonEpoch }, expectedDaemonEpoch);
   };
 
   return {

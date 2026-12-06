@@ -85,7 +85,7 @@ impl Config {
             json!({ "acr_world": {
                 "command": command,
                 "args": ["mcp-shim"],
-                "env": { "ACR_BOOTSTRAP_NONCE": "nonce" },
+                "env": { "ACR_MCP_BOOTSTRAP_NONCE": "nonce" },
                 "tools": { "board_post": { "approval_mode": "approve" } },
                 "default_tools_approval_mode": "approve"
             } })
@@ -482,7 +482,7 @@ async fn an_untrusted_claude_seat_gets_the_server_by_request_and_then_may_speak(
                 "type": "stdio",
                 "command": command,
                 "args": ["mcp-shim"],
-                "env": { "ACR_BOOTSTRAP_NONCE": "nonce" }
+                "env": { "ACR_MCP_BOOTSTRAP_NONCE": "nonce" }
             } })
         );
         peer.control(

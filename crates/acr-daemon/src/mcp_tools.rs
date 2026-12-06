@@ -3,7 +3,6 @@
 //! Guarantees:
 //! - Lowest-common-denominator flat JSON Schemas (primitives, string enums, zero `$ref`/`anyOf`/`oneOf`)
 //! - Tool names (`mcp__acr_world__<name>`) strictly < 64 chars
-//! - Deterministic `frozen_tool_schema_hash()` verified in tests so accidental edits never bust prompt caches
 //! - Call-time policy enforcement returning structured model-readable JSON denials (never transport errors)
 
 use std::collections::HashMap;
@@ -27,7 +26,6 @@ use acr_core::sqlite::SqliteStore;
 use acr_core::whiteboard::{ArtifactProvenance, WhiteboardTaskStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::activity::record_and_broadcast_activity;
@@ -270,15 +268,6 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             }),
         ),
     ]
-}
-
-/// Deterministic SHA-256 hash of the frozen `acr_world` tool manifest (CI prompt-cache guard, §6.2).
-pub fn frozen_tool_schema_hash() -> String {
-    let manifest = frozen_world_tool_manifest();
-    let bytes = serde_json::to_vec(&manifest).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
 }
 
 fn parse_world_question(

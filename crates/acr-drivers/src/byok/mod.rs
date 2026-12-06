@@ -27,7 +27,6 @@ use acr_core::runtime::{SessionFence, ThreadScope};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
@@ -141,24 +140,6 @@ impl ByokSecretProvider for StaticByokSecretProvider {
         }
         None
     }
-}
-
-/// Request & response contracts for Drawing Corner image generation stub.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageGenerationRequest {
-    pub prompt: String,
-    pub model_slug: String,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImageGenerationArtifact {
-    pub mime_type: String,
-    pub bytes: Vec<u8>,
-    pub model_slug: String,
 }
 
 /// Infers `ByokVendor` cleanly from a `model_slug`.
@@ -321,23 +302,6 @@ impl ByokApiDriver {
         self.base_url_overrides
             .insert(vendor, parsed.as_str().trim_end_matches('/').to_string());
         Ok(self)
-    }
-
-    /// Scoped image-generation entry point for Drawing Corner (stub until endpoint key enabled).
-    pub async fn generate_image_artifact(
-        &self,
-        req: ImageGenerationRequest,
-    ) -> DriverResult<ImageGenerationArtifact> {
-        let vendor = infer_byok_vendor(&req.model_slug);
-        if self.secrets.get_api_key(vendor).is_none() {
-            return Err(DriverError::MissingApiKey {
-                vendor: vendor.as_str().to_string(),
-            });
-        }
-        Err(DriverError::Unsupported(format!(
-            "BYOK image generation transport not yet enabled for model `{}`",
-            req.model_slug
-        )))
     }
 }
 

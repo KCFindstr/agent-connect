@@ -36,7 +36,6 @@ import type {
 import type {
   ApprovalId,
   CatalogRevision,
-  ClientRequestId,
   ConnGen,
   CoreRejection,
   ConnectionId,
@@ -179,17 +178,6 @@ export interface DaemonConfigSummary {
   debounce: DebouncePolicy;
   companion: CompanionAuthConfig;
 }
-
-/** Desktop convenience prompt payload forwarded to `DaemonHandle::admit_operation`. */
-export interface SubmitPromptPayload {
-  seatId: SeatId;
-  clientRequestId: ClientRequestId;
-  promptText: string;
-  targetChildThreadId: string | null;
-}
-
-/** Alias preserving existing frontend imports while exposing durable `operationId` & `deduplicated`. */
-export type SubmitPromptAck = OperationAdmissionAck;
 
 export interface OpenPreviewWebviewPayload {
   previewId: string;
@@ -513,10 +501,6 @@ export interface TauriIpcContract {
   admit_operation: {
     args: { request: OperationAdmissionRequest };
     result: OperationAdmissionAck;
-  };
-  submit_prompt: {
-    args: { payload: SubmitPromptPayload };
-    result: SubmitPromptAck;
   };
   decide_approval: {
     args: { request: ApprovalDecisionRequest };

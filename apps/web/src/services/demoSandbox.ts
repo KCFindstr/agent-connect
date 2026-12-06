@@ -925,13 +925,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       return updated;
     }),
     inspectProjectTrust: (projectId) => respond(() => inspectDemoProjectTrust(world, projectId)),
-    setProjectTrust: (projectId, hashOrTrusted: string | boolean | null, trusted?: boolean) =>
+    setProjectTrust: (projectId, expectedHash, trusted) =>
       respond(() => {
-        const grant = typeof hashOrTrusted === "boolean" ? hashOrTrusted : trusted ?? false;
-        if (grant && inspectDemoProjectTrust(world, projectId).settingsHash !== hashOrTrusted) {
+        if (trusted && inspectDemoProjectTrust(world, projectId).settingsHash !== expectedHash) {
           throw new DaemonClientError("STALE_TRUST_HASH", "Review workspace settings before granting trust");
         }
-        const updated = setDemoProjectTrust(world, projectId, grant);
+        const updated = setDemoProjectTrust(world, projectId, trusted);
         scheduler.emitSnapshot();
         return updated;
       }),

@@ -16,9 +16,6 @@ use serde_json::{Map, Value};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-use crate::config::IpcEndpoint;
-use crate::mcp_tools::frozen_tool_schema_hash;
-
 /// Current framed Local IPC wire version.
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
 
@@ -92,7 +89,6 @@ pub struct SeatMcpSession {
     pub policy_revision: PolicyRevision,
     /// Verified by OS kernel (`GetNamedPipeClientProcessId` / `SO_PEERCRED`), never client-supplied.
     pub verified_peer_pid: u32,
-    pub tool_manifest_schema_hash: String,
 }
 
 /// Authenticated Local OS User CLI session (`acr world|board|stats`).
@@ -293,7 +289,6 @@ impl LocalIpcAuthStore {
                         conn_gen: pending.conn_gen,
                         policy_revision: pending.policy_revision,
                         verified_peer_pid,
-                        tool_manifest_schema_hash: frozen_tool_schema_hash(),
                     },
                 })
             }
@@ -323,21 +318,6 @@ impl LocalIpcAuthStore {
                 })
             }
         }
-    }
-}
-
-/// Local IPC listener handle owning the private Named Pipe or UDS endpoint.
-pub struct LocalIpcServer {
-    endpoint: IpcEndpoint,
-}
-
-impl LocalIpcServer {
-    pub fn new(endpoint: IpcEndpoint) -> Self {
-        Self { endpoint }
-    }
-
-    pub fn endpoint(&self) -> &IpcEndpoint {
-        &self.endpoint
     }
 }
 

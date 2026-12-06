@@ -187,7 +187,6 @@ mod tests {
 #[serde(rename_all = "snake_case")]
 pub enum SeatNoticeCode {
     SmartUnavailable,
-    #[serde(alias = "codex_project_settings_changed")]
     ProjectSettingsChanged,
     CodexReadOnlySandbox,
 }

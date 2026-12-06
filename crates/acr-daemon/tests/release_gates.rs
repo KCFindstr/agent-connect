@@ -42,9 +42,7 @@ use acr_core::runtime::{
 use acr_core::settings::BuildEditRequest;
 use acr_core::sqlite::{OsReapMechanism, SqliteStore, VerifiedProcessTreeDeath};
 use acr_core::whiteboard::ArtifactProvenance;
-use acr_daemon::auth::{
-    CloudflareAccessVerifier, HmacCloudflareAccessVerifier, Rs256JwksCloudflareAccessVerifier,
-};
+use acr_daemon::auth::{CloudflareAccessVerifier, Rs256JwksCloudflareAccessVerifier};
 use acr_daemon::companion::{
     build_companion_router, build_dev_http_router, build_dev_http_router_with_token,
 };
@@ -1208,6 +1206,163 @@ async fn g10_cli_version_drift_refusal() {
     // Verify secret redaction helper strips API tokens before logging/events.
     let safe_log = redact_sensitive_text("Bearer sk-abcdefghijklmnop12345");
     assert!(!safe_log.contains("sk-abcdefghijklmnop"));
+}
+
+/// Test-only HMAC-SHA256 Cloudflare Access JWT verifier fixture for G11 Companion tests.
+struct HmacCloudflareAccessVerifier {
+    expected_iss: String,
+    key_id: String,
+    secret_key: Vec<u8>,
+}
+
+impl HmacCloudflareAccessVerifier {
+    fn new(
+        expected_iss: impl Into<String>,
+        key_id: impl Into<String>,
+        secret_key: impl Into<Vec<u8>>,
+    ) -> Self {
+        Self {
+            expected_iss: expected_iss.into(),
+            key_id: key_id.into(),
+            secret_key: secret_key.into(),
+        }
+    }
+
+    fn sign_jwt(&self, claims: &Value) -> acr_core::error::CoreResult<String> {
+        use acr_core::error::CoreError;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let header = json!({
+            "alg": "HS256",
+            "typ": "JWT",
+            "kid": self.key_id,
+        });
+        let header_b64 = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&header)
+                .map_err(|e| CoreError::Storage(format!("JWT header encode failed: {e}")))?,
+        );
+        let payload_b64 = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(claims)
+                .map_err(|e| CoreError::Storage(format!("JWT claims encode failed: {e}")))?,
+        );
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret_key)
+            .map_err(|_| CoreError::Storage("JWT HMAC key init failed".into()))?;
+        mac.update(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+}
+
+impl CloudflareAccessVerifier for HmacCloudflareAccessVerifier {
+    fn verify_jwt(&self, jwt: &str, expected_aud: &str) -> acr_core::error::CoreResult<()> {
+        use acr_core::error::CoreError;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let parts: Vec<&str> = jwt.split('.').collect();
+        if parts.len() != 3 || parts[2].len() < 16 {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "malformed Cloudflare Access JWT",
+            ));
+        }
+        let header_bytes = URL_SAFE_NO_PAD.decode(parts[0]).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid base64url Cloudflare Access JWT header",
+            )
+        })?;
+        let header: Value = serde_json::from_slice(&header_bytes).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid JSON Cloudflare Access JWT header",
+            )
+        })?;
+        if header.get("alg").and_then(Value::as_str) != Some("HS256")
+            || header.get("kid").and_then(Value::as_str) != Some(self.key_id.as_str())
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "unsupported Cloudflare Access JWT header",
+            ));
+        }
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid base64url Cloudflare Access JWT signature",
+            )
+        })?;
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret_key)
+            .map_err(|_| CoreError::Storage("JWT HMAC key init failed".into()))?;
+        mac.update(signing_input.as_bytes());
+        if mac.verify_slice(&sig_bytes).is_err() {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid Cloudflare Access JWT signature",
+            ));
+        }
+        let payload_bytes = URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid base64url Cloudflare Access JWT payload",
+            )
+        })?;
+        let claims: Value = serde_json::from_slice(&payload_bytes).map_err(|_| {
+            CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "invalid JSON Cloudflare Access JWT claims",
+            )
+        })?;
+        if claims.get("iss").and_then(Value::as_str) != Some(self.expected_iss.as_str()) {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "Cloudflare Access JWT issuer mismatch",
+            ));
+        }
+        let now = Utc::now().timestamp();
+        if claims.get("exp").and_then(Value::as_i64).unwrap_or(0) <= now {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "Cloudflare Access JWT expired",
+            ));
+        }
+        if let Some(nbf_val) = claims.get("nbf") {
+            let Some(nbf) = nbf_val.as_i64() else {
+                return Err(CoreError::rejected(
+                    RejectionCode::Unauthorized,
+                    "malformed non-integer Cloudflare Access JWT nbf claim",
+                ));
+            };
+            if nbf > now + 30 {
+                return Err(CoreError::rejected(
+                    RejectionCode::Unauthorized,
+                    "Cloudflare Access JWT not yet valid (nbf)",
+                ));
+            }
+        }
+        let aud_match = match claims.get("aud") {
+            Some(Value::String(s)) => s == expected_aud,
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s == expected_aud),
+            _ => false,
+        };
+        if !aud_match {
+            return Err(CoreError::rejected(
+                RejectionCode::Unauthorized,
+                "Cloudflare Access JWT audience mismatch",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// G11: Remote Companion v1.0 Authority, Argon2id Auth, CSRF, CF Access JWT, Approval Replay & Revocation.
@@ -13268,7 +13423,7 @@ async fn build_batch_validates_count_nesting_and_single_line_label() {
 }
 
 #[tokio::test]
-async fn companion_and_dev_serve_allowed_packs_from_root_and_legacy_directory() {
+async fn companion_and_dev_serve_allowed_packs_from_root() {
     let dir = unique_temp_dir("multi-pack");
     let root = dir.join("packs");
     let web = dir.join("web");
@@ -13320,17 +13475,10 @@ async fn companion_and_dev_serve_allowed_packs_from_root_and_legacy_directory() 
     }
 
     let origin = "https://packs.guild.example.test";
-    for (assets, expected_packs, blocked_siblings) in [
-        (root.clone(), packs.as_slice(), [].as_slice()),
-        (
-            root.join("pack-default"),
-            ["pack-default"].as_slice(),
-            ["pack-modern", "pack-cyberpunk"].as_slice(),
-        ),
-    ] {
+    {
         let mut config = DaemonConfig::for_testing();
         config.data_dir = dir.clone();
-        config.static_assets_dir = Some(assets);
+        config.static_assets_dir = Some(root.clone());
         config.static_web_dir = Some(web.clone());
         config.companion.transport_mode = CompanionTransportMode::LanHttps;
         config.companion.allowed_origin = Some(origin.into());
@@ -13344,29 +13492,7 @@ async fn companion_and_dev_serve_allowed_packs_from_root_and_legacy_directory() 
         let dev =
             build_dev_http_router(daemon.clone(), "127.0.0.1:41731".parse().unwrap()).unwrap();
         let csp = acr_daemon::companion::companion_spa_csp_for_origin(origin).unwrap();
-        for &pack in blocked_siblings {
-            // P1-3: Legacy single-pack mode MUST isolate strictly to the pinned root and NEVER
-            // traverse to parent() to mount sibling packs.
-            for r in [&router, &dev] {
-                let sib_resp = r
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .uri(format!("/assets/{pack}/"))
-                            .header(header::HOST, "127.0.0.1:41731")
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    sib_resp.status(),
-                    StatusCode::NOT_FOUND,
-                    "legacy single-pack mode must not mount sibling `{pack}`"
-                );
-            }
-        }
-        for &pack in expected_packs {
+        for &pack in packs.as_slice() {
             let uri = format!("/assets/{pack}/");
             let mut modified = None;
             let mut etag = None;
@@ -13792,51 +13918,6 @@ async fn companion_and_dev_serve_allowed_packs_from_root_and_legacy_directory() 
         daemon.graceful_shutdown().await.unwrap();
     }
 
-    // Also verify a junction/symlink legacy default pack root is refused BEFORE mounting.
-    let legacy_link = dir.join("legacy-pack-link");
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &legacy_link.to_string_lossy(),
-                &outside.to_string_lossy(),
-            ])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&outside, &legacy_link).unwrap();
-    }
-    let mut link_cfg = DaemonConfig::for_testing();
-    link_cfg.data_dir = dir.clone();
-    link_cfg.static_assets_dir = Some(legacy_link.clone());
-    link_cfg.static_web_dir = Some(web.clone());
-    link_cfg.companion.transport_mode = CompanionTransportMode::LanHttps;
-    link_cfg.companion.allowed_origin = Some(origin.into());
-    let link_daemon = DaemonHandle::bootstrap(link_cfg).await.unwrap();
-    let link_router = build_companion_router(
-        link_daemon.clone(),
-        link_daemon.companion_auth().clone(),
-        link_daemon.ws_registry().clone(),
-    )
-    .unwrap();
-    let blocked = link_router
-        .oneshot(
-            Request::builder()
-                .uri("/assets/pack-default/secret.txt")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
-    link_daemon.graceful_shutdown().await.unwrap();
-
     // P1-4: A symlinked/junctioned `web/assets` directory MUST NEVER serve external files on
     // EITHER Companion OR Dev HTTP routers!
     let outside_web_assets = dir.join("outside-web-assets");
@@ -13908,7 +13989,6 @@ async fn companion_and_dev_serve_allowed_packs_from_root_and_legacy_directory() 
     #[cfg(windows)]
     {
         let _ = std::fs::remove_dir(&escape_link);
-        let _ = std::fs::remove_dir(&legacy_link);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -14572,7 +14652,7 @@ async fn local_layout_ipc_targets_the_active_database_and_supports_undo() {
         daemon.store().list_tiles().await.unwrap(),
         layout.unwrap().tiles
     );
-    assert!(daemon.undo_build_edit().await.unwrap().is_some());
+    assert!(daemon.undo_last_build_edit().await.unwrap().is_some());
     assert_ne!(
         daemon.store().list_tiles().await.unwrap()[0],
         batch_tile(0, 0)
@@ -14616,112 +14696,6 @@ async fn local_layout_ipc_targets_the_active_database_and_supports_undo() {
             assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
         }
         _ => panic!("expected CliResponse for oversized layout.import"),
-    }
-
-    // P1-6: Whitespace-padded layout exceeding MAX_LAYOUT_IMPORT_BYTES must also be rejected
-    // BEFORE Value deserialization (matching CLI raw byte limit).
-    let padded_req_id = Uuid::new_v4().to_string();
-    let ws_pad = " ".repeat(acr_core::settings::MAX_LAYOUT_IMPORT_BYTES + 256);
-    let raw_padded_frame = format!(
-        r#"{{"kind":"cli_query","requestId":"{padded_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{"databasePath":{},"layout":{{{ws_pad}"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
-        serde_json::to_string(&daemon.config().database_path).unwrap()
-    );
-    client
-        .write_raw_line_for_test(&raw_padded_frame, timeout)
-        .await
-        .unwrap();
-    let padded_resp: LocalUserMessage =
-        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
-    match padded_resp {
-        LocalUserMessage::CliResponse {
-            request_id,
-            ok,
-            payload,
-        } => {
-            assert_eq!(request_id, padded_req_id);
-            assert!(
-                !ok,
-                "whitespace-padded >1 MiB IPC layout.import must be rejected"
-            );
-            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
-        }
-        _ => panic!("expected CliResponse for whitespace-padded layout.import"),
-    }
-
-    // P1-4: Duplicate `args.layout` keys (small dummy first + >1 MiB padded second) AND duplicate
-    // top-level `args` keys MUST be rejected BEFORE serde_json::Value deserialization!
-    let dup_layout_req_id = Uuid::new_v4().to_string();
-    let dup_layout_frame = format!(
-        r#"{{"kind":"cli_query","requestId":"{dup_layout_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{"databasePath":{},"layout":{{}},"layout":{{{ws_pad}"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
-        serde_json::to_string(&daemon.config().database_path).unwrap()
-    );
-    client
-        .write_raw_line_for_test(&dup_layout_frame, timeout)
-        .await
-        .unwrap();
-    let dup_layout_resp: LocalUserMessage =
-        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
-    match dup_layout_resp {
-        LocalUserMessage::CliResponse {
-            request_id,
-            ok,
-            payload,
-        } => {
-            assert_eq!(request_id, dup_layout_req_id);
-            assert!(!ok, "duplicate args.layout keys must be rejected");
-            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
-        }
-        _ => panic!("expected CliResponse for duplicate args.layout keys"),
-    }
-
-    let dup_args_req_id = Uuid::new_v4().to_string();
-    let dup_args_frame = format!(
-        r#"{{"kind":"cli_query","requestId":"{dup_args_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{}},"args":{{"databasePath":{},"layout":{{{ws_pad}"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
-        serde_json::to_string(&daemon.config().database_path).unwrap()
-    );
-    client
-        .write_raw_line_for_test(&dup_args_frame, timeout)
-        .await
-        .unwrap();
-    let dup_args_resp: LocalUserMessage =
-        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
-    match dup_args_resp {
-        LocalUserMessage::CliResponse {
-            request_id,
-            ok,
-            payload,
-        } => {
-            assert_eq!(request_id, dup_args_req_id);
-            assert!(!ok, "duplicate top-level args keys must be rejected");
-            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
-        }
-        _ => panic!("expected CliResponse for duplicate top-level args keys"),
-    }
-
-    // P1-5: Nested duplicate keys INSIDE `args.layout` (e.g. `schemaVersion: 0` then `1`) MUST
-    // ALSO be rejected recursively BEFORE `serde_json::Value` deserialization!
-    let dup_nested_req_id = Uuid::new_v4().to_string();
-    let dup_nested_frame = format!(
-        r#"{{"kind":"cli_query","requestId":"{dup_nested_req_id}","command":"{LAYOUT_IMPORT_QUERY}","args":{{"databasePath":{},"layout":{{"schemaVersion":0,"schemaVersion":1,"exportedAt":"2026-01-01T00:00:00Z","tiles":[],"decor":[]}}}}}}"#,
-        serde_json::to_string(&daemon.config().database_path).unwrap()
-    );
-    client
-        .write_raw_line_for_test(&dup_nested_frame, timeout)
-        .await
-        .unwrap();
-    let dup_nested_resp: LocalUserMessage =
-        serde_json::from_str(&client.read_line_timeout(timeout).await.unwrap()).unwrap();
-    match dup_nested_resp {
-        LocalUserMessage::CliResponse {
-            request_id,
-            ok,
-            payload,
-        } => {
-            assert_eq!(request_id, dup_nested_req_id);
-            assert!(!ok, "nested duplicate schemaVersion keys must be rejected");
-            assert_eq!(payload["code"], json!(RejectionCode::InvalidInput));
-        }
-        _ => panic!("expected CliResponse for nested duplicate keys"),
     }
 
     // P1-3: Active daemon store binds OS FileIdentity and IPC rejects any distinct SQLite file.

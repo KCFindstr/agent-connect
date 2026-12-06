@@ -6,7 +6,6 @@ type SeatNotice = Extract<DaemonEvent, { kind: "seat_notice" }>;
 type Translate = (key: TranslationKey, params?: TranslationParams) => string;
 
 export function seatNoticeCode(value: unknown): SeatNoticeCode | null {
-  if (value === "codex_project_settings_changed") return "project_settings_changed";
   return value === "smart_unavailable" || value === "project_settings_changed" || value === "codex_read_only_sandbox" ? value : null;
 }
 

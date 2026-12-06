@@ -982,43 +982,14 @@ const ALLOWED_ASSET_PACKS: &[&str] = &["pack-default", "pack-modern", "pack-cybe
 const MAX_PACK_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 const DEV_STATIC_CSP: &str = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:;";
 
-fn resolve_strict_packs_root_mounts(
-    packs_root: &FsPath,
-) -> Vec<(&'static str, acr_core::artifact_fs::PinnedContainmentRoot)> {
-    let Ok(root) = acr_core::artifact_fs::PinnedContainmentRoot::open(packs_root) else {
-        return Vec::new();
-    };
-    ALLOWED_ASSET_PACKS
-        .iter()
-        .filter_map(|&pack_id| {
-            root.open_child_dir(pack_id)
-                .ok()
-                .map(|pinned| (pack_id, pinned))
-        })
-        .collect()
-}
-
 fn resolve_static_asset_pack_mounts(
-    static_assets_dir: &FsPath,
+    packs_root: &FsPath,
 ) -> Vec<(&'static str, acr_core::artifact_fs::PinnedContainmentRoot)> {
     // Pin the configured asset root FIRST via component-by-component no-follow walk so
     // mount validation and request serving operate on the exact same kernel directory handles.
-    let Ok(root) = acr_core::artifact_fs::PinnedContainmentRoot::open(static_assets_dir) else {
+    let Ok(root) = acr_core::artifact_fs::PinnedContainmentRoot::open(packs_root) else {
         return Vec::new();
     };
-    let has_any_pack_child = match root.has_any_child_with_prefix("pack-") {
-        Ok(found) => found,
-        Err(_) => return Vec::new(),
-    };
-
-    // Select legacy single-pack mode ONLY when the pinned root has NO `pack-*` child entries
-    // (neither allowlisted nor unallowlisted like `pack-private`, nor rejected symlinks) AND
-    // directly contains a regular non-symlink `manifest.json`. Legacy mode strictly isolates to
-    // that single pinned directory and NEVER escapes to parent() to discover sibling packs.
-    if !has_any_pack_child && root.has_regular_file("manifest.json") {
-        return vec![("pack-default", root)];
-    }
-
     ALLOWED_ASSET_PACKS
         .iter()
         .filter_map(|&pack_id| {
@@ -1759,7 +1730,7 @@ pub fn build_companion_router(
     let pack_mounts = if let Some(ref assets_dir) = static_assets {
         resolve_static_asset_pack_mounts(assets_dir)
     } else if let Some(ref web_dir) = static_web {
-        resolve_strict_packs_root_mounts(&web_dir.join("assets"))
+        resolve_static_asset_pack_mounts(&web_dir.join("assets"))
     } else {
         Vec::new()
     };
@@ -2010,7 +1981,7 @@ pub fn build_dev_http_router_with_token(
     let pack_mounts = if let Some(ref assets_dir) = static_assets {
         resolve_static_asset_pack_mounts(assets_dir)
     } else if let Some(ref web_dir) = static_web {
-        resolve_strict_packs_root_mounts(&web_dir.join("assets"))
+        resolve_static_asset_pack_mounts(&web_dir.join("assets"))
     } else {
         Vec::new()
     };
@@ -4064,7 +4035,7 @@ async fn dev_undo_build_edit_handler(
         .map_err(map_error_response)?;
     state
         .daemon
-        .undo_build_edit()
+        .undo_last_build_edit()
         .await
         .map(Json)
         .map_err(map_error_response)
@@ -4249,34 +4220,6 @@ mod if_none_match_and_pack_mount_tests {
         let star_collected = collect_if_none_match_headers(&star_headers).unwrap();
         assert!(if_none_match_list_matches(&star_collected, None));
     }
-
-    #[test]
-    fn legacy_pack_requires_direct_regular_manifest_json() {
-        let root = std::env::temp_dir().join(format!("acr-legacy-req-{}", uuid::Uuid::new_v4()));
-        let fake_pack = root.join("pack-default");
-        std::fs::create_dir_all(&fake_pack).unwrap();
-        std::fs::write(fake_pack.join("index.html"), "<html>not a pack</html>").unwrap();
-        assert!(
-            resolve_static_asset_pack_mounts(&fake_pack).is_empty(),
-            "directory named pack-default without manifest.json must NOT mount as legacy pack"
-        );
-
-        std::fs::write(fake_pack.join("manifest.json"), "{}").unwrap();
-        let mounted: Vec<_> = resolve_static_asset_pack_mounts(&fake_pack)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        assert_eq!(mounted, ["pack-default"]);
-
-        // P1-2: If ANY `pack-*` child exists (even an unallowlisted `pack-private`), the root is
-        // treated as a packs root and MUST NOT fall back to legacy single-pack mode!
-        std::fs::create_dir(fake_pack.join("pack-private")).unwrap();
-        assert!(
-            resolve_static_asset_pack_mounts(&fake_pack).is_empty(),
-            "root containing unallowlisted pack-private child must NOT fall back to legacy mode"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
 
 #[cfg(all(test, unix))]
@@ -4284,7 +4227,7 @@ mod asset_pack_tests {
     use super::*;
 
     #[test]
-    fn sibling_symlinks_are_skipped_for_both_asset_configurations() {
+    fn symlinked_pack_dirs_are_skipped() {
         let root = std::env::temp_dir().join(format!("acr-packs-{}", uuid::Uuid::new_v4()));
         let packs = root.join("packs");
         let default = packs.join("pack-default");
@@ -4298,16 +4241,11 @@ mod asset_pack_tests {
             .map(|(id, _)| id)
             .collect();
         assert_eq!(packs_ids, ["pack-default", "pack-modern"]);
-        // Legacy single-pack mode isolates strictly to the pinned root and does NOT discover siblings!
-        let legacy_ids: Vec<_> = resolve_static_asset_pack_mounts(&default)
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        assert_eq!(legacy_ids, ["pack-default"]);
-        let missing_legacy = root.join("pending");
-        assert!(resolve_static_asset_pack_mounts(&missing_legacy).is_empty());
+        // Pointing directly at a pack directory without `<packs_root>/pack-*` children mounts nothing.
+        assert!(resolve_static_asset_pack_mounts(&default).is_empty());
+        let missing = root.join("pending");
+        assert!(resolve_static_asset_pack_mounts(&missing).is_empty());
 
-        // A packs directory whose `pack-default` is a rejected symlink must NOT fall back to legacy mode.
         let bad_packs = root.join("bad-packs");
         std::fs::create_dir_all(&bad_packs).unwrap();
         std::os::unix::fs::symlink(root.join("outside"), bad_packs.join("pack-default")).unwrap();

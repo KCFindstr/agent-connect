@@ -419,8 +419,6 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   acceptProjectSettingsChange(args: TauriArgs<"accept_project_settings_change">): Promise<ProjectPod>;
   inspectProjectTrust(projectId: ProjectId): Promise<ProjectTrustInspection>;
   setProjectTrust(projectId: ProjectId, expectedHash: string | null, trusted: boolean): Promise<ProjectPod>;
-  /** Legacy callers may revoke. A grant needs an explicit review hash. */
-  setProjectTrust(projectId: ProjectId, trusted: boolean): Promise<ProjectPod>;
   /** Suggest local directory paths matching a typed prefix (optional; host transports only). */
   completeLocalPath?(prefix: string): Promise<string[]>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
@@ -472,5 +470,3 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   resume(): void;
   dispose(): void;
 }
-
-export type GuildClient = DaemonClient;

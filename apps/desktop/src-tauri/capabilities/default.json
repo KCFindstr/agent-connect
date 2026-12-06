@@ -14,7 +14,6 @@
     "allow-complete-command",
     "allow-invoke-command",
     "allow-admit-operation",
-    "allow-submit-prompt",
     "allow-decide-approval",
     "allow-set-seat-approval-mode",
     "allow-set-project-approval-mode",

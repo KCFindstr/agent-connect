@@ -1635,10 +1635,6 @@ impl DaemonHandle {
         Ok(entry)
     }
 
-    pub async fn undo_build_edit(&self) -> CoreResult<Option<BuildUndoEntry>> {
-        self.undo_last_build_edit().await
-    }
-
     pub async fn import_campus_layout(
         &self,
         layout: &CampusLayoutExport,

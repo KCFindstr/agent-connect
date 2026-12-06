@@ -11,7 +11,7 @@
 
 use acr_daemon::ipc::{AuthenticatedPeer, SeatMcpMessage, MAX_IPC_FRAME_BYTES};
 use acr_daemon::ipc_transport::{connect_seat_mcp_client_verified, LocalIpcClientStream};
-use acr_daemon::mcp_tools::{frozen_tool_schema_hash, frozen_world_tool_manifest};
+use acr_daemon::mcp_tools::frozen_world_tool_manifest;
 use acr_daemon::DaemonConfig;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -51,7 +51,6 @@ pub async fn run_stdio_mcp_shim(
     expected_seat_id: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config = DaemonConfig::default();
-    let expected_schema_hash = frozen_tool_schema_hash();
     let mut ipc_client: Option<LocalIpcClientStream> = None;
 
     // Consume one-time bootstrap nonce strictly from MCP server env block if provided (G8).
@@ -61,11 +60,8 @@ pub async fn run_stdio_mcp_shim(
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&p| p > 0);
-    let nonce_opt = std::env::var("ACR_MCP_BOOTSTRAP_NONCE")
-        .ok()
-        .or_else(|| std::env::var("ACR_BOOTSTRAP_NONCE").ok());
+    let nonce_opt = std::env::var("ACR_MCP_BOOTSTRAP_NONCE").ok();
     std::env::remove_var("ACR_MCP_BOOTSTRAP_NONCE");
-    std::env::remove_var("ACR_BOOTSTRAP_NONCE");
     if let (Some(nonce), Some(daemon_pid)) = (nonce_opt, expected_pid) {
         if let Ok((client, peer)) =
             connect_seat_mcp_client_verified(&config.ipc_endpoint, &nonce, daemon_pid).await
@@ -75,8 +71,7 @@ pub async fn run_stdio_mcp_shim(
                     .as_deref()
                     .map(|exp| exp == session.seat_id)
                     .unwrap_or(true);
-                // Verify daemon manifest schema hash AND expected seat ID match (P0-08, P1-16).
-                if seat_ok && session.tool_manifest_schema_hash == expected_schema_hash {
+                if seat_ok {
                     ipc_client = Some(client);
                 }
             }
