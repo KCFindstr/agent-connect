@@ -370,6 +370,9 @@ async fn inspect_bounded(
         };
         let mut result = prepared.result;
         let mut command = git_command(&exe, &scratch.0);
+        for entry in user_line_ending_config(&exe, &scratch.0).await {
+            command.arg("-c").arg(entry);
+        }
         if config {
             let mut config_command = git_command(&exe, &scratch.0);
             config_command.args([
@@ -618,9 +621,51 @@ fn prepare(input: &str) -> CoreResult<Prepared> {
     })
 }
 
+/// Line-ending settings from the user's own system and global git configuration, system first so
+/// global wins, as `-c` entries. Worktrees and checkouts are written with these settings while
+/// every other inspection command ignores both files, so without them a file whose line endings
+/// were converted on checkout (Git for Windows sets `core.autocrlf=true` system-wide) reads as
+/// modified whenever git re-reads it. Repository settings, added after these, still win.
+async fn user_line_ending_config(exe: &Path, scratch: &Path) -> Vec<String> {
+    let read = |scope: &'static str| {
+        let mut command = git_command(exe, scratch);
+        command
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .env_remove("GIT_CONFIG_GLOBAL");
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "XDG_CONFIG_HOME",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command.args([
+            "config",
+            scope,
+            "--includes",
+            "-z",
+            "--get-regexp",
+            r"^core\.(autocrlf|eol)$",
+        ]);
+        async move {
+            match tokio::time::timeout(Duration::from_secs(1), run_git(command, 16 * 1024)).await {
+                Ok(Ok((true, output))) => safe_config_entries(&output),
+                _ => Vec::new(),
+            }
+        }
+    };
+    let (system, global) = tokio::join!(read("--system"), read("--global"));
+    system.into_iter().chain(global).collect()
+}
+
 async fn safe_core_config(git: &PreparedGit) -> Vec<String> {
+    let mut entries = user_line_ending_config(&git.exe, git.scratch.path()).await;
     if !git.config {
-        return Vec::new();
+        return entries;
     }
     let mut command = git_command(&git.exe, git.scratch.path());
     command.args([
@@ -632,11 +677,16 @@ async fn safe_core_config(git: &PreparedGit) -> Vec<String> {
         "--get-regexp",
         r"^core\.(autocrlf|eol|filemode|ignorecase|symlinks)$",
     ]);
-    let Ok(Ok((true, output))) =
+    if let Ok(Ok((true, output))) =
         tokio::time::timeout(Duration::from_secs(1), run_git(command, 16 * 1024)).await
-    else {
-        return Vec::new();
-    };
+    {
+        entries.extend(safe_config_entries(&output));
+    }
+    entries
+}
+
+/// Keeps only the line-ending and file-mode settings with a known value, as `key=value`.
+fn safe_config_entries(output: &[u8]) -> Vec<String> {
     output
         .split(|&byte| byte == 0)
         .filter_map(|entry| {
