@@ -904,13 +904,13 @@ impl Drop for OwnedWinHandle {
 }
 
 #[cfg(windows)]
-struct WindowsJobObject {
+pub(crate) struct WindowsJobObject {
     handle: OwnedWinHandle,
 }
 
 #[cfg(windows)]
 impl WindowsJobObject {
-    fn create_strict() -> DriverResult<Self> {
+    pub(crate) fn create_strict() -> DriverResult<Self> {
         use std::ffi::c_void;
         use std::mem::size_of;
         use std::ptr::null_mut;
@@ -949,7 +949,7 @@ impl WindowsJobObject {
         Ok(Self { handle: owned })
     }
 
-    fn assign_process(
+    pub(crate) fn assign_process(
         &self,
         proc_handle: windows_sys::Win32::Foundation::HANDLE,
     ) -> DriverResult<()> {
@@ -964,7 +964,7 @@ impl WindowsJobObject {
         Ok(())
     }
 
-    fn terminate(&self, exit_code: u32) -> std::io::Result<()> {
+    pub(crate) fn terminate(&self, exit_code: u32) -> std::io::Result<()> {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         let ok = unsafe { TerminateJobObject(self.handle.raw(), exit_code) };
         if ok == 0 {
@@ -974,7 +974,7 @@ impl WindowsJobObject {
         }
     }
 
-    fn active_process_count(&self) -> std::io::Result<u32> {
+    pub(crate) fn active_process_count(&self) -> std::io::Result<u32> {
         use std::ffi::c_void;
         use std::mem::size_of;
         use std::ptr::null_mut;

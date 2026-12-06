@@ -47,8 +47,25 @@ pub struct WalCheckpointOutcome {
 
 impl SqliteStore {
     pub async fn inspect_database(path: &Path) -> CoreResult<DatabaseDiagnostics> {
+        Self::inspect_database_with_mode(path)
+            .await
+            .map(|(diagnostics, _)| diagnostics)
+    }
+
+    async fn inspect_database_with_mode(path: &Path) -> CoreResult<(DatabaseDiagnostics, bool)> {
         verify_db_path_no_symlinks(path)?;
         verify_sqlite_sidecars(path)?;
+        let initial_wal = inspect_regular_no_follow(&append_db_suffix(path, "-wal"))?;
+        let initial_shm = inspect_regular_no_follow(&append_db_suffix(path, "-shm"))?;
+        // Only open clean WAL/SHM-free files as immutable while holding the sibling `.lock`
+        // writer lease so a daemon starting mid-check cannot mutate the DB under an immutable
+        // connection. When `.lock` is already held, open normally with `read_only(true)` so
+        // SQLite coordinates safely with the live writer.
+        let mut immutable_lease = if initial_wal.unwrap_or(0) == 0 && initial_shm.is_none() {
+            DiskWriterLease::try_acquire(path)?
+        } else {
+            None
+        };
         let db_file_bytes = inspect_regular_no_follow(path)?
             .ok_or_else(|| CoreError::NotFound(format!("database `{}`", path.display())))?;
         let wal_file_bytes = inspect_regular_no_follow(&append_db_suffix(path, "-wal"))?;
@@ -60,9 +77,15 @@ impl SqliteStore {
         if !wal_mode {
             verify_no_hot_journal(path)?;
         }
-        // Open clean WAL files (no non-empty WAL and no SHM) as immutable so SQLite does not
-        // materialize a `-shm` sidecar during read-only inspection.
-        let immutable = wal_file_bytes.unwrap_or(0) == 0 && shm_file_bytes.is_none();
+        let immutable = if immutable_lease.is_some()
+            && wal_file_bytes.unwrap_or(0) == 0
+            && shm_file_bytes.is_none()
+        {
+            true
+        } else {
+            drop(immutable_lease.take());
+            false
+        };
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
         let mut conn = open_sqlite_connection(path, true, immutable).await?;
         let result = Self::inspect_connection(
@@ -74,9 +97,10 @@ impl SqliteStore {
         )
         .await;
         let closed = conn.close().await;
+        drop(immutable_lease);
         let diagnostics = result?;
         closed.map_err(storage_error)?;
-        Ok(diagnostics)
+        Ok((diagnostics, immutable))
     }
 
     async fn inspect_connection(
@@ -463,6 +487,59 @@ mod tests {
         }
         assert!(verify_sqlite_sidecars(&db).is_err());
         assert!(inspect_regular_no_follow(&wal).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn inspect_database_requires_writer_lease_for_immutable_mode() {
+        let dir =
+            std::env::temp_dir().join(format!("acr-doctor-lock-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("guild.sqlite");
+        let wal = dir.join("guild.sqlite-wal");
+        let shm = dir.join("guild.sqlite-shm");
+        let lock = dir.join("guild.lock");
+
+        let writer = SqliteStore::open(&db, false).await.unwrap();
+        writer.seed_starter_campus_if_empty().await.unwrap();
+        writer.close().await;
+        drop(writer);
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+
+        // 1. When `.lock` is uncontended and no WAL/SHM exists, doctor acquires `.lock`,
+        // uses `immutable=1`, inspects cleanly, drops `.lock` after close, and materializes no `-shm`.
+        let (offline_diag, offline_immutable) =
+            SqliteStore::inspect_database_with_mode(&db).await.unwrap();
+        assert!(
+            offline_immutable,
+            "uncontended WAL/SHM-free DB should inspect with immutable=1 under .lock"
+        );
+        assert_eq!(offline_diag.journal_mode, "wal");
+        assert_eq!(offline_diag.quick_check, vec!["ok".to_string()]);
+        assert_eq!(offline_diag.counts.get("projects"), Some(&Some(1)));
+        assert!(lock.exists(), "expected sibling .lock file to be acquired");
+        assert!(!wal.exists(), "immutable inspection must not materialize -wal");
+        assert!(
+            !shm.exists(),
+            "immutable inspection under .lock must not materialize -shm"
+        );
+
+        // 2. Lease was released right after closing SQLite, so re-acquiring `.lock` succeeds.
+        // While `.lock` is held (e.g., daemon starting up with no WAL/SHM yet), doctor must NOT
+        // open with `immutable=1`, and still inspects cleanly via normal read-only SQLite locking.
+        let held_lease = DiskWriterLease::acquire(&db).unwrap();
+        let (contended_diag, contended_immutable) =
+            SqliteStore::inspect_database_with_mode(&db).await.unwrap();
+        assert!(
+            !contended_immutable,
+            "inspect_database must not use immutable=1 while .lock is held"
+        );
+        assert_eq!(contended_diag.journal_mode, "wal");
+        assert_eq!(contended_diag.quick_check, vec!["ok".to_string()]);
+        assert_eq!(contended_diag.counts.get("projects"), Some(&Some(1)));
+        drop(held_lease);
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

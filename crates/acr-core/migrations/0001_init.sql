@@ -1,4 +1,4 @@
--- Agent Connect: Re:Code — Authoritative SQLite WAL Schema (v1)
+-- Agent Connect: Re:Code - Authoritative SQLite WAL Schema (v1)
 
 -- =============================================================================
 -- 1. Daemon metadata & runs

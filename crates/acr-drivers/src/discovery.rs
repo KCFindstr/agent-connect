@@ -6,7 +6,8 @@
 //!   to prevent `cmd.exe` argument injection.
 //! - Rejects repo-relative and non-absolute paths on explicit overrides and ignores relative
 //!   `PATH` entries when searching for executables.
-//! - Runs `--version` under sanitized env, temp `cwd`, 10 s timeout, and a 64 KiB output cap.
+//! - Runs `--version` under sanitized env, temp `cwd`, 10 s timeout, process-tree containment,
+//!   and a 64 KiB output cap.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -513,12 +514,95 @@ async fn read_capped_probe_stream<R: tokio::io::AsyncRead + Unpin>(
     Ok(buf)
 }
 
+struct ProbeTreeGuard {
+    #[cfg(windows)]
+    job: crate::process::WindowsJobObject,
+    #[cfg(unix)]
+    pgid: i32,
+}
+
+impl ProbeTreeGuard {
+    fn attach(
+        #[cfg(windows)] job: crate::process::WindowsJobObject,
+        child: &mut tokio::process::Child,
+    ) -> DriverResult<Self> {
+        #[cfg(windows)]
+        {
+            if let Some(handle) = child.raw_handle() {
+                if let Err(err) = job.assign_process(handle) {
+                    // A fast probe may exit before Job assignment; only fail if it is still live.
+                    if !matches!(child.try_wait(), Ok(Some(_))) {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(Self { job })
+        }
+        #[cfg(unix)]
+        {
+            let pgid = child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(0);
+            Ok(Self { pgid })
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = child;
+            Ok(Self {})
+        }
+    }
+
+    fn kill_tree(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = self.job.terminate(1);
+        }
+        #[cfg(unix)]
+        if self.pgid > 0 {
+            let pgid = std::mem::replace(&mut self.pgid, 0);
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = 0;
+        }
+    }
+}
+
+impl Drop for ProbeTreeGuard {
+    fn drop(&mut self) {
+        // Windows Job Object terminates its tree automatically via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+        #[cfg(unix)]
+        self.kill_tree();
+    }
+}
+
 /// Probes a validated executable's `--version` using a bounded command with sanitized env,
-/// temp `cwd`, 10-second timeout, and capped 64 KiB stdout/stderr reads.
+/// temp `cwd`, 10-second timeout, process-tree containment, and capped 64 KiB stdout/stderr reads.
 pub async fn probe_cli_version(resolved: &ResolvedBinary) -> DriverResult<String> {
-    let mut command = tokio::process::Command::new(&resolved.canonical_path);
+    run_bounded_probe(
+        &resolved.canonical_path,
+        &["--version"],
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+async fn run_bounded_probe(
+    executable: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> DriverResult<String> {
+    let mut command = tokio::process::Command::new(executable);
     command
-        .arg("--version")
+        .args(args)
         .current_dir(env::temp_dir())
         .env_clear()
         .envs(crate::process::build_sanitized_env(0, &BTreeMap::new()))
@@ -531,43 +615,66 @@ pub async fn probe_cli_version(resolved: &ResolvedBinary) -> DriverResult<String
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
 
+    #[cfg(windows)]
+    let job = crate::process::WindowsJobObject::create_strict()?;
     let mut child = command.spawn().map_err(|err| {
         DriverError::BinaryUnavailable(format!(
             "failed spawning `{}` --version: {err}",
-            resolved.canonical_path.display()
+            executable.display()
         ))
     })?;
+    let mut tree_guard = match ProbeTreeGuard::attach(
+        #[cfg(windows)]
+        job,
+        &mut child,
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
+    };
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let probed = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::try_join!(
+    let probed = tokio::time::timeout(timeout, async {
+        let (stdout_bytes, stderr_bytes) = tokio::try_join!(
             read_capped_probe_stream(stdout),
             read_capped_probe_stream(stderr),
-            async {
-                child.wait().await.map_err(|err| {
-                    DriverError::Transport(format!("failed waiting on --version probe: {err}"))
-                })
-            }
-        )
+        )?;
+        let status = child.wait().await.map_err(|err| {
+            DriverError::Transport(format!("failed waiting on --version probe: {err}"))
+        })?;
+        Ok::<_, DriverError>((stdout_bytes, stderr_bytes, status))
     })
     .await;
 
     let (stdout_bytes, stderr_bytes, status) = match probed {
-        Ok(Ok(parts)) => parts,
+        Ok(Ok(parts)) => {
+            tree_guard.disarm();
+            parts
+        }
         Ok(Err(err)) => {
+            tree_guard.kill_tree();
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(err);
         }
         Err(_) => {
+            tree_guard.kill_tree();
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(DriverError::Timeout("timed out probing CLI version".into()));
         }
     };
+    drop(tree_guard);
 
     if !status.success() {
         return Err(DriverError::BinaryUnavailable(format!(
@@ -631,5 +738,36 @@ mod tests {
         let resolved = validate_executable(&current).expect("current test binary should validate");
         assert_eq!(resolved.canonical_path, std::fs::canonicalize(&current).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_probe_captures_output_and_kills_child_tree_on_timeout() {
+        #[cfg(windows)]
+        let (shell, echo_args, hang_args): (&Path, &[&str], &[&str]) = (
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            &["/c", "echo", "1.2.3"],
+            &["/c", "ping", "-n", "10", "127.0.0.1"],
+        );
+        #[cfg(unix)]
+        let (shell, echo_args, hang_args): (&Path, &[&str], &[&str]) = (
+            Path::new("/bin/sh"),
+            &["-c", "echo 1.2.3"],
+            &["-c", "sleep 10 & wait"],
+        );
+
+        let output = run_bounded_probe(shell, echo_args, Duration::from_secs(5))
+            .await
+            .expect("fast probe should succeed");
+        assert_eq!(output, "1.2.3");
+
+        let started = std::time::Instant::now();
+        let err = run_bounded_probe(shell, hang_args, Duration::from_millis(250))
+            .await
+            .expect_err("hanging child tree must time out");
+        assert!(matches!(err, DriverError::Timeout(_)), "unexpected: {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "process-tree kill should prevent waiting on orphaned grandchild"
+        );
     }
 }

@@ -125,6 +125,17 @@ impl DiskWriterLease {
             _lock_file: lock_file,
         })
     }
+
+    pub(super) fn try_acquire(db_path: &Path) -> CoreResult<Option<Self>> {
+        match Self::acquire(db_path) {
+            Ok(lease) => Ok(Some(lease)),
+            Err(CoreError::Rejected {
+                code: RejectionCode::WriterLeaseHeld,
+                ..
+            }) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
 }
 
 pub(super) async fn open_sqlite_connection(
