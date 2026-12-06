@@ -140,6 +140,7 @@ pub fn run() {
             ipc_commands::undo_build_edit,
             window_settings::show_desktop_notification,
             window_settings::set_interface_scale,
+            window_settings::open_external_url,
             ipc_commands::get_settings,
             ipc_commands::update_settings,
             ipc_commands::set_companion_passphrase,

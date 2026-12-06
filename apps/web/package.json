@@ -1,6 +1,14 @@
 {
   "name": "@acr/web",
   "version": "0.1.0",
+  "description": "Guildhouse Campus web and desktop UI for Agent Connect: Re:Code.",
+  "license": "MIT",
+  "author": "KCFindstr <https://github.com/KCFindstr>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KCFindstr/agent-connect.git",
+    "directory": "apps/web"
+  },
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,5 +1,5 @@
-/** Guildhouse Settings: CLIs & Trust, Agents & Teamwork, Appearance & Audio, Shortcuts, Remote Companion, Data & Health. */
-import { Database, Keyboard, Palette, PlugZap, Smartphone, Waves } from "lucide-react";
+/** Guildhouse Settings: CLIs & Trust, Agents & Teamwork, Appearance & Audio, Shortcuts, Remote Companion, Data & Health, and About. */
+import { Database, Info, Keyboard, Palette, PlugZap, Smartphone, Waves } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId } from "react";
 
@@ -8,6 +8,7 @@ import type { SettingsTab } from "../../stores";
 import { useGuildStore, useUiStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
 import { GuildAssetIcon, GuildModal, GuildTabPanel, GuildTabs } from "../../ui";
+import { AboutTab } from "./AboutTab";
 import { AppearanceAudioTab } from "./AppearanceAudioTab";
 import { DataHealthTab } from "./DataHealthTab";
 import { HarnessesTrustTab } from "./HarnessesTrustTab";
@@ -31,6 +32,7 @@ export function SettingsModal(): ReactElement {
     { id: "shortcuts", label: t("settings.tab.shortcuts"), icon: <Keyboard size={14} /> },
     { id: "companion", label: t("settings.tab.companion"), icon: <Smartphone size={14} /> },
     ...(hasData ? [{ id: "data" as const, label: t("settings.tab.data"), icon: <Database size={14} /> }] : []),
+    { id: "about", label: t("settings.tab.about"), icon: <Info size={14} /> },
   ];
 
   return (
@@ -72,6 +74,9 @@ export function SettingsModal(): ReactElement {
       </GuildTabPanel>
       <GuildTabPanel idBase={idBase} tabId="data" active={tab === "data"}>
         <DataHealthTab />
+      </GuildTabPanel>
+      <GuildTabPanel idBase={idBase} tabId="about" active={tab === "about"}>
+        <AboutTab />
       </GuildTabPanel>
     </GuildModal>
   );

@@ -12,7 +12,8 @@
 
 | Component / Inspiration | Upstream Source | License / Status | Notes |
 | :--- | :--- | :--- | :--- |
-| CrossPet Character Concepts | [CrossPet](https://github.com/lokicorvus/crosspet) community AI Gijinka references | `CC BY-NC-SA 4.0` (verify upstream grant before public v1.0 release) | By lokicorvus. Basis for the default Gemini, Claude, and GPT character designs; the chibi rig art in `assets/pack-default/characters/` is adapted from these references (redrawn, cut into parts) and shared under the same license, non-commercial. |
+| Original AI Gijinka Character Designs | [ZipZipPipe @ Bilibili](https://space.bilibili.com/4168597) (UID `4168597`) | Community fan-art attribution (`CC BY-NC-SA 4.0`, non-commercial) | Original Bilibili creator behind the community AI Gijinka character concepts (GPT, Claude, Gemini) that inspired the default companions. |
+| CrossPet Character References | [CrossPet](https://github.com/lokicorvus/crosspet) by `lokicorvus` | `CC BY-NC-SA 4.0` (verify upstream grant before public v1.0 release) | Adapted chibi character references for Gemini, Claude, and GPT; the rig art and portraits in `assets/pack-default/` are adapted from these references and shared under the same non-commercial ShareAlike license. |
 
 ---
 

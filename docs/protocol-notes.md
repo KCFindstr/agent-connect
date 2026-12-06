@@ -6,9 +6,9 @@
 > 2. Local Codex schema dump (`codex-protocol/`, `106 ClientRequest`, `86 ServerNotification`, `10 ServerRequest`, `1 ClientNotification`)
 > 3. `github.com/pingdotgg/t3code` (`main` branch - `CodexAdapterV2.ts`, `ClaudeAdapterV2.ts`, `AntigravityAdapterV2.ts`, `AcpSessionRuntime.ts`, `AntigravityAcpSupport.ts`, `AntigravityProtocol.ts`, `AntigravityChildWork.ts`, `ProviderRuntimeRecoveryService.ts`, `ProviderAdapter.ts`, `codexLaunchArgs.ts`, `ClaudeExecutable.ts`, `windowsVerbatimSpawn.ts`, `providerProcesses.ts`, and `orchestration-v2/testkit/fixtures/*`)
 > 4. Live read-only binary probes executed on this Windows host against:
->    - `C:\Users\chang\.local\bin\claude.exe` - **`2.1.330 (Claude Code)`**
->    - `C:\Users\chang\.local\bin\codex.cmd` → `C:\Users\chang\AppData\Local\OpenAI\Codex\bin\f71a721e0e6193a9\codex.exe` - **`codex-cli 0.167.0-alpha.3.2`**
->    - `C:\Users\chang\AppData\Local\Microsoft\WinGet\Packages\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\agy.EXE` - **`1.5.15`**
+>    - `%USERPROFILE%\.local\bin\claude.exe` - **`2.1.330 (Claude Code)`**
+>    - `%USERPROFILE%\.local\bin\codex.cmd` → `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe` - **`codex-cli 0.167.0-alpha.3.2`**
+>    - `%LOCALAPPDATA%\Microsoft\WinGet\Packages\Google.AntigravityCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\agy.EXE` - **`1.5.15`**
 
 ---
 
@@ -588,7 +588,7 @@ pub struct CodexRateLimitWindow {
 ### 3.2 Claude Code (`2.1.330` Raw Stdio `stream-json` - Pure Rust)
 
 #### Spawn Contract (Verified on `claude.exe 2.1.330`)
-- **Binary:** Direct `claude.exe` (`C:\Users\chang\.local\bin\claude.exe`; never `.cmd`/`.bat`/`.ps1` shims).
+- **Binary:** Direct `claude.exe` (`%USERPROFILE%\.local\bin\claude.exe`; never `.cmd`/`.bat`/`.ps1` shims).
 - **Profile A (Untrusted Workspace - Default):**
   ```text
   claude.exe -p
@@ -937,7 +937,7 @@ pub struct ClaudeResultEvent {
      "id": 2,
      "method": "session/new",
      "params": {
-       "cwd": "C:\\Users\\chang\\.agent-connect\\worktrees\\<hash>\\<seat>",
+       "cwd": "C:\\Users\\<user>\\.agent-connect\\worktrees\\<hash>\\<seat>",
        "mcpServers": [
          {
            "name": "acr_world",

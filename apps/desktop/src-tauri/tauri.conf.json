@@ -4,6 +4,8 @@
   "version": "0.1.0",
   "identifier": "dev.agentconnect.recode",
   "build": {
+    "beforeDevCommand": "pnpm --filter @acr/web dev",
+    "beforeBuildCommand": "pnpm --filter @acr/web build",
     "devUrl": "http://localhost:1420",
     "frontendDist": "../../web/dist"
   },
@@ -28,8 +30,19 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "KCFindstr",
+    "copyright": "Copyright (c) 2026 KCFindstr",
+    "category": "DeveloperTool",
+    "homepage": "https://github.com/KCFindstr/agent-connect",
+    "license": "MIT",
+    "licenseFile": "../../../LICENSE",
+    "shortDescription": "Desktop Guildhouse Campus for orchestrating AI coding agents side by side.",
+    "longDescription": "Agent Connect: Re:Code is a cross-platform desktop Guildhouse Campus for orchestrating Claude Code, Codex, and ACP coding agents side by side with local-first approvals, Git worktrees, and optional Remote Companion access.",
     "icon": [
       "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
       "icons/icon.ico"
     ]
   }

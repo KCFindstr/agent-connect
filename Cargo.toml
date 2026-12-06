@@ -12,6 +12,8 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+authors = ["KCFindstr"]
+repository = "https://github.com/KCFindstr/agent-connect"
 
 [workspace.dependencies]
 acr-core = { path = "crates/acr-core" }
@@ -51,3 +53,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+# Keep readable file:line backtraces for workspace crates while stripping
+# heavy debug info from third-party dependencies (cuts .pdb size and SSD writes).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

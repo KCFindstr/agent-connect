@@ -304,13 +304,13 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
   {
     const hits = buildLocalPathSuggestions(
       "d:\\proj",
-      ["D:/Project/agent-connect", "D:/Projects/guild-core"],
-      ["D:/Project/agent-connect", "D:/Projects/other"],
+      ["D:/Projects/agent-connect", "D:/Projects/guild-core"],
+      ["D:/Projects/agent-connect", "D:/Projects/other"],
     );
     assert(hits.length >= 3, "returns normalized prefix hits");
-    assert(hits[0] === "D:/Project/agent-connect", "exact prefix hit ranked first");
+    assert(hits[0] === "D:/Projects/agent-connect", "exact prefix hit ranked first");
     assert(
-      hits.filter((item) => item.toLowerCase() === "d:/project/agent-connect").length === 1,
+      hits.filter((item) => item.toLowerCase() === "d:/projects/agent-connect").length === 1,
       "deduplicates identical paths across known and live lists",
     );
     passed += 1;

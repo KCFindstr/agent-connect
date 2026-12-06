@@ -80,6 +80,7 @@ fn main() {
             "undo_build_edit",
             "show_desktop_notification",
             "set_interface_scale",
+            "open_external_url",
             "get_settings",
             "update_settings",
             "set_companion_passphrase",

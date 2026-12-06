@@ -586,6 +586,10 @@ export interface TauriIpcContract {
     args: { previewId: string };
     result: void;
   };
+  open_external_url: {
+    args: { url: string };
+    result: void;
+  };
   set_companion_passphrase: {
     args: SetCompanionPassphrasePayload;
     result: SetCompanionPassphraseResponse;

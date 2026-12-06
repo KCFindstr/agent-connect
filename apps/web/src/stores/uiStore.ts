@@ -24,7 +24,7 @@ import { useActivityStore } from "./activityStore";
 export type InspectorTab = "profile" | "chat" | "subagents" | "artifacts" | "reward";
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
 export type StatsTab = "quotas" | "usage" | "turns" | "approvals" | "context" | "careers";
-export type SettingsTab = "harnesses" | "swarm" | "appearance" | "shortcuts" | "companion" | "data";
+export type SettingsTab = "harnesses" | "swarm" | "appearance" | "shortcuts" | "companion" | "data" | "about";
 
 /** Layer 2 of the drag guard: an active seat was dropped onto another pod's station. */
 export interface SeatMoveRequest {

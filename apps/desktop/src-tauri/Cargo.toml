@@ -3,11 +3,17 @@ name = "acr-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri v2 desktop shell embedding/connecting to the pure-Rust core daemon."
+authors.workspace = true
+repository.workspace = true
+description = "Agent Connect: Re:Code desktop shell embedding the pure-Rust core daemon."
 
 [lib]
 name = "acr_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Enabled by `cargo tauri build` (or `--features custom-protocol`) to embed `apps/web/dist` instead of using `devUrl`.
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

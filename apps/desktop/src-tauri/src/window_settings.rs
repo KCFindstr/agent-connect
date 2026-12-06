@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use acr_core::error::{CoreError, CoreRejection, RejectionCode};
 use serde::{Deserialize, Serialize};
-use tauri::{State, WebviewWindow};
+use tauri::{State, Url, WebviewWindow};
 use tauri_plugin_notification::NotificationExt;
 
 #[derive(Deserialize)]
@@ -138,6 +138,55 @@ fn interface_zoom(percent: f64) -> Result<f64, CoreRejection> {
     Ok(percent / 100.0)
 }
 
+fn validate_external_url(raw: &str) -> Result<Url, CoreRejection> {
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "External URL must be a compact https:// address",
+        )
+        .to_wire_rejection());
+    }
+    let parsed = Url::parse(raw).map_err(|_| {
+        CoreError::rejected(RejectionCode::InvalidInput, "Invalid external URL").to_wire_rejection()
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "Only credential-free https:// URLs can be opened externally",
+        )
+        .to_wire_rejection());
+    }
+    Ok(parsed)
+}
+
+#[tauri::command]
+pub(crate) fn open_external_url(window: WebviewWindow, url: String) -> Result<(), CoreRejection> {
+    require_main_window(window.label())?;
+    let parsed = validate_external_url(&url)?;
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command
+        .arg(parsed.as_str())
+        .spawn()
+        .map_err(|_| unavailable())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +244,21 @@ mod tests {
             require_main_window("preview").unwrap_err().code,
             RejectionCode::Forbidden
         );
+    }
+
+    #[test]
+    fn external_url_allows_only_credential_free_https() {
+        assert!(validate_external_url("https://github.com/KCFindstr/agent-connect").is_ok());
+        assert!(validate_external_url("https://space.bilibili.com/4168597").is_ok());
+        for bad in [
+            "",
+            "http://example.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "https://user:pass@github.com/KCFindstr/agent-connect",
+            "https://github.com/KCFindstr/agent-connect\nnewline",
+        ] {
+            assert!(validate_external_url(bad).is_err(), "expected rejection for {bad:?}");
+        }
     }
 }

@@ -2,11 +2,25 @@
   "name": "agent-connect-monorepo",
   "private": true,
   "version": "0.1.0",
+  "description": "Agent Connect: Re:Code - a cross-platform desktop Guildhouse Campus for orchestrating Claude Code, Codex, and ACP coding agents side by side.",
+  "license": "MIT",
+  "author": "KCFindstr <https://github.com/KCFindstr>",
+  "homepage": "https://github.com/KCFindstr/agent-connect",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KCFindstr/agent-connect.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KCFindstr/agent-connect/issues"
+  },
   "type": "module",
   "packageManager": "pnpm@12.14.0",
   "scripts": {
+    "dev": "node tools/desktop/dev.mjs",
     "dev:web": "pnpm --filter @acr/web dev",
     "build:web": "pnpm --filter @acr/web build",
+    "build:sidecar": "node tools/desktop/prepare-sidecar.mjs",
+    "test:web": "pnpm --filter @acr/web test",
     "typecheck": "pnpm -r typecheck"
   }
 }

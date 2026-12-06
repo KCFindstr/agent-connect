@@ -948,7 +948,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       respond(() => {
         const seeded = [
           ...world.snapshot.projects.map((pod) => pod.repoPath).filter((value): value is string => Boolean(value)),
-          "D:/Project/agent-connect",
+          "D:/Projects/agent-connect",
           "D:/Projects/guild-core",
           "D:/Projects/guild-web",
           "D:/Guild/agent-connect",

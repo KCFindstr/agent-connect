@@ -3,6 +3,8 @@ name = "acr-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Pure-Rust core daemon: unified scheduler, SQLite WAL owner, private local IPC, MCP ToolHandler, Worktree manager, and Companion v1.0 server."
 
 [dependencies]

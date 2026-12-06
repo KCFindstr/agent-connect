@@ -14,6 +14,15 @@ A cross-platform desktop **Guildhouse Campus** for orchestrating Claude Code, Co
 
 See [`docs/contracts.md`](./docs/contracts.md) for module boundaries, wire contracts, SQLite schema overview, and coding standards.
 
+## Quick Start (Full Desktop Dev)
+
+```powershell
+pnpm install
+pnpm dev
+```
+
+`pnpm dev` (or `npm run dev`) starts the Vite frontend on `:1420`, builds the `acr` sidecar in `target/debug/`, and launches the Tauri desktop app with the embedded Rust daemon.
+
 ## Quick Verification
 
 ```powershell
@@ -23,9 +32,25 @@ cargo check --workspace
 # TypeScript / Frontend workspace
 pnpm install
 pnpm -r typecheck
+pnpm test:web
 ```
 
-## Licensing
+## Production Desktop Build
 
+```powershell
+# 1. Build frontend bundle (apps/web/dist)
+pnpm build:web
+
+# 2. Build and place the bundled `acr` sidecar binary
+pnpm build:sidecar
+
+# 3. Package the desktop installer (requires `cargo-tauri` / `@tauri-apps/cli`)
+cargo tauri build --config apps/desktop/src-tauri/tauri.bundle.conf.json
+```
+
+## Credits & Licensing
+
+- **Author:** [KCFindstr](https://github.com/KCFindstr) ([Repository](https://github.com/KCFindstr/agent-connect) · [Issues](https://github.com/KCFindstr/agent-connect/issues))
 - **Source code:** [MIT](./LICENSE)
 - **Default art packs:** `CC BY-NC-SA 4.0` (see [`NOTICE.md`](./NOTICE.md) for provenance details and modular pack boundaries).
+- **Character Design Credits:** Original AI Gijinka character concepts by [ZipZipPipe @ Bilibili](https://space.bilibili.com/4168597); chibi character sprite references adapted from [CrossPet](https://github.com/lokicorvus/crosspet) by `lokicorvus` (`CC BY-NC-SA 4.0`). Unofficial community project, not affiliated with Anthropic, OpenAI, or Google.

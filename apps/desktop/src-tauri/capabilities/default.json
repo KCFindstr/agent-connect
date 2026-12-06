@@ -85,6 +85,7 @@
     "allow-undo-build-edit",
     "allow-show-desktop-notification",
     "allow-set-interface-scale",
+    "allow-open-external-url",
     "allow-get-settings",
     "allow-update-settings",
     "allow-set-companion-passphrase",

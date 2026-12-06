@@ -2,9 +2,19 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
+import { readBuildMeta } from "./scripts/build-meta.mjs";
+
+const { appVersion, gitCommit, gitCommitFull, gitCommitDate } = readBuildMeta();
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
+    __GIT_COMMIT__: JSON.stringify(gitCommit),
+    __GIT_COMMIT_FULL__: JSON.stringify(gitCommitFull),
+    __GIT_COMMIT_DATE__: JSON.stringify(gitCommitDate),
+  },
   build: {
     // The public asset packs are copied to dist/assets without generated bundles.
     assetsDir: "bundles",
