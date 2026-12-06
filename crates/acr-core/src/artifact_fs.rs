@@ -151,6 +151,94 @@ pub fn read_contained_workspace_artifact(
     })
 }
 
+/// Infers a stable MIME type for a workspace artifact from its extension, falling back to content sniffing.
+pub fn infer_artifact_mime_type(rel_path: &str, bytes: &[u8]) -> &'static str {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if let Some(ext) = ext.as_deref() {
+        let from_ext = match ext {
+            "html" | "htm" => Some("text/html"),
+            "xhtml" => Some("application/xhtml+xml"),
+            "md" | "markdown" | "mdx" => Some("text/markdown"),
+            "css" => Some("text/css"),
+            "js" | "mjs" | "cjs" => Some("text/javascript"),
+            "ts" | "tsx" => Some("text/typescript"),
+            "jsx" => Some("text/jsx"),
+            "json" => Some("application/json"),
+            "yaml" | "yml" => Some("text/yaml"),
+            "toml" => Some("application/toml"),
+            "xml" => Some("application/xml"),
+            "csv" => Some("text/csv"),
+            "rs" => Some("text/x-rust"),
+            "py" => Some("text/x-python"),
+            "sh" => Some("text/x-shellscript"),
+            "sql" => Some("application/sql"),
+            "svg" => Some("image/svg+xml"),
+            "png" => Some("image/png"),
+            "jpg" | "jpeg" => Some("image/jpeg"),
+            "gif" => Some("image/gif"),
+            "webp" => Some("image/webp"),
+            "bmp" => Some("image/bmp"),
+            "ico" => Some("image/x-icon"),
+            "mp4" | "m4v" => Some("video/mp4"),
+            "webm" => Some("video/webm"),
+            "mov" => Some("video/quicktime"),
+            "mp3" => Some("audio/mpeg"),
+            "wav" => Some("audio/wav"),
+            "ogg" | "opus" => Some("audio/ogg"),
+            "flac" => Some("audio/flac"),
+            "m4a" => Some("audio/mp4"),
+            "pdf" => Some("application/pdf"),
+            "txt" | "log" => Some("text/plain"),
+            _ => None,
+        };
+        if let Some(mime) = from_ext {
+            return mime;
+        }
+    }
+
+    let detected = crate::attachments::detect(bytes).mime;
+    if detected == "text/plain" && looks_like_html_document(bytes) {
+        return "text/html";
+    }
+    detected
+}
+
+/// Resolves the MIME type to store or serve for an artifact, preferring a valid explicit MIME
+/// and inferring from path/bytes when omitted, blank, malformed, or generic `application/octet-stream`.
+pub fn resolve_artifact_mime_type(provided: Option<&str>, rel_path: &str, bytes: &[u8]) -> String {
+    if let Some(raw) = provided {
+        let trimmed = raw.trim();
+        let base = trimmed
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let valid_syntax = !trimmed.is_empty()
+            && !trimmed.bytes().any(|b| b.is_ascii_control())
+            && base.contains('/')
+            && !base.starts_with('/')
+            && !base.ends_with('/');
+        if valid_syntax && base != "application/octet-stream" {
+            return trimmed.to_string();
+        }
+    }
+    infer_artifact_mime_type(rel_path, bytes).to_string()
+}
+
+fn looks_like_html_document(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let prefix: String = trimmed.chars().take(16).collect();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html") || lower.starts_with("<html")
+}
+
 /// Computes the deterministic blob storage path under `blobs_dir/<sha256[0..2]>/<sha256>`.
 pub fn content_addressed_blob_path(blobs_dir: &Path, sha256_hex: &str) -> CoreResult<PathBuf> {
     if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2882,4 +2970,125 @@ pub fn write_layout_export_atomic(dest: &Path, db_path: &Path, bytes: &[u8]) -> 
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn infers_and_resolves_html_and_common_artifact_mime_types() {
+        let html_bytes = b"<!DOCTYPE html><html><body><h1>Report</h1></body></html>";
+
+        assert_eq!(infer_artifact_mime_type("reports/summary.html", html_bytes), "text/html");
+        assert_eq!(infer_artifact_mime_type("reports/legacy.HTM", html_bytes), "text/html");
+        assert_eq!(infer_artifact_mime_type("reports/doc.xhtml", html_bytes), "application/xhtml+xml");
+        assert_eq!(infer_artifact_mime_type("docs/spec.md", b"# Spec"), "text/markdown");
+        assert_eq!(infer_artifact_mime_type("src/lib.rs", b"pub fn main() {}"), "text/x-rust");
+        assert_eq!(infer_artifact_mime_type("assets/icon.webp", b"RIFF"), "image/webp");
+        assert_eq!(infer_artifact_mime_type("assets/chart.svg", b"<svg></svg>"), "image/svg+xml");
+
+        // Extensionless or unknown extension falls back to content sniffing, including HTML documents.
+        assert_eq!(infer_artifact_mime_type("reports/output", html_bytes), "text/html");
+        assert_eq!(
+            infer_artifact_mime_type("reports/fragment.custom", b"\xEF\xBB\xBF  <HTML><body>ok</body></html>"),
+            "text/html"
+        );
+        assert_eq!(infer_artifact_mime_type("notes/plain.custom", b"just plain text"), "text/plain");
+        assert_eq!(
+            infer_artifact_mime_type("raw/blob.bin", &[0x00, 0xFF, 0x10, 0x20]),
+            "application/octet-stream"
+        );
+
+        // Resolution keeps explicit valid MIME types and infers when omitted, blank, malformed, or generic.
+        assert_eq!(
+            resolve_artifact_mime_type(None, "reports/summary.html", html_bytes),
+            "text/html"
+        );
+        assert_eq!(
+            resolve_artifact_mime_type(Some("   "), "reports/summary.htm", html_bytes),
+            "text/html"
+        );
+        assert_eq!(
+            resolve_artifact_mime_type(Some("application/octet-stream"), "reports/summary.html", html_bytes),
+            "text/html"
+        );
+        assert_eq!(
+            resolve_artifact_mime_type(Some("invalid-no-slash"), "reports/summary.html", html_bytes),
+            "text/html"
+        );
+        assert_eq!(
+            resolve_artifact_mime_type(Some("text/html; charset=utf-8"), "reports/summary.html", html_bytes),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            resolve_artifact_mime_type(Some("text/plain"), "notes/raw.txt", b"hello"),
+            "text/plain"
+        );
+    }
+
+    #[test]
+    fn reads_publishes_and_verifies_html_workspace_artifacts() {
+        let root = TempDirGuard::new("acr-html-artifact");
+        let workspace = root.path().join("workspace");
+        let blobs_dir = root.path().join("blobs");
+        fs::create_dir_all(workspace.join("reports")).expect("create reports dir");
+        ensure_owner_dir(&blobs_dir).expect("create blobs dir");
+
+        let html = b"<!doctype html><html><head><title>Metrics</title></head><body><main>OK</main></body></html>";
+        fs::write(workspace.join("reports").join("metrics.html"), html).expect("write html");
+        fs::write(workspace.join("reports").join("legacy.htm"), html).expect("write htm");
+
+        for rel in ["reports/metrics.html", "reports/legacy.htm"] {
+            let verified = read_contained_workspace_artifact(&workspace, rel, MAX_PINNED_ARTIFACT_BYTES)
+                .expect("read contained html artifact");
+            assert_eq!(verified.normalized_rel_path, rel);
+            assert_eq!(verified.byte_size, html.len() as i64);
+            assert_eq!(verified.bytes, html);
+            assert_eq!(
+                resolve_artifact_mime_type(None, &verified.normalized_rel_path, &verified.bytes),
+                "text/html"
+            );
+
+            let blob_path = content_addressed_blob_path(&blobs_dir, &verified.sha256_hex)
+                .expect("blob path");
+            ensure_owner_dir(blob_path.parent().expect("shard dir")).expect("create shard dir");
+            if !blob_path.exists() {
+                let tmp = blob_path.with_extension("tmp");
+                fs::write(&tmp, &verified.bytes).expect("write staging blob");
+                publish_file_durable(&tmp, &blob_path).expect("publish blob");
+            }
+            let read_back = read_verified_blob(
+                &blob_path,
+                &verified.sha256_hex,
+                verified.byte_size as u64,
+                MAX_PINNED_ARTIFACT_BYTES,
+            )
+            .expect("verify html blob");
+            assert_eq!(read_back, html);
+        }
+    }
 }

@@ -1149,10 +1149,7 @@ impl WorldToolHandler {
                             .get("rel_path")
                             .and_then(Value::as_str)
                             .unwrap_or_default();
-                        let mime_type = args
-                            .get("mime_type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("text/plain");
+                        let provided_mime = args.get("mime_type").and_then(Value::as_str);
                         // Prefer the seat's bound out-of-repo worktree; refuse inactive/quarantined bindings
                         // rather than silently falling back to project.repo_path (P0-09).
                         let workspace_root =
@@ -1264,6 +1261,11 @@ impl WorldToolHandler {
                             )?;
                         }
 
+                        let mime_type = acr_core::artifact_fs::resolve_artifact_mime_type(
+                            provided_mime,
+                            &blob.normalized_rel_path,
+                            &blob.bytes,
+                        );
                         let art = self
                             .store
                             .pin_whiteboard_artifact(
@@ -1271,7 +1273,7 @@ impl WorldToolHandler {
                                 title,
                                 &blob.sha256_hex,
                                 blob.byte_size,
-                                mime_type,
+                                &mime_type,
                                 ArtifactProvenance::Repository {
                                     branch: "HEAD".to_string(),
                                     commit_sha: "workspace".to_string(),

@@ -1409,7 +1409,12 @@ impl DaemonHandle {
         })
         .await
         .map_err(|e| acr_core::error::CoreError::Storage(e.to_string()))??;
-        Ok((artifact.mime_type, bytes))
+        let mime = acr_core::artifact_fs::resolve_artifact_mime_type(
+            Some(&artifact.mime_type),
+            &artifact.source_rel_path,
+            &bytes,
+        );
+        Ok((mime, bytes))
     }
 
     pub async fn post_human_whiteboard_message(

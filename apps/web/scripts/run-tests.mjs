@@ -146,6 +146,10 @@ try {
   const personaRes = personaMod.runPersonaTests();
   console.log(`PASS persona.test.ts (${personaRes.passed} groups)`);
 
+  const artifactMod = await server.ssrLoadModule("/src/features/shared/artifactPreview.test.tsx");
+  const artifactRes = await artifactMod.runArtifactPreviewTests();
+  console.log(`PASS artifactPreview.test.tsx (${artifactRes.passed} groups)`);
+
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const enKeys = Object.keys(en);
   const zhKeys = Object.keys(zhCN);

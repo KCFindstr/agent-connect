@@ -89,6 +89,7 @@ function artifactIdentity(projectId: ProjectId, relPath: string, mimeType: strin
 }
 
 export const DEMO_ARTIFACTS = {
+  telemetryReport: artifactIdentity(POD_CORE, "reports/sprint-telemetry.html", "text/html", 6_920),
   hudLayout: artifactIdentity(POD_CORE, "docs/hud-layout.md", "text/markdown", 8_412),
   companion: artifactIdentity(POD_CORE, "crates/acr-daemon/src/companion.rs", "text/x-rust", 41_870),
   crest: artifactIdentity(POD_CORE, "assets/mocks/crest.webp", "image/webp", 182_331),
@@ -142,6 +143,7 @@ function coreWhiteboard(locale: Locale): WhiteboardSnapshot {
       task(POD_CORE, 7, t("demo.wb.core.task7.title"), "done", SEAT_GEMINI, t("demo.wb.core.task7.desc")),
     ],
     artifacts: [
+      artifact(DEMO_ARTIFACTS.telemetryReport, t("demo.wb.core.art4"), SEAT_GEMINI, 2 * MINUTE_MS),
       artifact(DEMO_ARTIFACTS.hudLayout, t("demo.wb.core.art1"), SEAT_GEMINI, 50 * MINUTE_MS),
       artifact(DEMO_ARTIFACTS.companion, t("demo.wb.core.art2"), SEAT_CLAUDE, 6 * MINUTE_MS),
       artifact(DEMO_ARTIFACTS.crest, t("demo.wb.core.art3"), SEAT_GEMINI, 2 * DAY_MS),

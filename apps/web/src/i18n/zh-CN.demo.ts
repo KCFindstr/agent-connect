@@ -110,6 +110,7 @@ export const zhCNDemo = {
   "demo.wb.core.art1": "HUD 布局规范",
   "demo.wb.core.art2": "审批拦截差异",
   "demo.wb.core.art3": "公会徽章草图",
+  "demo.wb.core.art4": "迭代遥测报告",
   "demo.wb.art.post1": "配色研究已归档。小队还没有实体白板，去建造模式放一块吧！",
   "demo.wb.art.task1.title": "整理 PCR 风格光照参考",
   "demo.wb.art.task1.desc": "晨光 · 午后 · 灯笼夜晚。",

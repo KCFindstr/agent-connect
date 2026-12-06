@@ -1,0 +1,261 @@
+/**
+ * Unit tests for HTML artifact classification, strict iframe sandboxing, 1-click fullscreen state,
+ * demo HTML artifact loading, and the unified `ArtifactCard` / `ArtifactList` components.
+ */
+import type { SeatInstance, WhiteboardArtifact } from "@acr/shared-types";
+import { renderToStaticMarkup } from "react-dom/server";
+
+import { readDemoArtifact } from "../../services/demo/demoArtifactContent";
+import { DEMO_ARTIFACTS } from "../../services/demo/seedWhiteboard";
+import {
+  ArtifactCard,
+  ArtifactList,
+  artifactViewReducer,
+  initialArtifactViewState,
+  resolveArtifactProvenance,
+  shouldLoadArtifactContent,
+  sortArtifactsNewestFirst,
+} from "./ArtifactCard";
+import {
+  ArtifactView,
+  HTML_ARTIFACT_CSP,
+  HTML_ARTIFACT_SANDBOX,
+  HtmlModeBar,
+  buildSandboxedHtmlSrcDoc,
+  canOpenArtifactFullscreen,
+  classifyArtifact,
+} from "./artifactPreview";
+
+function assert(condition: boolean, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`artifactPreview test failed: ${message}`);
+  }
+}
+
+const enc = new TextEncoder();
+
+function makeArtifact(overrides: Partial<WhiteboardArtifact> = {}): WhiteboardArtifact {
+  return {
+    artifactId: "art-html-1",
+    projectId: "proj-1",
+    title: "Telemetry Dashboard",
+    sha256: "a".repeat(64),
+    byteSize: 2048,
+    mimeType: "text/html",
+    provenance: {
+      kind: "repository",
+      branch: "main",
+      commitSha: "1234567890abcdef1234567890abcdef12345678",
+      relPath: "reports/dashboard.html",
+    },
+    sourceBranch: "main",
+    sourceCommitSha: "1234567890abcdef1234567890abcdef12345678",
+    sourceRelPath: "reports/dashboard.html",
+    pinnedBySeatId: "seat-1",
+    createdAt: "2026-12-06T12:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeSeat(overrides: Partial<SeatInstance> = {}): SeatInstance {
+  return {
+    seatId: "seat-1",
+    projectId: "proj-1",
+    presetId: "preset-1",
+    displayName: "Gemini",
+    harness: "acp",
+    modelSlug: "gemini-3.1-pro",
+    canonicalModelFamily: "gemini",
+    seatRole: "lead",
+    roleMonogram: null,
+    seatObjectId: "seat-obj-1",
+    approvalMode: "auto_workspace",
+    autonomyMode: "living",
+    trustProfile: "user_trusted",
+    lifecycleState: "active",
+    userAsleep: false,
+    userPaused: false,
+    ...overrides,
+  };
+}
+
+export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
+  let passed = 0;
+
+  // 1. HTML, Markdown, code, media, and unavailable classification.
+  {
+    const sampleHtml = "<!doctype html><html><body><h1>Hello</h1></body></html>";
+    const byMime = classifyArtifact("text/html; charset=utf-8", "reports/out", enc.encode(sampleHtml));
+    assert(byMime.kind === "html" && byMime.html === sampleHtml, "text/html MIME classifies as html");
+
+    const byXhtml = classifyArtifact("application/xhtml+xml", "reports/page.xml", enc.encode(sampleHtml));
+    assert(byXhtml.kind === "html", "application/xhtml+xml classifies as html");
+
+    const byHtmlExt = classifyArtifact("text/plain", "reports/SUMMARY.HTML", enc.encode(sampleHtml));
+    assert(byHtmlExt.kind === "html", ".HTML extension classifies as html even with text/plain MIME");
+
+    const byHtmExt = classifyArtifact("text/plain", "reports/legacy.htm", enc.encode("<p>ok</p>"));
+    assert(byHtmExt.kind === "html", ".htm extension classifies as html");
+
+    const plainTextWithTags = classifyArtifact("text/plain", "notes/snippet.txt", enc.encode("<div>not html file</div>"));
+    assert(plainTextWithTags.kind === "text", ".txt file stays plain text even if it mentions HTML tags");
+
+    const markdown = classifyArtifact("text/markdown", "docs/guide.md", enc.encode("# Title"));
+    assert(markdown.kind === "markdown", "markdown classifies as markdown");
+
+    const image = classifyArtifact("image/webp", "assets/crest.webp", new Uint8Array([1, 2, 3]));
+    assert(image.kind === "media" && image.media === "image", "image MIME classifies as media image");
+
+    const audio = classifyArtifact("audio/mpeg", "sounds/chime.mp3", new Uint8Array([1, 2, 3]));
+    assert(audio.kind === "media" && audio.media === "audio", "audio MIME classifies as media audio");
+
+    const nulBytes = classifyArtifact("text/html", "bad.html", new Uint8Array([60, 0, 62]));
+    assert(nulBytes.kind === "unavailable", "NUL byte rejects preview cleanly");
+
+    const invalidUtf8 = classifyArtifact("text/html", "bad.html", new Uint8Array([0xff, 0xfe]));
+    assert(invalidUtf8.kind === "unavailable", "invalid UTF-8 rejects preview cleanly");
+  }
+  passed += 1;
+
+  // 2. Strict HTML sandbox policy & CSP injection edge cases.
+  {
+    const tokens = HTML_ARTIFACT_SANDBOX.split(/\s+/).filter(Boolean);
+    assert(tokens.length === 1 && tokens[0] === "allow-scripts", "sandbox must ONLY allow-scripts");
+    assert(!HTML_ARTIFACT_SANDBOX.includes("allow-same-origin"), "sandbox must NEVER include allow-same-origin");
+    assert(!HTML_ARTIFACT_SANDBOX.includes("allow-top-navigation"), "sandbox must NEVER include allow-top-navigation");
+    assert(!HTML_ARTIFACT_SANDBOX.includes("allow-popups"), "sandbox must NEVER include allow-popups");
+    assert(!HTML_ARTIFACT_SANDBOX.includes("allow-forms"), "sandbox must NEVER include allow-forms");
+    assert(HTML_ARTIFACT_CSP.includes("connect-src 'none'"), "CSP must block outbound fetches");
+    assert(HTML_ARTIFACT_CSP.includes("frame-src 'none'"), "CSP must block nested frames");
+    assert(HTML_ARTIFACT_CSP.includes("form-action 'none'"), "CSP must block form actions");
+
+    const fullDoc = "<!DOCTYPE html><html><head><title>A</title></head><body>Hi</body></html>";
+    const injectedFull = buildSandboxedHtmlSrcDoc(fullDoc);
+    assert(injectedFull.startsWith("<!DOCTYPE html>"), "doctype must remain first");
+    assert(injectedFull.includes(`<head><meta http-equiv="Content-Security-Policy" content="${HTML_ARTIFACT_CSP}">`), "CSP meta inserted right after <head>");
+
+    const noHeadDoc = "<!doctype html><html lang=\"en\"><body>Hi</body></html>";
+    const injectedNoHead = buildSandboxedHtmlSrcDoc(noHeadDoc);
+    assert(injectedNoHead.includes(`<html lang="en"><head><meta http-equiv="Content-Security-Policy"`), "inserts <head> with CSP when <html> lacks <head>");
+
+    const commentSpoof = "<!-- <head> --><html><head><title>Real</title></head><body>ok</body></html>";
+    const injectedSpoof = buildSandboxedHtmlSrcDoc(commentSpoof);
+    assert(injectedSpoof.startsWith("<!-- <head> --><html><head><meta http-equiv=\"Content-Security-Policy\""), "ignores spoofed <head> inside leading comment");
+
+    const fragment = "\uFEFF<h1>Fragment</h1>";
+    const injectedFrag = buildSandboxedHtmlSrcDoc(fragment);
+    assert(injectedFrag.startsWith("<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\""), "wraps bare fragment and strips BOM");
+    assert(injectedFrag.includes("<body><h1>Fragment</h1></body></html>"), "preserves fragment body");
+  }
+  passed += 1;
+
+  // 3. Rendered iframe vs Source mode markup security checks.
+  {
+    const rawHtml = "<!doctype html><html><head></head><body><script>window.parent</script><p>Hi</p></body></html>";
+    const renderedMarkup = renderToStaticMarkup(
+      <ArtifactView content={{ kind: "html", html: rawHtml }} title="Demo HTML" large={false} htmlMode="rendered" />,
+    );
+    assert(renderedMarkup.includes("<iframe"), "rendered HTML mode outputs an iframe");
+    assert(renderedMarkup.includes('sandbox="allow-scripts"'), "iframe enforces sandbox=allow-scripts");
+    assert(!renderedMarkup.includes("allow-same-origin"), "iframe markup must never include allow-same-origin");
+    assert(renderedMarkup.includes('referrerPolicy="no-referrer"') || renderedMarkup.includes('referrerpolicy="no-referrer"'), "iframe enforces referrerPolicy=no-referrer");
+    assert(renderedMarkup.includes("Content-Security-Policy"), "iframe srcDoc includes injected CSP");
+
+    const sourceMarkup = renderToStaticMarkup(
+      <ArtifactView content={{ kind: "html", html: rawHtml }} title="Demo HTML" large={false} htmlMode="source" />,
+    );
+    assert(!sourceMarkup.includes("<iframe"), "source mode must not mount an iframe");
+    assert(sourceMarkup.includes("&lt;script&gt;window.parent&lt;/script&gt;"), "source mode escapes raw HTML safely inside text");
+
+    const toggleMarkup = renderToStaticMarkup(<HtmlModeBar mode="rendered" onChange={() => undefined} />);
+    assert(toggleMarkup.includes("Rendered") && toggleMarkup.includes("Source"), "HTML mode bar renders Rendered and Source buttons");
+    assert(toggleMarkup.includes('aria-pressed="true"') && toggleMarkup.includes('aria-pressed="false"'), "HTML mode bar tracks pressed state");
+    assert(toggleMarkup.includes("Sandboxed"), "HTML mode bar displays sandbox indicator");
+  }
+  passed += 1;
+
+  // 4. 1-click fullscreen state transitions & audio exclusion.
+  {
+    let state = initialArtifactViewState();
+    assert(!shouldLoadArtifactContent(state), "closed card does not eagerly load artifact bytes");
+
+    // Direct 1-click fullscreen without opening inline preview first.
+    state = artifactViewReducer(state, { type: "open_fullscreen" });
+    assert(state.fullscreenOpen && !state.previewOpen, "1-click fullscreen opens modal without forcing inline preview");
+    assert(shouldLoadArtifactContent(state), "opening fullscreen triggers artifact content loading");
+
+    state = artifactViewReducer(state, { type: "set_html_mode", mode: "source" });
+    assert(state.htmlMode === "source", "html mode switches cleanly to source");
+
+    state = artifactViewReducer(state, { type: "close_fullscreen" });
+    assert(!state.fullscreenOpen && !state.previewOpen, "closing fullscreen leaves inline preview collapsed");
+
+    // Inline preview + fullscreen + close keeps inline preview open.
+    state = artifactViewReducer(state, { type: "toggle_preview" });
+    assert(state.previewOpen && shouldLoadArtifactContent(state), "toggle_preview opens inline preview");
+    state = artifactViewReducer(state, { type: "open_fullscreen" });
+    state = artifactViewReducer(state, { type: "close_fullscreen" });
+    assert(state.previewOpen && !state.fullscreenOpen, "closing fullscreen preserves open inline preview");
+
+    assert(canOpenArtifactFullscreen(makeArtifact({ mimeType: "text/html" })), "HTML allows 1-click fullscreen");
+    assert(canOpenArtifactFullscreen(makeArtifact({ mimeType: "text/markdown", sourceRelPath: "a.md" })), "Markdown allows 1-click fullscreen");
+    assert(canOpenArtifactFullscreen(makeArtifact({ mimeType: "image/webp", sourceRelPath: "a.webp" })), "Image allows 1-click fullscreen");
+    assert(!canOpenArtifactFullscreen(makeArtifact({ mimeType: "audio/mpeg", sourceRelPath: "a.mp3" })), "Audio omits fullscreen button");
+    assert(!canOpenArtifactFullscreen(makeArtifact(), { kind: "unavailable" }), "Unavailable content disables fullscreen");
+  }
+  passed += 1;
+
+  // 5. Shared ArtifactCard / ArtifactList markup & provenance consistency.
+  {
+    const htmlArt = makeArtifact();
+    const audioArt = makeArtifact({
+      artifactId: "art-audio-1",
+      title: "Chime",
+      mimeType: "audio/mpeg",
+      sourceRelPath: "audio/chime.mp3",
+      provenance: { kind: "generated", producer: "synth", relPath: "audio/chime.mp3" },
+      createdAt: "2026-12-06T12:10:00.000Z",
+    });
+    const seat = makeSeat();
+    const cardHtml = renderToStaticMarkup(<ArtifactCard artifact={htmlArt} pinnedBy={seat} canPreview />);
+    assert(cardHtml.includes("Telemetry Dashboard"), "card renders artifact title");
+    assert(cardHtml.includes("text/html"), "card renders MIME badge");
+    assert(cardHtml.includes("Preview"), "card renders Preview button");
+    assert(cardHtml.includes('aria-label="Open in full screen"'), "card renders direct 1-click Open in full screen button");
+    assert(cardHtml.includes("Details"), "card renders Details toggle");
+    assert(cardHtml.includes("Copy path"), "card renders Copy path button");
+    assert(cardHtml.includes("Pinned by Gemini"), "card renders pinned-by seat");
+
+    const noPreviewCard = renderToStaticMarkup(<ArtifactCard artifact={htmlArt} pinnedBy={null} canPreview={false} />);
+    assert(!noPreviewCard.includes('aria-label="Open in full screen"'), "card hides fullscreen button when preview capability is off");
+    assert(noPreviewCard.includes("Pinned by the Guild Master"), "card renders Guild Master fallback when pinnedBy is null");
+
+    const audioCard = renderToStaticMarkup(<ArtifactCard artifact={audioArt} pinnedBy={null} canPreview />);
+    assert(audioCard.includes("Preview"), "audio card still offers inline Preview");
+    assert(!audioCard.includes('aria-label="Open in full screen"'), "audio card omits fullscreen button");
+    assert(audioCard.includes("Generated by synth"), "generated provenance displays producer");
+
+    const resolvedGen = resolveArtifactProvenance(audioArt);
+    assert(resolvedGen.producer === "synth" && resolvedGen.branch === null && resolvedGen.relPath === "audio/chime.mp3", "resolves generated provenance");
+
+    const sorted = sortArtifactsNewestFirst([htmlArt, audioArt]);
+    assert(sorted[0]?.artifactId === "art-audio-1", "sortArtifactsNewestFirst puts newer artifact first");
+
+    const emptyList = renderToStaticMarkup(<ArtifactList artifacts={[]} emptyMessage="Nothing pinned" />);
+    assert(emptyList.includes("Nothing pinned"), "ArtifactList renders empty message");
+  }
+  passed += 1;
+
+  // 6. Demo HTML artifact reads and classifies end-to-end.
+  {
+    const demoResult = await readDemoArtifact(DEMO_ARTIFACTS.telemetryReport.artifactId);
+    assert(demoResult.mime === "text/html", "demo HTML artifact serves text/html MIME");
+    const classified = classifyArtifact(demoResult.mime, DEMO_ARTIFACTS.telemetryReport.relPath, demoResult.bytes);
+    assert(classified.kind === "html", "demo HTML artifact classifies as html");
+    assert(classified.html.includes("Sprint Telemetry Report"), "demo HTML artifact includes expected report content");
+    assert(!classified.html.includes("\u2014"), "demo HTML artifact contains zero em-dashes");
+  }
+  passed += 1;
+
+  return { passed };
+}

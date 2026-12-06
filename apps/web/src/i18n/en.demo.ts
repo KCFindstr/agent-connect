@@ -108,6 +108,7 @@ export const enDemo = {
   "demo.wb.core.art1": "HUD layout spec",
   "demo.wb.core.art2": "Approval gate diff",
   "demo.wb.core.art3": "Crest mock",
+  "demo.wb.core.art4": "Sprint telemetry report",
   "demo.wb.art.post1": "Palette research filed. Pod has no physical whiteboard yet: place one in Build Mode!",
   "demo.wb.art.task1.title": "Collect PCR-style lighting references",
   "demo.wb.art.task1.desc": "Morning · afternoon · lantern evening.",
