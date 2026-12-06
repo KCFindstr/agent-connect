@@ -1,8 +1,6 @@
 import type {
   ArtifactId,
-  DeliveryId,
   IsoTimestamp,
-  PolicyRevision,
   ProjectId,
   RootCausalId,
   SeatId,
@@ -79,28 +77,6 @@ export interface WhiteboardArtifact {
 }
 
 export type MessageMode = "notify" | "ask" | "handoff";
-
-export type OutboxDeliveryStatus =
-  | "pending"
-  | "delivered"
-  | "acked"
-  | "expired";
-
-export interface OutboxDelivery {
-  deliveryId: DeliveryId;
-  idempotencyKey: string;
-  rootId: RootCausalId;
-  parentDeliveryId: DeliveryId | null;
-  branchAncestors?: SeatId[];
-  fromSeatId: SeatId;
-  toSeatId: SeatId;
-  effectKind: MessageMode;
-  payload: Record<string, unknown>;
-  policyRevision: PolicyRevision;
-  status: OutboxDeliveryStatus;
-  createdAt: IsoTimestamp;
-  expiresAt: IsoTimestamp;
-}
 
 export interface WhiteboardPostResult extends WhiteboardPost {
   undelivered: SeatId[];

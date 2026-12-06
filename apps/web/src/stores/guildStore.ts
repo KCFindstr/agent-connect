@@ -33,7 +33,6 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   confirmedSettings: null,
   remoteApprovalPolicy: null,
   requireStepUpForHighRisk: null,
-  companionPodFields: {},
   companionDevices: [],
   orphanedProjects: [],
   activityHints: {},

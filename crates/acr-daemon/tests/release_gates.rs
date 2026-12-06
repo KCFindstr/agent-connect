@@ -1747,97 +1747,6 @@ async fn p0_01_live_dispatch_worker_executes_queued_operations() {
     daemon.graceful_shutdown().await.unwrap();
 }
 
-/// P0-02 Regression: Existing v1 SQLite database migrates cleanly to v2 with online backup,
-/// replacing the stale v1 operation-slot index and worktree lease triggers.
-#[tokio::test]
-async fn p0_02_v1_to_v2_migration_replaces_stale_index_and_triggers() {
-    let dir = unique_temp_dir("p0-02-v1-upgrade");
-    let db_path = dir.join("guild.sqlite");
-
-    // Create a genuine v1 database seeded with old v1 unique index that blocked >1 queued op.
-    {
-        let opts = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../acr-core/migrations/0001_init.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP INDEX IF EXISTS idx_unique_live_operation_per_seat_thread")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "CREATE UNIQUE INDEX idx_unique_live_operation_per_seat_thread
-             ON operations(seat_id, target_thread_key)
-             WHERE state IN ('queued', 'dispatching', 'accepted', 'cancelling', 'indeterminate')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT OR REPLACE INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES ('schema_version', '1', '2026-11-24T00:00:00Z', 1), ('daemon_epoch', '1', '2026-11-24T00:00:00Z', 1)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool.close().await;
-    }
-
-    // Reopen with current SqliteStore -> must back up v1 DB and upgrade to latest schema version.
-    let store = SqliteStore::open(&db_path, false).await.unwrap();
-    store.seed_starter_campus_if_empty().await.unwrap();
-    let version: String =
-        sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'schema_version'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(version, acr_core::store::SCHEMA_VERSION.to_string());
-
-    // Pre-migration online backup file must exist in the same directory.
-    let has_backup = std::fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .contains(".v1.pre-migration-")
-        });
-    assert!(has_backup, "expected pre-migration v1 backup file");
-
-    // Two queued operations on the same seat/thread must now coexist cleanly (v2 index active!).
-    for idx in 1..=2 {
-        store
-            .admit_operation(
-                &Principal::Desktop,
-                &OperationAdmissionRequest {
-                    attachment_ids: Vec::new(),
-                    client_request_id: format!("v2-q-{idx}"),
-                    target: DispatchTarget::Seat {
-                        seat_id: "seat-gpt-lead".into(),
-                    },
-                    input: PromptInputEnvelope::LiteralPrompt {
-                        text: format!("queued prompt {idx}"),
-                        attributed_context: vec![],
-                    },
-                    expected_turn_id: None,
-                    mentions: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-    }
-
-    store.close().await;
-    drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// P0-05 Regression: Hardened `--dev-http` rejects DNS-rebinding Host, foreign Origin, and missing token.
 #[tokio::test]
 async fn p0_05_dev_http_host_origin_and_token_hardening() {
@@ -1945,8 +1854,8 @@ async fn p0_10_mcp_task_mutation_blocked_across_projects() {
     let daemon = seeded_test_daemon().await;
     // Create a second independent project and a task inside it.
     sqlx::query(
-        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-         VALUES ('proj-other', 'Other Pod', '#38BDF8', '◆', 'guild_swarm', 0, 1, '2026-11-24T00:00:00Z', 1)",
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+         VALUES ('proj-other', 'Other Pod', '#38BDF8', '◆', 'guild_swarm', 1, '2026-11-24T00:00:00Z', 1)",
     )
     .execute(daemon.db_pool())
     .await
@@ -2173,8 +2082,8 @@ async fn p0_07_companion_project_scope_isolation() {
 
     let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
     sqlx::query(
-        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-         VALUES ('proj-secret', 'Secret Pod', '#EF4444', '▲', 'guild_swarm', 0, 1, '2026-11-24T00:00:00Z', 1)",
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+         VALUES ('proj-secret', 'Secret Pod', '#EF4444', '▲', 'guild_swarm', 1, '2026-11-24T00:00:00Z', 1)",
     )
     .execute(daemon.db_pool())
     .await
@@ -2332,144 +2241,6 @@ async fn p1_18_build_restore_undo_preserves_desk_coords_and_orphan_state() {
         .await
         .unwrap();
     assert!(proj.orphaned_at.is_some());
-}
-
-/// R3 P0-02 + P1-09 + P1-15 Regression: Upgrades a DB at v2 with the broken `created_by_seat_id`
-/// trigger -> v3, proves unreferenced seat deletion succeeds, artifact-author seat deletion is
-/// rejected, reverse topology guards hold, and fractional `conn_gen` (REAL 1.5) is rejected.
-#[tokio::test]
-async fn r3_p0_02_v2_broken_trigger_upgrade_and_topology_guards() {
-    let dir = std::env::temp_dir().join(format!("acr-r3-p0-02-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db_path = dir.join("guild.sqlite");
-
-    // Simulate a database stuck at schema v2 with the old buggy `created_by_seat_id` trigger.
-    {
-        let opts = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../acr-core/migrations/0001_init.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!(
-            "../../acr-core/migrations/0002_harden_slots_and_triggers.sql"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
-        // Inject the exact R2 broken trigger referencing `created_by_seat_id`!
-        sqlx::raw_sql(
-            "DROP TRIGGER IF EXISTS trg_seat_instances_protect_pinned_artifacts;
-             CREATE TRIGGER trg_seat_instances_protect_pinned_artifacts
-             BEFORE DELETE ON seat_instances
-             WHEN EXISTS (SELECT 1 FROM whiteboard_artifacts WHERE created_by_seat_id = OLD.seat_id)
-             BEGIN
-                 SELECT RAISE(ABORT, 'broken v2 trigger');
-             END;",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT OR REPLACE INTO daemon_meta (key, value, updated_at, updated_at_ms)
-             VALUES ('schema_version', '2', '2026-11-24T00:00:00Z', 1),
-                    ('daemon_epoch', '1', '2026-11-24T00:00:00Z', 1)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool.close().await;
-    }
-
-    // Reopen -> upgrades v2 -> latest atomically and repairs the broken trigger!
-    let store = SqliteStore::open(&db_path, false).await.unwrap();
-    store.seed_starter_campus_if_empty().await.unwrap();
-    let ver: String =
-        sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'schema_version'")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-    assert_eq!(ver, acr_core::store::SCHEMA_VERSION.to_string());
-
-    // 1. Deleting an unreferenced seat MUST succeed (would have failed with `no such column: created_by_seat_id` before!).
-    sqlx::query(
-        "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused)
-         VALUES ('seat-temp-del', 'proj-starter-guild', 'preset-gpt', 'Temp', 'codex', 'temp_family', 'gpt-5', 'lead', 'retired', 'manual', 'work_focused', 'untrusted', 0, 0)",
-    )
-    .execute(store.pool())
-    .await
-    .unwrap();
-    let del_ok = sqlx::query("DELETE FROM seat_instances WHERE seat_id = 'seat-temp-del'")
-        .execute(store.pool())
-        .await;
-    assert!(
-        del_ok.is_ok(),
-        "unreferenced seat deletion must succeed: {del_ok:?}"
-    );
-
-    // 2. Pin an artifact by `seat-gpt-lead`, then prove deleting `seat-gpt-lead` is REJECTED by `pinned_by_seat_id` guard!
-    store
-        .pin_whiteboard_artifact(
-            &"proj-starter-guild".into(),
-            "Spec",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            12,
-            "text/plain",
-            ArtifactProvenance::Generated {
-                producer: "test".into(),
-                rel_path: "spec.txt".into(),
-            },
-            "/tmp/blob",
-            Some(&"seat-gpt-lead".into()),
-        )
-        .await
-        .unwrap();
-    assert!(
-        sqlx::query("DELETE FROM seat_instances WHERE seat_id = 'seat-gpt-lead'")
-            .execute(store.pool())
-            .await
-            .is_err(),
-        "deleting artifact author seat must be blocked"
-    );
-
-    // 3. P1-09: Deleting a designated Whiteboard without clearing projects.whiteboard_object_id MUST fail!
-    assert!(
-        sqlx::query("DELETE FROM town_objects WHERE id = 'obj-whiteboard-1'")
-            .execute(store.pool())
-            .await
-            .is_err(),
-        "deleting designated whiteboard object while referenced by project must be blocked"
-    );
-
-    // 4. P1-09: Moving a seat's referenced desk to NULL/another project MUST fail!
-    assert!(
-        sqlx::query("UPDATE town_objects SET project_id = NULL WHERE id = 'obj-desk-claude'")
-            .execute(store.pool())
-            .await
-            .is_err(),
-        "moving seat-referenced desk out of seat's project must be blocked"
-    );
-
-    // 5. P1-15: Fractional `conn_gen = 1.5` (SQLite REAL storage class) MUST be rejected!
-    assert!(
-        sqlx::query(
-            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, canonical_cwd, trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms)
-             VALUES ('conn-frac', 'seat-claude-lead', 'claude_code', '2.1', 'h', 'C:\\repo', 'untrusted', 1, 1.5, '2026-11-24T00:00:00Z', 1)",
-        )
-        .execute(store.pool())
-        .await
-        .is_err(),
-        "fractional REAL conn_gen must be rejected by integer storage trigger"
-    );
-
-    store.close().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// R3 P0-04 + P1-14 Regression: Approval retry with mutated `choiceId` or answers is rejected
@@ -2663,8 +2434,8 @@ async fn r3_p0_07_enrollment_preserves_mandatory_resource_scopes() {
 
     let daemon = DaemonHandle::bootstrap(cfg).await.unwrap();
     sqlx::query(
-        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-         VALUES ('proj-other', 'Other Pod', '#EF4444', '▲', 'guild_swarm', 0, 1, '2026-11-24T00:00:00Z', 1)",
+        "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+         VALUES ('proj-other', 'Other Pod', '#EF4444', '▲', 'guild_swarm', 1, '2026-11-24T00:00:00Z', 1)",
     )
     .execute(daemon.db_pool())
     .await
@@ -4072,7 +3843,6 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
                 accent_color: Some("#2563EB".into()),
                 shape_glyph: Some("◆".into()),
                 collaboration_mode: Some(CollaborationMode::HybridIsolated),
-                allow_multiple_seats_per_family: Some(false),
                 expected_daemon_epoch: None,
                 ..Default::default()
             },
@@ -4084,7 +3854,6 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
         updated.collaboration_mode,
         CollaborationMode::HybridIsolated
     );
-    assert!(updated.allow_multiple_seats_per_family);
     assert_eq!(updated.policy_revision, 2);
 
     daemon
@@ -4156,106 +3925,8 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
 #[tokio::test]
 async fn sol_review_polish_r2_p1_and_p2_invariants() {
     use acr_core::domain::{ProjectPod, UpdateProjectRequest};
-    use acr_core::store::MIGRATIONS;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
     let dir = unique_temp_dir("sol-r2");
-
-    async fn build_v4_db(path: &std::path::Path, extra_sql: &str) {
-        let opts = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
-        for m in MIGRATIONS.iter().filter(|m| m.version <= 4) {
-            sqlx::raw_sql(m.sql).execute(&pool).await.unwrap();
-        }
-        let now = Utc::now();
-        sqlx::query(
-            "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
-             VALUES ('schema_version', '4', ?, ?)
-             ON CONFLICT(key) DO UPDATE SET value = '4', updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(now.to_rfc3339())
-        .bind(now.timestamp_millis())
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::raw_sql(extra_sql).execute(&pool).await.unwrap();
-        pool.close().await;
-    }
-
-    // ── P1 #3 & P2 #12: v4->v5 migration with fractional rot normalization, rollback FK check & budget CHECKs ──
-    {
-        let db_ok = dir.join("v4-fractional-rot.sqlite3");
-        build_v4_db(
-            &db_ok,
-            "INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
-             VALUES ('obj-frac', 'decor', 'prop_plant', 1, 1, 1.5, NULL, '{}');",
-        )
-        .await;
-
-        let store = SqliteStore::open(&db_ok, false).await.unwrap();
-        let fk_on: i64 = sqlx::query_scalar("PRAGMA foreign_keys;")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert_eq!(fk_on, 1, "foreign_keys MUST remain ON after v5 rebuild");
-
-        let objs = store.list_objects().await.unwrap();
-        let migrated = objs.into_iter().find(|o| o.id == "obj-frac").unwrap();
-        assert_eq!(
-            migrated.rot, 2,
-            "legacy fractional rot 1.5 rounds to axial 2"
-        );
-
-        // Verify v5 SQLite budget CHECKs reject overflow/non-numeric/infinity values on valid baseline rows.
-        let now_iso = Utc::now().to_rfc3339();
-        let now_ms = Utc::now().timestamp_millis();
-        for (pid, col, val_sql) in [
-            ("p-bad-1", "max_turns_per_hour", "4294967296"),
-            ("p-bad-2", "max_spend_usd_per_day", "'abc'"),
-            ("p-bad-3", "max_spend_usd_per_day", "9e999"),
-        ] {
-            let sql = format!(
-                "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, {col}, created_at, created_at_ms)
-                 VALUES ('{pid}', 'Bad', '#000', '●', 'hybrid_isolated', {val_sql}, ?, ?)"
-            );
-            let err = sqlx::query(&sql)
-                .bind(&now_iso)
-                .bind(now_ms)
-                .execute(store.pool())
-                .await
-                .expect_err("invalid budget column value MUST violate SQLite CHECK constraint");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("CHECK constraint failed"),
-                "expected CHECK constraint error for {pid}, got: {msg}"
-            );
-        }
-    }
-
-    {
-        let db_bad = dir.join("v4-unrepairable-rot.sqlite3");
-        build_v4_db(
-            &db_bad,
-            "PRAGMA ignore_check_constraints = ON;
-             INSERT INTO town_objects (id, kind, asset_id, gx, gz, rot, project_id, metadata_json)
-             VALUES ('obj-corrupt-rot', 'decor', 'prop_plant', 1, 1, 9.5, NULL, '{}');
-             PRAGMA ignore_check_constraints = OFF;",
-        )
-        .await;
-
-        let err = match SqliteStore::open(&db_bad, false).await {
-            Ok(_) => panic!("unrepairable rot=9.5 MUST fail v5 migration cleanly"),
-            Err(err) => err,
-        };
-        assert!(err.to_string().contains("obj-corrupt-rot"));
-    }
 
     // Old desktop payloads can include retired keys without affecting metadata updates.
     {
@@ -4556,14 +4227,7 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         "escaped gitdir: outside repo must never be read"
     );
 
-    // Legacy project caps never block desktop admission or causal wake reservation.
-    sqlx::query(
-        "UPDATE projects SET max_turns_per_hour = 1, max_tokens_per_hour = 1,
-                 max_spend_usd_per_day = 0.0 WHERE id = 'proj-starter-guild'",
-    )
-    .execute(daemon.store().pool())
-    .await
-    .unwrap();
+    // Desktop admission succeeds without project caps.
     let first_op = daemon
         .store()
         .admit_operation(
@@ -4665,7 +4329,6 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
         accent_color: "#0EA5E9".into(),
         shape_glyph: "▲".into(),
         collaboration_mode: CollaborationMode::HybridIsolated,
-        allow_multiple_seats_per_family: false,
         coordinator_seat_id: None,
         whiteboard_object_id: None,
         policy_revision: 1,
@@ -5302,7 +4965,6 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                     accent_color: "#22C55E".into(),
                     shape_glyph: "■".into(),
                     collaboration_mode: CollaborationMode::HybridIsolated,
-                    allow_multiple_seats_per_family: false,
                     coordinator_seat_id: None,
                     whiteboard_object_id: None,
                     policy_revision: 1,
@@ -11803,549 +11465,6 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn sol_review_polish_r16_v4_legacy_codex_watermark_upgrade_and_replay() {
-    use acr_core::store::MIGRATIONS;
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-    let dir = unique_temp_dir("sol-r16");
-    let db_path = dir.join("v4-legacy.sqlite");
-    let now = Utc::now();
-    let now_rfc = now.to_rfc3339();
-    let now_ms = now.timestamp_millis();
-
-    // ── 1. Real v4 -> v5 on-disk upgrade backfill + zero double-count on replay (120 -> 120 -> 130) ──
-    {
-        let opts = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true)
-            .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
-        for m in MIGRATIONS.iter().filter(|m| m.version <= 4) {
-            sqlx::raw_sql(m.sql).execute(&pool).await.unwrap();
-            sqlx::query(
-                "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
-                 VALUES ('schema_version', ?, ?, ?)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",
-            )
-            .bind(m.version.to_string())
-            .bind(&now_rfc)
-            .bind(now_ms)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        // Seed v4 project, seat, harness_sessions(conn_gen=1, harness_session_id='thr-v4-legacy'),
-        // and a legacy Codex cumulative_watermark usage_samples row (`codex-tu-g1-turn-1-seq-1`, 120 tokens)!
-        sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-             VALUES ('proj-v4', 'Legacy V4', '/tmp/v4', '#4B9CE2', 'circle', 'guild_swarm', 0, 1, ?, ?)",
-        )
-        .bind(&now_rfc)
-        .bind(now_ms)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO agent_presets (id, name, harness, canonical_model_family, model_slug, default_approval_mode, default_autonomy_mode, character_skin_id)
-             VALUES ('preset-codex-v4', 'Codex V4', 'codex', 'openai:gpt', 'gpt-5.4', 'manual', 'work_focused', 'avatar-gpt')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile)
-             VALUES ('seat-v4-codex', 'proj-v4', 'preset-codex-v4', 'Codex Seat', 'codex', 'openai:gpt', 'gpt-5.4', 'lead', 'active', 'manual', 'work_focused', 'user_trusted')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, harness_session_id, canonical_cwd, trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms)
-             VALUES ('conn-v4-1', 'seat-v4-codex', 'codex', '0.167.0', 'h-v4', 'thr-v4-legacy', '/tmp/v4', 'user_trusted', 1, 1, ?, ?)",
-        )
-        .bind(&now_rfc)
-        .bind(now_ms)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO usage_samples (id, seat_id, harness, model_slug, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
-             VALUES ('legacy-u-1', 'seat-v4-codex', 'codex', 'gpt-5.4', 'turn-1', '', 'codex-tu-g1-turn-1-seq-1', 'cumulative_watermark', 80, 40, 0, 0, 0.12, ?, ?)",
-        )
-        .bind(&now_rfc)
-        .bind(now_ms)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // R17 P1 cross-epoch fixture on dedicated project/seat sharing `conn_gen = 1`:
-        // - Pre-session sample (400 tokens, t - 20s) MUST NOT seed epoch 1 (no earliest-session fallback).
-        // - Closed epoch-1 bound session (`thr-v4-ce-1`, created t - 10s, closed t - 6s) with 120-token sample at t - 8s.
-        // - Post-close sample (500 tokens, t - 5s) MUST NOT seed epoch 1 (`observed_at > closed_at`).
-        // - Unbound epoch-2 session (`harness_session_id = NULL`, created t - 4s) sharing `g1` with 300-token sample at t - 2s MUST NOT seed epoch 1.
-        let t_pre = now - chrono::Duration::seconds(20);
-        let t_ep1_open = now - chrono::Duration::seconds(10);
-        let t_ep1_sample = now - chrono::Duration::seconds(8);
-        let t_ep1_close = now - chrono::Duration::seconds(6);
-        let t_after_close = now - chrono::Duration::seconds(5);
-        let t_ep2_open = now - chrono::Duration::seconds(4);
-        let t_ep2_sample = now - chrono::Duration::seconds(2);
-
-        sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-             VALUES ('proj-v4-ce', 'Legacy V4 CrossEpoch', '/tmp/v4-ce', '#4B9CE2', 'circle', 'guild_swarm', 0, 1, ?, ?)",
-        )
-        .bind(&now_rfc)
-        .bind(now_ms)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile)
-             VALUES ('seat-v4-ce', 'proj-v4-ce', 'preset-codex-v4', 'Codex CE Seat', 'codex', 'openai:gpt', 'gpt-5.4', 'lead', 'active', 'manual', 'work_focused', 'user_trusted')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, harness_session_id, canonical_cwd, trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms, closed_at)
-             VALUES ('conn-ce-ep1', 'seat-v4-ce', 'codex', '0.167.0', 'h-v4', 'thr-v4-ce-1', '/tmp/v4-ce', 'user_trusted', 1, 1, ?, ?, ?)",
-        )
-        .bind(t_ep1_open.to_rfc3339())
-        .bind(t_ep1_open.timestamp_millis())
-        .bind(t_ep1_close.to_rfc3339())
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, harness_session_id, canonical_cwd, trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms, closed_at)
-             VALUES ('conn-ce-ep2', 'seat-v4-ce', 'codex', '0.167.0', 'h-v4', NULL, '/tmp/v4-ce', 'user_trusted', 2, 1, ?, ?, NULL)",
-        )
-        .bind(t_ep2_open.to_rfc3339())
-        .bind(t_ep2_open.timestamp_millis())
-        .execute(&pool)
-        .await
-        .unwrap();
-        for (id, turn, frame, inp, outp, cost, ts) in [
-            (
-                "ce-pre-400",
-                "turn-pre",
-                "codex-tu-g1-pre-seq-1",
-                250_i64,
-                150_i64,
-                0.40_f64,
-                t_pre,
-            ),
-            (
-                "ce-ep1-120",
-                "turn-ep1",
-                "codex-tu-g1-ep1-seq-1",
-                80_i64,
-                40_i64,
-                0.12_f64,
-                t_ep1_sample,
-            ),
-            (
-                "ce-after-close-500",
-                "turn-ac",
-                "codex-tu-g1-ac-seq-1",
-                300_i64,
-                200_i64,
-                0.50_f64,
-                t_after_close,
-            ),
-            (
-                "ce-ep2-unbound-300",
-                "turn-ep2",
-                "codex-tu-g1-ep2-seq-1",
-                200_i64,
-                100_i64,
-                0.30_f64,
-                t_ep2_sample,
-            ),
-        ] {
-            sqlx::query(
-                "INSERT INTO usage_samples (id, seat_id, harness, model_slug, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
-                 VALUES (?, 'seat-v4-ce', 'codex', 'gpt-5.4', ?, '', ?, 'cumulative_watermark', ?, ?, 0, 0, ?, ?, ?)",
-            )
-            .bind(id)
-            .bind(turn)
-            .bind(frame)
-            .bind(inp)
-            .bind(outp)
-            .bind(cost)
-            .bind(ts.to_rfc3339())
-            .bind(ts.timestamp_millis())
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        pool.close().await;
-    }
-
-    // Upgrade v4 -> v5 via `SqliteStore::open`!
-    let store = SqliteStore::open(&db_path, false).await.unwrap();
-    // Keep a legacy hourly cap in the row through both replay and admission.
-    sqlx::query("UPDATE projects SET max_tokens_per_hour = 125 WHERE id = 'proj-v4'")
-        .execute(store.pool())
-        .await
-        .unwrap();
-
-    // Historical v4 row MUST remain visible!
-    let history = store.list_usage_samples(50).await.unwrap();
-    assert!(
-        history
-            .iter()
-            .any(|u| u.id == "legacy-u-1" && u.input_tokens == 80 && u.output_tokens == 40),
-        "historical v4 usage row must remain visible after v5 upgrade: {history:?}"
-    );
-
-    // 1A. Replay unchanged 120-token watermark (80 + 40) on resumed thread under v5 durable key -> MUST add 0!
-    store
-        .record_usage_sample(&UsageSample {
-            id: "v5-replay-120".into(),
-            seat_id: "seat-v4-codex".into(),
-            harness: HarnessKind::Codex,
-            model_slug: "gpt-5.4".into(),
-            actual_model: None,
-            harness_turn_id: "turn-resumed-1".into(),
-            child_id: None,
-            child_key: String::new(),
-            source_frame_id: "codex-thread-thr-v4-legacy-cum".into(),
-            accounting_mode: UsageAccountingMode::CumulativeWatermark,
-            input_tokens: 80,
-            output_tokens: 40,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            estimated_cost_usd: Some(0.12),
-            cost_source: acr_core::ledgers::UsageCostSource::Reported,
-            is_cumulative: true,
-            observed_at: Utc::now(),
-        })
-        .await
-        .unwrap();
-
-    // A legacy project cap does not affect admission before or after a usage increase.
-    let adm_120 = store
-        .admit_operation(
-            &Principal::Desktop,
-            &OperationAdmissionRequest {
-                attachment_ids: Vec::new(),
-                client_request_id: "r16-v4-budget-check-120".into(),
-                target: DispatchTarget::Seat {
-                    seat_id: "seat-v4-codex".into(),
-                },
-                input: PromptInputEnvelope::LiteralPrompt {
-                    text: "admit after unchanged usage replay".into(),
-                    attributed_context: vec![],
-                },
-                expected_turn_id: None,
-                mentions: Vec::new(),
-            },
-        )
-        .await;
-    assert!(
-        adm_120.is_ok(),
-        "admission after unchanged usage replay: {adm_120:?}"
-    );
-
-    // 1B. Advance 120 -> 130 (85 + 45) -> MUST add exactly 10 (total = 130)!
-    store
-        .record_usage_sample(&UsageSample {
-            id: "v5-advance-130".into(),
-            seat_id: "seat-v4-codex".into(),
-            harness: HarnessKind::Codex,
-            model_slug: "gpt-5.4".into(),
-            actual_model: None,
-            harness_turn_id: "turn-resumed-2".into(),
-            child_id: None,
-            child_key: String::new(),
-            source_frame_id: "codex-thread-thr-v4-legacy-cum".into(),
-            accounting_mode: UsageAccountingMode::CumulativeWatermark,
-            input_tokens: 85,
-            output_tokens: 45,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            estimated_cost_usd: Some(0.13),
-            cost_source: acr_core::ledgers::UsageCostSource::Reported,
-            is_cumulative: true,
-            observed_at: Utc::now(),
-        })
-        .await
-        .unwrap();
-
-    let after_130 = store.list_usage_samples(50).await.unwrap();
-    let delta_rows: Vec<&UsageSample> = after_130
-        .iter()
-        .filter(|u| u.accounting_mode == UsageAccountingMode::Delta)
-        .collect();
-    assert_eq!(
-        delta_rows.len(),
-        1,
-        "120->120 must emit 0 deltas and 120->130 must emit exactly 1 delta of 10 tokens: {after_130:?}"
-    );
-    assert_eq!(delta_rows[0].input_tokens, 5);
-    assert_eq!(delta_rows[0].output_tokens, 5);
-
-    // The stored cap is below observed usage and admission still succeeds.
-    let adm_130 = store
-        .admit_operation(
-            &Principal::Desktop,
-            &OperationAdmissionRequest {
-                attachment_ids: Vec::new(),
-                client_request_id: "r16-v4-budget-check-130".into(),
-                target: DispatchTarget::Seat {
-                    seat_id: "seat-v4-codex".into(),
-                },
-                input: PromptInputEnvelope::LiteralPrompt {
-                    text: "admit after usage increases".into(),
-                    attributed_context: vec![],
-                },
-                expected_turn_id: None,
-                mentions: Vec::new(),
-            },
-        )
-        .await;
-    assert!(
-        adm_130.is_ok(),
-        "admission must ignore the legacy 125-token cap"
-    );
-
-    // 1C. R17 P1 cross-epoch v4 -> v5 verification: closed epoch-1 (120) + pre-session (400) +
-    // post-close (500) + unbound epoch-2 (300) sharing `g1` MUST seed `thr-v4-ce-1` at 120 (NOT 300/400/500),
-    // keep all 4 historical rows visible, emit 0 on 120 replay, and emit +10 on 120 -> 130!
-    let (ce_wm_in, ce_wm_out): (i64, i64) = sqlx::query_as(
-        "SELECT input_tokens, output_tokens FROM usage_samples
-         WHERE seat_id = 'seat-v4-ce'
-           AND harness_turn_id = '__watermark__'
-           AND source_frame_id = 'codex-thread-thr-v4-ce-1-cum'",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        (ce_wm_in, ce_wm_out),
-        (80, 40),
-        "epoch-1 watermark must be seeded at 120 (80+40), never polluted by pre-session/post-close/unbound-epoch-2 rows"
-    );
-    let ce_visible_history: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM usage_samples
-         WHERE seat_id = 'seat-v4-ce'
-           AND harness_turn_id != '__watermark__'
-           AND accounting_mode = 'cumulative_watermark'",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        ce_visible_history, 4,
-        "all 4 historical legacy rows (including unresolved ones) must remain visible"
-    );
-    store
-        .record_usage_sample(&UsageSample {
-            id: "ce-advance-130".into(),
-            seat_id: "seat-v4-ce".into(),
-            harness: HarnessKind::Codex,
-            model_slug: "gpt-5.4".into(),
-            actual_model: None,
-            harness_turn_id: "turn-ce-resumed".into(),
-            child_id: None,
-            child_key: String::new(),
-            source_frame_id: "codex-thread-thr-v4-ce-1-cum".into(),
-            accounting_mode: UsageAccountingMode::CumulativeWatermark,
-            input_tokens: 85,
-            output_tokens: 45,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            estimated_cost_usd: Some(0.13),
-            cost_source: acr_core::ledgers::UsageCostSource::Reported,
-            is_cumulative: true,
-            observed_at: Utc::now(),
-        })
-        .await
-        .unwrap();
-    let ce_added_tokens: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_samples
-         WHERE seat_id = 'seat-v4-ce' AND accounting_mode = 'delta'",
-    )
-    .fetch_one(store.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        ce_added_tokens, 10,
-        "epoch-1 thread advancing 120 -> 130 must charge +10 tokens (never suppressed by unbound epoch-2's 300)"
-    );
-    store.close().await;
-
-    // ── 2. Runtime fallback on already-v5 DB with legacy `codex-tu-g7-*` rows (incl. cross-epoch `g7` collision) ──
-    {
-        let daemon = seeded_test_daemon().await;
-        // Epoch 1 bound session (created at t0, closed at t2) with sample at t1 (t0 <= t1 <= t2).
-        let fb_t_pre = Utc::now() - chrono::Duration::seconds(20);
-        let fb_t0 = Utc::now() - chrono::Duration::seconds(10);
-        let fb_t1 = Utc::now() - chrono::Duration::seconds(8);
-        let fb_t2 = Utc::now() - chrono::Duration::seconds(6);
-        let fb_t_after_close = Utc::now() - chrono::Duration::seconds(5);
-        let fb_t3 = Utc::now() - chrono::Duration::seconds(4);
-        let fb_t4 = Utc::now() - chrono::Duration::seconds(2);
-
-        sqlx::query(
-            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, harness_session_id, canonical_cwd, trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms, closed_at)
-             VALUES ('conn-r16-fb-ep1', 'seat-gpt-lead', 'codex', '0.167.0', 'h-r16', 'thr-v5-fallback', 'C:\\repo', 'user_trusted', 1, 7, ?, ?, ?)",
-        )
-        .bind(fb_t0.to_rfc3339())
-        .bind(fb_t0.timestamp_millis())
-        .bind(fb_t2.to_rfc3339())
-        .execute(daemon.store().pool())
-        .await
-        .unwrap();
-        // Epoch 2 unbound session sharing `conn_gen = 7` with 300-token sample at t4.
-        sqlx::query(
-            "INSERT INTO harness_sessions (connection_id, seat_id, harness, cli_version, schema_hash, harness_session_id, canonical_cwd, trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms, closed_at)
-             VALUES ('conn-r16-fb-ep2', 'seat-gpt-lead', 'codex', '0.167.0', 'h-r16', NULL, 'C:\\repo', 'user_trusted', 2, 7, ?, ?, NULL)",
-        )
-        .bind(fb_t3.to_rfc3339())
-        .bind(fb_t3.timestamp_millis())
-        .execute(daemon.store().pool())
-        .await
-        .unwrap();
-        for (id, turn, frame, inp, outp, cost, ts) in [
-            (
-                "legacy-fb-pre-400",
-                "turn-pre",
-                "codex-tu-g7-pre-seq-1",
-                250_i64,
-                150_i64,
-                0.40_f64,
-                fb_t_pre,
-            ),
-            (
-                "legacy-fb-1",
-                "turn-old",
-                "codex-tu-g7-turn-old-seq-1",
-                80_i64,
-                40_i64,
-                0.12_f64,
-                fb_t1,
-            ),
-            (
-                "legacy-fb-ac-500",
-                "turn-ac",
-                "codex-tu-g7-ac-seq-1",
-                300_i64,
-                200_i64,
-                0.50_f64,
-                fb_t_after_close,
-            ),
-            (
-                "legacy-fb-ep2-300",
-                "turn-ep2",
-                "codex-tu-g7-ep2-seq-1",
-                200_i64,
-                100_i64,
-                0.30_f64,
-                fb_t4,
-            ),
-        ] {
-            sqlx::query(
-                "INSERT INTO usage_samples (id, seat_id, harness, model_slug, harness_turn_id, child_key, source_frame_id, accounting_mode, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, observed_at, observed_at_ms)
-                 VALUES (?, 'seat-gpt-lead', 'codex', 'gpt-5.4', ?, '', ?, 'cumulative_watermark', ?, ?, 0, 0, ?, ?, ?)",
-            )
-            .bind(id)
-            .bind(turn)
-            .bind(frame)
-            .bind(inp)
-            .bind(outp)
-            .bind(cost)
-            .bind(ts.to_rfc3339())
-            .bind(ts.timestamp_millis())
-            .execute(daemon.store().pool())
-            .await
-            .unwrap();
-        }
-
-        // Replay 120 -> 0 delta!
-        daemon
-            .store()
-            .record_usage_sample(&UsageSample {
-                id: "fb-replay-120".into(),
-                seat_id: "seat-gpt-lead".into(),
-                harness: HarnessKind::Codex,
-                model_slug: "gpt-5.4".into(),
-                actual_model: None,
-                harness_turn_id: "turn-new-1".into(),
-                child_id: None,
-                child_key: String::new(),
-                source_frame_id: "codex-thread-thr-v5-fallback-cum".into(),
-                accounting_mode: UsageAccountingMode::CumulativeWatermark,
-                input_tokens: 80,
-                output_tokens: 40,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                estimated_cost_usd: Some(0.12),
-                cost_source: acr_core::ledgers::UsageCostSource::Reported,
-                is_cumulative: true,
-                observed_at: Utc::now(),
-            })
-            .await
-            .unwrap();
-        let deltas_after_replay: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM usage_samples WHERE seat_id = 'seat-gpt-lead' AND accounting_mode = 'delta'",
-        )
-        .fetch_one(daemon.store().pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            deltas_after_replay, 0,
-            "unchanged 120 replay must add 0 deltas"
-        );
-
-        // Advance 120 -> 130 -> +10 delta!
-        daemon
-            .store()
-            .record_usage_sample(&UsageSample {
-                id: "fb-advance-130".into(),
-                seat_id: "seat-gpt-lead".into(),
-                harness: HarnessKind::Codex,
-                model_slug: "gpt-5.4".into(),
-                actual_model: None,
-                harness_turn_id: "turn-new-2".into(),
-                child_id: None,
-                child_key: String::new(),
-                source_frame_id: "codex-thread-thr-v5-fallback-cum".into(),
-                accounting_mode: UsageAccountingMode::CumulativeWatermark,
-                input_tokens: 85,
-                output_tokens: 45,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                estimated_cost_usd: Some(0.13),
-                cost_source: acr_core::ledgers::UsageCostSource::Reported,
-                is_cumulative: true,
-                observed_at: Utc::now(),
-            })
-            .await
-            .unwrap();
-        let added_tokens: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_samples WHERE seat_id = 'seat-gpt-lead' AND accounting_mode = 'delta'",
-        )
-        .fetch_one(daemon.store().pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            added_tokens, 10,
-            "120 -> 130 advance must add exactly 10 tokens"
-        );
-        daemon.graceful_shutdown().await.unwrap();
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// Companion project metadata and rug bounds stay scoped and omit host paths.
 /// Legacy cap keys are accepted on update and omitted from the response.
 #[tokio::test]
@@ -12408,7 +11527,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             accent_color: "#DC2626".into(),
             shape_glyph: "■".into(),
             collaboration_mode: CollaborationMode::NativeTeam,
-            allow_multiple_seats_per_family: true,
             coordinator_seat_id: None,
             whiteboard_object_id: None,
             policy_revision: 1,
@@ -12453,7 +11571,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             accent_color: "#0EA5E9".into(),
             shape_glyph: "▲".into(),
             collaboration_mode: CollaborationMode::GuildSwarm,
-            allow_multiple_seats_per_family: false,
             coordinator_seat_id: None,
             whiteboard_object_id: None,
             policy_revision: 1,
@@ -12561,7 +11678,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
     assert_eq!(projects.len(), 1);
     let p0 = projects[0].as_object().unwrap();
     assert_eq!(p0.get("id"), Some(&json!("proj-starter-guild")));
-    assert_eq!(p0.get("allowMultipleSeatsPerFamily"), Some(&json!(true)));
+    assert!(!p0.contains_key("allowMultipleSeatsPerFamily"));
     assert!(!p0.contains_key("maxTurnsPerHour"));
     assert!(!p0.contains_key("maxTokensPerHour"));
     assert!(!p0.contains_key("maxSpendUsdPerDay"));
@@ -12629,7 +11746,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
     let nc_projects = nocarpet_json["projects"].as_array().unwrap();
     assert_eq!(nc_projects.len(), 1);
     let nc0 = nc_projects[0].as_object().unwrap();
-    assert_eq!(nc0.get("allowMultipleSeatsPerFamily"), Some(&json!(true)));
+    assert!(!nc0.contains_key("allowMultipleSeatsPerFamily"));
     assert!(!nc0.contains_key("maxTurnsPerHour"));
     assert!(!nc0.contains_key("maxTokensPerHour"));
     assert!(!nc0.contains_key("maxSpendUsdPerDay"));
@@ -12663,10 +11780,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
         .unwrap();
     let post_update_json: Value = serde_json::from_slice(&post_update_bytes).unwrap();
     let pu_obj = post_update_json.as_object().unwrap();
-    assert_eq!(
-        pu_obj.get("allowMultipleSeatsPerFamily"),
-        Some(&json!(true))
-    );
+    assert!(!pu_obj.contains_key("allowMultipleSeatsPerFamily"));
     assert_eq!(pu_obj.get("policyRevision"), p0.get("policyRevision"));
     assert!(!pu_obj.contains_key("maxTurnsPerHour"));
     assert!(!pu_obj.contains_key("maxTokensPerHour"));
@@ -12705,10 +11819,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
         .unwrap();
     let post_clear_json: Value = serde_json::from_slice(&post_clear_bytes).unwrap();
     let pc_obj = post_clear_json.as_object().unwrap();
-    assert_eq!(
-        pc_obj.get("allowMultipleSeatsPerFamily"),
-        Some(&json!(true))
-    );
+    assert!(!pc_obj.contains_key("allowMultipleSeatsPerFamily"));
     assert!(!pc_obj.contains_key("maxTurnsPerHour"));
     assert!(!pc_obj.contains_key("maxTokensPerHour"));
     assert!(!pc_obj.contains_key("maxSpendUsdPerDay"));

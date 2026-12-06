@@ -49,7 +49,6 @@ import type {
   BuildEditRequest,
   BuildUndoEntry,
   ChatThreads,
-  CompanionPodFieldState,
   ConnectionState,
   ConnectOptions,
   DaemonClientEvent,
@@ -133,8 +132,6 @@ export interface GuildDataState {
   remoteApprovalPolicy: RemoteApprovalPolicy | null;
   /** Authoritative high-risk step-up requirement (`null` when unconfirmed on a scoped remote device). */
   requireStepUpForHighRisk: boolean | null;
-  /** Per-project Companion field availability (distinguishes legacy omissions from explicit `false`/`null`). */
-  companionPodFields: Readonly<Record<ProjectId, CompanionPodFieldState>>;
   companionDevices: DeviceGrant[];
   /** Project Storage shelf: pods whose desk was removed (never cascade-deleted). */
   orphanedProjects: ProjectPod[];
@@ -163,7 +160,7 @@ export interface GuildConnectionActions {
   rehydrate: () => Promise<void>;
   setSnapshot: (
     snapshot: CampusSnapshot,
-    meta?: { remotePolicy?: SnapshotRemotePolicy; companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>> },
+    meta?: { remotePolicy?: SnapshotRemotePolicy },
   ) => void;
   applyClientEvent: (event: DaemonClientEvent) => void;
 }

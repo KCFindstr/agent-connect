@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 
 use crate::artifact_fs::{is_symlink_or_reparse, reject_symlink_or_reparse_ancestors_existing};
@@ -49,25 +48,48 @@ pub struct WalCheckpointOutcome {
 impl SqliteStore {
     pub async fn inspect_database(path: &Path) -> CoreResult<DatabaseDiagnostics> {
         verify_db_path_no_symlinks(path)?;
+        verify_sqlite_sidecars(path)?;
+        let db_file_bytes = inspect_regular_no_follow(path)?
+            .ok_or_else(|| CoreError::NotFound(format!("database `{}`", path.display())))?;
+        let wal_file_bytes = inspect_regular_no_follow(&append_db_suffix(path, "-wal"))?;
+        let shm_file_bytes = inspect_regular_no_follow(&append_db_suffix(path, "-shm"))?;
+        let wal_mode = {
+            let mut db_file = File::open(path).map_err(diagnostics_io_error)?;
+            read_wal_mode(&mut db_file)?
+        };
+        if !wal_mode {
+            verify_no_hot_journal(path)?;
+        }
+        // Open clean WAL files (no non-empty WAL and no SHM) as immutable so SQLite does not
+        // materialize a `-shm` sidecar during read-only inspection.
+        let immutable = wal_file_bytes.unwrap_or(0) == 0 && shm_file_bytes.is_none();
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
-        let snapshot = Snapshot::capture(path)?;
-        let mut conn =
-            open_sqlite_connection(&snapshot.db_path, true, !snapshot.has_wal).await?;
-        let result = Self::inspect_snapshot(&mut conn, &snapshot).await;
+        let mut conn = open_sqlite_connection(path, true, immutable).await?;
+        let result = Self::inspect_connection(
+            &mut conn,
+            immutable && wal_mode,
+            db_file_bytes,
+            wal_file_bytes,
+            shm_file_bytes,
+        )
+        .await;
         let closed = conn.close().await;
         let diagnostics = result?;
         closed.map_err(storage_error)?;
         Ok(diagnostics)
     }
 
-    async fn inspect_snapshot(
+    async fn inspect_connection(
         conn: &mut SqliteConnection,
-        snapshot: &Snapshot,
+        immutable_wal_mode: bool,
+        db_file_bytes: u64,
+        wal_file_bytes: Option<u64>,
+        shm_file_bytes: Option<u64>,
     ) -> CoreResult<DatabaseDiagnostics> {
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
         let mut tx = conn.begin().await.map_err(storage_error)?;
         // SQLite reports DELETE for immutable connections, including WAL-mode files.
-        let journal_mode = if snapshot.wal_mode {
+        let journal_mode = if immutable_wal_mode {
             "wal".to_owned()
         } else {
             sqlx::query_scalar("PRAGMA journal_mode")
@@ -142,9 +164,9 @@ impl SqliteStore {
             schema_version,
             daemon_epoch,
             counts,
-            db_file_bytes: snapshot.db_bytes,
-            wal_file_bytes: snapshot.wal_bytes,
-            shm_file_bytes: snapshot.shm_bytes,
+            db_file_bytes,
+            wal_file_bytes,
+            shm_file_bytes,
             page_size,
             page_count,
             freelist_count,
@@ -178,7 +200,7 @@ impl SqliteStore {
             }
         }
         let wal_mode = {
-            let mut db_file = File::open(path).map_err(snapshot_io_error)?;
+            let mut db_file = File::open(path).map_err(diagnostics_io_error)?;
             read_wal_mode(&mut db_file)?
         };
         let storage_error = |err: sqlx::Error| CoreError::Storage(err.to_string());
@@ -276,29 +298,6 @@ fn inspect_regular_no_follow(path: &Path) -> CoreResult<Option<u64>> {
     }
 }
 
-fn open_regular_no_follow(path: &Path) -> CoreResult<Option<(File, u64)>> {
-    if inspect_regular_no_follow(path)?.is_none() {
-        return Ok(None);
-    }
-    match File::open(path) {
-        Ok(file) => {
-            let meta = file.metadata().map_err(snapshot_io_error)?;
-            if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                return Err(CoreError::rejected(
-                    RejectionCode::InvalidInput,
-                    format!(
-                        "SQLite entry `{}` must be a regular non-symlink/non-reparse file",
-                        path.display()
-                    ),
-                ));
-            }
-            Ok(Some((file, meta.len())))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(snapshot_io_error(err)),
-    }
-}
-
 fn verify_sqlite_sidecars(db_path: &Path) -> CoreResult<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         inspect_regular_no_follow(&append_db_suffix(db_path, suffix))?;
@@ -340,313 +339,31 @@ fn read_at(file: &mut File, buffer: &mut [u8], offset: u64) -> std::io::Result<u
 
 fn read_wal_mode(file: &mut File) -> CoreResult<bool> {
     let mut header = [0; 20];
-    let read = read_at(file, &mut header, 0).map_err(snapshot_io_error)?;
+    let read = read_at(file, &mut header, 0).map_err(diagnostics_io_error)?;
     Ok(read == header.len() && &header[..16] == b"SQLite format 3\0" && header[18..20] == [2, 2])
 }
 
-fn snapshot_io_error(err: std::io::Error) -> CoreError {
-    CoreError::Storage(format!("SQLite diagnostics snapshot I/O failed: {err}"))
-}
-
-/// Copies or hashes exactly the sampled length. The second pass detects a WAL reset,
-/// append, or checkpoint during the copy, even when the filesystem doesn't update mtime.
-fn snapshot_digest(
-    file: &mut File,
-    bytes: u64,
-    mut output: Option<&mut File>,
-) -> CoreResult<Option<sha2::digest::Output<Sha256>>> {
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    let mut offset = 0;
-    while offset < bytes {
-        let want = (bytes - offset).min(buffer.len() as u64) as usize;
-        let len = read_at(file, &mut buffer[..want], offset).map_err(snapshot_io_error)?;
-        if len == 0 {
-            return Ok(None);
-        }
-        hash.update(&buffer[..len]);
-        if let Some(ref mut output) = output {
-            output
-                .write_all(&buffer[..len])
-                .map_err(snapshot_io_error)?;
-        }
-        offset += len as u64;
-    }
-    Ok(Some(hash.finalize()))
-}
-
-const WAL_HEADER_BYTES: u64 = 32;
-const WAL_FRAME_HEADER_BYTES: u64 = 24;
-const WAL_INDEX_HEADER_BYTES: usize = 48;
-const WAL_VERSION: u32 = 3_007_000;
-
-fn native_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-fn big_endian_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-fn wal_checksum(
-    bytes: &[u8],
-    [mut first, mut second]: [u32; 2],
-    word: fn([u8; 4]) -> u32,
-) -> [u32; 2] {
-    for pair in bytes.as_chunks::<8>().0 {
-        first = first
-            .wrapping_add(word(pair[..4].try_into().unwrap()))
-            .wrapping_add(second);
-        second = second
-            .wrapping_add(word(pair[4..].try_into().unwrap()))
-            .wrapping_add(first);
-    }
-    [first, second]
-}
-
-fn valid_index_header(header: &[u8]) -> bool {
-    if native_u32(header, 0) != WAL_VERSION || header[12] != 1 || header[13] > 1 {
-        return false;
-    }
-    wal_checksum(&header[..40], [0, 0], u32::from_ne_bytes)
-        == [native_u32(header, 40), native_u32(header, 44)]
-}
-
-fn read_at_exact(file: &mut File, mut buffer: &mut [u8], mut offset: u64) -> CoreResult<bool> {
-    while !buffer.is_empty() {
-        let read = read_at(file, buffer, offset).map_err(snapshot_io_error)?;
-        if read == 0 {
-            return Ok(false);
-        }
-        offset += read as u64;
-        buffer = &mut buffer[read..];
-    }
-    Ok(true)
-}
-
-/// Returns None for an unpublished or torn sample. SQLite publishes the second
-/// header first and the first header last, separated by a memory barrier.
-fn published_wal_index(shm: &mut File) -> CoreResult<Option<[u8; WAL_INDEX_HEADER_BYTES]>> {
-    let mut first = [0; WAL_INDEX_HEADER_BYTES];
-    let mut second = [0; WAL_INDEX_HEADER_BYTES];
-    if !read_at_exact(shm, &mut first, 0)?
-        || !read_at_exact(shm, &mut second, WAL_INDEX_HEADER_BYTES as u64)?
-        || !valid_index_header(&first)
-        || first != second
-    {
-        return Ok(None);
-    }
-
-    Ok(Some(first))
-}
-
-fn published_wal_boundary(index: &[u8; WAL_INDEX_HEADER_BYTES], wal_bytes: u64) -> Option<u64> {
-    let frames = u64::from(native_u32(index, 16));
-    if frames == 0 {
-        return Some(0);
-    }
-    let encoded_page_size = u64::from(u16::from_ne_bytes([index[14], index[15]]));
-    // The WAL index stores 65536 as 1.
-    let page_size = if encoded_page_size == 1 {
-        65_536
-    } else {
-        encoded_page_size
-    };
-    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
-        return None;
-    }
-    let boundary = WAL_HEADER_BYTES + frames * (WAL_FRAME_HEADER_BYTES + page_size);
-    (boundary <= wal_bytes).then_some(boundary)
-}
-
-/// Verify the bytes SQLite will recover from, including every frame's rolling checksum.
-fn verify_published_wal(
-    wal: &mut File,
-    index: &[u8; WAL_INDEX_HEADER_BYTES],
-    boundary: u64,
-) -> CoreResult<bool> {
-    let frames = u64::from(native_u32(index, 16));
-    let page_size = (boundary - WAL_HEADER_BYTES) / frames - WAL_FRAME_HEADER_BYTES;
-    let mut header = [0; WAL_HEADER_BYTES as usize];
-    if !read_at_exact(wal, &mut header, 0)?
-        || big_endian_u32(&header, 0) != (0x377f_0682 | u32::from(index[13]))
-        || big_endian_u32(&header, 4) != WAL_VERSION
-        || u64::from(big_endian_u32(&header, 8)) != page_size
-        || header[16..24] != index[32..40]
-    {
-        return Ok(false);
-    }
-    let word = if index[13] == 0 {
-        u32::from_le_bytes
-    } else {
-        u32::from_be_bytes
-    };
-    let mut checksum = wal_checksum(&header[..24], [0, 0], word);
-    if checksum != [big_endian_u32(&header, 24), big_endian_u32(&header, 28)] {
-        return Ok(false);
-    }
-
-    let frame_bytes = WAL_FRAME_HEADER_BYTES + page_size;
-    let mut frame = vec![0; frame_bytes as usize];
-    for offset in (WAL_HEADER_BYTES..boundary).step_by(frame.len()) {
-        if !read_at_exact(wal, &mut frame, offset)?
-            || big_endian_u32(&frame, 0) == 0
-            || frame[8..16] != header[16..24]
-        {
-            return Ok(false);
-        }
-        checksum = wal_checksum(&frame[..8], checksum, word);
-        checksum = wal_checksum(&frame[WAL_FRAME_HEADER_BYTES as usize..], checksum, word);
-        if checksum != [big_endian_u32(&frame, 16), big_endian_u32(&frame, 20)] {
-            return Ok(false);
-        }
-    }
-    let committed_pages = big_endian_u32(&frame, 4);
-    Ok(committed_pages != 0
-        && committed_pages == native_u32(index, 20)
-        && checksum == [native_u32(index, 24), native_u32(index, 28)])
-}
-
-struct TempSnapshotDir {
-    path: PathBuf,
-}
-
-impl TempSnapshotDir {
-    fn create() -> CoreResult<Self> {
-        let path = std::env::temp_dir().join(format!("acr-doctor-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&path)
-            .map_err(|err| CoreError::Storage(format!("creating diagnostics snapshot dir: {err}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
-        }
-        Ok(Self { path })
-    }
-}
-
-impl Drop for TempSnapshotDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct Snapshot {
-    _dir: TempSnapshotDir,
-    db_path: PathBuf,
-    db_bytes: u64,
-    wal_bytes: Option<u64>,
-    shm_bytes: Option<u64>,
-    has_wal: bool,
-    wal_mode: bool,
-}
-
-impl Snapshot {
-    fn capture(db_path: &Path) -> CoreResult<Self> {
-        let wal_path = append_db_suffix(db_path, "-wal");
-        let shm_path = append_db_suffix(db_path, "-shm");
-        for _ in 0..3 {
-            verify_sqlite_sidecars(db_path)?;
-            let mut db_file = File::open(db_path).map_err(snapshot_io_error)?;
-            let db_bytes = db_file.metadata().map_err(snapshot_io_error)?.len();
-            let mut wal_file = open_regular_no_follow(&wal_path)?;
-            let mut shm_file = open_regular_no_follow(&shm_path)?;
-            let wal_bytes = wal_file.as_ref().map(|(_, bytes)| *bytes);
-            let shm_bytes = shm_file.as_ref().map(|(_, bytes)| *bytes);
-            let (published, copy_bytes) = if let Some((ref mut shm, _)) = shm_file {
-                let Some(index) = published_wal_index(shm)? else {
-                    continue;
-                };
-                let Some(boundary) = published_wal_boundary(&index, wal_bytes.unwrap_or(0)) else {
-                    continue;
-                };
-                (Some(index), boundary)
-            } else {
-                (None, wal_bytes.unwrap_or(0))
-            };
-            let wal_mode = read_wal_mode(&mut db_file)?;
-            if !wal_mode {
-                verify_no_hot_journal(db_path)?;
-            }
-
-            let dir = TempSnapshotDir::create()?;
-            let snapshot_db_path = dir.path.join("diagnostics.sqlite");
-            let mut snapshot_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&snapshot_db_path)
-                .map_err(snapshot_io_error)?;
-            let db_digest = snapshot_digest(&mut db_file, db_bytes, Some(&mut snapshot_file))?;
-            drop(snapshot_file);
-
-            let captured_wal = if let (Some((ref mut wal, _)), true) = (&mut wal_file, copy_bytes > 0)
-            {
-                let mut snapshot_wal = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(dir.path.join("diagnostics.sqlite-wal"))
-                    .map_err(snapshot_io_error)?;
-                let digest = snapshot_digest(wal, copy_bytes, Some(&mut snapshot_wal))?;
-                if digest.is_none() || digest != snapshot_digest(wal, copy_bytes, None)? {
-                    continue;
-                }
-                Some(snapshot_wal)
-            } else {
-                None
-            };
-            let stable_db =
-                db_digest.is_some() && db_digest == snapshot_digest(&mut db_file, db_bytes, None)?;
-            if !wal_mode {
-                verify_no_hot_journal(db_path)?;
-            }
-            let stable_index = match shm_file {
-                Some((ref mut shm, _)) => published_wal_index(shm)? == published,
-                None => true,
-            };
-            if stable_db
-                && stable_index
-                && inspect_regular_no_follow(db_path)? == Some(db_bytes)
-                && inspect_regular_no_follow(&wal_path)? == wal_bytes
-                && inspect_regular_no_follow(&shm_path)? == shm_bytes
-            {
-                if let (Some(index), Some(mut file)) = (published, captured_wal) {
-                    if !verify_published_wal(&mut file, &index, copy_bytes)? {
-                        return Err(CoreError::rejected(
-                            RejectionCode::Conflict,
-                            "SQLite WAL checksum chain or commit does not match the published WAL index",
-                        ));
-                    }
-                }
-                return Ok(Self {
-                    _dir: dir,
-                    db_path: snapshot_db_path,
-                    db_bytes,
-                    wal_bytes,
-                    shm_bytes,
-                    has_wal: copy_bytes > 0,
-                    wal_mode,
-                });
-            }
-        }
-        Err(CoreError::rejected(
-            RejectionCode::Conflict,
-            "SQLite database, WAL, or published WAL index changed during diagnostics snapshot",
-        ))
-    }
+fn diagnostics_io_error(err: std::io::Error) -> CoreError {
+    CoreError::Storage(format!("SQLite diagnostics I/O failed: {err}"))
 }
 
 fn verify_no_hot_journal(db_path: &Path) -> CoreResult<()> {
-    if let Some((mut journal, _)) = open_regular_no_follow(&append_db_suffix(db_path, "-journal"))?
-    {
-        // SQLite can leave a persisted journal with a zeroed header after a clean commit.
-        let mut first_byte = [0];
-        read_at(&mut journal, &mut first_byte, 0).map_err(snapshot_io_error)?;
-        if first_byte[0] != 0 {
-            return Err(CoreError::Storage(
-                "SQLite rollback journal requires recovery before a read-only inspection".into(),
-            ));
-        }
+    let journal_path = append_db_suffix(db_path, "-journal");
+    if inspect_regular_no_follow(&journal_path)?.is_none() {
+        return Ok(());
+    }
+    let mut journal = match File::open(&journal_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(diagnostics_io_error(err)),
+    };
+    // SQLite can leave a persisted journal with a zeroed header after a clean commit.
+    let mut first_byte = [0];
+    read_at(&mut journal, &mut first_byte, 0).map_err(diagnostics_io_error)?;
+    if first_byte[0] != 0 {
+        return Err(CoreError::Storage(
+            "SQLite rollback journal requires recovery before a read-only inspection".into(),
+        ));
     }
     Ok(())
 }

@@ -49,7 +49,6 @@ pub enum ChainWaitReason {
     Debounce,
     Rate,
     Busy,
-    #[serde(alias = "paused")]
     Stopped,
     Asleep,
     CliNotReady,

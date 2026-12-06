@@ -154,24 +154,6 @@ async fn presets_and_seats_are_validated_idempotent_and_bound_to_project_limits(
             .seat_id,
         created.seat_id
     );
-    let project = daemon
-        .store()
-        .get_project(&created.project_id)
-        .await
-        .unwrap();
-    let updated = daemon
-        .update_project(
-            &LOCAL,
-            serde_json::from_value(serde_json::json!({
-                "projectId": PROJECT, "allowMultipleSeatsPerFamily": false,
-                "expectedDaemonEpoch": epoch,
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(updated.allow_multiple_seats_per_family);
-    assert_eq!(updated, project);
     request.draft.display_name.push('!');
     assert_eq!(
         code(daemon.create_seat(&LOCAL, request).await),
@@ -823,7 +805,7 @@ async fn every_added_trust_surface_stales_the_approved_hash() {
 }
 
 #[tokio::test]
-async fn all_cli_seats_launch_untrusted_for_missing_or_legacy_hashes() {
+async fn all_cli_seats_launch_untrusted_for_missing_hash() {
     let daemon = boot().await;
     daemon
         .runtime()
@@ -831,51 +813,55 @@ async fn all_cli_seats_launch_untrusted_for_missing_or_legacy_hashes() {
         .await
         .unwrap();
     daemon.start_dispatch_worker().await;
-    for hash in [None, Some("legacy-hash-without-review-prefix")] {
-        sqlx::query("UPDATE projects SET repo_trust_hash = ? WHERE id = ?")
-            .bind(hash)
-            .bind(PROJECT)
-            .execute(daemon.store().pool())
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE seat_instances SET trust_profile = 'user_trusted' WHERE project_id = ?",
-        )
+    sqlx::query("UPDATE projects SET repo_trust_hash = NULL WHERE id = ?")
         .bind(PROJECT)
         .execute(daemon.store().pool())
         .await
         .unwrap();
-        for seat_id in ["seat-claude-lead", "seat-gpt-lead", "seat-gemini-lead"] {
-            let ack = daemon
-                .admit_operation(
-                    &LOCAL,
-                    OperationAdmissionRequest {
-                        attachment_ids: Vec::new(),
-                        client_request_id: format!("legacy-{seat_id}-{}", hash.is_some()),
-                        target: DispatchTarget::Seat {
-                            seat_id: seat_id.into(),
-                        },
-                        input: PromptInputEnvelope::LiteralPrompt {
-                            text: "fake driver only".into(),
-                            attributed_context: Vec::new(),
-                        },
-                        expected_turn_id: None,
-                        mentions: Vec::new(),
+    sqlx::query("UPDATE seat_instances SET trust_profile = 'user_trusted' WHERE project_id = ?")
+        .bind(PROJECT)
+        .execute(daemon.store().pool())
+        .await
+        .unwrap();
+    for seat_id in ["seat-claude-lead", "seat-gpt-lead", "seat-gemini-lead"] {
+        let ack = daemon
+            .admit_operation(
+                &LOCAL,
+                OperationAdmissionRequest {
+                    attachment_ids: Vec::new(),
+                    client_request_id: format!("missing-hash-{seat_id}"),
+                    target: DispatchTarget::Seat {
+                        seat_id: seat_id.into(),
                     },
+                    input: PromptInputEnvelope::LiteralPrompt {
+                        text: "fake driver only".into(),
+                        attributed_context: Vec::new(),
+                    },
+                    expected_turn_id: None,
+                    mentions: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let trust: (String, Option<String>) = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let result = sqlx::query_as(
+                    "SELECT hs.trust_profile, hs.trust_settings_hash FROM harness_sessions hs
+                     JOIN operations op ON op.connection_id = hs.connection_id WHERE op.op_id = ?",
                 )
+                .bind(&ack.operation_id)
+                .fetch_optional(daemon.store().pool())
                 .await
                 .unwrap();
-            let trust: (String, Option<String>) = tokio::time::timeout(Duration::from_secs(8), async {
-                loop {
-                    let result = sqlx::query_as("SELECT hs.trust_profile, hs.trust_settings_hash FROM harness_sessions hs
-                        JOIN operations op ON op.connection_id = hs.connection_id WHERE op.op_id = ?")
-                        .bind(&ack.operation_id).fetch_optional(daemon.store().pool()).await.unwrap();
-                    if let Some(trust) = result { break trust; }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                if let Some(trust) = result {
+                    break trust;
                 }
-            }).await.expect("fake driver session recorded");
-            assert_eq!(trust, ("untrusted".into(), None), "{seat_id} with {hash:?}");
-        }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake driver session recorded");
+        assert_eq!(trust, ("untrusted".into(), None), "{seat_id}");
     }
     daemon.graceful_shutdown().await.unwrap();
 }
@@ -1080,99 +1066,6 @@ async fn creating_pods_seats_and_presets_applies_omitted_modes_and_keeps_retries
             .collaboration_mode,
         CollaborationMode::NativeTeam
     );
-    daemon.graceful_shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_matching_legacy_grant_is_dropped_and_the_command_still_asks() {
-    let daemon = boot().await;
-    let pool = daemon.db_pool();
-    let legacy_table = "CREATE TABLE IF NOT EXISTS standing_grants";
-    let (_, table) = acr_core::store::MIGRATION_0001_INIT_SQL
-        .split_once(legacy_table)
-        .unwrap();
-    sqlx::raw_sql(&format!("{legacy_table}{table}"))
-        .execute(pool)
-        .await
-        .unwrap();
-    let cwd = r"C:\repo";
-    let command = "cargo test";
-    let now = chrono::Utc::now();
-    let expires = now + chrono::Duration::minutes(10);
-    sqlx::query(
-        "INSERT INTO standing_grants (grant_id, project_id, seat_id, canonical_workspace_path,
-          command_pattern, created_at, created_at_ms, expires_at, expires_at_ms)
-         VALUES ('legacy', ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(PROJECT)
-    .bind(SEAT)
-    .bind(cwd)
-    .bind(command)
-    .bind(now.to_rfc3339())
-    .bind(now.timestamp_millis())
-    .bind(expires.to_rfc3339())
-    .bind(expires.timestamp_millis())
-    .execute(pool)
-    .await
-    .unwrap();
-    let matches: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM standing_grants WHERE project_id = ? AND seat_id = ?
-          AND canonical_workspace_path = ? AND command_pattern = ? AND revoked_at IS NULL
-          AND expires_at_ms >= ?)",
-    )
-    .bind(PROJECT)
-    .bind(SEAT)
-    .bind(cwd)
-    .bind(command)
-    .bind(now.timestamp_millis())
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert!(matches);
-    sqlx::raw_sql(include_str!(
-        "../../acr-core/migrations/0022_remove_standing_grants_and_legacy_quotas.sql"
-    ))
-    .execute(pool)
-    .await
-    .unwrap();
-    let grants_exist: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'standing_grants')",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert!(!grants_exist);
-
-    daemon
-        .runtime()
-        .register_driver(Arc::new(
-            FakeDriver::new(HarnessKind::ClaudeCode)
-                .with_fault_profile(FaultProfile::EmitConcurrentApprovals),
-        ))
-        .await
-        .unwrap();
-    daemon.start_dispatch_worker().await;
-    prompt(&daemon, "legacy-grant-approval").await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let pending = daemon
-                .store()
-                .list_pending_approvals(Some(SEAT))
-                .await
-                .unwrap();
-            if let Some(approval) = pending
-                .iter()
-                .find(|item| item.canonical_payload == command)
-            {
-                assert_eq!(approval.cwd.as_deref(), Some(cwd));
-                assert!(approval.chosen.is_none());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
     daemon.graceful_shutdown().await.unwrap();
 }
 
@@ -1536,7 +1429,6 @@ async fn lead_departures_promote_oldest_worker_and_moves_keep_available_roles() 
     let target = found(&daemon, repo.to_str().unwrap(), "role-target")
         .await
         .unwrap();
-    assert!(target.allow_multiple_seats_per_family);
     let mut request = relocation(epoch, None);
     request.seat_id = oldest.seat_id.clone();
     request.target_project_id = target.id.clone();

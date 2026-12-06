@@ -7,7 +7,7 @@ import { DaemonClientError } from "./errors";
 export function hasProjectChanges(request: UpdateProjectRequest): boolean {
   return request.name !== undefined || request.repoPath !== undefined ||
     request.accentColor !== undefined || request.shapeGlyph !== undefined ||
-    request.collaborationMode !== undefined || request.allowMultipleSeatsPerFamily !== undefined ||
+    request.collaborationMode !== undefined ||
     request.agentWakes !== undefined || request.agentTurnsPerMinute !== undefined ||
     request.noWorktrees !== undefined;
 }

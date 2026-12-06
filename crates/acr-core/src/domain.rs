@@ -248,8 +248,6 @@ pub struct ProjectPod {
     /// Accessible shape/monogram pairing with accent_color (§8.3).
     pub shape_glyph: String,
     pub collaboration_mode: CollaborationMode,
-    /// Deprecated compatibility field. Always true for projects from the current schema.
-    pub allow_multiple_seats_per_family: bool,
     pub coordinator_seat_id: Option<SeatId>,
     pub whiteboard_object_id: Option<ObjectId>,
     pub policy_revision: PolicyRevision,
@@ -348,9 +346,6 @@ pub struct UpdateProjectRequest {
     pub shape_glyph: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaboration_mode: Option<CollaborationMode>,
-    /// Deprecated compatibility field. Accepted and ignored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allow_multiple_seats_per_family: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_wakes: Option<bool>,
     #[serde(
@@ -422,8 +417,6 @@ pub struct SeatInstance {
     pub approval_mode: ApprovalMode,
     pub autonomy_mode: AutonomyMode,
     pub trust_profile: TrustProfile,
-    /// Stored for compatibility. Each turn launches its own CLI, so this has no effect.
-    pub keep_warm: bool,
     pub user_paused: bool,
     #[serde(default)]
     pub user_asleep: bool,

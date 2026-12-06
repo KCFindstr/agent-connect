@@ -90,7 +90,7 @@ pub(crate) async fn list_seats_tx(
     conn: &mut sqlx::SqliteConnection,
 ) -> CoreResult<Vec<SeatInstance>> {
     let rows = sqlx::query(
-        "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep
+        "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep
          FROM seat_instances ORDER BY seat_id",
     )
     .fetch_all(&mut *conn)
@@ -109,7 +109,7 @@ pub(super) async fn get_seat_tx(
     seat_id: &str,
 ) -> CoreResult<SeatInstance> {
     let r = sqlx::query(
-            "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep
+            "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep
              FROM seat_instances WHERE seat_id = ?",
         )
         .bind(seat_id)
@@ -128,7 +128,6 @@ fn row_to_seat(r: &sqlx::sqlite::SqliteRow) -> CoreResult<SeatInstance> {
     let app_raw: String = r.get("approval_mode");
     let auto_raw: String = r.get("autonomy_mode");
     let trust_raw: String = r.get("trust_profile");
-    let keep_warm: i64 = r.get("keep_warm");
     let user_paused: i64 = r.get("user_paused");
     Ok(SeatInstance {
         smart_approval: Default::default(),
@@ -147,7 +146,6 @@ fn row_to_seat(r: &sqlx::sqlite::SqliteRow) -> CoreResult<SeatInstance> {
         approval_mode: parse_enum(&app_raw)?,
         autonomy_mode: parse_enum(&auto_raw)?,
         trust_profile: parse_enum(&trust_raw)?,
-        keep_warm: keep_warm != 0,
         user_paused: user_paused != 0,
         user_asleep: r.get::<i64, _>("user_asleep") != 0,
     })
@@ -358,8 +356,8 @@ pub(super) async fn insert_seat_tx(
         .await?;
     }
     sqlx::query(
-            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&seat.seat_id)
         .bind(&seat.project_id)
@@ -376,7 +374,6 @@ pub(super) async fn insert_seat_tx(
         .bind(enum_str(&seat.approval_mode)?)
         .bind(enum_str(&seat.autonomy_mode)?)
         .bind(enum_str(&seat.trust_profile)?)
-        .bind(i64::from(seat.keep_warm))
         .bind(i64::from(seat.user_paused))
         .bind(i64::from(seat.user_asleep))
         .execute(conn)
@@ -605,7 +602,7 @@ impl SqliteStore {
         let mut seats = Vec::new();
         if let Some(mode) = mode {
             let rows = sqlx::query(
-                "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused, user_asleep
+                "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep
                  FROM seat_instances WHERE project_id = ? AND lifecycle_state = 'active' ORDER BY seat_id",
             )
             .bind(project_id)

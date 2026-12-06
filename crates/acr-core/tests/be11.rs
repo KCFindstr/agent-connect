@@ -382,13 +382,9 @@ async fn carpet_rotation_extent_overlap_and_sizes_are_checked() {
 }
 
 #[tokio::test]
-async fn carpet_undo_restores_exact_dimensions_including_legacy_aliases_and_absence() {
+async fn carpet_undo_restores_exact_dimensions_and_absence() {
     let store = seeded().await;
-    for previous in [
-        json!({"width":3,"height":2,"label":"Old"}),
-        json!({"label":"Default"}),
-        json!({"w":1,"h":4}),
-    ] {
+    for previous in [json!({"label":"Default"}), json!({"w":1,"h":4})] {
         sqlx::query("UPDATE town_objects SET metadata_json = ? WHERE id = ?")
             .bind(previous.to_string())
             .bind(RUG)
@@ -401,8 +397,7 @@ async fn carpet_undo_restores_exact_dimensions_including_legacy_aliases_and_abse
             .unwrap();
         let current = metadata(&store, RUG).await;
         assert_eq!(current["w"], 2);
-        assert!(!current.as_object().unwrap().contains_key("width"));
-        assert!(!current.as_object().unwrap().contains_key("height"));
+        assert_eq!(current["h"], 3);
         store.undo_last_build_edit().await.unwrap().unwrap();
         assert_eq!(metadata(&store, RUG).await, previous);
     }

@@ -17,61 +17,43 @@ import type {
   CompanionProjectSummary,
   CompanionSeatSummary,
   OperationRecord,
-  ProjectId,
   ProjectPod,
   SeatRuntimeSnapshot,
   TownObject,
   TownTile,
 } from "@acr/shared-types";
 
-import type { CompanionPodFieldState } from "./types";
-
-/** Track which additive fields a Companion payload actually reported vs omitted (legacy daemon compatibility). */
-export function extractCompanionPodFields(
-  projects: readonly CompanionProjectSummary[],
-): Readonly<Record<ProjectId, CompanionPodFieldState>> {
-  const fields: Record<ProjectId, CompanionPodFieldState> = {};
-  for (const project of projects) {
-    fields[project.id] = {
-      rugBoundsState:
-        project.rugBounds === undefined ? "unknown" : project.rugBounds === null ? "none" : "present",
-    };
-  }
-  return fields;
-}
-
 /** Lay an updated summary over the cached pod: host-only fields (`repoPath`, trust hash, `createdAt`) stay as cached. */
 export function mergeCompanionProject(cached: ProjectPod, summary: CompanionProjectSummary): ProjectPod {
-  const next: ProjectPod = {
+  return {
     ...cached,
     id: summary.id,
-    defaultApprovalMode: summary.defaultApprovalMode ?? null,
+    defaultApprovalMode: summary.defaultApprovalMode,
     trusted: summary.trusted,
     name: summary.name,
     accentColor: summary.accentColor,
     shapeGlyph: summary.shapeGlyph,
     collaborationMode: summary.collaborationMode,
-    allowMultipleSeatsPerFamily: summary.allowMultipleSeatsPerFamily ?? cached.allowMultipleSeatsPerFamily,
-    agentWakes: summary.agentWakes ?? true,
-    agentTurnsPerMinute: summary.agentTurnsPerMinute === undefined ? 10 : summary.agentTurnsPerMinute,
+    agentWakes: summary.agentWakes,
+    agentTurnsPerMinute: summary.agentTurnsPerMinute,
     noWorktrees: summary.noWorktrees,
     coordinatorSeatId: summary.coordinatorSeatId,
     policyRevision: summary.policyRevision,
   };
-  return next;
 }
 
 /** A scoped summary as a renderable pod: the host repository path is never sent to a remote device (P1-13). */
 export function toCompanionPod(summary: CompanionProjectSummary, createdAt: string): ProjectPod {
-  const base: ProjectPod = {
+  return {
     id: summary.id,
-    defaultApprovalMode: summary.defaultApprovalMode ?? null,
+    defaultApprovalMode: summary.defaultApprovalMode,
     trusted: summary.trusted,
     name: summary.name,
     repoPath: null,
     repoTrustHash: null,
-    agentWakes: true,
-    agentTurnsPerMinute: 10,
+    agentWakes: summary.agentWakes,
+    agentTurnsPerMinute: summary.agentTurnsPerMinute,
+    noWorktrees: summary.noWorktrees,
     accentColor: summary.accentColor,
     shapeGlyph: summary.shapeGlyph,
     collaborationMode: summary.collaborationMode,
@@ -81,7 +63,6 @@ export function toCompanionPod(summary: CompanionProjectSummary, createdAt: stri
     orphanedAt: null,
     createdAt,
   };
-  return mergeCompanionProject(base, summary);
 }
 
 /** Synthesize scope-filtered `rug_pod` objects from `summary.rugBounds` so live Pocket renders interactive carpets. */

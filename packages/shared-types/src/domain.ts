@@ -136,12 +136,10 @@ export interface ProjectPod {
   accentColor: string;
   shapeGlyph: string;
   collaborationMode: CollaborationMode;
-  /** @deprecated Compatibility field. Always true on current daemons. */
-  allowMultipleSeatsPerFamily?: boolean;
-  agentWakes?: boolean;
-  agentTurnsPerMinute?: number | null;
-  /** Agents share the project folder and take turns instead of each getting a worktree. Absent on older daemons. */
-  noWorktrees?: boolean;
+  agentWakes: boolean;
+  agentTurnsPerMinute: number | null;
+  /** Agents share the project folder and take turns instead of each getting a worktree. */
+  noWorktrees: boolean;
   coordinatorSeatId: SeatId | null;
   whiteboardObjectId: ObjectId | null;
   policyRevision: PolicyRevision;
@@ -180,8 +178,6 @@ export interface UpdateProjectRequest {
   accentColor?: string;
   shapeGlyph?: string;
   collaborationMode?: CollaborationMode;
-  /** @deprecated Compatibility field. Accepted and ignored by current daemons. */
-  allowMultipleSeatsPerFamily?: boolean;
   agentWakes?: boolean;
   agentTurnsPerMinute?: number | null;
   noWorktrees?: boolean;
@@ -237,8 +233,6 @@ export interface SeatInstance {
   approvalMode: ApprovalMode;
   autonomyMode: AutonomyMode;
   trustProfile: TrustProfile;
-  /** Stored for compatibility. Each turn launches its own CLI, so this has no effect. */
-  keepWarm: boolean;
   userPaused: boolean;
 }
 

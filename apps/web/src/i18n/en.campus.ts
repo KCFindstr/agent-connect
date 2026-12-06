@@ -319,7 +319,6 @@ export const enCampus = {
   "showcase.worktrees.askRisky": "This folder holds work that may exist nowhere else. Removing it deletes uncommitted changes for good. Commits stay on the branch.",
   "showcase.worktrees.removed": "Worktree {branch} removed",
   "showcase.worktrees.removedKeptBranch": "Worktree removed, branch {branch} kept",
-  "showcase.budgets.unknown": "Unknown",
   "showcase.roster.title": "Seated agents",
   "showcase.roster.empty": "No companions are seated on this project yet.",
   "showcase.roster.open": "Open {name} in the Inspector",

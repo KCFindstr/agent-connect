@@ -3,7 +3,7 @@ import type { SeatInstance } from "@acr/shared-types";
 
 import { DaemonClientError } from "../errors";
 import { createDemoSeatManagement } from "./management";
-import { createDemoPod, relocateDemoSeat, retireDemoSeat, setDemoProjectTrust, updateDemoProject } from "./podEdits";
+import { createDemoPod, relocateDemoSeat, retireDemoSeat, setDemoProjectTrust } from "./podEdits";
 import { createDemoWorld } from "./world";
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -43,8 +43,6 @@ export function runProjectAgentCapTests(): { passed: number } {
   const fourth = create(project.id, "fourth");
   assert(first.seatRole === "lead" && [second, third, fourth].every(({ seatRole }) => seatRole === "worker"),
     "Four Claudes can share a project and only the first takes the lead");
-  assert(updateDemoProject(world, { projectId: project.id, allowMultipleSeatsPerFamily: false }) === project,
-    "A legacy update to false keeps the same project object and revision");
 
   retireDemoSeat(world, first.seatId);
   assert(seatInRoster(second.seatId)?.seatRole === "lead", "Retirement promotes the oldest worker");

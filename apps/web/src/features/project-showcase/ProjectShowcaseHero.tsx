@@ -35,7 +35,6 @@ export function ProjectShowcaseHero({ pod, metrics }: { pod: ProjectPod; metrics
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
   const openTrustReview = useTrustReview((state) => state.open);
   const repoHidden = useGuildStore((state) => !state.capabilities.projectRepoPathEdit) && pod.repoPath === null;
-  const rugBoundsState = useGuildStore((state) => state.companionPodFields[pod.id]?.rugBoundsState ?? null);
   const { workspace, source } = metrics;
   const branch = workspace.gitBranch ?? null;
   const pending = workspace.pendingApprovalCount;
@@ -96,10 +95,6 @@ export function ProjectShowcaseHero({ pod, metrics }: { pod: ProjectPod; metrics
           {rug ? (
             <TelemetryPill tone="wood" icon={<LayoutGrid size={12} />}>
               {t("showcase.hero.carpet", { w: rug.w, h: rug.h })}
-            </TelemetryPill>
-          ) : rugBoundsState === "unknown" ? (
-            <TelemetryPill tone="gold" icon={<LayoutGrid size={12} />}>
-              {t("showcase.budgets.unknown")}
             </TelemetryPill>
           ) : null}
         </ul>

@@ -32,7 +32,6 @@ import {
 } from "./companionBridge";
 import {
   adaptCompanionSnapshot,
-  extractCompanionPodFields,
   mergeCompanionProject,
   toCompanionPod,
 } from "./companionSnapshot";
@@ -183,7 +182,6 @@ function companionUpdateBody(
     ...(request.accentColor !== undefined ? { accentColor: request.accentColor } : {}),
     ...(request.shapeGlyph !== undefined ? { shapeGlyph: request.shapeGlyph } : {}),
     ...(request.collaborationMode !== undefined ? { collaborationMode: request.collaborationMode } : {}),
-    ...(request.allowMultipleSeatsPerFamily !== undefined ? { allowMultipleSeatsPerFamily: request.allowMultipleSeatsPerFamily } : {}),
     ...(request.agentWakes !== undefined ? { agentWakes: request.agentWakes } : {}),
     ...(request.agentTurnsPerMinute !== undefined ? { agentTurnsPerMinute: request.agentTurnsPerMinute } : {}),
     ...(request.noWorktrees !== undefined ? { noWorktrees: request.noWorktrees } : {}),
@@ -377,7 +375,6 @@ export function createCompanionClient(): DaemonClient {
         remoteApprovalPolicy: policy,
         requireStepUpForHighRisk: raw.requireStepUpForHighRisk ?? null,
       },
-      companionPodFields: extractCompanionPodFields(raw.projects),
       ...(reconcileActivity ? { reconcileActivity: true } : {}),
     });
     if (reconnectAfterPublish && !disposed && !unauthorized) {

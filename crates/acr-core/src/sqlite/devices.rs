@@ -1,16 +1,14 @@
-//! Remote Companion Device Grants, Offline Command Catalog Cache & Guild Settings persistence.
+//! Remote Companion Device Grants & Guild Settings persistence.
 
 use chrono::Utc;
 use sqlx::Row;
 
-use crate::commands::{CommandCatalog, CommandCatalogScope, CommandEntry};
-use crate::domain::HarnessKind;
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::{CatalogRevision, DeviceId, PolicyRevision, SeatId};
+use crate::ids::DeviceId;
 use crate::policy::{DeviceGrant, Principal};
 use crate::settings::GuildSettings;
 
-use super::{enum_str, parse_rfc3339, SqliteStore};
+use super::{parse_rfc3339, SqliteStore};
 
 /// Atomically verifies inside an active SQLite write transaction that a `Principal::RemoteDevice`
 /// is NOT revoked AND its live `scopes_json` authorizes `required_action` plus the resolved
@@ -274,92 +272,6 @@ impl SqliteStore {
             return Err(CoreError::NotFound(format!("active device `{device_id}`")));
         }
         Ok(())
-    }
-
-    /// Saves offline sleeping-agent command catalog cache (§4.4).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn save_command_catalog_cache(
-        &self,
-        harness: HarnessKind,
-        cli_version: &str,
-        canonical_cwd: &str,
-        settings_hash: &str,
-        policy_revision: PolicyRevision,
-        catalog_revision: CatalogRevision,
-        entries: &[CommandEntry],
-    ) -> CoreResult<()> {
-        let now = Utc::now();
-        let entries_json = serde_json::to_string(entries)?;
-        sqlx::query(
-            "INSERT INTO command_catalog_cache (harness, cli_version, canonical_cwd, settings_hash, policy_revision, catalog_revision, entries_json, updated_at, updated_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(harness, cli_version, canonical_cwd, settings_hash) DO UPDATE SET
-               policy_revision = excluded.policy_revision,
-               catalog_revision = excluded.catalog_revision,
-               entries_json = excluded.entries_json,
-               updated_at = excluded.updated_at,
-               updated_at_ms = excluded.updated_at_ms",
-        )
-        .bind(enum_str(&harness)?)
-        .bind(cli_version)
-        .bind(canonical_cwd)
-        .bind(settings_hash)
-        .bind(policy_revision)
-        .bind(catalog_revision)
-        .bind(&entries_json)
-        .bind(now.to_rfc3339())
-        .bind(now.timestamp_millis())
-        .execute(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    pub async fn load_command_catalog_cache(
-        &self,
-        seat_id: &SeatId,
-        harness: HarnessKind,
-        cli_version: &str,
-        canonical_cwd: &str,
-        settings_hash: &str,
-    ) -> CoreResult<Option<CommandCatalog>> {
-        let row = sqlx::query(
-            "SELECT policy_revision, catalog_revision, entries_json, updated_at
-             FROM command_catalog_cache
-             WHERE harness = ? AND cli_version = ? AND canonical_cwd = ? AND settings_hash = ?",
-        )
-        .bind(enum_str(&harness)?)
-        .bind(cli_version)
-        .bind(canonical_cwd)
-        .bind(settings_hash)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        match row {
-            Some(r) => {
-                let entries_raw: String = r.get("entries_json");
-                let upd_raw: String = r.get("updated_at");
-                let policy_revision: PolicyRevision = r.get("policy_revision");
-                Ok(Some(CommandCatalog {
-                    seat_id: seat_id.clone(),
-                    catalog_revision: r.get("catalog_revision"),
-                    scope: Some(CommandCatalogScope {
-                        harness,
-                        cli_version: cli_version.to_string(),
-                        session_gen: 0,
-                        canonical_cwd: canonical_cwd.to_string(),
-                        policy_revision,
-                        settings_hash: settings_hash.to_string(),
-                    }),
-                    stale: false,
-                    cached: true,
-                    entries: serde_json::from_str(&entries_raw)?,
-                    updated_at: parse_rfc3339(&upd_raw)?,
-                }))
-            }
-            None => Ok(None),
-        }
     }
 
     pub async fn load_guild_settings(&self) -> CoreResult<GuildSettings> {

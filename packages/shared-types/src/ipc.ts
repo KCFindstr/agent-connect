@@ -132,16 +132,14 @@ export interface CompanionPendingApprovalSummary {
 export interface CompanionProjectSummary {
   id: ProjectId;
   trusted: boolean;
-  defaultApprovalMode?: ApprovalMode | null;
+  defaultApprovalMode: ApprovalMode | null;
   name: string;
   accentColor: string;
   shapeGlyph: string;
   collaborationMode: CollaborationMode;
-  /** @deprecated Compatibility field. Always true on current daemons. */
-  allowMultipleSeatsPerFamily?: boolean;
-  agentWakes?: boolean;
-  agentTurnsPerMinute?: number | null;
-  noWorktrees?: boolean;
+  agentWakes: boolean;
+  agentTurnsPerMinute: number | null;
+  noWorktrees: boolean;
   coordinatorSeatId: SeatId | null;
   policyRevision: PolicyRevision;
   rugBounds?: ProjectRugBounds | null;

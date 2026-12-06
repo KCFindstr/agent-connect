@@ -927,7 +927,7 @@ async fn wait_live(daemon: &DaemonHandle, seat: &str) -> acr_core::runtime::Oper
 }
 
 #[tokio::test]
-async fn trusted_session_resumes_after_workspace_edit_and_legacy_hash() {
+async fn trusted_session_resumes_after_workspace_edit() {
     let fixture = boot().await;
     let daemon = &fixture.daemon;
     let doc = fixture.root.join("folder/CLAUDE.md");
@@ -945,7 +945,6 @@ async fn trusted_session_resumes_after_workspace_edit_and_legacy_hash() {
         .unwrap();
     let first = fixture.run("project-trust-first").await;
     assert!(!first.resumed);
-    sqlx::query("UPDATE harness_sessions SET trust_settings_hash = 'old-unrelated-content-hash' WHERE seat_id = ?").bind(CLAUDE).execute(daemon.store().pool()).await.unwrap();
     daemon
         .runtime()
         .invalidate_project_resume_bindings(PROJECT)
@@ -1690,8 +1689,8 @@ impl Fixture {
     async fn other_pod(&self) {
         let pool = self.daemon.db_pool();
         sqlx::query(
-            "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-             VALUES (?, 'Other Pod', '#38BDF8', '◆', 'guild_swarm', 1, 1, '2026-11-24T00:00:00Z', 1)",
+            "INSERT INTO projects (id, name, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+             VALUES (?, 'Other Pod', '#38BDF8', '◆', 'guild_swarm', 1, '2026-11-24T00:00:00Z', 1)",
         )
         .bind(OTHER_PROJECT)
         .execute(pool)

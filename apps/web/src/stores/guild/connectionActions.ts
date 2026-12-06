@@ -9,7 +9,6 @@ import type { CampusSnapshot, CommandCatalog, GuildSettings, ProjectId, SeatId }
 
 import { isLocale, translateCurrent, useLocaleStore } from "../../i18n";
 import type {
-  CompanionPodFieldState,
   DaemonClient,
   DaemonClientEvent,
   SnapshotRemotePolicy,
@@ -126,7 +125,6 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       orphanedProjects: [],
       remoteApprovalPolicy: null,
       requireStepUpForHighRisk: null,
-      companionPodFields: {},
       approvalPayloads: {},
       whiteboardsByProject: {},
       ledgers: null,
@@ -163,7 +161,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
 
   const applySnapshot = (
     incoming: CampusSnapshot,
-    meta?: { remotePolicy?: SnapshotRemotePolicy; companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>> },
+    meta?: { remotePolicy?: SnapshotRemotePolicy },
   ): void => {
     const current = get().snapshot;
     const transport = get().transportMode;
@@ -232,7 +230,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
     set((state) => {
       const approvalPayloads = scopeChanged || epochChanged ? {} : { ...state.approvalPayloads };
       for (const approvalId of Object.keys(approvalPayloads)) if (!pendingIds.has(approvalId)) delete approvalPayloads[approvalId];
-      // Publish remote policy & Companion field availability atomically with the accepted snapshot (P1 #2).
+      // Publish remote policy atomically with the accepted snapshot (P1 #2).
       const policyPatch =
         meta?.remotePolicy !== undefined
           ? {
@@ -242,18 +240,11 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
           : scopeChanged || epochChanged
             ? { remoteApprovalPolicy: null, requireStepUpForHighRisk: null }
             : {};
-      const companionPodFields =
-        meta?.companionPodFields !== undefined
-          ? meta.companionPodFields
-          : scopeChanged || epochChanged
-            ? {}
-            : state.companionPodFields;
       return {
         ...(epochChanged ? { sessionGen: activeSessionGen, buildHistory: [], redoStack: [] } : {}),
         snapshot: shown,
         confirmedEpoch: snapshot.daemonEpoch,
         approvalPayloads,
-        companionPodFields,
         ...(scopeChanged || epochChanged
           ? {
               whiteboardsByProject: {},
@@ -323,7 +314,6 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       case "snapshot": {
         applySnapshot(event.snapshot, {
           remotePolicy: event.remotePolicy,
-          companionPodFields: event.companionPodFields,
         });
         // If a prior `loadAll` was superseded by `scope_reset` or an epoch rollover occurred, launch one secondary load (P1 #3).
         const key = scopeKeyOf(activeSessionGen, event.snapshot.daemonEpoch);
@@ -730,7 +720,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         }
         if (!isRunActive()) return;
         if (outcome.kind === "snapshot" && activeSessionGen === currentGen) {
-          // Companion publishes snapshots + remotePolicy + companionPodFields atomically inside `getCampusSnapshot` via `applyClientEvent`.
+          // Companion publishes snapshots + remotePolicy atomically inside `getCampusSnapshot` via `applyClientEvent`.
           if (client.mode !== "companion") applySnapshot(outcome.snapshot);
           const key = scopeKeyOf(currentGen, outcome.snapshot.daemonEpoch);
           if (!secondaryPromises.has(key) && startedSecondaryKey !== key) {

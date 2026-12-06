@@ -1,8 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
-use crate::ids::{ArtifactId, DeliveryId, PolicyRevision, ProjectId, RootCausalId, SeatId, TaskId};
+use crate::ids::{ArtifactId, ProjectId, RootCausalId, SeatId, TaskId};
 
 /// Channel separation preventing native-to-guild feedback loops (§3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -127,34 +126,4 @@ pub enum MessageMode {
     Notify,
     Ask,
     Handoff,
-}
-
-/// Transactional outbox delivery status (`outbox_deliveries`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OutboxDeliveryStatus {
-    Pending,
-    Delivered,
-    Acked,
-    Expired,
-}
-
-/// Durable inter-agent delivery item (`outbox_deliveries`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutboxDelivery {
-    pub delivery_id: DeliveryId,
-    pub idempotency_key: String,
-    pub root_id: RootCausalId,
-    pub parent_delivery_id: Option<DeliveryId>,
-    pub branch_ancestors: Vec<SeatId>,
-    pub from_seat_id: SeatId,
-    pub to_seat_id: SeatId,
-    pub effect_kind: MessageMode,
-    /// Structured JSON object payload (never raw scalar/array, P2-3).
-    pub payload: Map<String, Value>,
-    pub policy_revision: PolicyRevision,
-    pub status: OutboxDeliveryStatus,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
 }

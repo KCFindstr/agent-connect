@@ -260,7 +260,6 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
 
 fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
     let mode_str: String = row.get("collaboration_mode");
-    let allow_multi: i64 = row.get("allow_multiple_seats_per_family");
     let orphaned_raw: Option<String> = row.get("orphaned_at");
     let created_raw: String = row.get("created_at");
     let repo_trust_hash: Option<String> = row.get("repo_trust_hash");
@@ -283,7 +282,6 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
         accent_color: row.get("accent_color"),
         shape_glyph: row.get("shape_glyph"),
         collaboration_mode: parse_enum(&mode_str)?,
-        allow_multiple_seats_per_family: allow_multi != 0,
         coordinator_seat_id: row.get("coordinator_seat_id"),
         whiteboard_object_id: row.get("whiteboard_object_id"),
         policy_revision: row.get("policy_revision"),
@@ -734,17 +732,16 @@ pub fn detect_git_branch_safe(repo_path: &str) -> Option<String> {
 
 /// Grid footprint of a Project Carpet object (quarter turns swap width and height).
 pub fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
-    let read_dim = |key: &str, alt: &str| -> u32 {
+    let read_dim = |key: &str| -> u32 {
         obj.metadata
             .get(key)
-            .or_else(|| obj.metadata.get(alt))
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&v| v >= 1 && v <= 32)
             .unwrap_or(4)
     };
-    let raw_w = read_dim("w", "width");
-    let raw_h = read_dim("h", "height");
+    let raw_w = read_dim("w");
+    let raw_h = read_dim("h");
     // Quarter-turn rotations (`1=SW`, `3=NE`) swap width & height along the isometric axes (#14).
     let (w, h) = if obj.rot % 2 == 1 {
         (raw_h, raw_w)
@@ -759,7 +756,7 @@ pub fn extract_rug_bounds(obj: &TownObject) -> ProjectRugBounds {
     }
 }
 
-const RUG_DIMENSION_KEYS: [&str; 4] = ["w", "h", "width", "height"];
+const RUG_DIMENSION_KEYS: [&str; 2] = ["w", "h"];
 
 fn rug_dimensions(object: &TownObject) -> Map<String, Value> {
     RUG_DIMENSION_KEYS
@@ -855,7 +852,7 @@ pub(super) async fn get_project_tx(
     project_id: &str,
 ) -> CoreResult<ProjectPod> {
     let row = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
          FROM projects WHERE id = ?",
     )
     .bind(project_id)
@@ -869,7 +866,7 @@ pub(super) async fn get_project_tx(
 
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
     let rows = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
          FROM projects ORDER BY created_at_ms ASC",
     )
     .fetch_all(&mut *conn)
@@ -1102,12 +1099,9 @@ async fn collect_workspace_counters_tx(
         open_quest_counts.insert(pid, u32::try_from(cnt.max(0)).unwrap_or(u32::MAX));
     }
 
-    // Timestamped deltas and legacy cumulative watermarks contribute to daily spend.
-    let mut delta_spend_by_proj: HashMap<String, f64> = HashMap::new();
-    let mut watermark_spend: HashMap<(String, String, String, String), f64> = HashMap::new();
+    let mut spend_by_proj: HashMap<String, f64> = HashMap::new();
     for row in sqlx::query(
-        "SELECT s.project_id AS project_id, u.seat_id, u.child_key, u.source_frame_id,
-                u.accounting_mode, COALESCE(u.estimated_cost_usd, 0.0) AS cost_usd
+        "SELECT s.project_id AS project_id, COALESCE(u.estimated_cost_usd, 0.0) AS cost_usd
          FROM usage_samples u
          JOIN seat_instances s ON s.seat_id = u.seat_id
          WHERE u.observed_at_ms >= ?
@@ -1119,35 +1113,10 @@ async fn collect_workspace_counters_tx(
     .map_err(|e| CoreError::Storage(e.to_string()))?
     {
         let pid: String = row.get("project_id");
-        let mode: String = row.get("accounting_mode");
         let cost: f64 = row.get("cost_usd");
-        let safe_cost = if cost.is_finite() && cost > 0.0 {
-            cost
-        } else {
-            0.0
-        };
-        if mode == "cumulative_watermark" {
-            let key = (
-                pid,
-                row.get::<String, _>("seat_id"),
-                row.get::<String, _>("child_key"),
-                row.get::<String, _>("source_frame_id"),
-            );
-            watermark_spend
-                .entry(key)
-                .and_modify(|cur| {
-                    if safe_cost > *cur {
-                        *cur = safe_cost;
-                    }
-                })
-                .or_insert(safe_cost);
-        } else {
-            *delta_spend_by_proj.entry(pid).or_insert(0.0) += safe_cost;
+        if cost.is_finite() && cost > 0.0 {
+            *spend_by_proj.entry(pid).or_insert(0.0) += cost;
         }
-    }
-    let mut spend_by_proj = delta_spend_by_proj;
-    for ((pid, _, _, _), cost) in watermark_spend {
-        *spend_by_proj.entry(pid).or_insert(0.0) += cost;
     }
 
     let mut turns_by_proj: HashMap<String, u32> = HashMap::new();
@@ -1270,7 +1239,6 @@ enum StoredBuildUndoPayload {
     LayoutImport {
         layout_inverse: BuildEditRequest,
     },
-    Legacy(BuildEditRequest),
 }
 
 async fn capture_prior_orphaned_at_tx(
@@ -1404,7 +1372,6 @@ impl SqliteStore {
             accent_color,
             shape_glyph,
             collaboration_mode,
-            allow_multiple_seats_per_family: true,
             coordinator_seat_id: None,
             whiteboard_object_id: None,
             policy_revision: 1,
@@ -1470,8 +1437,8 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
     let created_at = project.created_at.to_rfc3339();
     let created_at_ms = project.created_at.timestamp_millis();
     sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, no_worktrees)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, no_worktrees)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
         .bind(&project.name)
@@ -1571,7 +1538,7 @@ impl SqliteStore {
         }
 
         let existing_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
              FROM projects WHERE id = ?",
         )
         .bind(&req.project_id)
@@ -1718,7 +1685,7 @@ impl SqliteStore {
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let updated_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
+            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees
              FROM projects WHERE id = ?",
         )
         .bind(&req.project_id)
@@ -1881,9 +1848,7 @@ impl SqliteStore {
             ));
         }
 
-        // Read raw existing tiles/decor without validating legacy rows so a valid import can
-        // cleanly replace an invalid legacy out-of-bounds snapshot (P1-8).
-        let edits = layout_diff(read_layout_snapshot_tx(&mut tx).await?, export);
+        let edits = layout_diff(export_layout_tx(&mut tx).await?, export);
         let now = Utc::now();
         let (inverses, snapshot) =
             Self::apply_build_edits_tx(&mut tx, edits, now, false, None).await?;
@@ -2068,17 +2033,6 @@ impl SqliteStore {
                         prior_rug_dimensions,
                     },
                 )
-            }
-            StoredBuildUndoPayload::Legacy(inverse) => {
-                Self::apply_build_edit_tx(
-                    &mut tx,
-                    inverse.clone(),
-                    now,
-                    true,
-                    Some(&mut policy_bump_projects),
-                )
-                .await?;
-                (inverse, BuildUndoSnapshot::default())
             }
             StoredBuildUndoPayload::LayoutImport { layout_inverse } => {
                 let BuildEditRequest::Batch { edits, .. } = &layout_inverse else {
@@ -2511,14 +2465,8 @@ impl SqliteStore {
                         let original = rug_dimensions(&object);
                         inverse_size = original
                             .get("w")
-                            .or_else(|| original.get("width"))
                             .and_then(Value::as_u64)
-                            .zip(
-                                original
-                                    .get("h")
-                                    .or_else(|| original.get("height"))
-                                    .and_then(Value::as_u64),
-                            )
+                            .zip(original.get("h").and_then(Value::as_u64))
                             .filter(|&(w, h)| (1..=32).contains(&w) && (1..=32).contains(&h))
                             .map(|(w, h)| crate::settings::RugSize {
                                 w: w as u32,

@@ -321,7 +321,6 @@ export const zhCNCampus = {
   "showcase.worktrees.askRisky": "此文件夹里可能有别处没有的工作。移除会永久删除未提交的修改，已提交的内容仍保留在分支上。",
   "showcase.worktrees.removed": "已移除 Worktree {branch}",
   "showcase.worktrees.removedKeptBranch": "已移除 Worktree，保留分支 {branch}",
-  "showcase.budgets.unknown": "未知",
   "showcase.roster.title": "就座的代理",
   "showcase.roster.empty": "这个项目还没有伙伴就座。",
   "showcase.roster.open": "在伙伴详情中打开 {name}",

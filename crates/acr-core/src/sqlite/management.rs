@@ -414,7 +414,6 @@ impl SqliteStore {
             approval_mode: settings.approval_mode,
             autonomy_mode: settings.autonomy_mode,
             trust_profile: TrustProfile::Untrusted,
-            keep_warm: false,
             user_paused: false,
             user_asleep: false,
         };
@@ -740,7 +739,6 @@ impl SqliteStore {
             use_project_approval_default(&mut tx, &mut seat, true, smart).await?;
             seat.user_paused = false;
             seat.user_asleep = false;
-            seat.keep_warm = false;
             insert_seat_tx(&mut tx, &mut seat).await?;
             super::personas::copy_persona_tx(&mut tx, persona, &seat.seat_id).await?;
             if !summon {

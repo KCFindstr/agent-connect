@@ -291,10 +291,10 @@ impl SqliteStore {
             FROM usage_samples u LEFT JOIN turn_models tm
             ON tm.connection_id = u.connection_id AND tm.harness_turn_id = u.harness_turn_id
                 AND tm.target_thread_key = CASE WHEN u.child_key = '' THEN 'lead' ELSE 'child:' || u.child_key END
-            WHERE u.harness_turn_id != '__watermark__' AND u.observed_at_ms < ")
-            .push_bind(filter.to.timestamp_millis())
-            .push(" AND (u.observed_at_ms >= ").push_bind(filter.from.timestamp_millis())
-            .push(" OR u.accounting_mode = 'cumulative_watermark')");
+            WHERE u.harness_turn_id != '__watermark__' AND u.observed_at_ms >= ")
+            .push_bind(filter.from.timestamp_millis())
+            .push(" AND u.observed_at_ms < ")
+            .push_bind(filter.to.timestamp_millis());
         optional_matches(&mut sql, "u.project_id", filter.project_id.as_deref());
         optional_matches(&mut sql, "u.seat_id", filter.seat_id.as_deref());
         if let Some(projects) = projects {
@@ -314,26 +314,10 @@ impl SqliteStore {
                 .push_bind(serde_json::to_string(&seats)?)
                 .push("))");
         }
-        sql.push("), measured AS (
-            SELECT selected.*, input_tokens AS used_input, output_tokens AS used_output,
-                cache_read_tokens AS used_read, cache_write_tokens AS used_write, estimated_cost_usd AS used_cost
-            FROM selected WHERE accounting_mode = 'delta'
-            UNION ALL
-            SELECT selected.*,
-                MAX(0, input_tokens - COALESCE(MAX(input_tokens) OVER prior, 0)),
-                MAX(0, output_tokens - COALESCE(MAX(output_tokens) OVER prior, 0)),
-                MAX(0, cache_read_tokens - COALESCE(MAX(cache_read_tokens) OVER prior, 0)),
-                MAX(0, cache_write_tokens - COALESCE(MAX(cache_write_tokens) OVER prior, 0)),
-                CASE WHEN estimated_cost_usd IS NULL THEN NULL
-                    ELSE MAX(0.0, estimated_cost_usd - COALESCE(MAX(estimated_cost_usd) OVER prior, 0.0)) END
-            FROM selected WHERE accounting_mode = 'cumulative_watermark'
-            WINDOW prior AS (PARTITION BY seat_id, child_key, source_frame_id
-                ORDER BY observed_at_ms, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
-        ), per_turn AS (
-            SELECT bucket_start, group_keys, TOTAL(used_input) AS input, TOTAL(used_output) AS output,
-                TOTAL(used_read) AS cache_read, TOTAL(used_write) AS cache_write, SUM(used_cost) AS cost_usd
-            FROM measured
-            WHERE observed_at_ms >= ").push_bind(filter.from.timestamp_millis()).push("
+        sql.push("), per_turn AS (
+            SELECT bucket_start, group_keys, TOTAL(input_tokens) AS input, TOTAL(output_tokens) AS output,
+                TOTAL(cache_read_tokens) AS cache_read, TOTAL(cache_write_tokens) AS cache_write, SUM(estimated_cost_usd) AS cost_usd
+            FROM selected
             GROUP BY bucket_start, group_keys, seat_id, connection_id, harness_turn_id
         ), grouped AS (
             SELECT bucket_start, group_keys, COUNT(*) AS turns,

@@ -1,20 +1,28 @@
--- Agent Connect: Re:Code — Initial Authoritative SQLite WAL Schema (v1)
--- Single serialized Rust writer task with PRAGMA journal_mode = WAL & synchronous = FULL.
--- Safe integer bound: all counters & sizes obey 0 <= val <= 9007199254740991 (2^53 - 1).
--- Canonical ordering: integer UTC epoch milliseconds (`*_ms`) back all ORDER BY / MAX / expiry queries.
+-- Agent Connect: Re:Code — Authoritative SQLite WAL Schema (v1)
 
-PRAGMA foreign_keys = ON;
-PRAGMA recursive_triggers = ON;
+-- =============================================================================
+-- 1. Daemon metadata & runs
+-- =============================================================================
 
-CREATE TABLE IF NOT EXISTS daemon_meta (
+CREATE TABLE daemon_meta (
     key TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
 );
 
--- 1. World & Topology
-CREATE TABLE IF NOT EXISTS town_tiles (
+CREATE TABLE daemon_runs (
+    daemon_epoch INTEGER PRIMARY KEY NOT NULL CHECK (daemon_epoch >= 1),
+    pid INTEGER NOT NULL CHECK (pid >= 1),
+    process_started TEXT NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+
+-- =============================================================================
+-- 2. Guildhouse campus, projects & world topology
+-- =============================================================================
+
+CREATE TABLE town_tiles (
     gx INTEGER NOT NULL,
     gz INTEGER NOT NULL,
     tile_kind TEXT NOT NULL,
@@ -22,17 +30,24 @@ CREATE TABLE IF NOT EXISTS town_tiles (
     PRIMARY KEY (gx, gz)
 );
 
-CREATE TABLE IF NOT EXISTS projects (
+CREATE TABLE projects (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     repo_path TEXT,
     repo_trust_hash TEXT,
+    repo_trust_identity TEXT,
+    project_settings_accepted TEXT,
+    file_search_path TEXT,
+    file_search_identity TEXT,
     accent_color TEXT NOT NULL,
     shape_glyph TEXT NOT NULL,
     collaboration_mode TEXT NOT NULL DEFAULT 'guild_swarm'
         CHECK (collaboration_mode IN ('guild_swarm', 'native_team', 'hybrid_isolated')),
-    allow_multiple_seats_per_family INTEGER NOT NULL DEFAULT 0
-        CHECK (allow_multiple_seats_per_family IN (0, 1)),
+    default_approval_mode TEXT NULL
+        CHECK (default_approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
+    agent_wakes INTEGER NOT NULL DEFAULT 1 CHECK (agent_wakes IN (0, 1)),
+    agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
+    no_worktrees INTEGER NOT NULL DEFAULT 0 CHECK (no_worktrees IN (0, 1)),
     coordinator_seat_id TEXT,
     policy_revision INTEGER NOT NULL DEFAULT 1
         CHECK (policy_revision >= 1 AND policy_revision <= 9007199254740991),
@@ -42,34 +57,69 @@ CREATE TABLE IF NOT EXISTS projects (
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
 );
 
-CREATE TABLE IF NOT EXISTS town_objects (
+CREATE TABLE town_objects (
     id TEXT PRIMARY KEY NOT NULL,
     kind TEXT NOT NULL
-        CHECK (kind IN ('coding_desk', 'browser_bay', 'drawing_corner', 'research_nook', 'guild_whiteboard', 'quest_bell', 'decor')),
+        CHECK (kind IN (
+            'coding_desk',
+            'browser_bay',
+            'drawing_corner',
+            'research_nook',
+            'guild_whiteboard',
+            'quest_bell',
+            'decor',
+            'rug_pod'
+        )),
     asset_id TEXT NOT NULL,
     gx INTEGER NOT NULL,
     gz INTEGER NOT NULL,
-    rot INTEGER NOT NULL DEFAULT 0 CHECK (rot >= 0 AND rot <= 3),
+    rot INTEGER NOT NULL DEFAULT 0 CHECK (typeof(rot) = 'integer' AND rot >= 0 AND rot <= 3),
     project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-    metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object')
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+        CHECK (json_valid(metadata_json) AND json_type(metadata_json) = 'object')
 );
 
--- 2. Seats, Sessions & Out-of-Repo Worktrees
-CREATE TABLE IF NOT EXISTS agent_presets (
+CREATE TABLE build_undo_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    description TEXT NOT NULL,
+    inverse_request_json TEXT NOT NULL CHECK (json_valid(inverse_request_json)),
+    created_at TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (typeof(created_at_ms) = 'integer' AND created_at_ms >= 0)
+);
+
+CREATE TABLE project_founding_requests (
+    client_request_id TEXT PRIMARY KEY NOT NULL,
+    draft_json TEXT NOT NULL CHECK (json_valid(draft_json)),
+    project_id TEXT UNIQUE REFERENCES projects(id) ON DELETE SET NULL,
+    anchored INTEGER NOT NULL DEFAULT 0 CHECK (anchored IN (0, 1))
+);
+
+-- =============================================================================
+-- 3. Agent presets, seats & personas
+-- =============================================================================
+
+CREATE TABLE agent_presets (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
     canonical_model_family TEXT NOT NULL,
     model_slug TEXT NOT NULL,
     default_approval_mode TEXT NOT NULL DEFAULT 'manual'
-        CHECK (default_approval_mode IN ('manual', 'auto_workspace', 'full_control')),
+        CHECK (default_approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
     default_autonomy_mode TEXT NOT NULL DEFAULT 'work_focused'
         CHECK (default_autonomy_mode IN ('living', 'work_focused', 'silent')),
     character_skin_id TEXT NOT NULL,
-    system_prompt_override TEXT
+    system_prompt_override TEXT,
+    effort TEXT,
+    deleted_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS seat_instances (
+INSERT OR IGNORE INTO agent_presets (id, name, harness, canonical_model_family, model_slug, character_skin_id)
+VALUES ('preset-gpt', 'GPT (Codex)', 'codex', 'gpt', '', 'gpt'),
+       ('preset-claude', 'Claude (Claude Code)', 'claude_code', 'claude', '', 'claude'),
+       ('preset-gemini', 'Gemini (ACP)', 'acp', 'gemini', '', 'gemini');
+
+CREATE TABLE seat_instances (
     seat_id TEXT PRIMARY KEY NOT NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
     preset_id TEXT NOT NULL REFERENCES agent_presets(id) ON DELETE RESTRICT,
@@ -77,94 +127,59 @@ CREATE TABLE IF NOT EXISTS seat_instances (
     harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
     canonical_model_family TEXT NOT NULL,
     model_slug TEXT NOT NULL,
+    effort TEXT,
     seat_role TEXT NOT NULL DEFAULT 'lead' CHECK (seat_role IN ('lead', 'worker')),
     lifecycle_state TEXT NOT NULL DEFAULT 'active' CHECK (lifecycle_state IN ('active', 'retired')),
     role_monogram TEXT,
     seat_object_id TEXT REFERENCES town_objects(id) ON DELETE SET NULL,
     approval_mode TEXT NOT NULL DEFAULT 'manual'
-        CHECK (approval_mode IN ('manual', 'auto_workspace', 'full_control')),
+        CHECK (approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
     autonomy_mode TEXT NOT NULL DEFAULT 'work_focused'
         CHECK (autonomy_mode IN ('living', 'work_focused', 'silent')),
     trust_profile TEXT NOT NULL DEFAULT 'untrusted'
         CHECK (trust_profile IN ('untrusted', 'user_trusted')),
-    keep_warm INTEGER NOT NULL DEFAULT 0 CHECK (keep_warm IN (0, 1)),
-    user_paused INTEGER NOT NULL DEFAULT 0 CHECK (user_paused IN (0, 1))
+    user_paused INTEGER NOT NULL DEFAULT 0 CHECK (user_paused IN (0, 1)),
+    user_asleep INTEGER NOT NULL DEFAULT 0 CHECK (user_asleep IN (0, 1))
 );
 
--- Enforce default invariant: at most 1 ACTIVE Lead per (project_id, canonical_model_family) (P1-10)
-CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_lead_per_family_project
-    ON seat_instances (project_id, canonical_model_family)
-    WHERE seat_role = 'lead' AND lifecycle_state = 'active';
+CREATE TABLE seat_creation_requests (
+    client_request_id TEXT PRIMARY KEY NOT NULL,
+    draft_json TEXT NOT NULL,
+    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE RESTRICT
+);
 
--- Enforce worker opt-in and max 3 active seats per family per project on INSERT and UPDATE (P1-10, F11)
-CREATE TRIGGER IF NOT EXISTS trg_seat_worker_opt_in_and_cap
-BEFORE INSERT ON seat_instances
-WHEN NEW.lifecycle_state = 'active'
-BEGIN
-    SELECT CASE
-        WHEN NEW.seat_role = 'worker' AND (
-            SELECT allow_multiple_seats_per_family FROM projects WHERE id = NEW.project_id
-        ) = 0
-        THEN RAISE(ABORT, 'worker seats require project allow_multiple_seats_per_family = 1')
-    END;
-    SELECT CASE
-        WHEN (
-            SELECT COUNT(*) FROM seat_instances
-            WHERE project_id = NEW.project_id
-              AND canonical_model_family = NEW.canonical_model_family
-              AND lifecycle_state = 'active'
-        ) >= 3
-        THEN RAISE(ABORT, 'maximum 3 active seats per model family per project exceeded')
-    END;
-END;
+CREATE TABLE seat_personas (
+    seat_id TEXT PRIMARY KEY NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    persona_json TEXT,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    updated_at TEXT NOT NULL
+);
 
-CREATE TRIGGER IF NOT EXISTS trg_seat_worker_opt_in_and_cap_update
-BEFORE UPDATE OF project_id, canonical_model_family, seat_role, lifecycle_state ON seat_instances
-WHEN NEW.lifecycle_state = 'active'
-BEGIN
-    SELECT CASE
-        WHEN NEW.seat_role = 'worker' AND (
-            SELECT allow_multiple_seats_per_family FROM projects WHERE id = NEW.project_id
-        ) = 0
-        THEN RAISE(ABORT, 'worker seats require project allow_multiple_seats_per_family = 1')
-    END;
-    SELECT CASE
-        WHEN (
-            SELECT COUNT(*) FROM seat_instances
-            WHERE project_id = NEW.project_id
-              AND canonical_model_family = NEW.canonical_model_family
-              AND lifecycle_state = 'active'
-              AND seat_id != NEW.seat_id
-        ) >= 3
-        THEN RAISE(ABORT, 'maximum 3 active seats per model family per project exceeded')
-    END;
-END;
+CREATE TABLE persona_deliveries (
+    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    harness_session_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+    PRIMARY KEY (seat_id, harness_session_id)
+);
 
--- Enforce project coordinator_seat_id and whiteboard_object_id belong to the SAME project (P1-10)
-CREATE TRIGGER IF NOT EXISTS trg_projects_topology_integrity_update
-BEFORE UPDATE OF coordinator_seat_id, whiteboard_object_id ON projects
-BEGIN
-    SELECT CASE
-        WHEN NEW.coordinator_seat_id IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM seat_instances
-            WHERE seat_id = NEW.coordinator_seat_id
-              AND project_id = NEW.id
-              AND lifecycle_state = 'active'
-        )
-        THEN RAISE(ABORT, 'coordinator_seat_id must reference an active seat in the same project')
-    END;
-    SELECT CASE
-        WHEN NEW.whiteboard_object_id IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM town_objects
-            WHERE id = NEW.whiteboard_object_id
-              AND project_id = NEW.id
-              AND kind = 'guild_whiteboard'
-        )
-        THEN RAISE(ABORT, 'whiteboard_object_id must reference a guild_whiteboard in the same project')
-    END;
-END;
+CREATE TABLE seat_cli_catalogs (
+    seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    trust TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    catalog_json TEXT NOT NULL CHECK (json_valid(catalog_json))
+);
 
-CREATE TABLE IF NOT EXISTS harness_sessions (
+CREATE TABLE seat_notice_receipts (
+    receipt_key TEXT PRIMARY KEY,
+    recorded_at_ms INTEGER NOT NULL
+);
+
+-- =============================================================================
+-- 4. Harness sessions, worktrees & workspace trust
+-- =============================================================================
+
+CREATE TABLE harness_sessions (
     connection_id TEXT PRIMARY KEY NOT NULL,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
@@ -178,10 +193,25 @@ CREATE TABLE IF NOT EXISTS harness_sessions (
     conn_gen INTEGER NOT NULL CHECK (conn_gen >= 1 AND conn_gen <= 9007199254740991),
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    closed_at TEXT,
+    approval_cutoff INTEGER NOT NULL DEFAULT 0 CHECK (approval_cutoff IN (0, 1)),
     UNIQUE (seat_id, daemon_epoch, conn_gen)
 );
 
-CREATE TABLE IF NOT EXISTS worktree_bindings (
+CREATE TABLE managed_worktrees (
+    worktree_id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT NOT NULL,
+    seat_id TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    repo_common_dir TEXT NOT NULL,
+    worktree_path TEXT NOT NULL UNIQUE,
+    branch_ref TEXT NOT NULL,
+    base_oid TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    removed_at TEXT
+);
+
+CREATE TABLE worktree_bindings (
     seat_id TEXT PRIMARY KEY NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     repo_common_dir TEXT NOT NULL,
     worktree_path TEXT NOT NULL UNIQUE,
@@ -197,61 +227,52 @@ CREATE TABLE IF NOT EXISTS worktree_bindings (
     released_at TEXT
 );
 
--- Enforce §5.1 / B2 invariant: writer lease cannot clear, reassign, or delete holder
--- until OLD.process_tree_verified_dead = 1 (two-step verified termination before release).
-CREATE TRIGGER IF NOT EXISTS trg_worktree_lease_release_guard
-BEFORE UPDATE OF lease_holder_connection_id, released_at ON worktree_bindings
-WHEN OLD.lease_holder_connection_id IS NOT NULL
-  AND (
-      NEW.lease_holder_connection_id IS NULL
-      OR NEW.lease_holder_connection_id != OLD.lease_holder_connection_id
-  )
-  AND OLD.process_tree_verified_dead = 0
-BEGIN
-    SELECT RAISE(ABORT, 'cannot release or reassign worktree writer lease before OS-verified process tree termination');
-END;
+CREATE TABLE workspace_waits (
+    seat_id TEXT PRIMARY KEY NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    workspace_path TEXT NOT NULL,
+    since TEXT NOT NULL
+);
 
-CREATE TRIGGER IF NOT EXISTS trg_worktree_lease_delete_guard
-BEFORE DELETE ON worktree_bindings
-WHEN OLD.lease_holder_connection_id IS NOT NULL
-  AND OLD.process_tree_verified_dead = 0
-BEGIN
-    SELECT RAISE(ABORT, 'cannot delete active worktree writer lease before OS-verified process tree termination');
-END;
+CREATE TABLE workspace_trust_files (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    approved_hash TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    PRIMARY KEY (project_id, relative_path)
+);
 
--- 3. Causal Roots, Event Log, Operations, Approvals, Messages, Outbox & Command Cache
-CREATE TABLE IF NOT EXISTS causal_roots (
+CREATE TABLE claude_rewind_resume (
+    seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    source_session TEXT NOT NULL,
+    resume_at TEXT,
+    fork_id TEXT NOT NULL
+);
+
+-- =============================================================================
+-- 5. Operations, causal roots, chat, attachments, review & project actions
+-- =============================================================================
+
+CREATE TABLE causal_roots (
     root_id TEXT PRIMARY KEY NOT NULL,
-    max_wakes INTEGER NOT NULL DEFAULT 6 CHECK (max_wakes >= 0 AND max_wakes <= 100),
-    wakes_used INTEGER NOT NULL DEFAULT 0 CHECK (wakes_used >= 0 AND wakes_used <= max_wakes),
     created_at TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    starter_kind TEXT NOT NULL DEFAULT 'human',
+    starter_seat_id TEXT,
+    device_label TEXT,
+    preview TEXT,
+    turns INTEGER NOT NULL DEFAULT 0,
+    last_turn_ms INTEGER,
+    activity_ms INTEGER NOT NULL DEFAULT 0,
+    stopped_at_ms INTEGER,
+    announced_at_ms INTEGER,
+    revision INTEGER NOT NULL DEFAULT 0,
+    announced_revision INTEGER NOT NULL DEFAULT 0,
+    origin_root_id TEXT
 );
 
-CREATE TABLE IF NOT EXISTS wake_debounce_slots (
-    target_seat_id TEXT PRIMARY KEY NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    root_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE CASCADE,
-    coalesce_until_ms INTEGER NOT NULL CHECK (coalesce_until_ms >= 0),
-    pending_count INTEGER NOT NULL DEFAULT 1 CHECK (pending_count >= 1)
-);
-
-CREATE TABLE IF NOT EXISTS agent_events (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    connection_id TEXT NOT NULL,
-    daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 1 AND daemon_epoch <= 9007199254740991),
-    conn_gen INTEGER NOT NULL CHECK (conn_gen >= 0 AND conn_gen <= 9007199254740991),
-    turn_id TEXT,
-    raw_payload_zstd BLOB,
-    normalized_kind TEXT NOT NULL,
-    payload_json TEXT NOT NULL CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
-    created_at TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
-);
-
-CREATE INDEX IF NOT EXISTS idx_agent_events_seat_seq ON agent_events (seat_id, seq);
-
-CREATE TABLE IF NOT EXISTS operations (
+CREATE TABLE operations (
     op_id TEXT PRIMARY KEY NOT NULL,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     principal_id TEXT NOT NULL,
@@ -277,19 +298,162 @@ CREATE TABLE IF NOT EXISTS operations (
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     terminal_at TEXT,
     terminal_at_ms INTEGER,
+    process_ended INTEGER NOT NULL DEFAULT 0 CHECK (process_ended IN (0, 1)),
+    project_id TEXT,
+    started_at TEXT,
+    started_at_ms INTEGER,
+    requested_model TEXT,
+    effort TEXT,
+    error_code TEXT,
+    causal_depth INTEGER NOT NULL DEFAULT 0,
+    queue_revision INTEGER NOT NULL DEFAULT 1,
+    queue_priority INTEGER NOT NULL DEFAULT 0,
+    queue_claimed_epoch INTEGER,
+    admission_queue_position INTEGER,
+    stop_request_id TEXT,
+    admission_attachments TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(admission_attachments)),
+    steered_into_operation_id TEXT,
+    rewound_at TEXT,
+    rewound_conversation INTEGER NOT NULL DEFAULT 0 CHECK (rewound_conversation IN (0, 1)),
+    checkpoint_uuid TEXT,
     UNIQUE (principal_id, client_request_id)
 );
 
--- Enforce B2 invariant: multiple prompts may be 'queued', while at most 1 active execution
--- or indeterminate hold may own a (seat_id, target_thread_key) operation slot at once.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_live_operation_per_seat_thread
-    ON operations (seat_id, target_thread_key)
-    WHERE state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate');
+CREATE TABLE prompt_attachment_blobs (
+    sha256 TEXT PRIMARY KEY NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    created_at_ms INTEGER NOT NULL,
+    available INTEGER NOT NULL DEFAULT 1
+);
 
--- Index for startup crash/sleep reconciliation (P1-10)
-CREATE INDEX IF NOT EXISTS idx_operations_reconcile ON operations (daemon_epoch, state);
+CREATE TABLE prompt_attachments (
+    attachment_id TEXT PRIMARY KEY NOT NULL,
+    sha256 TEXT NOT NULL REFERENCES prompt_attachment_blobs(sha256) ON DELETE CASCADE,
+    owner TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    created_at TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
 
-CREATE TABLE IF NOT EXISTS approvals (
+CREATE TABLE operation_attachments (
+    operation_id TEXT NOT NULL REFERENCES operations(op_id) ON DELETE CASCADE,
+    attachment_id TEXT NOT NULL REFERENCES prompt_attachments(attachment_id) ON DELETE RESTRICT,
+    position INTEGER NOT NULL,
+    handed_over TEXT NOT NULL CHECK (handed_over IN ('native', 'path')),
+    PRIMARY KEY (operation_id, attachment_id),
+    UNIQUE (operation_id, position)
+);
+
+CREATE TABLE chat_entries (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT UNIQUE NOT NULL,
+    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    thread_key TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    daemon_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('streaming', 'completed', 'failed', 'interrupted', 'indeterminate')),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+    author_label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY NOT NULL,
+    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    turn_id TEXT,
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    process_epoch INTEGER NOT NULL CHECK (process_epoch >= 1),
+    cli_version TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content_md TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(mentions_json)),
+    created_at TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
+);
+
+CREATE TABLE tool_calls (
+    tool_call_id TEXT PRIMARY KEY NOT NULL,
+    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    turn_id TEXT,
+    parent_tool_use_id TEXT,
+    tool_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    input_json TEXT NOT NULL CHECK (json_valid(input_json)),
+    output_summary TEXT,
+    started_at TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL CHECK (started_at_ms >= 0),
+    completed_at TEXT,
+    completed_at_ms INTEGER
+);
+
+CREATE TABLE turn_models (
+    connection_id TEXT NOT NULL REFERENCES harness_sessions(connection_id) ON DELETE CASCADE,
+    target_thread_key TEXT NOT NULL,
+    harness_turn_id TEXT NOT NULL,
+    actual_model TEXT NOT NULL,
+    PRIMARY KEY (connection_id, target_thread_key, harness_turn_id)
+);
+
+CREATE TABLE turn_file_changes (
+    operation_id TEXT NOT NULL REFERENCES operations(op_id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    metadata_json TEXT NOT NULL CHECK (json_valid(metadata_json)),
+    patch TEXT NOT NULL,
+    PRIMARY KEY (operation_id, turn_id, path)
+);
+
+CREATE TABLE project_actions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    icon TEXT,
+    steps_json TEXT NOT NULL,
+    inputs_json TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    position INTEGER NOT NULL CHECK (position >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE project_action_runs (
+    run_id TEXT PRIMARY KEY,
+    action_id TEXT NOT NULL REFERENCES project_actions(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    daemon_epoch INTEGER NOT NULL,
+    principal_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed', 'stopped', 'interrupted')),
+    started_at_ms INTEGER NOT NULL,
+    ended_at TEXT,
+    operation_ids TEXT NOT NULL DEFAULT '[]'
+);
+
+-- =============================================================================
+-- 6. Approvals & remote Companion devices
+-- =============================================================================
+
+CREATE TABLE device_grants (
+    device_id TEXT PRIMARY KEY NOT NULL,
+    label TEXT NOT NULL,
+    scopes_json TEXT NOT NULL CHECK (json_valid(scopes_json)),
+    pub_key_or_webauthn_cred TEXT,
+    created_at TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    last_seen_at TEXT,
+    last_seen_at_ms INTEGER,
+    revoked_at TEXT,
+    revoked_at_ms INTEGER
+);
+
+CREATE TABLE approvals (
     approval_id TEXT PRIMARY KEY NOT NULL,
     connection_id TEXT NOT NULL REFERENCES harness_sessions(connection_id) ON DELETE CASCADE,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
@@ -319,79 +483,94 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_by TEXT,
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    expires_at TEXT NOT NULL,
-    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0),
-    -- Connection-scoped lossless native request uniqueness (P0-3)
+    project_id TEXT,
+    expires_at TEXT,
+    expires_at_ms INTEGER CHECK (expires_at_ms >= 0),
     UNIQUE (connection_id, native_request_id_kind, native_request_id_value)
 );
 
-CREATE INDEX IF NOT EXISTS idx_approvals_pending_seat
-    ON approvals (seat_id, decision_state, expires_at_ms);
-
-CREATE TABLE IF NOT EXISTS messages (
-    id TEXT PRIMARY KEY NOT NULL,
-    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    turn_id TEXT,
-    seq INTEGER NOT NULL CHECK (seq >= 0),
-    process_epoch INTEGER NOT NULL CHECK (process_epoch >= 1),
-    cli_version TEXT NOT NULL,
-    role TEXT NOT NULL,
-    content_md TEXT NOT NULL,
-    mentions_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(mentions_json)),
-    created_at TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
+CREATE TABLE approval_decisions (
+    approval_id TEXT PRIMARY KEY NOT NULL REFERENCES approvals(approval_id) ON DELETE CASCADE,
+    principal_id TEXT NOT NULL,
+    client_request_id TEXT NOT NULL,
+    chosen_choice TEXT NOT NULL,
+    chosen_option_id TEXT,
+    resolution_json TEXT,
+    decided_at TEXT NOT NULL,
+    decided_at_ms INTEGER NOT NULL CHECK (decided_at_ms >= 0),
+    resolution_digest TEXT,
+    delivery_claimed_at TEXT,
+    delivery_claimed_connection_id TEXT,
+    expected_daemon_epoch INTEGER,
+    expected_conn_gen INTEGER,
+    UNIQUE (principal_id, client_request_id)
 );
 
-CREATE TABLE IF NOT EXISTS tool_calls (
-    tool_call_id TEXT PRIMARY KEY NOT NULL,
-    seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    turn_id TEXT,
-    parent_tool_use_id TEXT,
-    tool_name TEXT NOT NULL,
-    status TEXT NOT NULL,
-    input_json TEXT NOT NULL CHECK (json_valid(input_json)),
-    output_summary TEXT,
-    started_at TEXT NOT NULL,
-    started_at_ms INTEGER NOT NULL CHECK (started_at_ms >= 0),
-    completed_at TEXT,
-    completed_at_ms INTEGER
+CREATE TABLE remote_approval_challenges (
+    challenge_token TEXT PRIMARY KEY NOT NULL,
+    approval_id TEXT NOT NULL REFERENCES approvals(approval_id) ON DELETE CASCADE,
+    approver_device_id TEXT NOT NULL REFERENCES device_grants(device_id) ON DELETE CASCADE,
+    canonical_action_digest TEXT NOT NULL,
+    payload_byte_len INTEGER NOT NULL CHECK (payload_byte_len >= 0),
+    consumed_at_ms INTEGER,
+    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0),
+    session_id TEXT
 );
 
-CREATE TABLE IF NOT EXISTS outbox_deliveries (
-    delivery_id TEXT PRIMARY KEY NOT NULL,
-    idempotency_key TEXT NOT NULL UNIQUE,
-    root_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE RESTRICT,
-    parent_delivery_id TEXT REFERENCES outbox_deliveries(delivery_id) ON DELETE SET NULL,
-    branch_ancestors_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(branch_ancestors_json)),
-    from_seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    to_seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    effect_kind TEXT NOT NULL CHECK (effect_kind IN ('notify', 'ask', 'handoff')),
-    payload_json TEXT NOT NULL CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
-    policy_revision INTEGER NOT NULL CHECK (policy_revision >= 1),
-    status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'acked', 'expired')),
-    created_at TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    expires_at TEXT NOT NULL,
-    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
+-- =============================================================================
+-- 7. Collaboration, inbox & Guild whiteboards
+-- =============================================================================
+
+CREATE TABLE agent_inbox (
+    id TEXT PRIMARY KEY,
+    target_seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    from_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
+    sender_name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('notify', 'ask', 'handoff', 'mention', 'answer')),
+    text TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 4000),
+    post_id TEXT NOT NULL,
+    root_id TEXT NOT NULL REFERENCES causal_roots(root_id),
+    depth INTEGER NOT NULL CHECK (depth > 0),
+    created_at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'steered', 'in_next_turn', 'woke', 'read_on_board', 'dropped')),
+    delivered_at_ms INTEGER,
+    delivered_op_id TEXT,
+    drop_reason TEXT,
+    wait_reason TEXT NOT NULL DEFAULT 'debounce',
+    next_start_ms INTEGER,
+    event_pending INTEGER NOT NULL DEFAULT 1,
+    steer_rejected INTEGER NOT NULL DEFAULT 0 CHECK (steer_rejected IN (0, 1)),
+    UNIQUE (post_id, target_seat_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_outbox_status_expiry ON outbox_deliveries (status, expires_at_ms);
-
-CREATE TABLE IF NOT EXISTS command_catalog_cache (
-    harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
-    cli_version TEXT NOT NULL,
-    canonical_cwd TEXT NOT NULL,
-    settings_hash TEXT NOT NULL,
-    policy_revision INTEGER NOT NULL DEFAULT 1 CHECK (policy_revision >= 1),
-    catalog_revision INTEGER NOT NULL CHECK (catalog_revision >= 0),
-    entries_json TEXT NOT NULL CHECK (json_valid(entries_json)),
-    updated_at TEXT NOT NULL,
-    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
-    PRIMARY KEY (harness, cli_version, canonical_cwd, settings_hash)
+CREATE TABLE agent_delivery_seats (
+    seat_id TEXT PRIMARY KEY REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
+    last_wake_ms INTEGER,
+    last_steer_ms INTEGER
 );
 
--- 4. Collaboration, Whiteboards & Cross-Project Grants
-CREATE TABLE IF NOT EXISTS whiteboard_posts (
+CREATE TABLE project_wake_buckets (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    credit INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+
+CREATE TABLE chain_milestones (
+    root_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL,
+    turns INTEGER NOT NULL,
+    PRIMARY KEY (root_id, turns)
+);
+
+CREATE TABLE chain_seats (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_id TEXT NOT NULL REFERENCES causal_roots(root_id) ON DELETE CASCADE,
+    seat_id TEXT NOT NULL,
+    UNIQUE (root_id, seat_id)
+);
+
+CREATE TABLE whiteboard_posts (
     post_id TEXT PRIMARY KEY NOT NULL,
     seq INTEGER NOT NULL CHECK (seq >= 1 AND seq <= 9007199254740991),
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -407,7 +586,6 @@ CREATE TABLE IF NOT EXISTS whiteboard_posts (
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     UNIQUE (project_id, seq),
-    -- Native projections MUST carry full deduplication keys & watermark (P1-8)
     CHECK (
         channel = 'guild' OR (
             source_instance_id IS NOT NULL
@@ -417,14 +595,12 @@ CREATE TABLE IF NOT EXISTS whiteboard_posts (
     )
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_whiteboard_native_projection_dedup
-    ON whiteboard_posts (project_id, source_instance_id, native_object_id)
-    WHERE channel = 'native_projection';
+CREATE TABLE whiteboard_project_sequences (
+    project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    last_seq INTEGER NOT NULL DEFAULT 0 CHECK (typeof(last_seq) = 'integer' AND last_seq >= 0)
+);
 
-CREATE INDEX IF NOT EXISTS idx_whiteboard_project_channel_seq
-    ON whiteboard_posts (project_id, channel, seq);
-
-CREATE TABLE IF NOT EXISTS whiteboard_cursors (
+CREATE TABLE whiteboard_cursors (
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     last_read_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_read_seq >= 0 AND last_read_seq <= 9007199254740991),
@@ -432,7 +608,7 @@ CREATE TABLE IF NOT EXISTS whiteboard_cursors (
     PRIMARY KEY (project_id, seat_id)
 );
 
-CREATE TABLE IF NOT EXISTS whiteboard_tasks (
+CREATE TABLE whiteboard_tasks (
     task_id TEXT PRIMARY KEY NOT NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     title TEXT NOT NULL,
@@ -447,7 +623,7 @@ CREATE TABLE IF NOT EXISTS whiteboard_tasks (
     updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
 );
 
-CREATE TABLE IF NOT EXISTS whiteboard_artifacts (
+CREATE TABLE whiteboard_artifacts (
     artifact_id TEXT PRIMARY KEY NOT NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     title TEXT NOT NULL,
@@ -469,35 +645,11 @@ CREATE TABLE IF NOT EXISTS whiteboard_artifacts (
     )
 );
 
--- Enforce immutability of pinned artifact content & provenance (P1-9, F10)
-CREATE TRIGGER IF NOT EXISTS trg_whiteboard_artifacts_immutable
-BEFORE UPDATE ON whiteboard_artifacts
-BEGIN
-    SELECT RAISE(ABORT, 'whiteboard_artifacts rows are content-addressed and immutable');
-END;
+-- =============================================================================
+-- 8. Measurement ledgers & activity log
+-- =============================================================================
 
-CREATE TRIGGER IF NOT EXISTS trg_whiteboard_artifacts_no_delete
-BEFORE DELETE ON whiteboard_artifacts
-BEGIN
-    SELECT RAISE(ABORT, 'whiteboard_artifacts rows are immutable and cannot be replaced or deleted');
-END;
-
-CREATE TABLE IF NOT EXISTS cross_project_grants (
-    grant_id TEXT PRIMARY KEY NOT NULL,
-    from_seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    to_seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    action TEXT NOT NULL,
-    payload_digest TEXT NOT NULL,
-    artifact_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(artifact_ids_json)),
-    policy_revision INTEGER NOT NULL CHECK (policy_revision >= 1),
-    consumed_at TEXT,
-    consumed_at_ms INTEGER,
-    expires_at TEXT NOT NULL,
-    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-);
-
--- 5. Four Strictly Separated Measurement Ledgers (P1-11)
-CREATE TABLE IF NOT EXISTS account_quotas (
+CREATE TABLE account_quotas (
     provider TEXT NOT NULL,
     account_id TEXT NOT NULL,
     limit_bucket TEXT NOT NULL,
@@ -511,11 +663,27 @@ CREATE TABLE IF NOT EXISTS account_quotas (
     PRIMARY KEY (provider, account_id, limit_bucket)
 );
 
-CREATE TABLE IF NOT EXISTS usage_samples (
+CREATE TABLE quota_history (
+    history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    limit_bucket TEXT NOT NULL,
+    utilization REAL CHECK (utilization IS NULL OR utilization BETWEEN 0.0 AND 1.0),
+    resets_at TEXT,
+    observed_at TEXT NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    confidence TEXT NOT NULL
+);
+
+CREATE TABLE usage_samples (
     id TEXT PRIMARY KEY NOT NULL,
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
     model_slug TEXT NOT NULL,
+    actual_model TEXT,
+    connection_id TEXT REFERENCES harness_sessions(connection_id) ON DELETE SET NULL,
+    project_id TEXT,
     harness_turn_id TEXT NOT NULL,
     child_key TEXT NOT NULL DEFAULT '',
     source_frame_id TEXT NOT NULL,
@@ -525,12 +693,15 @@ CREATE TABLE IF NOT EXISTS usage_samples (
     cache_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0 AND cache_read_tokens <= 9007199254740991),
     cache_write_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0 AND cache_write_tokens <= 9007199254740991),
     estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0.0),
+    cost_source TEXT GENERATED ALWAYS AS (
+        CASE WHEN estimated_cost_usd IS NULL THEN 'none' ELSE 'reported' END
+    ) VIRTUAL,
     observed_at TEXT NOT NULL,
     observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms >= 0),
     UNIQUE (seat_id, harness_turn_id, child_key, source_frame_id)
 );
 
-CREATE TABLE IF NOT EXISTS session_context_metrics (
+CREATE TABLE session_context_metrics (
     seat_id TEXT NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     harness_session_id TEXT NOT NULL,
     daemon_epoch INTEGER NOT NULL CHECK (daemon_epoch >= 1),
@@ -543,7 +714,7 @@ CREATE TABLE IF NOT EXISTS session_context_metrics (
     PRIMARY KEY (seat_id, harness_session_id)
 );
 
-CREATE TABLE IF NOT EXISTS reward_events (
+CREATE TABLE reward_events (
     reward_id TEXT PRIMARY KEY NOT NULL,
     harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude_code', 'acp', 'byok')),
     model_slug TEXT NOT NULL,
@@ -557,20 +728,7 @@ CREATE TABLE IF NOT EXISTS reward_events (
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
 );
 
--- Enforce strict append-only immutability on reward_events (P1-11)
-CREATE TRIGGER IF NOT EXISTS trg_reward_events_no_update
-BEFORE UPDATE ON reward_events
-BEGIN
-    SELECT RAISE(ABORT, 'reward_events is strictly append-only');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_reward_events_no_delete
-BEFORE DELETE ON reward_events
-BEGIN
-    SELECT RAISE(ABORT, 'reward_events is strictly append-only');
-END;
-
-CREATE VIEW IF NOT EXISTS model_career_view AS
+CREATE VIEW model_career_view AS
 SELECT
     canonical_model_family,
     COALESCE(SUM(amount), 0) AS coins_balance,
@@ -587,41 +745,499 @@ SELECT
 FROM reward_events
 GROUP BY canonical_model_family;
 
--- 6. Remote Companion Devices & Standing Grants
-CREATE TABLE IF NOT EXISTS device_grants (
-    device_id TEXT PRIMARY KEY NOT NULL,
-    label TEXT NOT NULL,
-    scopes_json TEXT NOT NULL CHECK (json_valid(scopes_json)),
-    pub_key_or_webauthn_cred TEXT,
+CREATE TABLE activity_log (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN (
+        'turn_started',
+        'turn_completed',
+        'agent_wake_started',
+        'agent_wake_waiting',
+        'approval_requested',
+        'approval_resolved',
+        'subagent_spawned',
+        'subagent_finished',
+        'whiteboard_updated',
+        'reward_granted',
+        'build_edited',
+        'seat_notice'
+    )),
     created_at TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    last_seen_at TEXT,
-    last_seen_at_ms INTEGER,
-    revoked_at TEXT,
-    revoked_at_ms INTEGER
+    created_at_ms INTEGER NOT NULL,
+    project_id TEXT,
+    seat_id TEXT,
+    title TEXT NOT NULL,
+    detail TEXT
 );
 
-CREATE TABLE IF NOT EXISTS remote_approval_challenges (
-    challenge_token TEXT PRIMARY KEY NOT NULL,
-    approval_id TEXT NOT NULL REFERENCES approvals(approval_id) ON DELETE CASCADE,
-    approver_device_id TEXT NOT NULL REFERENCES device_grants(device_id) ON DELETE CASCADE,
-    canonical_action_digest TEXT NOT NULL,
-    payload_byte_len INTEGER NOT NULL CHECK (payload_byte_len >= 0),
-    consumed_at_ms INTEGER,
-    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0)
-);
+-- =============================================================================
+-- 9. Indexes
+-- =============================================================================
 
-CREATE TABLE IF NOT EXISTS standing_grants (
-    grant_id TEXT PRIMARY KEY NOT NULL,
-    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    canonical_workspace_path TEXT NOT NULL,
-    command_pattern TEXT NOT NULL,
-    worktree_scoped INTEGER NOT NULL DEFAULT 1 CHECK (worktree_scoped IN (0, 1)),
-    created_at TEXT NOT NULL,
-    created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-    expires_at TEXT NOT NULL,
-    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0),
-    revoked_at TEXT,
-    revoked_at_ms INTEGER
-);
+CREATE INDEX activity_kind_history ON activity_log(kind);
+CREATE INDEX activity_project_history ON activity_log(project_id);
+CREATE INDEX activity_seat_history ON activity_log(seat_id);
+CREATE INDEX activity_turn_search_order ON activity_log(created_at_ms, id) WHERE kind = 'turn_completed';
+CREATE INDEX idx_activity_log_created_at ON activity_log(created_at_ms DESC, created_at DESC);
+CREATE INDEX idx_activity_log_project_created ON activity_log(project_id, created_at_ms DESC);
+
+CREATE INDEX approval_history_decisions ON approval_decisions(approval_id, decided_at_ms);
+CREATE INDEX approvals_connection_turn ON approvals(connection_id, turn_id, child_id);
+CREATE INDEX approvals_history ON approvals(created_at_ms, approval_id);
+CREATE INDEX approvals_project_history ON approvals(project_id, created_at_ms, approval_id);
+CREATE INDEX approvals_seat_history ON approvals(seat_id, created_at_ms, approval_id);
+CREATE INDEX idx_approvals_pending_seat ON approvals(seat_id, decision_state, expires_at_ms);
+
+CREATE INDEX chat_operation_history ON chat_entries(operation_id, seq);
+CREATE INDEX idx_chat_seat ON chat_entries(seat_id, project_id);
+CREATE INDEX idx_chat_thread_seq ON chat_entries(thread_key, seq DESC);
+
+CREATE INDEX harness_native_history ON harness_sessions(seat_id, harness_session_id, created_at_ms);
+
+CREATE INDEX idx_active_seats_by_project ON seat_instances(project_id)
+    WHERE lifecycle_state = 'active';
+CREATE UNIQUE INDEX idx_unique_active_lead_per_family_project
+    ON seat_instances(project_id, canonical_model_family)
+    WHERE seat_role = 'lead' AND lifecycle_state = 'active';
+
+CREATE INDEX idx_causal_roots_origin ON causal_roots(origin_root_id, project_id) WHERE origin_root_id IS NOT NULL;
+CREATE INDEX idx_chain_activity ON causal_roots(activity_ms DESC, root_id DESC);
+
+CREATE INDEX idx_inbox_chain ON agent_inbox(root_id, state, target_seat_id);
+CREATE INDEX idx_inbox_events ON agent_inbox(event_pending) WHERE event_pending = 1;
+CREATE INDEX idx_inbox_op ON agent_inbox(delivered_op_id) WHERE delivered_op_id IS NOT NULL;
+CREATE INDEX idx_inbox_pending ON agent_inbox(target_seat_id, created_at_ms) WHERE state = 'pending';
+CREATE INDEX inbox_search_order ON agent_inbox(created_at_ms, id) WHERE kind <> 'mention';
+
+CREATE INDEX idx_managed_worktrees_project ON managed_worktrees(project_id, removed_at);
+
+CREATE INDEX idx_operations_reconcile ON operations(daemon_epoch, state);
+CREATE UNIQUE INDEX idx_unique_live_operation_per_seat_thread
+    ON operations(seat_id, target_thread_key)
+    WHERE state IN ('dispatching', 'accepted', 'cancelling', 'indeterminate');
+CREATE INDEX operations_history ON operations(created_at_ms, op_id);
+CREATE INDEX operations_project_history ON operations(project_id, created_at_ms, op_id);
+CREATE INDEX operations_prompt_queue ON operations(seat_id, queue_priority, created_at_ms)
+    WHERE state = 'queued' AND kind = 'user_prompt';
+CREATE INDEX operations_review_order ON operations(seat_id, started_at_ms DESC, op_id DESC)
+    WHERE harness_turn_id IS NOT NULL;
+CREATE INDEX operations_seat_history ON operations(seat_id, created_at_ms, op_id);
+CREATE INDEX operations_session_turn ON operations(connection_id, harness_turn_id, target_thread_key);
+
+CREATE INDEX idx_project_action_runs_history ON project_action_runs(action_id, started_at_ms);
+CREATE UNIQUE INDEX idx_project_action_single_run ON project_action_runs(action_id) WHERE state = 'running';
+CREATE INDEX idx_project_actions_order ON project_actions(project_id, position, id);
+
+CREATE INDEX messages_search_order ON messages(created_at_ms, id) WHERE role IN ('user', 'assistant');
+
+CREATE INDEX prompt_attachment_digests ON prompt_attachments(sha256);
+CREATE INDEX prompt_attachment_refs ON operation_attachments(attachment_id);
+
+CREATE INDEX quests_search_order ON whiteboard_tasks(updated_at_ms, task_id);
+
+CREATE INDEX quota_history_retention ON quota_history(observed_at_ms, history_id);
+CREATE INDEX quota_window_history ON quota_history(provider, account_id, limit_bucket, observed_at_ms, history_id);
+
+CREATE INDEX usage_connection_turn ON usage_samples(connection_id, harness_turn_id, child_key);
+CREATE INDEX usage_history ON usage_samples(observed_at_ms, id) WHERE harness_turn_id != '__watermark__';
+CREATE INDEX usage_project_history ON usage_samples(project_id, observed_at_ms, id) WHERE harness_turn_id != '__watermark__';
+CREATE INDEX usage_seat_history ON usage_samples(seat_id, observed_at_ms, id) WHERE harness_turn_id != '__watermark__';
+CREATE INDEX usage_seat_turn ON usage_samples(seat_id, harness_turn_id, child_key);
+
+CREATE UNIQUE INDEX idx_whiteboard_native_projection_dedup
+    ON whiteboard_posts(project_id, source_instance_id, native_object_id)
+    WHERE channel = 'native_projection';
+CREATE INDEX idx_whiteboard_project_channel_seq ON whiteboard_posts(project_id, channel, seq);
+CREATE INDEX whiteboard_search_order ON whiteboard_posts(created_at_ms, post_id);
+
+-- =============================================================================
+-- 10. Triggers
+-- =============================================================================
+
+CREATE TRIGGER approval_project_at_request AFTER INSERT ON approvals
+WHEN NEW.project_id IS NULL
+BEGIN
+    UPDATE approvals SET project_id = (SELECT project_id FROM seat_instances WHERE seat_id = NEW.seat_id)
+    WHERE approval_id = NEW.approval_id;
+END;
+
+CREATE TRIGGER inbox_chain_insert AFTER INSERT ON agent_inbox
+BEGIN
+    UPDATE causal_roots SET revision = revision + 1, activity_ms = MAX(activity_ms, NEW.created_at_ms)
+    WHERE root_id = NEW.root_id;
+END;
+
+CREATE TRIGGER inbox_chain_turn AFTER UPDATE OF state ON operations
+WHEN NEW.state != OLD.state
+BEGIN
+    UPDATE causal_roots SET revision = revision + 1,
+        activity_ms = MAX(activity_ms, COALESCE(NEW.terminal_at_ms, NEW.created_at_ms)),
+        turns = turns + CASE WHEN NEW.kind = 'agent_wake' AND NEW.state = 'accepted' AND OLD.state = 'dispatching' THEN 1 ELSE 0 END,
+        last_turn_ms = CASE WHEN NEW.kind = 'agent_wake' AND NEW.state = 'accepted' AND OLD.state = 'dispatching'
+            THEN MAX(COALESCE((SELECT MIN(i.delivered_at_ms) FROM agent_inbox i
+                WHERE delivered_op_id = NEW.op_id AND state = 'woke'), NEW.created_at_ms),
+                      COALESCE(last_turn_ms, 0)) ELSE last_turn_ms END
+    WHERE (root_id = NEW.root_causal_id AND revision > 0)
+       OR root_id IN (SELECT root_id FROM agent_inbox WHERE delivered_op_id = NEW.op_id);
+    INSERT OR IGNORE INTO chain_milestones (root_id, project_id, turns)
+    SELECT root_id, project_id, turns FROM causal_roots
+    WHERE root_id = NEW.root_causal_id AND project_id IS NOT NULL AND NEW.kind = 'agent_wake'
+      AND OLD.state = 'dispatching' AND NEW.state = 'accepted'
+      AND (turns = 50 OR (turns > 0 AND turns % 100 = 0));
+END;
+
+CREATE TRIGGER inbox_chain_update AFTER UPDATE OF state, wait_reason, next_start_ms ON agent_inbox
+BEGIN
+    UPDATE agent_inbox SET event_pending = 1 WHERE id = NEW.id AND NEW.state != OLD.state;
+    UPDATE causal_roots SET revision = revision + 1, activity_ms = MAX(activity_ms, COALESCE(NEW.delivered_at_ms, 0))
+    WHERE root_id = NEW.root_id;
+END;
+
+CREATE TRIGGER operations_project_at_admission AFTER INSERT ON operations
+WHEN NEW.project_id IS NULL
+BEGIN
+    UPDATE operations SET project_id = (SELECT project_id FROM seat_instances WHERE seat_id = NEW.seat_id)
+    WHERE op_id = NEW.op_id;
+END;
+
+CREATE TRIGGER trg_harness_sessions_integer_guard_insert
+BEFORE INSERT ON harness_sessions
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.daemon_epoch) != 'integer'
+          OR typeof(NEW.conn_gen) != 'integer'
+          OR typeof(NEW.created_at_ms) != 'integer'
+        THEN RAISE(ABORT, 'harness_sessions daemon_epoch, conn_gen, and created_at_ms must have integer storage class')
+    END;
+END;
+
+CREATE TRIGGER trg_harness_sessions_integer_guard_update
+BEFORE UPDATE ON harness_sessions
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.daemon_epoch) != 'integer'
+          OR typeof(NEW.conn_gen) != 'integer'
+          OR typeof(NEW.created_at_ms) != 'integer'
+        THEN RAISE(ABORT, 'harness_sessions daemon_epoch, conn_gen, and created_at_ms must have integer storage class')
+    END;
+END;
+
+CREATE TRIGGER trg_operations_integer_guard_insert
+BEFORE INSERT ON operations
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.daemon_epoch) != 'integer'
+          OR (NEW.conn_gen IS NOT NULL AND typeof(NEW.conn_gen) != 'integer')
+          OR typeof(NEW.created_at_ms) != 'integer'
+        THEN RAISE(ABORT, 'operations daemon_epoch, conn_gen, and created_at_ms must have integer storage class')
+    END;
+END;
+
+CREATE TRIGGER trg_operations_integer_guard_update
+BEFORE UPDATE OF daemon_epoch, conn_gen, created_at_ms ON operations
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.daemon_epoch) != 'integer'
+          OR (NEW.conn_gen IS NOT NULL AND typeof(NEW.conn_gen) != 'integer')
+          OR typeof(NEW.created_at_ms) != 'integer'
+        THEN RAISE(ABORT, 'operations daemon_epoch, conn_gen, and created_at_ms must have integer storage class')
+    END;
+END;
+
+CREATE TRIGGER trg_project_active_agent_cap_insert
+BEFORE INSERT ON seat_instances
+WHEN NEW.lifecycle_state = 'active' AND (
+    SELECT COUNT(*) FROM seat_instances
+    WHERE project_id = NEW.project_id AND lifecycle_state = 'active'
+) >= 64
+BEGIN
+    SELECT RAISE(ABORT, 'project_active_agent_cap');
+END;
+
+CREATE TRIGGER trg_project_active_agent_cap_update
+BEFORE UPDATE OF project_id, lifecycle_state ON seat_instances
+WHEN NEW.lifecycle_state = 'active' AND (
+    SELECT COUNT(*) FROM seat_instances
+    WHERE project_id = NEW.project_id AND lifecycle_state = 'active'
+      AND seat_id != NEW.seat_id
+) >= 64
+BEGIN
+    SELECT RAISE(ABORT, 'project_active_agent_cap');
+END;
+
+CREATE TRIGGER trg_project_founding_anchor_added
+AFTER INSERT ON town_objects
+WHEN NEW.project_id IS NOT NULL AND NEW.kind IN ('coding_desk', 'rug_pod')
+BEGIN
+    UPDATE project_founding_requests SET anchored = 1 WHERE project_id = NEW.project_id;
+END;
+
+CREATE TRIGGER trg_project_founding_anchor_assigned
+AFTER UPDATE OF project_id, kind ON town_objects
+WHEN NEW.project_id IS NOT NULL AND NEW.kind IN ('coding_desk', 'rug_pod')
+BEGIN
+    UPDATE project_founding_requests SET anchored = 1 WHERE project_id = NEW.project_id;
+END;
+
+CREATE TRIGGER trg_projects_topology_integrity_insert
+BEFORE INSERT ON projects
+BEGIN
+    SELECT CASE
+        WHEN NEW.coordinator_seat_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM seat_instances
+            WHERE seat_id = NEW.coordinator_seat_id
+              AND project_id = NEW.id
+              AND lifecycle_state = 'active'
+        )
+        THEN RAISE(ABORT, 'coordinator_seat_id must reference an active seat in the same project')
+    END;
+    SELECT CASE
+        WHEN NEW.whiteboard_object_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM town_objects
+            WHERE id = NEW.whiteboard_object_id
+              AND project_id = NEW.id
+              AND kind = 'guild_whiteboard'
+        )
+        THEN RAISE(ABORT, 'whiteboard_object_id must reference a guild_whiteboard in the same project')
+    END;
+END;
+
+CREATE TRIGGER trg_projects_topology_integrity_update
+BEFORE UPDATE OF coordinator_seat_id, whiteboard_object_id ON projects
+BEGIN
+    SELECT CASE
+        WHEN NEW.coordinator_seat_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM seat_instances
+            WHERE seat_id = NEW.coordinator_seat_id
+              AND project_id = NEW.id
+              AND lifecycle_state = 'active'
+        )
+        THEN RAISE(ABORT, 'coordinator_seat_id must reference an active seat in the same project')
+    END;
+    SELECT CASE
+        WHEN NEW.whiteboard_object_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM town_objects
+            WHERE id = NEW.whiteboard_object_id
+              AND project_id = NEW.id
+              AND kind = 'guild_whiteboard'
+        )
+        THEN RAISE(ABORT, 'whiteboard_object_id must reference a guild_whiteboard in the same project')
+    END;
+END;
+
+CREATE TRIGGER trg_reward_events_no_delete
+BEFORE DELETE ON reward_events
+BEGIN
+    SELECT RAISE(ABORT, 'reward_events is strictly append-only');
+END;
+
+CREATE TRIGGER trg_reward_events_no_update
+BEFORE UPDATE ON reward_events
+BEGIN
+    SELECT RAISE(ABORT, 'reward_events is strictly append-only');
+END;
+
+CREATE TRIGGER trg_seat_delete_coordinator_guard
+BEFORE DELETE ON seat_instances
+WHEN EXISTS (
+    SELECT 1 FROM projects p
+    WHERE p.coordinator_seat_id = OLD.seat_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot delete seat while still referenced as projects.coordinator_seat_id');
+END;
+
+CREATE TRIGGER trg_seat_harness_family_immutable
+BEFORE UPDATE OF harness, canonical_model_family ON seat_instances
+WHEN NEW.harness != OLD.harness OR NEW.canonical_model_family != OLD.canonical_model_family
+BEGIN
+    SELECT RAISE(ABORT, 'seat harness and model family are immutable');
+END;
+
+CREATE TRIGGER trg_seat_instances_desk_project_insert
+BEFORE INSERT ON seat_instances
+WHEN NEW.seat_object_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM town_objects WHERE id = NEW.seat_object_id
+        AND (project_id IS NULL OR project_id = NEW.project_id))
+BEGIN
+    SELECT RAISE(ABORT, 'seat station must be shared or belong to the same project');
+END;
+
+CREATE TRIGGER trg_seat_instances_desk_project_update
+BEFORE UPDATE OF project_id, seat_object_id ON seat_instances
+WHEN NEW.seat_object_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM town_objects WHERE id = NEW.seat_object_id
+        AND (project_id IS NULL OR project_id = NEW.project_id))
+BEGIN
+    SELECT RAISE(ABORT, 'seat station must be shared or belong to the same project');
+END;
+
+CREATE TRIGGER trg_seat_instances_protect_pinned_artifacts
+BEFORE DELETE ON seat_instances
+WHEN EXISTS (
+    SELECT 1 FROM whiteboard_artifacts WHERE pinned_by_seat_id = OLD.seat_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot delete seat referenced by immutable whiteboard_artifacts (ON DELETE RESTRICT parity)');
+END;
+
+CREATE TRIGGER trg_seat_retire_coordinator_guard
+BEFORE UPDATE OF lifecycle_state, project_id ON seat_instances
+WHEN (NEW.lifecycle_state != 'active' OR NEW.project_id != OLD.project_id)
+  AND EXISTS (
+      SELECT 1 FROM projects p
+      WHERE p.coordinator_seat_id = OLD.seat_id
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'cannot retire or reassign a seat while still referenced as project coordinator_seat_id');
+END;
+
+CREATE TRIGGER trg_town_objects_desk_project_guard
+BEFORE UPDATE OF project_id ON town_objects
+WHEN EXISTS (
+    SELECT 1 FROM seat_instances s
+    WHERE s.seat_object_id = OLD.id
+      AND (NEW.project_id IS NULL OR NEW.project_id != s.project_id)
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot move a town_object referenced by seat_instances.seat_object_id to another project');
+END;
+
+CREATE TRIGGER trg_town_objects_whiteboard_delete_guard
+BEFORE DELETE ON town_objects
+WHEN EXISTS (
+    SELECT 1 FROM projects p
+    WHERE p.whiteboard_object_id = OLD.id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot delete a town_object referenced as projects.whiteboard_object_id');
+END;
+
+CREATE TRIGGER trg_town_objects_whiteboard_guard
+BEFORE UPDATE OF project_id, kind ON town_objects
+WHEN EXISTS (
+    SELECT 1 FROM projects p
+    WHERE p.whiteboard_object_id = OLD.id
+      AND (NEW.project_id IS NULL OR NEW.project_id != p.id OR NEW.kind != 'guild_whiteboard')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cannot reassign or retype a town_object referenced as projects.whiteboard_object_id');
+END;
+
+CREATE TRIGGER trg_whiteboard_artifacts_immutable
+BEFORE UPDATE ON whiteboard_artifacts
+BEGIN
+    SELECT RAISE(ABORT, 'whiteboard_artifacts rows are content-addressed and immutable');
+END;
+
+CREATE TRIGGER trg_whiteboard_artifacts_no_delete
+BEFORE DELETE ON whiteboard_artifacts
+BEGIN
+    SELECT RAISE(ABORT, 'whiteboard_artifacts rows are immutable and cannot be replaced or deleted');
+END;
+
+CREATE TRIGGER trg_whiteboard_cursors_integrity_insert
+BEFORE INSERT ON whiteboard_cursors
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.last_read_seq) != 'integer'
+        THEN RAISE(ABORT, 'whiteboard_cursors.last_read_seq must have integer storage class')
+    END;
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1 FROM seat_instances
+            WHERE seat_id = NEW.seat_id AND project_id = NEW.project_id
+        )
+        THEN RAISE(ABORT, 'whiteboard_cursors seat must belong to project')
+    END;
+END;
+
+CREATE TRIGGER trg_whiteboard_cursors_integrity_update
+BEFORE UPDATE ON whiteboard_cursors
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.last_read_seq) != 'integer'
+        THEN RAISE(ABORT, 'whiteboard_cursors.last_read_seq must have integer storage class')
+    END;
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1 FROM seat_instances
+            WHERE seat_id = NEW.seat_id AND project_id = NEW.project_id
+        )
+        THEN RAISE(ABORT, 'whiteboard_cursors seat must belong to project')
+    END;
+END;
+
+CREATE TRIGGER trg_worktree_bindings_integer_guard_insert
+BEFORE INSERT ON worktree_bindings
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.writer_lease_epoch) != 'integer'
+        THEN RAISE(ABORT, 'worktree_bindings.writer_lease_epoch must have integer storage class')
+    END;
+END;
+
+CREATE TRIGGER trg_worktree_bindings_integer_guard_update
+BEFORE UPDATE ON worktree_bindings
+BEGIN
+    SELECT CASE
+        WHEN typeof(NEW.writer_lease_epoch) != 'integer'
+        THEN RAISE(ABORT, 'worktree_bindings.writer_lease_epoch must have integer storage class')
+    END;
+END;
+
+CREATE TRIGGER trg_worktree_lease_delete_guard
+BEFORE DELETE ON worktree_bindings
+WHEN OLD.lease_holder_connection_id IS NOT NULL
+  AND OLD.process_tree_verified_dead = 0
+BEGIN
+    SELECT RAISE(ABORT, 'cannot delete active worktree writer lease before OS-verified process tree termination');
+END;
+
+CREATE TRIGGER trg_worktree_lease_insert_guard
+BEFORE INSERT ON worktree_bindings
+WHEN NEW.lease_holder_connection_id IS NOT NULL
+BEGIN
+    SELECT CASE
+        WHEN NEW.process_tree_verified_dead != 0
+        THEN RAISE(ABORT, 'active held worktree writer lease must start with process_tree_verified_dead = 0')
+    END;
+    SELECT CASE
+        WHEN NEW.process_tree_id IS NULL OR length(trim(NEW.process_tree_id)) = 0
+        THEN RAISE(ABORT, 'active held worktree writer lease requires a non-empty process_tree_id')
+    END;
+    SELECT CASE
+        WHEN typeof(NEW.writer_lease_epoch) != 'integer' OR NEW.writer_lease_epoch < 1
+        THEN RAISE(ABORT, 'active held worktree writer lease requires an integer writer_lease_epoch >= 1')
+    END;
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1 FROM harness_sessions hs
+            WHERE hs.connection_id = NEW.lease_holder_connection_id
+              AND hs.seat_id = NEW.seat_id
+              AND hs.daemon_epoch = NEW.writer_lease_epoch
+              AND hs.closed_at IS NULL
+        )
+        THEN RAISE(ABORT, 'worktree writer lease holder must be an open harness session for the same seat and epoch')
+    END;
+END;
+
+CREATE TRIGGER trg_worktree_lease_release_guard
+BEFORE UPDATE ON worktree_bindings
+WHEN OLD.lease_holder_connection_id IS NOT NULL
+  AND OLD.process_tree_verified_dead = 0
+  AND (
+      NEW.lease_holder_connection_id IS NULL
+      OR NEW.lease_holder_connection_id != OLD.lease_holder_connection_id
+      OR NEW.released_at IS NOT NULL
+      OR COALESCE(NEW.process_tree_id, '') != COALESCE(OLD.process_tree_id, '')
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'cannot release, reassign, or mutate held worktree writer lease before OS-verified process tree termination');
+END;
+
+CREATE TRIGGER usage_project_at_observation AFTER INSERT ON usage_samples
+WHEN NEW.project_id IS NULL
+BEGIN
+    UPDATE usage_samples SET project_id = (SELECT project_id FROM seat_instances WHERE seat_id = NEW.seat_id)
+    WHERE id = NEW.id;
+END;

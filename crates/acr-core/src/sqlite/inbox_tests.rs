@@ -539,65 +539,6 @@ async fn a_restart_keeps_the_bucket_and_full_inbox() {
 }
 
 #[tokio::test]
-async fn migration_preserves_legacy_roots_and_updates_only_the_old_default() {
-    use sqlx::Connection;
-
-    for (input, expected) in [(30, 5), (0, 0), (120, 120)] {
-        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-        for migration in crate::store::MIGRATIONS
-            .iter()
-            .filter(|migration| migration.version < 16)
-        {
-            sqlx::raw_sql(migration.sql)
-                .execute(&mut conn)
-                .await
-                .unwrap();
-        }
-        sqlx::query(
-            "INSERT INTO daemon_meta VALUES ('guild_settings', ?, '2026-01-01T00:00:00Z', 1)",
-        )
-        .bind(
-            serde_json::json!({ "wakeDebounceSeconds": input, "defaultCausalWakeBudget": 6 })
-                .to_string(),
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO causal_roots (root_id, max_wakes, wakes_used, created_at, created_at_ms)
-                 VALUES ('old-root', 6, 3, '2026-01-01T00:00:00Z', 1)",
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-        sqlx::raw_sql(
-            crate::store::MIGRATIONS
-                .iter()
-                .find(|migration| migration.version == 16)
-                .unwrap()
-                .sql,
-        )
-        .execute(&mut conn)
-        .await
-        .unwrap();
-        let raw: String =
-            sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = 'guild_settings'")
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
-        let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(stored["wakeDebounceSeconds"], expected);
-        assert!(stored.get("defaultCausalWakeBudget").is_none());
-        let turns: i64 =
-            sqlx::query_scalar("SELECT turns FROM causal_roots WHERE root_id = 'old-root'")
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
-        assert_eq!(turns, 0, "an old reservation was never a started turn");
-    }
-}
-
-#[tokio::test]
 async fn paused_asleep_silent_and_untrusted_seats_do_not_start_wakes() {
     let store = store().await;
     message(
@@ -641,55 +582,6 @@ async fn paused_asleep_silent_and_untrusted_seats_do_not_start_wakes() {
         WakeAdmission::Unavailable
     ));
     assert_eq!(list(&store, true).await[0].queue[0].items, 1);
-}
-
-#[tokio::test]
-async fn startup_mode_migration_audits_only_unsafe_modes() {
-    use sqlx::Connection;
-    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-    for migration in crate::store::MIGRATIONS
-        .iter()
-        .filter(|migration| migration.version < 18)
-    {
-        sqlx::raw_sql(migration.sql)
-            .execute(&mut conn)
-            .await
-            .unwrap();
-    }
-    sqlx::raw_sql("INSERT INTO projects (id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-        VALUES ('legacy', 'Legacy', '/legacy', 'legacy-placeholder', '#004488', 'circle', 'guild_swarm', 1, 1, '2026-12-03T00:00:00Z', 1);
-        INSERT INTO agent_presets (id, name, harness, canonical_model_family, model_slug, default_approval_mode, default_autonomy_mode, character_skin_id)
-        VALUES ('preset-a', 'Claude', 'claude_code', 'claude', '', 'manual', 'work_focused', 'avatar-claude');
-        INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode, trust_profile)
-        VALUES ('seat-a', 'legacy', 'preset-a', 'Claude A', 'claude_code', 'claude', '', 'lead', 'active', 'full_control', 'work_focused', 'user_trusted'),
-               ('seat-b', 'legacy', 'preset-a', 'Claude B', 'claude_code', 'claude', '', 'worker', 'active', 'manual', 'work_focused', 'untrusted');").execute(&mut conn).await.unwrap();
-    let migration = crate::store::MIGRATIONS
-        .iter()
-        .find(|migration| migration.version == 18)
-        .unwrap();
-    sqlx::raw_sql(migration.sql)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    let modes: Vec<(String, String)> =
-        sqlx::query_as("SELECT approval_mode, trust_profile FROM seat_instances ORDER BY seat_id")
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
-    assert_eq!(modes, vec![("manual".into(), "untrusted".into()); 2]);
-    let audit: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT seat_id, previous_mode, reason FROM seat_approval_mode_audit")
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
-    assert_eq!(
-        audit,
-        [(
-            "seat-a".into(),
-            "full_control".into(),
-            "workspace_untrusted".into()
-        )]
-    );
 }
 
 #[tokio::test]

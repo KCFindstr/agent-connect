@@ -44,7 +44,7 @@ use crate::artifact_fs::{
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{DaemonEpoch, MAX_SAFE_JS_INT};
 use crate::settings::StarterCampusSeed;
-use crate::store::{MIGRATIONS, SCHEMA_VERSION};
+use crate::store::{INITIAL_SCHEMA_SQL, SCHEMA_VERSION};
 
 pub(super) fn append_db_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut raw = std::ffi::OsString::from(path.as_os_str());
@@ -164,17 +164,16 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Opens SQLite in WAL + `synchronous = FULL` + `foreign_keys = ON` + `recursive_triggers = ON`
     /// mode (enforced on EVERY connection via `after_connect`), acquires an exclusive singleton
-    /// file lock for on-disk DBs, enforces `SCHEMA_VERSION` rollback guard BEFORE DDL, performs a
-    /// WAL-aware online backup (`VACUUM INTO ?`) before sequential migrations, advances
-    /// `daemon_epoch` with checked safe-integer bounds, and recovers prior-epoch state (G1/G9/P0-02).
+    /// file lock for on-disk DBs, enforces `SCHEMA_VERSION` rollback guard BEFORE DDL, initializes
+    /// fresh databases with `INITIAL_SCHEMA_SQL`, advances `daemon_epoch` with checked safe-integer
+    /// bounds, and recovers prior-epoch state (G1/G9/P0-02).
     pub async fn open(database_path: &Path, in_memory: bool) -> CoreResult<Self> {
         Self::open_internal(database_path, in_memory, true).await
     }
 
     /// Opens an existing on-disk SQLite database for offline CLI maintenance (e.g. `acr layout import`)
-    /// under the exclusive singleton writer lock and runs schema migrations if needed, WITHOUT
-    /// advancing `daemon_epoch` or running daemon crash recovery (preserving pending approvals and
-    /// in-flight operations untouched).
+    /// under the exclusive singleton writer lock WITHOUT advancing `daemon_epoch` or running daemon
+    /// crash recovery (preserving pending approvals and in-flight operations untouched).
     pub async fn open_for_maintenance(database_path: &Path) -> CoreResult<Self> {
         Self::open_internal(database_path, false, false).await
     }
@@ -281,56 +280,34 @@ impl SqliteStore {
             .and_then(|p| file_identity_no_follow(p).ok());
 
         // Check existing schema version BEFORE applying any DDL (B1, P0-02).
-        let existing_version = read_existing_schema_version(&pool).await?;
-        let current_ver = match existing_version {
+        match read_existing_schema_version(&pool).await? {
             Some(ver) if ver > SCHEMA_VERSION => {
                 return Err(CoreError::Storage(format!(
                     "refusing incompatible rollback: database schema v{ver} > binary v{SCHEMA_VERSION}"
                 )));
             }
-            Some(ver) => ver,
-            None => 0,
-        };
-
-        // Pre-migration WAL-aware online backup before upgrading an existing on-disk database (G9).
-        if !in_memory && current_ver > 0 && current_ver < SCHEMA_VERSION {
-            let backup_base = canonical_db.as_deref().unwrap_or(database_path);
-            let backup_path = backup_base.with_extension(format!(
-                "v{current_ver}.pre-migration-{}.bak.sqlite",
-                Utc::now().timestamp_millis()
-            ));
-            vacuum_into(&pool, &backup_path).await?;
-        }
-
-        // Apply only migrations newer than `current_ver`. Each migration's DDL AND its
-        // `schema_version` update execute inside ONE explicit SQLite transaction so a crash
-        // or statement failure can NEVER leave half-applied DDL (P0-02).
-        for migration in MIGRATIONS {
-            if migration.version > current_ver {
-                if matches!(migration.version, 5 | 20) {
-                    apply_table_rebuild_migration(&pool, migration).await?;
-                    continue;
-                }
+            Some(ver) if ver == SCHEMA_VERSION => {}
+            Some(ver) => {
+                return Err(CoreError::Storage(format!(
+                    "unsupported legacy database schema v{ver}; expected v{SCHEMA_VERSION}"
+                )));
+            }
+            None => {
                 let mut tx = pool.begin().await.map_err(|e| {
-                    CoreError::Storage(format!("failed starting migration tx: {e}"))
+                    CoreError::Storage(format!("failed starting schema init tx: {e}"))
                 })?;
-                sqlx::raw_sql(migration.sql)
+                sqlx::raw_sql(INITIAL_SCHEMA_SQL)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| {
                         CoreError::Storage(format!(
-                            "failed to apply SQLite migration v{} ({}): {e}",
-                            migration.version, migration.name
+                            "failed to apply initial SQLite schema v{SCHEMA_VERSION}: {e}"
                         ))
                     })?;
-                if migration.version == 3 {
-                    verify_topology_integrity_tx(&mut tx).await?;
-                }
-                persist_schema_version_tx(&mut tx, migration.version).await?;
+                persist_schema_version_tx(&mut tx, SCHEMA_VERSION).await?;
                 tx.commit().await.map_err(|e| {
                     CoreError::Storage(format!(
-                        "failed committing SQLite migration v{} ({}): {e}",
-                        migration.version, migration.name
+                        "failed committing initial SQLite schema v{SCHEMA_VERSION}: {e}"
                     ))
                 })?;
             }
@@ -423,8 +400,8 @@ impl SqliteStore {
             let created_at = proj.created_at.to_rfc3339();
             let created_at_ms = proj.created_at.timestamp_millis();
             sqlx::query(
-                "INSERT INTO projects (id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, allow_multiple_seats_per_family, policy_revision, created_at, created_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                "INSERT INTO projects (id, name, repo_path, repo_trust_hash, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&proj.id)
             .bind(&proj.name)
@@ -481,8 +458,8 @@ impl SqliteStore {
 
         for seat in &seed.seats {
             sqlx::query(
-                "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, keep_warm, user_paused)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO seat_instances (seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&seat.seat_id)
             .bind(&seat.project_id)
@@ -498,7 +475,6 @@ impl SqliteStore {
             .bind(enum_str(&seat.approval_mode)?)
             .bind(enum_str(&seat.autonomy_mode)?)
             .bind(enum_str(&seat.trust_profile)?)
-            .bind(i64::from(seat.keep_warm))
             .bind(i64::from(seat.user_paused))
             .execute(&mut *tx)
             .await
@@ -576,128 +552,6 @@ async fn read_existing_schema_version(pool: &SqlitePool) -> CoreResult<Option<u3
     }
 }
 
-/// Runs a SQLite 12-step table-rebuild migration safely with `PRAGMA foreign_keys = OFF`
-/// bracketed outside the atomic transaction and `PRAGMA foreign_key_check` verified inside
-/// before commit, ALWAYS restoring and reading back `PRAGMA foreign_keys = 1` afterwards.
-async fn apply_table_rebuild_migration(
-    pool: &SqlitePool,
-    migration: &crate::store::SchemaMigration,
-) -> CoreResult<()> {
-    use sqlx::Connection;
-
-    let mut conn = pool.acquire().await.map_err(|e| {
-        CoreError::Storage(format!("failed acquiring connection for migration: {e}"))
-    })?;
-
-    // Preflight: report offending row IDs and raw values for unrepairable legacy `rot` rows before v5.
-    if migration.version == 5 {
-        let bad_rows = sqlx::query(
-            "SELECT id, CAST(rot AS TEXT) AS rot_text, typeof(rot) AS rot_type
-             FROM town_objects
-             WHERE NOT (typeof(rot) IN ('integer', 'real') AND rot >= 0 AND rot <= 3)",
-        )
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|e| CoreError::Storage(format!("v5 preflight rot check failed: {e}")))?;
-        if !bad_rows.is_empty() {
-            let details: Vec<String> = bad_rows
-                .iter()
-                .map(|r| {
-                    let id: String = r.get("id");
-                    let raw: Option<String> = r.get("rot_text");
-                    let ty: String = r.get("rot_type");
-                    format!("{id}={} ({ty})", raw.as_deref().unwrap_or("NULL"))
-                })
-                .collect();
-            return Err(CoreError::Storage(format!(
-                "v5 migration aborted: unrepairable town_objects.rot row(s): {}",
-                details.join(", ")
-            )));
-        }
-    }
-
-    conn.execute("PRAGMA foreign_keys = OFF;")
-        .await
-        .map_err(|e| {
-            CoreError::Storage(format!(
-                "failed disabling foreign_keys for table rebuild: {e}"
-            ))
-        })?;
-
-    let result: CoreResult<()> = async {
-        let mut tx = conn.begin().await.map_err(|e| {
-            CoreError::Storage(format!("failed starting table rebuild migration tx: {e}"))
-        })?;
-        if let Err(e) = sqlx::raw_sql(migration.sql).execute(&mut *tx).await {
-            let _ = tx.rollback().await;
-            return Err(CoreError::Storage(format!(
-                "failed to apply SQLite migration v{} ({}): {e}",
-                migration.version, migration.name
-            )));
-        }
-        let fk_violations = match sqlx::query("PRAGMA foreign_key_check;")
-            .fetch_all(&mut *tx)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(CoreError::Storage(format!("foreign_key_check failed: {e}")));
-            }
-        };
-        if !fk_violations.is_empty() {
-            let _ = tx.rollback().await;
-            return Err(CoreError::Storage(format!(
-                "migration v{} ({}) failed foreign_key_check with {} violation(s)",
-                migration.version,
-                migration.name,
-                fk_violations.len()
-            )));
-        }
-        if let Err(e) = persist_schema_version_tx(&mut tx, migration.version).await {
-            let _ = tx.rollback().await;
-            return Err(e);
-        }
-        tx.commit().await.map_err(|e| {
-            CoreError::Storage(format!(
-                "failed committing SQLite migration v{} ({}): {e}",
-                migration.version, migration.name
-            ))
-        })?;
-        Ok(())
-    }
-    .await;
-
-    // Always restore and verify `PRAGMA foreign_keys = 1`, surfacing any restoration failure.
-    let fk_restore: CoreResult<()> = async {
-        conn.execute("PRAGMA foreign_keys = ON;")
-            .await
-            .map_err(|e| CoreError::Storage(format!("failed re-enabling foreign_keys: {e}")))?;
-        let fk_val: i64 = sqlx::query_scalar("PRAGMA foreign_keys;")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| {
-                CoreError::Storage(format!("failed verifying foreign_keys pragma: {e}"))
-            })?;
-        if fk_val != 1 {
-            return Err(CoreError::Storage(format!(
-                "PRAGMA foreign_keys readback expected 1, got {fk_val}"
-            )));
-        }
-        Ok(())
-    }
-    .await;
-
-    match (result, fk_restore) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(mig_err), Ok(())) => Err(mig_err),
-        (Ok(()), Err(fk_err)) => Err(fk_err),
-        (Err(mig_err), Err(fk_err)) => Err(CoreError::Storage(format!(
-            "{mig_err}; additionally failed restoring foreign_keys: {fk_err}"
-        ))),
-    }
-}
-
 async fn persist_schema_version_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     version: u32,
@@ -713,70 +567,6 @@ async fn persist_schema_version_tx(
     .execute(&mut **tx)
     .await
     .map_err(|e| CoreError::Storage(e.to_string()))?;
-    Ok(())
-}
-
-/// Validates existing rows on v3 upgrade so pre-existing cross-project or dangling topology
-/// references cannot slip past the newly installed reverse triggers (P1-09).
-async fn verify_topology_integrity_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-) -> CoreResult<()> {
-    let invalid_coords: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM projects p
-         WHERE p.coordinator_seat_id IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM seat_instances s
-               WHERE s.seat_id = p.coordinator_seat_id
-                 AND s.project_id = p.id
-                 AND s.lifecycle_state = 'active'
-           )",
-    )
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| CoreError::Storage(e.to_string()))?;
-    if invalid_coords > 0 {
-        return Err(CoreError::Storage(format!(
-            "topology integrity violation during v3 migration: {invalid_coords} project(s) have invalid coordinator_seat_id"
-        )));
-    }
-
-    let invalid_whiteboards: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM projects p
-         WHERE p.whiteboard_object_id IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM town_objects o
-               WHERE o.id = p.whiteboard_object_id
-                 AND o.project_id = p.id
-                 AND o.kind = 'guild_whiteboard'
-           )",
-    )
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| CoreError::Storage(e.to_string()))?;
-    if invalid_whiteboards > 0 {
-        return Err(CoreError::Storage(format!(
-            "topology integrity violation during v3 migration: {invalid_whiteboards} project(s) have invalid whiteboard_object_id"
-        )));
-    }
-
-    let invalid_seat_desks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM seat_instances s
-         WHERE s.seat_object_id IS NOT NULL
-           AND NOT EXISTS (
-               SELECT 1 FROM town_objects o
-               WHERE o.id = s.seat_object_id
-                 AND o.project_id = s.project_id
-           )",
-    )
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| CoreError::Storage(e.to_string()))?;
-    if invalid_seat_desks > 0 {
-        return Err(CoreError::Storage(format!(
-            "topology integrity violation during v3 migration: {invalid_seat_desks} seat(s) reference a desk outside their project"
-        )));
-    }
-
     Ok(())
 }
 
@@ -919,236 +709,10 @@ async fn open_disk_pool(
 
 #[cfg(test)]
 mod history_tests;
-#[cfg(test)]
-mod usage_accounting_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn migration_29_repairs_duplicate_leads_and_backs_up_old_roster() {
-        let dir = std::env::temp_dir().join(format!("acr-be15-migrate-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let db = dir.join("guild.sqlite");
-        let store = SqliteStore::open(&db, false).await.unwrap();
-        store.seed_starter_campus_if_empty().await.unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        sqlx::raw_sql(
-            "DROP INDEX idx_causal_roots_origin;
-             ALTER TABLE causal_roots DROP COLUMN origin_root_id;
-             ALTER TABLE projects DROP COLUMN no_worktrees;
-             ALTER TABLE projects DROP COLUMN default_approval_mode;
-             DROP TRIGGER trg_project_active_agent_cap_insert;
-             DROP TRIGGER trg_project_active_agent_cap_update;
-             DROP INDEX idx_active_seats_by_project;
-             DROP INDEX idx_unique_active_lead_per_family_project;
-             UPDATE projects SET allow_multiple_seats_per_family = 0;
-             INSERT INTO seat_instances
-                (seat_id, project_id, preset_id, display_name, harness, canonical_model_family,
-                 model_slug, seat_role, lifecycle_state, approval_mode, autonomy_mode)
-             SELECT 'duplicate-claude', project_id, preset_id, display_name, harness,
-                canonical_model_family, model_slug, seat_role, lifecycle_state, approval_mode,
-                autonomy_mode FROM seat_instances WHERE seat_id = 'seat-claude-lead';",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        persist_schema_version_tx(&mut tx, 28).await.unwrap();
-        tx.commit().await.unwrap();
-        store.close().await;
-        drop(store);
-
-        let store = SqliteStore::open_for_maintenance(&db).await.unwrap();
-        let roles: Vec<(String, String)> = sqlx::query_as(
-            "SELECT seat_id, seat_role FROM seat_instances
-             WHERE canonical_model_family = 'claude' ORDER BY rowid",
-        )
-        .fetch_all(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            roles,
-            vec![
-                ("seat-claude-lead".into(), "lead".into()),
-                ("duplicate-claude".into(), "worker".into()),
-            ]
-        );
-        let flag: bool = sqlx::query_scalar("SELECT allow_multiple_seats_per_family FROM projects")
-            .fetch_one(store.pool())
-            .await
-            .unwrap();
-        assert!(flag);
-        let project = store
-            .get_project(&"proj-starter-guild".into())
-            .await
-            .unwrap();
-        assert_eq!(project.default_approval_mode, None);
-        let invalid_mode = sqlx::query("UPDATE projects SET default_approval_mode = 'unsupported'")
-            .execute(store.pool())
-            .await;
-        assert!(invalid_mode.is_err());
-        assert!(std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .any(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .contains("v28.pre-migration")));
-        store.close().await;
-    }
-
-    #[tokio::test]
-    async fn migrations_22_and_23_preserve_current_data_and_update_settings_storage() {
-        let dir = std::env::temp_dir().join(format!("acr-be8-migrate-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let db = dir.join("guild.sqlite");
-        let store = SqliteStore::open(&db, false).await.unwrap();
-        store.seed_starter_campus_if_empty().await.unwrap();
-        let mut tx = store.pool().begin().await.unwrap();
-        let table_name = "CREATE TABLE IF NOT EXISTS standing_grants";
-        let (_, definition) = crate::store::MIGRATION_0001_INIT_SQL
-            .split_once(table_name)
-            .unwrap();
-        sqlx::raw_sql(&format!("{table_name}{definition}"))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO standing_grants (grant_id, project_id, canonical_workspace_path,
-                command_pattern, created_at, created_at_ms, expires_at, expires_at_ms)
-             VALUES ('old', 'proj-starter-guild', 'work', 'git status', '2026-01-01', 0, '2099-01-01', 4102444800000)",
-        ).execute(&mut *tx).await.unwrap();
-        for (provider, bucket) in [
-            ("openai-codex", "by_id:codex:primary"),
-            ("openai-codex", "five_hour"),
-            ("other", "by_id:mine"),
-        ] {
-            sqlx::query(
-                "INSERT INTO account_quotas (provider, account_id, limit_bucket, source, observed_at, observed_at_ms, confidence)
-                 VALUES (?, 'local', ?, 'fixture', '2026-01-01', 0, 'authoritative')",
-            ).bind(provider).bind(bucket).execute(&mut *tx).await.unwrap();
-        }
-        sqlx::query("ALTER TABLE projects RENAME COLUMN project_settings_accepted TO codex_settings_accepted")
-            .execute(&mut *tx).await.unwrap();
-        let fingerprint = serde_json::json!({".codex/config.toml": "fixture-hash"}).to_string();
-        sqlx::query(
-            "UPDATE projects SET codex_settings_accepted = ? WHERE id = 'proj-starter-guild'",
-        )
-        .bind(&fingerprint)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        let old_receipt = serde_json::json!([
-            "codex_project_settings_changed",
-            "proj-starter-guild",
-            "",
-            "fixture"
-        ])
-        .to_string();
-        sqlx::query("INSERT INTO seat_notice_receipts VALUES (?, 123)")
-            .bind(old_receipt)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        sqlx::raw_sql(
-            "DROP INDEX idx_causal_roots_origin;
-             ALTER TABLE causal_roots DROP COLUMN origin_root_id;
-             ALTER TABLE projects DROP COLUMN no_worktrees;
-             ALTER TABLE projects DROP COLUMN default_approval_mode;
-             DROP TRIGGER trg_project_active_agent_cap_insert;
-             DROP TRIGGER trg_project_active_agent_cap_update;
-             DROP INDEX idx_active_seats_by_project;
-             DROP INDEX idx_unique_active_lead_per_family_project;
-             DROP TABLE turn_file_changes;
-             DROP TABLE seat_cli_catalogs;
-             DROP TABLE claude_rewind_resume;
-             DROP INDEX operations_review_order;
-             ALTER TABLE operations DROP COLUMN rewound_at;
-             ALTER TABLE operations DROP COLUMN rewound_conversation;
-             ALTER TABLE operations DROP COLUMN checkpoint_uuid;
-             DROP TABLE project_action_runs;
-             DROP TABLE project_actions;
-             ALTER TABLE operations DROP COLUMN steered_into_operation_id;
-             DROP TABLE operation_attachments;
-             DROP TABLE prompt_attachments;
-             DROP TABLE prompt_attachment_blobs;
-             ALTER TABLE operations DROP COLUMN admission_attachments;
-             DROP INDEX messages_search_order;
-             DROP INDEX activity_turn_search_order;
-             DROP INDEX whiteboard_search_order;
-             DROP INDEX quests_search_order;
-             DROP INDEX inbox_search_order;
-             DROP INDEX operations_prompt_queue;
-             ALTER TABLE operations DROP COLUMN queue_revision;
-             ALTER TABLE operations DROP COLUMN queue_priority;
-             ALTER TABLE operations DROP COLUMN queue_claimed_epoch;
-             ALTER TABLE operations DROP COLUMN admission_queue_position;
-             ALTER TABLE operations DROP COLUMN stop_request_id;
-             ALTER TABLE projects DROP COLUMN file_search_path;
-             ALTER TABLE projects DROP COLUMN file_search_identity;",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        persist_schema_version_tx(&mut tx, 21).await.unwrap();
-        tx.commit().await.unwrap();
-        store.close().await;
-        drop(store);
-
-        let store = SqliteStore::open_for_maintenance(&db).await.unwrap();
-        assert_eq!(
-            read_existing_schema_version(store.pool()).await.unwrap(),
-            Some(SCHEMA_VERSION)
-        );
-        let accepted: String = sqlx::query_scalar(
-            "SELECT project_settings_accepted FROM projects WHERE id = 'proj-starter-guild'",
-        )
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(accepted, fingerprint);
-        let receipt: (String, i64) =
-            sqlx::query_as("SELECT receipt_key, recorded_at_ms FROM seat_notice_receipts")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(
-            receipt,
-            (
-                serde_json::json!([
-                    "project_settings_changed",
-                    "proj-starter-guild",
-                    "",
-                    "fixture"
-                ])
-                .to_string(),
-                123
-            )
-        );
-        let buckets: Vec<(String, String)> = sqlx::query_as(
-            "SELECT provider, limit_bucket FROM account_quotas ORDER BY provider, limit_bucket",
-        )
-        .fetch_all(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            buckets,
-            [
-                ("openai-codex".into(), "five_hour".into()),
-                ("other".into(), "by_id:mine".into())
-            ]
-        );
-        let table: Option<String> =
-            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE name = 'standing_grants'")
-                .fetch_optional(store.pool())
-                .await
-                .unwrap();
-        assert!(table.is_none());
-        store.close().await;
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     #[test]
     fn sibling_lock_file_lease_blocks_concurrent_writer() {

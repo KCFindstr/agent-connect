@@ -110,7 +110,6 @@ export function seedProjects(locale: Locale = "en"): ProjectPod[] {
       accentColor: "#8B74F5",
       shapeGlyph: "diamond",
       collaborationMode: "guild_swarm",
-      allowMultipleSeatsPerFamily: true,
       coordinatorSeatId: SEAT_CLAUDE,
       whiteboardObjectId: OBJ_WHITEBOARD_CORE,
       policyRevision: 4,
@@ -131,7 +130,6 @@ export function seedProjects(locale: Locale = "en"): ProjectPod[] {
       accentColor: "#45C48A",
       shapeGlyph: "star",
       collaborationMode: "hybrid_isolated",
-      allowMultipleSeatsPerFamily: true,
       coordinatorSeatId: SEAT_ARCHIVIST,
       whiteboardObjectId: null,
       policyRevision: 1,
@@ -158,7 +156,6 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
       approvalMode: "auto_workspace",
       autonomyMode: "living",
       trustProfile: "user_trusted",
-      keepWarm: true,
       userPaused: false,
     },
     {
@@ -176,7 +173,6 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
       approvalMode: "manual",
       autonomyMode: "living",
       trustProfile: "user_trusted",
-      keepWarm: true,
       userPaused: false,
     },
     {
@@ -194,7 +190,6 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
       approvalMode: "manual",
       autonomyMode: "work_focused",
       trustProfile: "user_trusted",
-      keepWarm: false,
       userPaused: false,
     },
     {
@@ -212,7 +207,6 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
       approvalMode: "manual",
       autonomyMode: "silent",
       trustProfile: "user_trusted",
-      keepWarm: false,
       userPaused: false,
     },
   ];

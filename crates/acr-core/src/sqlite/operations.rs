@@ -1,8 +1,7 @@
-//! Transactional Operation Admission, 5-Axis Transitions, Crash Recovery & Event Log (P0-1, P0-2, G1, G3).
+//! Transactional Operation Admission, 5-Axis Transitions & Crash Recovery (P0-1, P0-2, G1, G3).
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
@@ -16,9 +15,7 @@ use crate::domain::{ChildAddressHandle, DispatchTarget};
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, OperationId, SeatId};
 use crate::policy::{OperationAdmissionAck, OperationAdmissionRequest, Principal, PromptDelivery};
-use crate::redaction::redact_json_map;
 use crate::runtime::{OperationKind, OperationRecord, OperationState, ThreadScope};
-use crate::store::{AgentEventInput, CommittedAgentEvent};
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
 
@@ -576,27 +573,6 @@ impl SqliteStore {
             }
         }
 
-        // Persist initial durable admission event in the SAME writer transaction (B1).
-        let ev_payload = serde_json::json!({
-            "operationId": &op_id,
-            "rootCausalId": &root_causal_id,
-            "kind": &kind_str,
-            "principalId": &principal_id
-        })
-        .to_string();
-        sqlx::query(
-            "INSERT INTO agent_events (seat_id, connection_id, daemon_epoch, conn_gen, normalized_kind, payload_json, created_at, created_at_ms)
-             VALUES (?, 'admission', ?, 0, 'operation_admitted', ?, ?, ?)",
-        )
-        .bind(&seat_id)
-        .bind(self.daemon_epoch)
-        .bind(&ev_payload)
-        .bind(&now_rfc)
-        .bind(now_ms)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
         if let Some(action) = action {
             action
                 .record(&mut tx, principal, self.daemon_epoch, &op_id)
@@ -1110,60 +1086,6 @@ impl SqliteStore {
         .map_err(|e| CoreError::Storage(e.to_string()))?
         .ok_or_else(|| CoreError::NotFound(format!("operation `{op_id}`")))?;
         row_to_operation(row)
-    }
-
-    /// Persists redacted agent events atomically, assigning monotonic SQLite `seq` (P0-1, P1-13).
-    pub async fn append_redacted_events(
-        &self,
-        events: &[AgentEventInput],
-    ) -> CoreResult<Vec<CommittedAgentEvent>> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let mut committed = Vec::with_capacity(events.len());
-
-        for ev in events {
-            let redacted: Map<String, Value> = redact_json_map(&ev.payload);
-            let payload_json = serde_json::to_string(&redacted)?;
-            let created_at = ev.created_at.to_rfc3339();
-            let created_at_ms = ev.created_at.timestamp_millis();
-
-            let res = sqlx::query(
-                "INSERT INTO agent_events (seat_id, connection_id, daemon_epoch, conn_gen, turn_id, normalized_kind, payload_json, created_at, created_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&ev.seat_id)
-            .bind(&ev.connection_id)
-            .bind(ev.daemon_epoch)
-            .bind(ev.conn_gen)
-            .bind(&ev.turn_id)
-            .bind(&ev.normalized_kind)
-            .bind(&payload_json)
-            .bind(&created_at)
-            .bind(created_at_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-            committed.push(CommittedAgentEvent {
-                seq: res.last_insert_rowid(),
-                seat_id: ev.seat_id.clone(),
-                connection_id: ev.connection_id.clone(),
-                daemon_epoch: ev.daemon_epoch,
-                conn_gen: ev.conn_gen,
-                turn_id: ev.turn_id.clone(),
-                normalized_kind: ev.normalized_kind.clone(),
-                payload: redacted,
-                created_at: ev.created_at,
-            });
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(committed)
     }
 }
 

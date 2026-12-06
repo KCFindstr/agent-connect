@@ -9,7 +9,7 @@ import type {
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
-  ProjectApprovalModeOutcome, ProjectPod, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
+  ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
   SearchHit, SearchPage, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
   WhiteboardPost, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask,
 } from "@acr/shared-types";
@@ -97,7 +97,8 @@ export const isCompanionProjectSummary: Guard<CompanionProjectSummary> = (v): v 
   isRecord(v) && isNeStr(v.id) && isStr(v.name) && isStr(v.accentColor) && isStr(v.shapeGlyph) &&
   isCollaborationMode(v.collaborationMode) && isBool(v.trusted) &&
   v.repoPath === undefined && v.repoTrustHash === undefined && v.projectSettings === undefined &&
-  (v.defaultApprovalMode === undefined || isOptApprovalMode(v.defaultApprovalMode)) &&
+  isOptApprovalMode(v.defaultApprovalMode) && isBool(v.agentWakes) &&
+  (v.agentTurnsPerMinute === null || isPos(v.agentTurnsPerMinute)) && isBool(v.noWorktrees) &&
   (v.coordinatorSeatId === null || isNeStr(v.coordinatorSeatId)) && isCount(v.policyRevision);
 
 const isCompanionSeat = (v: unknown): boolean =>
@@ -116,8 +117,7 @@ export const isCompanionSnapshot: Guard<CompanionCampusSnapshot> = (v): v is Com
   Array.isArray(v.seats) && v.seats.every(isCompanionSeat) &&
   Array.isArray(v.pendingApprovals) && v.pendingApprovals.every(isPendingSummary) &&
   (v.remoteApprovalPolicy === undefined || isRemotePolicy(v.remoteApprovalPolicy)) &&
-  (v.requireStepUpForHighRisk === undefined || isBool(v.requireStepUpForHighRisk)) &&
-  (v.projectApprovalMode !== true || v.projects.every((pod) => isOptApprovalMode(pod.defaultApprovalMode)));
+  (v.requireStepUpForHighRisk === undefined || isBool(v.requireStepUpForHighRisk));
 
 export const isAdmissionAck: Guard<OperationAdmissionAck> = (v): v is OperationAdmissionAck =>
   isRecord(v) && isBool(v.accepted) && isBool(v.deduplicated) && isStr(v.operationId) &&
@@ -142,9 +142,9 @@ export const isApprovalModeOutcome: Guard<ApprovalModeOutcome> = (v): v is Appro
   isRecord(v) && (v.appliesFrom === "now" || v.appliesFrom === "next_turn" || v.appliesFrom === "turn_interrupted");
 
 export const isCompanionProjectApprovalModeOutcome: Guard<
-  ProjectApprovalModeOutcome<CompanionProjectSummary & Pick<ProjectPod, "defaultApprovalMode">>
-> = (v): v is ProjectApprovalModeOutcome<CompanionProjectSummary & Pick<ProjectPod, "defaultApprovalMode">> =>
-  isRecord(v) && isCompanionProjectSummary(v.pod) && isOptApprovalMode(v.pod.defaultApprovalMode) &&
+  ProjectApprovalModeOutcome<CompanionProjectSummary>
+> = (v): v is ProjectApprovalModeOutcome<CompanionProjectSummary> =>
+  isRecord(v) && isCompanionProjectSummary(v.pod) &&
   Array.isArray(v.seats) && v.seats.every((s) => isRecord(s) && isNeStr(s.seatId) && isApprovalMode(s.approvalMode) &&
     (s.skipped === null || s.skipped === "untrusted" || s.skipped === "remote_raise"));
 

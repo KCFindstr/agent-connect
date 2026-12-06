@@ -31,7 +31,6 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     accentColor: draft.accentColor,
     shapeGlyph: draft.shapeGlyph,
     collaborationMode: draft.collaborationMode ?? world.settings.defaultCollaborationMode,
-    allowMultipleSeatsPerFamily: true,
     coordinatorSeatId: null,
     whiteboardObjectId: null,
     policyRevision: 1,
@@ -316,7 +315,6 @@ export function relocateDemoSeat(world: DemoWorld, request: SeatRelocationReques
       trustProfile: reviewedDemoTrust(target),
       userPaused: false,
       userAsleep: false,
-      keepWarm: false,
     };
     const nextRuntime = freshRuntime(runtime, created.seatId);
     if (!summon) retireDemoSeat(world, seat.seatId);

@@ -10,7 +10,6 @@ default = []
 sqlite = ["dep:sqlx", "dep:tokio", "dep:uuid"]
 
 [dependencies]
-async-trait.workspace = true
 chrono.workspace = true
 hex.workspace = true
 serde.workspace = true

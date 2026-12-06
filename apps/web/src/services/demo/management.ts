@@ -105,7 +105,7 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
         displayName: nameOf(draft.displayName), harness: settings.harness, canonicalModelFamily: family,
         modelSlug: settings.modelId, effort: settings.effort, seatRole, lifecycleState: "active",
         roleMonogram: null, seatObjectId: draft.seatObjectId, approvalMode: settings.approvalMode, autonomyMode: settings.autonomyMode,
-        trustProfile: reviewedDemoTrust(pod), keepWarm: false, userPaused: false, userAsleep: false,
+        trustProfile: reviewedDemoTrust(pod), userPaused: false, userAsleep: false,
       });
       const explicitMode = source.kind === "custom" ? source.settings.approvalMode : undefined;
       seat.approvalMode = explicitMode ?? demoProjectSeatMode(pod, seat.smartApproval) ??

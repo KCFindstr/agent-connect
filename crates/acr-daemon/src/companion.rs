@@ -287,9 +287,6 @@ pub struct CompanionUpdateProjectBody {
     pub shape_glyph: Option<String>,
     #[serde(default)]
     pub collaboration_mode: Option<CollaborationMode>,
-    /// Deprecated compatibility field. Accepted and ignored.
-    #[serde(default)]
-    pub allow_multiple_seats_per_family: Option<bool>,
     #[serde(default)]
     pub agent_wakes: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
@@ -319,7 +316,6 @@ impl CompanionUpdateProjectBody {
             accent_color: self.accent_color,
             shape_glyph: self.shape_glyph,
             collaboration_mode: self.collaboration_mode,
-            allow_multiple_seats_per_family: self.allow_multiple_seats_per_family,
             agent_wakes: self.agent_wakes,
             agent_turns_per_minute: self.agent_turns_per_minute,
             no_worktrees: self.no_worktrees,

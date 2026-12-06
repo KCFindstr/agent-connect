@@ -282,6 +282,7 @@ function checkApprovalAndNotices(): number {
 function checkCompanionProjects(time: string): number {
   const summary: CompanionProjectSummary = {
     id: "p", name: "Project", accentColor: "#abc", shapeGlyph: "T", collaborationMode: "guild_swarm",
+    agentWakes: true, agentTurnsPerMinute: 10, noWorktrees: false,
     coordinatorSeatId: null, policyRevision: 2, defaultApprovalMode: "smart", trusted: true,
   };
   const pod = { ...summary, repoPath: "C:/fixture", repoTrustHash: "fixture-review", whiteboardObjectId: null, orphanedAt: null, createdAt: time };

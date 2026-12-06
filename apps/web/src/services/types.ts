@@ -295,11 +295,6 @@ export type ChatEntry =
 
 export type ChatThreads = Record<ChatThreadKey, ChatEntry[]>;
 
-/** Per-project field availability from Companion payloads (distinguishes legacy omissions from explicit values). */
-export interface CompanionPodFieldState {
-  rugBoundsState: "present" | "none" | "unknown";
-}
-
 /** Authoritative remote approval policy metadata emitted atomically alongside an accepted Companion snapshot. */
 export interface SnapshotRemotePolicy {
   remoteApprovalPolicy: RemoteApprovalPolicy | null;
@@ -316,7 +311,6 @@ export type DaemonClientEvent =
       kind: "snapshot";
       snapshot: CampusSnapshot;
       remotePolicy?: SnapshotRemotePolicy;
-      companionPodFields?: Readonly<Record<ProjectId, CompanionPodFieldState>>;
       reconcileActivity?: boolean;
     }
   | { kind: "scope_reset"; credentialChanged?: boolean; transientDisconnect?: boolean }
