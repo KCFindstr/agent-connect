@@ -54,6 +54,7 @@ export function mergeCompanionProject(cached: ProjectPod, summary: CompanionProj
     allowMultipleSeatsPerFamily: summary.allowMultipleSeatsPerFamily ?? cached.allowMultipleSeatsPerFamily,
     agentWakes: summary.agentWakes ?? true,
     agentTurnsPerMinute: summary.agentTurnsPerMinute === undefined ? 10 : summary.agentTurnsPerMinute,
+    noWorktrees: summary.noWorktrees,
     coordinatorSeatId: summary.coordinatorSeatId,
     policyRevision: summary.policyRevision,
   };

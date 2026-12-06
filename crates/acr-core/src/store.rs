@@ -25,7 +25,7 @@ use crate::whiteboard::{
 };
 
 /// Current SQLite schema version enforced on boot (blocks incompatible rollbacks, §5.3, P0-02).
-pub const SCHEMA_VERSION: u32 = 30;
+pub const SCHEMA_VERSION: u32 = 31;
 
 /// Embedded initial SQLite WAL migration DDL (v1).
 pub const MIGRATION_0001_INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
@@ -210,6 +210,11 @@ pub const MIGRATIONS: &[SchemaMigration] = &[
         name: "0030_project_approval_mode",
         sql: include_str!("../migrations/0030_project_approval_mode.sql"),
     },
+    SchemaMigration {
+        version: 31,
+        name: "0031_project_no_worktrees",
+        sql: include_str!("../migrations/0031_project_no_worktrees.sql"),
+    },
 ];
 
 /// Unsequenced event payload supplied to the single SQLite writer task (P0-1).
@@ -311,6 +316,8 @@ pub struct CompanionProjectSummary {
     pub default_approval_mode: Option<crate::domain::ApprovalMode>,
     pub agent_wakes: bool,
     pub agent_turns_per_minute: Option<u32>,
+    #[serde(default)]
+    pub no_worktrees: bool,
     pub coordinator_seat_id: Option<SeatId>,
     pub policy_revision: PolicyRevision,
     #[serde(default)]
@@ -335,6 +342,7 @@ impl CompanionProjectSummary {
             default_approval_mode: project.default_approval_mode,
             agent_wakes: project.agent_wakes,
             agent_turns_per_minute: project.agent_turns_per_minute,
+            no_worktrees: project.no_worktrees,
             coordinator_seat_id: project.coordinator_seat_id,
             policy_revision: project.policy_revision,
             rug_bounds,

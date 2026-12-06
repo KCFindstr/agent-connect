@@ -235,7 +235,12 @@ function checkHistoryWire(): number {
   check(hasProjectChanges(patch), "wake rules are project changes");
   assertValidProjectPatch(patch);
   check(isWakeDebounceSeconds(0) && isWakeDebounceSeconds(120) && !isWakeDebounceSeconds(121), "debounce accepts the full range");
-  return 5;
+  const shared = { projectId: project.id, noWorktrees: true };
+  check(hasProjectChanges(shared), "no worktrees is a project change");
+  assertValidProjectPatch(shared);
+  check(normalizeProjectPod({ ...project, noWorktrees: true }).noWorktrees === true, "a pod keeps no worktrees");
+  check(!isManagedProjectPod({ ...project, noWorktrees: "yes" }), "a malformed no worktrees value is rejected");
+  return 8;
 }
 
 

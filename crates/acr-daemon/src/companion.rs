@@ -295,6 +295,8 @@ pub struct CompanionUpdateProjectBody {
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
     pub agent_turns_per_minute: Option<Option<u32>>,
     #[serde(default)]
+    pub no_worktrees: Option<bool>,
+    #[serde(default)]
     pub expected_daemon_epoch: Option<acr_core::ids::DaemonEpoch>,
 }
 
@@ -320,6 +322,7 @@ impl CompanionUpdateProjectBody {
             allow_multiple_seats_per_family: self.allow_multiple_seats_per_family,
             agent_wakes: self.agent_wakes,
             agent_turns_per_minute: self.agent_turns_per_minute,
+            no_worktrees: self.no_worktrees,
             expected_daemon_epoch: self.expected_daemon_epoch,
         }
     }

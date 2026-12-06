@@ -638,6 +638,79 @@ async fn a_repository_that_names_programs_is_not_split() {
     fx.daemon.graceful_shutdown().await.unwrap();
 }
 
+impl Fixture {
+    async fn set_no_worktrees(&self, on: bool) {
+        let updated = self
+            .daemon
+            .store()
+            .update_project(
+                &LOCAL,
+                &serde_json::from_value::<UpdateProjectRequest>(serde_json::json!({
+                    "projectId": PROJECT, "noWorktrees": on,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.0.no_worktrees, on);
+    }
+}
+
+#[tokio::test]
+async fn with_no_worktrees_seats_share_the_repository_in_turns() {
+    let fx = boot(true).await;
+    let repo = fx.repo();
+    make_repo(&repo);
+    fx.bind(&repo).await;
+    fx.set_no_worktrees(true).await;
+    let project = fx.daemon.store().get_project(&PROJECT.into()).await.unwrap();
+    assert!(project.no_worktrees, "the setting is stored");
+
+    let a = fx.prompt(CLAUDE, "a").await.unwrap();
+    fx.reach(&a, OperationState::Accepted).await;
+    let b = fx.prompt(GPT, "b").await.unwrap();
+    let waiting = fx.wait_until_queued(GPT, 1).await;
+    assert_eq!(waiting.kind, WorkspaceKind::Repository);
+    assert_eq!(waiting.waiting_for_seat_id.as_deref(), Some(CLAUDE));
+    assert!(fx.worktrees().await.is_empty());
+
+    assert!(fx.stop(CLAUDE).await);
+    fx.reach(&b, OperationState::Accepted).await;
+    assert_eq!(Path::new(&fx.cwd(&b).await), repo);
+    assert!(fx.worktrees().await.is_empty());
+    assert!(fx.stop(GPT).await);
+    fx.daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_worktrees_uses_the_folder_directly_and_keeps_a_worktree_a_seat_already_has() {
+    let fx = boot(false).await;
+    let repo = fx.repo();
+    make_repo(&repo);
+    fx.bind(&repo).await;
+
+    // Before the switch the second seat gets a worktree.
+    let first = fx.run(CLAUDE, "first").await;
+    assert_eq!(Path::new(&fx.cwd(&first).await), repo);
+    let second = fx.run(GPT, "second").await;
+    let worktree = fx.cwd(&second).await;
+    assert!(Path::new(&worktree).starts_with(fx.daemon.worktrees().root_dir()));
+
+    // Its conversation and edits live there, so it keeps it; no new worktree is made.
+    fx.set_no_worktrees(true).await;
+    let third = fx.run(GPT, "third").await;
+    assert_eq!(fx.cwd(&third).await, worktree);
+    let fourth = fx.run(CLAUDE, "fourth").await;
+    assert_eq!(Path::new(&fx.cwd(&fourth).await), repo);
+    assert_eq!(fx.worktrees().await.len(), 1);
+
+    // Off again: nothing else changes until a seat needs a folder.
+    fx.set_no_worktrees(false).await;
+    let fifth = fx.run(GPT, "fifth").await;
+    assert_eq!(fx.cwd(&fifth).await, worktree);
+    fx.daemon.graceful_shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn worktrees_are_removed_only_when_nothing_can_be_lost() {
     let fx = boot(false).await;

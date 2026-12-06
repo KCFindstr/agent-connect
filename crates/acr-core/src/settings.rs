@@ -374,6 +374,7 @@ impl StarterCampusSeed {
             project_settings: Default::default(),
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
+            no_worktrees: false,
             id: starter_project_id.clone(),
             name: "Guild Starter Atelier".to_string(),
             repo_path: None,

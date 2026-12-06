@@ -27,6 +27,7 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     defaultApprovalMode: null,
     agentWakes: true,
     agentTurnsPerMinute: 10,
+    noWorktrees: false,
     accentColor: draft.accentColor,
     shapeGlyph: draft.shapeGlyph,
     collaborationMode: draft.collaborationMode ?? world.settings.defaultCollaborationMode,
@@ -63,6 +64,7 @@ const UPDATABLE_FIELDS = [
   "collaborationMode",
   "agentWakes",
   "agentTurnsPerMinute",
+  "noWorktrees",
 ] as const satisfies readonly (keyof ProjectPod)[];
 
 function invalid(message: string): DaemonClientError {
@@ -116,6 +118,7 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
     collaborationMode: request.collaborationMode ?? existing.collaborationMode,
     agentWakes: request.agentWakes ?? existing.agentWakes,
     agentTurnsPerMinute: request.agentTurnsPerMinute === undefined ? existing.agentTurnsPerMinute : request.agentTurnsPerMinute,
+    noWorktrees: request.noWorktrees ?? existing.noWorktrees,
   };
   if (!UPDATABLE_FIELDS.some((key) => !Object.is(next[key] ?? null, existing[key] ?? null))) return existing;
   if (next.name !== existing.name) markProjectFieldUserOwned(world, existing.id, "name");

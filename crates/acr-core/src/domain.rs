@@ -241,6 +241,9 @@ pub struct ProjectPod {
     pub agent_wakes: bool,
     #[serde(default = "default_agent_turn_rate")]
     pub agent_turns_per_minute: Option<u32>,
+    /// Agents share the project folder and take turns instead of each getting a worktree.
+    #[serde(default)]
+    pub no_worktrees: bool,
     pub accent_color: String,
     /// Accessible shape/monogram pairing with accent_color (§8.3).
     pub shape_glyph: String,
@@ -347,6 +350,8 @@ pub struct UpdateProjectRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub agent_turns_per_minute: Option<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_worktrees: Option<bool>,
     /// Optional daemon boot epoch fence; if supplied and != active epoch, rejects with Conflict (R4 P1 #2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_daemon_epoch: Option<crate::ids::DaemonEpoch>,

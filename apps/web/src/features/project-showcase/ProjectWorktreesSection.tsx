@@ -1,4 +1,5 @@
-/** Separate copies of the repository this app made so two agents can write at the same time, and how to remove one. */
+/** Separate copies of the repository this app made so two agents can write at the same time, how to remove one, and the
+ * "No worktrees" switch that makes agents share the folder and take turns instead. */
 import type { ProjectPod, ProjectWorktree } from "@acr/shared-types";
 import { GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import type { ReactElement } from "react";
@@ -7,7 +8,7 @@ import { useState } from "react";
 import { useI18n } from "../../i18n";
 import { useGuildStore } from "../../stores";
 import { getClient, reportError } from "../../stores/guild/support";
-import { GuildBadge, GuildButton, pushToast } from "../../ui";
+import { GuildBadge, GuildButton, GuildToggle, pushToast } from "../../ui";
 import { useFormatters } from "../shared/format";
 import { useClientQuery } from "../shared/useClientQuery";
 import { ShowcaseSection } from "./ShowcaseSection";
@@ -82,9 +83,14 @@ function WorktreeRow({ tree, onRemoved }: { tree: ProjectWorktree; onRemoved: ()
 export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElement | null {
   const { t } = useI18n();
   const supported = useGuildStore((state) => state.capabilities.projectWorktrees);
+  const editable = useGuildStore((state) => state.capabilities.projectEdit);
+  const updateProject = useGuildStore((state) => state.updateProject);
   const query = useClientQuery(`worktrees:${pod.id}`, supported, (client) => client.listProjectWorktrees(pod.id));
   const trees = query.data ?? [];
-  if (!supported || (trees.length === 0 && query.error === null)) return null;
+  // Only a project with its own folder can be split; an older daemon does not report the switch.
+  const switchable = pod.noWorktrees !== undefined && pod.repoPath !== null;
+  if (!supported || (!switchable && trees.length === 0 && query.error === null)) return null;
+  const off = pod.noWorktrees === true;
 
   return (
     <ShowcaseSection
@@ -97,6 +103,15 @@ export function ProjectWorktreesSection({ pod }: { pod: ProjectPod }): ReactElem
         </GuildButton>
       }
     >
+      {switchable ? (
+        <GuildToggle
+          checked={off}
+          disabled={!editable || pod.orphanedAt !== null}
+          label={t("showcase.worktrees.off")}
+          description={t(off ? "showcase.worktrees.off.on" : "showcase.worktrees.off.off")}
+          onChange={(noWorktrees) => void updateProject({ projectId: pod.id, noWorktrees })}
+        />
+      ) : null}
       {query.error ? <p role="alert" className="text-[12.5px] text-rose-deep">{query.error}</p> : null}
       {trees.length > 0 ? (
         <ul className="flex min-w-0 flex-col gap-2">

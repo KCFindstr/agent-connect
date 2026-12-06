@@ -141,6 +141,7 @@ export interface CompanionProjectSummary {
   allowMultipleSeatsPerFamily?: boolean;
   agentWakes?: boolean;
   agentTurnsPerMinute?: number | null;
+  noWorktrees?: boolean;
   coordinatorSeatId: SeatId | null;
   policyRevision: PolicyRevision;
   rugBounds?: ProjectRugBounds | null;

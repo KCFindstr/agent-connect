@@ -1117,7 +1117,8 @@ export function isStoppedChains(value: unknown): value is StoppedChains {
 
 function isLegacyProjectWakeSettings(fields: Record<string, unknown>): boolean {
   return (fields.agentWakes === undefined || isBoolean(fields.agentWakes)) &&
-    (fields.agentTurnsPerMinute === undefined || isAgentTurnRate(fields.agentTurnsPerMinute));
+    (fields.agentTurnsPerMinute === undefined || isAgentTurnRate(fields.agentTurnsPerMinute)) &&
+    (fields.noWorktrees === undefined || isBoolean(fields.noWorktrees));
 }
 
 export function normalizeProjectPod(project: ProjectPod): ProjectPod {

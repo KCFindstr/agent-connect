@@ -140,6 +140,8 @@ export interface ProjectPod {
   allowMultipleSeatsPerFamily?: boolean;
   agentWakes?: boolean;
   agentTurnsPerMinute?: number | null;
+  /** Agents share the project folder and take turns instead of each getting a worktree. Absent on older daemons. */
+  noWorktrees?: boolean;
   coordinatorSeatId: SeatId | null;
   whiteboardObjectId: ObjectId | null;
   policyRevision: PolicyRevision;
@@ -182,6 +184,7 @@ export interface UpdateProjectRequest {
   allowMultipleSeatsPerFamily?: boolean;
   agentWakes?: boolean;
   agentTurnsPerMinute?: number | null;
+  noWorktrees?: boolean;
   /** Optional daemon boot epoch fence; rejects stale cross-epoch writes with `CONFLICT` (HTTP 409). */
   expectedDaemonEpoch?: DaemonEpoch;
 }

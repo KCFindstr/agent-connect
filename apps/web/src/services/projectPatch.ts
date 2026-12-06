@@ -8,7 +8,8 @@ export function hasProjectChanges(request: UpdateProjectRequest): boolean {
   return request.name !== undefined || request.repoPath !== undefined ||
     request.accentColor !== undefined || request.shapeGlyph !== undefined ||
     request.collaborationMode !== undefined || request.allowMultipleSeatsPerFamily !== undefined ||
-    request.agentWakes !== undefined || request.agentTurnsPerMinute !== undefined;
+    request.agentWakes !== undefined || request.agentTurnsPerMinute !== undefined ||
+    request.noWorktrees !== undefined;
 }
 
 // ── Project names ────────────────────────────────────────────────────────────
@@ -48,5 +49,8 @@ export function assertValidProjectPatch(request: UpdateProjectRequest): void {
   }
   if (request.agentTurnsPerMinute !== undefined && !isAgentTurnRate(request.agentTurnsPerMinute)) {
     throw new DaemonClientError("INVALID_INPUT", "agentTurnsPerMinute must be null or an integer from 1 to 120");
+  }
+  if (request.noWorktrees !== undefined && typeof request.noWorktrees !== "boolean") {
+    throw new DaemonClientError("INVALID_INPUT", "noWorktrees must be a boolean");
   }
 }

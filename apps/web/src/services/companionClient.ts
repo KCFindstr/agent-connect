@@ -182,6 +182,7 @@ function companionUpdateBody(
     ...(request.allowMultipleSeatsPerFamily !== undefined ? { allowMultipleSeatsPerFamily: request.allowMultipleSeatsPerFamily } : {}),
     ...(request.agentWakes !== undefined ? { agentWakes: request.agentWakes } : {}),
     ...(request.agentTurnsPerMinute !== undefined ? { agentTurnsPerMinute: request.agentTurnsPerMinute } : {}),
+    ...(request.noWorktrees !== undefined ? { noWorktrees: request.noWorktrees } : {}),
     ...(expectedDaemonEpoch !== null ? { expectedDaemonEpoch } : {}),
   };
 }
