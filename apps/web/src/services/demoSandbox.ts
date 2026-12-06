@@ -386,13 +386,23 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     publishPrompt(request, operationId, attachments);
     startDemoOperation(ctx, request, operationId, mentionText);
     const excerpt = request.input.kind === "literal_prompt" ? request.input.text.trim().slice(0, 72) : null;
-    const isZh = useLocaleStore.getState().locale === "zh-CN";
-    logActivity({ kind: "turn_started", projectId: seat.projectId, seatId,
-      title: isZh ? `${seat.displayName} 开始了一个轮次` : `${seat.displayName} started a turn`, detail: excerpt });
+    const locale = useLocaleStore.getState().locale;
+    logActivity({
+      kind: "turn_started",
+      projectId: seat.projectId,
+      seatId,
+      title: `${seat.displayName} · ${translate(locale, "activity.kind.turn_started")}`,
+      detail: excerpt,
+    });
     scheduler.after(5200, () => {
-      const zhNow = useLocaleStore.getState().locale === "zh-CN";
-      logActivity({ kind: "turn_completed", projectId: seat.projectId, seatId,
-        title: zhNow ? `${seat.displayName} 完成了本轮` : `${seat.displayName} finished a turn`, detail: excerpt });
+      const localeNow = useLocaleStore.getState().locale;
+      logActivity({
+        kind: "turn_completed",
+        projectId: seat.projectId,
+        seatId,
+        title: `${seat.displayName} · ${translate(localeNow, "activity.kind.turn_completed")}`,
+        detail: excerpt,
+      });
     }, seatId);
   };
 
@@ -899,12 +909,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         if (running) {
           note(seatId, translateCurrent("demo.sys.interrupted"));
           const seat = world.snapshot.seats.find((candidate) => candidate.seatId === seatId);
-          const isZh = useLocaleStore.getState().locale === "zh-CN";
+          const locale = useLocaleStore.getState().locale;
           logActivity({
             kind: "turn_completed",
             projectId: seat?.projectId ?? null,
             seatId,
-            title: isZh ? `${seat?.displayName ?? seatId} 的回合已中止` : `${seat?.displayName ?? seatId} turn interrupted`,
+            title: `${seat?.displayName ?? seatId} · ${translate(locale, "actions.run.interrupted")}`,
             detail: running.summary || null,
           });
         }

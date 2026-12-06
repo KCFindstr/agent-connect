@@ -8,6 +8,9 @@ import defaultRigsJson from "../../../../assets/pack-default/rigs.json";
 import modernFurnitureJson from "../../../../assets/pack-modern/furniture.json";
 import { DEFAULT_GUILD_THEME } from "../ui";
 import type {
+  ChairDrawOrder,
+  CurveKeyframes,
+  FurnitureDirection,
   FurnitureItemSpec,
   FurnitureLayerSpec,
   FurnitureManifest,
@@ -19,18 +22,37 @@ import type {
   RigArmVariantSpec,
   RigBone,
   RigCharacterSpec,
+  RigDeformKind,
   RigDeformSpec,
   RigExpressionKey,
   RigExpressionMap,
   RigExpressionOverlaySpec,
+  RigKinematics,
   RigManifest,
   RigPartSpec,
   RigViewSpec,
   RotationKey,
+  SitFacingSpec,
+  TileKind,
   TileSpec,
+  WallSide,
 } from "./types";
 
-type RawDeform = Pick<RigDeformSpec, "kind" | "root" | "axis" | "segments"> & Partial<RigDeformSpec>;
+type RawCurveKeyframes = readonly (readonly number[])[];
+type RawKinematics = Omit<RigKinematics, "walkCurves"> & {
+  walkCurves: {
+    pyCurve: RawCurveKeyframes;
+    squashCurve: RawCurveKeyframes;
+    legCurveDeg: RawCurveKeyframes;
+  };
+};
+type RawDeform = Pick<RigDeformSpec, "root" | "axis" | "segments"> & {
+  kind: string;
+  stiffness?: number | null;
+  weightPower?: number | null;
+  blend?: number | null;
+  band?: RigDeformSpec["band"];
+};
 type RawPart = Pick<RigPartSpec, "file" | "width" | "height" | "scale" | "pivot" | "offset"> &
   Omit<Partial<RigPartSpec>, "parent" | "deform"> & { parent: string; deform?: RawDeform | null };
 type RawView = { zOrder: readonly string[]; parts: Readonly<Record<string, RawPart>> };
@@ -40,21 +62,41 @@ type RawCharacter = Omit<RigCharacterSpec, "heterochromia" | "front" | "back" | 
   heterochromia: Partial<HeterochromiaSpec> & { enabled: boolean };
   front: RawView;
   back: RawView;
-  expressions?: Readonly<Partial<Record<RigExpressionKey, RawExpression>>>;
-  armVariants?: Readonly<Partial<Record<RigArmVariantKey, RawArmVariant>>>;
+  expressions?: Readonly<Record<string, RawExpression | undefined>>;
+  armVariants?: Readonly<Record<string, RawArmVariant | undefined>>;
 };
-type RawRigJson = Omit<RigManifest, "characters"> & { characters: Readonly<Record<string, RawCharacter>> };
+type RawRigJson = Omit<RigManifest, "kinematics" | "characters"> & {
+  kinematics: RawKinematics;
+  characters: Readonly<Record<string, RawCharacter>>;
+};
 
-type RawTile = Omit<TileSpec, "side" | "verticalStrips"> & Partial<Pick<TileSpec, "side" | "verticalStrips">>;
-type RawLayer = Pick<FurnitureLayerSpec, "file" | "width" | "height" | "pivot"> & Partial<FurnitureLayerSpec>;
-type RawRotation = Pick<FurnitureRotationSpec, "dir" | "flipX" | "footprint"> & {
+type RawTile = Omit<TileSpec, "kind" | "side" | "size" | "verticalStrips"> & {
+  kind: string;
+  side?: string | null;
+  size: readonly number[];
+  verticalStrips?: TileSpec["verticalStrips"] | null;
+};
+type RawLayer = Pick<FurnitureLayerSpec, "file" | "width" | "height" | "pivot"> & {
+  seatBaseFile?: string | null;
+  verticalStrips?: FurnitureLayerSpec["verticalStrips"] | null;
+  offset?: FurnitureLayerSpec["offset"] | null;
+  depthOffset?: number | null;
+};
+type RawSitFacing = { dir: string; isBack: boolean; facing: number };
+type RawRotation = Pick<FurnitureRotationSpec, "flipX" | "footprint"> & {
+  dir: string;
   frontLayer: RawLayer;
   backLayer?: RawLayer | null;
-} & Partial<Omit<FurnitureRotationSpec, "dir" | "flipX" | "footprint" | "frontLayer" | "backLayer">>;
-type RawItem = Pick<FurnitureItemSpec, "id" | "name" | "category" | "footprint" | "footprintsByRotation"> & {
+  chairDrawOrder?: string | null;
+  seatAnchorGrid?: FurnitureRotationSpec["seatAnchorGrid"];
+  sitOffsetPx?: FurnitureRotationSpec["sitOffsetPx"];
+  sitFacing?: RawSitFacing | null;
+};
+type RawItem = Pick<FurnitureItemSpec, "id" | "name" | "footprint" | "footprintsByRotation"> & {
+  category: string;
   stationKind?: string | null;
   layers: { back?: RawLayer | null; front?: RawLayer | null };
-  shadow: { rx: number; ry: number; offsetY?: number };
+  shadow: { rx: number; ry: number; offsetY?: number | null };
   rotations?: Readonly<Record<RotationKey, RawRotation>> | null;
 };
 type RawFurnitureJson = Omit<FurnitureManifest, "tiles" | "items"> & {
@@ -66,10 +108,127 @@ function isRigBone(value: string): value is RigBone {
   return value === "pelvis" || value === "torso" || value === "neck";
 }
 
+function toPair(pair: readonly number[], label: string): readonly [number, number] {
+  const [a, b] = pair;
+  if (pair.length !== 2 || a === undefined || b === undefined) {
+    throw new Error(`Invalid bundled manifest 2-tuple for ${label}`);
+  }
+  return [a, b];
+}
+
+function normalizeCurve(raw: RawCurveKeyframes, label: string): CurveKeyframes {
+  return raw.map((point, index) => toPair(point, `${label}[${index}]`));
+}
+
+function parseDeformKind(value: string): RigDeformKind {
+  switch (value) {
+    case "hair":
+    case "tail":
+    case "wing":
+    case "cloth":
+    case "knee":
+    case "elbow":
+      return value;
+    default:
+      throw new Error(`Unknown bundled rig deform kind: ${value}`);
+  }
+}
+
+function isRigExpressionKey(value: string): value is RigExpressionKey {
+  switch (value) {
+    case "blink":
+    case "sleep":
+    case "happy":
+    case "alert":
+    case "focused":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function isRigArmVariantKey(value: string): value is RigArmVariantKey {
+  switch (value) {
+    case "backArmNear":
+    case "backArmFar":
+    case "openArmNear":
+    case "raisedArmNear":
+    case "raisedArmFar":
+    case "raisedBackArmNear":
+    case "raisedBackArmFar":
+    case "mouthArm":
+    case "sipArm":
+    case "holdArm":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function parseTileKind(value: string): TileKind {
+  switch (value) {
+    case "floor":
+    case "rug":
+    case "wall":
+      return value;
+    default:
+      throw new Error(`Unknown bundled tile kind: ${value}`);
+  }
+}
+
+function parseWallSide(value: string): WallSide {
+  switch (value) {
+    case "nw":
+    case "ne":
+      return value;
+    default:
+      throw new Error(`Unknown bundled wall side: ${value}`);
+  }
+}
+
+function parseDirection(value: string): FurnitureDirection {
+  switch (value) {
+    case "SE":
+    case "SW":
+    case "NW":
+    case "NE":
+      return value;
+    default:
+      throw new Error(`Unknown bundled furniture direction: ${value}`);
+  }
+}
+
+function parseChairDrawOrder(value: string): ChairDrawOrder {
+  switch (value) {
+    case "in_front_of_character":
+    case "behind_character":
+      return value;
+    default:
+      throw new Error(`Unknown bundled chairDrawOrder: ${value}`);
+  }
+}
+
+function parseItemCategory(value: string): FurnitureItemSpec["category"] {
+  switch (value) {
+    case "station":
+    case "prop":
+      return value;
+    default:
+      throw new Error(`Unknown bundled furniture category: ${value}`);
+  }
+}
+
+function normalizeSitFacing(raw: RawSitFacing): SitFacingSpec {
+  if (raw.facing !== 1 && raw.facing !== -1) {
+    throw new Error(`Invalid bundled sitFacing.facing: ${raw.facing}`);
+  }
+  return { dir: parseDirection(raw.dir), isBack: raw.isBack, facing: raw.facing };
+}
+
 function normalizeDeform(raw: RawDeform): RigDeformSpec {
   const len = Math.hypot(raw.axis.x, raw.axis.y) || 1;
   return {
-    kind: raw.kind,
+    kind: parseDeformKind(raw.kind),
     root: raw.root,
     axis: { x: raw.axis.x / len, y: raw.axis.y / len },
     segments: raw.segments,
@@ -115,7 +274,8 @@ function normalizeRigManifest(raw: RawRigJson): RigManifest {
     const expressions: Partial<Record<RigExpressionKey, RigExpressionOverlaySpec>> = {};
     for (const [ek, e] of Object.entries(c.expressions ?? {})) {
       if (!e) continue;
-      expressions[ek as RigExpressionKey] = {
+      if (!isRigExpressionKey(ek)) throw new Error(`Unknown bundled rig expression key: ${ek}`);
+      expressions[ek] = {
         src: e.src,
         rect: e.rect,
         leftSrc: e.leftSrc ?? null,
@@ -126,7 +286,8 @@ function normalizeRigManifest(raw: RawRigJson): RigManifest {
     const armVariants: Partial<Record<RigArmVariantKey, RigArmVariantSpec>> = {};
     for (const [ak, v] of Object.entries(c.armVariants ?? {})) {
       if (!v) continue;
-      armVariants[ak as RigArmVariantKey] = {
+      if (!isRigArmVariantKey(ak)) throw new Error(`Unknown bundled rig arm variant key: ${ak}`);
+      armVariants[ak] = {
         file: v.file,
         width: v.width,
         height: v.height,
@@ -140,6 +301,8 @@ function normalizeRigManifest(raw: RawRigJson): RigManifest {
       };
     }
     const h = c.heterochromia;
+    const expressionMap: RigExpressionMap = expressions;
+    const armVariantMap: RigArmVariantMap = armVariants;
     characters[key] = {
       ...c,
       heterochromia: {
@@ -152,16 +315,24 @@ function normalizeRigManifest(raw: RawRigJson): RigManifest {
       },
       front: normalizeView(c.front),
       back: normalizeView(c.back),
-      expressions: expressions as RigExpressionMap,
-      armVariants: armVariants as RigArmVariantMap,
+      expressions: expressionMap,
+      armVariants: armVariantMap,
     };
   }
-  return { ...raw, characters };
+  const kinematics: RigKinematics = {
+    ...raw.kinematics,
+    walkCurves: {
+      pyCurve: normalizeCurve(raw.kinematics.walkCurves.pyCurve, "walkCurves.pyCurve"),
+      squashCurve: normalizeCurve(raw.kinematics.walkCurves.squashCurve, "walkCurves.squashCurve"),
+      legCurveDeg: normalizeCurve(raw.kinematics.walkCurves.legCurveDeg, "walkCurves.legCurveDeg"),
+    },
+  };
+  return { ...raw, kinematics, characters };
 }
 
 function normalizeLayer(raw: RawLayer): FurnitureLayerSpec {
   return {
-    ...(raw.seatBaseFile === undefined ? {} : { seatBaseFile: raw.seatBaseFile }),
+    ...(typeof raw.seatBaseFile === "string" ? { seatBaseFile: raw.seatBaseFile } : {}),
     file: raw.file,
     width: raw.width,
     height: raw.height,
@@ -177,22 +348,28 @@ function normalizeLayer(raw: RawLayer): FurnitureLayerSpec {
 
 function normalizeRotation(raw: RawRotation): FurnitureRotationSpec {
   return {
-    dir: raw.dir,
+    dir: parseDirection(raw.dir),
     flipX: raw.flipX,
     footprint: raw.footprint,
     frontLayer: normalizeLayer(raw.frontLayer),
     backLayer: raw.backLayer ? normalizeLayer(raw.backLayer) : null,
-    chairDrawOrder: raw.chairDrawOrder ?? null,
+    chairDrawOrder: raw.chairDrawOrder ? parseChairDrawOrder(raw.chairDrawOrder) : null,
     seatAnchorGrid: raw.seatAnchorGrid ?? null,
     sitOffsetPx: raw.sitOffsetPx ?? null,
-    sitFacing: raw.sitFacing ?? null,
+    sitFacing: raw.sitFacing ? normalizeSitFacing(raw.sitFacing) : null,
   };
 }
 
 function normalizeFurnitureManifest(raw: RawFurnitureJson): FurnitureManifest {
   const tiles: Record<string, TileSpec> = {};
   for (const [key, t] of Object.entries(raw.tiles)) {
-    tiles[key] = { ...t, side: t.side ?? null, verticalStrips: t.verticalStrips ?? [] };
+    tiles[key] = {
+      ...t,
+      kind: parseTileKind(t.kind),
+      side: t.side ? parseWallSide(t.side) : null,
+      size: toPair(t.size, `tiles.${key}.size`),
+      verticalStrips: t.verticalStrips ?? [],
+    };
   }
   const items: Record<string, FurnitureItemSpec> = {};
   for (const [key, it] of Object.entries(raw.items)) {
@@ -207,7 +384,7 @@ function normalizeFurnitureManifest(raw: RawFurnitureJson): FurnitureManifest {
     items[key] = {
       id: it.id,
       name: it.name,
-      category: it.category,
+      category: parseItemCategory(it.category),
       stationKind: it.stationKind ?? null,
       footprint: it.footprint,
       footprintsByRotation: it.footprintsByRotation,
@@ -222,12 +399,12 @@ function normalizeFurnitureManifest(raw: RawFurnitureJson): FurnitureManifest {
   return { ...raw, tiles, items };
 }
 
-export const BUNDLED_RIGS: RigManifest = normalizeRigManifest(defaultRigsJson as unknown as RawRigJson);
+export const BUNDLED_RIGS: RigManifest = normalizeRigManifest(defaultRigsJson);
 
 export const BUNDLED_FURNITURE_BY_THEME: Readonly<Record<GuildTheme, FurnitureManifest>> = {
-  fantasy: normalizeFurnitureManifest(defaultFurnitureJson as unknown as RawFurnitureJson),
-  modern: normalizeFurnitureManifest(modernFurnitureJson as unknown as RawFurnitureJson),
-  cyberpunk: normalizeFurnitureManifest(cyberpunkFurnitureJson as unknown as RawFurnitureJson),
+  fantasy: normalizeFurnitureManifest(defaultFurnitureJson),
+  modern: normalizeFurnitureManifest(modernFurnitureJson),
+  cyberpunk: normalizeFurnitureManifest(cyberpunkFurnitureJson),
 };
 
 export function getFurnitureManifest(theme: GuildTheme = DEFAULT_GUILD_THEME): FurnitureManifest {

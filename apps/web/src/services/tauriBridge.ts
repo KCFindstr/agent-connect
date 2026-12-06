@@ -28,13 +28,24 @@ import type {
 } from "./types";
 import { isAttachmentMime, isRecord } from "./wireGuards";
 
+interface TauriEventMessage<T> {
+  payload?: T;
+}
+
 interface TauriInternals {
-  invoke: (command: string, args?: object, options?: { headers: Record<string, string> }) => Promise<unknown>;
-  transformCallback?: (callback: (message: unknown) => void, once?: boolean) => number;
+  invoke: <R = unknown>(command: string, args?: object, options?: { headers: Record<string, string> }) => Promise<R>;
+  transformCallback?: <M = unknown>(callback: (message: M) => void, once?: boolean) => number;
 }
 
 interface TauriEventPluginInternals {
   unregisterListener?: (event: string, eventId: number) => void;
+}
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: Partial<TauriInternals>;
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: TauriEventPluginInternals;
+  }
 }
 
 const DAEMON_EVENT = "acr://event";
@@ -43,15 +54,19 @@ const FALLBACK_POLL_MS = 4000;
 /** Slow safety net while push events are live (missed frames, sleep/resume). */
 const SAFETY_POLL_MS = 30_000;
 
+function hasInvoke(internals: Partial<TauriInternals> | undefined): internals is TauriInternals {
+  return Boolean(internals && typeof internals.invoke === "function");
+}
+
 function tauriInternals(): TauriInternals | null {
   if (typeof window === "undefined") return null;
-  const internals = (window as { __TAURI_INTERNALS__?: Partial<TauriInternals> }).__TAURI_INTERNALS__;
-  return internals && typeof internals.invoke === "function" ? (internals as TauriInternals) : null;
+  const internals = window.__TAURI_INTERNALS__;
+  return hasInvoke(internals) ? internals : null;
 }
 
 function eventPluginInternals(): TauriEventPluginInternals | null {
   if (typeof window === "undefined") return null;
-  return (window as { __TAURI_EVENT_PLUGIN_INTERNALS__?: TauriEventPluginInternals }).__TAURI_EVENT_PLUGIN_INTERNALS__ ?? null;
+  return window.__TAURI_EVENT_PLUGIN_INTERNALS__ ?? null;
 }
 
 /** True when running inside the Agent Connect desktop shell. */
@@ -66,7 +81,7 @@ export async function tauriInvoke<K extends TauriCommandName>(
   const internals = tauriInternals();
   if (!internals) throw toDaemonClientError(new Error("Tauri IPC is not available in this window"));
   try {
-    return (await internals.invoke(command, args, options)) as TauriResult<K>;
+    return await internals.invoke<TauriResult<K>>(command, args, options);
   } catch (error) {
     throw toDaemonClientError(error);
   }
@@ -76,11 +91,13 @@ export async function tauriInvoke<K extends TauriCommandName>(
  * Register a Tauri v2 event listener (`@tauri-apps/api/event#listen` equivalent). Resolves with an
  * unlisten function, or `null` when the event plugin is unavailable / not permitted.
  */
-async function listenTauriEvent(event: string, handler: (payload: unknown) => void): Promise<(() => void) | null> {
+async function listenTauriEvent<T>(event: string, handler: (payload: T) => void): Promise<(() => void) | null> {
   const internals = tauriInternals();
   if (!internals || typeof internals.transformCallback !== "function") return null;
-  const callbackId = internals.transformCallback((message: unknown) => {
-    handler(isRecord(message) ? message.payload : undefined);
+  const callbackId = internals.transformCallback<TauriEventMessage<T>>((message) => {
+    if (message && typeof message === "object" && !Array.isArray(message) && message.payload !== undefined) {
+      handler(message.payload);
+    }
   });
   try {
     const eventId = await internals.invoke("plugin:event|listen", { event, target: { kind: "Any" }, handler: callbackId });
@@ -179,10 +196,9 @@ export function createTauriClient(): DaemonClient {
     subscribed = true;
     const myListenGen = ++listenGen;
     schedulePoll(FALLBACK_POLL_MS);
-    void listenTauriEvent(DAEMON_EVENT, (payload) => {
+    void listenTauriEvent<DaemonEvent>(DAEMON_EVENT, (event) => {
       if (disposed || !subscribed || myListenGen !== listenGen) return;
-      if (!isRecord(payload) || typeof payload.kind !== "string") return;
-      const event = payload as unknown as DaemonEvent;
+      if (!isRecord(event) || typeof event.kind !== "string") return;
       // Drop delayed `activity_logged` pushes arriving before a confirmed epoch or from a mismatched epoch.
       if (event.kind === "activity_logged") {
         if (lastTauriEpoch === null) return;
@@ -544,8 +560,7 @@ export function createTauriClient(): DaemonClient {
     listCausalChains: (query) => readHistory("list_causal_chains", { query }),
     stopCausalChain: (rootId) => readHistory("stop_causal_chain", { rootId }),
     stopAllCausalChains: (projectId) => readHistory("stop_all_causal_chains", { projectId }),
-    listActivityPage: (query) =>
-      readHistory("list_activity_page", { query: query as TauriArgs<"list_activity_page">["query"] }),
+    listActivityPage: (query) => readHistory("list_activity_page", { query }),
     listQuotaHistory: (query) => readHistory("list_quota_history", { query }),
     readProviderUsage: (query) => readHistory("read_provider_usage", { query }),
     readTurnTranscript: (query) => readHistory("read_turn_transcript", { query }),

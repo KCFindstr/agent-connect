@@ -14,7 +14,6 @@ export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-
  */
 import type {
   ActivityWireEntry,
-  ActivityWireKind,
   CoreRejection,
   HarnessKind,
   HarnessHealth,
@@ -103,7 +102,7 @@ export type WhiteboardSnapshot = Omit<WireWhiteboardSnapshot, "guildPosts" | "na
   nativeProjectionPosts: WhiteboardFeedPost[];
 };
 
-export type ActivityTimelineQuery = Omit<ActivityPageQuery, "kinds"> & { kinds?: ActivityWireKind[] };
+export type ActivityTimelineQuery = ActivityPageQuery;
 
 export interface ListActivityOptions {
   limit?: number;

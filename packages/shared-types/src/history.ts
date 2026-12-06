@@ -1,4 +1,4 @@
-import type { ActivityKind } from "./activity";
+import type { ActivityWireKind } from "./activity";
 import type { HarnessKind } from "./domain";
 import type { ChatWireEntry } from "./chat";
 import type { IsoTimestamp, ProjectId, RejectionCode, SeatId } from "./ids";
@@ -119,7 +119,7 @@ export interface ApprovalHistoryRow {
 export interface ActivityPageQuery extends PageRequest {
   projectId?: ProjectId;
   seatId?: SeatId;
-  kinds?: ActivityKind[];
+  kinds?: ActivityWireKind[];
   text?: string;
 }
 

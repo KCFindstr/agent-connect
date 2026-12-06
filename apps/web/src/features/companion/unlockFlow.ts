@@ -1,5 +1,5 @@
 /**
- * Companion unlock — server-authoritative only (P0-05, P1-01).
+ * Companion unlock: server-authoritative only (P0-05, P1-01).
  *
  * There is no browser-side passphrase verifier and no local passkey ceremony: a live Companion is
  * opened exclusively by
