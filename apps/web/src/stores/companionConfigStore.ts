@@ -5,7 +5,7 @@
  *   · `passwordConfigured` flips only after the daemon acknowledges `set_companion_passphrase`
  *     (Argon2id happens there); the plaintext never leaves the form that collected it.
  *   · Pairing challenges are issued and stored by the daemon (`create_pairing_challenge`); this
- *     store only displays the returned QR URL, code, and expiry — it never invents a challenge.
+ *     store only displays the returned QR URL, code, and expiry - it never invents a challenge.
  *   · Transports without daemon administration (`capabilities.companionAdmin === false`) cannot
  *     change either; the Demo Sandbox simulates both and is badged as such.
  * Non-secret display preferences (transport choice, public origin) persist locally.
@@ -144,7 +144,7 @@ useCompanionConfigStore.subscribe((state, previous) => {
     const { transportMode, allowedOrigin } = state.config;
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ transportMode, allowedOrigin }));
   } catch {
-    // Storage unavailable — the preference lasts for this session only.
+    // Storage unavailable - the preference lasts for this session only.
   }
 });
 

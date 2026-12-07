@@ -14,7 +14,8 @@
 //!   containment-verified workspace subresource via `DaemonHandle::read_workspace_file_bytes`.
 //! - Route C: `<origin>/_inline/<previewId>[?escapeToken=...]`
 //!   Reads a bounded in-memory inline HTML preview from `InlineHtmlPreviewStore` with the same
-//!   Escape bridge, scoped `<base href>`, and trusted/opt-in CSP headers.
+//!   Escape bridge, scoped `<base href>`, and trusted/opt-in CSP headers. Chat embeds can
+//!   request a height bridge and inherited typography with `heightToken` and CSS values.
 //!
 //! Security guarantees:
 //! 1. Only serves `GET` requests originating from the privileged `main` webview on a valid
@@ -339,7 +340,18 @@ pub(crate) enum ArtifactRoute {
         origin: String,
         preview_id: String,
         escape_token: Option<String>,
+        inline: Option<InlineHtmlFrameOptions>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlineHtmlFrameOptions {
+    height_token: String,
+    color: String,
+    font_family: String,
+    font_size: String,
+    font_weight: String,
+    line_height: String,
 }
 
 pub(crate) fn html_artifact_http_csp(allow_external: bool) -> &'static str {
@@ -469,7 +481,7 @@ fn encode_uri_segment(segment: &str) -> String {
     out
 }
 
-fn validate_escape_token(raw: &str) -> Option<String> {
+fn validate_frame_token(raw: &str) -> Option<String> {
     if !(8..=64).contains(&raw.len()) {
         return None;
     }
@@ -503,10 +515,52 @@ fn parse_escape_token_query(parsed: &tauri::Url) -> Option<Option<String>> {
     let mut escape_token = None;
     for (key, value) in parsed.query_pairs() {
         if key == "escapeToken" {
-            escape_token = Some(validate_escape_token(&value)?);
+            escape_token = Some(validate_frame_token(&value)?);
         }
     }
     Some(escape_token)
+}
+
+fn safe_css_value(raw: &str, max_len: usize, allowed: impl Fn(u8) -> bool) -> Option<String> {
+    (!raw.is_empty() && raw.len() <= max_len && raw.bytes().all(allowed)).then(|| raw.to_owned())
+}
+
+fn parse_inline_frame_query(parsed: &tauri::Url) -> Option<Option<InlineHtmlFrameOptions>> {
+    let mut height_token = None;
+    let mut color = None;
+    let mut font_family = None;
+    let mut font_size = None;
+    let mut font_weight = None;
+    let mut line_height = None;
+    let size_char = |b: u8| b.is_ascii_digit() || b".px".contains(&b);
+    let weight_char = |b: u8| b.is_ascii_digit() || b == b'.';
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "heightToken" => height_token = Some(validate_frame_token(&value)?),
+            "color" => {
+                color = safe_css_value(&value, 128, |b| {
+                    b.is_ascii_alphanumeric() || b" #.,%()+/-".contains(&b)
+                });
+            }
+            "fontFamily" => {
+                font_family = safe_css_value(&value, 256, |b| {
+                    b.is_ascii_alphanumeric() || b" ,\"'-".contains(&b)
+                });
+            }
+            "fontSize" => font_size = safe_css_value(&value, 24, size_char),
+            "fontWeight" => font_weight = safe_css_value(&value, 12, weight_char),
+            "lineHeight" => line_height = safe_css_value(&value, 24, size_char),
+            _ => {}
+        }
+    }
+    Some(height_token.map(|height_token| InlineHtmlFrameOptions {
+        height_token,
+        color: color.unwrap_or_else(|| "CanvasText".to_owned()),
+        font_family: font_family.unwrap_or_else(|| "system-ui".to_owned()),
+        font_size: font_size.unwrap_or_else(|| "13px".to_owned()),
+        font_weight: font_weight.unwrap_or_else(|| "400".to_owned()),
+        line_height: line_height.unwrap_or_else(|| "1.45".to_owned()),
+    }))
 }
 
 fn validate_workspace_rel_segment(decoded: &str) -> bool {
@@ -556,6 +610,7 @@ pub(crate) fn parse_protocol_uri(uri_str: &str) -> Option<ArtifactRoute> {
                 origin,
                 preview_id: right.to_owned(),
                 escape_token,
+                inline: parse_inline_frame_query(&parsed)?,
             });
         }
         if left == "_ws" {
@@ -613,6 +668,7 @@ pub(crate) fn parse_protocol_uri(uri_str: &str) -> Option<ArtifactRoute> {
                 origin,
                 preview_id,
                 escape_token,
+                inline: parse_inline_frame_query(&parsed)?,
             })
         }
         _ => {
@@ -752,11 +808,29 @@ fn build_head_injection(
     allow_external: bool,
     base_href: Option<&str>,
     escape_token: Option<&str>,
+    inline: Option<&InlineHtmlFrameOptions>,
 ) -> String {
     let meta_csp = html_artifact_meta_csp(allow_external);
     let mut injected = format!(
         r#"<meta http-equiv="Content-Security-Policy" content="{meta_csp}">"#
     );
+    if let Some(InlineHtmlFrameOptions {
+        height_token,
+        color,
+        font_family,
+        font_size,
+        font_weight,
+        line_height,
+    }) = inline
+    {
+        let reporter = include_str!("../../../web/src/features/shared/artifactHeightReporter.js");
+        injected.push_str(&format!(
+            "<style>:where(html,body){{margin:0;padding:0;height:auto;background:transparent;\
+             color:{color};font-family:{font_family};font-size:{font_size};font-weight:{font_weight};line-height:{line_height};-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}}\
+             :where(html){{overflow-y:auto;}}:where(body){{display:flow-root;}}:where(p){{margin:0;}}</style>\
+             <script data-height-token=\"{height_token}\">{reporter}</script>"
+        ));
+    }
     if let Some(href) = base_href {
         injected.push_str(&format!(r#"<base href="{href}">"#));
     }
@@ -773,9 +847,10 @@ pub(crate) fn prepare_html_artifact_document(
     allow_external: bool,
     base_href: Option<&str>,
     escape_token: Option<&str>,
+    inline: Option<&InlineHtmlFrameOptions>,
 ) -> String {
     let clean = raw_html.strip_prefix('\u{FEFF}').unwrap_or(raw_html);
-    let injected = build_head_injection(allow_external, base_href, escape_token);
+    let injected = build_head_injection(allow_external, base_href, escape_token, inline);
 
     let mut pos = skip_ws_and_comments(clean, 0);
     let mut after_doctype: Option<usize> = None;
@@ -942,6 +1017,7 @@ pub(crate) fn handle_request<R: Runtime>(
                 origin,
                 preview_id,
                 escape_token,
+                inline,
             } => {
                 handle_inline_preview(
                     &daemon,
@@ -949,6 +1025,7 @@ pub(crate) fn handle_request<R: Runtime>(
                     &origin,
                     &preview_id,
                     escape_token.as_deref(),
+                    inline.as_ref(),
                 )
                 .await
             }
@@ -1009,6 +1086,7 @@ async fn handle_whiteboard_artifact(
                             effective_allow_external,
                             base_href.as_deref(),
                             escape_token,
+                            None,
                         ),
                         effective_allow_external,
                     ),
@@ -1073,6 +1151,7 @@ async fn handle_inline_preview(
     origin: &str,
     preview_id: &str,
     escape_token: Option<&str>,
+    inline: Option<&InlineHtmlFrameOptions>,
 ) -> Response<Vec<u8>> {
     let Some(entry) = store.get_and_touch(preview_id) else {
         return plain_response(StatusCode::NOT_FOUND, "inline preview not found");
@@ -1098,6 +1177,7 @@ async fn handle_inline_preview(
         effective_allow_external,
         base_href.as_deref(),
         escape_token,
+        inline,
     );
     build_html_response(prepared, effective_allow_external)
 }
@@ -1221,6 +1301,7 @@ mod tests {
                 origin: "acr-artifact://localhost".to_owned(),
                 preview_id: "inl_abcdef123456".to_owned(),
                 escape_token: Some("tok_12345678".to_owned()),
+                inline: None,
             }
         );
 
@@ -1232,6 +1313,7 @@ mod tests {
                 origin: "http://acr-artifact.localhost".to_owned(),
                 preview_id: "inl_12345678".to_owned(),
                 escape_token: None,
+                inline: None,
             }
         );
 
@@ -1239,12 +1321,27 @@ mod tests {
             "acr-artifact://localhost/_inline/",
             "acr-artifact://localhost/_inline/a/b",
             "acr-artifact://localhost/_inline/..",
+            "acr-artifact://localhost/_inline/id?heightToken=%22bad_token",
         ] {
             assert!(
                 parse_protocol_uri(bad).is_none(),
                 "expected _inline rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn inline_route_injects_height_bridge_and_sanitizes_theme_after_csp() {
+        let uri = "http://acr-artifact.localhost/_inline%2Finl_12345678?heightToken=height_12345678&color=oklch%280.8+0.1+30%29&fontFamily=%3C%2Fstyle%3E&fontSize=14px&fontWeight=600&lineHeight=20px";
+        let Some(ArtifactRoute::InlinePreview { inline, .. }) = parse_protocol_uri(uri) else {
+            panic!("expected inline preview route");
+        };
+        let html = prepare_html_artifact_document("<p>Test</p>", false, None, None, inline.as_ref());
+        assert!(html.contains("\"><style>:where(html,body)"));
+        assert!(html.contains("color:oklch(0.8 0.1 30);font-family:system-ui;font-size:14px;font-weight:600;line-height:20px;"));
+        assert!(html.contains("<script data-height-token=\"height_12345678\">"));
+        assert!(html.contains("acr:artifact-height"));
+        assert_eq!(html.matches("</style>").count(), 1);
     }
 
     #[test]
@@ -1371,6 +1468,7 @@ mod tests {
             false,
             Some(&base_href),
             Some("tok_12345678"),
+            None,
         );
         assert!(prepared.starts_with("<!doctype html>"));
         let injected_pos = prepared
@@ -1385,7 +1483,7 @@ mod tests {
         // Leading HTML5 `--!>` comment close must not swallow `<head>` into a later script's `-->`.
         let bang_comment_html = r#"<!-- tricky --!><html><head><title>Hi</title></head><body><script>var s="-->";</script></body></html>"#;
         let prepared_bang =
-            prepare_html_artifact_document(bang_comment_html, false, Some(&base_href), None);
+            prepare_html_artifact_document(bang_comment_html, false, Some(&base_href), None, None);
         let head_end = prepared_bang.find("<head>").unwrap() + "<head>".len();
         let injected_meta = prepared_bang
             .find(r#"<meta http-equiv="Content-Security-Policy""#)
@@ -1397,7 +1495,7 @@ mod tests {
         // Fragment HTML without `<head>` also gets injected `<base>` before body content.
         let frag = r#"<base href="https://evil.example/"><p>Hi</p>"#;
         let prepared_frag =
-            prepare_html_artifact_document(frag, true, Some(&base_href), None);
+            prepare_html_artifact_document(frag, true, Some(&base_href), None, None);
         let frag_injected = prepared_frag
             .find(&format!(r#"<base href="{base_href}">"#))
             .unwrap();

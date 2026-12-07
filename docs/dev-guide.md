@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./dev-guide.zh-CN.md) | [Back to README](../README.md)
 
-This guide covers setting up a local development environment, repository layout, running and testing the Rust + Tauri + React workspace, building desktop bundles, the GitHub Actions release workflow, i18n rules, and security invariants for **Agent Connect: Re:Code**.
+This guide covers setting up a local development environment, repository layout, running and testing the Rust + Tauri + React workspace, building desktop bundles, the GitHub Actions release workflow, i18n rules, and security invariants for **Agent Connect! Re: Code**.
 
 See also: [Architecture & Driver Protocols](./architecture.md) | [Wire Contracts Reference](./contracts.md)
 

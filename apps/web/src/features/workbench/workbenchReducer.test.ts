@@ -7,6 +7,7 @@ import {
   closeTabsToRight,
   createInitialWorkbenchState,
   cycleActiveGroupTab,
+  duplicateTab,
   focusGroupByIndex,
   focusTab,
   moveTabToGroup,
@@ -58,6 +59,31 @@ export function runWorkbenchReducerTests(): { passed: number } {
 
     const s6 = openTab(s5, { id: "file:readme", kind: "file", title: "README.md", projectId: "p1", relPath: "README.md" }, { openBeside: true });
     assert(s6.groups.length === 2 && s6.activeGroupId === s6.groups[1]?.id, "openBeside creates a second group to the right");
+    passed += 1;
+  }
+
+  {
+    const input = { kind: "seat_chat" as const, title: "Ada", seatId: "a", childId: "helper", projectId: "p1" };
+    let state = openTab(createInitialWorkbenchState(), input, { preview: true });
+    const group = state.groups[0]!;
+    const source = group.tabs[0]!;
+    state = duplicateTab(state, group.id, source.id);
+    const copy = state.groups[0]!.tabs[1]!;
+    assert(copy.id !== source.id && copy.preview === false && state.groups[0]?.activeTabId === copy.id, "duplicate is inserted after the preview and pinned");
+    const target = resolveActiveConversationTarget(state);
+    assert(target?.kind === "seat" && target.seatId === "a" && target.childId === "helper", "duplicate retains the active conversation target");
+    assert(openTab(state, input).groups[0]?.activeTabId === source.id, "a normal open prefers the canonical tab in the same group");
+
+    state = splitTabRight(state, group.id, copy.id);
+    const right = state.groups[1]!;
+    state = duplicateTab(state, group.id, source.id);
+    const ids = state.groups.flatMap((g) => g.tabs.map((tab) => tab.id));
+    assert(ids.length === 3 && new Set(ids).size === 3, "duplicates use unique IDs across groups");
+    state = moveTabToGroup(state, right.id, copy.id, group.id);
+    assert(state.groups[0]?.tabs.length === 3, "moving a duplicate keeps each instance");
+    state = closeTab(state, group.id, source.id);
+    state = openTab(state, input);
+    assert(state.groups[0]?.tabs.length === 2 && state.groups[0]?.activeTabId === copy.id, "closing the original leaves the duplicates and a normal open reuses the active copy");
     passed += 1;
   }
 

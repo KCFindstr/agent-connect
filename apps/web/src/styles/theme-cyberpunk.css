@@ -1513,6 +1513,22 @@
   :root[data-guild-theme="cyberpunk"] .pcr-menu-check {
     color: var(--cy-cyan-hi);
   }
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item[aria-current="true"] > svg {
+    color: var(--cy-cyan-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger,
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:hover,
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:focus-visible {
+    color: var(--color-rose-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:hover,
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-item--danger:focus-visible {
+    background: linear-gradient(90deg, rgb(255 60 140 / 0.2), rgb(255 60 140 / 0.04));
+    box-shadow: inset 2px 0 0 var(--color-rose-hi);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-menu-separator {
+    background: linear-gradient(90deg, rgb(0 240 255 / 0.5), rgb(0 240 255 / 0.08));
+  }
 
   /* Toast: overflow-hidden host, so its border becomes padding (content position unchanged) */
   :root[data-guild-theme="cyberpunk"] .pcr-toast {

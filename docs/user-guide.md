@@ -1,8 +1,8 @@
-# Agent Connect: Re:Code User Guide
+# Agent Connect! Re: Code User Guide
 
 **English** | [简体中文](./user-guide.zh-CN.md) | [Back to README](../README.md)
 
-This guide covers every desktop workflow in **Agent Connect: Re:Code**, from first-run CLI setup and Git worktrees to approval modes, HTML artifact previews, Build Mode customization, window controls, auto-updates, Remote Companion, and troubleshooting.
+This guide covers every desktop workflow in **Agent Connect! Re: Code**, from first-run CLI setup and Git worktrees to approval modes, HTML artifact previews, Build Mode customization, window controls, auto-updates, Remote Companion, and troubleshooting.
 
 ---
 
@@ -25,7 +25,7 @@ This guide covers every desktop workflow in **Agent Connect: Re:Code**, from fir
 
 ## 1. Getting Started & Setup Wizard
 
-Agent Connect: Re:Code runs your local coding CLIs (**Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP**) inside a unified desktop Guildhouse. You only need one working CLI to begin.
+Agent Connect! Re: Code runs your local coding CLIs (**Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP**) inside a unified desktop Guildhouse. You only need one working CLI to begin.
 
 ### Step 1: Install and Sign In to Your CLIs
 
@@ -50,7 +50,7 @@ On first launch (or anytime from **Settings -> Harnesses & Trust -> Run setup**)
 
 ## 2. Navigating the Guildhouse
 
-![Agent Connect: Re:Code Guildhouse Overview](./images/en-guildhouse-overview.png)
+![Agent Connect! Re: Code Guildhouse Overview](./images/en-guildhouse-overview.png)
 
 ### HUD Layout
 
@@ -238,7 +238,7 @@ Open **Settings -> Appearance & Audio** (`Ctrl/Cmd+,`) to customize the desktop 
 
 ![Guildhouse Settings: About and Updates](./images/en-settings-about.png)
 
-- On desktop startup (controlled by **Check for updates on startup** in **Settings -> About**), Agent Connect: Re:Code checks the official **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** endpoint (`https://github.com/KCFindstr/agent-connect`) for a newer version.
+- On desktop startup (controlled by **Check for updates on startup** in **Settings -> About**), Agent Connect! Re: Code checks the official **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** endpoint (`https://github.com/KCFindstr/agent-connect`) for a newer version.
 - If you are offline, rate-limited, or no release is published yet, the check handles it gracefully without interrupting your work.
 - When an update is available, a clickable **`Update vX.Y.Z`** pill appears in the top-right HUD toolbar (alongside an indicator dot on Settings and About) and opens **Settings -> About** directly.
 - Inside **Settings -> About -> Updates**, you can inspect release notes, trigger a manual **Check for updates**, view in-place upgrade instructions (your local projects, chat history, and settings are preserved), copy build/commit info, or open the strictly validated GitHub Release download URL in your browser.
@@ -348,4 +348,8 @@ acr layout import guildhouse-layout.json
 - **"The `acr` program is missing next to the app":** Reinstall the desktop bundle (or run `pnpm build:sidecar` when running from source). Without `acr`, agents can still code, but room actions (`world_*`) and Guild Whiteboard MCP tools (`board_*`) are unavailable.
 - **Companion says "previous process may still be running" (`OWN_WRITER_LEASE_HELD`):** Stop the seat or restart the desktop app so the daemon can confirm the previous process tree exited and release the workspace writer lease.
 - **3D campus fails to render ("WebGL is unavailable"):** Update GPU drivers or enable hardware acceleration; on laptops with dual GPUs, switching **Graphics & GPU budget** to **Balanced** or **GPU Saver** reduces load.
-- **Window hides instead of quitting:** Closing the main window minimizes Agent Connect: Re:Code to the system tray so running turns can finish. Use the **system tray -> Quit** menu to trigger a clean graceful shutdown.
+- **Window hides instead of quitting:** Closing the main window minimizes Agent Connect! Re: Code to the system tray so running turns can finish. Use the **system tray -> Quit** menu to trigger a clean graceful shutdown.
+
+## Future Enhancements
+
+The Changes panel is planned to gain a **Branch vs Base** scope for comparing a branch with its base and a side-by-side diff toggle.

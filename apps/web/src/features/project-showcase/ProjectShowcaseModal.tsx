@@ -24,6 +24,14 @@ import { ProjectGitSection } from "./ProjectGitSection";
 import { identityDraftKey } from "./projectDrafts";
 import { ProjectIdentityEditorProvider, ProjectIdentityFields, ProjectRepositoryFields } from "./ProjectIdentityEditor";
 import { ProjectModelsSection } from "./ProjectModelsSection";
+import {
+  ProjectAutomationSettingsSection,
+  ProjectCustomInstructionsSection,
+  ProjectWorktreePolicySection,
+  automationKey,
+  customInstructionsKey,
+  worktreePolicyKey,
+} from "./ProjectPolicySections";
 import { useProjectMetrics } from "./projectMetrics";
 import { ProjectRosterSection } from "./ProjectRosterSection";
 import { ProjectSelectorStrip } from "./ProjectSelectorStrip";
@@ -117,6 +125,7 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
               <ProjectIdentityFields />
               <ProjectUsageSection metrics={metrics} />
             </div>
+            <ProjectCustomInstructionsSection key={customInstructionsKey(pod)} pod={pod} />
           </>
         ) : null}
         {tab === "workspaceGit" ? (
@@ -125,7 +134,10 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
               <ProjectRepositoryFields />
               <ProjectGitSection pod={pod} metrics={metrics} />
             </div>
-            <ProjectWorktreesSection pod={pod} />
+            <div className="flex min-w-0 flex-col gap-4">
+              <ProjectWorktreePolicySection key={worktreePolicyKey(pod)} pod={pod} />
+              <ProjectWorktreesSection pod={pod} />
+            </div>
           </div>
         ) : null}
       </ProjectIdentityEditorProvider>
@@ -143,6 +155,7 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
           </div>
           <div className="flex min-w-0 flex-col gap-4">
             <ProjectAgentTurnsSection pod={pod} />
+            <ProjectAutomationSettingsSection key={automationKey(pod)} pod={pod} />
             <ProjectAutomationBar
               pod={pod}
               metrics={metrics}

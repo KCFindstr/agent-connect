@@ -26,6 +26,7 @@ import {
   canOpenArtifactFullscreen,
   classifyArtifact,
   isArtifactEscapeMessage,
+  isArtifactHeightMessage,
 } from "./artifactPreview";
 
 function assert(condition: boolean, message: string): asserts condition {
@@ -83,6 +84,28 @@ function makeSeat(overrides: Partial<SeatInstance> = {}): SeatInstance {
 
 export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
   let passed = 0;
+
+  {
+    const heightToken = "height_12345678";
+    const message = { type: "acr:artifact-height", token: heightToken, height: 24 };
+    assert(isArtifactHeightMessage(message, heightToken), "accepts a matching height report");
+    assert(!isArtifactHeightMessage({ ...message }, "other_12345678"), "rejects a report for another frame");
+    for (const height of [-1, Infinity, NaN, "24"]) {
+      assert(!isArtifactHeightMessage({ ...message, height }, heightToken), "rejects malformed heights");
+    }
+    const html = buildSandboxedHtmlSrcDoc("<p>Test</p>", undefined, {
+      heightToken,
+      theme: { color: "oklch(0.8 0.1 30)", fontFamily: '"Nunito", system-ui', fontSize: "14px", fontWeight: "600", lineHeight: "20px" },
+    });
+    assert(html.includes('"><style>:where(html,body)') && html.includes('color:oklch(0.8 0.1 30);font-family:"Nunito", system-ui;font-size:14px;font-weight:600;line-height:20px;'), "validated theme follows the CSP");
+    assert(html.includes(`<script data-height-token="${heightToken}">`), "inline preview gets the height reporter");
+    const unsafe = buildSandboxedHtmlSrcDoc("<p>Test</p>", undefined, {
+      heightToken,
+      theme: { color: "red;}body{color:red", fontFamily: "</style><script>alert(1)</script>", fontSize: "12px;", fontWeight: "600;color:red", lineHeight: "1.5\\" },
+    });
+    assert(unsafe.includes("color:CanvasText;font-family:system-ui;font-size:13px;font-weight:400;line-height:1.45;") && !unsafe.includes("alert(1)"), "rejects CSS and HTML delimiters");
+    passed += 1;
+  }
 
   // 1. HTML, Markdown, code, media, and unavailable classification.
   {

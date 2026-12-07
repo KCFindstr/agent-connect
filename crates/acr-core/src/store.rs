@@ -82,6 +82,12 @@ pub struct CompanionProjectSummary {
     pub agent_turns_per_minute: Option<u32>,
     #[serde(default)]
     pub no_worktrees: bool,
+    #[serde(default)]
+    pub default_autonomy_mode: Option<crate::domain::AutonomyMode>,
+    #[serde(default)]
+    pub wake_debounce_seconds: Option<u32>,
+    #[serde(default)]
+    pub max_concurrent_turns: Option<u32>,
     pub coordinator_seat_id: Option<SeatId>,
     pub policy_revision: PolicyRevision,
     #[serde(default)]
@@ -106,6 +112,9 @@ impl CompanionProjectSummary {
             agent_wakes: project.agent_wakes,
             agent_turns_per_minute: project.agent_turns_per_minute,
             no_worktrees: project.no_worktrees,
+            default_autonomy_mode: project.default_autonomy_mode,
+            wake_debounce_seconds: project.wake_debounce_seconds,
+            max_concurrent_turns: project.max_concurrent_turns,
             coordinator_seat_id: project.coordinator_seat_id,
             policy_revision: project.policy_revision,
             rug_bounds,
@@ -121,6 +130,8 @@ pub struct CompanionSeatSummary {
     pub seat: SeatInstance,
     #[serde(default)]
     pub active_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task_list: Option<crate::runtime::LiveTaskList>,
     #[serde(default)]
     pub prompt_options: Option<crate::runtime::PromptOptions>,
     #[serde(default)]

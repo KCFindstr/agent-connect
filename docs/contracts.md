@@ -1,6 +1,6 @@
 # Wire Contracts & Native Policy Reference
 
-This document defines the canonical module boundaries, Rust-to-TypeScript serialization conventions, Tauri desktop IPC surface, local IPC and Remote Companion HTTP/WebSocket contracts, SQLite schema summary, and native CLI approval-mode bindings for **Agent Connect: Re:Code**.
+This document defines the canonical module boundaries, Rust-to-TypeScript serialization conventions, Tauri desktop IPC surface, local IPC and Remote Companion HTTP/WebSocket contracts, SQLite schema summary, and native CLI approval-mode bindings for **Agent Connect! Re: Code**.
 
 See also: [Architecture & Driver Protocols](./architecture.md) | [Developer Guide](./dev-guide.md)
 

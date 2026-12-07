@@ -87,6 +87,7 @@ function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab 
   const id = input.id && input.id.length > 0 ? input.id : defaultWorkbenchTabId(input);
   return {
     id,
+    ...(input.duplicateOf !== undefined ? { duplicateOf: input.duplicateOf } : {}),
     kind: input.kind,
     title: input.title,
     ...(input.seatId !== undefined ? { seatId: input.seatId } : {}),
@@ -218,19 +219,21 @@ export function openTab(
   const targetGroup = explicitGroup ?? state.groups[activeGroupIndex] ?? state.groups[0];
   if (!targetGroup) return state;
 
-  // Look for an existing matching tab: target group first, then any other group unless groupId was explicit.
-  let matchedGroup: WorkbenchGroup | undefined = targetGroup.tabs.some((t) => t.id === tabId) ? targetGroup : undefined;
-  if (!matchedGroup && !explicitGroup) {
-    matchedGroup = state.groups.find((g) => g.tabs.some((t) => t.id === tabId));
-  }
+  // Use the canonical tab or a duplicate in the target group before looking elsewhere.
+  const matches = (tab: WorkbenchTab): boolean => tab.id === tabId || tab.duplicateOf === tabId;
+  const matchedGroup = targetGroup.tabs.some(matches) ? targetGroup : explicitGroup ? undefined
+    : state.groups.find((g) => g.tabs.some((t) => t.id === tabId)) ?? state.groups.find((g) => g.tabs.some(matches));
+  const matchedTab = matchedGroup?.tabs.find((t) => t.id === tabId)
+    ?? matchedGroup?.tabs.find((t) => t.id === matchedGroup.activeTabId && t.duplicateOf === tabId)
+    ?? matchedGroup?.tabs.find((t) => t.duplicateOf === tabId);
 
-  if (matchedGroup) {
+  if (matchedGroup && matchedTab) {
     const groups = state.groups.map((group) => {
       if (group.id !== matchedGroup.id) return group;
       return {
         ...group,
-        tabs: group.tabs.map((tab) => (tab.id === tabId ? mergeUpdatedTab(tab, tabInput, preview) : tab)),
-        activeTabId: tabId,
+        tabs: group.tabs.map((tab) => (tab.id === matchedTab.id ? mergeUpdatedTab(tab, tabInput, preview) : tab)),
+        activeTabId: matchedTab.id,
       };
     });
     return {
@@ -271,6 +274,34 @@ export function openTab(
     groups,
     activeGroupId: targetGroup.id,
     soloGroupId: state.soloGroupId !== null && state.soloGroupId !== targetGroup.id ? null : state.soloGroupId,
+  };
+}
+
+function cloneTab(state: WorkbenchState, tab: WorkbenchTab): WorkbenchTab {
+  const duplicateOf = tab.duplicateOf ?? tab.id;
+  const ids = new Set(state.groups.flatMap((group) => group.tabs.map((entry) => entry.id)));
+  let suffix = 1;
+  while (ids.has(`${duplicateOf}#dup-${suffix}`)) suffix += 1;
+  return { ...tab, id: `${duplicateOf}#dup-${suffix}`, duplicateOf, preview: false };
+}
+
+/** Insert a pinned copy after the source and focus it. */
+export function duplicateTab(state: WorkbenchState, groupId: string, tabId: string): WorkbenchState {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group) return state;
+  const index = group.tabs.findIndex((tab) => tab.id === tabId);
+  const source = group.tabs[index];
+  if (!source) return state;
+
+  const duplicate = cloneTab(state, source);
+  const tabs = group.tabs.slice();
+  tabs.splice(index + 1, 0, duplicate);
+  return {
+    ...state,
+    mode: state.mode === "closed" ? "docked" : state.mode,
+    activeGroupId: groupId,
+    soloGroupId: state.soloGroupId === groupId ? groupId : null,
+    groups: state.groups.map((g) => (g === group ? { ...g, tabs, activeTabId: duplicate.id } : g)),
   };
 }
 
@@ -347,7 +378,9 @@ export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: s
   if (!sourceTab) return state;
 
   const splitWeight = sourceGroup.weight / 2;
-  const pinnedSplitTab: WorkbenchTab = { ...sourceTab, preview: false };
+  const pinnedSplitTab: WorkbenchTab = sourceGroup.tabs.length === 1 && sourceTab.duplicateOf !== undefined
+    ? cloneTab(state, sourceTab)
+    : { ...sourceTab, preview: false };
   const newGroup: WorkbenchGroup = {
     id: nextGroupId(state.groups),
     tabs: [pinnedSplitTab],

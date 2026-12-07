@@ -75,8 +75,8 @@ export class DaemonClientError extends Error implements CoreRejection {
 
 export function isCoreRejection(value: unknown): value is CoreRejection {
   if (typeof value !== "object" || value === null) return false;
-  const record = value as Record<string, unknown>;
-  return isRejectionCode(record.code) && typeof record.message === "string";
+  return "code" in value && "message" in value &&
+    isRejectionCode(value.code) && typeof value.message === "string";
 }
 
 /** Normalize Tauri rejections, HTTP bodies, and thrown errors into a `DaemonClientError`. */

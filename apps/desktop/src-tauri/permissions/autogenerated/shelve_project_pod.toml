@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-shelve-project-pod"
+description = "Enables the shelve_project_pod command without any pre-configured scope."
+commands.allow = ["shelve_project_pod"]
+
+[[permission]]
+identifier = "deny-shelve-project-pod"
+description = "Denies the shelve_project_pod command without any pre-configured scope."
+commands.deny = ["shelve_project_pod"]

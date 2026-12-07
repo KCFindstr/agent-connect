@@ -2,7 +2,7 @@
 
 [English](./dev-guide.md) | **简体中文** | [返回 README](../README_zh.md)
 
-本指南面向希望参与 **Agent Connect: Re:Code** 开发、测试、打包或贡献代码的开发者，涵盖本地环境搭建、仓库目录结构、开发与测试命令、桌面安装包构建、GitHub Actions 发布流水线、国际化规范及核心安全红线。
+本指南面向希望参与 **Agent Connect! Re: Code** 开发、测试、打包或贡献代码的开发者，涵盖本地环境搭建、仓库目录结构、开发与测试命令、桌面安装包构建、GitHub Actions 发布流水线、国际化规范及核心安全红线。
 
 另请参阅：[系统架构与驱动协议](./architecture.zh-CN.md) | [接口契约与原生策略参考](./contracts.md)
 

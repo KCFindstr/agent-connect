@@ -1,6 +1,5 @@
 /**
- * Persistent 1-row Inspector chrome rendered in the drawer header: name, concise model / role chip,
- * live state dot, and quick Back-to-Lead / Stop actions. The seat controls honour
+ * Inspector header with seat identity, section shortcuts, and Back-to-Lead / Stop actions. The seat controls honour
  * `capabilities` exactly like the Profile tab (`useSeatControls`).
  */
 import type { SeatInstance, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
@@ -9,9 +8,12 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
-import { GuildBadge, GuildButton, cx } from "../../ui";
+import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
 import { useSeatModelLabel } from "../agents";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
+import type { WorkbenchTabKind } from "../workbench/workbenchTypes";
+import { INSPECTOR_NAVIGATION } from "./inspectorNavigation";
 import { useSeatControls } from "./useSeatControls";
 
 export interface InspectorChromeProps {
@@ -22,15 +24,31 @@ export interface InspectorChromeProps {
 
 export function InspectorChromeTitle({ seat, runtime, child }: InspectorChromeProps): ReactElement {
   const { t } = useI18n();
+  const openInspector = useUiStore((state) => state.openInspector);
   const fullDetail = useGuildStore((state) => state.capabilities.runtimeDetail === "full");
   const state = seatLiveState(seat, runtime, child, fullDetail);
   const stateLabel = t(SEAT_LIVE_STATE_LABEL[state]);
   const modelLabel = useSeatModelLabel(seat);
   const chipTitle = child ? t("inspector.childOf", { name: seat.displayName }) : `${t(`seat.role.${seat.seatRole}`)} · ${t(`harness.${seat.harness}`)}`;
 
+  const name = child?.nickname ?? seat.displayName;
+  const profileLabel = t("inspector.openProfile", { name: seat.displayName });
+
   return (
     <span className="flex min-w-0 items-center gap-1.5">
-      <span className="min-w-0 truncate leading-tight">{child ? child.nickname : seat.displayName}</span>
+      <button
+        type="button"
+        className={cx(
+          "group flex min-w-0 items-center gap-1.5 rounded-lg py-0.5 pe-1 text-start outline-none transition-colors",
+          "hover:bg-vellum/70 focus-visible:ring-[3px] focus-visible:ring-sky/40",
+        )}
+        aria-label={profileLabel}
+        title={profileLabel}
+        onClick={() => openInspector(seat.seatId, { childId: null, tab: "profile" })}
+      >
+        <CharacterPortraitFrame as="span" family={seat.canonicalModelFamily} name={name} seatRole={child ? "worker" : seat.seatRole} size={26} showCrown={false} framed={false} className="flex-none" />
+        <span className="min-w-0 truncate leading-tight decoration-gold-deep/60 underline-offset-2 group-hover:underline">{name}</span>
+      </button>
       <span
         role="img"
         aria-label={stateLabel}
@@ -41,11 +59,64 @@ export function InspectorChromeTitle({ seat, runtime, child }: InspectorChromePr
         size="sm"
         tone={child ? "lavender" : seat.seatRole === "lead" ? "gold" : "sky"}
         title={chipTitle}
-        className="min-w-0 max-w-[10rem] shrink"
+        className="min-w-0 max-w-[10rem] shrink @max-md:hidden"
       >
         <span className="min-w-0 truncate">{child ? child.roleLabel : modelLabel}</span>
       </GuildBadge>
     </span>
+  );
+}
+
+const QUICK_JUMP_TABS = ["chat", "profile", "subagents", "artifacts", "reward"] as const;
+
+/** Icon-only section shortcuts (segmented) so the seat header always fits on one row. */
+export function InspectorQuickJumps({ seat, runtime, paneKind }: Pick<InspectorChromeProps, "seat" | "runtime"> & { paneKind?: WorkbenchTabKind }): ReactElement {
+  const { t } = useI18n();
+  const openInspector = useUiStore((state) => state.openInspector);
+  const inspectorTab = useUiStore((state) => state.inspectorTab);
+  const activeKind = paneKind ?? INSPECTOR_TAB_KIND[inspectorTab];
+  const subagentCount = runtime?.subagents.length ?? 0;
+
+  return (
+    <div role="group" aria-label={t("inspector.tabs")} className="flex flex-none items-center gap-px rounded-lg border border-gold/45 bg-vellum/50 p-0.5">
+      {QUICK_JUMP_TABS.map((tab) => {
+        const { label, icon: Icon } = INSPECTOR_NAVIGATION[tab];
+        const active = activeKind === INSPECTOR_TAB_KIND[tab];
+        const name =
+          tab === "subagents"
+            ? subagentCount > 0
+              ? t("inspector.subagentsActive", { count: subagentCount })
+              : t(label)
+            : t(label);
+        return (
+          <button
+            key={tab}
+            type="button"
+            aria-label={name}
+            title={name}
+            aria-current={active ? "page" : undefined}
+            onClick={() => openInspector(seat.seatId, { childId: null, tab })}
+            className={cx(
+              "relative inline-flex size-6.5 flex-none items-center justify-center rounded-md outline-none transition-colors",
+              "focus-visible:ring-2 focus-visible:ring-sky/50",
+              active
+                ? "bg-parchment-elevated text-gold-deep shadow-xs ring-1 ring-gold/70"
+                : "text-ink-muted hover:bg-parchment-elevated/70 hover:text-ink",
+            )}
+          >
+            <Icon size={14} aria-hidden="true" strokeWidth={active ? 2.4 : 2} />
+            {tab === "subagents" && subagentCount > 0 ? (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute -end-1 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-sky px-[3px] text-[9px] leading-none font-extrabold text-parchment-elevated ring-1 ring-parchment-elevated"
+              >
+                {subagentCount > 9 ? "9+" : subagentCount}
+              </span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -57,10 +128,10 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
   const backLabel = t("inspector.backToLead", { name: seat.displayName });
 
   return (
-    <div role="group" aria-label={t("inspector.controls")} className="flex items-center gap-1">
+    <div role="group" aria-label={t("inspector.controls")} className="flex flex-none items-center gap-1">
       {child ? (
-        <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} aria-label={backLabel} title={backLabel} onClick={() => selectChild(null, seat.seatId)} className="max-w-[7.5rem]">
-          <span className="min-w-0 truncate">{seat.displayName}</span>
+        <GuildButton size="xs" variant="ghost" iconOnly aria-label={backLabel} title={backLabel} onClick={() => selectChild(null, seat.seatId)}>
+          <ArrowLeft />
         </GuildButton>
       ) : null}
       <GuildButton

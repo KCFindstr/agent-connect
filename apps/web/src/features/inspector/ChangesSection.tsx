@@ -3,7 +3,7 @@
  * changes now (git). Each file opens its diff on demand.
  */
 import type { FileDiff, ProjectId, SeatId, SeatInstance, TurnChangeSet, WorkingTreeChanges, WorkingTreeFile } from "@acr/shared-types";
-import { ChevronDown, RefreshCw, Undo2 } from "lucide-react";
+import { ChevronDown, RefreshCw, Undo2, UserRoundSearch } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
@@ -13,6 +13,8 @@ import { useChatThread, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx } from "../../ui";
+import { buildPeerReviewRecipients } from "../review/peerDiffReview";
+import { PeerReviewPickerModal } from "../review/PeerReviewPickerModal";
 import { diffReviewKey } from "../review/reviewDraftStore";
 import type { DiffReviewTarget } from "../shared/DiffBlock";
 import { DiffBlock } from "../shared/DiffBlock";
@@ -139,6 +141,7 @@ function FileRow({
   load,
   reviewKey,
   projectId,
+  author,
 }: {
   path: string;
   oldPath: string | null;
@@ -150,10 +153,14 @@ function FileRow({
   load: () => Promise<FileDiff>;
   reviewKey: string;
   projectId: ProjectId;
+  /** The seat whose change this is, so a peer can be asked to review it. */
+  author: SeatInstance;
 }): ReactElement {
   const { t } = useI18n();
   const bodyId = useId();
   const [open, setOpen] = useState(false);
+  const [askingPeer, setAskingPeer] = useState(false);
+  const hasPeers = useGuildStore((state) => open && buildPeerReviewRecipients(state.snapshot, author.seatId, projectId).length > 0);
   const [diff, setDiff] = useState<FileDiff | null>(null);
   const [error, setError] = useState<string | null>(null);
   const toggle = (): void => {
@@ -190,8 +197,24 @@ function FileRow({
       </button>
       {open ? (
         <div id={bodyId} className="pb-1.5 ps-1.5">
+          {diff && !diff.pruned && !binary && hasPeers ? (
+            <div className="flex justify-end pb-1">
+              <GuildButton size="xs" variant="ghost" leadingIcon={<UserRoundSearch />} onClick={() => setAskingPeer(true)}>
+                {t("changes.askPeerReview")}
+              </GuildButton>
+            </div>
+          ) : null}
           <FileDiffBody binary={binary} pruned={pruned} error={error} diff={diff} reviewTarget={{ reviewKey, title: pathBasename(path), relPath: path, projectId }} />
         </div>
+      ) : null}
+      {diff ? (
+        <PeerReviewPickerModal
+          open={askingPeer}
+          onClose={() => setAskingPeer(false)}
+          authorSeatId={author.seatId}
+          projectId={projectId}
+          review={{ authorName: author.displayName, relPath: path, unifiedDiff: diff.diff }}
+        />
       ) : null}
     </li>
   );
@@ -201,7 +224,8 @@ function turnTotals(turn: TurnChangeSet): { additions: number; deletions: number
   return turn.files.reduce((sum, file) => ({ additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions }), { additions: 0, deletions: 0 });
 }
 
-function TurnGroup({ seatId, projectId, turn, prompt, defaultOpen }: { seatId: SeatId; projectId: ProjectId; turn: TurnChangeSet; prompt: string | null; defaultOpen: boolean }): ReactElement {
+function TurnGroup({ seat, turn, prompt, defaultOpen }: { seat: SeatInstance; turn: TurnChangeSet; prompt: string | null; defaultOpen: boolean }): ReactElement {
+  const { seatId, projectId } = seat;
   const { t } = useI18n();
   const { relative } = useFormatters();
   const bodyId = useId();
@@ -244,6 +268,7 @@ function TurnGroup({ seatId, projectId, turn, prompt, defaultOpen }: { seatId: S
               load={() => calls.getTurnFileDiff({ seatId, turnId: turn.turnId, path: file.path })}
               reviewKey={diffReviewKey(seatId, turn.turnId, file.path)}
               projectId={projectId}
+              author={seat}
             />
           ))}
         </ul>
@@ -274,8 +299,7 @@ function ByTurn({ seat }: { seat: SeatInstance }): ReactElement {
       {withFiles.map((turn, index) => (
         <TurnGroup
           key={`${turn.turnId}:${focusedTurnId === turn.turnId ? "f" : ""}`}
-          seatId={seat.seatId}
-          projectId={seat.projectId}
+          seat={seat}
           turn={turn}
           prompt={prompts.get(turn.turnId) ?? null}
           defaultOpen={focusedTurnId ? focusedTurnId === turn.turnId : index === 0}
@@ -318,6 +342,7 @@ function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }):
               load={() => calls.getWorkingTreeFileDiff({ projectId: seat.projectId, seatId: seat.seatId, path: file.path })}
               reviewKey={diffReviewKey(seat.seatId, "uncommitted", file.path)}
               projectId={seat.projectId}
+              author={seat}
             />
           ))}
         </ul>

@@ -53,7 +53,7 @@ import { demoChatHistoryAround, searchDemoHistory } from "./demo/search";
 import { createDemoAttachments, demoAttachmentSupport } from "./demo/attachments";
 import { createDemoHistory } from "./demo/history";
 import { createDemoSeatManagement, requireManagedDemoSeat } from "./demo/management";
-import { acceptDemoProjectSettingsChange, createDemoPod, inspectDemoProjectTrust, relocateDemoSeat, retireDemoSeat, setDemoProjectTrust, updateDemoProject } from "./demo/podEdits";
+import { acceptDemoProjectSettingsChange, createDemoPod, inspectDemoProjectTrust, relocateDemoSeat, retireDemoSeat, setDemoProjectTrust, updateDemoProject, shelveDemoProject } from "./demo/podEdits";
 import { startDemoOperation, completeDemoCommand, decideDemoApproval, invokeDemoCommand } from "./demo/operations";
 import { createDemoActions } from "./demo/actions";
 import { DemoScheduler } from "./demo/scheduler";
@@ -61,6 +61,7 @@ import { toFullPayloadView } from "./demo/seedApprovals";
 import { cloneOut, createDemoWorld, relocalizeDemoWorld, syncProjectWorkspaces, type DemoWorld } from "./demo/world";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
+import { hasDesktopProjectChanges } from "./projectPatch";
 import { randomId } from "./requestId";
 import { findApproval, patchPod, patchRuntime, patchSeat } from "./snapshotPatch";
 import { podThreadKey, seatThreadKey, threadKeyForTarget } from "./threadKeys";
@@ -111,6 +112,7 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   folderPicker: false,
   artifactPreview: true,
   workspaceFileRead: true,
+  workspacePathActions: false,
   inlineHtmlProtocol: false,
   usageQuery: true,
   turnHistory: true,
@@ -230,7 +232,7 @@ const DEMO_WORKSPACE_FILES: ReadonlyMap<string, DemoWorkspaceEntry> = new Map([
     {
       mimeType: "text/markdown",
       binary: false,
-      text: "# Agent Connect: Re:Code\n\nGuildhouse sandbox repository.\n\nSee `docs/architecture.md` and `src/main.ts:1` for entrypoints.\n",
+      text: "# Agent Connect! Re: Code\n\nGuildhouse sandbox repository.\n\nSee `docs/architecture.md` and `src/main.ts:1` for entrypoints.\n",
     },
   ],
   [
@@ -758,6 +760,9 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
 
   /** Every pod edit (identity, caps, collaboration, multi-seat) funnels through one validated patch. */
   const applyProjectUpdate = (request: UpdateProjectRequest): ProjectPod => {
+    if (preview !== undefined && hasDesktopProjectChanges(request)) {
+      throw new DaemonClientError("UNAVAILABLE_ON_REMOTE", "These project settings require the desktop app");
+    }
     const previousMode = world.snapshot.projects.find((pod) => pod.id === request.projectId)?.collaborationMode;
     const pod = updateDemoProject(world, request);
     scheduler.emitSnapshot();
@@ -851,6 +856,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     scheduler.setHint(seatId, null);
     world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({
       ...runtime,
+      activeTaskList: null,
       activeOperation: null,
       pendingApprovals: [],
       promptOptions: null,
@@ -1186,6 +1192,27 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         createdAt: runtime.updatedAt,
       }];
     })),
+    pruneProjectWorktrees: (projectId) => respond(() => {
+      checkQuestWrite(true);
+      if (!world.snapshot.projects.some((pod) => pod.id === projectId)) {
+        throw new DaemonClientError("NOT_FOUND", "Project does not exist");
+      }
+      const seats = new Set(world.snapshot.seats.filter((seat) => seat.projectId === projectId).map((seat) => seat.seatId));
+      const skippedDirtyCount = world.snapshot.runtimes.filter((runtime) =>
+        seats.has(runtime.seatId) && runtime.workspace?.kind === "worktree" && !runtime.activeOperation).length;
+      return { removedCount: 0, skippedDirtyCount, errors: [] };
+    }),
+    shelveProjectPod: (projectId, expectedEpoch) => respond(() => {
+      checkQuestWrite(true);
+      if (expectedEpoch !== undefined && expectedEpoch !== world.snapshot.daemonEpoch) {
+        throw new DaemonClientError("CONFLICT", "Stale daemon epoch");
+      }
+      const pod = shelveDemoProject(world, projectId);
+      scheduler.emitSnapshot();
+      return pod;
+    }),
+    resolveWorkspaceFullPath: () => unsupported("Demo Sandbox", "Workspace path actions"),
+    openWorkspacePath: () => unsupported("Demo Sandbox", "Workspace path actions"),
     removeWorktree: (request) => respond(() => {
       const runtime = world.snapshot.runtimes.find((item) => `wt-${item.seatId}` === request.worktreeId);
       const workspace = runtime?.workspace;
@@ -1596,7 +1623,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
             status: "update_available",
             currentVersion: APP_INFO.version,
             latestVersion: "0.2.0",
-            releaseName: "Agent Connect: Re:Code v0.2.0",
+            releaseName: "Agent Connect! Re: Code v0.2.0",
             releaseUrl: `${APP_INFO.repoUrl}/releases/tag/v0.2.0`,
             downloadUrl: `${APP_INFO.repoUrl}/releases/download/v0.2.0/Agent-Connect-ReCode_0.2.0_x64-setup.exe`,
             downloadAssetName: "Agent-Connect-ReCode_0.2.0_x64-setup.exe",

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "acr",
     version,
-    about = "Agent Connect: Re:Code - Stdio MCP Shim & Guild CLI"
+    about = "Agent Connect! Re: Code - Stdio MCP Shim & Guild CLI"
 )]
 struct Cli {
     #[command(subcommand)]

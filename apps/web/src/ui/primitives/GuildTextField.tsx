@@ -11,7 +11,7 @@ export interface GuildTextFieldProps extends Omit<ComponentPropsWithRef<"input">
   description?: ReactNode;
   /** Inline validation message (sets `aria-invalid`). */
   error?: ReactNode;
-  /** Fires on Enter — never while an IME composition is in flight. */
+  /** Fires on Enter, never while an IME composition is in flight. */
   onEnter?: () => void;
   leadingIcon?: ReactNode;
   /** Slot inside the right edge (e.g. a reveal toggle). */

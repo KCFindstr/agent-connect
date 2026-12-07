@@ -13,8 +13,10 @@ import { LOCALE_REGISTRY, useI18n } from "../../i18n";
 import { configureChimes, getChimeConfig, playChime } from "../../services";
 import { configureAmbient, getAmbientConfig, syncAmbientScene } from "../../services/ambientAudio";
 import { INTERFACE_SCALES, selectLocale, useGuildStore, useUiStore } from "../../stores";
+import { INSPECTOR_TABS } from "../../stores/uiStore";
 import type { GraphicsQuality } from "../../ui";
 import { GRAPHICS_QUALITIES, GuildButton, GuildSelect, GuildSlider, GuildToggle, cx } from "../../ui";
+import { INSPECTOR_NAVIGATION } from "../inspector/inspectorNavigation";
 import { LightingChoices, ThemeChoices } from "./AppearanceChoices";
 import { NotificationsSection } from "./NotificationsSection";
 import { SettingsSection } from "./SettingsSection";
@@ -39,6 +41,8 @@ export function AppearanceAudioTab(): ReactElement {
   const idleWanderingEnabled = useUiStore((state) => state.idleWanderingEnabled);
   const showSpeechBubbles = useUiStore((state) => state.showSpeechBubbles);
   const showNameplates = useUiStore((state) => state.showNameplates);
+  const defaultCharacterClickTab = useUiStore((state) => state.defaultCharacterClickTab);
+  const setDefaultCharacterClickTab = useUiStore((state) => state.setDefaultCharacterClickTab);
   const hoverTipDelayMs = useUiStore((state) => state.hoverTipDelayMs);
   const setReduceMotionOverride = useUiStore((state) => state.setReduceMotionOverride);
   const setGraphicsQuality = useUiStore((state) => state.setGraphicsQuality);
@@ -147,16 +151,25 @@ export function AppearanceAudioTab(): ReactElement {
       <SettingsSection title={t("settings.section.campusHud")} icon={<Map size={16} />}>
         <GuildToggle tone="sky" checked={idleWanderingEnabled} onChange={setIdleWanderingEnabled} label={t("settings.idleWandering")} />
         <GuildToggle tone="sky" checked={showSpeechBubbles} onChange={setShowSpeechBubbles} label={t("settings.speechBubbles")} />
-        <GuildSelect
-          label={t("settings.nameplates")}
-          value={showNameplates}
-          options={[
-            { value: "always", label: t("settings.nameplates.always") },
-            { value: "hover", label: t("settings.nameplates.hover") },
-          ]}
-          onChange={setShowNameplates}
-          className="max-w-xs"
-        />
+        <div className="grid max-w-xl grid-cols-1 gap-x-4 gap-y-3 sm:grid-cols-2">
+          <GuildSelect
+            label={t("settings.nameplates")}
+            value={showNameplates}
+            options={[
+              { value: "always", label: t("settings.nameplates.always") },
+              { value: "hover", label: t("settings.nameplates.hover") },
+            ]}
+            onChange={setShowNameplates}
+            className="min-w-0"
+          />
+          <GuildSelect
+            label={t("settings.defaultCharacterClickTab")}
+            value={defaultCharacterClickTab}
+            options={INSPECTOR_TABS.map((tab) => ({ value: tab, label: t(INSPECTOR_NAVIGATION[tab].label) }))}
+            onChange={setDefaultCharacterClickTab}
+            className="min-w-0"
+          />
+        </div>
       </SettingsSection>
       <WindowSection />
       <SettingsSection title={t("settings.section.accessibility")} icon={<Languages size={16} />}>

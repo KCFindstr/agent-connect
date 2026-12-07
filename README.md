@@ -1,4 +1,4 @@
-# Agent Connect: Re:Code
+# Agent Connect! Re: Code
 
 **English** | [简体中文](./README_zh.md)
 
@@ -8,9 +8,9 @@
 
 A cross-platform desktop **Guildhouse** for orchestrating **Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP** coding companions side by side, powered by a local-first Rust daemon, isolated Git worktrees, inline tool approvals, and an interactive Three.js 3D room.
 
-![Agent Connect: Re:Code Guildhouse Overview](./docs/images/en-guildhouse-overview.png)
+![Agent Connect! Re: Code Guildhouse Overview](./docs/images/en-guildhouse-overview.png)
 
-> Your agents run through the coding CLIs already installed and signed in on your computer. Nothing is uploaded to a third-party cloud service by Agent Connect: Re:Code.
+> Your agents run through the coding CLIs already installed and signed in on your computer. Nothing is uploaded to a third-party cloud service by Agent Connect! Re: Code.
 
 ---
 
@@ -77,7 +77,7 @@ Monitor active companions, answer approvals, send prompts, and stop runaway agen
 ### Option 1: Install a Prebuilt Desktop Release
 
 1. Download the latest installer for Windows, macOS, or Linux from **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)**.
-2. Launch **Agent Connect: Re:Code**.
+2. Launch **Agent Connect! Re: Code**.
 3. Follow the 3-minute **Setup Wizard** to verify your installed coding CLIs, pick a project folder, assign companions and personas, and send a test prompt.
 
 ### Option 2: Run From Source
@@ -99,7 +99,7 @@ pnpm dev
 
 ## Connecting Your Coding CLIs
 
-Agent Connect: Re:Code orchestrates the official coding CLIs already installed on your machine using your own accounts. Install at least one CLI and sign in from a terminal, then click **Check again** in **Settings -> Harnesses & Trust** (or during Setup):
+Agent Connect! Re: Code orchestrates the official coding CLIs already installed on your machine using your own accounts. Install at least one CLI and sign in from a terminal, then click **Check again** in **Settings -> Harnesses & Trust** (or during Setup):
 
 | Companion Harness | Install / Docs | Sign-In Command | Notes |
 | :--- | :--- | :--- | :--- |

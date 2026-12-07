@@ -57,6 +57,9 @@ import type {
   PinGeneratedArtifactRequest,
   ProjectId,
   ProjectPod,
+  DaemonEpoch,
+  PruneWorktreesResult,
+  WorkspacePathMode,
   ProjectApprovalModeOutcome,
   ProjectPodDraft,
   RegisterInlineHtmlPreviewRequest,
@@ -188,6 +191,7 @@ export interface TransportCapabilities {
   artifactPreview: boolean;
   /** Containment-verified workspace file reading and path existence checks (desktop/demo only, P1-13). */
   workspaceFileRead: boolean;
+  workspacePathActions: boolean;
   /** Dedicated `acr-artifact://` inline HTML preview protocol (desktop only; browser/demo fall back to srcDoc). */
   inlineHtmlProtocol: boolean;
   usageQuery: boolean;
@@ -331,6 +335,7 @@ export type DaemonClientEvent =
   /** The daemon signalled a change; the store should re-fetch the snapshot. */
   | { kind: "snapshot_stale" }
   | { kind: "connection"; state: ConnectionState }
+  | Extract<DaemonEvent, { kind: "seat_task_list_updated" }>
   | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
   | { kind: "whiteboard"; snapshot: WhiteboardSnapshot; dispatchGen?: number }
@@ -429,6 +434,10 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
    * nullable field (`repoPath`, `max*`), mirroring the daemon's `Option<Option<T>>` semantics.
    */
   updateProject(request: UpdateProjectRequest): Promise<ProjectPod>;
+  pruneProjectWorktrees(projectId: ProjectId): Promise<PruneWorktreesResult>;
+  shelveProjectPod(projectId: ProjectId, expectedDaemonEpoch?: DaemonEpoch): Promise<ProjectPod>;
+  resolveWorkspaceFullPath(projectId: ProjectId, relPath: string, seatId?: SeatId): Promise<string>;
+  openWorkspacePath(projectId: ProjectId, relPath: string, mode: WorkspacePathMode, seatId?: SeatId): Promise<void>;
   /** Trust or revoke trust for a project's bound local workspace (desktop/host authority only). */
   acceptProjectSettingsChange(args: TauriArgs<"accept_project_settings_change">): Promise<ProjectPod>;
   inspectProjectTrust(projectId: ProjectId): Promise<ProjectTrustInspection>;

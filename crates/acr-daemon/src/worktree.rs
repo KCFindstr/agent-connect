@@ -214,13 +214,30 @@ impl WorktreeManager {
         repo: &SplitRepo,
         project_id: &str,
         seat_id: &str,
+        base_branch: Option<&str>,
+        branch_prefix: Option<&str>,
     ) -> CoreResult<ManagedWorktree> {
         let _guard = self.lock_repo(&repo.path).await;
         if !has_expected_common_dir(&repo.path, &repo.common_dir).await {
             return Err(failed("use the original repository Git directory"));
         }
         let short = short_seat_id(seat_id);
-        let branch = self.free_branch(repo, &short).await?;
+        let branch = self
+            .free_branch(repo, &short, branch_prefix.unwrap_or("acr/"))
+            .await?;
+        let head_oid = match base_branch {
+            Some(branch) => {
+                let reference = if branch.starts_with("refs/heads/") {
+                    branch.to_owned()
+                } else {
+                    format!("refs/heads/{branch}")
+                };
+                self.ref_oid(&repo.path, &reference)
+                    .await
+                    .ok_or_else(|| failed("resolve the configured base branch"))?
+            }
+            None => repo.head_oid.clone(),
+        };
         let worktree_id = format!("wt-{}", uuid::Uuid::new_v4().simple());
         let hash = Self::repo_hash(&repo.path);
         let name = format!("{short}-{}", &worktree_id[3..11]);
@@ -236,7 +253,7 @@ impl WorktreeManager {
                 arg("-b"),
                 arg(&branch),
                 path.as_os_str(),
-                arg(&repo.head_oid),
+                arg(&head_oid),
             ],
         )
         .await;
@@ -278,22 +295,22 @@ impl WorktreeManager {
         })
     }
 
-    async fn free_branch(&self, repo: &SplitRepo, short: &str) -> CoreResult<String> {
+    async fn free_branch(&self, repo: &SplitRepo, short: &str, prefix: &str) -> CoreResult<String> {
         let names = git(
             &repo.path,
             &[
                 arg("for-each-ref"),
                 arg("--format=%(refname)"),
-                arg("refs/heads/acr/"),
+                arg("refs/heads/"),
             ],
         )
         .await?;
         (1..=MAX_BRANCH_SUFFIX)
             .map(|n| {
                 if n == 1 {
-                    format!("acr/{short}")
+                    format!("{prefix}{short}")
                 } else {
-                    format!("acr/{short}-{n}")
+                    format!("{prefix}{short}-{n}")
                 }
             })
             .find(|branch| {
@@ -720,7 +737,10 @@ mod tests {
             test_git(&other, &["rev-parse", "HEAD"])
         );
         assert!(manager.split_repo(repo.to_str().unwrap()).await.is_none());
-        assert!(manager.create(&first, "project", "seat-a").await.is_err());
+        assert!(manager
+            .create(&first, "project", "seat-a", None, None)
+            .await
+            .is_err());
         assert_eq!(test_git(&other, &["show-ref"]), refs);
         assert_eq!(
             test_git(&other, &["worktree", "list", "--porcelain"]),
@@ -735,7 +755,10 @@ mod tests {
         let manager =
             WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
         let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
-        let worktree = manager.create(&split, "project", "seat-a").await.unwrap();
+        let worktree = manager
+            .create(&split, "project", "seat-a", None, None)
+            .await
+            .unwrap();
         let path = Path::new(&worktree.worktree_path);
         fs::write(path.join("first.txt"), "dirty").unwrap();
         let confirmed = manager.contents(&worktree).await;

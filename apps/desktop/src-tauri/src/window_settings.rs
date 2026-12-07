@@ -854,7 +854,7 @@ fn unavailable() -> CoreRejection {
     .to_wire_rejection()
 }
 
-fn require_main_window(label: &str) -> Result<(), CoreRejection> {
+pub(crate) fn require_main_window(label: &str) -> Result<(), CoreRejection> {
     if label == "main" {
         return Ok(());
     }

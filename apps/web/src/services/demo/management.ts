@@ -104,7 +104,8 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
         seatId: randomId("seat"), projectId: pod.id, presetId: preset?.id ?? defaults.find((entry) => entry[2] === settings.harness)?.[0] ?? "preset-gpt",
         displayName: nameOf(draft.displayName), harness: settings.harness, canonicalModelFamily: family,
         modelSlug: settings.modelId, effort: settings.effort, seatRole, lifecycleState: "active",
-        roleMonogram: null, seatObjectId: draft.seatObjectId, approvalMode: settings.approvalMode, autonomyMode: settings.autonomyMode,
+        roleMonogram: null, seatObjectId: draft.seatObjectId, approvalMode: settings.approvalMode, autonomyMode: (source.kind === "custom" ? source.settings.autonomyMode : undefined) ??
+          pod.defaultAutonomyMode ?? settings.autonomyMode,
         trustProfile: reviewedDemoTrust(pod), userPaused: false, userAsleep: false,
       });
       const explicitMode = source.kind === "custom" ? source.settings.approvalMode : undefined;

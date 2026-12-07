@@ -62,6 +62,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
   }
   const { isDesktop, width: viewportWidth } = useViewport();
   const openInspector = useUiStore((state) => state.openInspector);
+  const openSeatContextMenu = useUiStore((state) => state.openSeatContextMenu);
   const inspectorWidth = useUiStore((state) => state.inspectorWidthPx);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const selectedChildId = useUiStore((state) => state.selectedChildId);
@@ -95,7 +96,7 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
 
   const inspect = (childId: string | null): void => {
     canvasRef.current?.focusSeat(seat.seatId, inset);
-    openInspector(seat.seatId, { childId, tab: "chat" });
+    openInspector(seat.seatId, childId === null ? { childId } : { childId, tab: "chat" });
   };
 
   const onPointerDown = (event: PointerEvent<HTMLButtonElement>): void => {
@@ -174,6 +175,11 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
           onLostPointerCapture={clearPress}
           onKeyDown={onKeyDown}
           onClick={onClick}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            const bounds = event.currentTarget.getBoundingClientRect();
+            openSeatContextMenu(seat.seatId, event.clientX || bounds.left, event.clientY || bounds.bottom);
+          }}
           className={cx("touch-none rounded-full transition-transform hover:-translate-y-1", selectedSeatId === seat.seatId && "-translate-y-1")}
         >
           <CharacterPortraitFrame

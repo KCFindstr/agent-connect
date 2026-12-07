@@ -1,6 +1,6 @@
 import type { SeatId } from "@acr/shared-types";
 import { Clock, Coins, Cpu, Gauge, Users } from "lucide-react";
-import type { FocusEvent, PointerEvent, ReactElement } from "react";
+import type { FocusEvent, MouseEvent, PointerEvent, ReactElement } from "react";
 import { useEffect, useId, useRef } from "react";
 
 import { formatCompact, formatUsd } from "../../features/shared/format";
@@ -24,6 +24,7 @@ const DAY_MS = 24 * HOUR_MS;
 export interface OverlayNameplateProps {
   item: NameplateOverlayItem;
   onSelectSeat: (seatId: SeatId) => void;
+  onSeatContextMenu: (seatId: SeatId, clientX: number, clientY: number) => void;
   onHoverChange?: (seatId: SeatId | null) => void;
   onFocusChange?: (seatId: SeatId | null) => void;
   onPointerDown?: () => void;
@@ -67,7 +68,7 @@ function formatResetShort(t: TranslateFn, resetsAt: string | null, now: number):
  * multi-line Character Stats Card on mouse hover or keyboard focus.
  * Uses strictly phrasing elements (`<span>`) inside `<button>` for valid HTML.
  */
-export function OverlayNameplate({ item, onSelectSeat, onHoverChange, onFocusChange, onPointerDown }: OverlayNameplateProps): ReactElement {
+export function OverlayNameplate({ item, onSelectSeat, onSeatContextMenu, onHoverChange, onFocusChange, onPointerDown }: OverlayNameplateProps): ReactElement {
   const { t, locale } = useI18n();
   const descriptionId = useId();
   const now = useNow(15_000);
@@ -107,13 +108,14 @@ export function OverlayNameplate({ item, onSelectSeat, onHoverChange, onFocusCha
     if (event.currentTarget.matches(":focus-visible")) onFocusChange?.(item.seatId);
   };
   const handlePointerDown = (event: PointerEvent<HTMLButtonElement>): void => {
+    if (event.button !== 0) return;
     const wasExpanded = stats !== null;
     pendingPressCleanupRef.current?.();
     pendingPressCleanupRef.current = null;
     clearPendingClickTimer();
     selectedByClickRef.current = false;
     onPointerDown?.();
-    if (!wasExpanded || event.button !== 0 || typeof window === "undefined") return;
+    if (!wasExpanded || typeof window === "undefined") return;
     const pointerId = event.pointerId;
     const startX = event.clientX;
     const startY = event.clientY;
@@ -150,11 +152,18 @@ export function OverlayNameplate({ item, onSelectSeat, onHoverChange, onFocusCha
     onSelectSeat(item.seatId);
   };
 
+  const handleContextMenu = (event: MouseEvent<HTMLButtonElement>): void => {
+    event.preventDefault();
+    const bounds = event.currentTarget.getBoundingClientRect();
+    onSeatContextMenu(item.seatId, event.clientX || bounds.left, event.clientY || bounds.bottom);
+  };
+
   if (!stats) {
     return (
       <button
         type="button"
         onClick={handleClick}
+        onContextMenu={handleContextMenu}
         onPointerDown={handlePointerDown}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
@@ -255,6 +264,7 @@ export function OverlayNameplate({ item, onSelectSeat, onHoverChange, onFocusCha
     <button
       type="button"
       onClick={handleClick}
+      onContextMenu={handleContextMenu}
       onPointerDown={handlePointerDown}
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}

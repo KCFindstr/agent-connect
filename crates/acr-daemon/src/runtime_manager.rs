@@ -28,7 +28,7 @@ use acr_core::sqlite::operations::PersistedDispatchIntent;
 use acr_core::sqlite::{OsReapMechanism, SqliteStore, VerifiedProcessTreeDeath};
 use acr_core::store::HealthProblem;
 use acr_drivers::protocol::{
-    DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, FencedDriverEvent, ResumeBinding,
+    DriverError, DriverEvent, DriverLaunchRequest, DriverRequest, EventOrigin, FencedDriverEvent, ResumeBinding,
     SubagentEvent, TurnOutcome,
 };
 use acr_drivers::{AgentDriver, DriverEventChannels, DriverRegistry, DriverSession, FakeDriver};
@@ -413,6 +413,7 @@ impl RuntimeManager {
                 prompt_options: None,
                 rewind: None,
                 model_change: acr_core::runtime::ModelChange::NextTurn,
+                active_task_list: None,
                 active_operation: None,
                 pending_approvals: Vec::new(),
                 writer_lease: None,
@@ -2034,6 +2035,14 @@ impl RuntimeManager {
             "{}{localized_prompt}",
             acr_core::inbox::quote_inbox(&peer_items, &locale)
         );
+        let localized_prompt = if starts_turn && op.kind != OperationKind::SlashCommand {
+            acr_core::prompt_templates::with_project_instructions(
+                &localized_prompt,
+                project.custom_instructions_md.as_deref(),
+            )
+        } else {
+            localized_prompt
+        };
         let mut conversation = fence.harness_session_id.clone();
         let driver_req = match (&intent.input, &intent.expected_turn_id) {
             (PromptInputEnvelope::RegistryCommand { request }, _) => {
@@ -2062,6 +2071,7 @@ impl RuntimeManager {
 
         let mut current_state = OperationState::Dispatching;
         let mut active_turn_id: Option<String> = intent.expected_turn_id.clone();
+        let mut pre_ack_task_list: Option<acr_core::runtime::LiveTaskList> = None;
         let mut final_target_state: Option<OperationState> = None;
         let mut chat = ChatCapture::new(
             self.store.clone(),
@@ -2480,6 +2490,12 @@ impl RuntimeManager {
                         }
                         active_turn_id = Some(turn_id.clone());
                         chat.acknowledge(&turn_id);
+                        if let Some(list) = pre_ack_task_list
+                            .take()
+                            .filter(|list| list.turn_id == turn_id)
+                        {
+                            self.update_live_task_list(&seat, list).await;
+                        }
                         *live_turn_id.write().await = Some(turn_id.clone());
                         self.notify_dispatch();
                         if current_state == OperationState::Dispatching {
@@ -2603,6 +2619,28 @@ impl RuntimeManager {
                             )
                             .await;
                     }
+                    DriverEvent::TaskListUpdated {
+                        turn_id,
+                        source_label,
+                        items,
+                    } => {
+                        if matches!(envelope.thread_scope, ThreadScope::Lead)
+                            && envelope.origin == EventOrigin::LiveTurn
+                            && thread_scope_matches(&op.target_thread, &envelope.thread_scope)
+                        {
+                            let list = acr_core::runtime::LiveTaskList {
+                                turn_id,
+                                source_label,
+                                items,
+                                updated_at: envelope.emitted_at,
+                            };
+                            if active_turn_id.as_deref() == Some(list.turn_id.as_str()) {
+                                self.update_live_task_list(&seat, list).await;
+                            } else if active_turn_id.is_none() {
+                                pre_ack_task_list = Some(list);
+                            }
+                        }
+                    }
                     DriverEvent::TurnTerminal { turn_id, outcome } => {
                         chat.settle_turn(
                             &envelope.thread_scope,
@@ -2617,6 +2655,9 @@ impl RuntimeManager {
                             continue;
                         }
                         *live_turn_id.write().await = None;
+                        if op.target_thread == ThreadScope::Lead {
+                            self.clear_live_task_list(&seat.seat_id, Some(&turn_id)).await;
+                        }
                         let target = match outcome {
                             TurnOutcome::Completed => {
                                 self.record_persona_delivery(
@@ -2790,6 +2831,10 @@ impl RuntimeManager {
             active_turn_id.as_deref(),
         )
         .await;
+        if matches!(op.target_thread, ThreadScope::Lead) {
+            self.clear_live_task_list(&seat.seat_id, active_turn_id.as_deref())
+                .await;
+        }
         self.teardown_and_finalize(
             &seat.seat_id,
             &op.op_id,
@@ -2813,6 +2858,99 @@ impl RuntimeManager {
         }
         if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
             broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
+        }
+    }
+
+    async fn update_live_task_list(
+        &self,
+        seat: &SeatInstance,
+        task_list: acr_core::runtime::LiveTaskList,
+    ) {
+        if task_list.items.is_empty() {
+            self.clear_live_task_list(&seat.seat_id, Some(&task_list.turn_id))
+                .await;
+            return;
+        }
+        {
+            let mut snapshots = self.seats.write().await;
+            let Some(runtime) = snapshots.get_mut(&seat.seat_id) else {
+                return;
+            };
+            if runtime.active_task_list.as_ref().is_some_and(|current| {
+                current.turn_id == task_list.turn_id && current.source_label == task_list.source_label
+                    && (current.items == task_list.items || current.updated_at > task_list.updated_at)
+            }) {
+                return;
+            }
+            runtime.active_task_list = Some(task_list.clone());
+        }
+        let _ = self.events_tx.send(DaemonEvent::SeatTaskListUpdated {
+            seat_id: seat.seat_id.clone(),
+            task_list: Some(task_list.clone()),
+        });
+        use acr_core::runtime::TaskListItemStatus::*;
+        let markdown = task_list
+            .items
+            .iter()
+            .map(|item| {
+                let check = if item.status == Completed { "x" } else { " " };
+                let active = if item.status == InProgress {
+                    "**(in progress)** "
+                } else {
+                    ""
+                };
+                let mut content = String::new();
+                for ch in item.content.chars() {
+                    if matches!(
+                        ch,
+                        '\\' | '<' | '>' | '`' | '*' | '_' | '[' | ']' | '!' | '~'
+                    ) {
+                        content.push('\\');
+                    }
+                    content.push(ch);
+                }
+                format!("- [{check}] {active}{content}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let id = format!("tasklist:{}:{}", seat.seat_id, task_list.turn_id);
+        match self
+            .store
+            .upsert_native_projection(
+                &seat.project_id,
+                &seat.seat_id,
+                &id,
+                &task_list.updated_at.timestamp_micros().to_string(),
+                &task_list.source_label,
+                &markdown,
+            )
+            .await
+        {
+            Ok(()) => {
+                let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+                    project_id: seat.project_id.clone(),
+                });
+            }
+            Err(error) => {
+                tracing::warn!(seat_id = %seat.seat_id, %error, "could not mirror live task list")
+            }
+        }
+    }
+
+    async fn clear_live_task_list(&self, seat_id: &str, turn_id: Option<&str>) {
+        let mut snapshots = self.seats.write().await;
+        if let Some(runtime) = snapshots.get_mut(seat_id) {
+            if runtime
+                .active_task_list
+                .as_ref()
+                .is_some_and(|list| Some(list.turn_id.as_str()) == turn_id)
+            {
+                runtime.active_task_list = None;
+                let _ = self.events_tx.send(DaemonEvent::SeatTaskListUpdated {
+                    seat_id: seat_id.to_owned(),
+                    task_list: None,
+                });
+            }
         }
     }
 
@@ -3943,6 +4081,7 @@ impl RuntimeManager {
                     prompt_options: None,
                     rewind: None,
                     model_change: acr_core::runtime::ModelChange::NextTurn,
+                    active_task_list: None,
                     active_operation: active_op,
                     pending_approvals: seat_approvals,
                     writer_lease: None,
@@ -4209,6 +4348,7 @@ impl RuntimeManager {
                 prompt_options: None,
                 rewind: None,
                 model_change: acr_core::runtime::ModelChange::NextTurn,
+                active_task_list: None,
                 active_operation: None,
                 pending_approvals: Vec::new(),
                 writer_lease: None,
@@ -4419,6 +4559,100 @@ mod health_tests {
     use acr_core::ids::ConnectionId;
 
     const WORKSPACE: &str = "fixture-workspace";
+
+    #[tokio::test]
+    async fn task_list_replaces_native_projection_and_clears_at_turn_end() {
+        use acr_core::runtime::{LiveTaskList, TaskListItem, TaskListItemStatus};
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let runtime = daemon.runtime();
+        let seat = daemon
+            .store()
+            .get_seat("seat-gpt-lead")
+            .await
+            .unwrap();
+        let mut events = daemon.subscribe_events();
+        let mut list = LiveTaskList {
+            turn_id: "checklist-turn".into(),
+            source_label: "Codex plan".into(),
+            items: vec![TaskListItem {
+                content: "Review [notes]".into(),
+                status: TaskListItemStatus::InProgress,
+            }],
+            updated_at: Utc::now(),
+        };
+        runtime.update_live_task_list(&seat, list.clone()).await;
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            DaemonEvent::SeatTaskListUpdated {
+                task_list: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            DaemonEvent::WhiteboardUpdated { .. }
+        ));
+        let board = daemon
+            .get_whiteboard_snapshot(&seat.project_id)
+            .await
+            .unwrap();
+        assert_eq!(board.native_projection_posts.len(), 1);
+        assert!(board.native_projection_posts[0]
+            .content_md
+            .starts_with("- [ ] **(in progress)**"));
+
+        list.items[0].status = TaskListItemStatus::Completed;
+        list.updated_at += chrono::Duration::milliseconds(1);
+        runtime.update_live_task_list(&seat, list.clone()).await;
+        let board = daemon
+            .get_whiteboard_snapshot(&seat.project_id)
+            .await
+            .unwrap();
+        assert_eq!(board.native_projection_posts.len(), 1);
+        assert!(board.native_projection_posts[0]
+            .content_md
+            .starts_with("- [x]"));
+        let remote = daemon.companion_snapshot().await.unwrap();
+        assert_eq!(
+            remote
+                .seats
+                .iter()
+                .find(|summary| summary.seat.seat_id == seat.seat_id)
+                .unwrap()
+                .active_task_list,
+            Some(list)
+        );
+        runtime
+            .clear_live_task_list(&seat.seat_id, Some("different-turn"))
+            .await;
+        assert!(runtime
+            .get_snapshot(&seat.seat_id)
+            .await
+            .unwrap()
+            .active_task_list
+            .is_some());
+        runtime
+            .clear_live_task_list(&seat.seat_id, Some("checklist-turn"))
+            .await;
+        assert!(runtime
+            .get_snapshot(&seat.seat_id)
+            .await
+            .unwrap()
+            .active_task_list
+            .is_none());
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event,
+                DaemonEvent::SeatTaskListUpdated {
+                    task_list: None,
+                    ..
+                }
+            ))
+        );
+    }
 
     async fn claimed_prompt() -> (crate::DaemonHandle, OperationRecord) {
         use acr_core::domain::DispatchTarget;

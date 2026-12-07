@@ -75,6 +75,12 @@ impl RuntimeManager {
 
         let seat = self.store.get_seat(&candidate.seat_id).await?;
         let project = self.store.get_project(&candidate.project_id).await?;
+        let window = DeliveryWindow {
+            debounce_seconds: project
+                .wake_debounce_seconds
+                .unwrap_or(window.debounce_seconds),
+            ..window
+        };
         let now = window.now.timestamp_millis();
         let wake_at = window.ready_at(candidate.oldest_ms, None);
         let next_turn = if seat.lifecycle_state == SeatLifecycleState::Retired {

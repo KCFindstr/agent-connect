@@ -129,6 +129,7 @@ export function CampusCanvas({
   const proxy = useMemo<CampusActionCallbacks>(
     () => ({
       onSelectSeat: (seatId) => callbacksRef.current?.onSelectSeat?.(seatId),
+      onSeatContextMenu: (seatId, x, y) => callbacksRef.current?.onSeatContextMenu?.(seatId, x, y),
       onSelectObject: (objectId) => callbacksRef.current?.onSelectObject?.(objectId),
       onSelectSubagent: (parentSeatId, childId) => callbacksRef.current?.onSelectSubagent?.(parentSeatId, childId),
       onOpenApprovals: (seatId) => callbacksRef.current?.onOpenApprovals?.(seatId),
@@ -238,6 +239,10 @@ export function CampusCanvas({
       onSelectSeat: (seatId) => {
         engine?.clearHoverState();
         callbacksRef.current?.onSelectSeat?.(seatId);
+      },
+      onSeatContextMenu: (seatId, x, y) => {
+        engine?.clearHoverState();
+        callbacksRef.current?.onSeatContextMenu?.(seatId, x, y);
       },
       onOpenApprovals: (seatId) => {
         engine?.clearHoverState();

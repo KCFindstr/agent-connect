@@ -1,4 +1,4 @@
-/** Pulsing rose/amber wax seal — rendered ONLY while approvals or questions are pending. */
+/** Pulsing rose/amber wax seal, rendered ONLY while approvals or questions are pending. */
 import type { ReactElement, RefObject } from "react";
 
 import { useViewport } from "../../hooks";
@@ -23,7 +23,7 @@ export function ApprovalAlertSeal({ canvasRef }: ApprovalAlertSealProps): ReactE
   const label = t("hud.approvalSeal", { count: pending.length });
   const open = (): void => {
     openInspector(first.seatId, { childId: first.childId, tab: "chat", approvalId: first.approvalId });
-    // The Inspector is about to cover the right edge on desktop — centre the seat in what remains.
+    // The Inspector is about to cover the right edge on desktop, centre the seat in what remains.
     canvasRef.current?.focusSeat(first.seatId, isDesktop ? inspectorWidth : 0);
   };
 

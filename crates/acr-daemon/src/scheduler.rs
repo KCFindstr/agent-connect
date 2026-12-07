@@ -7,7 +7,7 @@ use acr_core::runtime::{OperationKind, ThreadScope};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-/// Scheduling priority class — human prompts always preempt agent wakes (§5.2, P1-7).
+/// Scheduling priority class - human prompts always preempt agent wakes (§5.2, P1-7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchPriority {

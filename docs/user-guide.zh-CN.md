@@ -1,8 +1,8 @@
-# Agent Connect: Re:Code 用户指南
+# Agent Connect! Re: Code 用户指南
 
 [English](./user-guide.md) | **简体中文** | [返回 README](../README_zh.md)
 
-本指南详细介绍 **Agent Connect: Re:Code** 的全部桌面端功能与日常工作流，涵盖首次配置与编程 CLI 接入、Git Worktree 隔离、工作区信任与审批模式、HTML 产物一键全屏预览、建造模式、窗口与显示设置、自动更新、远程随行以及常见故障排查。
+本指南详细介绍 **Agent Connect! Re: Code** 的全部桌面端功能与日常工作流，涵盖首次配置与编程 CLI 接入、Git Worktree 隔离、工作区信任与审批模式、HTML 产物一键全屏预览、建造模式、窗口与显示设置、自动更新、远程随行以及常见故障排查。
 
 ---
 
@@ -25,7 +25,7 @@
 
 ## 1. 首次上手与设置向导
 
-Agent Connect: Re:Code 通过你本机已安装并登录个人账户的官方编程 CLI（**Claude Code**、**Codex**、**Antigravity（`agy`）/ ACP**）驱动每位伙伴。只要有至少一个 CLI 可用，即可开始使用。
+Agent Connect! Re: Code 通过你本机已安装并登录个人账户的官方编程 CLI（**Claude Code**、**Codex**、**Antigravity（`agy`）/ ACP**）驱动每位伙伴。只要有至少一个 CLI 可用，即可开始使用。
 
 ### 第一步：安装并登录编程 CLI
 
@@ -50,7 +50,7 @@ Agent Connect: Re:Code 通过你本机已安装并登录个人账户的官方编
 
 ## 2. 探索公会小屋
 
-![Agent Connect: Re:Code 公会小屋总览](./images/zh-guildhouse-overview.png)
+![Agent Connect! Re: Code 公会小屋总览](./images/zh-guildhouse-overview.png)
 
 ### HUD 界面布局
 
@@ -349,3 +349,7 @@ acr layout import guildhouse-layout.json
 - **提示上次进程可能仍在运行（`OWN_WRITER_LEASE_HELD`）**：点击停止该席位或重启应用，让守护进程确认原进程树完全退出并安全释放写入锁。
 - **3D 小屋无法渲染（「不支持 WebGL」）**：请更新显卡驱动或启用硬件加速；若在双显卡或高 GPU 占用场景下运行，可将 **图形性能与 GPU 负载** 切换为「均衡」或「GPU 节能」。
 - **点击关闭按钮后应用仍在运行**：关闭主窗口会将应用最小化到系统托盘，避免中断正在执行的轮次；如需彻底退出，请在系统托盘右键菜单中选择「退出」以执行优雅关闭。
+
+## 后续改进
+
+「变更」面板计划新增「Branch vs Base」范围，用于比较分支与基准分支，并支持切换到左右并排的差异视图。

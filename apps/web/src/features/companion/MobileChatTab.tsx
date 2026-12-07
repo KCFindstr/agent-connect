@@ -10,11 +10,12 @@ import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, useChatThread, useGuildStore, useSeatApprovals } from "../../stores";
+import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, useChatThread, useGuildStore, useRuntime, useSeatApprovals } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
+import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import type { PocketChatTarget } from "./pocketStore";
 import { chatTargetKey, usePocketStore } from "./pocketStore";
@@ -63,6 +64,7 @@ export function MobileChatTab(): ReactElement {
   const entries = useChatThread(target ? chatTargetKey(target) : null);
   const approvalSeatId = target && target.kind !== "pod" ? target.seatId : null;
   const approvals = useSeatApprovals(approvalSeatId, target?.kind === "child" ? target.childId : null);
+  const taskList = useRuntime(target?.kind === "seat" ? target.seatId : null)?.activeTaskList ?? null;
 
   const composer = useMemo((): { dispatch: DispatchTarget | null; placeholder: string; commandSeatId: string | null } | null => {
     if (!target) return null;
@@ -102,6 +104,7 @@ export function MobileChatTab(): ReactElement {
         <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
       ) : null}
       <div className="sticky bottom-0 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
+        {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} className="mb-2" /> : null}
         {composer.dispatch ? (
           <ComposerBar key={encodeTarget(target)} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />
         ) : (

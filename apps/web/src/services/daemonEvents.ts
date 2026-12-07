@@ -30,6 +30,7 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
     case "harness_launch_rejected":
     case "harness_health_updated":
     case "prompt_queue_updated":
+    case "seat_task_list_updated":
       emitter.emit(event);
       return;
     case "seat_notice": {

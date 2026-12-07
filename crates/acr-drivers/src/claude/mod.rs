@@ -1640,6 +1640,7 @@ fn claude_event_turn_id(ev: &DriverEvent) -> Option<&str> {
         | DriverEvent::DiffUpdated { turn_id, .. }
         | DriverEvent::FileEdited { turn_id, .. }
         | DriverEvent::PlanUpdated { turn_id, .. }
+        | DriverEvent::TaskListUpdated { turn_id, .. }
         | DriverEvent::CheckpointRecorded { turn_id } => Some(turn_id.as_str()),
         DriverEvent::ApprovalRequested { payload } => payload.turn_id.as_deref(),
         DriverEvent::UserInputRequested { payload } => payload.turn_id.as_deref(),

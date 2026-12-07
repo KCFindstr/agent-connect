@@ -14,7 +14,7 @@
       {
         "label": "main",
         "dragDropEnabled": false,
-        "title": "Agent Connect: Re:Code",
+        "title": "Agent Connect! Re: Code",
         "width": 1440,
         "height": 900,
         "minWidth": 960,
@@ -37,7 +37,7 @@
     "license": "MIT",
     "licenseFile": "../../../LICENSE",
     "shortDescription": "Desktop Guildhouse Campus for orchestrating AI coding agents side by side.",
-    "longDescription": "Agent Connect: Re:Code is a cross-platform desktop Guildhouse Campus for orchestrating Claude Code, Codex, and ACP coding agents side by side with local-first approvals, Git worktrees, and optional Remote Companion access.",
+    "longDescription": "Agent Connect! Re: Code is a cross-platform desktop Guildhouse Campus for orchestrating Claude Code, Codex, and ACP coding agents side by side with local-first approvals, Git worktrees, and optional Remote Companion access.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

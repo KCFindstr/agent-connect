@@ -307,6 +307,7 @@ export function createTauriClient(): DaemonClient {
     folderPicker: true,
     artifactPreview: true,
     workspaceFileRead: true,
+    workspacePathActions: true,
     inlineHtmlProtocol: true,
     usageQuery: true,
     turnHistory: true,
@@ -478,6 +479,15 @@ export function createTauriClient(): DaemonClient {
         },
       }, expectedDaemonEpoch);
     },
+    pruneProjectWorktrees: (projectId) => invokeFenced("prune_project_worktrees", { projectId }),
+    shelveProjectPod: async (projectId, expectedDaemonEpoch) => {
+      const expectedEpoch = expectedDaemonEpoch ?? await epoch();
+      return invokeFenced("shelve_project_pod", { projectId, expectedDaemonEpoch: expectedEpoch }, expectedEpoch);
+    },
+    resolveWorkspaceFullPath: (projectId, relPath, seatId) =>
+      invokeFenced("resolve_workspace_full_path", { projectId, relPath, ...(seatId === undefined ? {} : { seatId }) }),
+    openWorkspacePath: (projectId, relPath, mode, seatId) =>
+      invokeFenced("open_workspace_path", { projectId, relPath, mode, ...(seatId === undefined ? {} : { seatId }) }),
     setSeatPersona: async (seatId, expectedRevision, persona) => {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("set_seat_persona", { seatId, expectedRevision, persona, expectedDaemonEpoch }, expectedDaemonEpoch);

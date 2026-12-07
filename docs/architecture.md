@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./architecture.zh-CN.md) | [Developer Guide](./dev-guide.md) | [Wire Contracts](./contracts.md)
 
-This document explains how **Agent Connect: Re:Code** is structured across its Rust core daemon, harness driver layer, `acr_world` MCP bridge, Tauri v2 desktop shell, and React + Three.js 3D frontend.
+This document explains how **Agent Connect! Re: Code** is structured across its Rust core daemon, harness driver layer, `acr_world` MCP bridge, Tauri v2 desktop shell, and React + Three.js 3D frontend.
 
 ---
 

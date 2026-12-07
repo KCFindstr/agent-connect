@@ -114,6 +114,16 @@ export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
   return [
     runtime(SEAT_GEMINI, {
       derivedAnimation: "running_turn",
+      activeTaskList: {
+        turnId: "turn-gemini-18",
+        sourceLabel: "Agent plan",
+        updatedAt: nowIso(),
+        items: [
+          { content: translate(locale, "demo.taskList.inspect"), status: "completed" },
+          { content: translate(locale, "demo.taskList.update"), status: "in_progress" },
+          { content: translate(locale, "demo.taskList.verify"), status: "pending" },
+        ],
+      },
       activeOperation: operation(SEAT_GEMINI, "op-gemini-18", translate(locale, "demo.op.gemini"), "turn-gemini-18"),
       writerLease: {
         worktreePath: `${DEMO_REPO_PATH}/.worktrees/gemini`,

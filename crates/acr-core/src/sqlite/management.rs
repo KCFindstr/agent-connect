@@ -6,6 +6,7 @@ use crate::domain::{
     ApprovalMode, HarnessKind, ProjectPod, SeatInstance, SeatLifecycleState, TrustProfile,
 };
 use crate::error::{CoreError, CoreResult, RejectionCode};
+use crate::ids::{generate_short_seat_id, SeatId};
 use crate::management::{
     CreateSeatRequest, RestoreSeatRequest, SeatPreset, SeatPresetDraft, SeatRelocationRequest,
     SeatRelocationStrategy, SeatSettings, SeatSource, UpdateSeatRequest,
@@ -20,6 +21,27 @@ const MAX_CUSTOM_PRESETS: i64 = 64;
 
 fn storage(error: sqlx::Error) -> CoreError {
     CoreError::Storage(error.to_string())
+}
+
+// Call under the same immediate transaction as the insert so no other writer can claim the ID.
+async fn next_seat_id(conn: &mut SqliteConnection) -> CoreResult<SeatId> {
+    const SHORT_ATTEMPTS: usize = 16;
+    for attempt in 0..=SHORT_ATTEMPTS {
+        let mut id = generate_short_seat_id();
+        if attempt == SHORT_ATTEMPTS {
+            id.push_str(&generate_short_seat_id()[2..]);
+        }
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM seat_instances WHERE seat_id = ?)")
+                .bind(&id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(storage)?;
+        if !exists {
+            return Ok(id);
+        }
+    }
+    Err(conflict("could not allocate a unique seat ID"))
 }
 
 fn invalid(message: &str) -> CoreError {
@@ -393,7 +415,7 @@ impl SqliteStore {
             None,
         )
         .await?;
-        let (preset_id, settings) = match &draft.source {
+        let (preset_id, mut settings) = match &draft.source {
             SeatSource::Preset { preset_id } => {
                 let preset = active_preset(&mut tx, preset_id).await?;
                 (preset.id, preset.settings)
@@ -406,6 +428,13 @@ impl SqliteStore {
                 )
             }
         };
+        if !matches!(&draft.source, SeatSource::Custom { settings } if settings.autonomy_mode.is_some())
+        {
+            let project = super::world::get_project_tx(&mut tx, &draft.project_id).await?;
+            if let Some(mode) = project.default_autonomy_mode {
+                settings.autonomy_mode = mode;
+            }
+        }
         validate_settings(&settings)?;
         let omitted = match &draft.source {
             SeatSource::Preset { .. } => true,
@@ -413,7 +442,7 @@ impl SqliteStore {
         };
         let mut seat = SeatInstance {
             smart_approval: Default::default(),
-            seat_id: format!("seat-{}", Uuid::new_v4().simple()),
+            seat_id: next_seat_id(&mut tx).await?,
             project_id: draft.project_id.clone(),
             preset_id,
             display_name: name.to_owned(),
@@ -747,7 +776,7 @@ impl SqliteStore {
             if !summon {
                 promoted = retire_tx(&mut tx, &seat).await?;
             }
-            seat.seat_id = format!("seat-{}", Uuid::new_v4().simple());
+            seat.seat_id = next_seat_id(&mut tx).await?;
             seat.project_id = request.target_project_id.clone();
             seat.approval_mode = ApprovalMode::Manual;
             use_project_approval_default(&mut tx, &mut seat, true, smart).await?;

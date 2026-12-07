@@ -259,6 +259,20 @@ pub struct ProjectPod {
     /// Starting model per CLI for agents added to this project, over the guild's.
     #[serde(default)]
     pub default_models: ModelDefaults,
+    #[serde(default)]
+    pub custom_instructions_md: Option<String>,
+    #[serde(default)]
+    pub worktree_base_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_branch_prefix: Option<String>,
+    #[serde(default)]
+    pub auto_cleanup_worktrees_on_retire: bool,
+    #[serde(default)]
+    pub default_autonomy_mode: Option<AutonomyMode>,
+    #[serde(default)]
+    pub wake_debounce_seconds: Option<u32>,
+    #[serde(default)]
+    pub max_concurrent_turns: Option<u32>,
     pub accent_color: String,
     /// Accessible shape/monogram pairing with accent_color (§8.3).
     pub shape_glyph: String,
@@ -379,6 +393,44 @@ pub struct UpdateProjectRequest {
     pub no_worktrees: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_models: Option<ModelDefaults>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub custom_instructions_md: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worktree_base_branch: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worktree_branch_prefix: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_cleanup_worktrees_on_retire: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub default_autonomy_mode: Option<Option<AutonomyMode>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub wake_debounce_seconds: Option<Option<u32>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub max_concurrent_turns: Option<Option<u32>>,
     /// Optional daemon boot epoch fence; if supplied and != active epoch, rejects with Conflict (R4 P1 #2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_daemon_epoch: Option<crate::ids::DaemonEpoch>,

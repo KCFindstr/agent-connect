@@ -1,4 +1,4 @@
-# Agent Connect: Re:Code
+# Agent Connect! Re: Code
 
 [English](./README.md) | **简体中文**
 
@@ -8,9 +8,9 @@
 
 让 **Claude Code**、**Codex** 与 **Antigravity（`agy`）/ ACP** 编程伙伴并肩协作的跨平台桌面 **公会小屋**。由纯 Rust 本地守护进程、隔离的 Git Worktree、内联审批卡片与 Three.js 实时 3D 房间驱动。
 
-![Agent Connect: Re:Code 公会小屋总览](./docs/images/zh-guildhouse-overview.png)
+![Agent Connect! Re: Code 公会小屋总览](./docs/images/zh-guildhouse-overview.png)
 
-> 每位代理都直接运行在你本机已安装并登录个人账户的编程 CLI 上。Agent Connect: Re:Code 不会将你的代码或对话上传至任何第三方云服务。
+> 每位代理都直接运行在你本机已安装并登录个人账户的编程 CLI 上。Agent Connect! Re: Code 不会将你的代码或对话上传至任何第三方云服务。
 
 ---
 
@@ -77,7 +77,7 @@
 ### 方式一：下载预编译桌面安装包
 
 1. 前往 **[GitHub Releases](https://github.com/KCFindstr/agent-connect/releases)** 下载对应系统（Windows、macOS 或 Linux）的最新安装包。
-2. 启动 **Agent Connect: Re:Code**。
+2. 启动 **Agent Connect! Re: Code**。
 3. 跟随约 3 分钟的 **设置向导** 检查已安装的编程 CLI、绑定项目文件夹、配置伙伴与人设，并发送首条测试提示词。
 
 ### 方式二：从源码运行
@@ -99,7 +99,7 @@ pnpm dev
 
 ## 连接你的编程 CLI
 
-Agent Connect: Re:Code 通过本机已安装的官方编程 CLI 与你自己的账号工作。请先安装至少一个 CLI 并在终端完成登录，随后在 **设置 -> 工具与信任**（或设置向导）中点击「重新检查」：
+Agent Connect! Re: Code 通过本机已安装的官方编程 CLI 与你自己的账号工作。请先安装至少一个 CLI 并在终端完成登录，随后在 **设置 -> 工具与信任**（或设置向导）中点击「重新检查」：
 
 | 编程运行框架 | 官方文档 / 安装 | 终端登录命令 | 特性说明 |
 | :--- | :--- | :--- | :--- |

@@ -49,6 +49,13 @@ CREATE TABLE projects (
     agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
     no_worktrees INTEGER NOT NULL DEFAULT 0 CHECK (no_worktrees IN (0, 1)),
     default_models TEXT NOT NULL DEFAULT '{}',
+    custom_instructions_md TEXT,
+    worktree_base_branch TEXT,
+    worktree_branch_prefix TEXT,
+    auto_cleanup_worktrees_on_retire INTEGER NOT NULL DEFAULT 0,
+    default_autonomy_mode TEXT,
+    wake_debounce_seconds INTEGER,
+    max_concurrent_turns INTEGER,
     coordinator_seat_id TEXT,
     policy_revision INTEGER NOT NULL DEFAULT 1
         CHECK (policy_revision >= 1 AND policy_revision <= 9007199254740991),

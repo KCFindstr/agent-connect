@@ -386,6 +386,13 @@ impl StarterCampusSeed {
 
         let projects = vec![ProjectPod {
             project_settings: Default::default(),
+            custom_instructions_md: None,
+            worktree_base_branch: None,
+            worktree_branch_prefix: None,
+            auto_cleanup_worktrees_on_retire: false,
+            default_autonomy_mode: None,
+            wake_debounce_seconds: None,
+            max_concurrent_turns: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             no_worktrees: false,

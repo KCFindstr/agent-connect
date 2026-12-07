@@ -6,6 +6,8 @@
  * - primary click → select / build commit
  * - two touch pointers → pinch zoom; wheel → quantized zoom at the cursor, Shift + wheel → sideways pan
  */
+import type { SeatId } from "@acr/shared-types";
+
 import type { CameraController } from "./CameraController";
 import { DRAG_THRESHOLD_PX } from "./constants";
 import type { CampusHitResult, Vec2 } from "./types";
@@ -14,6 +16,7 @@ export interface InputRouterHandlers {
   /** False while the renderer is booting, context-lost, restoring, or failed (suspends all input). */
   isInteractive?(): boolean;
   hitTest(sx: number, sy: number): CampusHitResult | null;
+  onSeatContextMenu?(seatId: SeatId, clientX: number, clientY: number): void;
   /** Build Mode with an active placement draft (clicks commit, moves preview). */
   isBuildPlacing(): boolean;
   /** Build Mode with an active floor-brush draft (primary press/drag paints one atomic stroke). */
@@ -47,6 +50,8 @@ const WHEEL_NOTCH_PX = 40;
 
 export class InputRouter {
   private gesture: Gesture = { kind: "idle" };
+  private rightPress: { pointerId: number; start: Vec2; openMenu?: () => void } | null = null;
+  private rightDrag = false;
   private readonly pointers = new Map<number, Vec2>();
   private last: Vec2 = { x: 0, y: 0 };
   private velocity: Vec2 = { x: 0, y: 0 };
@@ -70,7 +75,7 @@ export class InputRouter {
       if (this.gesture.kind === "idle") this.handlers.onHover(-1, -1, null);
     };
     const wheel = (e: WheelEvent): void => this.onWheel(e);
-    const menu = (e: Event): void => e.preventDefault();
+    const menu = (e: MouseEvent): void => this.onContextMenu(e);
     element.addEventListener("pointerdown", down, opts);
     element.addEventListener("pointermove", move, opts);
     element.addEventListener("pointerup", up, opts);
@@ -93,6 +98,8 @@ export class InputRouter {
 
   /** Abort any in-flight gesture, release tracked pointer captures, and clear queued wheel snap timers. */
   cancel(): void {
+    this.rightPress = null;
+    this.rightDrag = false;
     const prev = this.gesture;
     const trackedPointers = [...this.pointers.keys()];
     this.gesture = { kind: "idle" };
@@ -128,6 +135,18 @@ export class InputRouter {
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   }
 
+  private onContextMenu(e: MouseEvent): void {
+    e.preventDefault();
+    if (this.rightDrag || (this.handlers.isInteractive && !this.handlers.isInteractive())) return;
+    const point = this.local(e);
+    const hit = this.handlers.hitTest(point.x, point.y);
+    if (hit?.kind !== "seat") return;
+    const open = (): void => this.handlers.onSeatContextMenu?.(hit.seatId, e.clientX, e.clientY);
+    // Some platforms emit contextmenu on press. Wait for release so a right drag can still pan.
+    if (this.rightPress) this.rightPress.openMenu = open;
+    else open();
+  }
+
   private onPointerDown(e: PointerEvent): void {
     if (this.gesture.kind === "pinching") return;
     if (this.gesture.kind === "tile_brush" && e.pointerId !== this.gesture.pointerId) return;
@@ -155,6 +174,8 @@ export class InputRouter {
       return;
     }
     if (this.pointers.size > 1) return;
+    this.rightDrag = false;
+    if (e.button === 2) this.rightPress = { pointerId: e.pointerId, start: p };
     if (e.button === 1 || e.button === 2 || this.camera.isSpaceHeld) {
       e.preventDefault();
       this.gesture = { kind: "panning", pointerId: e.pointerId };
@@ -201,6 +222,11 @@ export class InputRouter {
       }
       case "panning":
         if (e.pointerId !== g.pointerId) return;
+        if (this.rightPress?.pointerId === e.pointerId) {
+          const start = this.rightPress.start;
+          if (Math.hypot(p.x - start.x, p.y - start.y) >= DRAG_THRESHOLD_PX) this.rightDrag = true;
+          if (!this.rightDrag) return;
+        }
         this.camera.panBy(dx, dy);
         this.velocity = { x: (dx / dtMs) * 1000, y: (dy / dtMs) * 1000 };
         this.handlers.onCameraGestureMove?.();
@@ -247,6 +273,12 @@ export class InputRouter {
     const p = this.local(e);
     const interactive = this.handlers.isInteractive ? this.handlers.isInteractive() : true;
     const effectiveCancel = cancelled || !interactive;
+    const rightPress = this.rightPress;
+    if (rightPress?.pointerId === e.pointerId) {
+      this.rightPress = null;
+      this.rightDrag ||= effectiveCancel || Math.hypot(p.x - rightPress.start.x, p.y - rightPress.start.y) >= DRAG_THRESHOLD_PX;
+      if (!this.rightDrag) rightPress.openMenu?.();
+    }
     this.pointers.delete(e.pointerId);
     if (!fromLostCapture) {
       try {
@@ -274,7 +306,7 @@ export class InputRouter {
       case "panning":
         if (e.pointerId !== g.pointerId) return;
         this.gesture = { kind: "idle" };
-        if (!effectiveCancel && performance.now() - this.lastMoveAt < 80) {
+        if (!effectiveCancel && (!rightPress || this.rightDrag) && performance.now() - this.lastMoveAt < 80) {
           this.camera.fling(this.velocity.x, this.velocity.y, this.handlers.reduceMotion());
         }
         return;

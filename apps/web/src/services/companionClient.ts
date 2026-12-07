@@ -41,7 +41,7 @@ import { createChatProjection, chatEntryForUi } from "./chatHistory";
 import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./daemonEvents";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
-import { assertValidProjectPatch } from "./projectPatch";
+import { hasDesktopProjectChanges, assertValidProjectPatch } from "./projectPatch";
 import { newClientRequestId, randomId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
@@ -82,7 +82,6 @@ import {
 // ── Compile-time route typing ───────────────────────────────────────────────
 
 type Route = keyof CompanionHttpContract;
-type MethodOf<R extends Route> = R extends `${infer M} ${string}` ? (M extends "GET" | "POST" ? M : never) : never;
 type PathOf<R extends Route> = R extends `${string} ${infer P}` ? P : never;
 type ParamNames<P extends string> = P extends `${string}:${infer Name}/${infer Rest}`
   ? Name | ParamNames<`/${Rest}`>
@@ -96,7 +95,11 @@ type RouteBody<R extends Route> = CompanionHttpContract[R] extends { request: in
 /** Wire shape of a response: `void` routes carry no JSON body. */
 type Wire<T> = [T] extends [void] ? undefined : T;
 type RouteResponse<R extends Route> = Wire<CompanionHttpContract[R]["response"]>;
-type CallArgs<R extends Route> = RouteParams<R> & RouteBody<R> & { query?: URLSearchParams };
+type CallArgs<R extends Route> = RouteParams<R> & RouteBody<R> & {
+  params?: Readonly<Record<string, string>>;
+  body?: unknown;
+  query?: URLSearchParams;
+};
 
 function historySearch(values: Record<string, string | number | boolean | readonly string[] | undefined>): URLSearchParams {
   const search = new URLSearchParams();
@@ -159,6 +162,7 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   folderPicker: false,
   artifactPreview: false,
   workspaceFileRead: false,
+  workspacePathActions: false,
   inlineHtmlProtocol: false,
   usageQuery: true,
   turnHistory: false,
@@ -193,9 +197,16 @@ function companionUpdateBody(
     ...(request.agentWakes !== undefined ? { agentWakes: request.agentWakes } : {}),
     ...(request.agentTurnsPerMinute !== undefined ? { agentTurnsPerMinute: request.agentTurnsPerMinute } : {}),
     ...(request.noWorktrees !== undefined ? { noWorktrees: request.noWorktrees } : {}),
+    ...(request.defaultAutonomyMode !== undefined ? { defaultAutonomyMode: request.defaultAutonomyMode } : {}),
+    ...(request.wakeDebounceSeconds !== undefined ? { wakeDebounceSeconds: request.wakeDebounceSeconds } : {}),
+    ...(request.maxConcurrentTurns !== undefined ? { maxConcurrentTurns: request.maxConcurrentTurns } : {}),
     ...(request.coordinatorSeatId !== undefined ? { coordinatorSeatId: request.coordinatorSeatId } : {}),
     ...(expectedDaemonEpoch !== null ? { expectedDaemonEpoch } : {}),
   };
+}
+
+function remoteDesktopAction(): Promise<never> {
+  return Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "This action requires the desktop app"));
 }
 
 function wsUrl(origin: string): string {
@@ -287,12 +298,9 @@ export function createCompanionClient(): DaemonClient {
     validate: Guard<RouteResponse<R>>,
     expectedDaemonEpoch?: number,
   ): Promise<{ status: number; body: RouteResponse<R> }> {
-    const [method, template] = route.split(" ") as [MethodOf<R>, PathOf<R>];
-    const { params, body, query } = args as {
-      params?: Readonly<Record<string, string>>;
-      body?: unknown;
-      query?: URLSearchParams;
-    };
+    const method = route.startsWith("GET ") ? "GET" : "POST";
+    const template = route.slice(method.length + 1);
+    const { params, body, query } = args;
     const basePath = resolvePath(template, params);
     const queryString = query?.toString() ?? "";
     const path = queryString ? `${basePath}?${queryString}` : basePath;
@@ -539,9 +547,9 @@ export function createCompanionClient(): DaemonClient {
   };
 
   const updateProject = (request: UpdateProjectRequest): Promise<ProjectPod> => {
-    if (request.repoPath !== undefined) {
+    if (hasDesktopProjectChanges(request)) {
       return Promise.reject(
-        new DaemonClientError("UNAVAILABLE_ON_REMOTE", "The Remote Companion cannot change a project's host repository folder"),
+        new DaemonClientError("UNAVAILABLE_ON_REMOTE", "These project settings require the desktop app"),
       );
     }
     try {
@@ -860,6 +868,10 @@ export function createCompanionClient(): DaemonClient {
     setSeatPersona: () => unsupported(TRANSPORT, "Personas"),
     pickDirectory: () => unsupported(TRANSPORT, "Folder dialog"),
     removeWorktree: () => unsupported(TRANSPORT, "Worktrees"),
+    pruneProjectWorktrees: () => remoteDesktopAction(),
+    shelveProjectPod: () => remoteDesktopAction(),
+    resolveWorkspaceFullPath: () => remoteDesktopAction(),
+    openWorkspacePath: () => remoteDesktopAction(),
     listSeatPresets: () => unsupported(TRANSPORT, "Seat presets"),
     createSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),
     updateSeatPreset: () => unsupported(TRANSPORT, "Seat presets"),

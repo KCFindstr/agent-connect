@@ -7,6 +7,7 @@
 //! so Rust, SQLite, and JavaScript `number` round-trip losslessly.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult, RejectionCode};
 
@@ -81,6 +82,29 @@ pub type GrantId = String;
 pub type DeviceId = String;
 pub type ClientRequestId = String;
 pub type PrincipalId = String;
+
+const SEAT_ID_ALPHABET: &[u8] = b"23456789abcdefghjkmnpqrstuvwxyz";
+
+/// Generates an eight-character seat ID from uniformly sampled, unambiguous characters.
+pub fn generate_short_seat_id() -> SeatId {
+    let mut id = String::with_capacity(8);
+    id.push_str("s-");
+    let alphabet_len = SEAT_ID_ALPHABET.len();
+    let sample_limit = 256 - 256 % alphabet_len;
+    while id.len() < 8 {
+        // The first six UUID bytes are fully random, ahead of the version and variant bits.
+        for &byte in &Uuid::new_v4().as_bytes()[..6] {
+            let sample = usize::from(byte);
+            if sample < sample_limit {
+                id.push(char::from(SEAT_ID_ALPHABET[sample % alphabet_len]));
+                if id.len() == 8 {
+                    break;
+                }
+            }
+        }
+    }
+    id
+}
 
 /// Monotonic daemon boot epoch persisted in SQLite `daemon_meta` (`0..=MAX_SAFE_JS_INT`).
 pub type DaemonEpoch = i64;
@@ -176,5 +200,22 @@ impl RedactedSecret {
 impl std::fmt::Debug for RedactedSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("[REDACTED]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_seat_ids_are_typable_and_vary() {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let id = generate_short_seat_id();
+            assert_eq!(id.len(), 8);
+            let suffix = id.strip_prefix("s-").unwrap();
+            assert!(suffix.bytes().all(|byte| SEAT_ID_ALPHABET.contains(&byte)));
+            assert!(ids.insert(id));
+        }
     }
 }

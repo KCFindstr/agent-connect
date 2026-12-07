@@ -1129,6 +1129,9 @@ pub struct ClaudeNormalizerState {
     pub command_entries: Vec<CommandEntry>,
     pub command_catalog_reported: bool,
     pub plan_turn_id: Option<String>,
+    pub task_list_turn_id: Option<String>,
+    pub tasks: Vec<(String, acr_core::runtime::TaskListItem)>,
+    pub pending_task_creates: HashSet<String>,
     pub last_settled_turn: Option<(String, TurnOutcome)>,
     pub known_subagents: HashMap<String, String>, // tool_use_id -> task_id
     pub orphan_child_frames: HashMap<String, Vec<ClaudeInboundFrame>>,
@@ -1271,6 +1274,63 @@ impl ClaudeNormalizerState {
             .clone()
             .or_else(|| self.active_autonomous_wake_id.clone())
             .unwrap_or_else(|| "claude-turn".to_string())
+    }
+
+    fn update_task_list(
+        &mut self,
+        turn_id: &str,
+        tool: &str,
+        tool_id: &str,
+        input: &Value,
+    ) -> Option<DriverEvent> {
+        use crate::protocol::{task_content, task_list, task_status, MAX_TASK_LIST_ITEMS};
+        use acr_core::runtime::{TaskListItem, TaskListItemStatus};
+
+        if self.task_list_turn_id.as_deref() != Some(turn_id) {
+            self.tasks.clear();
+            self.pending_task_creates.clear();
+            self.task_list_turn_id = Some(turn_id.to_owned());
+        }
+        let items = match tool {
+            "TodoWrite" => task_list(input["todos"].as_array()?, "content"),
+            "TaskCreate" if self.tasks.len() < MAX_TASK_LIST_ITEMS => {
+                let content = task_content(input["subject"].as_str()?)?;
+                if self.tasks.iter().any(|(id, _)| id == tool_id) {
+                    return None;
+                }
+                self.pending_task_creates.insert(tool_id.to_owned());
+                self.tasks.push((
+                    tool_id.to_owned(),
+                    TaskListItem {
+                        content,
+                        status: TaskListItemStatus::Pending,
+                    },
+                ));
+                self.tasks.iter().map(|(_, item)| item.clone()).collect()
+            }
+            "TaskUpdate" => {
+                let task_id = input["taskId"].as_str()?;
+                let index = self.tasks.iter().position(|(id, _)| id == task_id)?;
+                if input["status"] == "deleted" {
+                    self.tasks.remove(index);
+                } else {
+                    let item = &mut self.tasks[index].1;
+                    if let Some(status) = input["status"].as_str().and_then(task_status) {
+                        item.status = status;
+                    }
+                    if let Some(content) = input["subject"].as_str().and_then(task_content) {
+                        item.content = content;
+                    }
+                }
+                self.tasks.iter().map(|(_, item)| item.clone()).collect()
+            }
+            _ => return None,
+        };
+        Some(DriverEvent::TaskListUpdated {
+            turn_id: turn_id.to_owned(),
+            source_label: "TodoWrite".into(),
+            items,
+        })
     }
 
     fn record_seen_control_request(&mut self, native_id: NativeRequestId) -> bool {
@@ -2096,6 +2156,30 @@ pub fn normalize_claude_frame(
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
+                        if child_id.is_none()
+                            && matches!(
+                                tool_name.as_str(),
+                                "TodoWrite" | "TaskCreate" | "TaskUpdate"
+                            )
+                        {
+                            if let Some(event) = state.update_task_list(
+                                &turn_id,
+                                &tool_name,
+                                &tool_call_id,
+                                &block["input"],
+                            ) {
+                                out.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Lead,
+                                        origin,
+                                        emitted_at: now,
+                                        event,
+                                    },
+                                ));
+                            }
+                        }
                         if matches!(
                             tool_name.as_str(),
                             "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
@@ -2431,6 +2515,47 @@ pub fn normalize_claude_frame(
                         continue;
                     };
                     let succeeded = block["is_error"].as_bool() != Some(true);
+                    if child_id.is_none() && state.pending_task_creates.remove(id) {
+                        let text = block["content"].as_str().or_else(|| {
+                            block["content"]
+                                .as_array()?
+                                .iter()
+                                .find_map(|value| value["text"].as_str())
+                        });
+                        let task_id = tool_use_result
+                            .as_ref()
+                            .and_then(|value| value["task"]["id"].as_str())
+                            .or_else(|| {
+                                let (_, rest) = text?.split_once("Task #")?;
+                                let (id, _) = rest.split_once(char::is_whitespace)?;
+                                Some(id)
+                            });
+                        if let Some(index) = state.tasks.iter().position(|(key, _)| key == id) {
+                            if !succeeded {
+                                state.tasks.remove(index);
+                                out.push((
+                                    true,
+                                    FencedDriverEvent {
+                                        fence: fence.clone(),
+                                        thread_scope: ThreadScope::Lead,
+                                        origin: state.current_origin(),
+                                        emitted_at: now,
+                                        event: DriverEvent::TaskListUpdated {
+                                            turn_id: state.current_turn_id(),
+                                            source_label: "TodoWrite".into(),
+                                            items: state
+                                                .tasks
+                                                .iter()
+                                                .map(|(_, item)| item.clone())
+                                                .collect(),
+                                        },
+                                    },
+                                ));
+                            } else if let Some(task_id) = task_id {
+                                state.tasks[index].0 = task_id.to_owned();
+                            }
+                        }
+                    }
                     if let Some((tool, input)) =
                         state.pending_edits.remove(id).filter(|_| succeeded)
                     {

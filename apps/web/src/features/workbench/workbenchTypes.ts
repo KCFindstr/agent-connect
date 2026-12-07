@@ -44,6 +44,7 @@ export type WorkbenchTabKind = (typeof WORKBENCH_TAB_KINDS)[number];
 
 export interface WorkbenchTab {
   id: string;
+  duplicateOf?: string;
   kind: WorkbenchTabKind;
   title: string;
   seatId?: SeatId;

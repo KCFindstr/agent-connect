@@ -1,6 +1,7 @@
 /** Project-Pod settings (collaboration, identity, budget caps) and Guild Whiteboard posts / quests. */
 import type { ApprovalMode, CampusSnapshot, ProjectId, ProjectPod, SeatId, WhiteboardPost, WhiteboardTask } from "@acr/shared-types";
 
+import { hasDesktopProjectChanges } from "../../services/projectPatch";
 import { translateCurrent } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import {
@@ -357,7 +358,7 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
         return null;
       }
       // Reject the entire patch at the store boundary rather than silently stripping a forbidden repo edit (P2 #2).
-      if (request.repoPath !== undefined && !capabilities.projectRepoPathEdit) {
+      if (hasDesktopProjectChanges(request) && !capabilities.projectRepoPathEdit) {
         reportError(
           new DaemonClientError("UNAVAILABLE_ON_REMOTE", translateCurrent("showcase.identity.repoRemoteNote")),
         );
@@ -434,6 +435,38 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       } finally {
         adjustSaving(origin, request.projectId, -1);
       }
+    },
+
+    pruneProjectWorktrees: async (projectId) => {
+      const epoch = get().confirmedEpoch;
+      if (epoch === null) return null;
+      const origin = captureScopeOrigin(get, epoch);
+      try {
+        const result = await origin.client.pruneProjectWorktrees(projectId);
+        return isScopeOriginActive(get, origin) ? result : null;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) reportError(error);
+        return null;
+      }
+    },
+
+    shelveProjectPod: async (projectId) => {
+      const epoch = get().confirmedEpoch;
+      if (epoch === null) return null;
+      const origin = captureScopeOrigin(get, epoch);
+      return enqueueProject(origin, projectId, async () => {
+        if (!isScopeOriginActive(get, origin)) return null;
+        try {
+          const project = await origin.client.shelveProjectPod(projectId, epoch);
+          const snapshot = await origin.client.getCampusSnapshot();
+          if (!isScopeOriginActive(get, origin)) return null;
+          get().setSnapshot(snapshot);
+          return project;
+        } catch (error) {
+          if (isScopeOriginActive(get, origin)) reportError(error);
+          return null;
+        }
+      });
     },
 
     setProjectCoordinator: (projectId, coordinatorSeatId) =>

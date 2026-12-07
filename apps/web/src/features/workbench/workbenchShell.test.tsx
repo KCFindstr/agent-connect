@@ -5,8 +5,10 @@
  */
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { seedSeats } from "../../services/demo/seedCampus";
 import { PanelResizeHandle } from "../../ui";
 import type { ResizeHandleProps } from "../../ui";
+import { InspectorQuickJumps } from "../inspector/InspectorChrome";
 import { DraftContextStrip } from "../inspector/composer/DraftContextStrip";
 import { useUiStore } from "../../stores/uiStore";
 import { WorkbenchActivityRail } from "./WorkbenchActivityRail";
@@ -32,6 +34,16 @@ function assert(cond: unknown, msg: string): asserts cond {
 
 export function runWorkbenchShellTests(): { passed: number } {
   let passed = 0;
+
+  {
+    const markup = renderToStaticMarkup(<InspectorQuickJumps seat={seedSeats()[0]!} runtime={null} paneKind="changes" />);
+    assert((markup.match(/<button\b/g) ?? []).length === 5, "seat header has five quick jumps");
+    for (const label of ["Conversation", "Profile", "Subagents", "Changes", "Reward"]) {
+      assert(markup.includes(`aria-label="${label}"`), `seat header includes ${label}`);
+    }
+    assert(markup.includes('aria-label="Changes" title="Changes" aria-current="page"'), "Changes is highlighted on the changes pane");
+    passed += 1;
+  }
 
   // 1. Docked geometry keeps the campus gutter and never leaves the window.
   {

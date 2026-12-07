@@ -1,7 +1,7 @@
 /** Core shell, common UI, HUD, activity timeline, command palette, search, ledgers, stats, history, chains, and mobile/companion shell. */
 export const enCore = {
   // ── app ───────────────────────────────────────────────────
-  "app.title": "Agent Connect: Re:Code",
+  "app.title": "Agent Connect! Re: Code",
   "app.tagline": "A sunlit guildhouse for your coding companions",
 
   // ── common ────────────────────────────────────────────────
@@ -40,7 +40,7 @@ export const enCore = {
   "hud.openNotices": "Notice board",
   "hud.buildMode": "Build",
   "hud.quests": "Quests",
-  "hud.guildName": "Re:Code Guildhouse",
+  "hud.guildName": "Re: Code Guildhouse",
   "hud.toolbar": "Guild controls",
   "hud.mode.tauri": "Daemon",
   "hud.mode.companion": "Companion",
@@ -89,7 +89,7 @@ export const enCore = {
   "hud.rail.canvas": "Canvas controls",
   "hud.rail.system": "System",
   "hud.updateAvailable": "Update v{version}",
-  "hud.updateAvailableHint": "Agent Connect: Re:Code v{version} is available. Click to open Settings > About.",
+  "hud.updateAvailableHint": "Agent Connect! Re: Code v{version} is available. Click to open Settings > About.",
   "hud.daemon.unauthorized": "Companion session expired · unlock again",
 
   // ── activity ──────────────────────────────────────────────
@@ -616,6 +616,7 @@ export const enCore = {
   "workbench.tabMenu.label": "Tab actions",
   "workbench.tabMenu.pin": "Pin Tab",
   "workbench.tabMenu.splitRight": "Split Right",
+  "workbench.tabMenu.duplicate": "Duplicate Tab",
   "workbench.tabMenu.moveLeft": "Move Left",
   "workbench.tabMenu.moveRight": "Move Right",
   "workbench.tabMenu.close": "Close",
@@ -633,8 +634,7 @@ export const enCore = {
 
   // ── richOutput ────────────────────────────────────────────
   "richOutput.html.title": "Interactive HTML Preview",
-  "richOutput.html.collapse": "Collapse",
-  "richOutput.html.expand": "Expand",
+  "richOutput.html.renderPreview": "Render preview: {title}",
   "richOutput.html.source": "Source",
   "richOutput.html.preview": "Preview",
   "richOutput.html.pinToArtifacts": "Pin to Artifacts",
@@ -662,4 +662,22 @@ export const enCore = {
   "fileViewer.error": "Could not load this workspace file.",
   "fileViewer.copyPath": "Copy path",
   "fileViewer.lineRange": "Lines {start}-{end}",
+
+  "chat.taskList.title": "Live task list",
+  "chat.taskList.progress": "{completed} of {total} complete",
+  "chat.taskList.expand": "Expand task list",
+  "chat.taskList.collapse": "Collapse task list",
+  "chat.taskList.inProgress": "In progress",
+  "chat.taskList.completed": "Completed",
+  "chat.taskList.pending": "Pending",
+  "chat.taskList.source": "Source: {source}",
+  "artifacts.copyFullPath": "Copy full path",
+  "artifacts.copiedFullPath": "Full path copied",
+  "artifacts.openInEditor": "Open in editor",
+  "artifacts.revealInFolder": "Show in folder",
+  "changes.askPeerReview": "Ask for peer review",
+  "changes.peerReviewTitle": "Ask a peer to review this diff",
+  "changes.peerReviewPlaceholder": "Find a companion",
+  "changes.peerReviewEmpty": "No peers available",
+  "changes.peerReviewSent": "Review draft added for {name}",
 } as const satisfies Readonly<Record<string, string>>;

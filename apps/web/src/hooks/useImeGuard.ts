@@ -8,8 +8,8 @@ const IME_PROCESS_KEY_CODE = 229;
 
 /**
  * After `compositionend`, keystrokes stay "composing" for this long. WebKit and some Windows IMEs
- * (Microsoft Pinyin, Sogou) deliver the commit Enter keydown — and the implicit form submission it
- * triggers — after `compositionend`, sometimes in a later task than a zero-delay timer covers.
+ * (Microsoft Pinyin, Sogou) deliver the commit Enter keydown, and the implicit form submission it
+ * triggers, after `compositionend`, sometimes in a later task than a zero-delay timer covers.
  */
 export const IME_COMMIT_WINDOW_MS = 50;
 
@@ -38,7 +38,7 @@ export interface CompositionHandlers {
 }
 
 export interface ImeGuard {
-  /** Explicit composition flag — spread `compositionHandlers` onto the input (or its `<form>`). */
+  /** Explicit composition flag, spread `compositionHandlers` onto the input (or its `<form>`). */
   composingRef: Readonly<RefObject<boolean>>;
   compositionHandlers: CompositionHandlers;
   isComposing: (event: KeyboardLikeEvent) => boolean;

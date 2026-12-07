@@ -24,7 +24,7 @@ const ECL_M_FORMAT_BITS = 0;
 export interface QrMatrix {
   version: number;
   size: number;
-  /** `modules[y][x]` — true = dark. */
+  /** `modules[y][x]`, true = dark. */
   modules: boolean[][];
 }
 

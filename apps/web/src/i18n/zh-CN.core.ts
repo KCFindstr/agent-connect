@@ -3,7 +3,7 @@ import type { enCore } from "./en.core";
 /** 核心界面、通用文案、HUD、活动动态、命令面板、搜索、账本、统计、历史、任务链与随行外壳。 */
 export const zhCNCore = {
   // ── app ───────────────────────────────────────────────────
-  "app.title": "Agent Connect: Re:Code",
+  "app.title": "Agent Connect! Re: Code",
   "app.tagline": "为你的编程伙伴们打造的阳光公会小屋",
 
   // ── common ────────────────────────────────────────────────
@@ -42,7 +42,7 @@ export const zhCNCore = {
   "hud.openNotices": "公告栏",
   "hud.buildMode": "建造",
   "hud.quests": "任务",
-  "hud.guildName": "Re:Code 公会小屋",
+  "hud.guildName": "Re: Code 公会小屋",
   "hud.toolbar": "公会控制",
   "hud.mode.tauri": "守护进程",
   "hud.mode.companion": "远程随行",
@@ -91,7 +91,7 @@ export const zhCNCore = {
   "hud.rail.canvas": "画布控制",
   "hud.rail.system": "系统",
   "hud.updateAvailable": "更新 v{version}",
-  "hud.updateAvailableHint": "Agent Connect: Re:Code v{version} 已发布，点击打开「设置 > 关于」查看更新。",
+  "hud.updateAvailableHint": "Agent Connect! Re: Code v{version} 已发布，点击打开「设置 > 关于」查看更新。",
   "hud.daemon.unauthorized": "随行会话已过期 · 请重新解锁",
 
   // ── activity ──────────────────────────────────────────────
@@ -257,7 +257,7 @@ export const zhCNCore = {
   "errors.code.too_many_attachments": "一条消息附加的文件太多了。",
   "errors.code.attachment_unreadable": "无法读取这个文件。",
   "errors.code.attachment_store_full": "附件存储已满，请在「数据与状态」里清理旧附件。",
-  "errors.code.files_not_steerable": "回合进行中无法添加文件，请随下一条消息发送。",
+  "errors.code.files_not_steerable": "轮次进行中无法添加文件，请随下一条消息发送。",
   "errors.code.INVALID_STATE_TRANSITION": "当前状态下无法这样做。",
   "errors.code.INVALID_INPUT": "请求中有内容无效，请检查后重试。",
   "errors.code.IDEMPOTENCY_CONFLICT": "这个请求已用不同的内容发送过。",
@@ -618,6 +618,7 @@ export const zhCNCore = {
   "workbench.tabMenu.label": "标签页操作",
   "workbench.tabMenu.pin": "固定标签页",
   "workbench.tabMenu.splitRight": "向右拆分",
+  "workbench.tabMenu.duplicate": "复制标签页",
   "workbench.tabMenu.moveLeft": "向左移动",
   "workbench.tabMenu.moveRight": "向右移动",
   "workbench.tabMenu.close": "关闭",
@@ -635,8 +636,7 @@ export const zhCNCore = {
 
   // ── richOutput ────────────────────────────────────────────
   "richOutput.html.title": "交互式 HTML 预览",
-  "richOutput.html.collapse": "折叠",
-  "richOutput.html.expand": "展开",
+  "richOutput.html.renderPreview": "渲染预览：{title}",
   "richOutput.html.source": "源码",
   "richOutput.html.preview": "预览",
   "richOutput.html.pinToArtifacts": "固定到产物",
@@ -664,4 +664,22 @@ export const zhCNCore = {
   "fileViewer.error": "无法加载此工作区文件。",
   "fileViewer.copyPath": "复制路径",
   "fileViewer.lineRange": "第 {start}-{end} 行",
+
+  "chat.taskList.title": "实时任务清单",
+  "chat.taskList.progress": "已完成 {completed}/{total} 项",
+  "chat.taskList.expand": "展开任务清单",
+  "chat.taskList.collapse": "收起任务清单",
+  "chat.taskList.inProgress": "进行中",
+  "chat.taskList.completed": "已完成",
+  "chat.taskList.pending": "待处理",
+  "chat.taskList.source": "来源：{source}",
+  "artifacts.copyFullPath": "复制完整路径",
+  "artifacts.copiedFullPath": "已复制完整路径",
+  "artifacts.openInEditor": "在编辑器中打开",
+  "artifacts.revealInFolder": "在文件夹中显示",
+  "changes.askPeerReview": "请求伙伴审阅",
+  "changes.peerReviewTitle": "请伙伴审阅此差异",
+  "changes.peerReviewPlaceholder": "查找伙伴",
+  "changes.peerReviewEmpty": "没有可审阅的伙伴",
+  "changes.peerReviewSent": "已为 {name} 添加审阅草稿",
 } as const satisfies Readonly<Record<keyof typeof enCore, string>>;

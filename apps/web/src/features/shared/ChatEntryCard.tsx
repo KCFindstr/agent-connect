@@ -1,5 +1,5 @@
 /** One chat timeline entry: messages, collapsible tool calls & diffs, inter-agent cards, command results. */
-import { ArrowLeftRight, ListChecks, Terminal, Wrench } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, ListChecks, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
@@ -123,11 +123,13 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
 
 function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
+  const outgoing = entry.direction === "to";
+  const DirectionIcon = outgoing ? ArrowUpRight : ArrowDownLeft;
   return (
     <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
       <div className="mb-1 flex items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
-        <ArrowLeftRight size={13} aria-hidden="true" className="flex-none" />
-        {t(entry.direction === "to" ? "chat.exchange.to" : "chat.exchange.from", { name: entry.peerLabel })}
+        <DirectionIcon size={14} strokeWidth={2.4} aria-hidden="true" className={cx("flex-none", outgoing ? "text-sky-deep" : "text-lavender-deep")} />
+        {t(outgoing ? "chat.exchange.to" : "chat.exchange.from", { name: entry.peerLabel })}
         <GuildBadge size="sm" tone="lavender" variant="outline" className="ms-auto">
           {t(`projectTalk.mode.${entry.mode}`)}
         </GuildBadge>

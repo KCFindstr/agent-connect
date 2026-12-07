@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Agent Connect: Re:Code — Reusable 2D Asset Pipeline (slice_and_pack.py)
+Agent Connect: Re:Code - Reusable 2D Asset Pipeline (slice_and_pack.py)
 
 Capabilities:
   1. Flood-fill `#00FF00` chroma-key background removal with adaptive corner sampling,
@@ -452,7 +452,7 @@ def build_pack_manifest(pack_dir: Path) -> Dict[str, Any]:
     manifest = {
         "schemaVersion": "1.0.0",
         "packId": pack_dir.name,
-        "name": "Agent Connect: Re:Code — Default Sunlit Guildhouse Pack",
+        "name": "Agent Connect: Re:Code - Default Sunlit Guildhouse Pack",
         "license": "CC BY-NC-SA 4.0",
         "style": "Princess Connect! Re:Dive–inspired sunlit anime Guildhouse (#4A3528 cel lineart)",
         "manifests": manifests,

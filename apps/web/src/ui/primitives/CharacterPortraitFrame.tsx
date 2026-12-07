@@ -22,6 +22,7 @@ const SIZE_PX: Readonly<Record<PortraitSize, number>> = {
 };
 
 export interface CharacterPortraitFrameProps {
+  as?: "div" | "span";
   /** `canonicalModelFamily` or model slug, resolved onto the art-pack portrait. */
   family: string;
   /** Seat display name (accessible label + fallback monogram). */
@@ -45,6 +46,7 @@ export interface CharacterPortraitFrameProps {
  * live state halo, role monogram badge, and a stylized fallback if the art fails.
  */
 export function CharacterPortraitFrame({
+  as: Element = "div",
   family,
   name,
   seatRole = "worker",
@@ -71,7 +73,7 @@ export function CharacterPortraitFrame({
   const ratio = reported != null && Number.isFinite(reported) ? Math.max(0, Math.min(1, reported)) : 0;
 
   return (
-    <div
+    <Element
       role="img"
       aria-label={usage ? label + " · " + usage.label : label}
       data-state={animationState ?? undefined}
@@ -130,6 +132,6 @@ export function CharacterPortraitFrame({
       {animationState === "idle_sleeping" ? (
         <span className="pcr-portrait-bubble pcr-portrait-bubble--sleep">z</span>
       ) : null}
-    </div>
+    </Element>
   );
 }

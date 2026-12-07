@@ -21,6 +21,7 @@ import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
 import { isImageMime, pathBasename, pathExtension, useBase64ObjectUrl } from "../shared/richMedia";
 import { useClientQuery } from "../shared/useClientQuery";
+import { WorkspacePathButtons } from "../shared/workspacePathActions";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
 
@@ -179,6 +180,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
       >
         <Copy />
       </GuildButton>
+      <WorkspacePathButtons target={projectId !== undefined && relPath !== undefined ? { projectId, relPath, seatId } : null} />
       {enabled ? (
         <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("common.refresh")} title={t("common.refresh")} onClick={query.reload}>
           <RotateCw />

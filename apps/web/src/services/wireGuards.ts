@@ -9,7 +9,7 @@ import type {
   AttributedContextBlock, CancelQueuedPromptResult,
   CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
-  CompanionProjectSummary, CompanionWsEvent, DaemonEvent, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
+  CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
   SearchHit, SearchPage, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
@@ -104,16 +104,29 @@ export const isApprovalFullPayloadView: Guard<ApprovalFullPayloadView> = (v): v 
   (v.allowedChoices === undefined || arrayOf(isApprovalChoice)(v.allowedChoices)) &&
   (v.payload === undefined || isPendingRequestPayload(v.payload));
 
+const isTaskStatus = oneOf<TaskListItemStatus>(["pending", "in_progress", "completed"]);
+const isAutonomyMode = oneOf<AutonomyMode>(["living", "work_focused", "silent"]);
+export const isLiveTaskList: Guard<LiveTaskList> = (v): v is LiveTaskList =>
+  isRecord(v) && isNeStr(v.turnId) && isNeStr(v.sourceLabel) && isTime(v.updatedAt) &&
+  Array.isArray(v.items) && v.items.length <= 50 &&
+  v.items.every((item) => isRecord(item) && isNeStr(item.content) && isTaskStatus(item.status));
+
 export const isCompanionProjectSummary: Guard<CompanionProjectSummary> = (v): v is CompanionProjectSummary =>
   isRecord(v) && isNeStr(v.id) && isStr(v.name) && isStr(v.accentColor) && isStr(v.shapeGlyph) &&
   isCollaborationMode(v.collaborationMode) && isBool(v.trusted) &&
   v.repoPath === undefined && v.repoTrustHash === undefined && v.projectSettings === undefined &&
+  v.customInstructionsMd === undefined && v.worktreeBaseBranch === undefined &&
+  v.worktreeBranchPrefix === undefined && v.autoCleanupWorktreesOnRetire === undefined &&
+  (v.defaultAutonomyMode == null || isAutonomyMode(v.defaultAutonomyMode)) &&
+  (v.wakeDebounceSeconds == null || (isCount(v.wakeDebounceSeconds) && v.wakeDebounceSeconds <= 300)) &&
+  (v.maxConcurrentTurns == null || (isPos(v.maxConcurrentTurns) && v.maxConcurrentTurns <= 16)) &&
   isOptApprovalMode(v.defaultApprovalMode) && isBool(v.agentWakes) &&
   (v.agentTurnsPerMinute === null || isPos(v.agentTurnsPerMinute)) && isBool(v.noWorktrees) &&
   (v.coordinatorSeatId === null || isNeStr(v.coordinatorSeatId)) && isCount(v.policyRevision);
 
 const isCompanionSeat = (v: unknown): boolean =>
   isRecord(v) && isNeStr(v.seatId) && isNeStr(v.projectId) && isStr(v.displayName) &&
+  (v.activeTaskList == null || isLiveTaskList(v.activeTaskList)) &&
   (!isRecord(v.workspace) || v.workspace.displayPath === undefined);
 
 const isPendingSummary = (v: unknown): boolean =>
@@ -315,8 +328,9 @@ export const isChatHistoryAround: Guard<ChatHistoryAroundWireResult> = (v): v is
 
 export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
   if (!isRecord(v) || !isStr(v.kind)) return false;
-  switch (v.kind as DaemonEvent["kind"]) {
+  switch (v.kind) {
     case "campus_updated": return isCount(v.daemonEpoch) && isStr(v.reason);
+    case "seat_task_list_updated": return isNeStr(v.seatId) && (v.taskList === null || isLiveTaskList(v.taskList));
     case "seat_runtime_updated": return isNeStr(v.seatId) && isStr(v.derivedAnimation);
     case "approval_requested": return isNeStr(v.approvalId) && isNeStr(v.seatId) && isStr(v.title);
     case "approval_resolved": return isNeStr(v.approvalId) && isNeStr(v.seatId);
@@ -348,7 +362,7 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
 
 export const isCompanionWsFrame: Guard<CompanionWsEvent> = (v): v is CompanionWsEvent => {
   if (!isRecord(v) || !isStr(v.kind)) return false;
-  switch (v.kind as CompanionWsEvent["kind"]) {
+  switch (v.kind) {
     case "hello": return isCount(v.daemonEpoch);
     case "snapshot_refresh":
     case "heartbeat": return true;

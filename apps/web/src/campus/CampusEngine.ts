@@ -2375,6 +2375,10 @@ export class CampusEngine {
     return {
       isInteractive: () => this.status === "ready",
       hitTest: (sx, sy) => this.hitTestScreen(sx, sy),
+      onSeatContextMenu: (seatId, clientX, clientY) => {
+        this.clearHoverState();
+        this.callbacks.onSeatContextMenu?.(seatId, clientX, clientY);
+      },
       isBuildPlacing: () => this.status === "ready" && this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
       isTileBrushing: () =>
         this.status === "ready" && this.build.enabled && (this.isTileBrushDraft() || this.isRugDraft()) && this.objectDragId === null,

@@ -1,5 +1,5 @@
 /**
- * Guild Pocket Companion — the phone (<640px) game HUD: compact top bar, one tab panel, and five
+ * Guild Pocket Companion, the phone (<640px) game HUD: compact top bar, one tab panel, and five
  * bottom tabs (Squad · Approvals · Chat · Campus · Stats). Modals (Whiteboard, Treasury, Settings)
  * still open on top as full-screen sheets.
  */

@@ -37,6 +37,7 @@ import {
 import { copyToClipboard } from "./clipboard";
 import { formatBytes, useFormatters } from "./format";
 import { mentionArtifactInChat } from "./mentionInChat";
+import { WorkspacePathButtons } from "./workspacePathActions";
 
 export interface ArtifactViewState {
   previewOpen: boolean;
@@ -282,6 +283,13 @@ export function ArtifactCard({
         <GuildButton size="xs" variant="ghost" leadingIcon={<Copy />} onClick={() => copyToClipboard(relPath)}>
           {t("whiteboard.artifacts.copyPath")}
         </GuildButton>
+        <WorkspacePathButtons
+          target={
+            artifact.provenance?.kind !== "generated" && relPath
+              ? { projectId: artifact.projectId, relPath, seatId: artifact.pinnedBySeatId ?? undefined }
+              : null
+          }
+        />
         {canMention ? (
           <GuildButton size="xs" variant="ghost" leadingIcon={<AtSign />} onClick={() => mentionArtifactInChat(artifact)}>
             {t("artifacts.mentionInChat")}

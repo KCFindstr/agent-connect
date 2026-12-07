@@ -337,6 +337,34 @@
     color: var(--color-ink);
     font-weight: 800;
   }
+  .pcr-menu-item[aria-current="true"] {
+    color: var(--color-ink);
+    font-weight: 800;
+  }
+  .pcr-menu-item[aria-current="true"] > svg {
+    color: var(--color-gold-deep);
+  }
+  .pcr-menu-item--danger {
+    color: var(--color-rose-deep);
+  }
+  .pcr-menu-item--danger:hover,
+  .pcr-menu-item--danger:focus-visible {
+    background: color-mix(in srgb, var(--color-rose-hi) 22%, var(--color-parchment-elevated));
+    color: var(--color-rose-deep);
+  }
+  .pcr-menu-item:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+  .pcr-menu-item:disabled:hover {
+    background: transparent;
+  }
+  .pcr-menu-separator {
+    flex: none;
+    height: 1px;
+    margin: 3px 4px;
+    background: color-mix(in srgb, var(--color-gold) 55%, transparent);
+  }
   .pcr-menu-code {
     display: inline-flex;
     flex: none;

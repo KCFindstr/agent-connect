@@ -652,7 +652,7 @@ impl DefaultCompanionAuthService {
         }
 
         // Preserve mandatory desktop resource restrictions (`project:<id>`, `seat:<id>`)
-        // independently of requested action scopes — an enrolling client can narrow actions or
+        // independently of requested action scopes - an enrolling client can narrow actions or
         // further narrow resources, NEVER drop a desktop resource restriction to gain unrestricted
         // campus access (P0-07)!
         let effective_scopes: Vec<String> = if requested_scopes.is_empty() {

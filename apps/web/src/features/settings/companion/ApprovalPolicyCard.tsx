@@ -2,7 +2,7 @@
  * Remote approval policy (what a phone may approve) + passkey step-up for high-risk actions.
  * The policy is daemon-enforced and editable only where settings can be written (not from a phone).
  * Passkeys / step-up are shown as switches only in the Demo Sandbox (simulated, badged); elsewhere
- * they stay off with a note until the daemon enforces them — a browser-only toggle would be a lie.
+ * they stay off with a note until the daemon enforces them, a browser-only toggle would be a lie.
  */
 import type { RemoteApprovalPolicy } from "@acr/shared-types";
 import { Fingerprint, ShieldHalf } from "lucide-react";

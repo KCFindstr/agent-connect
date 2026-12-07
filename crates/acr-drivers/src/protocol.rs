@@ -795,6 +795,11 @@ pub enum DriverEvent {
     CheckpointRecorded {
         turn_id: String,
     },
+    TaskListUpdated {
+        turn_id: String,
+        source_label: String,
+        items: Vec<acr_core::runtime::TaskListItem>,
+    },
     PlanUpdated {
         turn_id: String,
         text: String,
@@ -882,4 +887,44 @@ pub struct ProcessTreeTerminationProof {
     pub process_tree_id: Option<String>,
     pub verified_dead: bool,
     pub verified_at: DateTime<Utc>,
+}
+
+pub(crate) const MAX_TASK_LIST_ITEMS: usize = 50;
+
+pub(crate) fn task_status(raw: &str) -> Option<acr_core::runtime::TaskListItemStatus> {
+    use acr_core::runtime::TaskListItemStatus::*;
+    match raw {
+        "pending" => Some(Pending),
+        "in_progress" | "inProgress" => Some(InProgress),
+        "completed" => Some(Completed),
+        _ => None,
+    }
+}
+
+pub(crate) fn task_content(raw: &str) -> Option<String> {
+    let clean = acr_core::redaction::strip_bidi_overrides(raw);
+    let clean = acr_core::redaction::redact_sensitive_text(&clean);
+    let line = clean
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let line = crate::edit_report::bounded(&line, 512);
+    (!line.is_empty()).then_some(line)
+}
+
+pub(crate) fn task_list(
+    entries: &[serde_json::Value],
+    label_key: &str,
+) -> Vec<acr_core::runtime::TaskListItem> {
+    entries
+        .iter()
+        .take(MAX_TASK_LIST_ITEMS)
+        .filter_map(|entry| {
+            Some(acr_core::runtime::TaskListItem {
+                content: task_content(entry[label_key].as_str()?)?,
+                status: task_status(entry["status"].as_str()?)?,
+            })
+        })
+        .collect()
 }

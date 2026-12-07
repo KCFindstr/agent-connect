@@ -1436,3 +1436,68 @@ pub async fn allow_artifact_external_assets(
         .allow_artifact_external_assets(project_id, artifact_id)
         .map_err(|error| error.to_wire_rejection())
 }
+
+#[tauri::command]
+pub async fn prune_project_worktrees(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+) -> Result<acr_daemon::workspaces::PruneWorktreesResult, CoreRejection> {
+    daemon
+        .prune_project_worktrees(&Principal::Desktop, &project_id)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn shelve_project_pod(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<ProjectPod, CoreRejection> {
+    daemon
+        .shelve_project_pod(&Principal::Desktop, &project_id, expected_daemon_epoch)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn resolve_workspace_full_path(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    seat_id: Option<SeatId>,
+    rel_path: String,
+) -> Result<String, CoreRejection> {
+    crate::window_settings::require_main_window(window.label())?;
+    daemon
+        .resolve_workspace_full_path(
+            &Principal::Desktop,
+            &project_id,
+            seat_id.as_deref(),
+            &rel_path,
+        )
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn open_workspace_path(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    seat_id: Option<SeatId>,
+    rel_path: String,
+    mode: acr_daemon::state::WorkspacePathMode,
+) -> Result<(), CoreRejection> {
+    crate::window_settings::require_main_window(window.label())?;
+    daemon
+        .open_workspace_path(
+            &Principal::Desktop,
+            &project_id,
+            seat_id.as_deref(),
+            &rel_path,
+            mode,
+        )
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}

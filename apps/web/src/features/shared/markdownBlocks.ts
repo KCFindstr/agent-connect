@@ -2,7 +2,7 @@
  * Pure block parser behind `MarkdownLite` (P0-02).
  *
  * Every line is classified by ONE predicate (`classifyLine`), and both the block dispatcher and every
- * "keep consuming" loop use that same classification — so a line can never be rejected by one branch
+ * "keep consuming" loop use that same classification, so a line can never be rejected by one branch
  * and refused by the next. Each outer iteration is additionally checked for strict forward progress
  * (`index > start`); should a future edit ever break that, the line is consumed as text instead of
  * spinning. Input size and block count are bounded so rendering stays cheap even for hostile input.

@@ -49,7 +49,15 @@ macro_rules! ready_queued_operations {
                 SELECT o.op_id, o.queue_priority, o.kind, o.created_at_ms, o.queue_rowid
                 FROM queued_after_cleanup o
                 JOIN seat_instances s ON s.seat_id = o.seat_id
+                JOIN projects p ON p.id = s.project_id
                 WHERE o.queue_claimed_epoch IS NULL
+                  AND (p.max_concurrent_turns IS NULL OR (
+                      SELECT COUNT(*) FROM operations live
+                      JOIN seat_instances member ON member.seat_id = live.seat_id
+                      WHERE member.project_id = p.id
+                        AND (live.state IN ('dispatching', 'accepted', 'cancelling')
+                             OR (live.state = 'indeterminate' AND live.process_ended = 0))
+                  ) < p.max_concurrent_turns)
                   AND (o.kind != 'user_prompt' OR o.seat_id NOT IN (SELECT value FROM json_each(?1)))
                   AND NOT EXISTS (SELECT 1 FROM queued_after_cleanup steer
                                   WHERE steer.seat_id = o.seat_id AND steer.queue_claimed_epoch IS NOT NULL)

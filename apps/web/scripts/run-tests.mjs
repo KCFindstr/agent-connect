@@ -21,6 +21,9 @@ try {
   const themeRes = themeMod.runThemeTests();
   console.log(`PASS theme.test.ts (${themeRes.passed} groups)`);
 
+  const uiStoreMod = await server.ssrLoadModule("/src/stores/uiStore.test.ts");
+  console.log(`PASS uiStore.test.ts (${uiStoreMod.runUiStoreTests().passed} groups)`);
+
   const hoverMod = await server.ssrLoadModule("/src/campus/hoverTiming.test.ts");
   const hoverRes = hoverMod.runHoverTimingTests();
   console.log(`PASS hoverTiming.test.ts (${hoverRes.passed} groups)`);
@@ -100,6 +103,15 @@ try {
 
   const deliverCommentsMod = await server.ssrLoadModule("/src/features/review/deliverComments.test.ts");
   console.log(`PASS deliverComments.test.ts (${deliverCommentsMod.runDeliverCommentsTests().passed} groups)`);
+
+  for (const [path, suite] of [
+    ["/src/features/review/peerDiffReview.test.ts", "runPeerDiffReviewTests"],
+    ["/src/stores/liveTaskList.test.ts", "runLiveTaskListTests"],
+    ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],
+  ]) {
+    const test = await server.ssrLoadModule(path);
+    console.log(`PASS ${path.split("/").at(-1)} (${test[suite]().passed} groups)`);
+  }
 
   const imageCanvasMod = await server.ssrLoadModule("/src/features/review/imageAnnotationCanvas.test.ts");
   console.log(`PASS imageAnnotationCanvas.test.ts (${(await imageCanvasMod.runImageAnnotationCanvasTests()).passed} groups)`);

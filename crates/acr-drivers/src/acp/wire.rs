@@ -1797,6 +1797,24 @@ pub fn normalize_acp_frame(
                     state.actual_model = Some(model);
                 }
             }
+            AcpSessionUpdate::Plan { entries } if origin == EventOrigin::LiveTurn => {
+                if let Some(turn_id) = &state.active_turn_id {
+                    out.events.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::TaskListUpdated {
+                                turn_id: turn_id.clone(),
+                                source_label: "Agent plan".into(),
+                                items: crate::protocol::task_list(&entries, "content"),
+                            },
+                        },
+                    ));
+                }
+            }
             AcpSessionUpdate::AgentThoughtChunk { .. }
             | AcpSessionUpdate::Plan { .. }
             | AcpSessionUpdate::CurrentModeUpdate { .. }

@@ -217,6 +217,28 @@ export interface PromptOptions {
   steer: { supported: boolean; files: boolean };
   attachments: Record<AttachmentKind, "native" | "path" | "none"> | null;
 }
+export type TaskListItemStatus = "pending" | "in_progress" | "completed";
+
+export interface TaskListItem {
+  content: string;
+  status: TaskListItemStatus;
+}
+
+export interface LiveTaskList {
+  turnId: string;
+  sourceLabel: string;
+  items: TaskListItem[];
+  updatedAt: IsoTimestamp;
+}
+
+export interface PruneWorktreesResult {
+  removedCount: number;
+  skippedDirtyCount: number;
+  errors: string[];
+}
+
+export type WorkspacePathMode = "editor" | "reveal";
+
 export interface SeatRuntimeSnapshot {
   rewind?: RewindSupport | null;
   promptOptions?: PromptOptions | null;
@@ -226,6 +248,7 @@ export interface SeatRuntimeSnapshot {
   binding: SessionBindingState;
   fence: SessionFence;
   userPaused: boolean;
+  activeTaskList?: LiveTaskList | null;
   activeOperation: OperationRecord | null;
   pendingApprovals: ApprovalRecord[];
   writerLease: WorkspaceWriterLease | null;

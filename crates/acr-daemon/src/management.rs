@@ -261,6 +261,25 @@ impl DaemonHandle {
             .await;
         self.management_updated("seat_retirement_updated");
         if let Ok(seat) = &seat {
+            if self
+                .store()
+                .get_project(&seat.project_id)
+                .await
+                .is_ok_and(|project| project.auto_cleanup_worktrees_on_retire)
+            {
+                match self
+                    .prune_clean_worktrees(&seat.project_id, Some(&seat.seat_id))
+                    .await
+                {
+                    Ok(result) if !result.errors.is_empty() => {
+                        tracing::warn!(seat_id, errors = ?result.errors, "retired seat worktree cleanup failed")
+                    }
+                    Err(error) => {
+                        tracing::warn!(seat_id, %error, "retired seat worktree cleanup failed")
+                    }
+                    _ => {}
+                }
+            }
             self.project_actions_updated(&seat.project_id);
         }
         seat

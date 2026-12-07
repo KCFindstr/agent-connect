@@ -76,6 +76,9 @@ import type {
   DerivedAnimationState,
   PendingRequestPayload,
   SeatRuntimeSnapshot,
+  LiveTaskList,
+  PruneWorktreesResult,
+  WorkspacePathMode,
   ThreadScope,
   ProjectWorktree,
   RemoveWorktreeOutcome,
@@ -141,6 +144,9 @@ export interface CompanionProjectSummary {
   agentWakes: boolean;
   agentTurnsPerMinute: number | null;
   noWorktrees: boolean;
+  defaultAutonomyMode?: AutonomyMode | null;
+  wakeDebounceSeconds?: number | null;
+  maxConcurrentTurns?: number | null;
   coordinatorSeatId: SeatId | null;
   policyRevision: PolicyRevision;
   rugBounds?: ProjectRugBounds | null;
@@ -149,6 +155,7 @@ export interface CompanionProjectSummary {
 /** Scope-filtered Companion seat summary hydrating live `activeTurnId` for turn-fenced Stop (FE-P0-07). */
 export interface CompanionSeatSummary extends SeatInstance {
   activeTurnId?: string | null;
+  activeTaskList?: LiveTaskList | null;
   promptOptions?: PromptOptions | null;
   modelChange?: ModelChange;
   workspace?: { kind: WorkspaceKind; branch: string | null; queuePosition: number | null } | null;
@@ -241,6 +248,7 @@ export type DaemonEvent =
   | { kind: "chat_upsert"; daemonEpoch: DaemonEpoch; threadKey: string; entries: ChatWireEntry[] }
   | { kind: "activity_logged"; entry: ActivityWireEntry; daemonEpoch?: DaemonEpoch }
   | { kind: "campus_updated"; daemonEpoch: DaemonEpoch; reason: string }
+  | { kind: "seat_task_list_updated"; seatId: SeatId; taskList: LiveTaskList | null }
   | {
       kind: "seat_runtime_updated";
       seatId: SeatId;
@@ -476,6 +484,10 @@ export interface TauriIpcContract {
   get_harness_sign_in_command: { args: { harness: HarnessKind }; result: HarnessSignInCommand | null };
   inspect_repository: { args: { path: string }; result: RepositoryInspection };
   list_project_worktrees: { args: { projectId: ProjectId }; result: ProjectWorktree[] };
+  prune_project_worktrees: { args: { projectId: ProjectId }; result: PruneWorktreesResult };
+  shelve_project_pod: { args: { projectId: ProjectId; expectedDaemonEpoch: DaemonEpoch }; result: ProjectPod };
+  resolve_workspace_full_path: { args: { projectId: ProjectId; seatId?: SeatId; relPath: string }; result: string };
+  open_workspace_path: { args: { projectId: ProjectId; seatId?: SeatId; relPath: string; mode: WorkspacePathMode }; result: void };
   remove_worktree: { args: { request: RemoveWorktreeRequest }; result: RemoveWorktreeOutcome };
   set_seat_persona: { args: SetSeatPersonaArgs; result: SeatPersonaRecord };
   pick_directory: { args: Record<string, never>; result: string | null };

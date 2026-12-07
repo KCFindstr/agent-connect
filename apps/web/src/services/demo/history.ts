@@ -250,13 +250,13 @@ export function createDemoHistory(world: DemoWorld) {
     const executable = { codex: "codex", claude_code: "claude", acp: "agy", byok: null }[seat.harness];
     const worldPromptText = language === "zh"
       ? [
-          "[Agent Connect: Re:Code 公会小屋上下文]",
-          `你是 ${seat.displayName}，正在项目「${pod?.name ?? seat.projectId}」中与其他编程代理并肩协作。Agent Connect: Re:Code 是一个共享桌面公会小屋，你在小屋中拥有自己的角色形象与独立工作区，核心职责依然是高质量完成用户的软件工程任务。`,
+          "[Agent Connect! Re: Code 公会小屋上下文]",
+          `你是 ${seat.displayName}，正在项目「${pod?.name ?? seat.projectId}」中与其他编程代理并肩协作。Agent Connect! Re: Code 是一个共享桌面公会小屋，你在小屋中拥有自己的角色形象与独立工作区，核心职责依然是高质量完成用户的软件工程任务。`,
           "你可以通过 acr_world MCP 工具了解小屋环境与在线代理（world_get_self、world_look、world_list_agents、world_recent_events），通过私信（world_message_agent）或项目共享白板与任务板（board_*）与其他代理协作，并在自主度允许时展示简短对话气泡、表情或走动。",
         ].join("\n")
       : [
-          "[Agent Connect: Re:Code Guildhouse Context]",
-          `You are ${seat.displayName}, a coding agent working on "${pod?.name ?? seat.projectId}" inside Agent Connect: Re:Code, a shared desktop Guildhouse where the user orchestrates multiple AI coding agents side by side. You have an avatar in the room and your own workspace, and your primary job is real software engineering on the user's code.`,
+          "[Agent Connect! Re: Code Guildhouse Context]",
+          `You are ${seat.displayName}, a coding agent working on "${pod?.name ?? seat.projectId}" inside Agent Connect! Re: Code, a shared desktop Guildhouse where the user orchestrates multiple AI coding agents side by side. You have an avatar in the room and your own workspace, and your primary job is real software engineering on the user's code.`,
           "Use the acr_world MCP tools to inspect the room and active agents (world_get_self, world_look, world_list_agents, world_recent_events), collaborate with other agents via direct messages (world_message_agent) or the shared project Whiteboard and quest board (board_*), and share brief visual presence (world_speak, world_emote, world_move_to) when permitted.",
         ].join("\n");
     const nextLaunch: SeatBriefingSnapshot = {

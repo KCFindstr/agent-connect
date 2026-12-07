@@ -296,6 +296,30 @@ pub fn check_contained_workspace_file(workspace_root: &Path, rel_path: &str) -> 
     Ok(clean_segments.join("/"))
 }
 
+/// Resolves a regular workspace file after a fresh no-follow containment check.
+pub fn resolve_contained_workspace_path(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> CoreResult<String> {
+    reject_symlink_or_reparse_ancestors_inner(workspace_root, true)?;
+    let segments = validate_relative_artifact_segments(rel_path)?;
+    let (_file, _meta) = open_contained_regular_file_checked(workspace_root, &segments)?;
+    #[cfg(windows)]
+    let path = normalize_windows_verbatim_prefix(&final_path_for_handle(&_file)?)?;
+    #[cfg(not(windows))]
+    let path = {
+        let root = workspace_root
+            .canonicalize()
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        let candidate = root.join(segments.join("/"));
+        reject_symlink_or_reparse_ancestors_inner(&candidate, true)?;
+        candidate
+    };
+    path.into_os_string().into_string().map_err(|_| {
+        CoreError::rejected(RejectionCode::InvalidInput, "workspace path is not Unicode")
+    })
+}
+
 /// Returns true when the resolved MIME type represents UTF-8 displayable text/code/markup.
 pub fn is_text_artifact_mime(mime: &str) -> bool {
     let base = mime

@@ -887,6 +887,7 @@ export type RendererStatus = "booting" | "ready" | "context_lost" | "restoring" 
 
 export interface CampusActionCallbacks {
   onSelectSeat?: (seatId: SeatId | null) => void;
+  onSeatContextMenu?: (seatId: SeatId, clientX: number, clientY: number) => void;
   onSelectObject?: (objectId: ObjectId | null) => void;
   onSelectSubagent?: (parentSeatId: SeatId, childId: string) => void;
   onOpenApprovals?: (seatId: SeatId) => void;

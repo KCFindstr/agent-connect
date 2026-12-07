@@ -295,6 +295,12 @@ pub struct CompanionUpdateProjectBody {
     pub agent_turns_per_minute: Option<Option<u32>>,
     #[serde(default)]
     pub no_worktrees: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub default_autonomy_mode: Option<Option<acr_core::domain::AutonomyMode>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub wake_debounce_seconds: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub max_concurrent_turns: Option<Option<u32>>,
     #[serde(default)]
     pub expected_daemon_epoch: Option<acr_core::ids::DaemonEpoch>,
 }
@@ -322,8 +328,11 @@ impl CompanionUpdateProjectBody {
             agent_wakes: self.agent_wakes,
             agent_turns_per_minute: self.agent_turns_per_minute,
             no_worktrees: self.no_worktrees,
-            default_models: None,
+            default_autonomy_mode: self.default_autonomy_mode,
+            wake_debounce_seconds: self.wake_debounce_seconds,
+            max_concurrent_turns: self.max_concurrent_turns,
             expected_daemon_epoch: self.expected_daemon_epoch,
+            ..Default::default()
         }
     }
 }
@@ -550,6 +559,7 @@ async fn event_permitted_for_scope_live(
         }
         DaemonEvent::PromptQueueUpdated { seat_id, .. }
         | DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
+        | DaemonEvent::SeatTaskListUpdated { seat_id, .. }
         | DaemonEvent::SeatSpeechBubble { seat_id, .. }
         | DaemonEvent::SeatEmote { seat_id, .. }
         | DaemonEvent::SeatMoveRequested { seat_id, .. }

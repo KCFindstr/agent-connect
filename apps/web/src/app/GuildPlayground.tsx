@@ -12,6 +12,7 @@ import { CampusCanvas } from "../campus/CampusCanvas";
 import { ActivityDrawer } from "../features/activity";
 import { setDesktopCampusStatus } from "../features/build-mode/campusReadiness";
 import { GuildHudOverlay } from "../features/hud";
+import { SeatContextMenu } from "../features/inspector/SeatContextMenu";
 import { useCampusSceneState } from "../features/shared/useCampusScene";
 import { GuildWorkbench } from "../features/workbench/GuildWorkbench";
 import { isWorkbenchOccluding, isWorkbenchVisible, workbenchRightInsetPx } from "../features/workbench/workbenchChrome";
@@ -98,7 +99,11 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   // While the campus shell is mounted, seat / Project Talk / Whiteboard openers land in workbench tabs.
   useEffect(() => {
     useUiStore.getState().setWorkbenchHosted(true);
-    return () => useUiStore.getState().setWorkbenchHosted(false);
+    return () => {
+      const ui = useUiStore.getState();
+      ui.closeSeatContextMenu();
+      ui.setWorkbenchHosted(false);
+    };
   }, []);
 
   const handleToggleActivity = useCallback(() => {
@@ -223,6 +228,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
       {zenMode ? null : (
         <ActivityDrawer onFocusSeat={handleFocusActivitySeat} onFocusProject={handleFocusActivityProject} />
       )}
+      <SeatContextMenu />
     </main>
   );
 }

@@ -1,5 +1,5 @@
 /**
- * Ledger 3 — live Session Context Window Fill per seat, warn ≥75%, danger ≥90%. Metrics are fenced
+ * Ledger 3, live Session Context Window Fill per seat, warn ≥75%, danger ≥90%. Metrics are fenced
  * against each seat's runtime (`fence.harnessSessionId`, epoch, connection generation): readings from a
  * previous session are hidden (and counted) rather than shown as the current fill.
  */

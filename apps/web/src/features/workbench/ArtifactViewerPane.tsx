@@ -26,6 +26,7 @@ import { CodeLinesView } from "../shared/HighlightedCode";
 import { MarkdownLite } from "../shared/MarkdownLite";
 import { mentionArtifactInChat } from "../shared/mentionInChat";
 import { pathExtension } from "../shared/richMedia";
+import { WorkspacePathButtons } from "../shared/workspacePathActions";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
 function ModeToggle({ mode, onChange }: { mode: HtmlViewMode; onChange: (mode: HtmlViewMode) => void }): ReactElement {
@@ -203,6 +204,13 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
         <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("whiteboard.artifacts.copyPath")} title={t("whiteboard.artifacts.copyPath")} onClick={() => copyToClipboard(relPath)}>
           <Copy />
         </GuildButton>
+        <WorkspacePathButtons
+          target={
+            artifact.provenance?.kind !== "generated" && relPath
+              ? { projectId: artifact.projectId, relPath, seatId: artifact.pinnedBySeatId ?? undefined }
+              : null
+          }
+        />
         {content.kind === "html" ? (
           <GuildBadge size="sm" tone="mint" variant="outline" icon={<ShieldCheck size={12} strokeWidth={2.4} />} title={t("whiteboard.artifacts.sandboxedHint")} className="flex-none">
             {t("whiteboard.artifacts.sandboxed")}

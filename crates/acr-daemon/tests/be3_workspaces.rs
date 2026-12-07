@@ -1353,3 +1353,193 @@ async fn native_prompt_selection_mentions_inside_paths_and_copies_elsewhere() {
     }
     fx.daemon.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn phase4_project_policy_paths_pruning_and_shelving() {
+    let fx = boot(false).await;
+    let repo = fx.repo();
+    make_repo(&repo);
+    git(&repo, &["branch", "review-base"]);
+    std::fs::write(repo.join("a.txt"), "current branch\n").unwrap();
+    git(&repo, &["commit", "-am", "advance main", "--quiet"]);
+    fx.bind(&repo).await;
+    let current = fx
+        .daemon
+        .store()
+        .get_project(&PROJECT.into())
+        .await
+        .unwrap();
+    let update = |mut fields: serde_json::Value| {
+        fields["projectId"] = serde_json::json!(PROJECT);
+        serde_json::from_value::<UpdateProjectRequest>(fields).unwrap()
+    };
+    let patch = update(serde_json::json!({
+        "customInstructionsMd": "  Prefer small\u{202e} edits.  ",
+        "worktreeBaseBranch": "review-base",
+        "worktreeBranchPrefix": "review/",
+        "autoCleanupWorktreesOnRetire": true,
+        "defaultAutonomyMode": "silent",
+        "wakeDebounceSeconds": 300,
+        "maxConcurrentTurns": 1
+    }));
+    let changed = fx
+        .daemon
+        .update_project(&LOCAL, patch.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        changed.custom_instructions_md.as_deref(),
+        Some("Prefer small edits.")
+    );
+    assert_eq!(
+        changed.default_autonomy_mode,
+        Some(acr_core::domain::AutonomyMode::Silent)
+    );
+    assert_eq!(changed.wake_debounce_seconds, Some(300));
+    assert_eq!(changed.max_concurrent_turns, Some(1));
+    assert_eq!(changed.policy_revision, current.policy_revision + 1);
+    let unchanged = fx.daemon.update_project(&LOCAL, patch).await.unwrap();
+    assert_eq!(unchanged.policy_revision, changed.policy_revision);
+    for invalid in [
+        serde_json::json!({ "worktreeBaseBranch": "../main" }),
+        serde_json::json!({ "worktreeBranchPrefix": "with spaces" }),
+        serde_json::json!({ "maxConcurrentTurns": 0 }),
+        serde_json::json!({ "wakeDebounceSeconds": 301 }),
+    ] {
+        assert_eq!(
+            code(fx.daemon.update_project(&LOCAL, update(invalid)).await),
+            RejectionCode::InvalidInput
+        );
+    }
+    let cleared = fx.daemon.update_project(&LOCAL, update(serde_json::json!({
+        "customInstructionsMd": null, "defaultAutonomyMode": null, "wakeDebounceSeconds": null,
+    }))).await.unwrap();
+    assert_eq!(
+        (
+            cleared.custom_instructions_md,
+            cleared.default_autonomy_mode,
+            cleared.wake_debounce_seconds
+        ),
+        (None, None, None)
+    );
+    assert!(cleared.auto_cleanup_worktrees_on_retire);
+
+    let resolved = fx
+        .daemon
+        .resolve_workspace_full_path(&LOCAL, &PROJECT.into(), None, "a.txt")
+        .await
+        .unwrap();
+    assert_eq!(Path::new(&resolved), repo.join("a.txt"));
+    assert!(fx
+        .daemon
+        .resolve_workspace_full_path(&LOCAL, &PROJECT.into(), None, "../repo/a.txt")
+        .await
+        .is_err());
+    assert!(fx
+        .daemon
+        .resolve_workspace_full_path(&LOCAL, &PROJECT.into(), None, "missing.txt")
+        .await
+        .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(repo.join("a.txt"), repo.join("link.txt")).unwrap();
+        assert!(fx
+            .daemon
+            .resolve_workspace_full_path(&LOCAL, &PROJECT.into(), None, "link.txt")
+            .await
+            .is_err());
+    }
+
+    fx.run(CLAUDE, "shared-folder").await;
+    let op = fx.run(GPT, "configured-worktree").await;
+    let worktree = PathBuf::from(fx.cwd(&op).await);
+    assert!(fx.worktrees().await[0].branch.starts_with("review/"));
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("a.txt"))
+            .unwrap()
+            .trim(),
+        "one"
+    );
+    std::fs::write(worktree.join("dirty.txt"), "keep this").unwrap();
+    let pruned = fx
+        .daemon
+        .prune_project_worktrees(&LOCAL, PROJECT)
+        .await
+        .unwrap();
+    assert_eq!((pruned.removed_count, pruned.skipped_dirty_count), (0, 1));
+    std::fs::remove_file(worktree.join("dirty.txt")).unwrap();
+    let pruned = fx
+        .daemon
+        .prune_project_worktrees(&LOCAL, PROJECT)
+        .await
+        .unwrap();
+    assert_eq!(
+        (pruned.removed_count, pruned.skipped_dirty_count),
+        (1, 0),
+        "{:?}",
+        pruned.errors
+    );
+    assert!(!worktree.exists());
+
+    let epoch = fx.daemon.daemon_epoch();
+    assert_eq!(
+        code(
+            fx.daemon
+                .shelve_project_pod(&LOCAL, &PROJECT.into(), epoch + 1)
+                .await
+        ),
+        RejectionCode::Conflict
+    );
+    let shelved = fx
+        .daemon
+        .shelve_project_pod(&LOCAL, &PROJECT.into(), epoch)
+        .await
+        .unwrap();
+    assert!(shelved.orphaned_at.is_some());
+    assert_eq!(
+        fx.daemon
+            .store()
+            .get_seat(GPT)
+            .await
+            .unwrap()
+            .project_id,
+        PROJECT
+    );
+    assert_eq!(
+        fx.daemon
+            .shelve_project_pod(&LOCAL, &PROJECT.into(), epoch)
+            .await
+            .unwrap()
+            .orphaned_at,
+        shelved.orphaned_at
+    );
+    fx.daemon.undo_last_build_edit().await.unwrap();
+    assert!(fx
+        .daemon
+        .store()
+        .get_project(&PROJECT.into())
+        .await
+        .unwrap()
+        .orphaned_at
+        .is_none());
+    fx.daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase4_project_turn_limit_queues_other_seats_until_a_slot_frees() {
+    let fx = boot(true).await;
+    fx.daemon.update_project(&LOCAL, UpdateProjectRequest {
+        project_id: PROJECT.into(),
+        max_concurrent_turns: Some(Some(1)),
+        ..Default::default()
+    }).await.unwrap();
+    let first = fx.prompt(CLAUDE, "hold-slot").await.unwrap();
+    fx.reach(&first, OperationState::Accepted).await;
+    let next = fx.prompt(GPT, "wait-for-slot").await.unwrap();
+    assert!(fx.daemon.store().claim_next_queued_operation().await.unwrap().is_none());
+    assert_eq!(fx.daemon.store().get_operation(&next).await.unwrap().state, OperationState::Queued);
+    assert!(fx.stop(CLAUDE).await);
+    fx.reach(&next, OperationState::Accepted).await;
+    assert!(fx.stop(GPT).await);
+    fx.daemon.graceful_shutdown().await.unwrap();
+}

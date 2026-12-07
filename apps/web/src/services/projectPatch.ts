@@ -10,10 +10,18 @@ export function hasProjectChanges(request: UpdateProjectRequest): boolean {
     request.collaborationMode !== undefined ||
     request.agentWakes !== undefined || request.agentTurnsPerMinute !== undefined ||
     request.noWorktrees !== undefined || request.defaultModels !== undefined ||
-    request.coordinatorSeatId !== undefined;
+    request.coordinatorSeatId !== undefined || hasDesktopProjectChanges(request) ||
+    request.defaultAutonomyMode !== undefined || request.wakeDebounceSeconds !== undefined ||
+    request.maxConcurrentTurns !== undefined;
 }
 
 // ── Project names ────────────────────────────────────────────────────────────
+
+export function hasDesktopProjectChanges(request: UpdateProjectRequest): boolean {
+  return request.repoPath !== undefined || request.customInstructionsMd !== undefined ||
+    request.worktreeBaseBranch !== undefined || request.worktreeBranchPrefix !== undefined ||
+    request.autoCleanupWorktreesOnRetire !== undefined;
+}
 
 export const PROJECT_NAME_MAX_CHARS = 120;
 
@@ -43,8 +51,48 @@ export function isWakeDebounceSeconds(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 120;
 }
 
+const BIDI_CONTROL = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+
+export function normalizeCustomInstructions(value: string | null): string | null {
+  const clean = value?.replace(BIDI_CONTROL, "").trim() ?? "";
+  if (clean.includes("\0") || new TextEncoder().encode(clean).length > 8192) {
+    throw new DaemonClientError("INVALID_INPUT", "customInstructionsMd must be at most 8192 bytes and contain no NUL");
+  }
+  return clean || null;
+}
+
+function validWorktreeRef(value: string, prefix: boolean): boolean {
+  const name = prefix && value.endsWith("/") ? value.slice(0, -1) : value;
+  return Array.from(value).length <= (prefix ? 64 : 128) &&
+    value.replace(BIDI_CONTROL, "") === value &&
+    !/[\s\p{Cc}~^:?*\[\\]/u.test(name) && !name.includes("..") && !name.includes("@{") &&
+    !name.startsWith("-") && !name.endsWith(".") && name !== "@" &&
+    name.split("/").every((part) => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+function isNullableInteger(value: number | null, min: number, max: number): boolean {
+  return value === null || (Number.isInteger(value) && value >= min && value <= max);
+}
+
 export function assertValidProjectPatch(request: UpdateProjectRequest): void {
   if (request.name !== undefined) assertValidProjectName(request.name);
+  if (request.customInstructionsMd !== undefined) normalizeCustomInstructions(request.customInstructionsMd);
+  if ((request.worktreeBaseBranch != null && !validWorktreeRef(request.worktreeBaseBranch, false)) ||
+      (request.worktreeBranchPrefix != null && !validWorktreeRef(request.worktreeBranchPrefix, true))) {
+    throw new DaemonClientError("INVALID_INPUT", "Invalid worktree branch or branch prefix");
+  }
+  if (request.autoCleanupWorktreesOnRetire !== undefined && typeof request.autoCleanupWorktreesOnRetire !== "boolean") {
+    throw new DaemonClientError("INVALID_INPUT", "autoCleanupWorktreesOnRetire must be a boolean");
+  }
+  if (request.defaultAutonomyMode != null && !["living", "work_focused", "silent"].includes(request.defaultAutonomyMode)) {
+    throw new DaemonClientError("INVALID_INPUT", "Invalid defaultAutonomyMode");
+  }
+  if (request.wakeDebounceSeconds !== undefined && !isNullableInteger(request.wakeDebounceSeconds, 0, 300)) {
+    throw new DaemonClientError("INVALID_INPUT", "wakeDebounceSeconds must be null or an integer from 0 to 300");
+  }
+  if (request.maxConcurrentTurns !== undefined && !isNullableInteger(request.maxConcurrentTurns, 1, 16)) {
+    throw new DaemonClientError("INVALID_INPUT", "maxConcurrentTurns must be null or an integer from 1 to 16");
+  }
   if (request.agentWakes !== undefined && typeof request.agentWakes !== "boolean") {
     throw new DaemonClientError("INVALID_INPUT", "agentWakes must be a boolean");
   }

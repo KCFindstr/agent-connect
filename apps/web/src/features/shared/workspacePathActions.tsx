@@ -1,0 +1,76 @@
+/**
+ * Desktop-only actions on a workspace path: copy its absolute path, open it in the user's editor, or
+ * reveal it in the OS file manager. Every surface gates on `capabilities.workspacePathActions` so the
+ * Remote Companion and Demo Sandbox simply omit them.
+ */
+import type { ProjectId, SeatId, WorkspacePathMode } from "@acr/shared-types";
+import { ClipboardCopy, FolderOpen, SquareArrowOutUpRight, type LucideIcon } from "lucide-react";
+import type { ReactElement } from "react";
+
+import { translateCurrent, useI18n, type TranslationKey } from "../../i18n";
+import { useGuildStore } from "../../stores";
+import { getClient, reportError } from "../../stores/guild/support";
+import { GuildButton, cx, pushToast } from "../../ui";
+
+export interface WorkspacePathTarget {
+  projectId: ProjectId;
+  relPath: string;
+  seatId?: SeatId;
+}
+
+export type WorkspacePathActionId = "copyFullPath" | "openInEditor" | "revealInFolder";
+
+export const WORKSPACE_PATH_ACTIONS: readonly { id: WorkspacePathActionId; icon: LucideIcon; labelKey: TranslationKey; menuLabelKey: TranslationKey }[] = [
+  { id: "copyFullPath", icon: ClipboardCopy, labelKey: "artifacts.copyFullPath", menuLabelKey: "workbench.tabMenu.copyFullPath" },
+  { id: "openInEditor", icon: SquareArrowOutUpRight, labelKey: "artifacts.openInEditor", menuLabelKey: "workbench.tabMenu.openInEditor" },
+  { id: "revealInFolder", icon: FolderOpen, labelKey: "artifacts.revealInFolder", menuLabelKey: "workbench.tabMenu.revealInFolder" },
+];
+
+const OPEN_MODE: Readonly<Record<Exclude<WorkspacePathActionId, "copyFullPath">, WorkspacePathMode>> = {
+  openInEditor: "editor",
+  revealInFolder: "reveal",
+};
+
+export function useWorkspacePathActionsEnabled(): boolean {
+  return useGuildStore((state) => state.capabilities.workspacePathActions);
+}
+
+/** Runs one path action, reporting failures as the usual daemon error toast. */
+export async function runWorkspacePathAction(action: WorkspacePathActionId, target: WorkspacePathTarget): Promise<void> {
+  try {
+    const client = getClient();
+    if (action === "copyFullPath") {
+      const fullPath = await client.resolveWorkspaceFullPath(target.projectId, target.relPath, target.seatId);
+      if (!navigator.clipboard) return;
+      await navigator.clipboard.writeText(fullPath);
+      pushToast({ tone: "success", title: translateCurrent("artifacts.copiedFullPath") });
+      return;
+    }
+    await client.openWorkspacePath(target.projectId, target.relPath, OPEN_MODE[action], target.seatId);
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+export interface WorkspacePathButtonsProps {
+  target: WorkspacePathTarget | null;
+  /** Drop actions a surface already offers in its own way. */
+  omit?: readonly WorkspacePathActionId[];
+  className?: string;
+}
+
+/** Quiet icon buttons for a header or toolbar; renders nothing without the desktop capability. */
+export function WorkspacePathButtons({ target, omit, className }: WorkspacePathButtonsProps): ReactElement | null {
+  const { t } = useI18n();
+  const enabled = useWorkspacePathActionsEnabled();
+  if (!enabled || !target) return null;
+  return (
+    <span className={cx("flex flex-none items-center gap-0.5", className)}>
+      {WORKSPACE_PATH_ACTIONS.filter((action) => !omit?.includes(action.id)).map(({ id, icon: Icon, labelKey }) => (
+        <GuildButton key={id} size="xs" variant="ghost" iconOnly aria-label={t(labelKey)} title={t(labelKey)} onClick={() => void runWorkspacePathAction(id, target)}>
+          <Icon />
+        </GuildButton>
+      ))}
+    </span>
+  );
+}

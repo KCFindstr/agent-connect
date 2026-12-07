@@ -1,7 +1,7 @@
 /**
- * Global Ctrl+K / ⌘K — the ONE owner of that chord: toggles the command palette (P1-05). Ignored when
- * another handler already claimed the event (`defaultPrevented`), mid-IME composition, and — unless
- * the palette itself is open — under a modal or inside the PTY terminal (which owns its keystrokes).
+ * Global Ctrl+K / ⌘K, the ONE owner of that chord: toggles the command palette (P1-05). Ignored when
+ * another handler already claimed the event (`defaultPrevented`), mid-IME composition, and, unless
+ * the palette itself is open, under a modal or inside the PTY terminal (which owns its keystrokes).
  * The Quick Prompt pill no longer listens for Ctrl+K; it opens on click or `/` on the canvas.
  */
 import { useEffect } from "react";

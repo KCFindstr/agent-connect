@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resolve-workspace-full-path"
+description = "Enables the resolve_workspace_full_path command without any pre-configured scope."
+commands.allow = ["resolve_workspace_full_path"]
+
+[[permission]]
+identifier = "deny-resolve-workspace-full-path"
+description = "Denies the resolve_workspace_full_path command without any pre-configured scope."
+commands.deny = ["resolve_workspace_full_path"]

@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "acr-daemon",
     version,
-    about = "Agent Connect: Re:Code Core Daemon"
+    about = "Agent Connect! Re: Code Core Daemon"
 )]
 struct DaemonCli {
     /// Strictly opt-in loopback-only HTTP address for local Vite frontend dev (e.g. 127.0.0.1:41731).

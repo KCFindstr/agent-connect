@@ -106,8 +106,23 @@ pub(crate) async fn choose_workspace(
             "this project already has the most worktrees it can have; remove one first",
         ));
     }
-    let worktree = match worktrees.create(&split, &project.id, &seat.seat_id).await {
+    let worktree = match worktrees
+        .create(
+            &split,
+            &project.id,
+            &seat.seat_id,
+            project.worktree_base_branch.as_deref(),
+            project.worktree_branch_prefix.as_deref(),
+        )
+        .await
+    {
         Ok(worktree) => worktree,
+        Err(err)
+            if project.worktree_base_branch.is_some()
+                || project.worktree_branch_prefix.is_some() =>
+        {
+            return Err(err)
+        }
         Err(err) => {
             tracing::warn!(seat_id = %seat.seat_id, error = %err, "no worktree; using the shared folder in turns");
             return shared_folder(store, seat, WorkspaceKind::Repository, repo).await;
@@ -291,7 +306,80 @@ pub struct RemoveWorktreeOutcome {
     pub branch_kept: bool,
 }
 
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneWorktreesResult {
+    pub removed_count: u32,
+    pub skipped_dirty_count: u32,
+    pub errors: Vec<String>,
+}
+
 impl DaemonHandle {
+    pub async fn prune_project_worktrees(
+        &self,
+        principal: &Principal,
+        project_id: &str,
+    ) -> CoreResult<PruneWorktreesResult> {
+        self.require_desktop(principal, None)?;
+        self.prune_clean_worktrees(project_id, None).await
+    }
+
+    pub(crate) async fn prune_clean_worktrees(
+        &self,
+        project_id: &str,
+        retired_seat_id: Option<&str>,
+    ) -> CoreResult<PruneWorktreesResult> {
+        self.store().get_project(&project_id.to_owned()).await?;
+        let mut result = PruneWorktreesResult::default();
+        for worktree in self.store().list_managed_worktrees(project_id).await? {
+            if retired_seat_id.is_some_and(|id| id != worktree.seat_id) {
+                continue;
+            }
+            let removed = async {
+                let Some(_guard) = self
+                    .runtime()
+                    .try_seat_supervisor_lock(&worktree.seat_id)
+                    .await
+                else {
+                    return Ok(false);
+                };
+                if self
+                    .store()
+                    .worktree_in_use(&worktree.worktree_path)
+                    .await?
+                {
+                    return Ok(false);
+                }
+                let contents = self.worktrees().contents(&worktree).await;
+                match (contents.dirty, contents.unmerged_commits) {
+                    (Some(false), Some(0)) => {}
+                    (Some(true), _) | (_, Some(1..)) => {
+                        result.skipped_dirty_count += 1;
+                        return Ok(false);
+                    }
+                    _ => return Err(CoreError::rejected(
+                        RejectionCode::Conflict, "the worktree contents could not be verified",
+                    )),
+                }
+                self.take_worktree_away(&worktree, &contents, false).await?;
+                self.store().forget_managed_worktree(&worktree).await?;
+                Ok::<_, CoreError>(true)
+            }
+            .await;
+            match removed {
+                Ok(true) => result.removed_count += 1,
+                Ok(false) => {}
+                Err(error) => result
+                    .errors
+                    .push(format!("{}: {error}", branch_name(&worktree.branch_ref))),
+            }
+        }
+        if result.removed_count > 0 {
+            self.management_updated("worktrees_pruned");
+        }
+        Ok(result)
+    }
+
     pub async fn list_project_worktrees(
         &self,
         principal: &Principal,

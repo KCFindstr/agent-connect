@@ -515,7 +515,7 @@ export const enCampus = {
   "projectTalk.mergeQueue": "Merge queue",
   "projectTalk.mergeQueue.empty": "Nothing waiting to merge.",
   "projectTalk.conflict": "Conflict Quest",
-  "projectTalk.conflict.none": "No conflicts. The integrator is happy ✨",
+  "projectTalk.conflict.none": "No conflicts. The integrator is happy",
   "projectTalk.openWhiteboard": "Open whiteboard",
   "projectTalk.orphaned": "This pod is resting in Project Storage.",
 

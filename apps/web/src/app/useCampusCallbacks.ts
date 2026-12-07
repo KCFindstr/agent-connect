@@ -37,7 +37,8 @@ export function useCampusCallbacks(): CampusActionCallbacks {
       onSelectSeat: (seatId) => {
         if (seatId) ui().openInspector(seatId, { childId: null });
       },
-      onSelectSubagent: (parentSeatId, childId) => ui().openInspector(parentSeatId, { childId }),
+      onSeatContextMenu: (seatId, x, y) => ui().openSeatContextMenu(seatId, x, y),
+      onSelectSubagent: (parentSeatId, childId) => ui().openInspector(parentSeatId, { childId, tab: "chat" }),
       onOpenApprovals: (seatId) => {
         // Approvals live inline in the chat: open the thread that owns the oldest one and focus it.
         const first = seatApprovals(guild().snapshot, seatId, null)[0];

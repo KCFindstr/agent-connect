@@ -258,6 +258,40 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
     Ok(plain.to_owned())
 }
 
+fn validate_custom_instructions(raw: Option<&str>) -> CoreResult<Option<String>> {
+    let clean = crate::redaction::strip_bidi_overrides(raw.unwrap_or_default());
+    let clean = clean.trim();
+    if clean.len() > 8192 || clean.contains('\0') {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "customInstructionsMd must be at most 8192 bytes and contain no NUL",
+        ));
+    }
+    Ok((!clean.is_empty()).then(|| clean.to_owned()))
+}
+
+fn validate_worktree_ref(raw: Option<&str>, prefix: bool) -> CoreResult<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let limit = if prefix { 64 } else { 128 };
+    let name = if prefix {
+        raw.strip_suffix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if raw.chars().count() > limit
+        || name.starts_with('-')
+        || name == "@"
+        || !is_valid_git_branch_name(name)
+        || crate::redaction::strip_bidi_overrides(raw) != raw
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "invalid worktree branch or branch prefix",
+        ));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
 fn model_defaults_json(defaults: &crate::domain::ModelDefaults) -> CoreResult<String> {
     serde_json::to_string(defaults).map_err(|e| CoreError::Storage(e.to_string()))
 }
@@ -285,6 +319,17 @@ fn row_to_project(row: &sqlx::sqlite::SqliteRow) -> CoreResult<ProjectPod> {
         no_worktrees: row.get("no_worktrees"),
         default_models: serde_json::from_str(row.get::<&str, _>("default_models"))
             .map_err(|e| CoreError::Storage(format!("project default models: {e}")))?,
+        custom_instructions_md: row.get("custom_instructions_md"),
+        worktree_base_branch: row.get("worktree_base_branch"),
+        worktree_branch_prefix: row.get("worktree_branch_prefix"),
+        auto_cleanup_worktrees_on_retire: row.get("auto_cleanup_worktrees_on_retire"),
+        default_autonomy_mode: row
+            .get::<Option<String>, _>("default_autonomy_mode")
+            .as_deref()
+            .map(parse_enum)
+            .transpose()?,
+        wake_debounce_seconds: row.get("wake_debounce_seconds"),
+        max_concurrent_turns: row.get("max_concurrent_turns"),
         accent_color: row.get("accent_color"),
         shape_glyph: row.get("shape_glyph"),
         collaboration_mode: parse_enum(&mode_str)?,
@@ -858,7 +903,7 @@ pub(super) async fn get_project_tx(
     project_id: &str,
 ) -> CoreResult<ProjectPod> {
     let row = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
          FROM projects WHERE id = ?",
     )
     .bind(project_id)
@@ -872,7 +917,7 @@ pub(super) async fn get_project_tx(
 
 async fn list_projects_tx(conn: &mut sqlx::SqliteConnection) -> CoreResult<Vec<ProjectPod>> {
     let rows = sqlx::query(
-        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
+        "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns
          FROM projects ORDER BY created_at_ms ASC",
     )
     .fetch_all(&mut *conn)
@@ -1366,6 +1411,13 @@ impl SqliteStore {
         };
         let pod = ProjectPod {
             project_settings: Default::default(),
+            custom_instructions_md: None,
+            worktree_base_branch: None,
+            worktree_branch_prefix: None,
+            auto_cleanup_worktrees_on_retire: false,
+            default_autonomy_mode: None,
+            wake_debounce_seconds: None,
+            max_concurrent_turns: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
             no_worktrees: false,
@@ -1445,8 +1497,8 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
     let created_at = project.created_at.to_rfc3339();
     let created_at_ms = project.created_at.timestamp_millis();
     sqlx::query(
-            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, no_worktrees, default_models)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO projects (id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, policy_revision, created_at, created_at_ms, agent_wakes, agent_turns_per_minute, no_worktrees, default_models, custom_instructions_md, worktree_base_branch, worktree_branch_prefix, auto_cleanup_worktrees_on_retire, default_autonomy_mode, wake_debounce_seconds, max_concurrent_turns)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&project.id)
         .bind(&project.name)
@@ -1463,6 +1515,13 @@ async fn insert_project(conn: &mut SqliteConnection, project: &ProjectPod) -> Co
         .bind(project.agent_turns_per_minute)
         .bind(project.no_worktrees)
         .bind(model_defaults_json(&project.default_models)?)
+        .bind(&project.custom_instructions_md)
+        .bind(&project.worktree_base_branch)
+        .bind(&project.worktree_branch_prefix)
+        .bind(project.auto_cleanup_worktrees_on_retire)
+        .bind(project.default_autonomy_mode.as_ref().map(enum_str).transpose()?)
+        .bind(project.wake_debounce_seconds)
+        .bind(project.max_concurrent_turns)
         .execute(conn)
         .await
         .map_err(storage_error)?;
@@ -1489,10 +1548,16 @@ impl SqliteStore {
         principal: &Principal,
         req: &UpdateProjectRequest,
     ) -> CoreResult<(ProjectPod, bool, Option<ProjectRugBounds>)> {
-        if principal.is_remote() && req.repo_path.is_some() {
+        if principal.is_remote()
+            && (req.repo_path.is_some()
+                || req.custom_instructions_md.is_some()
+                || req.worktree_base_branch.is_some()
+                || req.worktree_branch_prefix.is_some()
+                || req.auto_cleanup_worktrees_on_retire.is_some())
+        {
             return Err(CoreError::rejected(
                 RejectionCode::Forbidden,
-                "Remote Companion cannot modify host filesystem repoPath",
+                "Remote Companion cannot modify desktop project policies",
             ));
         }
 
@@ -1546,16 +1611,7 @@ impl SqliteStore {
             }
         }
 
-        let existing_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
-             FROM projects WHERE id = ?",
-        )
-        .bind(&req.project_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?
-        .ok_or_else(|| CoreError::NotFound(format!("project `{}`", req.project_id)))?;
-        let existing = row_to_project(&existing_row)?;
+        let existing = get_project_tx(&mut tx, &req.project_id).await?;
 
         if let Some(Some(path)) = validated_repo_update.as_ref() {
             reject_duplicate_repo_path(&mut tx, path, Some(&req.project_id)).await?;
@@ -1621,6 +1677,42 @@ impl SqliteStore {
             .default_models
             .clone()
             .unwrap_or_else(|| existing.default_models.clone());
+        let next_custom_instructions_md = match &req.custom_instructions_md {
+            Some(raw) => validate_custom_instructions(raw.as_deref())?,
+            None => existing.custom_instructions_md.clone(),
+        };
+        let next_worktree_base_branch = match &req.worktree_base_branch {
+            Some(raw) => validate_worktree_ref(raw.as_deref(), false)?,
+            None => existing.worktree_base_branch.clone(),
+        };
+        let next_worktree_branch_prefix = match &req.worktree_branch_prefix {
+            Some(raw) => validate_worktree_ref(raw.as_deref(), true)?,
+            None => existing.worktree_branch_prefix.clone(),
+        };
+        let next_auto_cleanup_worktrees_on_retire = req
+            .auto_cleanup_worktrees_on_retire
+            .unwrap_or(existing.auto_cleanup_worktrees_on_retire);
+        let next_default_autonomy_mode = req
+            .default_autonomy_mode
+            .unwrap_or(existing.default_autonomy_mode);
+        let next_wake_debounce_seconds = req
+            .wake_debounce_seconds
+            .unwrap_or(existing.wake_debounce_seconds);
+        let next_max_concurrent_turns = req
+            .max_concurrent_turns
+            .unwrap_or(existing.max_concurrent_turns);
+        if next_wake_debounce_seconds.is_some_and(|seconds| seconds > 300) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "wakeDebounceSeconds must be between 0 and 300",
+            ));
+        }
+        if next_max_concurrent_turns.is_some_and(|turns| !(1..=16).contains(&turns)) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "maxConcurrentTurns must be between 1 and 16",
+            ));
+        }
         let repo_path_changed = next_repo_path != existing.repo_path;
         let any_field_changed = next_name != existing.name
             || repo_path_changed
@@ -1631,7 +1723,14 @@ impl SqliteStore {
             || next_agent_wakes != existing.agent_wakes
             || next_agent_rate != existing.agent_turns_per_minute
             || next_no_worktrees != existing.no_worktrees
-            || next_default_models != existing.default_models;
+            || next_default_models != existing.default_models
+            || next_custom_instructions_md != existing.custom_instructions_md
+            || next_worktree_base_branch != existing.worktree_base_branch
+            || next_worktree_branch_prefix != existing.worktree_branch_prefix
+            || next_auto_cleanup_worktrees_on_retire != existing.auto_cleanup_worktrees_on_retire
+            || next_default_autonomy_mode != existing.default_autonomy_mode
+            || next_wake_debounce_seconds != existing.wake_debounce_seconds
+            || next_max_concurrent_turns != existing.max_concurrent_turns;
 
         // Safe repoPath rebind: reject while any seat has an open session, live operation, or held
         // worktree lease; otherwise clear trust hash & drop stale idle worktree bindings (#6).
@@ -1720,6 +1819,13 @@ impl SqliteStore {
                  agent_turns_per_minute = ?,
                  no_worktrees = ?,
                  default_models = ?,
+                 custom_instructions_md = ?,
+                 worktree_base_branch = ?,
+                 worktree_branch_prefix = ?,
+                 auto_cleanup_worktrees_on_retire = ?,
+                 default_autonomy_mode = ?,
+                 wake_debounce_seconds = ?,
+                 max_concurrent_turns = ?,
                  policy_revision = policy_revision + 1
              WHERE id = ?",
         )
@@ -1734,20 +1840,24 @@ impl SqliteStore {
         .bind(next_agent_rate)
         .bind(next_no_worktrees)
         .bind(model_defaults_json(&next_default_models)?)
+        .bind(&next_custom_instructions_md)
+        .bind(&next_worktree_base_branch)
+        .bind(&next_worktree_branch_prefix)
+        .bind(next_auto_cleanup_worktrees_on_retire)
+        .bind(
+            next_default_autonomy_mode
+                .as_ref()
+                .map(enum_str)
+                .transpose()?,
+        )
+        .bind(next_wake_debounce_seconds)
+        .bind(next_max_concurrent_turns)
         .bind(&req.project_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        let updated_row = sqlx::query(
-            "SELECT id, name, repo_path, repo_trust_hash, default_approval_mode, accent_color, shape_glyph, collaboration_mode, coordinator_seat_id, whiteboard_object_id, policy_revision, orphaned_at, created_at, agent_wakes, agent_turns_per_minute, no_worktrees, default_models
-             FROM projects WHERE id = ?",
-        )
-        .bind(&req.project_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let updated = row_to_project(&updated_row)?;
+        let updated = get_project_tx(&mut tx, &req.project_id).await?;
         let rug_bounds = load_project_rug_bounds_tx(&mut *tx, &[req.project_id.as_str()])
             .await?
             .remove(&req.project_id);
@@ -1971,6 +2081,58 @@ impl SqliteStore {
             .await
             .map_err(|err| CoreError::Storage(err.to_string()))?;
         Ok(entry)
+    }
+
+    pub async fn shelve_project_pod(
+        &self,
+        project_id: &str,
+        expected_epoch: i64,
+    ) -> CoreResult<ProjectPod> {
+        self.check_project_founding_epoch(expected_epoch)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage_error)?;
+        let project = get_project_tx(&mut tx, &project_id.to_owned()).await?;
+        if project.orphaned_at.is_some() {
+            return Ok(project);
+        }
+        let anchors: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM town_objects WHERE project_id = ? AND kind IN ('coding_desk', 'rug_pod') ORDER BY id",
+        ).bind(project_id).fetch_all(&mut *tx).await.map_err(storage_error)?;
+        let now = Utc::now();
+        let (edits, snapshot) = Self::apply_build_edits_tx(
+            &mut tx,
+            anchors
+                .into_iter()
+                .map(|object_id| BuildEditRequest::RemoveObject { object_id })
+                .collect(),
+            now,
+            false,
+            None,
+        )
+        .await?;
+        if edits.is_empty() {
+            reconcile_project_anchors_tx(&mut tx, &[Some(project_id)], now).await?;
+        } else {
+            let inverse = BuildEditRequest::Batch {
+                label: "Restore Project Pod anchors".into(),
+                edits,
+            };
+            let stored = StoredBuildUndoPayload::WithSnapshot {
+                inverse: inverse.clone(),
+                prior_orphaned_at: snapshot.prior_orphaned_at,
+                prior_seat_object_ids: snapshot.prior_seat_object_ids,
+                prior_whiteboard_object_ids: snapshot.prior_whiteboard_object_ids,
+                prior_rug_dimensions: snapshot.prior_rug_dimensions,
+            };
+            Self::persist_build_undo_tx(&mut tx, "Shelve Project Pod".into(), inverse, stored, now)
+                .await?;
+        }
+        let project = get_project_tx(&mut tx, &project.id).await?;
+        tx.commit().await.map_err(storage_error)?;
+        Ok(project)
     }
 
     async fn persist_build_undo_tx(
@@ -3269,6 +3431,7 @@ impl SqliteStore {
                     .map(crate::persona::SeatPersona::companion),
                 seat,
                 active_turn_id: None,
+                active_task_list: None,
                 prompt_options: None,
                 model_change: Default::default(),
             })

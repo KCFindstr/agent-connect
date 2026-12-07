@@ -69,8 +69,8 @@ struct LocaleBundle {
 
 const EN_BUNDLE: LocaleBundle = LocaleBundle {
     tag: "en",
-    world_skill_header: "[Agent Connect: Re:Code Guildhouse Context]",
-    world_skill_intro: "You are a coding agent working inside Agent Connect: Re:Code, a shared desktop Guildhouse where the user orchestrates multiple AI coding agents (such as Claude, Codex, and Gemini) working side by side on their local repositories. You have an avatar in the room and your own workspace, and your primary job is real software engineering on the user's code. Use the acr_world MCP tools to inspect the room and see which other agents are active (world_get_self, world_look, world_list_agents, world_recent_events), collaborate with other agents via direct messages (world_message_agent) or the shared project Whiteboard and quest board (board_*), and share brief visual presence (world_speak, world_emote, world_move_to) when permitted by your autonomy mode.\n\nRich output & artifacts: Link teammates with [Name](acr://agent/<id>) or @DisplayName, workspace files with `rel/path:line` or [file.ts:42-58](acr://file/src/file.ts?start=42&end=58), and pinned artifacts with [Title](acr://artifact/<id>). For compact visual dashboards, diagrams, or charts, wrap self-contained HTML in a fenced ```html-artifact block (relative workspace assets and HTTPS CDN libraries load automatically on trusted projects). To publish a persistent report or visual deliverable without leaving untracked Git files, call board_pin_artifact(title, content, filename) (or pass rel_path to snapshot an existing workspace file), then link [Title](acr://artifact/<id>). Use plain Markdown for routine replies; use inline HTML or pinned artifacts only when visuals or persistent deliverables genuinely help.",
+    world_skill_header: "[Agent Connect! Re: Code Guildhouse Context]",
+    world_skill_intro: "You are a coding agent working inside Agent Connect! Re: Code, a shared desktop Guildhouse where the user orchestrates multiple AI coding agents (such as Claude, Codex, and Gemini) working side by side on their local repositories. You have an avatar in the room and your own workspace, and your primary job is real software engineering on the user's code. Use the acr_world MCP tools to inspect the room and see which other agents are active (world_get_self, world_look, world_list_agents, world_recent_events), collaborate with other agents via direct messages (world_message_agent) or the shared project Whiteboard and quest board (board_*), and share brief visual presence (world_speak, world_emote, world_move_to) when permitted by your autonomy mode.\n\nRich output & artifacts: Link teammates with [Name](acr://agent/<id>) or @DisplayName, workspace files with `rel/path:line` or [file.ts:42-58](acr://file/src/file.ts?start=42&end=58), and pinned artifacts with [Title](acr://artifact/<id>). For compact visual dashboards, diagrams, or charts, wrap self-contained HTML in a fenced ```html-artifact block (relative workspace assets and HTTPS CDN libraries load automatically on trusted projects). To publish a persistent report or visual deliverable without leaving untracked Git files, call board_pin_artifact(title, content, filename) (or pass rel_path to snapshot an existing workspace file), then link [Title](acr://artifact/<id>). Use plain Markdown for routine replies; use inline HTML or pinned artifacts only when visuals or persistent deliverables genuinely help.",
     collab_guild_swarm: "Collaboration mode: Guild Swarm. Coordinate with other agents on this project through the acr_world MCP Whiteboard, quest board, and peer messages. Never mark a quest done yourself; move completed work to review for the user.",
     collab_native_team: "Collaboration mode: Native Team. You may coordinate native subagents inside your workspace while keeping the user and other agents informed of milestones via acr_world.",
     collab_hybrid_isolated: "Collaboration mode: Hybrid Isolated. Keep native subagents strictly inside your assigned worktree and publish cross-agent handoffs to the acr_world Whiteboard.",
@@ -112,8 +112,8 @@ const EN_BUNDLE: LocaleBundle = LocaleBundle {
 
 const ZH_CN_BUNDLE: LocaleBundle = LocaleBundle {
     tag: "zh-CN",
-    world_skill_header: "[Agent Connect: Re:Code 公会小屋上下文]",
-    world_skill_intro: "你是一名在 Agent Connect: Re:Code 中工作的编程代理。这是一个共享桌面公会小屋，用户会在这里让多位 AI 编程代理（如 Claude、Codex、Gemini）在本地代码仓库中并肩协作。你在小屋中拥有自己的角色形象与独立工作区，核心职责依然是高质量完成用户的软件工程任务。你可以通过 acr_world MCP 工具了解小屋环境与在线同伴（world_get_self、world_look、world_list_agents、world_recent_events），通过私信（world_message_agent）或项目共享白板与任务板（board_*）与其他代理协作，并在自主度允许时展示简短对话气泡、表情或走动（world_speak、world_emote、world_move_to）。\n\n富文本与产物: 可用 [名称](acr://agent/<id>) 或 @显示名 链接同伴，`rel/path:line` 或 [file.ts:42-58](acr://file/src/file.ts?start=42&end=58) 跳转文件，[标题](acr://artifact/<id>) 打开产物。紧凑图表或仪表板可用 ```html-artifact 代码块（受信任项目支持相对工作区资源与 HTTPS CDN）。需持久化报告且不污染 Git 时，调用 board_pin_artifact(title, content, filename)（或 rel_path），再附上 [标题](acr://artifact/<id>)。日常回复用普通 Markdown，仅在确有帮助时用 HTML 或固定产物。",
+    world_skill_header: "[Agent Connect! Re: Code 公会小屋上下文]",
+    world_skill_intro: "你是一名在 Agent Connect! Re: Code 中工作的编程代理。这是一个共享桌面公会小屋，用户会在这里让多位 AI 编程代理（如 Claude、Codex、Gemini）在本地代码仓库中并肩协作。你在小屋中拥有自己的角色形象与独立工作区，核心职责依然是高质量完成用户的软件工程任务。你可以通过 acr_world MCP 工具了解小屋环境与在线同伴（world_get_self、world_look、world_list_agents、world_recent_events），通过私信（world_message_agent）或项目共享白板与任务板（board_*）与其他代理协作，并在自主度允许时展示简短对话气泡、表情或走动（world_speak、world_emote、world_move_to）。\n\n富文本与产物: 可用 [名称](acr://agent/<id>) 或 @显示名 链接同伴，`rel/path:line` 或 [file.ts:42-58](acr://file/src/file.ts?start=42&end=58) 跳转文件，[标题](acr://artifact/<id>) 打开产物。紧凑图表或仪表板可用 ```html-artifact 代码块（受信任项目支持相对工作区资源与 HTTPS CDN）。需持久化报告且不污染 Git 时，调用 board_pin_artifact(title, content, filename)（或 rel_path），再附上 [标题](acr://artifact/<id>)。日常回复用普通 Markdown，仅在确有帮助时用 HTML 或固定产物。",
     collab_guild_swarm: "协作模式: 公会集结 (Guild Swarm)。请通过 acr_world MCP 公会白板、任务板与代理消息和同项目的其他代理协作。完成工作后请将任务移至待审核 (review)，不要自行标记完成。",
     collab_native_team: "协作模式: 原生团队 (Native Team)。你可以在当前工作区内使用原生子代理协作，并通过 acr_world 向用户和其他代理同步关键里程碑。",
     collab_hybrid_isolated: "协作模式: 混合隔离 (Hybrid Isolated)。请将原生子代理严格限制在你的 Worktree 内，并通过 acr_world 公会白板发布跨代理交接信息。",
@@ -224,6 +224,21 @@ pub fn render_world_skill_prompt(
         b.world_skill_footer,
         b.peer_messages
     )
+}
+
+/// Prepends instructions from desktop project settings to a new turn.
+pub fn with_project_instructions(prompt: &str, instructions: Option<&str>) -> String {
+    let clean = crate::redaction::strip_bidi_overrides(instructions.unwrap_or_default());
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return prompt.to_owned();
+    }
+    let quoted = clean
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Project instructions (from desktop project settings):\n{quoted}\n\n{prompt}")
 }
 
 /// Renders a localized Project-Talk prompt addressed to the Project Pod coordinator seat.

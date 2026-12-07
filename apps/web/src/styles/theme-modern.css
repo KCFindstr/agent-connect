@@ -1397,6 +1397,17 @@
   :root[data-guild-theme="modern"] .pcr-menu-check {
     color: var(--m3-primary);
   }
+  :root[data-guild-theme="modern"] .pcr-menu-item[aria-current="true"] > svg {
+    color: var(--m3-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-menu-item--danger,
+  :root[data-guild-theme="modern"] .pcr-menu-item--danger:hover,
+  :root[data-guild-theme="modern"] .pcr-menu-item--danger:focus-visible {
+    color: var(--m3-error);
+  }
+  :root[data-guild-theme="modern"] .pcr-menu-separator {
+    background: var(--m3-outline-variant);
+  }
 
   :root[data-guild-theme="modern"] .pcr-toast {
     border: 1px solid var(--m3-outline-variant);

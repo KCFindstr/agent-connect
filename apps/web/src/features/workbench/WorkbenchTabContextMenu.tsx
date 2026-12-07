@@ -1,6 +1,6 @@
 /** VS Code-style right-click menu for a workbench tab; dismisses on Escape, outside press, scroll, or resize. */
 import type { LucideIcon } from "lucide-react";
-import { ArrowLeft, ArrowRight, Columns2, Maximize2, Minimize2, Pin, X, XCircle } from "lucide-react";
+import { ArrowLeft, ArrowRight, Columns2, CopyPlus, Maximize2, Minimize2, Pin, X, XCircle } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -8,8 +8,11 @@ import { createPortal } from "react-dom";
 import { isImeComposing, useFocusScopeStore, useRegisterFocusScope } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { TranslationKey } from "../../i18n";
-import { useUiStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 import { cx } from "../../ui";
+import { resolveArtifactProvenance } from "../shared/ArtifactCard";
+import type { WorkspacePathTarget } from "../shared/workspacePathActions";
+import { WORKSPACE_PATH_ACTIONS, runWorkspacePathAction } from "../shared/workspacePathActions";
 import type { TabContextRequest } from "./WorkbenchTabBar";
 import { MAX_WORKBENCH_GROUPS } from "./workbenchTypes";
 
@@ -35,6 +38,8 @@ export function WorkbenchTabContextMenu({ request, onClose }: WorkbenchTabContex
 function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; onClose: () => void }): ReactElement | null {
   const { t } = useI18n();
   const workbench = useUiStore((state) => state.workbench);
+  const pathActions = useGuildStore((state) => state.capabilities.workspacePathActions);
+  const boards = useGuildStore((state) => state.whiteboardsByProject);
   const menuRef = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
   const modalOpen = useFocusScopeStore((state) => state.stack.some((entry) => entry.scope === "modal"));
@@ -98,7 +103,30 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
   const leftGroup = workbench.groups[groupIndex - 1];
   const rightGroup = workbench.groups[groupIndex + 1];
 
+  const pathTarget = ((): WorkspacePathTarget | null => {
+    if (!pathActions || tab.projectId === undefined) return null;
+    if (tab.kind === "file" && tab.relPath !== undefined) return { projectId: tab.projectId, relPath: tab.relPath, seatId: tab.seatId };
+    if (tab.kind !== "artifact" || tab.artifactId === undefined) return null;
+    const artifact = boards[tab.projectId]?.artifacts.find((candidate) => candidate.artifactId === tab.artifactId);
+    if (!artifact || artifact.provenance?.kind === "generated") return null;
+    const relPath = resolveArtifactProvenance(artifact).relPath;
+    if (!relPath) return null;
+    return { projectId: artifact.projectId, relPath, seatId: artifact.pinnedBySeatId ?? undefined };
+  })();
+  const pathEntries: (MenuEntry | "separator")[] = pathTarget
+    ? [
+        ...WORKSPACE_PATH_ACTIONS.map(({ id, icon, menuLabelKey }) => ({
+          key: id,
+          labelKey: menuLabelKey,
+          icon,
+          run: () => void runWorkspacePathAction(id, pathTarget),
+        })),
+        "separator" as const,
+      ]
+    : [];
+
   const entries: (MenuEntry | "separator")[] = [
+    ...pathEntries,
     ...(tab.preview ? [{ key: "pin", labelKey: "workbench.tabMenu.pin" as const, icon: Pin, run: () => ui.pinWorkbenchTab(group.id, tab.id) }] : []),
     {
       key: "split",
@@ -106,6 +134,12 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
       icon: Columns2,
       disabled: workbench.groups.length >= MAX_WORKBENCH_GROUPS,
       run: () => ui.splitWorkbenchTabRight(group.id, tab.id),
+    },
+    {
+      key: "duplicate",
+      labelKey: "workbench.tabMenu.duplicate",
+      icon: CopyPlus,
+      run: () => ui.duplicateWorkbenchTab(group.id, tab.id),
     },
     ...(multiGroup
       ? [
@@ -161,7 +195,7 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
     >
       {entries.map((entry, index) =>
         entry === "separator" ? (
-          <div key={`sep-${index}`} role="separator" className="my-0.5 h-px bg-gold/40" />
+          <div key={`sep-${index}`} role="separator" className="pcr-menu-separator" />
         ) : (
           <button
             key={entry.key}

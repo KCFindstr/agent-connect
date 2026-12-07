@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Agent Connect: Re:Code — 2:1 Isometric Blueprint Guide Generator (make_iso_guide.py)
+Agent Connect: Re:Code - 2:1 Isometric Blueprint Guide Generator (make_iso_guide.py)
 
 Generates crisp 2:1 isometric (atan(0.5) = 26.565 deg) orthographic wireframe guides
 matching the Guildhouse Campus projection (tileWidthPx=128, tileHeightPx=64):

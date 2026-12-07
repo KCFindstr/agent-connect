@@ -17,13 +17,19 @@ pub fn show_main_window(app: &AppHandle) {
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Show Guild Campus", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit Agent Connect", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        "quit",
+        "Quit Agent Connect! Re: Code",
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("acr-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Agent Connect: Re:Code")
+        .tooltip("Agent Connect! Re: Code")
         .on_tray_icon_event(|tray, event| match event {
             TrayIconEvent::Click {
                 button: MouseButton::Left,

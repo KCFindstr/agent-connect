@@ -1,4 +1,7 @@
-/** Destructive actions for one project: shelving it into Project Storage (restorable), behind a confirmation. */
+/**
+ * Destructive actions for one project: shelving it into Project Storage (restorable), behind a confirmation.
+ * Desktop shelves the whole pod in one daemon call; elsewhere it falls back to lifting each anchoring desk.
+ */
 import type { ProjectPod } from "@acr/shared-types";
 import { Archive, TriangleAlert } from "lucide-react";
 import type { ReactElement } from "react";
@@ -7,7 +10,7 @@ import { useId, useMemo, useState } from "react";
 import { useI18n } from "../../i18n";
 import { isProjectAnchorKind } from "../../services";
 import { useGuildStore } from "../../stores";
-import { GuildButton, cx, toneClass } from "../../ui";
+import { GuildButton, cx, pushToast, toneClass } from "../../ui";
 import { ShowcaseSection } from "./ShowcaseSection";
 
 export interface ProjectDangerZoneProps {
@@ -23,17 +26,24 @@ export function ProjectDangerZone({ pod, canBuild, onOpenStorage }: ProjectDange
   const buildEdit = useGuildStore((state) => state.capabilities.buildEdit);
   const objects = useGuildStore((state) => state.snapshot?.objects);
   const orphanDesk = useGuildStore((state) => state.orphanDesk);
+  const shelveProjectPod = useGuildStore((state) => state.shelveProjectPod);
+  const shelveDirect = useGuildStore((state) => state.capabilities.projectEdit && state.capabilities.projectRepoPathEdit);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   // A project is shelved by taking away every desk and carpet that anchors it to the floor.
   const anchors = useMemo(() => (objects ?? []).filter((object) => object.projectId === pod.id && isProjectAnchorKind(object.kind)), [objects, pod.id]);
   const shelved = pod.orphanedAt !== null;
-  const available = buildEdit && canBuild && anchors.length > 0;
+  const available = shelveDirect || (buildEdit && canBuild && anchors.length > 0);
 
   const shelve = async (): Promise<void> => {
+    if (busy) return;
     setBusy(true);
     try {
-      for (const anchor of anchors) await orphanDesk(anchor.id);
+      if (shelveDirect) {
+        if (await shelveProjectPod(pod.id)) pushToast({ tone: "success", title: t("projectSettings.shelve.done") });
+      } else {
+        for (const anchor of anchors) await orphanDesk(anchor.id);
+      }
     } finally {
       setBusy(false);
       setConfirming(false);

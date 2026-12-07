@@ -7,10 +7,11 @@ import { MAX_ACTIVE_AGENTS_PER_PROJECT } from "@acr/shared-types";
 import type { ProjectPod, ProjectTrustInspection, SeatInstance, SeatRuntimeSnapshot, UpdateProjectRequest } from "@acr/shared-types";
 
 import { DaemonClientError } from "../errors";
-import { assertValidProjectName, assertValidProjectPatch } from "../projectPatch";
+import { assertValidProjectName, assertValidProjectPatch, normalizeCustomInstructions } from "../projectPatch";
 import { randomId } from "../requestId";
 import { patchPod } from "../snapshotPatch";
 import type { ProjectPodDraft, SeatRelocationRequest } from "../types";
+import { applyDemoBuildEdit } from "./buildEdits";
 import { nowIso, pseudoSha256 } from "./constants";
 import { markProjectFieldUserOwned, syncProjectWorkspaces } from "./world";
 import type { DemoWorld } from "./world";
@@ -29,6 +30,13 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     agentTurnsPerMinute: 10,
     noWorktrees: false,
     defaultModels: {},
+    customInstructionsMd: null,
+    worktreeBaseBranch: null,
+    worktreeBranchPrefix: null,
+    autoCleanupWorktreesOnRetire: false,
+    defaultAutonomyMode: null,
+    wakeDebounceSeconds: null,
+    maxConcurrentTurns: null,
     accentColor: draft.accentColor,
     shapeGlyph: draft.shapeGlyph,
     collaborationMode: draft.collaborationMode ?? world.settings.defaultCollaborationMode,
@@ -67,6 +75,13 @@ const UPDATABLE_FIELDS = [
   "noWorktrees",
   "defaultModels",
   "coordinatorSeatId",
+  "customInstructionsMd",
+  "worktreeBaseBranch",
+  "worktreeBranchPrefix",
+  "autoCleanupWorktreesOnRetire",
+  "defaultAutonomyMode",
+  "wakeDebounceSeconds",
+  "maxConcurrentTurns",
 ] as const satisfies readonly (keyof ProjectPod)[];
 
 function sortedJson(value: unknown): string {
@@ -145,6 +160,13 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
     agentTurnsPerMinute: request.agentTurnsPerMinute === undefined ? existing.agentTurnsPerMinute : request.agentTurnsPerMinute,
     noWorktrees: request.noWorktrees ?? existing.noWorktrees,
     defaultModels: request.defaultModels ?? existing.defaultModels,
+    customInstructionsMd: request.customInstructionsMd === undefined ? existing.customInstructionsMd : normalizeCustomInstructions(request.customInstructionsMd),
+    worktreeBaseBranch: request.worktreeBaseBranch === undefined ? existing.worktreeBaseBranch : request.worktreeBaseBranch,
+    worktreeBranchPrefix: request.worktreeBranchPrefix === undefined ? existing.worktreeBranchPrefix : request.worktreeBranchPrefix,
+    autoCleanupWorktreesOnRetire: request.autoCleanupWorktreesOnRetire === undefined ? existing.autoCleanupWorktreesOnRetire : request.autoCleanupWorktreesOnRetire,
+    defaultAutonomyMode: request.defaultAutonomyMode === undefined ? existing.defaultAutonomyMode : request.defaultAutonomyMode,
+    wakeDebounceSeconds: request.wakeDebounceSeconds === undefined ? existing.wakeDebounceSeconds : request.wakeDebounceSeconds,
+    maxConcurrentTurns: request.maxConcurrentTurns === undefined ? existing.maxConcurrentTurns : request.maxConcurrentTurns,
     coordinatorSeatId,
   };
   // By value, key order aside: `defaultModels` arrives as a fresh object even when nothing in it changed.
@@ -169,6 +191,23 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
   }
   syncProjectWorkspaces(world);
   return updated;
+}
+
+export function shelveDemoProject(world: DemoWorld, projectId: string): ProjectPod {
+  const pod = world.snapshot.projects.find((item) => item.id === projectId);
+  if (!pod) throw new DaemonClientError("NOT_FOUND", "Project does not exist");
+  if (pod.orphanedAt !== null) return pod;
+  const edits = world.snapshot.objects
+    .filter((object) => object.projectId === projectId && (object.kind === "coding_desk" || object.kind === "rug_pod"))
+    .map((object): { kind: "remove_object"; objectId: string } => ({ kind: "remove_object", objectId: object.id }));
+  if (edits.length > 0) {
+    world.undoStack.push(applyDemoBuildEdit(world, { kind: "batch", label: "Shelve Project Pod", edits }));
+  }
+  const updated = world.snapshot.projects.find((item) => item.id === projectId) ?? pod;
+  const shelved = updated.orphanedAt === null ? { ...updated, orphanedAt: nowIso() } : updated;
+  world.snapshot = patchPod(world.snapshot, projectId, shelved);
+  syncProjectWorkspaces(world);
+  return shelved;
 }
 
 /** Trust or revoke trust for a project workspace, updating its pod hash and live seat trust profiles. */
@@ -269,6 +308,7 @@ export function freshRuntime(source: SeatRuntimeSnapshot | undefined, seatId: st
     seatId,
     fence: { ...source.fence, seatId, connectionId: `conn-${seatId}`, harnessSessionId: `sess-${seatId}` },
     userPaused: false,
+    activeTaskList: null,
     activeOperation: null,
     pendingApprovals: [],
     writerLease: null,

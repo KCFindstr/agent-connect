@@ -175,6 +175,10 @@ export function relocalizeDemoWorld(world: DemoWorld, locale: Locale): ChatEntry
       const seededChildren = new Map(seeded.subagents.map((item) => [item.childId, item]));
       return {
         ...runtime,
+        activeTaskList:
+          runtime.activeTaskList && seeded.activeTaskList?.turnId === runtime.activeTaskList.turnId
+            ? { ...runtime.activeTaskList, items: seeded.activeTaskList.items }
+            : runtime.activeTaskList,
         activeOperation:
           runtime.activeOperation && seeded.activeOperation && runtime.activeOperation.opId === seeded.activeOperation.opId
             ? { ...runtime.activeOperation, summary: seeded.activeOperation.summary }

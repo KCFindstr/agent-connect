@@ -73,10 +73,12 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
   {
     const fence = "```html-artifact\n<!doctype html><title>Demo Card</title><p>hi</p>\n```";
     const html = renderToStaticMarkup(<MarkdownLite text={[fence, fence, fence].join("\n\n")} />);
-    assert(count(html, 'aria-expanded="true"') === 2, "first two embeds auto-expand");
+    assert(count(html, 'style="height:40px"') === 2, "first two embeds auto-expand with compact placeholders");
     assert(count(html, 'aria-expanded="false"') === 1, "third embed starts collapsed");
     assert(!html.includes("<iframe"), "iframes mount only once visible");
-    assert(html.includes("Demo Card"), "embed title read from <title>");
+    assert(html.includes("Render preview: Demo Card"), "disclosure uses the document title");
+    assert(!html.includes("lucide-chevron") && !html.includes("bg-white") && !html.includes("ring-1"), "inline markup has no gutter or preview card");
+    assert(count(html, 'role="toolbar"') === 2 && html.includes("group-focus-within/html:opacity-100"), "expanded embed tools reveal on interaction");
 
     const streaming = renderToStaticMarkup(<MarkdownLite text={"```html-artifact\n<!doctype html><title>Streaming</title><p>half"} />);
     assert(!streaming.includes('aria-expanded="true"') && !streaming.includes("<iframe"), "unclosed streaming html-artifact stays a CodeBlock");

@@ -13,6 +13,7 @@ import {
   closeTab,
   closeTabsToRight,
   createInitialWorkbenchState,
+  duplicateTab,
   focusTab,
   moveTabToGroup,
   openTab,
@@ -53,7 +54,8 @@ import {
 } from "../ui/lib/theme";
 import { useActivityStore } from "./activityStore";
 
-export type InspectorTab = "profile" | "chat" | "subagents" | "artifacts" | "reward";
+export const INSPECTOR_TABS = ["chat", "profile", "subagents", "artifacts", "reward"] as const;
+export type InspectorTab = (typeof INSPECTOR_TABS)[number];
 export type MobileTab = "squad" | "approvals" | "chat" | "campus" | "stats";
 export type StatsTab = "quotas" | "usage" | "turns" | "approvals" | "context" | "careers";
 export type SettingsTab = "harnesses" | "swarm" | "appearance" | "shortcuts" | "companion" | "data" | "about";
@@ -89,6 +91,7 @@ export interface PersistedUi {
   idleWanderingEnabled: boolean;
   showSpeechBubbles: boolean;
   showNameplates: "always" | "hover";
+  defaultCharacterClickTab: InspectorTab;
   inspectorWidthPx: number;
   inspectorSplitWidthPx: number;
   workbenchDockedWidthPx: number;
@@ -111,6 +114,7 @@ export interface UiState extends PersistedUi {
   selectedSeatId: SeatId | null;
   selectedChildId: string | null;
   inspectorTab: InspectorTab;
+  seatContextMenu: { seatId: SeatId; x: number; y: number } | null;
   /** Pending approval the Inspector chat should scroll to / highlight inline (HUD seal, roster, campus). */
   focusedApprovalId: ApprovalId | null;
   /** Monotonic counter bumped on each explicit approval-focus request so repeated clicks re-scroll (P2 #4). */
@@ -165,6 +169,8 @@ export interface UiState extends PersistedUi {
 export interface UiActions {
   openInspector: (seatId: SeatId, options?: { childId?: string | null; tab?: InspectorTab; approvalId?: ApprovalId | null; turnId?: string | null }) => void;
   closeInspector: () => void;
+  openSeatContextMenu: (seatId: SeatId, x: number, y: number) => void;
+  closeSeatContextMenu: () => void;
   clearFocusedApproval: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
   selectChild: (childId: string | null, seatId?: SeatId) => void;
@@ -207,12 +213,14 @@ export interface UiActions {
   setShowSpeechBubbles: (value: PersistedUi["showSpeechBubbles"]) => void;
   setShowNameplates: (value: PersistedUi["showNameplates"]) => void;
   setHoverTipDelayMs: (ms: number) => void;
+  setDefaultCharacterClickTab: (tab: InspectorTab) => void;
   setInterfaceScale: (percent: number) => void;
   setDevWalkOnDrop: (enabled: boolean) => void;
   setMobileTab: (tab: MobileTab) => void;
   setCompanionUnlocked: (unlocked: boolean) => void;
   setCompanionLockPreview: (locked: boolean) => void;
   openWorkbenchTab: (tab: OpenWorkbenchTabInput, options?: OpenWorkbenchTabOptions) => void;
+  duplicateWorkbenchTab: (groupId: string, tabId: string) => void;
   pinWorkbenchTab: (groupId: string, tabId: string) => void;
   focusWorkbenchTab: (groupId: string, tabId: string) => void;
   splitWorkbenchTabRight: (groupId?: string, tabId?: string) => void;
@@ -247,6 +255,7 @@ function defaultPersistedUi(): PersistedUi {
     idleWanderingEnabled: true,
     showSpeechBubbles: true,
     showNameplates: "always",
+    defaultCharacterClickTab: "chat",
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
     inspectorSplitWidthPx: INSPECTOR_SPLIT_DEFAULT_WIDTH_PX,
     workbenchDockedWidthPx: WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
@@ -274,6 +283,7 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const rawIdle = own("idleWanderingEnabled");
     const rawBubbles = own("showSpeechBubbles");
     const rawNameplates = own("showNameplates");
+    const rawCharacterClickTab = own("defaultCharacterClickTab");
     const rawWidth = own("inspectorWidthPx");
     const rawSplitWidth = own("inspectorSplitWidthPx");
     const rawWorkbenchWidth = own("workbenchDockedWidthPx");
@@ -291,6 +301,7 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
       idleWanderingEnabled: typeof rawIdle === "boolean" ? rawIdle : fallback.idleWanderingEnabled,
       showSpeechBubbles: typeof rawBubbles === "boolean" ? rawBubbles : fallback.showSpeechBubbles,
       showNameplates: rawNameplates === "hover" ? "hover" : fallback.showNameplates,
+      defaultCharacterClickTab: INSPECTOR_TABS.find((tab) => tab === rawCharacterClickTab) ?? fallback.defaultCharacterClickTab,
       inspectorWidthPx: typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : fallback.inspectorWidthPx,
       inspectorSplitWidthPx:
         typeof rawSplitWidth === "number" && Number.isFinite(rawSplitWidth) && rawSplitWidth > 0
@@ -332,6 +343,7 @@ function savePersistedUi(state: PersistedUi): void {
       idleWanderingEnabled: state.idleWanderingEnabled,
       showSpeechBubbles: state.showSpeechBubbles,
       showNameplates: state.showNameplates,
+      defaultCharacterClickTab: state.defaultCharacterClickTab,
       inspectorWidthPx: state.inspectorWidthPx,
       inspectorSplitWidthPx: state.inspectorSplitWidthPx,
       workbenchDockedWidthPx: state.workbenchDockedWidthPx,
@@ -357,6 +369,7 @@ export function motionPreferenceOf(override: boolean | null): MotionPreference {
  * `setProjectStorageOpen`); every standalone shell mode/modal uses `SHELL_ALL_RESET`.
  */
 const SHELL_MODAL_RESET = {
+  seatContextMenu: null,
   zenMode: false,
   zenBeforePalette: false,
   paletteOpen: false,
@@ -386,13 +399,13 @@ const SHELL_ALL_RESET = {
 } as const;
 
 /** Inspector sections map one-to-one onto seat-scoped workbench tab kinds. */
-const INSPECTOR_TAB_KIND: Readonly<Record<InspectorTab, WorkbenchTabKind>> = {
+export const INSPECTOR_TAB_KIND = {
   chat: "seat_chat",
   profile: "seat_profile",
   subagents: "subagents",
   artifacts: "changes",
   reward: "seat_reward",
-};
+} as const satisfies Readonly<Record<InspectorTab, WorkbenchTabKind>>;
 
 const persisted = loadPersistedUi();
 applyGuildTheme(persisted.guildTheme);
@@ -411,6 +424,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   selectedSeatId: null,
   selectedChildId: null,
   inspectorTab: "chat",
+  seatContextMenu: null,
   focusedApprovalId: null,
   focusedApprovalNonce: 0,
   focusedTurn: null,
@@ -454,8 +468,8 @@ export const useUiStore = create<UiStore>()((set, get) => {
         focusedApprovalNonce: options.approvalId ? state.focusedApprovalNonce + 1 : state.focusedApprovalNonce,
         focusedTurn: options.turnId ? { seatId, turnId: options.turnId } : null,
       };
+      const tab = options.tab ?? state.defaultCharacterClickTab;
       if (state.workbenchHosted) {
-        const tab = options.tab ?? "chat";
         const tabChildId = selection.selectedChildId;
         // A plain campus or pill click previews; reviewing an approval, a turn, or a subagent is deliberate and pins.
         const preview = (tab === "chat" || tab === "profile") && !options.approvalId && !options.turnId && tabChildId === null;
@@ -478,7 +492,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
         ...SHELL_ALL_RESET,
         ...selection,
         inspectorOpen: true,
-        inspectorTab: options.tab ?? (state.inspectorOpen ? state.inspectorTab : "chat"),
+        inspectorTab: tab,
       };
     });
   },
@@ -488,6 +502,8 @@ export const useUiStore = create<UiStore>()((set, get) => {
       const next = state.selectedSeatId === null ? state.workbench : closeSeatTabs(state.workbench, state.selectedSeatId);
       return { workbench: next, focusedApprovalId: null };
     }),
+  openSeatContextMenu: (seatId, x, y) => set({ seatContextMenu: { seatId, x, y } }),
+  closeSeatContextMenu: () => set({ seatContextMenu: null }),
   clearFocusedApproval: () => set({ focusedApprovalId: null }),
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
   selectChild: (childId, targetSeatId) =>
@@ -503,6 +519,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
       );
       return { selectedSeatId: seatId, selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null, workbench };
     }),
+  setDefaultCharacterClickTab: (tab) => setPersisted({ defaultCharacterClickTab: tab }),
   setInspectorWidth: (px) => setPersisted({ inspectorWidthPx: Math.round(px) }),
   setInspectorSplitWidth: (px) => setPersisted({ inspectorSplitWidthPx: Math.round(px) }),
   // One right-hand drawer at a time: Project Talk, Inspector, and Activity replace each other (and exit Build Mode).
@@ -686,6 +703,11 @@ export const useUiStore = create<UiStore>()((set, get) => {
   splitWorkbenchTabRight: (groupId, tabId) =>
     set((state) => {
       const next = splitTabRight(state.workbench, groupId, tabId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  duplicateWorkbenchTab: (groupId, tabId) =>
+    set((state) => {
+      const next = duplicateTab(state.workbench, groupId, tabId);
       return next === state.workbench ? {} : { workbench: next };
     }),
   moveWorkbenchTab: (fromGroupId, tabId, toGroupId, targetIndex) =>

@@ -11,12 +11,13 @@ import { useCallback, useEffect, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatEntry } from "../../services";
 import { childThreadKey, seatThreadKey } from "../../services";
-import { dispatchTargetFor, useChatThread, useGuildStore, useSeatApprovals, useUiStore } from "../../stores";
+import { dispatchTargetFor, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { ComposerBar } from "./ComposerBar";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
+import { LiveTaskListBar } from "./LiveTaskListBar";
 import { UndoTurnButton, useRewindPoints } from "./UndoTurn";
 
 export interface QuestChatProps {
@@ -84,6 +85,7 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
 export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
   const { t } = useI18n();
   const target = useMemo(() => dispatchTargetFor(seat.seatId, child), [seat.seatId, child]);
+  const taskList = useRuntime(child ? null : seat.seatId)?.activeTaskList ?? null;
   if (!target) {
     return (
       <p role="note" className="w-full rounded-xl border-2 border-dashed border-lavender/60 px-2.5 py-1.5 text-[12px] text-ink-soft">
@@ -107,6 +109,7 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
   return (
     <div className="flex w-full min-w-0 flex-col gap-2">
       {child ? null : <LaunchRejectionNote seat={seat} />}
+      {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} /> : null}
       <ComposerBar
         key={child?.childId ?? seat.seatId}
         target={target}

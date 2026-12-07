@@ -8,7 +8,7 @@ export interface ConfidenceVisual {
   tone: ToneName;
   shape: ShapeKind;
   labelKey: TranslationKey;
-  /** Desaturate the gauge — the number is not authoritative. */
+  /** Desaturate the gauge, the number is not authoritative. */
   dimmed: boolean;
 }
 

@@ -1,29 +1,33 @@
 /**
  * Inline HTML artifact embed for `html` code fences in chat. The sandboxed iframe (`allow-scripts`
  * only, never `allow-same-origin`) mounts only while the embed is expanded, in Preview mode, and near
- * the viewport; collapsing, switching to Source, or scrolling away destroys it at once. On desktop
+ * the viewport; switching to Source or scrolling away destroys it at once. On desktop
  * the snippet is served through the `acr-artifact` inline protocol (registered per mount, so the
  * bounded LRU never strands a frame); other transports fall back to a strict-CSP `srcDoc`.
+ *
+ * The preview sits flush in the message flow, with tools revealed on hover or keyboard focus.
  */
 import type { InlineHtmlPreviewHandle, ProjectId, SeatId, WhiteboardArtifact } from "@acr/shared-types";
-import { Check, ChevronDown, ChevronUp, Code2, Copy, Eye, Globe, Maximize2, PanelRightOpen, Pin } from "lucide-react";
-import type { MouseEvent, ReactElement } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Code2, Copy, Eye, Maximize2, PanelRightOpen, Pin } from "lucide-react";
+import type { MouseEvent, ReactElement, Ref } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
-import { useGuildStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { GuildButton, GuildModal, cx, pushToast } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
-import type { HtmlViewMode } from "./artifactPreview";
+import type { HtmlViewMode, InlineHtmlFrameOptions, InlineHtmlTheme } from "./artifactPreview";
 import {
   ExternalAssetsBar,
   HTML_ARTIFACT_SANDBOX,
   HtmlModeBar,
   buildSandboxedHtmlSrcDoc,
-  createEscapeToken,
+  createArtifactFrameToken,
   isArtifactEscapeMessage,
+  isArtifactHeightMessage,
+  sanitizeInlineHtmlTheme,
 } from "./artifactPreview";
 import { HighlightedPre, useCopyFeedback } from "./HighlightedCode";
 import { contentKey, useInView } from "./richMedia";
@@ -32,6 +36,7 @@ import { contentKey, useInView } from "./richMedia";
 const pinnedSnippets = new Map<string, { code: string; artifact: WhiteboardArtifact }>();
 /** In-flight pin calls keyed by snippet key so rapid double-clicks or Pin + Open-to-Side share one IPC call. */
 const pendingPins = new Map<string, Promise<WhiteboardArtifact | null>>();
+const INITIAL_FRAME_HEIGHT = 40;
 
 function getPinnedArtifact(pinKey: string | null, code: string): WhiteboardArtifact | null {
   if (!pinKey) return null;
@@ -73,22 +78,28 @@ interface HtmlFrameProps {
   html: string;
   handle: InlineHtmlPreviewHandle | null;
   escapeToken?: string;
+  inline?: InlineHtmlFrameOptions;
+  frameRef?: Ref<HTMLIFrameElement>;
 }
 
 /** The sandboxed frame: protocol URL when registered, strict-CSP `srcDoc` otherwise. */
-function HtmlFrame({ title, html, handle, escapeToken }: HtmlFrameProps): ReactElement {
+function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef }: HtmlFrameProps): ReactElement {
   const url = handle?.url ?? "";
-  const srcDoc = useMemo(() => (url ? "" : buildSandboxedHtmlSrcDoc(html, escapeToken)), [url, html, escapeToken]);
-  const src = url && escapeToken ? `${url}${url.includes("?") ? "&" : "?"}escapeToken=${encodeURIComponent(escapeToken)}` : url;
+  const srcDoc = useMemo(() => (url ? "" : buildSandboxedHtmlSrcDoc(html, escapeToken, inline)), [url, html, escapeToken, inline]);
+  const params = inline
+    ? new URLSearchParams({ heightToken: inline.heightToken, ...inline.theme }).toString()
+    : escapeToken ? `escapeToken=${encodeURIComponent(escapeToken)}` : "";
+  const src = url && params ? `${url}${url.includes("?") ? "&" : "?"}${params}` : url;
   const frameKey = src ? `url:${handle?.previewId ?? src}:${handle?.externalAllowed ? "1" : "0"}` : "srcdoc";
   return (
     <iframe
       key={frameKey}
+      ref={frameRef}
       title={title}
       sandbox={HTML_ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
       {...(src ? { src } : { srcDoc })}
-      className="h-full w-full border-0 bg-white"
+      className={inline ? "block h-full w-full border-0 bg-transparent" : "h-full w-full border-0 bg-white"}
     />
   );
 }
@@ -107,7 +118,7 @@ interface FullscreenProps {
 }
 
 function InlineHtmlFullscreen({ open, onClose, title, html, handle, ready, mode, onModeChange, externalBar }: FullscreenProps): ReactElement {
-  const escapeToken = useMemo(() => createEscapeToken(), []);
+  const escapeToken = useMemo(() => createArtifactFrameToken(), []);
   const frameHostRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -158,9 +169,18 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
   const { t } = useI18n();
   const protocol = useGuildStore((state) => state.capabilities.inlineHtmlProtocol);
   const sessionGen = useGuildStore((state) => state.sessionGen);
-  const [expanded, setExpanded] = useState(autoExpand);
+  const guildTheme = useUiStore((state) => state.guildTheme);
+  const lightingMood = useUiStore((state) => state.lightingMood);
+  const [disclosed, setDisclosed] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const expanded = autoExpand || disclosed;
   const [mode, setMode] = useState<HtmlViewMode>("rendered");
   const previewScope = `${sessionGen}\0${projectId ?? ""}\0${seatId ?? ""}\0${contentKey(code)}`;
+  const [measured, setMeasured] = useState<{ scope: string; height: number } | null>(null);
+  const height = measured?.scope === previewScope ? measured.height : INITIAL_FRAME_HEIGHT;
+  const [theme, setTheme] = useState<InlineHtmlTheme | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [allowExternalState, setAllowExternalState] = useState<{ scope: string; code: string } | null>(null);
   const allowExternal = allowExternalState !== null && allowExternalState.scope === previewScope && allowExternalState.code === code;
   const [regState, setRegState] = useState<{
@@ -241,6 +261,31 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
     <ExternalAssetsBar busy={registering} onAllow={() => setAllowExternalState({ scope: previewScope, code })} />
   ) : null;
   const frameReady = !useProtocol || handle !== null || registerFailed;
+  const showInlineFrame = inlineFrame && frameReady;
+
+  useLayoutEffect(() => {
+    if (!showInlineFrame || !sectionRef.current) return;
+    const next = sanitizeInlineHtmlTheme(getComputedStyle(sectionRef.current));
+    setTheme((current) => current?.color === next.color && current.fontFamily === next.fontFamily &&
+      current.fontSize === next.fontSize && current.fontWeight === next.fontWeight && current.lineHeight === next.lineHeight ? current : next);
+  }, [showInlineFrame, guildTheme, lightingMood]);
+
+  const inlineOptions = useMemo(() => showInlineFrame && theme ? {
+    theme,
+    heightToken: createArtifactFrameToken(),
+  } : null, [showInlineFrame, theme, code, handle]);
+
+  useLayoutEffect(() => {
+    if (!inlineOptions) return undefined;
+    const onMessage = (event: MessageEvent<unknown>): void => {
+      const frameWindow = iframeRef.current?.contentWindow;
+      if (!frameWindow || event.source !== frameWindow || !isArtifactHeightMessage(event.data, inlineOptions.heightToken)) return;
+      const next = Math.min(640, Math.max(20, event.data.height));
+      setMeasured((current) => current?.scope === previewScope && current.height === next ? current : { scope: previewScope, height: next });
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [inlineOptions, previewScope]);
 
   const canPin = interactive && projectId !== undefined;
   const isSamePinTarget = (reqPinKey: string, reqCode: string): boolean =>
@@ -312,127 +357,147 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
     setFullscreenOpen(true);
   };
 
-  return (
-    <section aria-label={title} className="overflow-hidden rounded-xl border-2 border-gold/55 bg-parchment-elevated shadow-xs">
-      <header className={cx("flex min-w-0 items-center gap-0.5 bg-vellum/60 px-1 py-0.5", expanded && "border-b border-gold/35")}>
-        <button
-          type="button"
-          aria-expanded={expanded}
-          title={`${title}\n${expanded ? t("richOutput.html.collapse") : t("richOutput.html.expand")}`}
-          onClick={() => setExpanded((value) => !value)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1 py-0.5 text-start hover:bg-gold/12 focus-visible:outline-2 focus-visible:outline-sky"
-        >
-          {expanded ? (
-            <ChevronUp size={14} aria-hidden="true" className="flex-none text-ink-muted" />
-          ) : (
-            <ChevronDown size={14} aria-hidden="true" className="flex-none text-ink-muted" />
-          )}
-          <Globe size={14} aria-hidden="true" className="flex-none text-sky-deep" />
-          <span className="min-w-0 truncate text-[12.5px] font-bold text-ink">{title}</span>
-        </button>
-        {expanded ? (
-          <div role="group" className="inline-flex flex-none items-center">
-            <GuildButton
-              size="xs"
-              variant={mode === "rendered" ? "sky" : "ghost"}
-              iconOnly
-              aria-pressed={mode === "rendered"}
-              aria-label={t("richOutput.html.preview")}
-              title={t("richOutput.html.preview")}
-              onClick={() => setMode("rendered")}
-            >
-              <Eye />
-            </GuildButton>
-            <GuildButton
-              size="xs"
-              variant={mode === "source" ? "sky" : "ghost"}
-              iconOnly
-              aria-pressed={mode === "source"}
-              aria-label={t("richOutput.html.source")}
-              title={t("richOutput.html.source")}
-              onClick={() => setMode("source")}
-            >
-              <Code2 />
-            </GuildButton>
-          </div>
-        ) : null}
-        {expanded && mode === "source" ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            iconOnly
-            aria-label={copied ? t("richOutput.code.copied") : t("richOutput.code.copy")}
-            title={copied ? t("richOutput.code.copied") : t("richOutput.code.copy")}
-            onClick={() => copy(code)}
-          >
-            {copied ? <Check /> : <Copy />}
-          </GuildButton>
-        ) : null}
-        {canPin && pinned ? (
-          <button
-            type="button"
-            title={`${t("richOutput.link.openArtifact", { title: pinned.title })}\n${t("richOutput.link.shiftClickBeside")}`}
-            onClick={(event: MouseEvent<HTMLButtonElement>) => openArtifact(pinned, event.shiftKey)}
-            className="rc-chip mx-0.5 flex-none cursor-pointer border-mint/50 bg-mint/10 text-[11px] text-mint-deep hover:bg-mint/20"
-          >
-            <Check aria-hidden="true" />
-            {t("richOutput.html.pinned")}
-          </button>
-        ) : null}
-        {canPin && !pinned ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            iconOnly
-            loading={pinBusy}
-            aria-label={t("richOutput.html.pinToArtifacts")}
-            title={t("richOutput.html.pinToArtifacts")}
-            onClick={() => void pin()}
-          >
-            <Pin />
-          </GuildButton>
-        ) : null}
-        {canPin ? (
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            iconOnly
-            disabled={pinBusy}
-            aria-label={t("richOutput.html.openToSide")}
-            title={t("richOutput.html.openToSide")}
-            onClick={() => void openToSide()}
-          >
-            <PanelRightOpen />
-          </GuildButton>
-        ) : null}
+  const pinnedChip =
+    canPin && pinned ? (
+      <button
+        type="button"
+        title={`${t("richOutput.link.openArtifact", { title: pinned.title })}\n${t("richOutput.link.shiftClickBeside")}`}
+        onClick={(event: MouseEvent<HTMLButtonElement>) => openArtifact(pinned, event.shiftKey)}
+        className="rc-chip flex-none cursor-pointer border-mint/50 bg-mint/10 text-[11px] text-mint-deep hover:bg-mint/20"
+      >
+        <Check aria-hidden="true" />
+        {t("richOutput.html.pinned")}
+      </button>
+    ) : null;
+  const tools = (
+    <>
+      <div role="group" className="inline-flex flex-none items-center">
         <GuildButton
           size="xs"
           variant="ghost"
           iconOnly
-          aria-label={t("richOutput.html.fullscreen")}
-          title={t("richOutput.html.fullscreen")}
-          onClick={openFullscreen}
+          aria-pressed={mode === "rendered"}
+          aria-label={t("richOutput.html.preview")}
+          title={t("richOutput.html.preview")}
+          className={mode === "rendered" ? "bg-vellum/90 text-gold-deep" : undefined}
+          onClick={() => setMode("rendered")}
         >
-          <Maximize2 />
+          <Eye />
         </GuildButton>
-      </header>
-      {expanded && mode === "rendered" ? (
-        <div className="flex flex-col gap-1 p-1">
-          {fullscreenOpen ? null : externalBar}
-          <div ref={viewRef} className="h-80 overflow-hidden rounded-lg border border-gold/40 bg-white">
-            {inlineFrame && frameReady ? (
-              <HtmlFrame title={title} html={code} handle={handle} />
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          aria-pressed={mode === "source"}
+          aria-label={t("richOutput.html.source")}
+          title={t("richOutput.html.source")}
+          className={mode === "source" ? "bg-vellum/90 text-gold-deep" : undefined}
+          onClick={() => setMode("source")}
+        >
+          <Code2 />
+        </GuildButton>
+      </div>
+      {mode === "source" ? (
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          aria-label={copied ? t("richOutput.code.copied") : t("richOutput.code.copy")}
+          title={copied ? t("richOutput.code.copied") : t("richOutput.code.copy")}
+          onClick={() => copy(code)}
+        >
+          {copied ? <Check /> : <Copy />}
+        </GuildButton>
+      ) : null}
+      {canPin && !pinned ? (
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          loading={pinBusy}
+          aria-label={t("richOutput.html.pinToArtifacts")}
+          title={t("richOutput.html.pinToArtifacts")}
+          onClick={() => void pin()}
+        >
+          <Pin />
+        </GuildButton>
+      ) : null}
+      {canPin ? (
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          disabled={pinBusy}
+          aria-label={t("richOutput.html.openToSide")}
+          title={t("richOutput.html.openToSide")}
+          onClick={() => void openToSide()}
+        >
+          <PanelRightOpen />
+        </GuildButton>
+      ) : null}
+      <GuildButton
+        size="xs"
+        variant="ghost"
+        iconOnly
+        aria-label={t("richOutput.html.fullscreen")}
+        title={t("richOutput.html.fullscreen")}
+        onClick={openFullscreen}
+      >
+        <Maximize2 />
+      </GuildButton>
+    </>
+  );
+  // Quiet until the embed is hovered or holds keyboard focus; always shown on touch-only coarse devices.
+  const revealOnInteract =
+    "pointer-events-none opacity-0 transition-opacity duration-150 group-hover/html:pointer-events-auto group-hover/html:opacity-100 group-focus-within/html:pointer-events-auto group-focus-within/html:opacity-100 [@media(hover:none)_and_(pointer:coarse)]:pointer-events-auto [@media(hover:none)_and_(pointer:coarse)]:opacity-100";
+
+  return (
+    <section
+      ref={sectionRef}
+      aria-label={title}
+      onPointerEnter={(event) => {
+        if (event.pointerType !== "touch") setHovered(true);
+      }}
+      onPointerLeave={() => setHovered(false)}
+      className="group/html relative min-w-0 bg-transparent"
+    >
+      {expanded ? (
+        <>
+          {mode === "rendered" && !fullscreenOpen ? externalBar : null}
+          <div className="relative bg-transparent">
+            {mode === "rendered" ? (
+              <div ref={viewRef} className="bg-transparent" style={{ height }}>
+                {inlineOptions ? <HtmlFrame title={title} html={code} handle={handle} inline={inlineOptions} frameRef={iframeRef} /> : null}
+              </div>
             ) : (
-              <div aria-hidden="true" className="h-full w-full bg-vellum/50" />
+              <div className="rc-code overflow-hidden rounded-md bg-oak-deep">
+                <HighlightedPre code={code} lang={lang || "html"} className="max-h-80" />
+              </div>
             )}
+            <div
+              role="toolbar"
+              aria-label={title}
+              className={cx(
+                "absolute end-0 top-0 flex items-center gap-0.5 rounded-lg bg-parchment-elevated/95 p-0.5 shadow-sm backdrop-blur-xs",
+                revealOnInteract,
+                hovered && "pointer-events-auto opacity-100",
+              )}
+            >
+              {pinnedChip}
+              {tools}
+            </div>
           </div>
-        </div>
-      ) : null}
-      {expanded && mode === "source" ? (
-        <div className="rc-code bg-oak-deep">
-          <HighlightedPre code={code} lang={lang || "html"} className="max-h-80" />
-        </div>
-      ) : null}
+        </>
+      ) : (
+        <button
+          type="button"
+          aria-expanded={false}
+          onClick={() => setDisclosed(true)}
+          className="text-start text-ink-soft underline decoration-ink-muted/40 underline-offset-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-sky"
+        >
+          {t("richOutput.html.renderPreview", { title })}
+        </button>
+      )}
       {fullscreenMounted ? (
         <InlineHtmlFullscreen
           open={fullscreenOpen}

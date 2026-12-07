@@ -6,7 +6,7 @@ const commitFull = typeof __GIT_COMMIT_FULL__ === "string" && __GIT_COMMIT_FULL_
 const commitDate = typeof __GIT_COMMIT_DATE__ === "string" ? __GIT_COMMIT_DATE__ : "";
 
 export const APP_INFO = Object.freeze({
-  name: "Agent Connect: Re:Code",
+  name: "Agent Connect! Re: Code",
   version,
   commit,
   commitFull,

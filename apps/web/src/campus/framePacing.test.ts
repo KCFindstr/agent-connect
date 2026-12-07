@@ -278,11 +278,13 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
 
   {
     const surface = new EventTarget();
-    const element = Object.assign(surface, { getBoundingClientRect: () => ({ left: 0, top: 0 }) });
+    const element = Object.assign(surface, { getBoundingClientRect: () => ({ left: 10, top: 20 }) });
     const camera = new CameraController();
     let wakeups = 0;
+    const menuRequests: Array<{ seatId: string; x: number; y: number }> = [];
     const router = new InputRouter(element as unknown as HTMLElement, camera, {
-      hitTest: () => null,
+      hitTest: (x, y) => x === 25 && y === 40 ? { kind: "seat", seatId: "seat-a" } : null,
+      onSeatContextMenu: (seatId, x, y) => menuRequests.push({ seatId, x, y }),
       isBuildPlacing: () => false,
       reduceMotion: () => true,
       onCameraGestureMove: () => { wakeups += 1; },
@@ -294,8 +296,10 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
       onBuildMove: () => undefined,
       onBuildCommit: () => undefined,
     });
-    const pointer = (type: string, pointerId: number, pointerType: string, clientX: number, clientY: number) =>
-      surface.dispatchEvent(Object.assign(new Event(type), { pointerId, pointerType, clientX, clientY, button: 0, buttons: 1 }));
+    const pointer = (type: string, pointerId: number, pointerType: string, clientX: number, clientY: number, button = 0) =>
+      surface.dispatchEvent(Object.assign(new Event(type), { pointerId, pointerType, clientX, clientY, button, buttons: button === 2 ? 2 : 1 }));
+    const contextmenu = (clientX: number, clientY: number) =>
+      surface.dispatchEvent(Object.assign(new Event("contextmenu", { cancelable: true }), { clientX, clientY }));
     const fps = () => targetFpsFor({
       quality: "balanced", documentHidden: false, windowFocused: true, reduceMotion: true,
       activeInteraction: camera.hasActiveInput() || router.hasActiveGesture(),
@@ -317,6 +321,26 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
       if (pinch) pointer("pointercancel", 2, type, 200, 100);
       assert(fps() === 0, "releasing the active gesture restores Reduce Motion sleep");
     }
+    pointer("pointerdown", 1, "mouse", 35, 60, 2);
+    assert(!contextmenu(35, 60), "native context menu is suppressed over the seat");
+    assert(menuRequests.length === 0, "a context menu event during a press waits for release");
+    pointer("pointerup", 1, "mouse", 35, 60, 2);
+    assert(menuRequests[0]?.seatId === "seat-a" && menuRequests[0].x === 35 && menuRequests[0].y === 60,
+      "raycast uses local coordinates and passes client coordinates to the seat menu");
+
+    pointer("pointerdown", 1, "mouse", 35, 60, 2);
+    contextmenu(35, 60);
+    const beforeRightDrag = wakeups;
+    pointer("pointermove", 1, "mouse", 65, 70, 2);
+    pointer("pointerup", 1, "mouse", 65, 70, 2);
+    contextmenu(35, 60);
+    assert(wakeups > beforeRightDrag && Number(menuRequests.length) === 1, "right drag pans without opening the seat menu");
+
+    pointer("pointerdown", 1, "mouse", 35, 60, 2);
+    pointer("pointerup", 1, "mouse", 35, 60, 2);
+    contextmenu(35, 60);
+    contextmenu(50, 60);
+    assert(Number(menuRequests.length) === 2, "a context menu event after release opens only for a seat hit");
     router.destroy();
     passed += 1;
   }

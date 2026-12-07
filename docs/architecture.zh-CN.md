@@ -2,7 +2,7 @@
 
 [English](./architecture.md) | **简体中文** | [开发者指南](./dev-guide.zh-CN.md) | [接口契约参考](./contracts.md)
 
-本文档介绍 **Agent Connect: Re:Code** 的整体分层架构，涵盖纯 Rust 核心守护进程、五轴运行时状态机、多 CLI 驱动协议、`acr_world` MCP 桥接、Tauri v2 桌面外壳以及 React + Three.js 3D 前端。
+本文档介绍 **Agent Connect! Re: Code** 的整体分层架构，涵盖纯 Rust 核心守护进程、五轴运行时状态机、多 CLI 驱动协议、`acr_world` MCP 桥接、Tauri v2 桌面外壳以及 React + Three.js 3D 前端。
 
 ---
 

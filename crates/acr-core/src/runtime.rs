@@ -482,6 +482,30 @@ pub enum AttachmentMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskListItemStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskListItem {
+    pub content: String,
+    pub status: TaskListItemStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTaskList {
+    pub turn_id: String,
+    pub source_label: String,
+    pub items: Vec<TaskListItem>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Complete 5-axis runtime snapshot for one Seat sent to Desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -497,6 +521,8 @@ pub struct SeatRuntimeSnapshot {
     pub rewind: Option<crate::review::RewindSupport>,
     #[serde(default)]
     pub model_change: ModelChange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task_list: Option<LiveTaskList>,
     pub active_operation: Option<OperationRecord>,
     pub pending_approvals: Vec<ApprovalRecord>,
     pub writer_lease: Option<WorkspaceWriterLease>,

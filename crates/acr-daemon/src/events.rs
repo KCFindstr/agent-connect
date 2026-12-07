@@ -58,6 +58,10 @@ pub enum DaemonEvent {
         daemon_epoch: DaemonEpoch,
         reason: String,
     },
+    SeatTaskListUpdated {
+        seat_id: SeatId,
+        task_list: Option<acr_core::runtime::LiveTaskList>,
+    },
     SeatRuntimeUpdated {
         seat_id: SeatId,
         derived_animation: DerivedAnimationState,

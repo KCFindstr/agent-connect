@@ -23,6 +23,7 @@ import type { NameplateOverlayItem, OverlayItemKind, ProjectedOverlayItem } from
 
 export interface DomOverlayActions {
   onSelectSeat: (seatId: SeatId) => void;
+  onSeatContextMenu: (seatId: SeatId, clientX: number, clientY: number) => void;
   onOpenApprovals: (seatId: SeatId) => void;
   onSelectSubagent: (parentSeatId: SeatId, childId: string) => void;
   onFocusSeat: (seatId: SeatId) => void;
@@ -73,6 +74,7 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
         <OverlayNameplate
           item={item}
           onSelectSeat={actions.onSelectSeat}
+          onSeatContextMenu={actions.onSeatContextMenu}
           onHoverChange={actions.onHoverNameplate}
           onFocusChange={actions.onFocusNameplate}
           onPointerDown={actions.onPointerDownNameplate}

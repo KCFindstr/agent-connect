@@ -1389,6 +1389,37 @@ fn normalize_notification(
                 }
             }
         }
+        "turn/plan/updated"
+        | "update_plan"
+        | "codex/event/update_plan"
+        | "codex/event/plan_update" => {
+            let payload = params.get("msg").unwrap_or(params);
+            let thread = params["threadId"]
+                .as_str()
+                .or(state.root_thread_id.as_deref());
+            if let (Some(thread), Some(plan)) = (thread, payload["plan"].as_array()) {
+                let turn_id = params["turnId"]
+                    .as_str()
+                    .or_else(|| payload["turn_id"].as_str())
+                    .or_else(|| state.active_turn_by_thread.get(thread).map(String::as_str));
+                if let Some(turn_id) = turn_id.filter(|_| state.is_known_lineage_thread(thread)) {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: scope_for_thread(state, Some(thread)),
+                            origin: EventOrigin::LiveTurn,
+                            emitted_at,
+                            event: DriverEvent::TaskListUpdated {
+                                turn_id: turn_id.to_owned(),
+                                source_label: "Codex plan".into(),
+                                items: crate::protocol::task_list(plan, "step"),
+                            },
+                        },
+                    ));
+                }
+            }
+        }
         "turn/started" => {
             let thread_id = params.get("threadId").and_then(Value::as_str);
             let turn_id = params

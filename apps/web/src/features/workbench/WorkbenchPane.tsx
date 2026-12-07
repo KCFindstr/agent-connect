@@ -10,10 +10,10 @@ import { createContext, memo, useContext, useEffect, useMemo, useState } from "r
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useRuntime, useSeat, useSubagent, useUiStore } from "../../stores";
-import { CharacterPortraitFrame, GuildButton } from "../../ui";
+import { GuildButton } from "../../ui";
 import { ActivityFeed } from "../activity";
 import { ArtifactsTab } from "../inspector/ArtifactsTab";
-import { InspectorChromeTitle, InspectorQuickActions } from "../inspector/InspectorChrome";
+import { InspectorChromeTitle, InspectorQuickActions, InspectorQuickJumps } from "../inspector/InspectorChrome";
 import { ProfileTab } from "../inspector/ProfileTab";
 import { QuestChatTab, QuestComposer } from "../inspector/QuestChatTab";
 import { RewardTab } from "../inspector/RewardTab";
@@ -52,20 +52,13 @@ function SeatScopedPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   if (!seat) return <Unavailable />;
 
   const header = (
-    <>
-      <CharacterPortraitFrame
-        family={seat.canonicalModelFamily}
-        name={child ? child.nickname : seat.displayName}
-        seatRole={child ? "worker" : seat.seatRole}
-        size={28}
-        showCrown={false}
-        framed={false}
-      />
+    <div className="@container flex min-w-0 flex-1 items-center gap-1.5">
       <div className="min-w-0 flex-1 text-[14px] font-extrabold text-ink">
         <InspectorChromeTitle seat={seat} runtime={runtime} child={child} />
       </div>
+      <InspectorQuickJumps seat={seat} runtime={runtime} paneKind={tab.kind} />
       <InspectorQuickActions seat={seat} runtime={runtime} child={child} />
-    </>
+    </div>
   );
 
   switch (tab.kind) {

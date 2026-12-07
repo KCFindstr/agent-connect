@@ -1061,6 +1061,18 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
         }
         DriverEvent::CheckpointRecorded { turn_id } => turn_id.len(),
         DriverEvent::PlanUpdated { turn_id, text } => turn_id.len() + text.len(),
+        DriverEvent::TaskListUpdated {
+            turn_id,
+            source_label,
+            items,
+        } => {
+            turn_id.len()
+                + source_label.len()
+                + items
+                    .iter()
+                    .map(|item| item.content.len() + 16)
+                    .sum::<usize>()
+        }
         DriverEvent::DiffUpdated {
             turn_id,
             unified_diff,

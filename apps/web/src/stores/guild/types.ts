@@ -19,6 +19,7 @@ import type {
   PendingRequestResolution,
   ProjectId,
   ProjectPod,
+  PruneWorktreesResult,
   PromptAttachment,
   PromptExtras,
   ProjectTrustInspection,
@@ -239,6 +240,8 @@ export interface GuildPodActions {
    * Rejects with `UNAVAILABLE_ON_REMOTE` if `repoPath` is supplied when `!capabilities.projectRepoPathEdit`.
    */
   updateProject: (request: UpdateProjectRequest) => Promise<ProjectPod | null>;
+  pruneProjectWorktrees: (projectId: ProjectId) => Promise<PruneWorktreesResult | null>;
+  shelveProjectPod: (projectId: ProjectId) => Promise<ProjectPod | null>;
   /** Assign (or clear with `null`) the Project Talk coordinator seat, fenced by epoch and policyRevision. */
   setProjectCoordinator: (projectId: ProjectId, coordinatorSeatId: SeatId | null) => Promise<ProjectPod | null>;
   /** What trusting the project's folder would let its agents load (host authority only). */

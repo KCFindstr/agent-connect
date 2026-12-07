@@ -23,6 +23,7 @@ import {
   systemMessage,
   toDaemonClientError,
 } from "../../services";
+import { patchRuntime } from "../../services/snapshotPatch";
 import { seatNoticeText } from "../../services/seatNotices";
 import { pushToast } from "../../ui";
 import { useActivityStore } from "../activityStore";
@@ -385,6 +386,15 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         }
         return;
       }
+      case "seat_task_list_updated":
+        set((state) => {
+          if (!state.snapshot?.runtimes.some((runtime) => runtime.seatId === event.seatId)) return state;
+          return { snapshot: patchRuntime(state.snapshot, event.seatId, (runtime) => ({
+            ...runtime,
+            activeTaskList: event.taskList,
+          })) };
+        });
+        return;
       case "snapshot_stale":
         void settle(get().hydration === "ready" ? refetchSnapshot() : Promise.resolve(), undefined);
         return;

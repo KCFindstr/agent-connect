@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use acr_core::activity::{ActivityEntry, ActivityKind};
 use acr_core::artifact_fs::{
     check_contained_workspace_file, is_text_artifact_mime, publish_content_addressed_blob,
-    read_contained_workspace_artifact, read_contained_workspace_prefix,
-    resolve_artifact_mime_type, sanitize_generated_artifact_filename, MAX_PINNED_ARTIFACT_BYTES,
+    read_contained_workspace_artifact, read_contained_workspace_prefix, resolve_artifact_mime_type,
+    sanitize_generated_artifact_filename, MAX_PINNED_ARTIFACT_BYTES,
 };
 use acr_core::command_registry::{
     builtin_guild_commands, complete_entries_utf16, is_terminal_command,
@@ -211,6 +211,13 @@ async fn release_earlier_runs(store: &SqliteStore) -> CoreResult<()> {
         store.record_daemon_run(pid, &started).await?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspacePathMode {
+    Editor,
+    Reveal,
 }
 
 impl DaemonHandle {
@@ -822,6 +829,7 @@ impl DaemonHandle {
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
             if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
+                s.active_task_list = runtime.active_task_list;
                 s.prompt_options = runtime.prompt_options;
                 s.model_change = runtime.model_change;
             }
@@ -908,6 +916,7 @@ impl DaemonHandle {
         for s in &mut snap.seats {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
             if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
+                s.active_task_list = runtime.active_task_list;
                 s.prompt_options = runtime.prompt_options;
                 s.model_change = runtime.model_change;
             }
@@ -1469,6 +1478,25 @@ impl DaemonHandle {
             .map(|(updated, _)| updated)
     }
 
+    pub async fn shelve_project_pod(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        expected_daemon_epoch: i64,
+    ) -> CoreResult<ProjectPod> {
+        self.require_desktop(principal, Some(expected_daemon_epoch))?;
+        let _guard = self.undo_stack.lock().await;
+        let mut project = self
+            .store
+            .shelve_project_pod(project_id, expected_daemon_epoch)
+            .await?;
+        self.management_updated("project_shelved");
+        self.runtime.notify_dispatch();
+        project.project_settings =
+            crate::project_settings::status(&self.store, &project, None).await;
+        Ok(project)
+    }
+
     pub async fn get_whiteboard_snapshot(
         &self,
         project_id: &ProjectId,
@@ -1573,12 +1601,7 @@ impl DaemonHandle {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .ok_or_else(|| {
-                    CoreError::rejected(
-                        RejectionCode::NotFound,
-                        "no repository attached to project",
-                    )
-                })
+                .map_or_else(|| self.worktrees().app_folder_path(project_id), Ok)
         };
         if let Some(sid) = seat_id {
             let seat = self.store.get_seat(&sid.to_string()).await?;
@@ -1599,6 +1622,84 @@ impl DaemonHandle {
         } else {
             fallback_repo()
         }
+    }
+
+    pub async fn resolve_workspace_full_path(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+        rel_path: &str,
+    ) -> CoreResult<String> {
+        self.require_desktop(principal, None)?;
+        let root = self
+            .resolve_workspace_root(principal, project_id, seat_id)
+            .await?;
+        let rel_path = rel_path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            acr_core::artifact_fs::resolve_contained_workspace_path(&root, &rel_path)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(err.to_string()))?
+    }
+
+    pub async fn open_workspace_path(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+        rel_path: &str,
+        mode: WorkspacePathMode,
+    ) -> CoreResult<()> {
+        let path = self
+            .resolve_workspace_full_path(principal, project_id, seat_id, rel_path)
+            .await?;
+        let mut command = match mode {
+            WorkspacePathMode::Editor => {
+                #[cfg(windows)]
+                let command = {
+                    let mut command = std::process::Command::new("rundll32.exe");
+                    command.arg("url.dll,FileProtocolHandler");
+                    command
+                };
+                #[cfg(target_os = "macos")]
+                let command = std::process::Command::new("open");
+                #[cfg(all(not(windows), not(target_os = "macos")))]
+                let command = std::process::Command::new("xdg-open");
+                command
+            }
+            WorkspacePathMode::Reveal => {
+                #[cfg(windows)]
+                let command = {
+                    let mut command = std::process::Command::new("explorer.exe");
+                    command.arg(format!("/select,{path}"));
+                    command
+                };
+                #[cfg(target_os = "macos")]
+                let command = {
+                    let mut command = std::process::Command::new("open");
+                    command.arg("-R").arg(&path);
+                    command
+                };
+                #[cfg(all(not(windows), not(target_os = "macos")))]
+                let command = {
+                    let mut command = std::process::Command::new("xdg-open");
+                    let parent = std::path::Path::new(&path)
+                        .parent()
+                        .ok_or_else(|| CoreError::NotFound("workspace parent directory".into()))?;
+                    command.arg(parent);
+                    command
+                };
+                command
+            }
+        };
+        if mode == WorkspacePathMode::Editor {
+            command.arg(path);
+        }
+        command
+            .spawn()
+            .map_err(|err| CoreError::Storage(format!("could not open workspace path: {err}")))?;
+        Ok(())
     }
 
     /// Reads a containment-verified regular file from the project or seat workspace, returning

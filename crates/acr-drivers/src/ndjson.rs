@@ -2,7 +2,7 @@
 //!
 //! Security & memory invariants:
 //! - Fails FAST as soon as a single frame exceeds `max_bytes` (no infinite drain on a hostile
-//!   newline-free multi-GB stream — closes/faults the transport promptly, `P1.4`).
+//!   newline-free multi-GB stream - closes/faults the transport promptly, `P1.4`).
 //! - Reuses `acr_core::redaction::strip_bidi_overrides` (covers `\u{061C}` + all LRE/RLO/LRI/RLI
 //!   controls) alongside NUL stripping.
 //! - Structurally encodes attributed untrusted data as JSON (`attributedData` envelope) so

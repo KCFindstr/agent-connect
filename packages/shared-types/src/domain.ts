@@ -142,6 +142,13 @@ export interface ProjectPod {
   noWorktrees: boolean;
   /** Starting model per CLI for agents added to this project, over the guild's. */
   defaultModels: ModelDefaults;
+  customInstructionsMd?: string | null;
+  worktreeBaseBranch?: string | null;
+  worktreeBranchPrefix?: string | null;
+  autoCleanupWorktreesOnRetire?: boolean;
+  defaultAutonomyMode?: AutonomyMode | null;
+  wakeDebounceSeconds?: number | null;
+  maxConcurrentTurns?: number | null;
   coordinatorSeatId: SeatId | null;
   whiteboardObjectId: ObjectId | null;
   policyRevision: PolicyRevision;
@@ -193,6 +200,13 @@ export interface UpdateProjectRequest {
   agentTurnsPerMinute?: number | null;
   noWorktrees?: boolean;
   defaultModels?: ModelDefaults;
+  customInstructionsMd?: string | null;
+  worktreeBaseBranch?: string | null;
+  worktreeBranchPrefix?: string | null;
+  autoCleanupWorktreesOnRetire?: boolean;
+  defaultAutonomyMode?: AutonomyMode | null;
+  wakeDebounceSeconds?: number | null;
+  maxConcurrentTurns?: number | null;
   coordinatorSeatId?: SeatId | null;
   /** Optional daemon boot epoch fence; rejects stale cross-epoch writes with `CONFLICT` (HTTP 409). */
   expectedDaemonEpoch?: DaemonEpoch;
@@ -201,7 +215,8 @@ export interface UpdateProjectRequest {
 /** Remote Companion project update payload (omits host filesystem `repoPath`, P1-13). */
 export type CompanionUpdateProjectRequest = Omit<
   UpdateProjectRequest,
-  "projectId" | "repoPath" | "defaultModels"
+  "projectId" | "repoPath" | "defaultModels" | "customInstructionsMd"
+  | "worktreeBaseBranch" | "worktreeBranchPrefix" | "autoCleanupWorktreesOnRetire"
 >;
 
 /** Localized quick-prompt starter template rendered for the user's selected locale. */
