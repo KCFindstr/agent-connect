@@ -1,0 +1,299 @@
+import { MAX_AUTO_EXPANDED_HTML_EMBEDS, MAX_MARKDOWN_CHARS } from "@acr/shared-types";
+
+import {
+  MAX_TABLE_CELLS,
+  MAX_TABLE_COLUMNS,
+  classifyImageSource,
+  classifyLinkTarget,
+  extractFileCandidates,
+  parseFileCandidate,
+  parseMarkdown,
+  parseMarkdownInline,
+} from "./markdownParser";
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`markdownParser.test.ts assertion failed: ${msg}`);
+}
+
+export function runMarkdownParserTests(): { passed: number } {
+  let passed = 0;
+
+  // 1. Headings, hr, blockquotes, lists, and task checkboxes.
+  {
+    const doc = parseMarkdown([
+      "# Title One",
+      "###### Deep Heading",
+      "",
+      "---",
+      "",
+      "> Quoted paragraph",
+      "> > Nested quote",
+      "",
+      "- [x] Finished task",
+      "- [ ] Open task",
+      "1. First ordered",
+      "2. Second ordered",
+    ].join("\n"));
+
+    assert(!doc.truncated, "normal markdown should not truncate");
+    assert(doc.blocks[0]?.kind === "heading" && doc.blocks[0].level === 1, "h1 parsed");
+    assert(doc.blocks[1]?.kind === "heading" && doc.blocks[1].level === 6, "h6 parsed");
+    assert(doc.blocks[2]?.kind === "hr", "hr parsed");
+    assert(doc.blocks[3]?.kind === "blockquote" && doc.blocks[3].children.length === 2, "nested blockquote parsed");
+    assert(doc.blocks[3].children[1]?.kind === "blockquote", "second child inside blockquote is nested blockquote");
+    assert(doc.blocks[4]?.kind === "list" && !doc.blocks[4].ordered && doc.blocks[4].items.length === 2, "unordered list parsed");
+    assert(doc.blocks[4].items[0]?.checked === true && doc.blocks[4].items[1]?.checked === false, "task checkboxes parsed");
+    assert(doc.blocks[5]?.kind === "list" && doc.blocks[5].ordered && doc.blocks[5].items.length === 2, "ordered list split cleanly");
+    passed += 1;
+  }
+
+  // 2. GFM pipe tables with alignments, escaped pipes, and code-span pipes.
+  {
+    const doc = parseMarkdown([
+      "| Column | Align Left | Center | Right |",
+      "| --- | :--- | :---: | ---: |",
+      "| `a | b` | alpha \\| beta | **mid** | 42 |",
+    ].join("\n"));
+
+    assert(doc.blocks.length === 1 && doc.blocks[0]?.kind === "table", "table block parsed");
+    const table = doc.blocks[0];
+    assert(
+      table.alignments[0] === null &&
+      table.alignments[1] === "left" &&
+      table.alignments[2] === "center" &&
+      table.alignments[3] === "right",
+      "table alignments match GFM syntax",
+    );
+    assert(table.rows.length === 1 && table.rows[0]?.length === 4, "table row has 4 cells");
+    assert(table.rows[0]?.[0]?.[0]?.kind === "code_span" && table.rows[0][0][0].text === "a | b", "pipe inside backticks preserved");
+    assert(table.rows[0]?.[1]?.[0]?.kind === "text" && table.rows[0][1][0].text === "alpha | beta", "escaped pipe unescaped");
+    assert(table.rows[0]?.[2]?.[0]?.kind === "strong", "inline bold inside table cell parsed");
+    passed += 1;
+  }
+
+  // 3. Fenced code blocks & HTML artifact auto-expand cap (max 2 per message).
+  {
+    const doc = parseMarkdown([
+      "```ts",
+      "const x = 1;",
+      "```",
+      "",
+      "```html-artifact",
+      "<div>First</div>",
+      "```",
+      "",
+      "```html preview",
+      "<div>Second</div>",
+      "```",
+      "",
+      "```html-artifact",
+      "<div>Third</div>",
+      "```",
+    ].join("\n"));
+
+    assert(doc.blocks.length === 4, "4 fenced code blocks parsed");
+    const [b0, b1, b2, b3] = doc.blocks;
+    assert(b0?.kind === "code" && b0.lang === "ts" && !b0.isHtmlArtifact && !b0.autoExpandHtml, "normal code block");
+    assert(b1?.kind === "code" && b1.isHtmlArtifact && b1.autoExpandHtml, "first html-artifact auto-expands");
+    assert(b2?.kind === "code" && b2.isHtmlArtifact && b2.autoExpandHtml, "second html preview auto-expands");
+    assert(
+      b3?.kind === "code" && b3.isHtmlArtifact && !b3.autoExpandHtml && MAX_AUTO_EXPANDED_HTML_EMBEDS === 2,
+      "third html-artifact starts collapsed past MAX_AUTO_EXPANDED_HTML_EMBEDS",
+    );
+    passed += 1;
+  }
+
+  // 4. Standalone artifact blocks vs inline artifact links/refs.
+  {
+    const doc = parseMarkdown([
+      "[Telemetry Report](acr://artifact/art-100)",
+      "",
+      "artifact:art-200",
+      "",
+      "See [Telemetry Report](acr://artifact/art-100) and artifact:art-200 inline.",
+    ].join("\n"));
+
+    assert(doc.blocks.length === 3, "3 blocks emitted");
+    assert(
+      doc.blocks[0]?.kind === "standalone_artifact" &&
+      doc.blocks[0].artifactId === "art-100" &&
+      doc.blocks[0].label === "Telemetry Report",
+      "standalone artifact link promoted",
+    );
+    assert(
+      doc.blocks[1]?.kind === "standalone_artifact" &&
+      doc.blocks[1].artifactId === "art-200",
+      "standalone artifact:id promoted",
+    );
+    assert(doc.blocks[2]?.kind === "paragraph", "mixed paragraph stays paragraph");
+    assert(
+      doc.blocks[2].children.some((n) => n.kind === "link" && n.target.kind === "artifact" && n.target.artifactId === "art-100"),
+      "inline artifact link preserved",
+    );
+    assert(
+      doc.blocks[2].children.some((n) => n.kind === "artifact_ref" && n.artifactId === "art-200"),
+      "inline artifact_ref preserved",
+    );
+    passed += 1;
+  }
+
+  // 5. Inline links, security scheme filtering, images, mentions, and file candidates.
+  {
+    assert(classifyLinkTarget("acr://agent/seat-claude")?.kind === "agent", "acr://agent allowed");
+    const fileTarget = classifyLinkTarget("acr://file/crates/acr-core/src/lib.rs?start=10&end=25");
+    assert(
+      fileTarget?.kind === "file" &&
+      fileTarget.relPath === "crates/acr-core/src/lib.rs" &&
+      fileTarget.startLine === 10 &&
+      fileTarget.endLine === 25,
+      "acr://file parsed with line range",
+    );
+    assert(classifyLinkTarget("acr://file/../secret.txt") === null, "acr://file traversal rejected");
+    assert(classifyLinkTarget("https://example.com/docs")?.kind === "external", "https allowed");
+    assert(classifyLinkTarget("http://example.com")?.kind === "external", "http allowed");
+    assert(classifyLinkTarget("mailto:guild@example.com")?.kind === "external", "mailto allowed");
+    assert(classifyLinkTarget("javascript:alert(1)") === null, "javascript rejected");
+    assert(classifyLinkTarget("data:text/html,<script>alert(1)</script>") === null, "data rejected");
+    assert(classifyLinkTarget("file:///etc/passwd") === null, "file scheme rejected");
+    assert(classifyLinkTarget("vbscript:msgbox(1)") === null, "vbscript rejected");
+
+    assert(classifyImageSource("acr://artifact/art-1")?.kind === "artifact", "artifact image allowed");
+    assert(classifyImageSource("docs/preview.png")?.kind === "workspace", "workspace image allowed");
+    assert(classifyImageSource("https://cdn.example.com/a.png")?.kind === "external", "external https image allowed");
+    assert(classifyImageSource("data:image/png;base64,AAA") === null, "data image rejected");
+    assert(classifyImageSource("javascript:alert(1)") === null, "javascript image rejected");
+    assert(classifyImageSource("../escape.png") === null, "traversal image rejected");
+    assert(classifyImageSource("mailto:a@b.com") === null, "mailto image rejected");
+
+    const xssNodes = parseMarkdownInline("[Click](javascript:alert(1)) and ![Pic](data:text/html,hi)");
+    assert(xssNodes.every((n) => n.kind === "text"), "unsafe links and images downgrade to plain text");
+
+    const inline = parseMarkdownInline(
+      "Ask @seat:seat-1 and @Claude (not user@example.com) about `src/app.ts:42` and foo_bar_baz ~~old~~.",
+    );
+    assert(inline.some((n) => n.kind === "agent_mention" && n.seatId === "seat-1"), "@seat:<id> parsed");
+    assert(inline.some((n) => n.kind === "agent_mention" && !n.seatId && n.handle === "Claude"), "bare @Handle parsed");
+    assert(!inline.some((n) => n.kind === "agent_mention" && n.handle.includes("example")), "email ignored");
+    assert(
+      inline.some((n) => n.kind === "code_span" && n.fileCandidate?.relPath === "src/app.ts" && n.fileCandidate.startLine === 42),
+      "code_span fileCandidate parsed",
+    );
+    assert(!inline.some((n) => n.kind === "em"), "snake_case foo_bar_baz is not italicized");
+    assert(inline.some((n) => n.kind === "del"), "strikethrough parsed");
+
+    const fcRange = parseFileCandidate("crates/acr-core/src/lib.rs:10-25");
+    assert(fcRange?.relPath === "crates/acr-core/src/lib.rs" && fcRange.startLine === 10 && fcRange.endLine === 25, "line range parsed");
+    assert(parseFileCandidate("../outside.ts:1") === undefined, "traversal code_span rejected");
+    passed += 1;
+  }
+
+  // 6. extractFileCandidates deduplication across nested blocks.
+  {
+    const doc = parseMarkdown([
+      "Inspect `src/main.ts:10`, [config](acr://file/src/config.ts?start=1), and ![chart](docs/preview.png).",
+      "",
+      "> Re-check `src/main.ts:20` and `README.md`.",
+      "",
+      "| File | Note |",
+      "| --- | --- |",
+      "| `tests/smoke.test.ts:5-8` | smoke |",
+    ].join("\n"));
+
+    const candidates = extractFileCandidates(doc.blocks);
+    assert(
+      candidates.length === 5 &&
+      candidates[0] === "src/main.ts" &&
+      candidates[1] === "src/config.ts" &&
+      candidates[2] === "docs/preview.png" &&
+      candidates[3] === "README.md" &&
+      candidates[4] === "tests/smoke.test.ts",
+      `unexpected candidates: ${candidates.join(", ")}`,
+    );
+    passed += 1;
+  }
+
+  // 7. Truncation cap (MAX_MARKDOWN_CHARS) and O(n) adversarial stress guard.
+  {
+    const huge = "a".repeat(MAX_MARKDOWN_CHARS + 50);
+    const truncatedDoc = parseMarkdown(huge);
+    assert(truncatedDoc.truncated === true, "input over MAX_MARKDOWN_CHARS marks truncated");
+    assert(truncatedDoc.remainderText?.length === 50, "remainderText preserves tail beyond cap");
+
+    const t0 = performance.now();
+    const evilBrackets = "[".repeat(20_000) + "a](https://example.com)";
+    const evilStars = "*".repeat(20_000) + " **unclosed";
+    const r1 = parseMarkdownInline(evilBrackets);
+    const r2 = parseMarkdownInline(evilStars);
+    const elapsed = performance.now() - t0;
+    assert(r1.length > 0 && r2.length > 0, "adversarial inline inputs produce valid output");
+    assert(elapsed < 500, `adversarial O(n) parse took too long: ${elapsed.toFixed(1)}ms`);
+    passed += 1;
+  }
+
+  // 8. Codex review regressions: table col/cell caps, linear heading strip, README.md:42, spaced acr://file, emphasis + code spans, *** nesting.
+  {
+    // Wide table (> MAX_TABLE_COLUMNS) must not parse as a table.
+    const wideHeader = "| " + Array.from({ length: MAX_TABLE_COLUMNS + 1 }, (_, idx) => `c${idx}`).join(" | ") + " |";
+    const wideDelim = "| " + Array.from({ length: MAX_TABLE_COLUMNS + 1 }, () => "---").join(" | ") + " |";
+    const wideDoc = parseMarkdown(`${wideHeader}\n${wideDelim}\n${wideHeader}`);
+    assert(wideDoc.blocks.every((b) => b.kind !== "table"), "table exceeding MAX_TABLE_COLUMNS is rejected");
+
+    // Tall table (> MAX_TABLE_CELLS) caps rows and sets truncated = true.
+    const cols = 64;
+    const h = "| " + Array.from({ length: cols }, (_, idx) => `h${idx}`).join(" | ") + " |";
+    const d = "| " + Array.from({ length: cols }, () => "---").join(" | ") + " |";
+    const r = "| " + Array.from({ length: cols }, () => "x").join(" | ") + " |";
+    const tallDoc = parseMarkdown([h, d, ...Array.from({ length: 80 }, () => r)].join("\n"));
+    assert(tallDoc.truncated === true, "table exceeding MAX_TABLE_CELLS marks truncated");
+    assert(
+      tallDoc.blocks.length === 1 &&
+      tallDoc.blocks[0]?.kind === "table" &&
+      (tallDoc.blocks[0].rows.length + 1) * cols <= MAX_TABLE_CELLS,
+      "table cell count bounded by MAX_TABLE_CELLS",
+    );
+
+    // Linear heading trailing hash stripping (no quadratic regex).
+    const hDoc = parseMarkdown("## Heading ##   \n### Keep#Hash\n#### " + " ".repeat(2000) + "###");
+    assert(hDoc.blocks[0]?.kind === "heading" && hDoc.blocks[0].children[0]?.kind === "text" && hDoc.blocks[0].children[0].text === "Heading", "trailing spaced hashes stripped");
+    assert(hDoc.blocks[1]?.kind === "heading" && hDoc.blocks[1].children[0]?.kind === "text" && hDoc.blocks[1].children[0].text === "Keep#Hash", "non-spaced hash preserved");
+    assert(hDoc.blocks[2]?.kind === "heading", "long whitespace heading handled linearly");
+
+    // Root-level file candidates with line numbers (`README.md:42`, `Makefile:10-20`).
+    const readmeCandidate = parseFileCandidate("README.md:42");
+    assert(readmeCandidate?.relPath === "README.md" && readmeCandidate.startLine === 42, "README.md:42 parsed");
+    const makeCandidate = parseFileCandidate("Makefile:10-20");
+    assert(makeCandidate?.relPath === "Makefile" && makeCandidate.startLine === 10 && makeCandidate.endLine === 20, "Makefile:10-20 parsed");
+    assert(parseFileCandidate("https://example.com:8080") === undefined, "URL with port rejected");
+
+    // Decoded internal spaces in `acr://file/` links (while rejecting control chars and bare code-span spaces).
+    const spacedFile = classifyLinkTarget("acr://file/docs/my%20notes.md?start=5");
+    assert(spacedFile?.kind === "file" && spacedFile.relPath === "docs/my notes.md" && spacedFile.startLine === 5, "decoded internal spaces in acr://file allowed");
+    assert(classifyLinkTarget("acr://file/docs/%09tab.md") === null, "control char in acr://file rejected");
+    assert(parseFileCandidate("docs/my notes.md:5") === undefined, "bare code_span still rejects spaces");
+
+    // Code spans inside emphasis & nested `**bold and *italic***`.
+    const codeInBold = parseMarkdownInline("**run `a**b` now**");
+    assert(
+      codeInBold.length === 1 &&
+      codeInBold[0]?.kind === "strong" &&
+      codeInBold[0].children.some((n) => n.kind === "code_span" && n.text === "a**b"),
+      "code span inside strong does not close strong prematurely",
+    );
+
+    const nestedEm = parseMarkdownInline("**bold and *italic***");
+    assert(
+      nestedEm.length === 1 &&
+      nestedEm[0]?.kind === "strong" &&
+      nestedEm[0].children.length === 2 &&
+      nestedEm[0].children[0]?.kind === "text" &&
+      nestedEm[0].children[0].text === "bold and " &&
+      nestedEm[0].children[1]?.kind === "em" &&
+      nestedEm[0].children[1].children[0]?.kind === "text" &&
+      nestedEm[0].children[1].children[0].text === "italic",
+      "**bold and *italic*** nests strong and em cleanly",
+    );
+    passed += 1;
+  }
+
+  return { passed };
+}

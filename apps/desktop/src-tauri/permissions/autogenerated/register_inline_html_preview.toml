@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-register-inline-html-preview"
+description = "Enables the register_inline_html_preview command without any pre-configured scope."
+commands.allow = ["register_inline_html_preview"]
+
+[[permission]]
+identifier = "deny-register-inline-html-preview"
+description = "Denies the register_inline_html_preview command without any pre-configured scope."
+commands.deny = ["register_inline_html_preview"]

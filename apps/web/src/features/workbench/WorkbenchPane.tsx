@@ -4,13 +4,13 @@
  * single-purpose drawers used to own.
  */
 import type { ProjectId, SeatId } from "@acr/shared-types";
-import { FileText } from "lucide-react";
+import { RotateCw } from "lucide-react";
 import type { ReactElement } from "react";
-import { createContext, memo, useContext, useEffect, useMemo } from "react";
+import { createContext, memo, useContext, useEffect, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useRuntime, useSeat, useSubagent, useUiStore } from "../../stores";
-import { CharacterPortraitFrame } from "../../ui";
+import { CharacterPortraitFrame, GuildButton } from "../../ui";
 import { ActivityFeed } from "../activity";
 import { ArtifactsTab } from "../inspector/ArtifactsTab";
 import { InspectorChromeTitle, InspectorQuickActions } from "../inspector/InspectorChrome";
@@ -19,8 +19,10 @@ import { QuestChatTab, QuestComposer } from "../inspector/QuestChatTab";
 import { RewardTab } from "../inspector/RewardTab";
 import { SubagentsTab } from "../inspector/SubagentsTab";
 import { ProjectTalkPane } from "../project-talk/ProjectTalkPane";
-import { ArtifactCard, ArtifactList } from "../shared/ArtifactCard";
+import { ArtifactList } from "../shared/ArtifactCard";
 import { WhiteboardView } from "../whiteboard/WhiteboardView";
+import { ArtifactViewerPane } from "./ArtifactViewerPane";
+import { FileViewerPane } from "./FileViewerPane";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
 
@@ -124,6 +126,7 @@ function WhiteboardPane({ projectId, wide }: { projectId: ProjectId; wide: boole
 function ArtifactPane({ tab }: { tab: WorkbenchTab }): ReactElement {
   const { t } = useI18n();
   const projectId = tab.projectId ?? null;
+  const sessionGen = useGuildStore((state) => state.sessionGen);
   const boards = useGuildStore((state) => state.whiteboardsByProject);
   const refreshWhiteboard = useGuildStore((state) => state.refreshWhiteboard);
   const board = projectId ? boards[projectId] : undefined;
@@ -133,40 +136,52 @@ function ArtifactPane({ tab }: { tab: WorkbenchTab }): ReactElement {
     [projectId, board, boards],
   );
   const artifact = tab.artifactId === undefined ? null : (artifacts.find((candidate) => candidate.artifactId === tab.artifactId) ?? null);
-  const pinnedBy = useSeat(artifact?.pinnedBySeatId ?? null);
+  const [retryTick, setRetryTick] = useState(0);
+  const fetchKey = projectId ? `${sessionGen}\0${projectId}\0${tab.artifactId ?? ""}\0${retryTick}` : null;
+  const [fetchState, setFetchState] = useState<{ key: string; status: "settled" | "failed" } | null>(null);
+  const currentFetch = fetchKey !== null && fetchState?.key === fetchKey ? fetchState.status : null;
 
   useEffect(() => {
-    if (projectId && !loaded) void refreshWhiteboard(projectId);
-  }, [projectId, loaded, refreshWhiteboard]);
+    if (!projectId || fetchKey === null) return undefined;
+    const needsInitial = !loaded && currentFetch === null;
+    const needsArtifactRefresh = loaded && tab.artifactId !== undefined && !artifact && currentFetch === null;
+    if (!needsInitial && !needsArtifactRefresh) return undefined;
+    let alive = true;
+    void refreshWhiteboard(projectId).then(
+      () => {
+        if (!alive) return;
+        const hasBoardNow = useGuildStore.getState().whiteboardsByProject[projectId] !== undefined;
+        setFetchState({ key: fetchKey, status: hasBoardNow ? "settled" : "failed" });
+      },
+      () => {
+        if (alive) setFetchState({ key: fetchKey, status: "failed" });
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [projectId, fetchKey, loaded, tab.artifactId, artifact, currentFetch, refreshWhiteboard]);
 
   if (tab.artifactId !== undefined) {
-    if (!artifact) return <p role="status" className="p-4 text-center text-[13px] text-ink-muted">{loaded ? t("workbench.pane.unavailable") : t("common.loading")}</p>;
-    return (
-      <WorkbenchPaneLayout>
-        <ul className="flex flex-col gap-2">
-          <ArtifactCard artifact={artifact} pinnedBy={pinnedBy} defaultPreviewOpen />
-        </ul>
-      </WorkbenchPaneLayout>
-    );
+    if (!artifact) {
+      if (!loaded && currentFetch === "failed") {
+        return (
+          <div className="flex flex-col items-center gap-2 p-4">
+            <p role="status" className="text-center text-[13px] text-rose-deep">{t("workbench.pane.unavailable")}</p>
+            <GuildButton size="xs" variant="ghost" leadingIcon={<RotateCw />} onClick={() => setRetryTick((value) => value + 1)}>
+              {t("common.retry")}
+            </GuildButton>
+          </div>
+        );
+      }
+      const waiting = projectId !== null && (!loaded || currentFetch === null);
+      return <p role="status" className="p-4 text-center text-[13px] text-ink-muted">{waiting ? t("common.loading") : t("workbench.pane.unavailable")}</p>;
+    }
+    return <ArtifactViewerPane key={artifact.artifactId} artifact={artifact} />;
   }
   return (
     <WorkbenchPaneLayout>
       <ArtifactList artifacts={artifacts} ariaLabel={t("artifacts.pinned")} emptyMessage={t("artifacts.empty")} />
-    </WorkbenchPaneLayout>
-  );
-}
-
-function FilePane({ tab }: { tab: WorkbenchTab }): ReactElement {
-  const { t } = useI18n();
-  return (
-    <WorkbenchPaneLayout>
-      <div className="flex min-w-0 items-start gap-2 rounded-2xl border-2 border-gold/60 bg-parchment-elevated p-3">
-        <FileText size={16} aria-hidden="true" className="mt-0.5 flex-none text-oak" />
-        <div className="min-w-0 flex-1">
-          <p className="break-all font-mono text-[13px] font-bold text-ink">{tab.relPath ?? tab.title}</p>
-          {tab.focusLine === undefined ? null : <p className="text-[12px] text-ink-muted">{t("workbench.pane.fileLine", { line: tab.focusLine })}</p>}
-        </div>
-      </div>
     </WorkbenchPaneLayout>
   );
 }
@@ -202,7 +217,7 @@ export const WorkbenchPane = memo(function WorkbenchPane({ tab, wide }: Workbenc
     case "artifact":
       return <ArtifactPane tab={tab} />;
     case "file":
-      return <FilePane tab={tab} />;
+      return <FileViewerPane tab={tab} />;
     case "activity":
       return <ActivityPane />;
   }

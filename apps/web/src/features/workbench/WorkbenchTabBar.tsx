@@ -183,9 +183,24 @@ export function WorkbenchTabBar({ group, groupActive, idBase, onContextMenu }: W
   const availability = { hasSeat, hasPod };
   const [mark, setMark] = useState<DropMark | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
+  const tabListRef = useRef<HTMLDivElement>(null);
   const plusRef = useRef<HTMLButtonElement>(null);
   const menuId = useId();
   const panelDomId = `${idBase}-panel-${group.id}`;
+
+  // Convert vertical mouse-wheel scrolling into horizontal scrolling when workbench tabs overflow.
+  useEffect(() => {
+    const el = tabListRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent): void => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (event.deltaY === 0 || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+      el.scrollLeft += event.deltaY;
+      event.preventDefault();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   const dropAt = (index: number): void => {
     const drag = activeDrag;
@@ -222,6 +237,7 @@ export function WorkbenchTabBar({ group, groupActive, idBase, onContextMenu }: W
   return (
     <div className={cx("flex h-8 min-w-0 flex-none items-stretch border-b-2 bg-vellum/55", groupActive ? "border-gold" : "border-gold/40")}>
       <div
+        ref={tabListRef}
         role="tablist"
         aria-orientation="horizontal"
         aria-label={t("workbench.title")}

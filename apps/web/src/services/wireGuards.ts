@@ -10,10 +10,10 @@ import type {
   CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
-  GuildSettings, HistoryPage, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
+  GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
   SearchHit, SearchPage, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
-  WhiteboardPost, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask,
+  WhiteboardArtifact, WhiteboardPost, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
 } from "@acr/shared-types";
 
 import { isRejectionCode } from "./errors";
@@ -192,6 +192,40 @@ export const isWhiteboardPostResult: Guard<WhiteboardPostResult> = (v): v is Whi
 export const isWhiteboardTask: Guard<WhiteboardTask> = (v): v is WhiteboardTask =>
   isRecord(v) && isNeStr(v.taskId) && isNeStr(v.projectId) && isStr(v.title) &&
   isStr(v.descriptionMd) && isStr(v.status) && isCount(v.version) && isStr(v.updatedAt);
+
+export const isWhiteboardArtifact: Guard<WhiteboardArtifact> = (v): v is WhiteboardArtifact =>
+  isRecord(v) && isNeStr(v.artifactId) && isNeStr(v.projectId) && isStr(v.title) &&
+  isNeStr(v.sha256) && isCount(v.byteSize) && isNeStr(v.mimeType) &&
+  (v.provenance === undefined || (
+    isRecord(v.provenance) && (
+      (v.provenance.kind === "repository" && isStr(v.provenance.branch) && isStr(v.provenance.commitSha) && isStr(v.provenance.relPath)) ||
+      (v.provenance.kind === "generated" && isStr(v.provenance.producer) && isStr(v.provenance.relPath))
+    )
+  )) &&
+  isOptStr(v.sourceBranch) && isOptStr(v.sourceCommitSha) && isStr(v.sourceRelPath) &&
+  isOptStr(v.pinnedBySeatId) && isStr(v.createdAt);
+
+export const isWorkspaceFileView: Guard<WorkspaceFileView> = (v): v is WorkspaceFileView =>
+  isRecord(v) && isNeStr(v.relPath) && isNeStr(v.mimeType) && isCount(v.byteSize) &&
+  isBool(v.truncated) && isBool(v.binary) &&
+  (v.text === undefined || isStr(v.text)) &&
+  (v.base64 === undefined || isStr(v.base64));
+
+export const isWorkspacePathList: Guard<string[]> = arrayOf(isNeStr);
+
+export const isInlineHtmlPreviewHandle: Guard<InlineHtmlPreviewHandle> = (v): v is InlineHtmlPreviewHandle =>
+  isRecord(v) && isStr(v.previewId) && isStr(v.url) && isBool(v.hasExternalUrls) && isBool(v.externalAllowed);
+
+const EXTERNAL_SCHEME_RE = /https?:\/\//i;
+const EXTERNAL_PROTO_REL_ATTR_RE = /(?:src|href|poster|action)\s*=\s*["']?\/\//i;
+const EXTERNAL_PROTO_REL_CSS_RE = /(?:url\(\s*|@import\s+)["']?\/\//i;
+const XMLNS_W3_RE = /\bxmlns(?::[A-Za-z0-9_-]+)?\s*=\s*(?:"https?:\/\/www\.w3\.org\/[^"]*"|'https?:\/\/www\.w3\.org\/[^']*')/gi;
+
+/** Conservatively detects external HTTP(S) or protocol-relative URLs in an inline HTML snippet (ignoring standard W3C XML namespaces). */
+export function detectExternalHtmlUrls(html: string): boolean {
+  const scrubbed = html.replace(XMLNS_W3_RE, "");
+  return EXTERNAL_SCHEME_RE.test(scrubbed) || EXTERNAL_PROTO_REL_ATTR_RE.test(scrubbed) || EXTERNAL_PROTO_REL_CSS_RE.test(scrubbed);
+}
 
 export const isWhiteboardSnapshot: Guard<WhiteboardSnapshot> = (v): v is WhiteboardSnapshot =>
   isRecord(v) && isNeStr(v.projectId) && isBool(v.hasPhysicalWhiteboard) &&

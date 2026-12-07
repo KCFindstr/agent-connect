@@ -1341,3 +1341,98 @@ pub async fn restore_seat(
         .await
         .map_err(|error| error.to_wire_rejection())
 }
+
+#[tauri::command]
+pub async fn read_workspace_file(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    seat_id: Option<SeatId>,
+    rel_path: String,
+    max_bytes: Option<u64>,
+) -> Result<acr_core::whiteboard::WorkspaceFileView, CoreRejection> {
+    daemon
+        .read_workspace_file(
+            &Principal::Desktop,
+            &project_id,
+            seat_id.as_deref(),
+            &rel_path,
+            max_bytes,
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn check_workspace_paths(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    seat_id: Option<SeatId>,
+    rel_paths: Vec<String>,
+) -> Result<Vec<String>, CoreRejection> {
+    daemon
+        .check_workspace_paths(
+            &Principal::Desktop,
+            &project_id,
+            seat_id.as_deref(),
+            rel_paths,
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn pin_generated_artifact(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    title: String,
+    content: String,
+    filename: String,
+    mime_type: Option<String>,
+) -> Result<acr_core::whiteboard::WhiteboardArtifact, CoreRejection> {
+    daemon
+        .pin_generated_artifact(
+            &Principal::Desktop,
+            &project_id,
+            &title,
+            &content,
+            &filename,
+            mime_type.as_deref(),
+        )
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn register_inline_html_preview(
+    daemon: State<'_, DaemonHandle>,
+    previews: State<'_, crate::artifact_protocol::InlineHtmlPreviewStore>,
+    project_id: ProjectId,
+    seat_id: Option<SeatId>,
+    html: String,
+    allow_external: Option<bool>,
+) -> Result<crate::artifact_protocol::InlineHtmlPreviewHandle, CoreRejection> {
+    let trusted = daemon
+        .is_project_trusted(&project_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())?;
+    let opted_in = allow_external.unwrap_or(false);
+    previews
+        .register(project_id, seat_id, html, opted_in, trusted)
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn allow_artifact_external_assets(
+    daemon: State<'_, DaemonHandle>,
+    previews: State<'_, crate::artifact_protocol::InlineHtmlPreviewStore>,
+    project_id: ProjectId,
+    artifact_id: String,
+) -> Result<(), CoreRejection> {
+    let _ = daemon
+        .is_project_trusted(&project_id)
+        .await
+        .map_err(|error| error.to_wire_rejection())?;
+    previews
+        .allow_artifact_external_assets(project_id, artifact_id)
+        .map_err(|error| error.to_wire_rejection())
+}

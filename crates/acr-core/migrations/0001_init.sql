@@ -632,6 +632,7 @@ CREATE TABLE whiteboard_artifacts (
     byte_size INTEGER NOT NULL CHECK (byte_size >= 0 AND byte_size <= 9007199254740991),
     mime_type TEXT NOT NULL,
     provenance_kind TEXT NOT NULL CHECK (provenance_kind IN ('repository', 'generated')),
+    generated_producer TEXT,
     source_branch TEXT,
     source_commit_sha TEXT,
     source_rel_path TEXT NOT NULL,

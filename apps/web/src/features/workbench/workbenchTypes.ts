@@ -10,8 +10,8 @@ export const MAX_WORKBENCH_GROUPS = 4;
 /** Minimum horizontal pixel width of a single workbench column pane. */
 export const WORKBENCH_MIN_PANE_PX = 300;
 
-/** Width of the drag resize divider between adjacent workbench columns. */
-export const WORKBENCH_DIVIDER_PX = 12;
+/** Width of the seamless 1px hairline seam between adjacent workbench columns. */
+export const WORKBENCH_DIVIDER_PX = 1;
 
 /** Left-edge distance (CSS px) within which dragging the docked panel snaps to full-screen. */
 export const SNAP_FULLSCREEN_EDGE_PX = 75;
@@ -52,6 +52,8 @@ export interface WorkbenchTab {
   artifactId?: string;
   relPath?: string;
   focusLine?: number;
+  focusEndLine?: number;
+  focusNonce?: number;
   preview?: boolean;
 }
 

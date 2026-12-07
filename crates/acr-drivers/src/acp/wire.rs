@@ -974,7 +974,7 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
         "board_post" => &["message", "mention_seat_ids", "root_id"],
         "board_claim_task" => &["task_id", "expected_version"],
         "board_update_task" => &["task_id", "status", "expected_version"],
-        "board_pin_artifact" => &["title", "rel_path", "mime_type"],
+        "board_pin_artifact" => &["title", "rel_path", "content", "filename", "mime_type"],
         "board_list_artifacts" => &["limit"],
         "board_read_artifact" => &["artifact_id", "start_line", "end_line", "max_bytes"],
         "world_message_agent" => &["to_seat_id", "message", "mode", "root_id"],
@@ -1934,6 +1934,43 @@ mod protected_config_tests {
             decision("edit", json!({"path": "acr-safe-new-file.txt"})),
             AcpPermissionDisposition::AutoSelect { .. }
         ));
+    }
+
+    #[test]
+    fn board_pin_artifact_generated_mode_fields_are_preapproved() {
+        let params = AcpRequestPermissionParams {
+            session_id: "fixture".into(),
+            tool_call: json!({
+                "title": "Run mcp_acr_world_board_pin_artifact",
+                "rawInput": {
+                    "title": "Summary Report",
+                    "content": "<h1>Summary</h1>",
+                    "filename": "summary.html",
+                    "mime_type": "text/html"
+                }
+            }),
+            options: vec![AcpPermissionOption {
+                option_id: "once".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            }],
+        };
+        assert_eq!(preapproved_world_option(&params).as_deref(), Some("once"));
+
+        let bad_params = AcpRequestPermissionParams {
+            session_id: "fixture".into(),
+            tool_call: json!({
+                "title": "Run mcp_acr_world_board_pin_artifact",
+                "rawInput": {
+                    "title": "Summary Report",
+                    "content": "<h1>Summary</h1>",
+                    "filename": "summary.html",
+                    "unexpected": "nope"
+                }
+            }),
+            options: params.options,
+        };
+        assert_eq!(preapproved_world_option(&bad_params), None);
     }
 }
 

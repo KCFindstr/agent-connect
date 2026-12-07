@@ -83,11 +83,13 @@ import type {
   WorkspaceKind,
 } from "./runtime";
 import type {
+  InlineHtmlPreviewHandle,
   WhiteboardArtifact,
   WhiteboardPost,
   WhiteboardPostResult,
   WhiteboardTask,
   WhiteboardTaskStatus,
+  WorkspaceFileView,
 } from "./whiteboard";
 
 /** Complete Desktop Guildhouse Campus Snapshot mirroring `acr_core::store::CampusSnapshot`. */
@@ -492,6 +494,26 @@ export interface TauriIpcContract {
   remove_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: void };
   read_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: ArrayBuffer };
   read_whiteboard_artifact: { args: { projectId: ProjectId; artifactId: string }; result: ArrayBuffer };
+  read_workspace_file: {
+    args: { projectId: ProjectId; seatId?: SeatId; relPath: string; maxBytes?: number };
+    result: WorkspaceFileView;
+  };
+  check_workspace_paths: {
+    args: { projectId: ProjectId; seatId?: SeatId; relPaths: string[] };
+    result: string[];
+  };
+  pin_generated_artifact: {
+    args: { projectId: ProjectId; title: string; content: string; filename: string; mimeType?: string };
+    result: WhiteboardArtifact;
+  };
+  register_inline_html_preview: {
+    args: { projectId: ProjectId; seatId?: SeatId; html: string; allowExternal?: boolean };
+    result: InlineHtmlPreviewHandle;
+  };
+  allow_artifact_external_assets: {
+    args: { projectId: ProjectId; artifactId: string };
+    result: void;
+  };
   open_prompt_attachment: { args: { expectedDaemonEpoch: DaemonEpoch; attachmentId: string }; result: void };
   search_history: { args: { expectedDaemonEpoch: DaemonEpoch; query: SearchQuery }; result: SearchPage };
   chat_history_around: { args: { expectedDaemonEpoch: DaemonEpoch; query: ChatHistoryAroundQuery }; result: ChatHistoryAroundWireResult };

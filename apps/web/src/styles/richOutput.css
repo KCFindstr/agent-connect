@@ -1,0 +1,174 @@
+/*
+ * Rich chat output: syntax-highlighted code surfaces, line-numbered file / artifact viewers, and the
+ * inline rich-link chips. Code always sits on the theme's dark console surface (`bg-oak-deep`), so each
+ * theme only supplies one dark-surface token palette. Every token colour keeps >= 4.5:1 contrast on its
+ * theme's console background (Fantasy oak, Modern slate, Cyberpunk void).
+ */
+@layer components {
+  .rc-code {
+    --hl-plain: var(--color-parchment-elevated);
+    --hl-keyword: #ffd27a;
+    --hl-type: #a9dcff;
+    --hl-string: #b9f0c4;
+    --hl-number: #ffb59e;
+    --hl-comment: #e0c9ae;
+    --hl-operator: #f1dcc4;
+    --hl-punctuation: #f1dcc4;
+    --hl-property: #ffb3d1;
+    --hl-tag: #ffb3d1;
+    --hl-attr: #ffd9a0;
+    --hl-function: #a9dcff;
+    --hl-variable: #d6c8ff;
+    --rc-gutter: color-mix(in srgb, var(--hl-plain) 46%, transparent);
+    --rc-focus-line: rgb(255 210 122 / 0.16);
+    --rc-focus-rail: #ffd27a;
+    color: var(--hl-plain);
+  }
+
+  :root[data-guild-theme="modern"] .rc-code {
+    --hl-plain: #e6e9f0;
+    --hl-keyword: #8fb0ff;
+    --hl-type: #4ec9b0;
+    --hl-string: #ce9178;
+    --hl-number: #b5cea8;
+    --hl-comment: #8f98ab;
+    --hl-operator: #d4d4d4;
+    --hl-punctuation: #b4bccb;
+    --hl-property: #9cdcfe;
+    --hl-tag: #7fb6ff;
+    --hl-attr: #9cdcfe;
+    --hl-function: #dcdcaa;
+    --hl-variable: #c3b5ff;
+    --rc-gutter: #7d8597;
+    --rc-focus-line: rgb(143 176 255 / 0.16);
+    --rc-focus-rail: #8fb0ff;
+  }
+
+  :root[data-guild-theme="cyberpunk"] .rc-code {
+    --hl-plain: #e8f4ff;
+    --hl-keyword: #ff4d9e;
+    --hl-type: #b678ff;
+    --hl-string: #38f5b0;
+    --hl-number: #ffc933;
+    --hl-comment: #7690b2;
+    --hl-operator: #7af8ff;
+    --hl-punctuation: #8da7c8;
+    --hl-property: #7af8ff;
+    --hl-tag: #ff4d9e;
+    --hl-attr: #c9a2ff;
+    --hl-function: #38f6ff;
+    --hl-variable: #c9a2ff;
+    --rc-gutter: #5f7799;
+    --rc-focus-line: rgb(0 240 255 / 0.12);
+    --rc-focus-rail: #38f6ff;
+  }
+
+  .rc-code .hl-keyword {
+    color: var(--hl-keyword);
+    font-weight: 600;
+  }
+  .rc-code .hl-type {
+    color: var(--hl-type);
+  }
+  .rc-code .hl-string {
+    color: var(--hl-string);
+  }
+  .rc-code .hl-number {
+    color: var(--hl-number);
+  }
+  .rc-code .hl-comment {
+    color: var(--hl-comment);
+    font-style: italic;
+  }
+  .rc-code .hl-operator {
+    color: var(--hl-operator);
+  }
+  .rc-code .hl-punctuation {
+    color: var(--hl-punctuation);
+  }
+  .rc-code .hl-property {
+    color: var(--hl-property);
+  }
+  .rc-code .hl-tag {
+    color: var(--hl-tag);
+  }
+  .rc-code .hl-attr {
+    color: var(--hl-attr);
+  }
+  .rc-code .hl-function {
+    color: var(--hl-function);
+  }
+  .rc-code .hl-variable {
+    color: var(--hl-variable);
+  }
+
+  /* Line-numbered viewer rows: the inner sheet expands to the widest line so horizontal scroll never clips while the gutter stays sticky. */
+  .rc-lines-inner {
+    min-width: 100%;
+    width: max-content;
+  }
+  .rc-line {
+    display: flex;
+    min-width: 100%;
+  }
+  .rc-line-gutter {
+    position: sticky;
+    inset-inline-start: 0;
+    flex: none;
+    min-width: calc(var(--rc-digits, 3) * 1ch + 1.6rem);
+    padding-inline: 0.75rem 0.85rem;
+    text-align: end;
+    color: var(--rc-gutter);
+    background: var(--color-oak-deep);
+    user-select: none;
+  }
+  .rc-line-code {
+    flex: 1 0 auto;
+    padding-inline-end: 1rem;
+    white-space: pre;
+  }
+  .rc-line[data-focus="true"] {
+    background: var(--rc-focus-line);
+  }
+  .rc-line[data-focus="true"] > .rc-line-gutter {
+    color: var(--rc-focus-rail);
+    box-shadow: inset 2px 0 0 var(--rc-focus-rail);
+    background: color-mix(in srgb, var(--rc-focus-rail) 14%, var(--color-oak-deep));
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-line-gutter {
+    background: var(--cy-terminal);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-line[data-focus="true"] > .rc-line-gutter {
+    background: color-mix(in srgb, var(--rc-focus-rail) 14%, var(--cy-terminal));
+  }
+
+  /* Inline rich-link chips sit on the text baseline without stretching the line box. */
+  .rc-chip {
+    display: inline-flex;
+    max-width: 100%;
+    align-items: center;
+    gap: 0.25em;
+    vertical-align: baseline;
+    border-width: 1px;
+    border-radius: 999px;
+    padding: 0 0.45em;
+    font-size: 0.92em;
+    font-weight: 700;
+    line-height: 1.45;
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease;
+  }
+  .rc-chip:focus-visible {
+    outline: 2px solid var(--color-sky);
+    outline-offset: 1px;
+  }
+  .rc-chip > svg {
+    width: 0.95em;
+    height: 0.95em;
+    flex: none;
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-chip {
+    border-radius: 2px;
+  }
+}

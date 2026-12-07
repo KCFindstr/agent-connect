@@ -5,6 +5,8 @@
  */
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { PanelResizeHandle } from "../../ui";
+import type { ResizeHandleProps } from "../../ui";
 import { DraftContextStrip } from "../inspector/composer/DraftContextStrip";
 import { useUiStore } from "../../stores/uiStore";
 import { WorkbenchActivityRail } from "./WorkbenchActivityRail";
@@ -40,18 +42,52 @@ export function runWorkbenchShellTests(): { passed: number } {
     assert(wide === 1440 - chrome - WORKBENCH_CAMPUS_GUTTER_PX, "docked width keeps the campus gutter beside it");
     assert(dockedPanelWidthPx(460, 1440) === 460 + chrome, "panel width adds the rail and the border");
     // 960x600 at 100% and 125% scale (768x480 CSS px): docked panel + border + rail fits and leaves the campus gutter,
-    // and fullscreen fits 2 columns side by side cleanly without squeezing below WORKBENCH_MIN_PANE_PX.
+    // and with the seamless 1px seam, 960px fullscreen fits 3 columns while 768px fits 2 columns without squeezing below WORKBENCH_MIN_PANE_PX.
     const w960 = dockedPanelWidthPx(460, 960);
     assert(w960 === 460 + chrome && 960 - w960 >= WORKBENCH_CAMPUS_GUTTER_PX, "960x600 docked keeps default width and campus gutter");
     const small = dockedPanelWidthPx(460, 768);
     assert(small === 768 - WORKBENCH_CAMPUS_GUTTER_PX && dockedContentWidthPx(460, 768) >= WORKBENCH_MIN_DOCKED_WIDTH_PX, "960x600 at 125% (768px) keeps the panel and the 320px campus strip");
-    for (const vw of [960, 768]) {
+    for (const [vw, expectedCols] of [[960, 3], [768, 2]] as const) {
       const fullCols = vw - WORKBENCH_RAIL_PX;
-      assert(visibleGroupCountForWidth(fullCols, MAX_WORKBENCH_GROUPS) === 2, `${vw}px fullscreen fits 2 columns side by side`);
-      const widths = computePaneWidthsPx(fullCols, [0.5, 0.5]);
-      assert(widths.length === 2 && widths.every((w) => w >= WORKBENCH_MIN_PANE_PX), `${vw}px fullscreen columns stay >= ${WORKBENCH_MIN_PANE_PX}px`);
-      assert((widths[0] ?? 0) + (widths[1] ?? 0) + WORKBENCH_DIVIDER_PX === fullCols, `${vw}px fullscreen columns + divider sum exactly to available width`);
+      assert(visibleGroupCountForWidth(fullCols, MAX_WORKBENCH_GROUPS) === expectedCols, `${vw}px fullscreen fits ${expectedCols} columns side by side`);
+      const weights = Array.from({ length: expectedCols }, () => 1 / expectedCols);
+      const widths = computePaneWidthsPx(fullCols, weights);
+      assert(widths.length === expectedCols && widths.every((w) => w >= WORKBENCH_MIN_PANE_PX), `${vw}px fullscreen columns stay >= ${WORKBENCH_MIN_PANE_PX}px`);
+      assert(
+        widths.reduce((sum, w) => sum + w, 0) + (expectedCols - 1) * WORKBENCH_DIVIDER_PX === fullCols,
+        `${vw}px fullscreen columns + seams sum exactly to available width`,
+      );
     }
+    const noopHandle: ResizeHandleProps = {
+      onPointerDown: () => undefined,
+      onPointerMove: () => undefined,
+      onPointerUp: () => undefined,
+      onPointerCancel: () => undefined,
+      onLostPointerCapture: () => undefined,
+      onKeyDown: () => undefined,
+    };
+    const seamHtml = renderToStaticMarkup(
+      <PanelResizeHandle variant="seam" label="Resize panel" value={420} min={300} max={800} handleProps={{ ...noopHandle, "data-dragging": "true" }} />,
+    );
+    assert(
+      seamHtml.includes('class="pcr-split-seam"') &&
+        seamHtml.includes('class="pcr-split-seam-hit"') &&
+        seamHtml.includes('role="separator"') &&
+        seamHtml.includes('aria-orientation="vertical"') &&
+        seamHtml.includes('tabindex="0"') &&
+        seamHtml.includes('data-dragging="true"'),
+      "seamless inter-panel divider renders 1px seam + accessible hit target",
+    );
+    const edgeSeamHtml = renderToStaticMarkup(
+      <PanelResizeHandle variant="edge-seam" label="Resize panel" value={460} min={360} max={1100} handleProps={noopHandle} />,
+    );
+    assert(
+      edgeSeamHtml.includes('class="pcr-edge-seam"') &&
+        edgeSeamHtml.includes('role="separator"') &&
+        edgeSeamHtml.includes('aria-orientation="vertical"') &&
+        edgeSeamHtml.includes('tabindex="0"'),
+      "seamless outer docked-edge handle preserves full ARIA separator contract",
+    );
     assert(dockedContentWidthPx(460, 200) === 200 - chrome, "a tiny window never overflows");
     assert(columnsNeededWidthPx(3, WORKBENCH_MIN_PANE_PX, WORKBENCH_DIVIDER_PX) === 3 * WORKBENCH_MIN_PANE_PX + 2 * WORKBENCH_DIVIDER_PX, "columns need pane minimums plus dividers");
     passed += 1;

@@ -10,6 +10,8 @@ import {
   MAX_ATTRIBUTED_BLOCKS,
   MAX_ATTRIBUTED_BLOCK_BYTES,
   MAX_ATTRIBUTED_TOTAL_BYTES,
+  MAX_CHECK_WORKSPACE_PATHS,
+  MAX_INLINE_HTML_BYTES,
 } from "@acr/shared-types";
 import type {
   ApprovalModeEffect,
@@ -32,6 +34,7 @@ import type {
   UpdateCheckResult,
   UpdateProjectRequest,
   WhiteboardArtifact,
+  WorkspaceFileView,
 } from "@acr/shared-types";
 
 import { APP_INFO } from "../app/appInfo";
@@ -62,7 +65,7 @@ import { randomId } from "./requestId";
 import { findApproval, patchPod, patchRuntime, patchSeat } from "./snapshotPatch";
 import { podThreadKey, seatThreadKey, threadKeyForTarget } from "./threadKeys";
 import type { DaemonClient, TransportCapabilities } from "./types";
-import { isArtifactMentionList } from "./wireGuards";
+import { detectExternalHtmlUrls, isArtifactMentionList } from "./wireGuards";
 
 const LATENCY_MS = 120;
 const PAIRING_TTL_SECS = 300;
@@ -107,6 +110,8 @@ const DEMO_CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   seatPersona: true,
   folderPicker: false,
   artifactPreview: true,
+  workspaceFileRead: true,
+  inlineHtmlProtocol: false,
   usageQuery: true,
   turnHistory: true,
   approvalHistory: true,
@@ -205,7 +210,198 @@ function demoModels(harness: keyof typeof DEMO_MODEL_OPTIONS): HarnessHealth["mo
   }));
 }
 
-const DEMO_FILES = ["README.md", "src", "src/main.ts", "src/config.ts", "docs", "docs/architecture.md", "tests", "tests/smoke.test.ts", "src/chat.ts", "src/composer.ts", "docs/setup.md"];
+const DEMO_FILES = ["README.md", "src", "src/main.ts", "src/config.ts", "docs", "docs/architecture.md", "tests", "tests/smoke.test.ts", "src/chat.ts", "src/composer.ts", "docs/setup.md", "docs/preview.png"];
+
+const MAX_DEMO_GENERATED_ARTIFACT_BYTES = 2 * 1024 * 1024;
+const DEFAULT_DEMO_WORKSPACE_FILE_BYTES = 512 * 1024;
+const MAX_DEMO_WORKSPACE_FILE_BYTES = 5 * 1024 * 1024;
+const DEMO_1X1_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/D1sAAAAASUVORK5CYII=";
+
+interface DemoWorkspaceEntry {
+  mimeType: string;
+  binary: boolean;
+  text?: string;
+  base64?: string;
+}
+
+const DEMO_WORKSPACE_FILES: ReadonlyMap<string, DemoWorkspaceEntry> = new Map([
+  [
+    "README.md",
+    {
+      mimeType: "text/markdown",
+      binary: false,
+      text: "# Agent Connect: Re:Code\n\nGuildhouse sandbox repository.\n\nSee `docs/architecture.md` and `src/main.ts:1` for entrypoints.\n",
+    },
+  ],
+  [
+    "src/main.ts",
+    {
+      mimeType: "text/typescript",
+      binary: false,
+      text: [
+        "import { loadGuildConfig } from \"./config\";",
+        "import { createChatRouter } from \"./chat\";",
+        "",
+        "export async function bootstrapGuild(): Promise<void> {",
+        "  const config = loadGuildConfig();",
+        "  const router = createChatRouter(config);",
+        "  await router.start();",
+        "}",
+      ].join("\n"),
+    },
+  ],
+  [
+    "src/config.ts",
+    {
+      mimeType: "text/typescript",
+      binary: false,
+      text: [
+        "export interface GuildConfig {",
+        "  maxConcurrentTurns: number;",
+        "  workspaceTrustRequired: boolean;",
+        "}",
+        "",
+        "export function loadGuildConfig(): GuildConfig {",
+        "  return { maxConcurrentTurns: 3, workspaceTrustRequired: true };",
+        "}",
+      ].join("\n"),
+    },
+  ],
+  [
+    "src/chat.ts",
+    {
+      mimeType: "text/typescript",
+      binary: false,
+      text: [
+        "import type { GuildConfig } from \"./config\";",
+        "",
+        "export function createChatRouter(config: GuildConfig) {",
+        "  return {",
+        "    start: async () => {",
+        "      return config.maxConcurrentTurns;",
+        "    },",
+        "  };",
+        "}",
+      ].join("\n"),
+    },
+  ],
+  [
+    "src/composer.ts",
+    {
+      mimeType: "text/typescript",
+      binary: false,
+      text: [
+        "export interface ComposerDraft {",
+        "  text: string;",
+        "  mentions: string[];",
+        "}",
+        "",
+        "export function isDraftEmpty(draft: ComposerDraft): boolean {",
+        "  return draft.text.trim().length === 0 && draft.mentions.length === 0;",
+        "}",
+      ].join("\n"),
+    },
+  ],
+  [
+    "docs/architecture.md",
+    {
+      mimeType: "text/markdown",
+      binary: false,
+      text: "# Guildhouse Architecture\n\n- Three.js Guildhouse campus canvas stays full-screen underneath.\n- Overlaid N-column Guild Workbench hosts agent chats, files, and artifacts.\n",
+    },
+  ],
+  [
+    "docs/setup.md",
+    {
+      mimeType: "text/markdown",
+      binary: false,
+      text: "# Local Setup\n\nRun `pnpm install` and `pnpm --filter @acr/web dev` to launch the local sandbox.\n",
+    },
+  ],
+  [
+    "tests/smoke.test.ts",
+    {
+      mimeType: "text/typescript",
+      binary: false,
+      text: [
+        "import { loadGuildConfig } from \"../src/config\";",
+        "",
+        "export function runSmokeTest(): boolean {",
+        "  return loadGuildConfig().workspaceTrustRequired === true;",
+        "}",
+      ].join("\n"),
+    },
+  ],
+  [
+    "docs/preview.png",
+    {
+      mimeType: "image/png",
+      binary: true,
+      base64: DEMO_1X1_PNG_BASE64,
+    },
+  ],
+]);
+
+function normalizeDemoRelPath(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0") || trimmed.includes(":") || trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    return null;
+  }
+  const normalized = trimmed.replace(/\\/g, "/");
+  const segments: string[] = [];
+  for (const part of normalized.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") return null;
+    segments.push(part);
+  }
+  return segments.length > 0 ? segments.join("/") : null;
+}
+
+function inferDemoMimeType(filename: string, explicitMime?: string): string {
+  const cleaned = explicitMime?.trim();
+  if (cleaned) return cleaned;
+  const dot = filename.lastIndexOf(".");
+  const ext = dot >= 0 ? filename.slice(dot + 1).toLowerCase() : "";
+  switch (ext) {
+    case "html":
+    case "htm":
+      return "text/html";
+    case "svg":
+      return "image/svg+xml";
+    case "md":
+    case "markdown":
+      return "text/markdown";
+    case "json":
+      return "application/json";
+    case "css":
+      return "text/css";
+    case "js":
+    case "mjs":
+      return "text/javascript";
+    case "ts":
+    case "tsx":
+      return "text/typescript";
+    default:
+      return "text/plain";
+  }
+}
+
+function sliceUtf8ToMaxBytes(text: string, maxBytes: number): { text: string; truncated: boolean; byteSize: number } {
+  const encoded = UTF8_ENCODER.encode(text);
+  if (encoded.length <= maxBytes) {
+    return { text, truncated: false, byteSize: encoded.length };
+  }
+  let cut = maxBytes;
+  // Back off continuation bytes (10xxxxxx) so we never split a multi-byte UTF-8 sequence.
+  while (cut > 0 && ((encoded[cut] ?? 0) & 0xc0) === 0x80) {
+    cut -= 1;
+  }
+  return {
+    text: new TextDecoder().decode(encoded.subarray(0, cut)),
+    truncated: true,
+    byteSize: encoded.length,
+  };
+}
 
 function validateDemoMentions(mentions: readonly FileMention[]): void {
   if (mentions.length > 50 || mentions.some(({ path }) => !DEMO_FILES.includes(path))) {
@@ -316,8 +512,15 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
   const world = createDemoWorld();
   const preview = options.companionPreview;
   const capabilities = preview === undefined ? DEMO_CAPABILITIES : {
-    ...DEMO_CAPABILITIES, projectApprovalMode: preview === "write", projectActionEdits: false, seatLifecycle: false, seatModel: preview === "write", seatRewind: false,
+    ...DEMO_CAPABILITIES,
+    projectApprovalMode: preview === "write",
+    projectActionEdits: false,
+    seatLifecycle: false,
+    seatModel: preview === "write",
+    seatRewind: false,
+    workspaceFileRead: false,
   };
+  const generatedArtifacts = new Map<string, { projectId: ProjectId; mime: string; bytes: Uint8Array }>();
   const checkQuestWrite = (desktopOnly = false): void => {
     if (preview === "read" || (desktopOnly && preview === "write")) {
       throw new DaemonClientError("FORBIDDEN", translateCurrent("demo.quests.writeRequired"));
@@ -1079,7 +1282,147 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         return buildLocalPathSuggestions(prefix, seeded, [], 6);
       }),
     getWhiteboardSnapshot: (projectId) => respond(() => demoWhiteboard(ctx, projectId)),
-    readWhiteboardArtifact: (_projectId, artifactId) => readDemoArtifact(artifactId),
+    readWhiteboardArtifact: (projectId, artifactId) => {
+      const generated = generatedArtifacts.get(artifactId);
+      if (generated) {
+        if (generated.projectId !== projectId) {
+          return Promise.reject(new DaemonClientError("CROSS_PROJECT_DENIED", `Artifact \`${artifactId}\` belongs to another project`));
+        }
+        return Promise.resolve({ mime: generated.mime, bytes: generated.bytes.slice() });
+      }
+      return readDemoArtifact(artifactId);
+    },
+    readWorkspaceFile: (projectId, relPath, options) =>
+      respond((): WorkspaceFileView => {
+        if (preview !== undefined) {
+          throw new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Workspace file reading is not available on the Remote Companion");
+        }
+        const pod = world.snapshot.projects.find((item) => item.id === projectId);
+        if (!pod) throw new DaemonClientError("NOT_FOUND", `Unknown project ${projectId}`);
+        if (options?.seatId !== undefined) {
+          const seat = world.snapshot.seats.find((item) => item.seatId === options.seatId);
+          if (!seat) throw new DaemonClientError("SEAT_NOT_FOUND", `Unknown seat ${options.seatId}`);
+          if (seat.projectId !== projectId) {
+            throw new DaemonClientError("CROSS_PROJECT_DENIED", `Seat ${options.seatId} does not belong to project ${projectId}`);
+          }
+        }
+        const normalized = normalizeDemoRelPath(relPath);
+        if (!normalized) {
+          throw new DaemonClientError("INVALID_INPUT", `Invalid workspace relative path: ${relPath}`);
+        }
+        const entry = DEMO_WORKSPACE_FILES.get(normalized);
+        if (!entry) {
+          throw new DaemonClientError("NOT_FOUND", `Workspace file not found: ${normalized}`);
+        }
+        const requestedMax = options?.maxBytes ?? DEFAULT_DEMO_WORKSPACE_FILE_BYTES;
+        const maxBytes = Math.min(Math.max(1, Math.floor(requestedMax)), MAX_DEMO_WORKSPACE_FILE_BYTES);
+        if (entry.binary) {
+          const b64 = entry.base64 ?? "";
+          const byteSize = Math.floor((b64.replace(/=+$/, "").length * 3) / 4);
+          return {
+            relPath: normalized,
+            mimeType: entry.mimeType,
+            byteSize,
+            truncated: byteSize > maxBytes,
+            binary: true,
+            ...(byteSize <= maxBytes ? { base64: b64 } : {}),
+          };
+        }
+        const sliced = sliceUtf8ToMaxBytes(entry.text ?? "", maxBytes);
+        return {
+          relPath: normalized,
+          mimeType: entry.mimeType,
+          byteSize: sliced.byteSize,
+          truncated: sliced.truncated,
+          binary: false,
+          text: sliced.text,
+        };
+      }),
+    checkWorkspacePaths: (projectId, relPaths, seatId) =>
+      respond(() => {
+        if (preview !== undefined) return [];
+        if (relPaths.length > MAX_CHECK_WORKSPACE_PATHS) {
+          throw new DaemonClientError(
+            "INVALID_INPUT",
+            `checkWorkspacePaths supports at most ${MAX_CHECK_WORKSPACE_PATHS} paths per call`,
+          );
+        }
+        const pod = world.snapshot.projects.find((item) => item.id === projectId);
+        if (!pod) throw new DaemonClientError("NOT_FOUND", `Unknown project ${projectId}`);
+        if (seatId !== undefined) {
+          const seat = world.snapshot.seats.find((item) => item.seatId === seatId);
+          if (!seat) throw new DaemonClientError("SEAT_NOT_FOUND", `Unknown seat ${seatId}`);
+          if (seat.projectId !== projectId) {
+            throw new DaemonClientError("CROSS_PROJECT_DENIED", `Seat ${seatId} does not belong to project ${projectId}`);
+          }
+        }
+        const verified: string[] = [];
+        const seen = new Set<string>();
+        for (const candidate of relPaths) {
+          const normalized = normalizeDemoRelPath(candidate);
+          if (!normalized || seen.has(normalized) || !DEMO_WORKSPACE_FILES.has(normalized)) continue;
+          seen.add(normalized);
+          verified.push(normalized);
+        }
+        return verified;
+      }),
+    pinGeneratedArtifact: (request) =>
+      respond(() => {
+        const board = demoWhiteboard(ctx, request.projectId);
+        const title = request.title.trim();
+        if (!title) throw new DaemonClientError("INVALID_INPUT", "Artifact title is required");
+        const cleanFilename = normalizeDemoRelPath(request.filename);
+        if (!cleanFilename) throw new DaemonClientError("INVALID_INPUT", `Invalid artifact filename: ${request.filename}`);
+        const bytes = UTF8_ENCODER.encode(request.content);
+        if (bytes.length > MAX_DEMO_GENERATED_ARTIFACT_BYTES) {
+          throw new DaemonClientError("INVALID_INPUT", `Generated artifact exceeds ${MAX_DEMO_GENERATED_ARTIFACT_BYTES} bytes`);
+        }
+        const mimeType = inferDemoMimeType(cleanFilename, request.mimeType);
+        const artifactId = randomId("art");
+        const artifact: WhiteboardArtifact = {
+          artifactId,
+          projectId: request.projectId,
+          title,
+          sha256: pseudoSha256(`${artifactId}:${cleanFilename}:${bytes.length}:${request.content.slice(0, 64)}`),
+          byteSize: bytes.length,
+          mimeType,
+          provenance: { kind: "generated", producer: "guild", relPath: cleanFilename },
+          sourceBranch: null,
+          sourceCommitSha: null,
+          sourceRelPath: cleanFilename,
+          pinnedBySeatId: null,
+          createdAt: nowIso(),
+        };
+        generatedArtifacts.set(artifactId, { projectId: request.projectId, mime: mimeType, bytes });
+        const nextBoard = { ...board, artifacts: [artifact, ...board.artifacts] };
+        world.whiteboards[request.projectId] = nextBoard;
+        emitter.emit({ kind: "whiteboard", snapshot: cloneOut(nextBoard) });
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "whiteboard_updated",
+          projectId: request.projectId,
+          seatId: null,
+          title: isZh ? `已固定生成产物：${title}` : `Pinned generated artifact: ${title}`,
+          detail: cleanFilename,
+        });
+        return artifact;
+      }),
+    registerInlineHtmlPreview: (request) =>
+      respond(() => {
+        if (UTF8_ENCODER.encode(request.html).length > MAX_INLINE_HTML_BYTES) {
+          throw new DaemonClientError("INVALID_INPUT", `Inline HTML preview exceeds ${MAX_INLINE_HTML_BYTES} bytes`);
+        }
+        const pod = world.snapshot.projects.find((item) => item.id === request.projectId);
+        const trusted = pod?.trusted === true;
+        const hasExternalUrls = detectExternalHtmlUrls(request.html);
+        return {
+          previewId: randomId("inline"),
+          url: "",
+          hasExternalUrls,
+          externalAllowed: Boolean(trusted || request.allowExternal),
+        };
+      }),
+    allowArtifactExternalAssets: () => respond(() => undefined),
     postWhiteboardMessage: (args) =>
       respond(() => {
         const post = postDemoWhiteboard(ctx, args);

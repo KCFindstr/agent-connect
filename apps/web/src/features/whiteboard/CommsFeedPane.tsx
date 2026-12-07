@@ -59,7 +59,11 @@ function PostCard({ post, author, seatsById }: { post: WhiteboardFeedPost; autho
             #{post.seq} · {relative(post.createdAt)}
           </span>
         </header>
-        <MarkdownLite text={post.contentMd} className="text-[13px] leading-relaxed text-ink" />
+        <MarkdownLite
+          text={post.contentMd}
+          className="text-[13px] leading-relaxed text-ink"
+          richContext={post.authorSeatId ? { projectId: post.projectId, seatId: post.authorSeatId } : { projectId: post.projectId }}
+        />
         {undelivered.length > 0 ? (
           <p role="status" className="text-[12px] leading-snug text-rose-deep">
             {t("whiteboard.undelivered", { agents: new Intl.ListFormat(locale).format(undelivered) })}

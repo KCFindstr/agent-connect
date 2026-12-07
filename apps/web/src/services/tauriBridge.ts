@@ -7,6 +7,7 @@
  * decoded into typed `DaemonClientError`s. Live updates subscribe to `acr://event` through the
  * core event plugin (`plugin:event|listen`), with polling as a fallback / safety net.
  */
+import { MAX_CHECK_WORKSPACE_PATHS, MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
 import type { ActivityWireEntry, DaemonEvent, SeatId } from "@acr/shared-types";
 
 import { chatEntryForUi, createChatProjection } from "./chatHistory";
@@ -26,7 +27,15 @@ import type {
   TauriResult,
   TransportCapabilities,
 } from "./types";
-import { isArtifactMentionList, isAttachmentMime, isRecord } from "./wireGuards";
+import {
+  isArtifactMentionList,
+  isAttachmentMime,
+  isInlineHtmlPreviewHandle,
+  isRecord,
+  isWhiteboardArtifact,
+  isWorkspaceFileView,
+  isWorkspacePathList,
+} from "./wireGuards";
 
 interface TauriEventMessage<T> {
   payload?: T;
@@ -39,6 +48,7 @@ interface TauriInternals {
 }
 
 const ARTIFACT_ESCAPE_TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const UTF8_ENCODER = new TextEncoder();
 
 /**
  * Builds the dedicated read-only Tauri custom-protocol URL (`acr-artifact`) for rendering a
@@ -296,6 +306,8 @@ export function createTauriClient(): DaemonClient {
     seatPersona: true,
     folderPicker: true,
     artifactPreview: true,
+    workspaceFileRead: true,
+    inlineHtmlProtocol: true,
     usageQuery: true,
     turnHistory: true,
     approvalHistory: true,
@@ -500,6 +512,67 @@ export function createTauriClient(): DaemonClient {
     getWhiteboardSnapshot: readWhiteboard,
     readWhiteboardArtifact: async (projectId, artifactId) =>
       splitMimePayload(new Uint8Array(await tauriInvoke("read_whiteboard_artifact", { projectId, artifactId }))),
+    readWorkspaceFile: async (projectId, relPath, options) => {
+      const view = await invokeFenced("read_workspace_file", {
+        projectId,
+        relPath,
+        ...(options?.seatId !== undefined ? { seatId: options.seatId } : {}),
+        ...(options?.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+      });
+      if (!isWorkspaceFileView(view)) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed workspace file response");
+      }
+      return view;
+    },
+    checkWorkspacePaths: async (projectId, relPaths, seatId) => {
+      if (relPaths.length === 0) return [];
+      if (relPaths.length > MAX_CHECK_WORKSPACE_PATHS) {
+        throw new DaemonClientError(
+          "INVALID_INPUT",
+          `checkWorkspacePaths supports at most ${MAX_CHECK_WORKSPACE_PATHS} paths per call`,
+        );
+      }
+      const verified = await invokeFenced("check_workspace_paths", {
+        projectId,
+        relPaths: [...relPaths],
+        ...(seatId !== undefined ? { seatId } : {}),
+      });
+      if (!isWorkspacePathList(verified)) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed workspace path list response");
+      }
+      return verified;
+    },
+    pinGeneratedArtifact: async (request) => {
+      const artifact = await invokeFenced("pin_generated_artifact", {
+        projectId: request.projectId,
+        title: request.title,
+        content: request.content,
+        filename: request.filename,
+        ...(request.mimeType !== undefined ? { mimeType: request.mimeType } : {}),
+      });
+      if (!isWhiteboardArtifact(artifact)) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed generated artifact response");
+      }
+      refreshWhiteboard(request.projectId);
+      return artifact;
+    },
+    registerInlineHtmlPreview: async (request) => {
+      if (UTF8_ENCODER.encode(request.html).length > MAX_INLINE_HTML_BYTES) {
+        throw new DaemonClientError("INVALID_INPUT", `Inline HTML preview exceeds ${MAX_INLINE_HTML_BYTES} bytes`);
+      }
+      const handle = await invokeFenced("register_inline_html_preview", {
+        projectId: request.projectId,
+        html: request.html,
+        ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
+        ...(request.allowExternal !== undefined ? { allowExternal: request.allowExternal } : {}),
+      });
+      if (!isInlineHtmlPreviewHandle(handle)) {
+        throw new DaemonClientError("SERVICE_UNAVAILABLE", "Malformed inline HTML preview handle");
+      }
+      return handle;
+    },
+    allowArtifactExternalAssets: (projectId, artifactId) =>
+      invokeFenced("allow_artifact_external_assets", { projectId, artifactId }),
     postWhiteboardMessage: (args) => invokeFenced("post_whiteboard_message", args),
     createWhiteboardTask: (args) => tauriInvoke("create_whiteboard_task", args),
     transitionWhiteboardTask: (args) => tauriInvoke("transition_whiteboard_task", args),

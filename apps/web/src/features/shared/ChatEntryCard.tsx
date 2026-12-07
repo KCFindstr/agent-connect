@@ -18,6 +18,7 @@ import { GuildBadge, cx, toneClass } from "../../ui";
 import { Collapsible } from "./Collapsible";
 import { DiffBlock, diffStats } from "./DiffBlock";
 import { useFormatters } from "./format";
+import type { MarkdownRichContext } from "./MarkdownLite";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
 import { SentFiles } from "./SentFiles";
@@ -25,13 +26,13 @@ import { SentFiles } from "./SentFiles";
 const TOOL_TONE: Readonly<Record<ToolCallStatus, JewelTone>> = { running: "sky", succeeded: "mint", failed: "rose" };
 const RESULT_TONE: Readonly<Record<ChatTone, JewelTone>> = { info: "sky", success: "mint", warning: "gold", danger: "rose" };
 
-function MessageView({ entry, actions }: { entry: ChatMessageEntry; actions?: ReactNode }): ReactElement {
+function MessageView({ entry, actions, richContext }: { entry: ChatMessageEntry; actions?: ReactNode; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
   const { relative } = useFormatters();
   if (entry.author === "system") {
     return (
       <div className="mx-auto max-w-[92%] rounded-full bg-vellum px-2.5 py-0.5 text-center text-ink-soft">
-        <MarkdownLite text={entry.text} className="text-[11.5px] leading-snug" />
+        <MarkdownLite text={entry.text} className="text-[11.5px] leading-snug" richContext={richContext} />
       </div>
     );
   }
@@ -48,11 +49,11 @@ function MessageView({ entry, actions }: { entry: ChatMessageEntry; actions?: Re
       {entry.text.trim() === "" && attachments.length > 0 ? null : (
         <div
           className={cx(
-            "rounded-2xl border-2 px-2.5 py-1.5 shadow-xs",
+            "max-w-full rounded-2xl border-2 px-2.5 py-1.5 shadow-xs",
             human ? "rounded-br-md border-sky/60 bg-sky/10" : "rounded-bl-md border-gold/50 bg-parchment-elevated",
           )}
         >
-          <MarkdownLite text={entry.text} />
+          <MarkdownLite text={entry.text} richContext={richContext} />
         </div>
       )}
       <SentFiles attachments={attachments} className={human ? "justify-end" : undefined} />
@@ -111,7 +112,7 @@ function DiffView({ entry, actions }: { entry: ChatDiffEntry; actions?: ReactNod
   );
 }
 
-function ExchangeView({ entry }: { entry: ChatAgentExchangeEntry }): ReactElement {
+function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
   return (
     <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
@@ -122,12 +123,12 @@ function ExchangeView({ entry }: { entry: ChatAgentExchangeEntry }): ReactElemen
           {t(`projectTalk.mode.${entry.mode}`)}
         </GuildBadge>
       </div>
-      <MarkdownLite text={entry.text} />
+      <MarkdownLite text={entry.text} richContext={richContext} />
     </div>
   );
 }
 
-function PlanView({ text }: { text: string }): ReactElement {
+function PlanView({ text, richContext }: { text: string; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
   return (
     <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
@@ -135,7 +136,7 @@ function PlanView({ text }: { text: string }): ReactElement {
         <ListChecks size={13} aria-hidden="true" className="flex-none" />
         {t("chat.plan.title")}
       </div>
-      <MarkdownLite text={text} />
+      <MarkdownLite text={text} richContext={richContext} />
     </div>
   );
 }
@@ -153,18 +154,25 @@ function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactE
   );
 }
 
-export function ChatEntryCard({ entry, actions }: { entry: ChatEntry; actions?: ReactNode }): ReactElement {
+export interface ChatEntryCardProps {
+  entry: ChatEntry;
+  actions?: ReactNode;
+  /** Project / seat the thread belongs to (live chips, workspace path links). */
+  richContext?: MarkdownRichContext;
+}
+
+export function ChatEntryCard({ entry, actions, richContext }: ChatEntryCardProps): ReactElement {
   switch (entry.kind) {
     case "message":
-      return <MessageView entry={entry} actions={actions} />;
+      return <MessageView entry={entry} actions={actions} richContext={richContext} />;
     case "tool_call":
       return <ToolCallView entry={entry} />;
     case "diff":
       return <DiffView entry={entry} actions={actions} />;
     case "agent_exchange":
-      return <ExchangeView entry={entry} />;
+      return <ExchangeView entry={entry} richContext={richContext} />;
     case "plan":
-      return <PlanView text={entry.text} />;
+      return <PlanView text={entry.text} richContext={richContext} />;
     case "command_result":
       return <CommandResultView entry={entry} />;
   }

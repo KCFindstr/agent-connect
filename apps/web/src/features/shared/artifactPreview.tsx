@@ -5,15 +5,17 @@
  * without `allow-same-origin`, with a Rendered / Source toggle for safe inspection.
  */
 import type { WhiteboardArtifact } from "@acr/shared-types";
-import { Code2, Globe, Maximize2, ShieldCheck } from "lucide-react";
+import { Code2, Globe, Maximize2, ShieldAlert, ShieldCheck } from "lucide-react";
 import type { ReactElement } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useI18n } from "../../i18n";
+import { toDaemonClientError } from "../../services";
 import { buildTauriArtifactFrameUrl } from "../../services/tauriBridge";
-import { isRecord } from "../../services/wireGuards";
+import { detectExternalHtmlUrls, isRecord } from "../../services/wireGuards";
+import { findPod, useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { GuildBadge, GuildButton, GuildModal, cx } from "../../ui";
+import { GuildBadge, GuildButton, GuildModal, cx, pushToast } from "../../ui";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
 
@@ -37,7 +39,8 @@ const CSP_META_TAG = `<meta http-equiv="Content-Security-Policy" content="${HTML
 const ARTIFACT_ESCAPE_MESSAGE_TYPE = "acr:artifact-escape";
 const ARTIFACT_ESCAPE_TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
-function createEscapeToken(): string {
+/** Random token binding an iframe's Escape-forwarding bridge to the modal that opened it. */
+export function createEscapeToken(): string {
   if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
     const bytes = new Uint8Array(12);
     crypto.getRandomValues(bytes);
@@ -88,11 +91,18 @@ export function canOpenArtifactFullscreen(
   return !mime.startsWith("audio/");
 }
 
+/** Strict HTML ASCII whitespace only (non-ASCII whitespace like U+00A0 opens <body> in browsers). */
+function isHtmlAsciiWs(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\r";
+}
+
 function skipWsAndComments(html: string, start: number): number {
   let pos = start;
   while (pos < html.length) {
-    while (pos < html.length && /\s/.test(html[pos] ?? "")) pos += 1;
+    while (pos < html.length && isHtmlAsciiWs(html[pos])) pos += 1;
     if (html.startsWith("<!--", pos)) {
+      // Do not skip short bogus comments (`<!-->`, `<!--->`): fall back to the safe document wrapper.
+      if (html.startsWith("<!-->", pos) || html.startsWith("<!--->", pos)) break;
       const end = html.indexOf("-->", pos + 4);
       if (end === -1) return html.length;
       pos = end + 3;
@@ -108,7 +118,7 @@ function matchOpeningTagEnd(html: string, start: number, tagName: string): numbe
   if (html.length < start + prefixLen || html[start] !== "<") return -1;
   if (html.slice(start + 1, start + prefixLen).toLowerCase() !== tagName) return -1;
   const afterName = html[start + prefixLen];
-  if (afterName !== ">" && afterName !== "/" && !/\s/.test(afterName ?? "")) return -1;
+  if (afterName !== ">" && afterName !== "/" && !isHtmlAsciiWs(afterName)) return -1;
   let quote: '"' | "'" | null = null;
   for (let i = start + prefixLen; i < html.length; i += 1) {
     const ch = html[i];
@@ -182,21 +192,22 @@ export function classifyArtifact(
   }
 }
 
-/** Lazily loads and decodes an artifact once `enabled` turns true, keeping content warm until the artifact changes or unmounts. */
+/** Lazily loads and decodes an artifact once `enabled` turns true, keeping content warm until the artifact or session changes or unmounts. */
 export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true): ArtifactContent {
-  const [content, setContent] = useState<ArtifactContent>({ kind: "loading" });
+  const sessionGen = useGuildStore((state) => state.sessionGen);
+  const artifactKey = `${sessionGen}\0${artifact.projectId}\0${artifact.artifactId}\0${artifact.sourceRelPath}`;
+  const [stored, setStored] = useState<{ key: string; content: ArtifactContent }>({ key: "", content: { kind: "loading" } });
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
-  const artifactKey = `${artifact.projectId}\0${artifact.artifactId}\0${artifact.sourceRelPath}`;
   const shouldLoad = enabled || loadedKey === artifactKey;
 
   useEffect(() => {
     if (!shouldLoad) {
-      setContent({ kind: "loading" });
+      setStored({ key: artifactKey, content: { kind: "loading" } });
       return undefined;
     }
     let alive = true;
     let url: string | null = null;
-    setContent({ kind: "loading" });
+    setStored({ key: artifactKey, content: { kind: "loading" } });
     setLoadedKey(artifactKey);
     getClient()
       .readWhiteboardArtifact(artifact.projectId, artifact.artifactId)
@@ -204,14 +215,14 @@ export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true)
         if (!alive) return;
         const shown = classifyArtifact(mime, artifact.sourceRelPath, bytes);
         if (shown.kind !== "media") {
-          setContent(shown);
+          setStored({ key: artifactKey, content: shown });
           return;
         }
         url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
-        setContent({ kind: shown.media, url });
+        setStored({ key: artifactKey, content: { kind: shown.media, url } });
       })
       .catch(() => {
-        if (alive) setContent({ kind: "unavailable" });
+        if (alive) setStored({ key: artifactKey, content: { kind: "unavailable" } });
       });
     return () => {
       alive = false;
@@ -219,7 +230,7 @@ export function useArtifactContent(artifact: WhiteboardArtifact, enabled = true)
     };
   }, [artifact.projectId, artifact.artifactId, artifact.sourceRelPath, artifactKey, shouldLoad]);
 
-  return content;
+  return stored.key === artifactKey ? stored.content : { kind: "loading" };
 }
 
 export function HtmlModeBar({
@@ -269,6 +280,115 @@ export function HtmlModeBar({
   );
 }
 
+/**
+ * Reactive per-session consent store for pinned HTML artifacts allowed to load external HTTPS assets.
+ * Shared across inline, fullscreen, and split-pane views so consent granted in one immediately hides
+ * the opt-in bar and reloads whichever iframe is currently mounted.
+ */
+interface ExternalAssetConsentEntry {
+  consented: boolean;
+  pending: boolean;
+  generation: number;
+}
+
+const DEFAULT_CONSENT_ENTRY: ExternalAssetConsentEntry = Object.freeze({ consented: false, pending: false, generation: 0 });
+const externalAssetConsentEntries = new Map<string, ExternalAssetConsentEntry>();
+const externalAssetConsentListeners = new Set<() => void>();
+const externalAssetConsentInFlight = new Map<string, Promise<void>>();
+
+function notifyExternalAssetConsents(): void {
+  for (const listener of externalAssetConsentListeners) listener();
+}
+
+function subscribeExternalAssetConsent(listener: () => void): () => void {
+  externalAssetConsentListeners.add(listener);
+  return () => externalAssetConsentListeners.delete(listener);
+}
+
+function readExternalAssetConsent(key: string | null): ExternalAssetConsentEntry {
+  return key === null ? DEFAULT_CONSENT_ENTRY : (externalAssetConsentEntries.get(key) ?? DEFAULT_CONSENT_ENTRY);
+}
+
+function updateExternalAssetConsent(key: string, next: ExternalAssetConsentEntry): void {
+  externalAssetConsentEntries.set(key, next);
+  notifyExternalAssetConsents();
+}
+
+function consentKeyOf(sessionGen: number, artifact: Pick<WhiteboardArtifact, "projectId" | "artifactId">): string {
+  return `${sessionGen}\0${artifact.projectId}\0${artifact.artifactId}`;
+}
+
+/** Subtle inline bar offering the 1-click external HTTPS opt-in for untrusted HTML previews. */
+export function ExternalAssetsBar({ busy, onAllow }: { busy: boolean; onAllow: () => void }): ReactElement {
+  const { t } = useI18n();
+  return (
+    <div
+      role="note"
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-amber/45 bg-amber/10 px-2 py-0.5 text-[11.5px] leading-snug text-ink-soft"
+    >
+      <ShieldAlert size={13} aria-hidden="true" className="flex-none text-amber-deep" />
+      <span className="min-w-0 flex-1">{t("richOutput.html.externalBlockedHint")}</span>
+      <GuildButton size="xs" variant="ghost" leadingIcon={<Globe />} loading={busy} disabled={busy} onClick={onAllow}>
+        {t("richOutput.html.loadExternalHttps")}
+      </GuildButton>
+    </div>
+  );
+}
+
+/**
+ * External HTTPS opt-in state for a pinned HTML artifact rendered through the desktop protocol:
+ * offered only for untrusted projects whose HTML references external URLs, and `frameKey` changes
+ * across all mounted views after consent so the active iframe reloads cleanly under the relaxed policy.
+ */
+export function useArtifactExternalAssets(
+  artifact: Pick<WhiteboardArtifact, "projectId" | "artifactId"> | undefined,
+  html: string | null,
+  servedByProtocol: boolean,
+): { offer: boolean; busy: boolean; allow: () => void; frameKey: number } {
+  const { t } = useI18n();
+  const projectId = artifact?.projectId ?? null;
+  const trusted = useGuildStore((state) => findPod(state.snapshot, projectId)?.trusted === true);
+  const sessionGen = useGuildStore((state) => state.sessionGen);
+  const hasExternal = useMemo(() => html !== null && detectExternalHtmlUrls(html), [html]);
+  const key = artifact ? consentKeyOf(sessionGen, artifact) : null;
+  const entry = useSyncExternalStore(
+    subscribeExternalAssetConsent,
+    () => readExternalAssetConsent(key),
+    () => readExternalAssetConsent(key),
+  );
+  const offer = servedByProtocol && artifact !== undefined && !trusted && hasExternal && !entry.consented;
+
+  const allow = (): void => {
+    if (!artifact || key === null || entry.consented || externalAssetConsentInFlight.has(key)) return;
+    const prev = readExternalAssetConsent(key);
+    updateExternalAssetConsent(key, { ...prev, pending: true });
+    let pending: Promise<void>;
+    try {
+      pending = getClient().allowArtifactExternalAssets(artifact.projectId, artifact.artifactId);
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    const tracked = pending
+      .then(
+        () => {
+          const latest = readExternalAssetConsent(key);
+          updateExternalAssetConsent(key, { consented: true, pending: false, generation: latest.generation + 1 });
+        },
+        (error: unknown) => {
+          const latest = readExternalAssetConsent(key);
+          updateExternalAssetConsent(key, { ...latest, pending: false });
+          pushToast({ tone: "danger", title: t("richOutput.html.loadExternalHttps"), message: toDaemonClientError(error).message });
+        },
+      )
+      .finally(() => {
+        if (externalAssetConsentInFlight.get(key) === tracked) externalAssetConsentInFlight.delete(key);
+      });
+    externalAssetConsentInFlight.set(key, tracked);
+  };
+
+  return { offer, busy: entry.pending, allow, frameKey: entry.generation };
+}
+
 export function ArtifactView({
   content,
   title,
@@ -302,6 +422,11 @@ export function ArtifactView({
     () => (content.kind === "html" && tauriFrameUrl === null ? buildSandboxedHtmlSrcDoc(content.html, escapeToken) : ""),
     [content, escapeToken, tauriFrameUrl],
   );
+  const external = useArtifactExternalAssets(
+    artifact,
+    content.kind === "html" && htmlMode === "rendered" ? content.html : null,
+    tauriFrameUrl !== null,
+  );
 
   useEffect(() => {
     if (!escapeToken || content.kind !== "html" || htmlMode !== "rendered") return undefined;
@@ -328,20 +453,24 @@ export function ArtifactView({
         );
       }
       return (
-        <div
-          className={cx(
-            "overflow-hidden rounded-xl border border-gold/50 bg-white",
-            large ? "h-full w-full" : "h-72 w-full",
-          )}
-        >
-          <iframe
-            ref={iframeRef}
-            title={title}
-            sandbox={HTML_ARTIFACT_SANDBOX}
-            referrerPolicy="no-referrer"
-            {...(tauriFrameUrl !== null ? { src: tauriFrameUrl } : { srcDoc: sandboxedSrcDoc })}
-            className="h-full w-full border-0 bg-white"
-          />
+        <div className={cx("flex w-full flex-col gap-1.5", large && "h-full")}>
+          {external.offer ? <ExternalAssetsBar busy={external.busy} onAllow={external.allow} /> : null}
+          <div
+            className={cx(
+              "overflow-hidden rounded-xl border border-gold/50 bg-white",
+              large ? "min-h-0 w-full flex-1" : "h-72 w-full",
+            )}
+          >
+            <iframe
+              key={external.frameKey}
+              ref={iframeRef}
+              title={title}
+              sandbox={HTML_ARTIFACT_SANDBOX}
+              referrerPolicy="no-referrer"
+              {...(tauriFrameUrl !== null ? { src: tauriFrameUrl } : { srcDoc: sandboxedSrcDoc })}
+              className="h-full w-full border-0 bg-white"
+            />
+          </div>
         </div>
       );
     case "markdown":
@@ -352,7 +481,11 @@ export function ArtifactView({
             large ? "mx-auto h-full w-full max-w-[80ch] px-6 py-4" : "max-h-72 px-3 py-2",
           )}
         >
-          <MarkdownLite text={content.text} className={cx("leading-relaxed text-ink", large ? "text-[15px]" : "text-[12.5px]")} />
+          <MarkdownLite
+            text={content.text}
+            className={cx("leading-relaxed text-ink", large ? "text-[15px]" : "text-[12.5px]")}
+            {...(artifact ? { richContext: { projectId: artifact.projectId } } : {})}
+          />
         </div>
       );
     case "text":
@@ -415,14 +548,16 @@ export function ArtifactFullscreenModal({
       <div className="flex h-[calc(100dvh_-_9rem)] min-h-0 flex-col gap-2">
         {content.kind === "html" ? <HtmlModeBar mode={htmlMode} onChange={onHtmlModeChange} /> : null}
         <div className="min-h-0 flex-1">
-          <ArtifactView
-            content={content}
-            title={artifact.title}
-            large
-            htmlMode={htmlMode}
-            artifact={artifact}
-            onIframeEscape={onClose}
-          />
+          {!open && (content.kind === "html" || content.kind === "video") ? null : (
+            <ArtifactView
+              content={content}
+              title={artifact.title}
+              large
+              htmlMode={htmlMode}
+              artifact={artifact}
+              onIframeEscape={onClose}
+            />
+          )}
         </div>
       </div>
     </GuildModal>
@@ -487,7 +622,7 @@ export function ArtifactPreviewBox({
   return (
     <div className="relative flex flex-col gap-1.5">
       {content.kind === "html" ? <HtmlModeBar mode={htmlMode} onChange={setHtmlMode} trailing={expandButton} /> : null}
-      {isFullscreen && content.kind === "video" ? null : (
+      {isFullscreen && (content.kind === "video" || content.kind === "html") ? null : (
         <ArtifactView content={content} title={artifact.title} large={false} htmlMode={htmlMode} artifact={artifact} />
       )}
       {content.kind !== "html" && expandButton ? <div className="absolute end-1.5 top-1.5">{expandButton}</div> : null}

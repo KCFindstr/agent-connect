@@ -23,6 +23,7 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
   const coordinator = useSeat(pod?.coordinatorSeatId ?? null);
   const feed = useChatThread(pod ? podThreadKey(pod.id) : null);
   const target = useMemo(() => (pod ? { kind: "project_talk" as const, projectId: pod.id } : null), [pod]);
+  const richContext = useMemo(() => ({ projectId }), [projectId]);
 
   if (!pod || !target) return <p className="p-4 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;
 
@@ -55,7 +56,7 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
       <IntegratorQueueCard pod={pod} />
       <section className="flex min-h-0 flex-1 flex-col gap-2">
         <h3 className="pcr-display text-[13px] text-ink-soft">{t("projectTalk.feed")}</h3>
-        <ChatTimeline entries={feed} />
+        <ChatTimeline entries={feed} richContext={richContext} />
       </section>
     </WorkbenchPaneLayout>
   );

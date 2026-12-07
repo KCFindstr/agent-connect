@@ -148,6 +148,26 @@ export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
     const injectedFrag = buildSandboxedHtmlSrcDoc(fragment);
     assert(injectedFrag.startsWith("<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\""), "wraps bare fragment and strips BOM");
     assert(injectedFrag.includes("<body><h1>Fragment</h1></body></html>"), "preserves fragment body");
+
+    // Non-ASCII whitespace (e.g. U+00A0) and short bogus comments (`<!-->`, `<!--->`) must fall back to the safe wrapper so browsers never open <body> before the CSP meta tag.
+    const nbspLeading = "\u00A0<!doctype html><html><head><title>X</title></head><body>hi</body></html>";
+    const injectedNbsp = buildSandboxedHtmlSrcDoc(nbspLeading);
+    assert(
+      injectedNbsp.startsWith(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${HTML_ARTIFACT_CSP}"></head><body>`),
+      "leading non-ASCII whitespace falls back to safe document wrapper",
+    );
+
+    for (const bogus of [
+      "<!--><html><head><title>X</title></head><body>hi</body></html>",
+      "<!---><html><head><title>X</title></head><body>hi</body></html>",
+      "<html\u00A0lang=\"en\"><head></head><body>hi</body></html>",
+    ]) {
+      const wrapped = buildSandboxedHtmlSrcDoc(bogus);
+      assert(
+        wrapped.startsWith(`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${HTML_ARTIFACT_CSP}"></head><body>`),
+        `bogus leading construct falls back to safe wrapper: ${bogus.slice(0, 16)}`,
+      );
+    }
   }
   passed += 1;
 

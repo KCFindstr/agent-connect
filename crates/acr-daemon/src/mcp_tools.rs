@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use acr_core::activity::ActivityKind;
 use acr_core::artifact_fs::{
-    content_addressed_blob_path, read_contained_workspace_artifact, MAX_PINNED_ARTIFACT_BYTES,
+    content_addressed_blob_path, is_text_artifact_mime, publish_content_addressed_blob,
+    read_contained_workspace_artifact, resolve_artifact_mime_type,
+    sanitize_generated_artifact_filename, MAX_PINNED_ARTIFACT_BYTES,
 };
 use acr_core::domain::{
     AutonomyMode, CollaborationMode, SeatInstance, SeatLifecycleState, SeatRole, TownObject,
@@ -23,9 +25,12 @@ use acr_core::inbox::InboxKind;
 use acr_core::policy::Principal;
 use acr_core::redaction::strip_bidi_overrides;
 use acr_core::sqlite::SqliteStore;
-use acr_core::whiteboard::{ArtifactProvenance, WhiteboardTaskStatus};
+use acr_core::whiteboard::{
+    ArtifactProvenance, WhiteboardTaskStatus, MAX_GENERATED_ARTIFACT_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::activity::record_and_broadcast_activity;
@@ -256,15 +261,17 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_pin_artifact",
-            "Pin an immutable SHA-256 content snapshot of a workspace file to the Pod Whiteboard.",
+            "Pin an immutable SHA-256 artifact to the Pod Whiteboard: pass rel_path to snapshot a workspace file, or pass content + filename to publish a generated deliverable without touching Git.",
             json!({
                 "type": "object",
                 "properties": {
                     "title": { "type": "string" },
                     "rel_path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "filename": { "type": "string" },
                     "mime_type": { "type": "string" }
                 },
-                "required": ["title", "rel_path"]
+                "required": ["title"]
             }),
         ),
         tool_def(
@@ -1105,146 +1112,202 @@ impl WorldToolHandler {
                 })))
             }
             "board_pin_artifact" => {
-                let title = args
+                let raw_title = args
                     .get("title")
                     .and_then(Value::as_str)
                     .unwrap_or("Artifact");
-                let rel_path = args
-                    .get("rel_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let provided_mime = args.get("mime_type").and_then(Value::as_str);
-                // Prefer the seat's bound out-of-repo worktree; refuse inactive/quarantined bindings
-                // rather than silently falling back to project.repo_path (P0-09).
-                let workspace_root =
-                    match self.store.lookup_seat_workspace(&seat.seat_id).await? {
-                        acr_core::sqlite::SeatWorkspaceLookup::ActiveWorktree(wt) => wt,
-                        acr_core::sqlite::SeatWorkspaceLookup::InactiveWorktree { .. } => {
-                            return Ok(McpToolOutcome::denied(
-                                "worktree_inactive",
-                                "seat_worktree_binding_is_quarantined_or_inactive",
-                            ));
-                        }
-                        acr_core::sqlite::SeatWorkspaceLookup::NoBinding => {
-                            match project.repo_path.as_deref() {
-                                Some(root) => root.to_string(),
-                                None => {
-                                    return Ok(McpToolOutcome::denied(
-                                        "no_repo_attached",
-                                        "attach_repository_to_project_pod",
-                                    ));
-                                }
-                            }
-                        }
-                    };
-                let blob = match read_contained_workspace_artifact(
-                    Path::new(&workspace_root),
-                    rel_path,
-                    MAX_PINNED_ARTIFACT_BYTES,
-                ) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return Ok(McpToolOutcome::denied(
-                            "artifact_containment_rejected",
-                            "file_must_be_regular_in_seat_workspace_under_size_cap",
-                        ));
-                    }
-                };
-                let blob_path =
-                    content_addressed_blob_path(&self.blobs_dir, &blob.sha256_hex)?;
-                acr_core::artifact_fs::ensure_owner_dir(&self.blobs_dir)?;
-                if let Some(parent) = blob_path.parent() {
-                    let created_shard = !parent.exists();
-                    acr_core::artifact_fs::ensure_owner_dir(parent)?;
-                    if created_shard {
-                        acr_core::artifact_fs::sync_parent_dir(parent)?;
-                    }
-                }
-                let expected_size = u64::try_from(blob.byte_size).map_err(|_| {
-                    acr_core::error::CoreError::rejected(
-                        acr_core::error::RejectionCode::InvalidInput,
-                        "negative artifact byte size",
-                    )
-                })?;
-                // Durable atomic blob publication + bounded handle-verified SHA-256 +
-                // universal parent directory durability sync BEFORE SQLite commit (P0-09).
-                if blob_path.exists() {
-                    acr_core::artifact_fs::sync_parent_dir(&blob_path)?;
-                    acr_core::artifact_fs::verify_regular_file_sha256(
-                        &blob_path,
-                        &blob.sha256_hex,
-                        expected_size,
-                        MAX_PINNED_ARTIFACT_BYTES,
-                    )?;
+                let clean_title = strip_bidi_overrides(raw_title).trim().to_owned();
+                let title = if clean_title.is_empty() {
+                    "Artifact".to_string()
                 } else {
-                    let tmp_path = blob_path
-                        .with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-                    {
-                        use std::io::Write;
-                        let mut tmp_file = std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&tmp_path)
-                            .map_err(|e| {
-                                acr_core::error::CoreError::Storage(format!(
-                                    "failed creating staging artifact blob: {e}"
-                                ))
-                            })?;
-                        tmp_file.write_all(&blob.bytes).map_err(|e| {
-                            acr_core::error::CoreError::Storage(format!(
-                                "failed writing artifact blob: {e}"
-                            ))
-                        })?;
-                        tmp_file.sync_all().map_err(|e| {
-                            acr_core::error::CoreError::Storage(format!(
-                                "failed syncing artifact blob: {e}"
-                            ))
-                        })?;
-                    }
-                    let published = match acr_core::artifact_fs::publish_file_durable(
-                        &tmp_path, &blob_path,
-                    ) {
-                        Ok(did_publish) => did_publish,
-                        Err(err) => {
-                            let _ = std::fs::remove_file(&tmp_path);
-                            return Err(err);
-                        }
-                    };
-                    if !published {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        // Concurrent writer won; verify & flush existing blob before SQLite commit.
-                        acr_core::artifact_fs::sync_parent_dir(&blob_path)?;
-                    }
-                    acr_core::artifact_fs::verify_regular_file_sha256(
-                        &blob_path,
-                        &blob.sha256_hex,
-                        expected_size,
-                        MAX_PINNED_ARTIFACT_BYTES,
-                    )?;
+                    clean_title
+                };
+                let provided_mime = args.get("mime_type").and_then(Value::as_str);
+
+                let rel_path_val = args.get("rel_path");
+                let content_val = args.get("content");
+                let filename_val = args.get("filename");
+                if [rel_path_val, content_val, filename_val]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| !v.is_string())
+                {
+                    return Ok(McpToolOutcome::denied(
+                        "invalid_artifact_input",
+                        "rel_path_content_and_filename_must_be_strings_when_provided",
+                    ));
+                }
+                let has_rel_path = rel_path_val.is_some();
+                let has_generated = content_val.is_some() || filename_val.is_some();
+
+                if has_rel_path == has_generated {
+                    return Ok(McpToolOutcome::denied(
+                        "invalid_artifact_input",
+                        "provide_either_rel_path_or_both_content_and_filename",
+                    ));
                 }
 
-                let mime_type = acr_core::artifact_fs::resolve_artifact_mime_type(
-                    provided_mime,
-                    &blob.normalized_rel_path,
-                    &blob.bytes,
-                );
-                let art = self
-                    .store
-                    .pin_whiteboard_artifact(
-                        &project.id,
-                        title,
-                        &blob.sha256_hex,
-                        blob.byte_size,
-                        &mime_type,
-                        ArtifactProvenance::Repository {
-                            branch: "HEAD".to_string(),
-                            commit_sha: "workspace".to_string(),
-                            rel_path: blob.normalized_rel_path,
-                        },
-                        &blob_path.to_string_lossy(),
-                        Some(&seat.seat_id),
-                    )
-                    .await?;
+                let art = if has_rel_path {
+                    let Some(rel_path) = rel_path_val
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_artifact_input",
+                            "rel_path_must_be_a_non_empty_string",
+                        ));
+                    };
+                    // Prefer the seat's bound out-of-repo worktree; refuse inactive/quarantined bindings
+                    // rather than silently falling back to project.repo_path (P0-09).
+                    let workspace_root =
+                        match self.store.lookup_seat_workspace(&seat.seat_id).await? {
+                            acr_core::sqlite::SeatWorkspaceLookup::ActiveWorktree(wt) => wt,
+                            acr_core::sqlite::SeatWorkspaceLookup::InactiveWorktree { .. } => {
+                                return Ok(McpToolOutcome::denied(
+                                    "worktree_inactive",
+                                    "seat_worktree_binding_is_quarantined_or_inactive",
+                                ));
+                            }
+                            acr_core::sqlite::SeatWorkspaceLookup::NoBinding => {
+                                match project.repo_path.as_deref() {
+                                    Some(root) => root.to_string(),
+                                    None => {
+                                        return Ok(McpToolOutcome::denied(
+                                            "no_repo_attached",
+                                            "attach_repository_to_project_pod",
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+                    let root_owned = workspace_root;
+                    let rel_owned = rel_path.to_owned();
+                    let blob = match tokio::task::spawn_blocking(move || {
+                        read_contained_workspace_artifact(
+                            Path::new(&root_owned),
+                            &rel_owned,
+                            MAX_PINNED_ARTIFACT_BYTES,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(b)) => b,
+                        _ => {
+                            return Ok(McpToolOutcome::denied(
+                                "artifact_containment_rejected",
+                                "file_must_be_regular_in_seat_workspace_under_size_cap",
+                            ));
+                        }
+                    };
+                    let mime_type = resolve_artifact_mime_type(
+                        provided_mime,
+                        &blob.normalized_rel_path,
+                        &blob.bytes,
+                    );
+                    let blobs_dir = self.blobs_dir.clone();
+                    let sha_for_task = blob.sha256_hex.clone();
+                    let bytes_for_task = blob.bytes;
+                    let blob_path = tokio::task::spawn_blocking(move || {
+                        publish_content_addressed_blob(
+                            &blobs_dir,
+                            &bytes_for_task,
+                            &sha_for_task,
+                            MAX_PINNED_ARTIFACT_BYTES,
+                        )
+                    })
+                    .await
+                    .map_err(|e| acr_core::error::CoreError::Storage(e.to_string()))??;
+
+                    self.store
+                        .pin_whiteboard_artifact(
+                            &project.id,
+                            &title,
+                            &blob.sha256_hex,
+                            blob.byte_size,
+                            &mime_type,
+                            ArtifactProvenance::Repository {
+                                branch: "HEAD".to_string(),
+                                commit_sha: "workspace".to_string(),
+                                rel_path: blob.normalized_rel_path,
+                            },
+                            &blob_path.to_string_lossy(),
+                            Some(&seat.seat_id),
+                        )
+                        .await?
+                } else {
+                    let Some(content) = content_val.and_then(Value::as_str) else {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_artifact_input",
+                            "generated_artifact_requires_string_content_and_filename",
+                        ));
+                    };
+                    let Some(raw_filename) = filename_val
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_artifact_input",
+                            "generated_artifact_requires_string_content_and_filename",
+                        ));
+                    };
+                    let content_len = u64::try_from(content.len()).unwrap_or(u64::MAX);
+                    if content_len > MAX_GENERATED_ARTIFACT_BYTES {
+                        return Ok(McpToolOutcome::denied(
+                            "artifact_too_large",
+                            "generated_artifact_exceeds_2mib_limit",
+                        ));
+                    }
+                    let clean_filename = match sanitize_generated_artifact_filename(raw_filename) {
+                        Ok(clean) => clean,
+                        Err(_) => {
+                            return Ok(McpToolOutcome::denied(
+                                "invalid_artifact_input",
+                                "filename_must_be_safe_relative_path",
+                            ));
+                        }
+                    };
+                    let bytes = content.as_bytes().to_vec();
+                    let sha256_hex = hex::encode(Sha256::digest(&bytes));
+                    let byte_size = i64::try_from(bytes.len()).map_err(|_| {
+                        acr_core::error::CoreError::rejected(
+                            acr_core::error::RejectionCode::InvalidInput,
+                            "artifact byte size overflow",
+                        )
+                    })?;
+                    let mime_type =
+                        resolve_artifact_mime_type(provided_mime, &clean_filename, &bytes);
+                    let blobs_dir = self.blobs_dir.clone();
+                    let sha_for_task = sha256_hex.clone();
+                    let blob_path = tokio::task::spawn_blocking(move || {
+                        publish_content_addressed_blob(
+                            &blobs_dir,
+                            &bytes,
+                            &sha_for_task,
+                            MAX_GENERATED_ARTIFACT_BYTES,
+                        )
+                    })
+                    .await
+                    .map_err(|e| acr_core::error::CoreError::Storage(e.to_string()))??;
+
+                    self.store
+                        .pin_whiteboard_artifact(
+                            &project.id,
+                            &title,
+                            &sha256_hex,
+                            byte_size,
+                            &mime_type,
+                            ArtifactProvenance::Generated {
+                                producer: seat.display_name.clone(),
+                                rel_path: clean_filename,
+                            },
+                            &blob_path.to_string_lossy(),
+                            Some(&seat.seat_id),
+                        )
+                        .await?
+                };
+
                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                     project_id: project.id.clone(),
                 });
@@ -1258,7 +1321,16 @@ impl WorldToolHandler {
                     None,
                 )
                 .await;
-                Ok(McpToolOutcome::ok(serde_json::to_value(art)?))
+                let artifact_link = format!(
+                    "[{}](acr://artifact/{})",
+                    escape_markdown_link_label(&art.title),
+                    art.artifact_id
+                );
+                let mut payload = serde_json::to_value(art)?;
+                if let Value::Object(ref mut map) = payload {
+                    map.insert("artifactLink".to_string(), Value::String(artifact_link));
+                }
+                Ok(McpToolOutcome::ok(payload))
             }
             "board_read" | "board_post" | "board_claim_task" | "board_update_task" => {
                 // Call-time physical Whiteboard gate (§6.3, §7.1).
@@ -1487,27 +1559,18 @@ impl WorldToolHandler {
     }
 }
 
-fn is_text_artifact_mime(mime: &str) -> bool {
-    let base = mime
-        .split(';')
-        .next()
-        .unwrap_or(mime)
-        .trim()
-        .to_ascii_lowercase();
-    base.starts_with("text/")
-        || matches!(
-            base.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/xhtml+xml"
-                | "application/sql"
-                | "application/javascript"
-                | "application/typescript"
-                | "application/x-sh"
-                | "application/toml"
-                | "application/yaml"
-                | "image/svg+xml"
-        )
+fn escape_markdown_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        match ch {
+            '\\' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {

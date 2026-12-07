@@ -116,7 +116,8 @@ export function sortArtifactsNewestFirst(artifacts: readonly WhiteboardArtifact[
 const MARKDOWN_EXT = /\.(md|markdown|mdx)$/i;
 const CODE_MIME = /^(text\/(x-|javascript|typescript|css|jsx|yaml|csv)|application\/(json|xml|toml|sql))/i;
 
-function ArtifactKindIcon({ artifact }: { artifact: WhiteboardArtifact }): ReactElement {
+/** Kind glyph for an artifact (HTML, image, video, audio, Markdown, code, or other). */
+export function ArtifactKindIcon({ artifact }: { artifact: WhiteboardArtifact }): ReactElement {
   const mime = artifact.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
   if (isHtmlArtifactMeta(mime, artifact.sourceRelPath)) {
     return <Globe size={16} aria-hidden="true" className="mt-0.5 flex-none text-sky-deep" />;

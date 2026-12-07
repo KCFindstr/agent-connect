@@ -948,27 +948,85 @@ impl SqliteStore {
         internal_blob_path: &str,
         pinned_by_seat_id: Option<&SeatId>,
     ) -> CoreResult<WhiteboardArtifact> {
+        self.pin_whiteboard_artifact_authorized(
+            &Principal::Desktop,
+            project_id,
+            title,
+            sha256,
+            byte_size,
+            mime_type,
+            provenance,
+            internal_blob_path,
+            pinned_by_seat_id,
+        )
+        .await
+    }
+
+    /// Transactionally authorized artifact pinning verifying remote grant/scope and project existence
+    /// inside the write transaction before committing (P0-07, P1-9).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pin_whiteboard_artifact_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        title: &str,
+        sha256: &str,
+        byte_size: i64,
+        mime_type: &str,
+        provenance: ArtifactProvenance,
+        internal_blob_path: &str,
+        pinned_by_seat_id: Option<&SeatId>,
+    ) -> CoreResult<WhiteboardArtifact> {
         let now = Utc::now();
         let artifact_id = Uuid::new_v4().to_string();
-        let (prov_kind, branch, commit_sha, rel_path) = match &provenance {
+        let (prov_kind, generated_producer, branch, commit_sha, rel_path) = match &provenance {
             ArtifactProvenance::Repository {
                 branch,
                 commit_sha,
                 rel_path,
             } => (
                 "repository",
+                None,
                 Some(branch.clone()),
                 Some(commit_sha.clone()),
                 rel_path.clone(),
             ),
-            ArtifactProvenance::Generated { rel_path, .. } => {
-                ("generated", None, None, rel_path.clone())
-            }
+            ArtifactProvenance::Generated { producer, rel_path } => (
+                "generated",
+                Some(producer.clone()),
+                None,
+                None,
+                rel_path.clone(),
+            ),
         };
 
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        super::devices::verify_remote_grant_and_scope_tx(
+            &mut tx,
+            principal,
+            "companion:write",
+            Some(project_id.as_str()),
+            None,
+        )
+        .await?;
+
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM projects WHERE id = ?")
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if exists.is_none() {
+            return Err(CoreError::NotFound(format!("project `{project_id}`")));
+        }
+
         sqlx::query(
-            "INSERT INTO whiteboard_artifacts (artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, source_branch, source_commit_sha, source_rel_path, blob_path, pinned_by_seat_id, created_at, created_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO whiteboard_artifacts (artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, generated_producer, source_branch, source_commit_sha, source_rel_path, blob_path, pinned_by_seat_id, created_at, created_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&artifact_id)
         .bind(project_id)
@@ -977,6 +1035,7 @@ impl SqliteStore {
         .bind(byte_size)
         .bind(mime_type)
         .bind(prov_kind)
+        .bind(&generated_producer)
         .bind(&branch)
         .bind(&commit_sha)
         .bind(&rel_path)
@@ -984,9 +1043,13 @@ impl SqliteStore {
         .bind(pinned_by_seat_id)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         Ok(WhiteboardArtifact {
             artifact_id,
@@ -1009,7 +1072,7 @@ impl SqliteStore {
         artifact_id: &str,
     ) -> CoreResult<Option<WhiteboardArtifact>> {
         let row = sqlx::query(
-            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
+            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, generated_producer, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
              FROM whiteboard_artifacts WHERE artifact_id = ?",
         )
         .bind(artifact_id)
@@ -1024,7 +1087,7 @@ impl SqliteStore {
         project_id: &ProjectId,
     ) -> CoreResult<Vec<WhiteboardArtifact>> {
         let rows = sqlx::query(
-            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
+            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, generated_producer, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
              FROM whiteboard_artifacts WHERE project_id = ? ORDER BY created_at_ms DESC",
         )
         .bind(project_id)
@@ -1038,6 +1101,7 @@ impl SqliteStore {
 
 fn row_to_whiteboard_artifact(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardArtifact> {
     let prov_kind: String = r.get("provenance_kind");
+    let generated_producer: Option<String> = r.get("generated_producer");
     let branch: Option<String> = r.get("source_branch");
     let commit: Option<String> = r.get("source_commit_sha");
     let rel_path: String = r.get("source_rel_path");
@@ -1049,7 +1113,7 @@ fn row_to_whiteboard_artifact(r: sqlx::sqlite::SqliteRow) -> CoreResult<Whiteboa
         }
     } else {
         ArtifactProvenance::Generated {
-            producer: "guild".to_string(),
+            producer: generated_producer.unwrap_or_else(|| "guild".to_string()),
             rel_path: rel_path.clone(),
         }
     };

@@ -13,8 +13,10 @@
 //! - Memory exhaustion (OOM) on multi-GB files via hard streaming byte ceiling.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -32,20 +34,17 @@ pub struct VerifiedArtifactBlob {
     pub bytes: Vec<u8>,
 }
 
-/// Resolves and streams a relative file strictly inside `workspace_root`, rejecting every
-/// symlink/reparse point along the path and aborting cleanly if size exceeds `max_bytes`.
-pub fn read_contained_workspace_artifact(
-    workspace_root: &Path,
-    rel_path: &str,
-    max_bytes: u64,
-) -> CoreResult<VerifiedArtifactBlob> {
-    if !workspace_root.is_absolute() {
-        return Err(CoreError::rejected(
-            RejectionCode::InvalidInput,
-            "workspace_root must be an absolute path",
-        ));
-    }
+/// Bounded containment-verified workspace file prefix read result (allows clean truncation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainedWorkspaceFilePrefix {
+    pub normalized_rel_path: String,
+    pub total_byte_size: i64,
+    pub truncated: bool,
+    pub bytes: Vec<u8>,
+}
 
+/// Validates and normalizes a relative workspace artifact path into clean non-traversal segments.
+pub fn validate_relative_artifact_segments(rel_path: &str) -> CoreResult<Vec<String>> {
     let rel = Path::new(rel_path);
     if rel.is_absolute() {
         return Err(CoreError::rejected(
@@ -94,6 +93,57 @@ pub fn read_contained_workspace_artifact(
             "artifact relative path must reference a file",
         ));
     }
+    Ok(clean_segments)
+}
+
+/// Validates and normalizes a safe relative filename for a generated in-memory artifact.
+pub fn sanitize_generated_artifact_filename(filename: &str) -> CoreResult<String> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "generated artifact filename must be 1..=255 bytes",
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "generated artifact filename cannot contain control characters",
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "generated artifact filename must be relative",
+        ));
+    }
+    let normalized_input = trimmed.replace('\\', "/");
+    let segments = validate_relative_artifact_segments(&normalized_input)?;
+    let joined = segments.join("/");
+    if joined.len() > 255 {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "generated artifact filename exceeds 255 bytes",
+        ));
+    }
+    Ok(joined)
+}
+
+/// Resolves and streams a relative file strictly inside `workspace_root`, rejecting every
+/// symlink/reparse point along the path and aborting cleanly if size exceeds `max_bytes`.
+pub fn read_contained_workspace_artifact(
+    workspace_root: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+) -> CoreResult<VerifiedArtifactBlob> {
+    if !workspace_root.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace_root must be an absolute path",
+        ));
+    }
+
+    let clean_segments = validate_relative_artifact_segments(rel_path)?;
 
     let mut file = open_contained_regular_file(workspace_root, &clean_segments)?;
     let opened_meta = file
@@ -149,6 +199,212 @@ pub fn read_contained_workspace_artifact(
         byte_size,
         bytes,
     })
+}
+
+/// Resolves a relative file strictly inside `workspace_root` (rejecting traversal, symlinks,
+/// and reparse points) and reads up to `max_bytes` bytes cleanly, reporting `truncated = true`
+/// when the file exceeds `max_bytes`.
+pub fn read_contained_workspace_prefix(
+    workspace_root: &Path,
+    rel_path: &str,
+    max_bytes: u64,
+) -> CoreResult<ContainedWorkspaceFilePrefix> {
+    if !workspace_root.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace_root must be an absolute path",
+        ));
+    }
+    let clean_segments = validate_relative_artifact_segments(rel_path)?;
+    let mut file = open_contained_regular_file(workspace_root, &clean_segments)?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| CoreError::Storage(format!("failed to stat opened workspace handle: {e}")))?;
+    if !opened_meta.is_file() || is_symlink_or_reparse(&opened_meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "opened workspace handle is not a regular non-reparse file",
+        ));
+    }
+
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(max_usize).min(65536));
+    let mut chunk = [0u8; 16384];
+    let mut truncated = opened_meta.len() > max_bytes;
+    let mut total_read: u64 = 0;
+
+    loop {
+        let remaining = max_bytes.saturating_sub(total_read);
+        let to_read = if remaining == 0 {
+            1
+        } else {
+            (chunk.len() as u64).min(remaining.saturating_add(1)) as usize
+        };
+        let n = file
+            .read(&mut chunk[..to_read])
+            .map_err(|e| CoreError::Storage(format!("failed reading workspace file: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let n_u64 = n as u64;
+        if total_read.saturating_add(n_u64) > max_bytes {
+            let take = max_bytes.saturating_sub(total_read) as usize;
+            if take > 0 {
+                bytes.extend_from_slice(&chunk[..take]);
+            }
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        total_read = total_read.saturating_add(n_u64);
+    }
+
+    let total_byte_size = i64::try_from(opened_meta.len().max(total_read)).map_err(|_| {
+        CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace file byte size overflow",
+        )
+    })?;
+
+    Ok(ContainedWorkspaceFilePrefix {
+        normalized_rel_path: clean_segments.join("/"),
+        total_byte_size,
+        truncated,
+        bytes,
+    })
+}
+
+/// Checks containment and regular-file status for a workspace path without reading file contents.
+pub fn check_contained_workspace_file(workspace_root: &Path, rel_path: &str) -> CoreResult<String> {
+    if !workspace_root.is_absolute() {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace_root must be an absolute path",
+        ));
+    }
+    let clean_segments = validate_relative_artifact_segments(rel_path)?;
+    let file = open_contained_regular_file(workspace_root, &clean_segments)?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| CoreError::Storage(format!("failed to stat opened workspace handle: {e}")))?;
+    if !opened_meta.is_file() || is_symlink_or_reparse(&opened_meta) {
+        return Err(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "opened workspace handle is not a regular non-reparse file",
+        ));
+    }
+    Ok(clean_segments.join("/"))
+}
+
+/// Returns true when the resolved MIME type represents UTF-8 displayable text/code/markup.
+pub fn is_text_artifact_mime(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/sql"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/x-sh"
+                | "application/toml"
+                | "application/yaml"
+                | "image/svg+xml"
+        )
+}
+
+/// Durably publishes bytes into `blobs_dir/<sha256[0..2]>/<sha256>` using atomic temp+fsync+publish
+/// and verifies the resulting regular file SHA-256 before returning its blob path (P0-09).
+pub fn publish_content_addressed_blob(
+    blobs_dir: &Path,
+    bytes: &[u8],
+    sha256_hex: &str,
+    max_bytes: u64,
+) -> CoreResult<PathBuf> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let expected_size = u64::try_from(bytes.len()).map_err(|_| {
+        CoreError::rejected(RejectionCode::InvalidInput, "artifact byte size overflow")
+    })?;
+    if expected_size > max_bytes {
+        return Err(CoreError::rejected(
+            RejectionCode::PolicyDenied,
+            format!("artifact size ({expected_size} bytes) exceeds maximum allowed ceiling ({max_bytes} bytes)"),
+        ));
+    }
+    let blob_path = content_addressed_blob_path(blobs_dir, sha256_hex)?;
+    ensure_owner_dir(blobs_dir)?;
+    if let Some(parent) = blob_path.parent() {
+        let created_shard = !parent.exists();
+        ensure_owner_dir(parent)?;
+        if created_shard {
+            sync_parent_dir(parent)?;
+        }
+    }
+    if blob_path.exists() {
+        sync_parent_dir(&blob_path)?;
+        verify_regular_file_sha256(&blob_path, sha256_hex, expected_size, max_bytes)?;
+        return Ok(blob_path);
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..8 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = blob_path.with_extension(format!("tmp-{pid}-{nanos}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                created = Some((tmp_path, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(CoreError::Storage(format!(
+                    "failed creating staging artifact blob: {err}"
+                )));
+            }
+        }
+    }
+    let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+        CoreError::Storage("failed allocating unique staging artifact blob path".into())
+    })?;
+
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::Storage(format!(
+            "failed writing or syncing artifact blob: {err}"
+        )));
+    }
+    drop(tmp_file);
+
+    let published = match publish_file_durable(&tmp_path, &blob_path) {
+        Ok(did_publish) => did_publish,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if !published {
+        let _ = fs::remove_file(&tmp_path);
+        sync_parent_dir(&blob_path)?;
+    }
+    verify_regular_file_sha256(&blob_path, sha256_hex, expected_size, max_bytes)?;
+    Ok(blob_path)
 }
 
 /// Infers a stable MIME type for a workspace artifact from its extension, falling back to content sniffing.

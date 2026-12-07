@@ -73,9 +73,9 @@ export function IntegratorQueueCard({ pod, onOpenWhiteboard }: IntegratorQueueCa
           <ul className="flex flex-col gap-1.5">
             {conflicts.map((task) => (
               <li key={task.taskId} className="flex flex-col gap-0.5">
-                <MarkdownInline text={task.title} className="text-[12.5px] font-bold leading-snug text-ink" />
+                <MarkdownInline text={task.title} className="text-[12.5px] font-bold leading-snug text-ink" richContext={{ projectId: pod.id }} />
                 {task.descriptionMd ? (
-                  <MarkdownLite text={task.descriptionMd} className="text-[12px] leading-snug text-ink-muted" />
+                  <MarkdownLite text={task.descriptionMd} className="text-[12px] leading-snug text-ink-muted" richContext={{ projectId: pod.id }} />
                 ) : null}
               </li>
             ))}

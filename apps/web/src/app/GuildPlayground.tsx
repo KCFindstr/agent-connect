@@ -192,7 +192,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   const buildMode = useMemo<BuildModeState>(() => ({ enabled: buildModeEnabled, draft: buildDraft }), [buildModeEnabled, buildDraft]);
 
   return (
-    <main className="fixed inset-0 overflow-hidden">
+    <main className="fixed inset-0 overflow-clip">
       {/* CampusCanvas owns `position: relative`; the wrapper supplies the full-bleed box. */}
       <div className="absolute inset-0">
         <CampusCanvas

@@ -297,7 +297,11 @@ impl SqliteStore {
                     "refusing incompatible rollback: database schema v{ver} > binary v{SCHEMA_VERSION}"
                 )));
             }
-            Some(ver) if ver == SCHEMA_VERSION => {}
+            Some(ver) if ver == SCHEMA_VERSION => {
+                if run_daemon_startup {
+                    ensure_whiteboard_artifacts_generated_producer_column(&pool).await?;
+                }
+            }
             Some(ver) => {
                 return Err(CoreError::Storage(format!(
                     "unsupported legacy database schema v{ver}; expected v{SCHEMA_VERSION}"
@@ -674,6 +678,27 @@ async fn read_existing_daemon_epoch(pool: &SqlitePool) -> CoreResult<DaemonEpoch
         ));
     }
     Ok(epoch)
+}
+
+async fn ensure_whiteboard_artifacts_generated_producer_column(pool: &SqlitePool) -> CoreResult<()> {
+    let rows = sqlx::query("PRAGMA table_info(whiteboard_artifacts)")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("failed inspecting whiteboard_artifacts: {e}")))?;
+    let has_col = rows
+        .iter()
+        .any(|row| row.try_get::<String, _>("name").ok().as_deref() == Some("generated_producer"));
+    if !has_col {
+        sqlx::query("ALTER TABLE whiteboard_artifacts ADD COLUMN generated_producer TEXT")
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                CoreError::Storage(format!(
+                    "failed adding generated_producer column to whiteboard_artifacts: {e}"
+                ))
+            })?;
+    }
+    Ok(())
 }
 
 async fn open_disk_pool(

@@ -2,10 +2,17 @@
 //! UnifiedScheduler, Command Registry, WorldToolHandler, Local IPC, WorktreeManager & Companion Auth.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use acr_core::activity::{ActivityEntry, ActivityKind};
+use acr_core::artifact_fs::{
+    check_contained_workspace_file, is_text_artifact_mime, publish_content_addressed_blob,
+    read_contained_workspace_artifact, read_contained_workspace_prefix,
+    resolve_artifact_mime_type, sanitize_generated_artifact_filename, MAX_PINNED_ARTIFACT_BYTES,
+};
 use acr_core::command_registry::{
     builtin_guild_commands, complete_entries_utf16, is_terminal_command,
 };
@@ -25,15 +32,20 @@ use acr_core::policy::{
     ApprovalDecisionRequest, ApprovalFullPayloadView, OperationAdmissionAck,
     OperationAdmissionRequest, Principal,
 };
+use acr_core::redaction::strip_bidi_overrides;
 use acr_core::runtime::{ApprovalDeliveryState, SeatRuntimeSnapshot};
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, CampusLayoutExport, GuildSettings};
-use acr_core::sqlite::SqliteStore;
+use acr_core::sqlite::{SeatWorkspaceLookup, SqliteStore};
 use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot};
 use acr_core::whiteboard::{
-    WhiteboardArtifact, WhiteboardChannel, WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus,
+    ArtifactProvenance, WhiteboardArtifact, WhiteboardChannel, WhiteboardPost, WhiteboardTask,
+    WhiteboardTaskStatus, WorkspaceFileView, DEFAULT_WORKSPACE_FILE_BYTES,
+    MAX_CHECK_WORKSPACE_PATHS, MAX_GENERATED_ARTIFACT_BYTES,
 };
+use base64::Engine as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, watch, Mutex, RwLock};
 use uuid::Uuid;
@@ -94,6 +106,48 @@ pub struct ApprovalDecisionOutcome {
     pub delivered: bool,
 }
 
+const WORKSPACE_PATH_CACHE_TTL: Duration = Duration::from_secs(5);
+const WORKSPACE_PATH_CACHE_MAX_ENTRIES: usize = 512;
+
+#[derive(Default)]
+struct WorkspacePathCache {
+    entries: HashMap<(PathBuf, String), (Instant, Option<String>)>,
+}
+
+impl WorkspacePathCache {
+    fn get(&mut self, root: &PathBuf, rel_path: &str, now: Instant) -> Option<Option<String>> {
+        let key = (root.clone(), rel_path.to_owned());
+        if let Some((inserted_at, cached)) = self.entries.get(&key) {
+            if now.duration_since(*inserted_at) < WORKSPACE_PATH_CACHE_TTL {
+                return Some(cached.clone());
+            }
+            self.entries.remove(&key);
+        }
+        None
+    }
+
+    fn insert(&mut self, root: PathBuf, rel_path: String, verified: Option<String>, now: Instant) {
+        if self.entries.len() >= WORKSPACE_PATH_CACHE_MAX_ENTRIES {
+            self.entries
+                .retain(|_, (ts, _)| now.duration_since(*ts) < WORKSPACE_PATH_CACHE_TTL);
+            while self.entries.len() >= WORKSPACE_PATH_CACHE_MAX_ENTRIES {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone());
+                match oldest_key {
+                    Some(k) => {
+                        self.entries.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.entries.insert((root, rel_path), (now, verified));
+    }
+}
+
 /// Primary handle used by Tauri IPC, Local IPC (`acr mcp serve`), and Companion HTTP/WS.
 #[derive(Clone)]
 pub struct DaemonHandle {
@@ -109,6 +163,7 @@ pub struct DaemonHandle {
     ws_registry: Arc<DeviceWsRegistry>,
     catalogs: Arc<RwLock<HashMap<SeatId, SeatCommandCatalog>>>,
     previews: Arc<RwLock<HashMap<String, RegisteredPreviewOrigin>>>,
+    workspace_path_cache: Arc<StdMutex<WorkspacePathCache>>,
     undo_stack: Arc<Mutex<Vec<BuildUndoEntry>>>,
     pub(crate) action_publication: Arc<Mutex<()>>,
     #[cfg(test)]
@@ -295,6 +350,7 @@ impl DaemonHandle {
             ws_registry,
             catalogs,
             previews: Arc::new(RwLock::new(HashMap::new())),
+            workspace_path_cache: Arc::new(StdMutex::new(WorkspacePathCache::default())),
             undo_stack: Arc::new(Mutex::new(Vec::new())),
             action_publication: Default::default(),
             #[cfg(test)]
@@ -1486,6 +1542,329 @@ impl DaemonHandle {
             &bytes,
         );
         Ok((mime, bytes))
+    }
+
+    /// Returns true iff the project exists and has a valid accepted workspace trust hash.
+    pub async fn is_project_trusted(&self, project_id: &ProjectId) -> CoreResult<bool> {
+        match self.store.get_project(project_id).await {
+            Ok(project) => Ok(project.trusted),
+            Err(CoreError::NotFound(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn resolve_workspace_root(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+    ) -> CoreResult<PathBuf> {
+        if principal.is_remote() {
+            return Err(CoreError::rejected(
+                RejectionCode::UnavailableOnRemote,
+                "workspace filesystem access is unavailable on Remote Companion",
+            ));
+        }
+        let project = self.store.get_project(project_id).await?;
+        let fallback_repo = || -> CoreResult<PathBuf> {
+            project
+                .repo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    CoreError::rejected(
+                        RejectionCode::NotFound,
+                        "no repository attached to project",
+                    )
+                })
+        };
+        if let Some(sid) = seat_id {
+            let seat = self.store.get_seat(&sid.to_string()).await?;
+            if seat.project_id != *project_id {
+                return Err(CoreError::rejected(
+                    RejectionCode::CrossProjectDenied,
+                    "seat does not belong to project",
+                ));
+            }
+            match self.store.lookup_seat_workspace(sid).await? {
+                SeatWorkspaceLookup::ActiveWorktree(wt) => Ok(PathBuf::from(wt)),
+                SeatWorkspaceLookup::InactiveWorktree { .. } => Err(CoreError::rejected(
+                    RejectionCode::PolicyDenied,
+                    "seat worktree binding is inactive or quarantined",
+                )),
+                SeatWorkspaceLookup::NoBinding => fallback_repo(),
+            }
+        } else {
+            fallback_repo()
+        }
+    }
+
+    /// Reads a containment-verified regular file from the project or seat workspace, returning
+    /// `(normalized_rel_path, mime_type, bytes)`.
+    pub async fn read_workspace_file_bytes(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+        rel_path: &str,
+        max_bytes: Option<u64>,
+    ) -> CoreResult<(String, String, Vec<u8>)> {
+        let root = self
+            .resolve_workspace_root(principal, project_id, seat_id)
+            .await?;
+        let cap = max_bytes
+            .unwrap_or(DEFAULT_WORKSPACE_FILE_BYTES)
+            .clamp(1, MAX_PINNED_ARTIFACT_BYTES);
+        let rel_owned = rel_path.to_owned();
+        let blob = tokio::task::spawn_blocking(move || {
+            read_contained_workspace_artifact(&root, &rel_owned, cap)
+        })
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))??;
+        let mime = resolve_artifact_mime_type(None, &blob.normalized_rel_path, &blob.bytes);
+        Ok((blob.normalized_rel_path, mime, blob.bytes))
+    }
+
+    /// Reads a containment-verified workspace file into a structured text/binary `WorkspaceFileView`,
+    /// returning `truncated: true` cleanly when the file exceeds `max_bytes`.
+    pub async fn read_workspace_file(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+        rel_path: &str,
+        max_bytes: Option<u64>,
+    ) -> CoreResult<WorkspaceFileView> {
+        let root = self
+            .resolve_workspace_root(principal, project_id, seat_id)
+            .await?;
+        let cap = max_bytes
+            .unwrap_or(DEFAULT_WORKSPACE_FILE_BYTES)
+            .clamp(1, MAX_PINNED_ARTIFACT_BYTES);
+        let rel_owned = rel_path.to_owned();
+        let prefix = tokio::task::spawn_blocking(move || {
+            read_contained_workspace_prefix(&root, &rel_owned, cap)
+        })
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))??;
+        let sniff_bytes = if prefix.truncated {
+            match std::str::from_utf8(&prefix.bytes) {
+                Ok(_) => prefix.bytes.as_slice(),
+                Err(err) if err.error_len().is_none() => &prefix.bytes[..err.valid_up_to()],
+                Err(_) => prefix.bytes.as_slice(),
+            }
+        } else {
+            prefix.bytes.as_slice()
+        };
+        let mime = resolve_artifact_mime_type(None, &prefix.normalized_rel_path, sniff_bytes);
+
+        if is_text_artifact_mime(&mime) {
+            let decoded_text = match std::str::from_utf8(&prefix.bytes) {
+                Ok(text) => Some(text.to_owned()),
+                Err(err) if prefix.truncated && err.error_len().is_none() => {
+                    std::str::from_utf8(&prefix.bytes[..err.valid_up_to()])
+                        .ok()
+                        .map(str::to_owned)
+                }
+                Err(_) => None,
+            };
+            if let Some(text) = decoded_text {
+                return Ok(WorkspaceFileView {
+                    rel_path: prefix.normalized_rel_path,
+                    mime_type: mime,
+                    byte_size: prefix.total_byte_size,
+                    truncated: prefix.truncated,
+                    binary: false,
+                    text: Some(text),
+                    base64: None,
+                });
+            }
+        }
+
+        let base64 = (!prefix.truncated)
+            .then(|| base64::engine::general_purpose::STANDARD.encode(&prefix.bytes));
+        Ok(WorkspaceFileView {
+            rel_path: prefix.normalized_rel_path,
+            mime_type: mime,
+            byte_size: prefix.total_byte_size,
+            truncated: prefix.truncated,
+            binary: true,
+            text: None,
+            base64,
+        })
+    }
+
+    /// Containment-checks up to `MAX_CHECK_WORKSPACE_PATHS` (32) candidate relative paths against
+    /// the project/seat workspace root using a bounded short-TTL cache, returning deduplicated
+    /// verified normalized relative paths.
+    pub async fn check_workspace_paths(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+        rel_paths: Vec<String>,
+    ) -> CoreResult<Vec<String>> {
+        if principal.is_remote() {
+            return Err(CoreError::rejected(
+                RejectionCode::UnavailableOnRemote,
+                "workspace filesystem access is unavailable on Remote Companion",
+            ));
+        }
+        if rel_paths.len() > MAX_CHECK_WORKSPACE_PATHS {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!(
+                    "at most {MAX_CHECK_WORKSPACE_PATHS} workspace paths may be checked per call"
+                ),
+            ));
+        }
+        let root = self
+            .resolve_workspace_root(principal, project_id, seat_id)
+            .await?;
+        if rel_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = Instant::now();
+        let mut resolved: Vec<Option<String>> = vec![None; rel_paths.len()];
+        let mut misses: Vec<(usize, String)> = Vec::new();
+        {
+            let mut cache = self
+                .workspace_path_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (idx, raw) in rel_paths.iter().enumerate() {
+                if let Some(cached) = cache.get(&root, raw, now) {
+                    resolved[idx] = cached;
+                } else {
+                    misses.push((idx, raw.clone()));
+                }
+            }
+        }
+
+        if !misses.is_empty() {
+            let root_for_task = root.clone();
+            let checked = tokio::task::spawn_blocking(move || {
+                misses
+                    .into_iter()
+                    .map(|(idx, raw)| {
+                        let verified = check_contained_workspace_file(&root_for_task, &raw).ok();
+                        (idx, raw, verified)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+            let finish_now = Instant::now();
+            let mut cache = self
+                .workspace_path_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (idx, raw, verified) in checked {
+                cache.insert(root.clone(), raw, verified.clone(), finish_now);
+                resolved[idx] = verified;
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for verified in resolved.into_iter().flatten() {
+            if seen.insert(verified.clone()) {
+                out.push(verified);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Durably pins an in-memory generated artifact (`ArtifactProvenance::Generated`) directly into
+    /// content-addressed `blobs_dir` without touching the user's Git workspace.
+    pub async fn pin_generated_artifact(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        title: &str,
+        content: &str,
+        filename: &str,
+        mime_type: Option<&str>,
+    ) -> CoreResult<WhiteboardArtifact> {
+        let clean_title = strip_bidi_overrides(title).trim().to_owned();
+        if clean_title.is_empty() {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "generated artifact title must not be empty",
+            ));
+        }
+        let clean_filename = sanitize_generated_artifact_filename(filename)?;
+        let content_len = u64::try_from(content.len()).unwrap_or(u64::MAX);
+        if content_len > MAX_GENERATED_ARTIFACT_BYTES {
+            return Err(CoreError::rejected(
+                RejectionCode::PolicyDenied,
+                format!(
+                    "generated artifact size ({content_len} bytes) exceeds maximum allowed ceiling ({MAX_GENERATED_ARTIFACT_BYTES} bytes)"
+                ),
+            ));
+        }
+
+        // Verify project exists and remote scope BEFORE writing any blob bytes to disk.
+        let _ = self.store.get_project(project_id).await?;
+        self.store
+            .verify_remote_project_write(principal, project_id)
+            .await?;
+
+        let bytes = content.as_bytes().to_vec();
+        let sha256_hex = hex::encode(Sha256::digest(&bytes));
+        let byte_size = i64::try_from(bytes.len()).map_err(|_| {
+            CoreError::rejected(RejectionCode::InvalidInput, "artifact byte size overflow")
+        })?;
+        let resolved_mime = resolve_artifact_mime_type(mime_type, &clean_filename, &bytes);
+        let blobs_dir = self.config.blobs_dir.clone();
+        let sha_for_task = sha256_hex.clone();
+        let blob_path = tokio::task::spawn_blocking(move || {
+            publish_content_addressed_blob(
+                &blobs_dir,
+                &bytes,
+                &sha_for_task,
+                MAX_GENERATED_ARTIFACT_BYTES,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))??;
+
+        let art = self
+            .store
+            .pin_whiteboard_artifact_authorized(
+                principal,
+                project_id,
+                &clean_title,
+                &sha256_hex,
+                byte_size,
+                &resolved_mime,
+                ArtifactProvenance::Generated {
+                    producer: "guild".into(),
+                    rel_path: clean_filename,
+                },
+                &blob_path.to_string_lossy(),
+                None,
+            )
+            .await?;
+
+        let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+            project_id: project_id.clone(),
+        });
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::WhiteboardUpdated,
+            Some(project_id),
+            None,
+            "Whiteboard artifact pinned",
+            None,
+        )
+        .await;
+        Ok(art)
     }
 
     pub async fn post_human_whiteboard_message(

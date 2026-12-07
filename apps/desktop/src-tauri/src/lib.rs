@@ -27,6 +27,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(window_settings::NotificationRate::default())
+        .manage(artifact_protocol::InlineHtmlPreviewStore::default())
         .setup(move |app| {
             // Bootstrap SQLite, OS-hardened Local IPC listener, and supervised dispatch worker
             // strictly inside `.setup()` AFTER `tauri-plugin-single-instance` has verified this
@@ -151,6 +152,11 @@ pub fn run() {
             ipc_commands::revoke_device,
             ipc_commands::get_whiteboard_snapshot,
             ipc_commands::read_whiteboard_artifact,
+            ipc_commands::read_workspace_file,
+            ipc_commands::check_workspace_paths,
+            ipc_commands::pin_generated_artifact,
+            ipc_commands::register_inline_html_preview,
+            ipc_commands::allow_artifact_external_assets,
             ipc_commands::post_whiteboard_message,
             ipc_commands::create_whiteboard_task,
             ipc_commands::transition_whiteboard_task,

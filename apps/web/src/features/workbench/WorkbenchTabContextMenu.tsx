@@ -174,7 +174,7 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
               onClose();
             }}
           >
-            <entry.icon size={15} aria-hidden="true" className="flex-none" />
+            <entry.icon size={13} aria-hidden="true" className="flex-none" />
             <span className="min-w-0 truncate">{t(entry.labelKey)}</span>
           </button>
         ),

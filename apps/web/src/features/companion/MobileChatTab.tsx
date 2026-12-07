@@ -86,6 +86,7 @@ export function MobileChatTab(): ReactElement {
   }, [target, snapshot, t]);
 
   if (!target || !composer) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("chat.empty")}</p>;
+  const richContext = target.kind === "pod" ? { projectId: target.projectId } : { projectId: findSeat(snapshot, target.seatId)?.projectId, seatId: target.seatId };
 
   return (
     <div ref={attachRef} className="flex min-h-full flex-col gap-3">
@@ -96,7 +97,7 @@ export function MobileChatTab(): ReactElement {
         options={options}
         onChange={(value) => setChatTarget(parseTarget(value))}
       />
-      <ChatTimeline entries={entries} nearBottomRef={nearBottomRef} className="flex-1" />
+      <ChatTimeline entries={entries} nearBottomRef={nearBottomRef} richContext={richContext} className="flex-1" />
       {approvalSeatId ? (
         <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
       ) : null}

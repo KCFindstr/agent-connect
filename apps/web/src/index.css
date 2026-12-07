@@ -21,6 +21,7 @@
 @import "./styles/motion.css";
 @import "./styles/theme-modern.css";
 @import "./styles/theme-cyberpunk.css";
+@import "./styles/richOutput.css";
 @import "./styles/performance.css";
 
 @theme static {

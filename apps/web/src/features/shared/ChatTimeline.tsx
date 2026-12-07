@@ -8,6 +8,7 @@ import type { ChatEntry } from "../../services";
 import { chatEntryKey } from "../../services/chatHistory";
 import { cx } from "../../ui";
 import { ChatEntryCard } from "./ChatEntryCard";
+import type { MarkdownRichContext } from "./MarkdownLite";
 
 export interface ChatTimelineProps {
   entries: readonly ChatEntry[];
@@ -18,6 +19,8 @@ export interface ChatTimelineProps {
   nearBottomRef?: RefObject<boolean>;
   /** Small actions shown with an entry (undo beside a prompt, review beside changes). */
   renderActions?: (entry: ChatEntry) => ReactNode;
+  /** Project / seat the thread belongs to (live chips, workspace path links). */
+  richContext?: MarkdownRichContext;
   className?: string;
 }
 
@@ -60,7 +63,7 @@ export function useScrollerNearBottom(): { nearBottomRef: RefObject<boolean>; at
   return { nearBottomRef, attachRef };
 }
 
-export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBottomRef: sharedNearBottom, renderActions, className }: ChatTimelineProps): ReactElement {
+export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBottomRef: sharedNearBottom, renderActions, richContext, className }: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -96,7 +99,7 @@ export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBott
       {entries.length === 0 ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
       ) : (
-        entries.map((entry) => <ChatEntryCard key={chatEntryKey(entry)} entry={entry} actions={renderActions?.(entry)} />)
+        entries.map((entry) => <ChatEntryCard key={chatEntryKey(entry)} entry={entry} actions={renderActions?.(entry)} richContext={richContext} />)
       )}
     </div>
   );

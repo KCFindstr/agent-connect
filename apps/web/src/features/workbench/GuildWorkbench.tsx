@@ -43,7 +43,7 @@ function WorkbenchDivider({ leftWidthPx, rightWidthPx, getLeftWidth, onMoveTo, o
   const { handleProps } = useDividerDrag({ getLeftWidth, onMoveTo, onDraggingChange });
   return (
     <PanelResizeHandle
-      variant="divider"
+      variant="seam"
       label={t("common.resizePanel")}
       value={leftWidthPx}
       min={WORKBENCH_MIN_PANE_PX}
@@ -186,10 +186,10 @@ function DockedShell({ onContextMenu }: { onContextMenu: (request: TabContextReq
       <aside
         aria-label={t("workbench.title")}
         style={{ width: shownWidth + chromePx }}
-        className="pcr-panel pcr-drawer pcr-drawer--right absolute inset-y-0 right-0 z-20 max-w-full"
+        className="pcr-panel pcr-panel--no-inner pcr-drawer pcr-drawer--right absolute inset-y-0 right-0 z-20 max-w-full"
       >
-        <PanelResizeHandle variant="edge" label={t("common.resizePanel")} value={shownWidth} min={Math.min(WORKBENCH_MIN_DOCKED_WIDTH_PX, maxLive)} max={maxLive} handleProps={handleProps} />
-        <div className={cx("flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-[inherit]", dragging && "pointer-events-none select-none")}>
+        <PanelResizeHandle variant="edge-seam" label={t("common.resizePanel")} value={shownWidth} min={Math.min(WORKBENCH_MIN_DOCKED_WIDTH_PX, maxLive)} max={maxLive} handleProps={handleProps} />
+        <div className={cx("flex min-h-0 min-w-0 flex-1 overflow-clip rounded-[inherit]", dragging && "pointer-events-none select-none")}>
           <WorkbenchColumns onContextMenu={onContextMenu} />
           <WorkbenchActivityRail />
         </div>
@@ -206,11 +206,11 @@ function FullscreenShell({ onContextMenu }: { onContextMenu: (request: TabContex
     <section
       aria-label={t("workbench.title")}
       style={{ paddingTop: bandPx }}
-      className="pcr-panel pcr-panel--no-inner absolute inset-0 z-20 rounded-none border-0 shadow-none"
+      className="pcr-panel pcr-panel--no-inner absolute inset-0 z-20 flex flex-col overflow-clip rounded-none border-0 shadow-none"
     >
       {/* The HUD crest and orb row float over this band, so it stays free of workbench content. */}
       <div aria-hidden="true" className="absolute inset-x-0 top-0 border-b-2 border-gold/50 bg-vellum/60" style={{ height: bandPx }} />
-      <div className="flex min-h-0 min-w-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-clip">
         <WorkbenchColumns onContextMenu={onContextMenu} />
         <WorkbenchActivityRail />
       </div>

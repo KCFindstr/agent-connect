@@ -1,5 +1,6 @@
+import { MAX_INLINE_HTML_BYTES } from "@acr/shared-types";
 import type { ActionRun, HistoryPage, ProjectAction } from "@acr/shared-types";
-import { isActionRun, isActionRunPage, isProjectActionList, isApprovalModeOutcome, isCompanionProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains } from "./wireGuards";
+import { detectExternalHtmlUrls, isActionRun, isActionRunPage, isProjectActionList, isApprovalModeOutcome, isCompanionProjectApprovalModeOutcome, isCausalChain, isCausalChainPage, isStoppedChains } from "./wireGuards";
 /**
  * Remote Companion `DaemonClient`: every call goes through the typed `CompanionHttpContract` (path
  * parameters and body presence are enforced at compile time, every response is validated at run time);
@@ -41,7 +42,7 @@ import { createKeyedCoalescer, dispatchDaemonEvent, fencedEventEpoch } from "./d
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
 import { assertValidProjectPatch } from "./projectPatch";
-import { newClientRequestId } from "./requestId";
+import { newClientRequestId, randomId } from "./requestId";
 import { nextResourceGen } from "./resourceGen";
 import { createSnapshotRefresher } from "./snapshotRefresher";
 import type { ApprovalDeliveryOutcome, ConnectionState, DaemonClient, ListActivityOptions, TransportCapabilities } from "./types";
@@ -115,6 +116,7 @@ function resolvePath(template: string, params: Readonly<Record<string, string>> 
 
 const WS_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000] as const;
 const TRANSPORT = "the Remote Companion";
+const UTF8_ENCODER = new TextEncoder();
 
 const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   // Scoped, CSRF-protected `POST /api/v1/seats/:seatId/interrupt` (FE-P0-07).
@@ -156,6 +158,8 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   seatPersona: false,
   folderPicker: false,
   artifactPreview: false,
+  workspaceFileRead: false,
+  inlineHtmlProtocol: false,
   usageQuery: true,
   turnHistory: false,
   approvalHistory: false,
@@ -865,6 +869,29 @@ export function createCompanionClient(): DaemonClient {
     acceptProjectSettingsChange: () => unsupported(TRANSPORT, "project settings acceptance"),
     getWhiteboardSnapshot: (projectId) => send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot),
     readWhiteboardArtifact: () => unsupported(TRANSPORT, "Artifact preview"),
+    readWorkspaceFile: () =>
+      Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Workspace file reading is not available on the Remote Companion")),
+    checkWorkspacePaths: () => Promise.resolve([]),
+    pinGeneratedArtifact: () =>
+      Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Pinning generated artifacts is not available on the Remote Companion")),
+    registerInlineHtmlPreview: (request) => {
+      if (UTF8_ENCODER.encode(request.html).length > MAX_INLINE_HTML_BYTES) {
+        return Promise.reject(
+          new DaemonClientError("INVALID_INPUT", `Inline HTML preview exceeds ${MAX_INLINE_HTML_BYTES} bytes`),
+        );
+      }
+      const hasExternalUrls = detectExternalHtmlUrls(request.html);
+      return Promise.resolve({
+        previewId: randomId("inline"),
+        url: "",
+        hasExternalUrls,
+        externalAllowed: Boolean(request.allowExternal),
+      });
+    },
+    allowArtifactExternalAssets: () =>
+      Promise.reject(
+        new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Artifact external asset consent is not available on the Remote Companion"),
+      ),
     postWhiteboardMessage: ({ projectId, ...body }) =>
       send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPostResult),
     createWhiteboardTask: ({ projectId, ...body }) =>

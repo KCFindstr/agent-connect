@@ -1,134 +1,598 @@
 /**
- * Tiny, safe markdown renderer for chat & whiteboard text (no HTML injection): headings, lists,
- * fenced code, inline `code`, **bold**, _italic_, and highlighted `@mentions`. Parsing lives in the
- * pure, bounded `markdownBlocks.ts`; every text leaf renders through `BidiSafeText` so bidi controls
- * show as visible markers instead of silently reordering what the reader sees.
+ * Safe rich Markdown renderer for chat, Project Talk, and whiteboard text. `parseMarkdown` (strict
+ * O(n) AST, bounded input) feeds React nodes only: there is no HTML injection anywhere. Rich nodes
+ * become interactive where the workbench can open them: agent / file / artifact chips, verified
+ * workspace paths in inline `code`, highlighted code fences with copy, sandboxed inline HTML embeds,
+ * GFM tables, task lists, and workspace / artifact images. Every text leaf renders through
+ * `BidiSafeText`, so bidi controls show as visible markers instead of silently reordering text.
+ *
+ * `MarkdownLite` is memoized on its text and rich context, so typing in a composer never re-renders
+ * the chat history above it; store subscriptions select primitives and fire only when a message's
+ * own chips would change.
  */
-import type { ReactElement, ReactNode } from "react";
-import { Fragment, useMemo } from "react";
+import type { ProjectId, SeatId } from "@acr/shared-types";
+import { Square, SquareCheckBig } from "lucide-react";
+import type { CSSProperties, MouseEvent, ReactElement, ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 
+import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
+import type { DaemonClient } from "../../services";
+import { useGuildStore, useUiStore } from "../../stores";
+import { getClient } from "../../stores/guild/support";
 import { cx } from "../../ui";
+import { openRichTarget } from "../workbench/openRichTarget";
+import { ArtifactCard } from "./ArtifactCard";
 import { BidiSafeText } from "./bidiSafe";
-import { MAX_MARKDOWN_CHARS, parseMarkdownBlocks } from "./markdownBlocks";
+import { CodeBlock } from "./HighlightedCode";
+import { InlineHtmlArtifact } from "./InlineHtmlArtifact";
+import { InlineWorkspaceImage } from "./InlineWorkspaceImage";
+import type { MarkdownAstBlock, MarkdownInlineNode, ParsedMarkdownDocument, RichLinkTarget, TableAlignment } from "./markdownParser";
+import { MAX_MARKDOWN_CHARS, extractFileCandidates, parseMarkdown, parseMarkdownInline } from "./markdownParser";
+import type { MarkdownRefs, ResolvedMarkdownRefs } from "./markdownRefs";
+import {
+  EMPTY_RESOLVED_REFS,
+  collectMarkdownRefs,
+  markdownRefsSignature,
+  mentionContinuation,
+  mentionKey,
+  refsNeedSeats,
+  resolveMarkdownRefs,
+} from "./markdownRefs";
+import { AgentChip, ArtifactChip, ExternalRichLink, FileChip, FileCodeLink } from "./RichChips";
+import { pathBasename } from "./richMedia";
+import { workspacePathCache } from "./workspacePathCache";
 
-const INLINE_PATTERN = /(`[^`]+`|\*\*[^*]+\*\*|_[^_\s][^_]*_|\*[^*\s][^*]*\*|@[^\s@]+)/gu;
-
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
-  const parts = text.split(INLINE_PATTERN);
-  return parts.map((part, index) => {
-    const key = `${keyPrefix}-${index}`;
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 1) {
-      return (
-        <code key={key} className="rounded-md bg-vellum px-1 py-px font-mono text-[0.9em] text-ink">
-          <BidiSafeText text={part.slice(1, -1)} />
-        </code>
-      );
-    }
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return (
-        <strong key={key} className="font-extrabold text-ink">
-          <BidiSafeText text={part.slice(2, -2)} />
-        </strong>
-      );
-    }
-    if ((part.startsWith("_") && part.endsWith("_")) || (part.startsWith("*") && part.endsWith("*"))) {
-      if (part.length > 2) {
-        return (
-          <em key={key}>
-            <BidiSafeText text={part.slice(1, -1)} />
-          </em>
-        );
-      }
-    }
-    if (part.startsWith("@") && part.length > 1) {
-      return (
-        <bdi key={key} dir="auto" className="rounded-full bg-lavender/15 px-1.5 font-bold text-lavender-deep">
-          <BidiSafeText text={part} />
-        </bdi>
-      );
-    }
-    return (
-      <Fragment key={key}>
-        <BidiSafeText text={part} />
-      </Fragment>
-    );
-  });
-}
-
-function checkbox(item: string): { checked: boolean | null; text: string } {
-  const match = /^\[( |x|X)\]\s+/.exec(item);
-  return match ? { checked: match[1] !== " ", text: item.slice(match[0].length) } : { checked: null, text: item };
+/** Where rich references in this text live (scopes mentions, artifacts, and file paths). */
+export interface MarkdownRichContext {
+  projectId?: ProjectId;
+  /** Seat whose worktree file paths resolve against (project root otherwise). */
+  seatId?: SeatId;
 }
 
 /** Compact chat type scale, used when the caller does not supply its own. */
 const DEFAULT_TYPE_SCALE = "text-[13px] leading-[1.45]";
 
+const EMPTY_PATHS: ReadonlySet<string> = new Set<string>();
+
+/** Projects whose whiteboard a message asked to load, with the time of the last request. */
+const boardRequests = new Map<string, number>();
+const BOARD_RETRY_MS = 30_000;
+let lastPathCacheSessionGen: number | null = null;
+
+interface RenderEnv {
+  t: TranslateFn;
+  projectId?: ProjectId;
+  seatId?: SeatId;
+  interactive: boolean;
+  verifiedPaths: ReadonlySet<string>;
+  resolved: ResolvedMarkdownRefs;
+}
+
+// ── Live references ─────────────────────────────────────────────────────────
+
+/** Batch-verifies inline `code` path candidates; returns the verified set (cached results first). */
+function useVerifiedPaths(
+  blocks: readonly MarkdownAstBlock[],
+  projectId: ProjectId | undefined,
+  seatId: SeatId | undefined,
+  interactive: boolean,
+): ReadonlySet<string> {
+  const canRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
+  const sessionGen = useGuildStore((state) => state.sessionGen);
+  const candidates = useMemo(() => extractFileCandidates(blocks), [blocks]);
+  // A streaming message re-parses per chunk: key on content so unchanged candidates never re-query.
+  const scope =
+    interactive && canRead && projectId && candidates.length > 0
+      ? `${sessionGen}\u0001${projectId}\u0001${seatId ?? ""}\u0001${candidates.join("\u0000")}`
+      : "";
+  const candidatesRef = useRef(candidates);
+  candidatesRef.current = candidates;
+  const cached = useMemo(() => {
+    if (!scope || !projectId) return EMPTY_PATHS;
+    if (lastPathCacheSessionGen !== null && lastPathCacheSessionGen !== sessionGen) {
+      workspacePathCache.clear();
+    }
+    lastPathCacheSessionGen = sessionGen;
+    const hits = new Set<string>();
+    for (const path of candidatesRef.current) if (workspacePathCache.getCached(projectId, path, seatId) === true) hits.add(path);
+    return hits.size > 0 ? hits : EMPTY_PATHS;
+  }, [scope, projectId, seatId, sessionGen]);
+  const [verified, setVerified] = useState<{ scope: string; paths: ReadonlySet<string> }>({ scope: "", paths: EMPTY_PATHS });
+
+  useEffect(() => {
+    if (!scope || !projectId) return undefined;
+    if (lastPathCacheSessionGen !== null && lastPathCacheSessionGen !== sessionGen) {
+      workspacePathCache.clear();
+    }
+    lastPathCacheSessionGen = sessionGen;
+    let alive = true;
+    let client: DaemonClient;
+    try {
+      client = getClient();
+    } catch {
+      return undefined;
+    }
+    void workspacePathCache.verifyPaths(client, projectId, candidatesRef.current, seatId).then((paths) => {
+      if (alive) setVerified({ scope, paths });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [scope, projectId, seatId, sessionGen]);
+
+  return verified.scope === scope && scope ? verified.paths : cached;
+}
+
+/** Resolves mentions / agent links / artifact refs, re-rendering only when a resolution changes. */
+function useResolvedRefs(refs: MarkdownRefs, projectId: ProjectId | undefined): ResolvedMarkdownRefs {
+  const needsSeats = refsNeedSeats(refs);
+  const needsBoards = refs.hasArtifacts;
+  const signature = useGuildStore((state) =>
+    needsSeats || needsBoards
+      ? markdownRefsSignature(resolveMarkdownRefs(refs, needsSeats ? state.snapshot : null, needsBoards ? state.whiteboardsByProject : {}, projectId))
+      : "",
+  );
+  const boardLoaded = useGuildStore((state) => (projectId && needsBoards ? state.whiteboardsByProject[projectId] !== undefined : true));
+
+  useEffect(() => {
+    if (boardLoaded || !projectId) return;
+    const last = boardRequests.get(projectId) ?? 0;
+    if (Date.now() - last < BOARD_RETRY_MS) return;
+    boardRequests.set(projectId, Date.now());
+    void useGuildStore.getState().refreshWhiteboard(projectId);
+  }, [boardLoaded, projectId]);
+
+  return useMemo(() => {
+    if (!signature) return EMPTY_RESOLVED_REFS;
+    const state = useGuildStore.getState();
+    return resolveMarkdownRefs(refs, state.snapshot, state.whiteboardsByProject, projectId);
+  }, [signature, refs, projectId]);
+}
+
+// ── Inline nodes ────────────────────────────────────────────────────────────
+
+/** Plain text of inline nodes (tooltips and accessible names). */
+function inlineText(nodes: readonly MarkdownInlineNode[]): string {
+  let out = "";
+  for (const node of nodes) {
+    switch (node.kind) {
+      case "text":
+      case "code_span":
+        out += node.text;
+        break;
+      case "strong":
+      case "em":
+      case "del":
+      case "link":
+        out += inlineText(node.children);
+        break;
+      case "image":
+        out += node.alt;
+        break;
+      case "agent_mention":
+      case "artifact_ref":
+        out += node.raw;
+        break;
+    }
+  }
+  return out;
+}
+
+function withShiftHint(env: RenderEnv, text: string): string {
+  return `${text}\n${env.t("richOutput.link.shiftClickBeside")}`;
+}
+
+function openTarget(env: RenderEnv, target: RichLinkTarget, title?: string): (event: MouseEvent<HTMLElement>) => void {
+  return (event) => {
+    void openRichTarget(target, {
+      openBeside: event.shiftKey,
+      ...(env.projectId ? { projectId: env.projectId } : {}),
+      ...(env.seatId ? { seatId: env.seatId } : {}),
+      ...(title ? { title } : {}),
+    });
+  };
+}
+
+function fileLabelSuffix(startLine?: number, endLine?: number): string {
+  if (startLine === undefined) return "";
+  return endLine !== undefined && endLine !== startLine ? `:${startLine}-${endLine}` : `:${startLine}`;
+}
+
+function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: RenderEnv, key: string): ReactNode {
+  const label = renderInlines(node.children, env, key);
+  const text = inlineText(node.children);
+  const target = node.target;
+  switch (target.kind) {
+    case "agent": {
+      const seat = env.resolved.agents.get(target.seatId) ?? null;
+      const name = seat?.displayName ?? (text || target.seatId);
+      return (
+        <AgentChip
+          key={key}
+          label={label.length > 0 ? label : name}
+          modelFamily={seat?.modelFamily ?? null}
+          interactive={env.interactive}
+          onOpen={openTarget(env, target, seat?.displayName)}
+          title={withShiftHint(env, env.t("richOutput.link.openAgent", { name }))}
+        />
+      );
+    }
+    case "file": {
+      const path = `${target.relPath}${fileLabelSuffix(target.startLine, target.endLine)}`;
+      return (
+        <FileChip
+          key={key}
+          label={label.length > 0 ? label : pathBasename(target.relPath)}
+          interactive={env.interactive}
+          onOpen={openTarget(env, target)}
+          title={withShiftHint(env, env.t("richOutput.link.openFile", { path }))}
+        />
+      );
+    }
+    case "artifact": {
+      const title = env.resolved.artifacts.get(target.artifactId) ?? (text || target.artifactId);
+      return (
+        <ArtifactChip
+          key={key}
+          label={label.length > 0 ? label : title}
+          interactive={env.interactive}
+          onOpen={openTarget(env, target, env.resolved.artifacts.get(target.artifactId))}
+          title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
+        />
+      );
+    }
+    case "external":
+      return (
+        <ExternalRichLink key={key} url={target.url}>
+          {label.length > 0 ? label : <BidiSafeText text={target.url} />}
+        </ExternalRichLink>
+      );
+  }
+}
+
+function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, keyPrefix: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  // Text that a resolved `@Name·Pod` mention already shows inside its chip.
+  let consumedPrefix = "";
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    if (!node) continue;
+    const key = `${keyPrefix}.${index}`;
+    const strip = consumedPrefix;
+    consumedPrefix = "";
+    switch (node.kind) {
+      case "text": {
+        const text = strip && node.text.startsWith(strip) ? node.text.slice(strip.length) : node.text;
+        if (text) out.push(<BidiSafeText key={key} text={text} />);
+        break;
+      }
+      case "strong":
+        out.push(
+          <strong key={key} className="font-extrabold text-ink">
+            {renderInlines(node.children, env, key)}
+          </strong>,
+        );
+        break;
+      case "em":
+        out.push(<em key={key}>{renderInlines(node.children, env, key)}</em>);
+        break;
+      case "del":
+        out.push(
+          <del key={key} className="opacity-75">
+            {renderInlines(node.children, env, key)}
+          </del>,
+        );
+        break;
+      case "code_span": {
+        const candidate = node.fileCandidate;
+        if (candidate && env.interactive && env.verifiedPaths.has(candidate.relPath)) {
+          const target: RichLinkTarget = {
+            kind: "file",
+            relPath: candidate.relPath,
+            ...(candidate.startLine !== undefined ? { startLine: candidate.startLine } : {}),
+            ...(candidate.endLine !== undefined ? { endLine: candidate.endLine } : {}),
+          };
+          out.push(
+            <FileCodeLink
+              key={key}
+              onOpen={openTarget(env, target)}
+              title={withShiftHint(env, env.t("richOutput.link.openFile", { path: node.text }))}
+            >
+              <BidiSafeText text={node.text} />
+            </FileCodeLink>,
+          );
+        } else {
+          out.push(
+            <code key={key} className="rounded-md bg-vellum px-1 py-px font-mono text-[0.9em] text-ink">
+              <BidiSafeText text={node.text} />
+            </code>,
+          );
+        }
+        break;
+      }
+      case "link":
+        out.push(renderLink(node, env, key));
+        break;
+      case "image":
+        out.push(
+          <InlineWorkspaceImage
+            key={key}
+            alt={node.alt}
+            source={node.source}
+            interactive={env.interactive}
+            {...(env.projectId ? { projectId: env.projectId } : {})}
+            {...(env.seatId ? { seatId: env.seatId } : {})}
+          />,
+        );
+        break;
+      case "agent_mention": {
+        const continuation = node.seatId === undefined ? mentionContinuation(nodes[index + 1]) : "";
+        const seat = env.resolved.mentions.get(mentionKey(node, continuation));
+        if (!seat) {
+          out.push(<BidiSafeText key={key} text={node.raw} />);
+          break;
+        }
+        consumedPrefix = seat.consumed;
+        out.push(
+          <AgentChip
+            key={key}
+            label={<BidiSafeText text={seat.displayName} />}
+            modelFamily={seat.modelFamily}
+            interactive={env.interactive}
+            onOpen={openTarget(env, { kind: "agent", seatId: seat.seatId }, seat.displayName)}
+            title={withShiftHint(env, env.t("richOutput.link.openAgent", { name: seat.displayName }))}
+          />,
+        );
+        break;
+      }
+      case "artifact_ref": {
+        const title = env.resolved.artifacts.get(node.artifactId);
+        if (title === undefined) {
+          out.push(<BidiSafeText key={key} text={node.raw} />);
+          break;
+        }
+        out.push(
+          <ArtifactChip
+            key={key}
+            label={<BidiSafeText text={title} />}
+            interactive={env.interactive}
+            onOpen={openTarget(env, { kind: "artifact", artifactId: node.artifactId }, title)}
+            title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
+          />,
+        );
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+// ── Blocks ──────────────────────────────────────────────────────────────────
+
+type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
+const HEADING_TAG: Readonly<Record<HeadingLevel, "h1" | "h2" | "h3" | "h4" | "h5" | "h6">> = { 1: "h1", 2: "h2", 3: "h3", 4: "h4", 5: "h5", 6: "h6" };
+
+const HEADING_CLASS: Readonly<Record<HeadingLevel, string>> = {
+  1: "text-[1.2em] leading-snug",
+  2: "text-[1.12em] leading-snug",
+  3: "text-[1.05em] leading-snug",
+  4: "text-[1em]",
+  5: "text-[0.95em]",
+  6: "text-[0.92em] text-ink-soft",
+};
+
+function alignStyle(alignment: TableAlignment | undefined): CSSProperties | undefined {
+  if (alignment === "center") return { textAlign: "center" };
+  if (alignment === "right") return { textAlign: "end" };
+  if (alignment === "left") return { textAlign: "start" };
+  return undefined;
+}
+
+/** A standalone `artifact:<id>` line: a compact collapsible card when pinned here, else a chip. */
+function StandaloneArtifact({ artifactId, label, env }: { artifactId: string; label: string; env: RenderEnv }): ReactElement {
+  const projectId = env.projectId;
+  const artifact = useGuildStore((state) => {
+    const lists = projectId ? [state.whiteboardsByProject[projectId]?.artifacts ?? []] : Object.values(state.whiteboardsByProject).map((board) => board.artifacts);
+    for (const list of lists) {
+      const found = list.find((candidate) => candidate.artifactId === artifactId);
+      if (found) return found;
+    }
+    return null;
+  });
+  if (artifact) {
+    return (
+      <ul className="list-none">
+        <ArtifactCard artifact={artifact} showPinnedBy={false} showDetails={false} />
+      </ul>
+    );
+  }
+  const title = label || artifactId;
+  return (
+    <p>
+      <ArtifactChip
+        label={<BidiSafeText text={title} />}
+        interactive={env.interactive}
+        onOpen={openTarget(env, { kind: "artifact", artifactId })}
+        title={withShiftHint(env, env.t("richOutput.link.openArtifact", { title }))}
+      />
+    </p>
+  );
+}
+
+function renderBlocks(blocks: readonly MarkdownAstBlock[], env: RenderEnv, keyPrefix: string): ReactNode[] {
+  return blocks.map((block, index) => {
+    const key = `${keyPrefix}${index}`;
+    switch (block.kind) {
+      case "heading": {
+        const Tag = HEADING_TAG[block.level];
+        return (
+          <Tag key={key} className={cx("pcr-display text-ink", HEADING_CLASS[block.level])}>
+            {renderInlines(block.children, env, key)}
+          </Tag>
+        );
+      }
+      case "paragraph":
+        return (
+          <p key={key} className="whitespace-pre-wrap">
+            {renderInlines(block.children, env, key)}
+          </p>
+        );
+      case "code":
+        return block.isHtmlArtifact && !block.unclosed ? (
+          <InlineHtmlArtifact
+            key={key}
+            code={block.code}
+            lang={block.lang}
+            autoExpand={block.autoExpandHtml}
+            interactive={env.interactive}
+            {...(env.projectId ? { projectId: env.projectId } : {})}
+            {...(env.seatId ? { seatId: env.seatId } : {})}
+          />
+        ) : (
+          <CodeBlock key={key} code={block.code} lang={block.lang} />
+        );
+      case "blockquote":
+        return (
+          <blockquote key={key} className="flex flex-col gap-1.5 rounded-e-lg border-s-[3px] border-gold/70 bg-vellum/35 py-1 ps-2.5 pe-2 text-ink-soft">
+            {renderBlocks(block.children, env, `${key}q`)}
+          </blockquote>
+        );
+      case "list": {
+        const List = block.ordered ? "ol" : "ul";
+        return (
+          <List key={key} className={cx("flex flex-col gap-0.5 ps-5", block.ordered ? "list-decimal" : "list-disc")}>
+            {block.items.map((item, itemIndex) => {
+              const itemKey = `${key}.${itemIndex}`;
+              const task = item.checked !== null;
+              return (
+                <li key={itemKey} className={cx(task && "-ms-5 list-none")}>
+                  <span className={cx(task && "flex items-start gap-1.5")}>
+                    {task ? (
+                      <span className={cx("mt-[0.2em] flex-none", item.checked ? "text-mint-deep" : "text-ink-muted")}>
+                        <input type="checkbox" checked={item.checked === true} readOnly disabled className="sr-only" />
+                        {item.checked ? <SquareCheckBig size={14} aria-hidden="true" /> : <Square size={14} aria-hidden="true" />}
+                      </span>
+                    ) : null}
+                    <span className={cx(task && "min-w-0 flex-1 whitespace-pre-wrap", item.checked === true && "text-ink-muted line-through decoration-ink-muted/50")}>
+                      {renderInlines(item.children, env, itemKey)}
+                    </span>
+                  </span>
+                  {item.blocks && item.blocks.length > 0 ? <div className="mt-0.5 flex flex-col gap-1">{renderBlocks(item.blocks, env, `${itemKey}b`)}</div> : null}
+                </li>
+              );
+            })}
+          </List>
+        );
+      }
+      case "table":
+        return (
+          <div key={key} className="pcr-scroll max-w-full overflow-x-auto rounded-lg border border-gold/50">
+            <table className="w-full border-collapse text-[0.95em]">
+              <thead className="bg-vellum/75">
+                <tr>
+                  {block.headers.map((cell, cellIndex) => (
+                    <th
+                      key={cellIndex}
+                      scope="col"
+                      style={alignStyle(block.alignments[cellIndex])}
+                      className="border-b border-gold/50 px-2 py-1 text-start font-extrabold whitespace-nowrap text-ink [&:not(:last-child)]:border-e [&:not(:last-child)]:border-e-gold/30"
+                    >
+                      {renderInlines(cell, env, `${key}h${cellIndex}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.map((row, rowIndex) => (
+                  <tr key={rowIndex} className="even:bg-vellum/30">
+                    {row.map((cell, cellIndex) => (
+                      <td
+                        key={cellIndex}
+                        style={alignStyle(block.alignments[cellIndex])}
+                        className="border-t border-gold/25 px-2 py-1 align-top [&:not(:last-child)]:border-e [&:not(:last-child)]:border-e-gold/20"
+                      >
+                        {renderInlines(cell, env, `${key}r${rowIndex}c${cellIndex}`)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      case "hr":
+        return <hr key={key} className="my-0.5 border-0 border-t border-gold/45" />;
+      case "standalone_artifact":
+        return <StandaloneArtifact key={key} artifactId={block.artifactId} label={block.label} env={env} />;
+    }
+  });
+}
+
+// ── Components ──────────────────────────────────────────────────────────────
+
+function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: MarkdownRichContext | undefined): RenderEnv {
+  const { t } = useI18n();
+  const projectId = richContext?.projectId;
+  const seatId = richContext?.seatId;
+  const interactive = useUiStore((state) => state.workbenchHosted);
+  const refs = useMemo(() => collectMarkdownRefs(blocks), [blocks]);
+  const resolved = useResolvedRefs(refs, projectId);
+  const verifiedPaths = useVerifiedPaths(blocks, projectId, seatId, interactive);
+  return useMemo(
+    () => ({ t, interactive, verifiedPaths, resolved, ...(projectId ? { projectId } : {}), ...(seatId ? { seatId } : {}) }),
+    [t, interactive, verifiedPaths, resolved, projectId, seatId],
+  );
+}
+
 export interface MarkdownInlineProps {
   text: string;
   className?: string;
+  richContext?: MarkdownRichContext;
 }
 
-/** Inline-only Markdown (`code`, **bold**, _italic_, `@mentions`) without block parsing (fences/lists). */
-export function MarkdownInline({ text, className }: MarkdownInlineProps): ReactElement {
+/** Inline-only Markdown (code, emphasis, links, mentions) without block parsing (fences / lists). */
+export const MarkdownInline = memo(function MarkdownInline({ text, className, richContext }: MarkdownInlineProps): ReactElement {
+  const blocks = useMemo<MarkdownAstBlock[]>(() => [{ kind: "paragraph", children: parseMarkdownInline(text.slice(0, MAX_MARKDOWN_CHARS)) }], [text]);
+  const env = useRenderEnv(blocks, richContext);
+  const first = blocks[0];
   return (
     <span dir="auto" className={cx("break-words", className)}>
-      {renderInline(text, "inline")}
+      {first && first.kind === "paragraph" ? renderInlines(first.children, env, "i") : null}
     </span>
   );
-}
+}, sameMarkdownProps);
 
 export interface MarkdownLiteProps {
   text: string;
   /** Type scale & colour; replaces `DEFAULT_TYPE_SCALE`, so include a `text-*` size and leading. */
   className?: string;
+  /** Project / seat the text belongs to, for live chips and workspace path checks. */
+  richContext?: MarkdownRichContext;
 }
 
-export function MarkdownLite({ text, className }: MarkdownLiteProps): ReactElement {
-  const { t } = useI18n();
-  const { blocks, truncated } = useMemo(() => parseMarkdownBlocks(text), [text]);
+function sameMarkdownProps(previous: MarkdownLiteProps, next: MarkdownLiteProps): boolean {
   return (
-    <div dir="auto" className={cx("flex flex-col gap-1.5 break-words", className ?? DEFAULT_TYPE_SCALE)}>
-      {blocks.map((block, blockIndex) => {
-        const key = `b${blockIndex}`;
-        switch (block.kind) {
-          case "code":
-            return (
-              <pre key={key} dir="ltr" className="pcr-scroll overflow-x-auto rounded-xl bg-oak-deep px-3 py-2 font-mono text-[12px] text-parchment-elevated">
-                <BidiSafeText text={block.lines.join("\n")} />
-              </pre>
-            );
-          case "heading":
-            return (
-              <p key={key} className="pcr-display text-[14px] text-ink">
-                {renderInline(block.text, key)}
-              </p>
-            );
-          case "list": {
-            const List = block.ordered ? "ol" : "ul";
-            return (
-              <List key={key} className={cx("flex flex-col gap-0.5 ps-5", block.ordered ? "list-decimal" : "list-disc")}>
-                {block.items.map((item, itemIndex) => {
-                  const { checked, text: itemText } = checkbox(item);
-                  return (
-                    <li key={`${key}-${itemIndex}`} className={cx(checked !== null && "list-none -ms-5")}>
-                      {checked !== null ? <span aria-hidden="true">{checked ? "☑ " : "☐ "}</span> : null}
-                      {renderInline(itemText, `${key}-${itemIndex}`)}
-                    </li>
-                  );
-                })}
-              </List>
-            );
-          }
-          case "paragraph":
-            return (
-              <p key={key} className="whitespace-pre-wrap">
-                {renderInline(block.lines.join("\n"), key)}
-              </p>
-            );
-        }
-      })}
-      {truncated ? (
+    previous.text === next.text &&
+    previous.className === next.className &&
+    previous.richContext?.projectId === next.richContext?.projectId &&
+    previous.richContext?.seatId === next.richContext?.seatId
+  );
+}
+
+function MarkdownDocument({ doc, className, richContext }: { doc: ParsedMarkdownDocument; className?: string; richContext?: MarkdownRichContext }): ReactElement {
+  const { t } = useI18n();
+  const env = useRenderEnv(doc.blocks, richContext);
+  return (
+    <div dir="auto" className={cx("flex min-w-0 flex-col gap-1.5 break-words", className ?? DEFAULT_TYPE_SCALE)}>
+      {renderBlocks(doc.blocks, env, "b")}
+      {doc.truncated && doc.remainderText ? (
+        <p className="whitespace-pre-wrap text-ink-soft">
+          <BidiSafeText text={doc.remainderText} />
+        </p>
+      ) : null}
+      {doc.truncated && !doc.remainderText ? (
         <p role="note" className="rounded-lg border-2 border-dashed border-gold/60 px-2 py-1 text-[12px] font-bold text-ink-muted">
           {t("markdown.truncated", { count: MAX_MARKDOWN_CHARS })}
         </p>
@@ -136,3 +600,8 @@ export function MarkdownLite({ text, className }: MarkdownLiteProps): ReactEleme
     </div>
   );
 }
+
+export const MarkdownLite = memo(function MarkdownLite({ text, className, richContext }: MarkdownLiteProps): ReactElement {
+  const doc = useMemo(() => parseMarkdown(text), [text]);
+  return <MarkdownDocument doc={doc} className={className} richContext={richContext} />;
+}, sameMarkdownProps);

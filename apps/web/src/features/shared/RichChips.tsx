@@ -1,0 +1,139 @@
+/**
+ * Compact inline chips for interactive rich Markdown links: agents, workspace files, pinned
+ * artifacts, and external URLs. Chips render as buttons when the workbench can open their target and
+ * as static labels otherwise (for example on the Remote Companion), so a click never goes nowhere.
+ */
+import { Bot, ExternalLink, FileCode2, Layers, User } from "lucide-react";
+import type { MouseEvent, ReactElement, ReactNode } from "react";
+
+import { cx, familyAccentColor, resolvePortraitFamily } from "../../ui";
+import { openRichTarget } from "../workbench/openRichTarget";
+
+export type ChipOpenHandler = (event: MouseEvent<HTMLElement>) => void;
+
+interface ChipShellProps {
+  interactive: boolean;
+  onOpen?: ChipOpenHandler;
+  title?: string;
+  className: string;
+  children: ReactNode;
+}
+
+function ChipShell({ interactive, onOpen, title, className, children }: ChipShellProps): ReactElement {
+  if (interactive && onOpen) {
+    return (
+      <button type="button" title={title} onClick={onOpen} className={cx("rc-chip cursor-pointer", className)}>
+        {children}
+      </button>
+    );
+  }
+  return <span className={cx("rc-chip", className)}>{children}</span>;
+}
+
+export interface AgentChipProps {
+  label: ReactNode;
+  /** The seat's `canonicalModelFamily`, or `null` when the agent is not a known live seat. */
+  modelFamily: string | null;
+  interactive: boolean;
+  onOpen?: ChipOpenHandler;
+  title?: string;
+}
+
+/** Agent chip: model-family colour dot, agent icon, and the seat's display name. */
+export function AgentChip({ label, modelFamily, interactive, onOpen, title }: AgentChipProps): ReactElement {
+  const family = modelFamily !== null ? resolvePortraitFamily(modelFamily) : null;
+  return (
+    <ChipShell
+      interactive={interactive}
+      onOpen={onOpen}
+      title={title}
+      className="border-lavender/45 bg-lavender/12 text-lavender-deep hover:border-lavender/70 hover:bg-lavender/22"
+    >
+      <span aria-hidden="true" className="size-[0.5em] flex-none rounded-full" style={{ background: familyAccentColor(family) }} />
+      {modelFamily !== null ? <Bot aria-hidden="true" /> : <User aria-hidden="true" />}
+      <bdi className="min-w-0 truncate">{label}</bdi>
+    </ChipShell>
+  );
+}
+
+export interface TargetChipProps {
+  label: ReactNode;
+  interactive: boolean;
+  onOpen?: ChipOpenHandler;
+  title?: string;
+}
+
+/** Workspace file chip. */
+export function FileChip({ label, interactive, onOpen, title }: TargetChipProps): ReactElement {
+  return (
+    <ChipShell
+      interactive={interactive}
+      onOpen={onOpen}
+      title={title}
+      className="border-sky/45 bg-sky/10 text-sky-deep hover:border-sky/70 hover:bg-sky/20"
+    >
+      <FileCode2 aria-hidden="true" />
+      <bdi className="min-w-0 truncate">{label}</bdi>
+    </ChipShell>
+  );
+}
+
+/** Pinned artifact chip. */
+export function ArtifactChip({ label, interactive, onOpen, title }: TargetChipProps): ReactElement {
+  return (
+    <ChipShell
+      interactive={interactive}
+      onOpen={onOpen}
+      title={title}
+      className="border-mint/50 bg-mint/10 text-mint-deep hover:border-mint/75 hover:bg-mint/20"
+    >
+      <Layers aria-hidden="true" />
+      <bdi className="min-w-0 truncate">{label}</bdi>
+    </ChipShell>
+  );
+}
+
+/** Inline `code` that resolved to a real workspace file: still reads as code, but opens the file. */
+export function FileCodeLink({ children, onOpen, title }: { children: ReactNode; onOpen: ChipOpenHandler; title?: string }): ReactElement {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onOpen}
+      className={cx(
+        "inline cursor-pointer rounded-md bg-vellum px-1 py-px text-start font-mono text-[0.9em] text-sky-deep",
+        "underline decoration-sky/55 decoration-dotted underline-offset-2 hover:bg-sky/15 hover:decoration-solid",
+        "focus-visible:outline-2 focus-visible:outline-sky",
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** External URL: a real link for semantics, opened through the allowlisted external opener. */
+export function ExternalRichLink({ url, children }: { url: string; children: ReactNode }): ReactElement {
+  const open = (event: MouseEvent<HTMLAnchorElement>): void => {
+    event.preventDefault();
+    void openRichTarget({ kind: "external", url });
+  };
+  const openMiddle = (event: MouseEvent<HTMLAnchorElement>): void => {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    void openRichTarget({ kind: "external", url });
+  };
+  return (
+    <a
+      href={url}
+      title={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={open}
+      onAuxClick={openMiddle}
+      className="font-semibold text-sky-deep underline decoration-sky/50 underline-offset-2 hover:decoration-sky-deep"
+    >
+      {children}
+      <ExternalLink aria-hidden="true" className="ms-0.5 inline size-[0.8em] align-[-0.05em] opacity-70" />
+    </a>
+  );
+}

@@ -197,6 +197,30 @@ pub(crate) async fn verify_remote_project_admin_tx(
 }
 
 impl SqliteStore {
+    /// Verifies that a `Principal::RemoteDevice` is active and authorized to write to `project_id`.
+    pub async fn verify_remote_project_write(
+        &self,
+        principal: &Principal,
+        project_id: &str,
+    ) -> CoreResult<()> {
+        if !principal.is_remote() {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        verify_remote_grant_and_scope_tx(
+            &mut tx,
+            principal,
+            "companion:write",
+            Some(project_id),
+            None,
+        )
+        .await
+    }
+
     pub async fn enroll_device(
         &self,
         device_id: &DeviceId,

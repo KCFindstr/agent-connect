@@ -36,7 +36,7 @@ export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
     case "artifact":
       return `artifact:${tab.artifactId ?? tab.relPath ?? "unknown"}`;
     case "file":
-      return `file:${tab.projectId ?? ""}:${tab.relPath ?? "unknown"}`;
+      return `file:${tab.projectId ?? ""}:${tab.seatId ?? "_root"}:${tab.relPath ?? "unknown"}`;
     case "changes":
       return `changes:${tab.seatId ?? tab.projectId ?? "unknown"}`;
     case "subagents":
@@ -95,12 +95,14 @@ function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab 
     ...(input.artifactId !== undefined ? { artifactId: input.artifactId } : {}),
     ...(input.relPath !== undefined ? { relPath: input.relPath } : {}),
     ...(input.focusLine !== undefined ? { focusLine: input.focusLine } : {}),
+    ...(input.focusEndLine !== undefined ? { focusEndLine: input.focusEndLine } : {}),
+    ...(input.focusLine !== undefined ? { focusNonce: input.focusNonce ?? 1 } : {}),
     preview,
   };
 }
 
 function mergeUpdatedTab(existing: WorkbenchTab, incoming: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab {
-  return {
+  const next: WorkbenchTab = {
     ...existing,
     kind: incoming.kind,
     title: incoming.title,
@@ -113,6 +115,15 @@ function mergeUpdatedTab(existing: WorkbenchTab, incoming: OpenWorkbenchTabInput
     // Opening non-preview pins an existing preview tab; opening preview never demotes a pinned tab.
     preview: preview ? Boolean(existing.preview) : false,
   };
+  if (incoming.focusEndLine !== undefined) {
+    next.focusEndLine = incoming.focusEndLine;
+  } else if (incoming.focusLine !== undefined) {
+    delete next.focusEndLine;
+  }
+  if (incoming.focusLine !== undefined) {
+    next.focusNonce = (existing.focusNonce ?? 0) + 1;
+  }
+  return next;
 }
 
 export function createInitialWorkbenchState(dockedWidthPx = WORKBENCH_DEFAULT_DOCKED_WIDTH_PX): WorkbenchState {

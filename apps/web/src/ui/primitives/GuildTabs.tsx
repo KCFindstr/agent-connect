@@ -1,5 +1,5 @@
 import type { KeyboardEvent, ReactElement, ReactNode } from "react";
-import { useId, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 
 import { cx } from "../lib/cx";
 import type { JewelTone } from "../lib/tones";
@@ -57,9 +57,24 @@ export function GuildTabs<T extends string>({
 }: GuildTabsProps<T>): ReactElement {
   const generatedId = useId();
   const base = idBase ?? generatedId;
+  const listRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef(new Map<T, HTMLButtonElement>());
   const enabled = items.filter((item) => !item.disabled);
   const focusableId = enabled.some((item) => item.id === value) ? value : enabled[0]?.id;
+
+  // Convert vertical mouse-wheel scrolling into horizontal scrolling when tabs overflow.
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || wrap) return;
+    const onWheel = (event: WheelEvent): void => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (event.deltaY === 0 || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+      el.scrollLeft += event.deltaY;
+      event.preventDefault();
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [wrap]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (enabled.length === 0) return;
@@ -76,12 +91,15 @@ export function GuildTabs<T extends string>({
     const next = targets[event.key];
     if (!next) return;
     event.preventDefault();
-    tabRefs.current.get(next.id)?.focus();
+    const button = tabRefs.current.get(next.id);
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView({ inline: "nearest", block: "nearest" });
     onChange(next.id);
   };
 
   return (
     <div
+      ref={listRef}
       role="tablist"
       aria-label={ariaLabel}
       aria-orientation="horizontal"

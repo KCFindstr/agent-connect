@@ -601,9 +601,16 @@
   :root[data-guild-theme="modern"] .pcr-drawer-resize:hover,
   :root[data-guild-theme="modern"] .pcr-drawer-resize[data-dragging="true"],
   :root[data-guild-theme="modern"] .pcr-split-divider:hover .pcr-drawer-resize,
-  :root[data-guild-theme="modern"] .pcr-split-divider[data-dragging="true"] .pcr-drawer-resize {
+  :root[data-guild-theme="modern"] .pcr-split-divider[data-dragging="true"] .pcr-drawer-resize,
+  :root[data-guild-theme="modern"] .pcr-split-seam-hit:hover .pcr-split-seam-grip,
+  :root[data-guild-theme="modern"] .pcr-split-seam-hit[data-dragging="true"] .pcr-split-seam-grip,
+  :root[data-guild-theme="modern"] .pcr-edge-seam:hover .pcr-split-seam-grip,
+  :root[data-guild-theme="modern"] .pcr-edge-seam[data-dragging="true"] .pcr-split-seam-grip {
     background: var(--m3-primary-container);
     filter: none;
+  }
+  :root[data-guild-theme="modern"] .pcr-drawer-resize.pcr-split-seam-grip {
+    width: 10px;
   }
   :root[data-guild-theme="modern"] .pcr-drawer-resize::before {
     width: 2px;
@@ -623,6 +630,15 @@
   :root[data-guild-theme="modern"] .pcr-split-divider:focus-visible .pcr-split-divider-grip {
     outline: 2px solid var(--pcr-focus-ring);
     outline-offset: 2px;
+  }
+  :root[data-guild-theme="modern"] .pcr-split-seam {
+    background: var(--m3-outline-variant);
+  }
+  :root[data-guild-theme="modern"] .pcr-split-seam-hit:hover::after,
+  :root[data-guild-theme="modern"] .pcr-split-seam-hit[data-dragging="true"]::after,
+  :root[data-guild-theme="modern"] .pcr-edge-seam:hover::after,
+  :root[data-guild-theme="modern"] .pcr-edge-seam[data-dragging="true"]::after {
+    background: var(--m3-primary);
   }
 
   :root[data-guild-theme="modern"] .pcr-sunlit {
@@ -1335,9 +1351,9 @@
   }
 
   :root[data-guild-theme="modern"] .pcr-menu {
-    padding: 6px;
+    padding: 4px;
     border: 1px solid var(--m3-outline-variant);
-    border-radius: 16px;
+    border-radius: 12px;
     background: var(--m3-surface-container);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
@@ -1352,7 +1368,7 @@
     font-weight: 700;
   }
   :root[data-guild-theme="modern"] .pcr-menu-item {
-    border-radius: 10px;
+    border-radius: 7px;
     color: var(--m3-on-surface);
     font-weight: 600;
   }

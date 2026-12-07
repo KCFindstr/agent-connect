@@ -56,7 +56,7 @@ export function QuestTaskCard({ task, podSeats }: QuestTaskCardProps): ReactElem
           <IsolatedLabel text={task.title} />
         </h4>
       </header>
-      {task.descriptionMd ? <MarkdownLite text={task.descriptionMd} className="text-[12.5px] leading-relaxed text-ink-soft" /> : null}
+      {task.descriptionMd ? <MarkdownLite text={task.descriptionMd} className="text-[12.5px] leading-relaxed text-ink-soft" richContext={{ projectId: task.projectId }} /> : null}
       <div className="flex items-center gap-2 text-[12px]">
         {claimer ? (
           <>

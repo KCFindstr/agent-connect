@@ -1,7 +1,7 @@
 export { connectDaemonClient } from "./daemonClient";
 export type { ConnectOptions } from "./daemonClient";
 
-export { createTauriClient, isTauriAvailable, listenTauriEvent, tauriInvoke } from "./tauriBridge";
+export { buildTauriArtifactFrameUrl, createTauriClient, isTauriAvailable, listenTauriEvent, tauriInvoke } from "./tauriBridge";
 export {
   COMPANION_CSRF_HEADER,
   clearCompanionSession,
@@ -28,7 +28,15 @@ export {
   setDemoRequireStepUp,
 } from "./approvalModePolicy";
 export type { RemoteApproveBlock, RemoteModeBlock } from "./approvalModePolicy";
-export { isPendingRequestPayload } from "./wireGuards";
+export {
+  detectExternalHtmlUrls,
+  isInlineHtmlPreviewHandle,
+  isPendingRequestPayload,
+  isWhiteboardArtifact,
+  isWorkspaceFileView,
+  isWorkspacePathList,
+} from "./wireGuards";
+export { isAllowedExternalUrl, openExternalUrl } from "./externalLinks";
 export { createDemoSandboxClient } from "./demoSandbox";
 export { NO_TRANSPORT_CAPABILITIES } from "./capabilities";
 

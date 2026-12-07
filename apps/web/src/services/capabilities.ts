@@ -38,6 +38,8 @@ export const NO_TRANSPORT_CAPABILITIES: Readonly<TransportCapabilities> = Object
   seatPersona: false,
   folderPicker: false,
   artifactPreview: false,
+  workspaceFileRead: false,
+  inlineHtmlProtocol: false,
   usageQuery: false,
   turnHistory: false,
   approvalHistory: false,

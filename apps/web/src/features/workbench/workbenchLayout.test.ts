@@ -50,18 +50,19 @@ export function runWorkbenchLayoutTests(): { passed: number } {
 
   // 2. N-column (1..4) pixel solver: exact divider subtraction, exact sum, and min-pane water-filling.
   {
+    assert(WORKBENCH_DIVIDER_PX === 1, "seamless workbench divider is a 1px hairline seam");
     const single = computePaneWidthsPx(800, [1]);
     assert(single.length === 1 && single[0] === 800, "1 column takes full width");
 
-    const twoEqual = computePaneWidthsPx(1012, [1, 1]);
-    assert(twoEqual[0] === 500 && twoEqual[1] === 500, "2 equal columns subtract one 12px divider");
+    const twoEqual = computePaneWidthsPx(1000 + WORKBENCH_DIVIDER_PX, [1, 1]);
+    assert(twoEqual[0] === 500 && twoEqual[1] === 500, "2 equal columns subtract one 1px seam");
 
-    const twoSkewed = computePaneWidthsPx(1012, [0.01, 0.99]);
+    const twoSkewed = computePaneWidthsPx(1000 + WORKBENCH_DIVIDER_PX, [0.01, 0.99]);
     assert(twoSkewed[0] === WORKBENCH_MIN_PANE_PX && twoSkewed[1] === 700, "2 skewed columns clamp small pane to 300px");
 
     // Symmetry check: clamping in pass 0 must not depend on pane order.
-    const symLeft = computePaneWidthsPx(662, [0.15, 0.85]);
-    const symRight = computePaneWidthsPx(662, [0.85, 0.15]);
+    const symLeft = computePaneWidthsPx(650 + WORKBENCH_DIVIDER_PX, [0.15, 0.85]);
+    const symRight = computePaneWidthsPx(650 + WORKBENCH_DIVIDER_PX, [0.85, 0.15]);
     assert(
       symLeft[0] === WORKBENCH_MIN_PANE_PX &&
         symLeft[1] === 350 &&
@@ -86,13 +87,14 @@ export function runWorkbenchLayoutTests(): { passed: number } {
       "3 skewed columns clamp both narrow panes to 300px and give remainder to third",
     );
 
-    const fourEqual = computePaneWidthsPx(1636, [1, 1, 1, 1]);
-    const fourBudget = 1636 - 3 * WORKBENCH_DIVIDER_PX;
+    const fourWidth = 4 * 400 + 3 * WORKBENCH_DIVIDER_PX;
+    const fourEqual = computePaneWidthsPx(fourWidth, [1, 1, 1, 1]);
+    const fourBudget = fourWidth - 3 * WORKBENCH_DIVIDER_PX;
     assert(
       fourEqual.length === 4 &&
         fourEqual.reduce((a, b) => a + b, 0) === fourBudget &&
         fourEqual.every((w) => w === 400),
-      "4 equal columns subtract three 12px dividers cleanly",
+      "4 equal columns subtract three 1px seams cleanly",
     );
 
     const fourSkewed = computePaneWidthsPx(1336, [0.05, 0.05, 0.05, 0.85]);
@@ -105,7 +107,7 @@ export function runWorkbenchLayoutTests(): { passed: number } {
 
     const cramped = computePaneWidthsPx(500, [0.2, 0.8]);
     assert(
-      cramped.reduce((a, b) => a + b, 0) === 500 - WORKBENCH_DIVIDER_PX && cramped[0] === 244 && cramped[1] === 244,
+      cramped.reduce((a, b) => a + b, 0) === 500 - WORKBENCH_DIVIDER_PX && cramped[0] === 250 && cramped[1] === 249,
       "cramped container distributes remaining width evenly without overflow",
     );
 
@@ -117,7 +119,7 @@ export function runWorkbenchLayoutTests(): { passed: number } {
   // 3. Adjacent divider resizing clamps at WORKBENCH_MIN_PANE_PX and keeps other columns stable.
   {
     const initial = [0.25, 0.25, 0.25, 0.25];
-    const width = 1636; // 4 x 400px + 3 x 12px dividers
+    const width = 4 * 400 + 3 * WORKBENCH_DIVIDER_PX; // 4 x 400px + 3 x 1px seams
     const resized = resizeAdjacentGroups(initial, 1, 80, width);
     const px = computePaneWidthsPx(width, resized);
     assert(px[0] === 400 && px[1] === 480 && px[2] === 320 && px[3] === 400, "resizing seam 1 shifts only panes 1 and 2");
@@ -144,12 +146,12 @@ export function runWorkbenchLayoutTests(): { passed: number } {
   // 4. Visible column auto-collapse and active/solo group selection.
   {
     assert(visibleGroupCountForWidth(1600, 0) === 0, "0 groups yields 0 visible columns");
-    assert(visibleGroupCountForWidth(611, 4) === 1, "611px collapses 4 groups to 1 visible column");
-    assert(visibleGroupCountForWidth(612, 4) === 2, "612px fits 2 columns (2*300 + 12)");
-    assert(visibleGroupCountForWidth(923, 4) === 2, "923px keeps 2 columns");
-    assert(visibleGroupCountForWidth(924, 4) === 3, "924px fits 3 columns (3*300 + 24)");
-    assert(visibleGroupCountForWidth(1235, 4) === 3, "1235px keeps 3 columns");
-    assert(visibleGroupCountForWidth(1236, 4) === 4, "1236px fits all 4 columns (4*300 + 36)");
+    assert(visibleGroupCountForWidth(600, 4) === 1, "600px collapses 4 groups to 1 visible column");
+    assert(visibleGroupCountForWidth(601, 4) === 2, "601px fits 2 columns (2*300 + 1)");
+    assert(visibleGroupCountForWidth(901, 4) === 2, "901px keeps 2 columns");
+    assert(visibleGroupCountForWidth(902, 4) === 3, "902px fits 3 columns (3*300 + 2)");
+    assert(visibleGroupCountForWidth(1202, 4) === 3, "1202px keeps 3 columns");
+    assert(visibleGroupCountForWidth(1203, 4) === 4, "1203px fits all 4 columns (4*300 + 3)");
     assert(visibleGroupCountForWidth(2400, 6) === MAX_WORKBENCH_GROUPS, "never exceeds MAX_WORKBENCH_GROUPS (4)");
     assert(visibleGroupCountForWidth(200, 3) === 1, "very narrow viewport still shows at least 1 column");
 

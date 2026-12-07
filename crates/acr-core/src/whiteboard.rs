@@ -119,6 +119,30 @@ pub struct WhiteboardArtifact {
     pub created_at: DateTime<Utc>,
 }
 
+/// Maximum number of relative paths accepted in a single `check_workspace_paths` batch.
+pub const MAX_CHECK_WORKSPACE_PATHS: usize = 32;
+
+/// Default byte cap when reading a workspace file for preview (`512 KiB`).
+pub const DEFAULT_WORKSPACE_FILE_BYTES: u64 = 512 * 1024;
+
+/// Maximum byte size for an in-memory generated artifact (`2 MiB`).
+pub const MAX_GENERATED_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Containment-verified workspace file preview DTO returned to desktop viewers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileView {
+    pub rel_path: String,
+    pub mime_type: String,
+    pub byte_size: i64,
+    pub truncated: bool,
+    pub binary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+}
+
 /// Inter-agent communication mode (`world_message_agent`) (§6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

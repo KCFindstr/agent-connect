@@ -46,6 +46,7 @@ import type {
   DeviceId,
   FourLedgersSnapshot,
   GuildSettings,
+  InlineHtmlPreviewHandle,
   InterruptTurnPayload,
   InterruptTurnResponse,
   IsoTimestamp,
@@ -53,10 +54,12 @@ import type {
   OpenPreviewWebviewPayload,
   OperationAdmissionAck,
   OperationAdmissionRequest,
+  PinGeneratedArtifactRequest,
   ProjectId,
   ProjectPod,
   ProjectApprovalModeOutcome,
   ProjectPodDraft,
+  RegisterInlineHtmlPreviewRequest,
   RemoteApprovalPolicy,
   RewardEvent,
   SeatId,
@@ -78,10 +81,12 @@ import type {
   TauriIpcContract,
   UpdateCheckResult,
   UpdateProjectRequest,
+  WhiteboardArtifact,
   WhiteboardPost,
   WhiteboardPostResult,
   WhiteboardSnapshot as WireWhiteboardSnapshot,
   WhiteboardTask,
+  WorkspaceFileView,
 } from "@acr/shared-types";
 
 import type { SeatActivityHint } from "../campus/types";
@@ -181,6 +186,10 @@ export interface TransportCapabilities {
   /** The system's own folder dialog. */
   folderPicker: boolean;
   artifactPreview: boolean;
+  /** Containment-verified workspace file reading and path existence checks (desktop/demo only, P1-13). */
+  workspaceFileRead: boolean;
+  /** Dedicated `acr-artifact://` inline HTML preview protocol (desktop only; browser/demo fall back to srcDoc). */
+  inlineHtmlProtocol: boolean;
   usageQuery: boolean;
   turnHistory: boolean;
   approvalHistory: boolean;
@@ -429,6 +438,20 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
   /** A pinned artifact's bytes, checked against its digest. */
   readWhiteboardArtifact(projectId: ProjectId, artifactId: string): Promise<{ mime: string; bytes: Uint8Array }>;
+  /** Containment-verified read of a workspace file (text or bounded binary). */
+  readWorkspaceFile(
+    projectId: ProjectId,
+    relPath: string,
+    options?: { seatId?: SeatId; maxBytes?: number },
+  ): Promise<WorkspaceFileView>;
+  /** Batch-checks up to `MAX_CHECK_WORKSPACE_PATHS` (32) relative workspace paths, returning verified paths. */
+  checkWorkspacePaths(projectId: ProjectId, relPaths: readonly string[], seatId?: SeatId): Promise<string[]>;
+  /** Pins an in-memory generated artifact into the project's whiteboard blob store without touching Git. */
+  pinGeneratedArtifact(request: PinGeneratedArtifactRequest): Promise<WhiteboardArtifact>;
+  /** Registers an inline HTML snippet for sandboxed iframe rendering (or returns a local srcDoc fallback handle). */
+  registerInlineHtmlPreview(request: RegisterInlineHtmlPreviewRequest): Promise<InlineHtmlPreviewHandle>;
+  /** Records explicit user opt-in to load external HTTPS assets inside a pinned artifact preview on desktop. */
+  allowArtifactExternalAssets(projectId: ProjectId, artifactId: string): Promise<void>;
   postWhiteboardMessage(args: PostWhiteboardMessageArgs): Promise<WhiteboardPostResult>;
   createWhiteboardTask(args: CreateWhiteboardTaskArgs): Promise<WhiteboardTask>;
   transitionWhiteboardTask(args: TransitionWhiteboardTaskArgs): Promise<WhiteboardTask>;

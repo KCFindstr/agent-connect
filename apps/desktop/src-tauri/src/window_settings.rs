@@ -939,21 +939,31 @@ fn validate_external_url(raw: &str) -> Result<Url, CoreRejection> {
     {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
-            "External URL must be a compact https:// address",
+            "External URL must be a compact https://, http://, or mailto: address",
         )
         .to_wire_rejection());
     }
     let parsed = Url::parse(raw).map_err(|_| {
         CoreError::rejected(RejectionCode::InvalidInput, "Invalid external URL").to_wire_rejection()
     })?;
-    if parsed.scheme() != "https"
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
+    let allowed = match parsed.scheme() {
+        "https" | "http" => {
+            parsed.host_str().is_some_and(|host| !host.is_empty())
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        }
+        "mailto" => {
+            !parsed.path().is_empty()
+                && parsed.host_str().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        }
+        _ => false,
+    };
+    if !allowed {
         return Err(CoreError::rejected(
             RejectionCode::Forbidden,
-            "Only credential-free https:// URLs can be opened externally",
+            "Only credential-free https://, http://, and mailto: URLs can be opened externally",
         )
         .to_wire_rejection());
     }
@@ -1041,16 +1051,24 @@ mod tests {
     }
 
     #[test]
-    fn external_url_allows_only_credential_free_https() {
+    fn external_url_allows_only_credential_free_http_https_and_mailto() {
         assert!(validate_external_url("https://github.com/KCFindstr/agent-connect").is_ok());
         assert!(validate_external_url("https://space.bilibili.com/4168597").is_ok());
+        assert!(validate_external_url("http://example.com/docs").is_ok());
+        assert!(validate_external_url("mailto:support@example.com").is_ok());
+        assert!(validate_external_url("mailto:support@example.com?subject=Hello").is_ok());
         for bad in [
             "",
-            "http://example.com",
+            "mailto:",
+            "mailto:?subject=Empty",
             "file:///C:/Windows/System32/calc.exe",
             "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
             "https://user:pass@github.com/KCFindstr/agent-connect",
+            "http://user:pass@example.com/path",
             "https://github.com/KCFindstr/agent-connect\nnewline",
+            "mailto:user@example.com with space",
         ] {
             assert!(
                 validate_external_url(bad).is_err(),

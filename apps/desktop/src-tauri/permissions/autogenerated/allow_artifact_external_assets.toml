@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-allow-artifact-external-assets"
+description = "Enables the allow_artifact_external_assets command without any pre-configured scope."
+commands.allow = ["allow_artifact_external_assets"]
+
+[[permission]]
+identifier = "deny-allow-artifact-external-assets"
+description = "Denies the allow_artifact_external_assets command without any pre-configured scope."
+commands.deny = ["allow_artifact_external_assets"]

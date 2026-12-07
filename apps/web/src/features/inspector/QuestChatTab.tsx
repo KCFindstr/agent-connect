@@ -43,6 +43,7 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   const reviewing = useGuildStore((state) => state.capabilities.diffReview);
   const openInspector = useUiStore((state) => state.openInspector);
   const { support, points } = useRewindPoints(childId ? null : seat.seatId);
+  const richContext = useMemo(() => ({ projectId: seat.projectId, seatId: seat.seatId }), [seat.projectId, seat.seatId]);
   // The lead's own thread only: undo beside a prompt the CLI can go back to, review beside its changes.
   const renderActions = useCallback(
     (entry: ChatEntry): ReactNode => {
@@ -63,7 +64,7 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
 
   return (
     <div ref={attachRef} className="flex flex-col gap-2">
-      <ChatTimeline entries={entries} holdScroll={focused !== null} nearBottomRef={nearBottomRef} renderActions={renderActions} />
+      <ChatTimeline entries={entries} holdScroll={focused !== null} nearBottomRef={nearBottomRef} renderActions={renderActions} richContext={richContext} />
       <InlineApprovalsSection
         seatId={seat.seatId}
         approvals={approvals}

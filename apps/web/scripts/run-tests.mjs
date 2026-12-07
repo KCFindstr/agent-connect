@@ -176,6 +176,26 @@ try {
   const workbenchShellRes = workbenchShellMod.runWorkbenchShellTests();
   console.log(`PASS workbenchShell.test.tsx (${workbenchShellRes.passed} groups)`);
 
+  const markdownParserMod = await server.ssrLoadModule("/src/features/shared/markdownParser.test.ts");
+  const markdownParserRes = markdownParserMod.runMarkdownParserTests();
+  console.log(`PASS markdownParser.test.ts (${markdownParserRes.passed} groups)`);
+
+  const highlightCodeMod = await server.ssrLoadModule("/src/features/shared/highlightCode.test.ts");
+  const highlightCodeRes = highlightCodeMod.runHighlightCodeTests();
+  console.log(`PASS highlightCode.test.ts (${highlightCodeRes.passed} groups)`);
+
+  const workspacePathCacheMod = await server.ssrLoadModule("/src/features/shared/workspacePathCache.test.ts");
+  const workspacePathCacheRes = await workspacePathCacheMod.runWorkspacePathCacheTests();
+  console.log(`PASS workspacePathCache.test.ts (${workspacePathCacheRes.passed} groups)`);
+
+  const openRichTargetMod = await server.ssrLoadModule("/src/features/workbench/openRichTarget.test.ts");
+  const openRichTargetRes = await openRichTargetMod.runOpenRichTargetTests();
+  console.log(`PASS openRichTarget.test.ts (${openRichTargetRes.passed} groups)`);
+
+  const richOutputMod = await server.ssrLoadModule("/src/features/shared/richOutput.test.tsx");
+  const richOutputRes = await richOutputMod.runRichOutputTests();
+  console.log(`PASS richOutput.test.tsx (${richOutputRes.passed} groups)`);
+
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const enKeys = Object.keys(en);
   const zhKeys = Object.keys(zhCN);
@@ -195,7 +215,7 @@ try {
   const bannedTokenWords = /令牌|词元|代币/;
   for (const [key, text] of Object.entries(zhCN)) {
     if (bannedTokenWords.test(text)) throw new Error(`zh-CN ${key} translates "Token": ${text}`);
-    if (/tok(?:ens?)?/.test(text.replace(/\{\w+\}/g, ""))) throw new Error(`zh-CN ${key} must spell it "Token": ${text}`);
+    if (/\btok(?:ens?)?\b/.test(text.replace(/\{\w+\}/g, ""))) throw new Error(`zh-CN ${key} must spell it "Token": ${text}`);
   }
   let scanned = 0;
   for (const entry of readdirSync(path.join(webRoot, "src"), { recursive: true, withFileTypes: true })) {

@@ -81,3 +81,46 @@ export type MessageMode = "notify" | "ask" | "handoff";
 export interface WhiteboardPostResult extends WhiteboardPost {
   undelivered: SeatId[];
 }
+
+/** Phase 2 rich output & workspace inspection bounds shared across FE and bridges. */
+export const MAX_CHECK_WORKSPACE_PATHS = 32;
+export const MAX_INLINE_HTML_BYTES = 256 * 1024;
+export const MAX_MARKDOWN_CHARS = 64_000;
+export const MAX_HIGHLIGHT_BYTES = 16 * 1024;
+export const MAX_AUTO_EXPANDED_HTML_EMBEDS = 2;
+
+/** Containment-verified workspace file payload returned by `read_workspace_file`. */
+export interface WorkspaceFileView {
+  relPath: string;
+  mimeType: string;
+  byteSize: number;
+  truncated: boolean;
+  binary: boolean;
+  text?: string;
+  base64?: string;
+}
+
+/** Handle returned when registering an inline HTML preview with the desktop `acr-artifact` protocol. */
+export interface InlineHtmlPreviewHandle {
+  previewId: string;
+  url: string;
+  hasExternalUrls: boolean;
+  externalAllowed: boolean;
+}
+
+/** Request to pin an in-memory generated artifact without writing to the project repository. */
+export interface PinGeneratedArtifactRequest {
+  projectId: ProjectId;
+  title: string;
+  content: string;
+  filename: string;
+  mimeType?: string;
+}
+
+/** Request to register an ephemeral inline HTML snippet for sandboxed iframe rendering. */
+export interface RegisterInlineHtmlPreviewRequest {
+  projectId: ProjectId;
+  seatId?: SeatId;
+  html: string;
+  allowExternal?: boolean;
+}

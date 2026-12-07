@@ -703,7 +703,11 @@
   }
   :root[data-guild-theme="cyberpunk"] .pcr-drawer-resize[data-dragging="true"],
   :root[data-guild-theme="cyberpunk"] .pcr-split-divider:hover .pcr-drawer-resize,
-  :root[data-guild-theme="cyberpunk"] .pcr-split-divider[data-dragging="true"] .pcr-drawer-resize {
+  :root[data-guild-theme="cyberpunk"] .pcr-split-divider[data-dragging="true"] .pcr-drawer-resize,
+  :root[data-guild-theme="cyberpunk"] .pcr-split-seam-hit:hover .pcr-split-seam-grip,
+  :root[data-guild-theme="cyberpunk"] .pcr-split-seam-hit[data-dragging="true"] .pcr-split-seam-grip,
+  :root[data-guild-theme="cyberpunk"] .pcr-edge-seam:hover .pcr-split-seam-grip,
+  :root[data-guild-theme="cyberpunk"] .pcr-edge-seam[data-dragging="true"] .pcr-split-seam-grip {
     box-shadow: 0 0 14px rgb(0 240 255 / 0.85);
     filter: none;
   }
@@ -716,6 +720,20 @@
   }
   :root[data-guild-theme="cyberpunk"] .pcr-split-divider:focus-visible .pcr-split-divider-grip {
     outline: 2px solid var(--pcr-focus-ring);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-split-seam {
+    background: rgb(0 240 255 / 0.28);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-split-seam-hit:hover::after,
+  :root[data-guild-theme="cyberpunk"] .pcr-split-seam-hit[data-dragging="true"]::after,
+  :root[data-guild-theme="cyberpunk"] .pcr-edge-seam:hover::after,
+  :root[data-guild-theme="cyberpunk"] .pcr-edge-seam[data-dragging="true"]::after {
+    background: var(--cy-cyan-hi);
+    box-shadow: 0 0 8px rgb(0 240 255 / 0.65);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-edge-seam::after {
+    inset-block: 0;
+    border-radius: 0;
   }
 
   /* ==========================================================================
