@@ -116,14 +116,49 @@ jobs:
           fi
 
           VERSION="${TAG_NAME#v}"
-          BASE_VERSION="${VERSION%%-*}"
-          if [ "$BASE_VERSION" != "$TAURI_VERSION" ]; then
-            echo "::warning::Release tag version (${VERSION}) differs from apps/desktop/src-tauri/tauri.conf.json (${TAURI_VERSION}). Update Cargo.toml, tauri.conf.json, and package.json before publishing a final release."
-          fi
-
           COMMIT_FULL="$(git rev-parse HEAD)"
           COMMIT_SHORT="$(git rev-parse --short HEAD)"
           COMMIT_DATE="$(git show -s --format=%cs HEAD)"
+
+          # Verify all 4 release manifests match the tag version exactly so compiled binaries,
+          # installers, frontend metadata, and updater checks never drift into a permanent prompt.
+          VERSION="$VERSION" TAG_NAME="$TAG_NAME" node -e '
+            const fs = require("node:fs");
+            const expected = process.env.VERSION;
+            const tauriVer = JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version;
+            const rootPkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const webPkgVer = JSON.parse(fs.readFileSync("apps/web/package.json", "utf8")).version;
+            const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
+            const wsSection = cargoToml.match(/\[workspace\.package\][\s\S]*?(?:\n\[|$)/);
+            const cargoMatch = wsSection && wsSection[0].match(/^\s*version\s*=\s*"([^"]+)"/m);
+            const cargoVer = cargoMatch ? cargoMatch[1] : null;
+            const checks = [
+              ["Cargo.toml ([workspace.package].version)", cargoVer],
+              ["apps/desktop/src-tauri/tauri.conf.json", tauriVer],
+              ["apps/web/package.json", webPkgVer],
+              ["package.json", rootPkgVer],
+            ];
+            const mismatches = checks.filter(([, actual]) => actual !== expected);
+            if (mismatches.length > 0) {
+              for (const [label, actual] of mismatches) {
+                console.error(`::error::Version mismatch in ${label}: found "${actual}", expected "${expected}" for tag "${process.env.TAG_NAME}".`);
+              }
+              process.exit(1);
+            }
+          '
+
+          # If the Git tag already exists on origin, require that it points to this exact commit
+          # so manual workflow_dispatch can never publish binaries from a different commit under it.
+          REMOTE_TAG_LINES="$(git ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")"
+          if [ -n "$REMOTE_TAG_LINES" ]; then
+            PEELED_SHA="$(printf '%s\n' "$REMOTE_TAG_LINES" | awk '/\^\{\}$/ {print $1}' | head -n 1)"
+            DIRECT_SHA="$(printf '%s\n' "$REMOTE_TAG_LINES" | awk '!/\^\{\}$/ {print $1}' | head -n 1)"
+            TAG_COMMIT="${PEELED_SHA:-$DIRECT_SHA}"
+            if [ "$TAG_COMMIT" != "$COMMIT_FULL" ]; then
+              echo "::error::Tag '${TAG_NAME}' already exists at commit ${TAG_COMMIT}, which does not match checked-out commit ${COMMIT_FULL}. Dispatch this workflow from tag '${TAG_NAME}' or bump the version for a new tag."
+              exit 1
+            fi
+          fi
 
           {
             echo "tag_name=${TAG_NAME}"
@@ -352,6 +387,18 @@ jobs:
 
           To upgrade an existing installation, close Agent Connect: Re:Code and run the new installer for your platform. Your local projects, chat history, and settings are preserved.
           EOF
+
+          # Re-verify right before publishing that an existing remote tag still resolves to TARGET_SHA.
+          REMOTE_TAG_LINES="$(git ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")"
+          if [ -n "$REMOTE_TAG_LINES" ]; then
+            PEELED_SHA="$(printf '%s\n' "$REMOTE_TAG_LINES" | awk '/\^\{\}$/ {print $1}' | head -n 1)"
+            DIRECT_SHA="$(printf '%s\n' "$REMOTE_TAG_LINES" | awk '!/\^\{\}$/ {print $1}' | head -n 1)"
+            TAG_COMMIT="${PEELED_SHA:-$DIRECT_SHA}"
+            if [ "$TAG_COMMIT" != "$TARGET_SHA" ]; then
+              echo "::error::Refusing to publish: remote tag '${TAG_NAME}' points to ${TAG_COMMIT}, not built commit ${TARGET_SHA}."
+              exit 1
+            fi
+          fi
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             echo "Updating existing release ${TAG_NAME}..."

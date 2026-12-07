@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { readDemoArtifact } from "../../services/demo/demoArtifactContent";
 import { DEMO_ARTIFACTS } from "../../services/demo/seedWhiteboard";
+import { buildTauriArtifactFrameUrl } from "../../services/tauriBridge";
 import {
   ArtifactCard,
   ArtifactList,
@@ -24,6 +25,7 @@ import {
   buildSandboxedHtmlSrcDoc,
   canOpenArtifactFullscreen,
   classifyArtifact,
+  isArtifactEscapeMessage,
 } from "./artifactPreview";
 
 function assert(condition: boolean, message: string): asserts condition {
@@ -254,6 +256,66 @@ export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
     assert(classified.kind === "html", "demo HTML artifact classifies as html");
     assert(classified.html.includes("Sprint Telemetry Report"), "demo HTML artifact includes expected report content");
     assert(!classified.html.includes("\u2014"), "demo HTML artifact contains zero em-dashes");
+  }
+  passed += 1;
+
+  // 7. Fullscreen HTML Escape bridge & Tauri custom-protocol URL selection.
+  {
+    const rawDoc = "<!doctype html><html><head><title>A</title></head><body>Hi</body></html>";
+    const withoutEsc = buildSandboxedHtmlSrcDoc(rawDoc);
+    assert(!withoutEsc.includes("acr:artifact-escape"), "inline srcDoc omits Escape bridge when no token passed");
+
+    const withEsc = buildSandboxedHtmlSrcDoc(rawDoc, "tok_abcdef1234");
+    assert(withEsc.includes("acr:artifact-escape") && withEsc.includes("tok_abcdef1234"), "fullscreen srcDoc injects scoped Escape bridge");
+    assert(isArtifactEscapeMessage({ type: "acr:artifact-escape", token: "tok_abcdef1234" }, "tok_abcdef1234"), "accepts matching Escape message");
+    assert(!isArtifactEscapeMessage({ type: "acr:artifact-escape", token: "wrong_token" }, "tok_abcdef1234"), "rejects mismatched Escape token");
+    assert(!isArtifactEscapeMessage({ type: "other", token: "tok_abcdef1234" }, "tok_abcdef1234"), "rejects unrelated postMessage type");
+
+    // Outside Tauri runtime, buildTauriArtifactFrameUrl returns null so srcDoc is used.
+    assert(buildTauriArtifactFrameUrl("proj-1", "art-1", "tok_abcdef1234") === null, "returns null outside Tauri runtime");
+
+    // Inside Tauri runtime, ArtifactView loads HTML via acr-artifact protocol src instead of srcDoc.
+    const prevWindow = globalThis.window;
+    try {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: {
+          __TAURI_INTERNALS__: {
+            invoke: async () => undefined,
+            convertFileSrc: (filePath: string, protocol = "asset") =>
+              `http://${protocol}.localhost/${encodeURIComponent(filePath)}`,
+          },
+        },
+      });
+      const frameUrl = buildTauriArtifactFrameUrl("proj-1", "art-1", "tok_abcdef1234");
+      assert(
+        frameUrl === "http://acr-artifact.localhost/proj-1%2Fart-1?escapeToken=tok_abcdef1234",
+        `builds acr-artifact protocol URL with escapeToken (got ${String(frameUrl)})`,
+      );
+      const tauriMarkup = renderToStaticMarkup(
+        <ArtifactView
+          content={{ kind: "html", html: rawDoc }}
+          title="Demo HTML"
+          large
+          htmlMode="rendered"
+          artifact={{ projectId: "proj-1", artifactId: "art-1" }}
+          onIframeEscape={() => undefined}
+        />,
+      );
+      assert(
+        tauriMarkup.includes('src="http://acr-artifact.localhost/proj-1%2Fart-1?escapeToken='),
+        "Tauri ArtifactView uses acr-artifact protocol src to bypass inherited main-window script-src",
+      );
+      assert(!tauriMarkup.includes("srcDoc=") && !tauriMarkup.includes("srcdoc="), "Tauri ArtifactView omits srcDoc when protocol src is active");
+      assert(tauriMarkup.includes('sandbox="allow-scripts"'), "Tauri protocol iframe still enforces strict sandbox=allow-scripts");
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: prevWindow,
+      });
+    }
   }
   passed += 1;
 

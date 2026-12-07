@@ -59,7 +59,7 @@ Tune every visual and desktop behavior inside **Guildhouse Settings** (`Ctrl/Cmd
 
 - **Display & Window Controls:** Freely resize the desktop window down to safe minimum bounds (`960x600`, persisted across restarts with multi-monitor clamping), toggle **Native Fullscreen** (`F11` / `Ctrl+Cmd+F` or in **Settings -> Appearance & Audio -> Window**), scale the interface (`80%` to `150%`), and pick High / Balanced / GPU Saver frame pacing.
 - **Audio & Background Alerts:** Optional theme-matched ambient soundscapes, per-event chimes, background desktop notifications, and Windows AC Keep-Awake while turns run.
-- **Automatic Update Checks:** On startup (configurable), the desktop app checks GitHub Releases for newer versions and surfaces a clickable **`Update vX.Y.Z`** HUD indicator that opens **Settings -> About**, where you can inspect release notes, check manually, and download verified installers.
+- **Automatic Update Checks:** On startup (configurable), the desktop app checks GitHub Releases for newer versions and surfaces a clickable **`Update vX.Y.Z`** HUD indicator that opens **Settings -> About**, where you can inspect release notes, check manually, and open validated GitHub Release download links (with `SHA256SUMS.txt` published alongside each release for installer checksum verification).
 
 ![Guildhouse Settings: About, Version Info, and Updates](./docs/images/en-settings-about.png)
 

@@ -12,6 +12,8 @@ const REPO_OWNER: &str = "KCFindstr";
 const REPO_NAME: &str = "agent-connect";
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/KCFindstr/agent-connect/releases/latest";
+const RELEASES_LIST_API_URL: &str =
+    "https://api.github.com/repos/KCFindstr/agent-connect/releases?per_page=10";
 const MAX_RELEASE_BODY_BYTES: usize = 512 * 1024;
 const MAX_RELEASE_NOTES_CHARS: usize = 420;
 const MAX_RELEASE_NAME_CHARS: usize = 120;
@@ -349,30 +351,24 @@ pub(crate) fn map_http_error_status(status: StatusCode) -> UpdateUnavailableReas
     }
 }
 
-pub(crate) fn evaluate_release_payload(
-    body: &[u8],
-    current_version_raw: &str,
+pub(crate) fn release_api_url_for_version(current_version_raw: &str) -> (&'static str, bool) {
+    if parse_semver(current_version_raw).is_some_and(|v| !v.pre.is_empty()) {
+        // Prerelease builds query the releases feed so newer RCs/betas and the final stable
+        // release are all discoverable (GitHub's /releases/latest omits prereleases).
+        (RELEASES_LIST_API_URL, true)
+    } else {
+        (LATEST_RELEASE_API_URL, false)
+    }
+}
+
+fn evaluate_release_record(
+    release: &GitHubLatestRelease,
+    current: &Version,
     target_os: &str,
     target_arch: &str,
     checked_at: String,
 ) -> UpdateCheckResult {
-    let Some(current) = parse_semver(current_version_raw) else {
-        return unavailable_result(
-            current_version_raw,
-            UpdateUnavailableReason::InvalidResponse,
-            checked_at,
-        );
-    };
     let current_str = current.to_string();
-
-    let Ok(release) = serde_json::from_slice::<GitHubLatestRelease>(body) else {
-        return unavailable_result(
-            &current_str,
-            UpdateUnavailableReason::InvalidResponse,
-            checked_at,
-        );
-    };
-
     if release.draft {
         return unavailable_result(
             &current_str,
@@ -400,7 +396,7 @@ pub(crate) fn evaluate_release_payload(
     let latest_str = latest.to_string();
     let skip_prerelease = release.prerelease && current.pre.is_empty();
 
-    if !skip_prerelease && is_newer_version(&current, &latest) {
+    if !skip_prerelease && is_newer_version(current, &latest) {
         let (download_url, download_asset_name) =
             match pick_platform_asset(&release.assets, target_os, target_arch) {
                 Some((url, name)) => (Some(url), Some(name)),
@@ -446,6 +442,100 @@ pub(crate) fn evaluate_release_payload(
     }
 }
 
+pub(crate) fn evaluate_release_payload(
+    body: &[u8],
+    current_version_raw: &str,
+    target_os: &str,
+    target_arch: &str,
+    checked_at: String,
+) -> UpdateCheckResult {
+    let Some(current) = parse_semver(current_version_raw) else {
+        return unavailable_result(
+            current_version_raw,
+            UpdateUnavailableReason::InvalidResponse,
+            checked_at,
+        );
+    };
+    let current_str = current.to_string();
+
+    let Ok(release) = serde_json::from_slice::<GitHubLatestRelease>(body) else {
+        return unavailable_result(
+            &current_str,
+            UpdateUnavailableReason::InvalidResponse,
+            checked_at,
+        );
+    };
+
+    evaluate_release_record(&release, &current, target_os, target_arch, checked_at)
+}
+
+pub(crate) fn evaluate_releases_list_payload(
+    body: &[u8],
+    current_version_raw: &str,
+    target_os: &str,
+    target_arch: &str,
+    checked_at: String,
+) -> UpdateCheckResult {
+    let Some(current) = parse_semver(current_version_raw) else {
+        return unavailable_result(
+            current_version_raw,
+            UpdateUnavailableReason::InvalidResponse,
+            checked_at,
+        );
+    };
+    let current_str = current.to_string();
+
+    let Ok(releases) = serde_json::from_slice::<Vec<GitHubLatestRelease>>(body) else {
+        return unavailable_result(
+            &current_str,
+            UpdateUnavailableReason::InvalidResponse,
+            checked_at,
+        );
+    };
+
+    let allow_prerelease = !current.pre.is_empty();
+    let mut best: Option<(Version, &GitHubLatestRelease)> = None;
+    let mut saw_non_draft = false;
+
+    for release in &releases {
+        if release.draft {
+            continue;
+        }
+        saw_non_draft = true;
+        if release.prerelease && !allow_prerelease {
+            continue;
+        }
+        let Some(version) = parse_semver(&release.tag_name) else {
+            continue;
+        };
+        if validate_github_release_url(&release.html_url).is_none() {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_ver, _)| is_newer_version(best_ver, &version))
+        {
+            best = Some((version, release));
+        }
+    }
+
+    match best {
+        Some((_, release)) => {
+            evaluate_release_record(release, &current, target_os, target_arch, checked_at)
+        }
+        None if !saw_non_draft => unavailable_result(
+            &current_str,
+            UpdateUnavailableReason::NotPublished,
+            checked_at,
+        ),
+        None => unavailable_result(
+            &current_str,
+            UpdateUnavailableReason::InvalidResponse,
+            checked_at,
+        ),
+    }
+}
+
 fn build_http_client(current_version: &str) -> Option<reqwest::Client> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 2 {
@@ -469,24 +559,52 @@ fn build_http_client(current_version: &str) -> Option<reqwest::Client> {
         .ok()
 }
 
-async fn read_bounded_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|len| len as usize > MAX_RELEASE_BODY_BYTES)
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if bytes.len().saturating_add(chunk.len()) > MAX_RELEASE_BODY_BYTES {
-            return None;
+fn accumulate_bounded_chunk<E>(
+    bytes: &mut Vec<u8>,
+    chunk: Result<Option<&[u8]>, E>,
+    max_bytes: usize,
+) -> Result<bool, UpdateUnavailableReason> {
+    match chunk {
+        Ok(Some(data)) => {
+            if bytes.len().saturating_add(data.len()) > max_bytes {
+                return Err(UpdateUnavailableReason::InvalidResponse);
+            }
+            bytes.extend_from_slice(data);
+            Ok(true)
         }
-        bytes.extend_from_slice(&chunk);
+        Ok(None) => Ok(false),
+        Err(_) => Err(UpdateUnavailableReason::Network),
     }
-    Some(bytes)
 }
 
-async fn check_for_updates_from_url(api_url: &str, current_version: &str) -> UpdateCheckResult {
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, UpdateUnavailableReason> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RELEASE_BODY_BYTES as u64)
+    {
+        return Err(UpdateUnavailableReason::InvalidResponse);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let next = response.chunk().await;
+        let step = accumulate_bounded_chunk(
+            &mut bytes,
+            next.as_ref().map(|opt| opt.as_deref()),
+            MAX_RELEASE_BODY_BYTES,
+        )?;
+        if !step {
+            return Ok(bytes);
+        }
+    }
+}
+
+async fn check_for_updates_from_url(
+    api_url: &str,
+    is_list_endpoint: bool,
+    current_version: &str,
+) -> UpdateCheckResult {
     let checked_at = Utc::now().to_rfc3339();
     let Some(client) = build_http_client(current_version) else {
         return unavailable_result(current_version, UpdateUnavailableReason::Network, checked_at);
@@ -517,21 +635,28 @@ async fn check_for_updates_from_url(api_url: &str, current_version: &str) -> Upd
         );
     }
 
-    let Some(body) = read_bounded_body(response).await else {
-        return unavailable_result(
-            current_version,
-            UpdateUnavailableReason::InvalidResponse,
-            checked_at,
-        );
+    let body = match read_bounded_body(response).await {
+        Ok(body) => body,
+        Err(reason) => return unavailable_result(current_version, reason, checked_at),
     };
 
-    evaluate_release_payload(
-        &body,
-        current_version,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        checked_at,
-    )
+    if is_list_endpoint {
+        evaluate_releases_list_payload(
+            &body,
+            current_version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            checked_at,
+        )
+    } else {
+        evaluate_release_payload(
+            &body,
+            current_version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            checked_at,
+        )
+    }
 }
 
 #[tauri::command]
@@ -539,7 +664,9 @@ pub(crate) async fn check_for_updates(
     window: WebviewWindow,
 ) -> Result<UpdateCheckResult, CoreRejection> {
     require_main_window(window.label())?;
-    Ok(check_for_updates_from_url(LATEST_RELEASE_API_URL, env!("CARGO_PKG_VERSION")).await)
+    let current_version = env!("CARGO_PKG_VERSION");
+    let (api_url, is_list_endpoint) = release_api_url_for_version(current_version);
+    Ok(check_for_updates_from_url(api_url, is_list_endpoint, current_version).await)
 }
 
 #[cfg(test)]
@@ -852,5 +979,87 @@ mod tests {
         let truncated = sanitize_text(&long_notes, MAX_RELEASE_NOTES_CHARS, true).unwrap();
         assert_eq!(truncated.chars().count(), MAX_RELEASE_NOTES_CHARS);
         assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn prerelease_builds_query_releases_list_and_discover_next_rc_or_stable() {
+        assert_eq!(
+            release_api_url_for_version("0.1.0"),
+            (LATEST_RELEASE_API_URL, false)
+        );
+        assert_eq!(
+            release_api_url_for_version("0.2.0-rc.1"),
+            (RELEASES_LIST_API_URL, true)
+        );
+
+        let list_payload = serde_json::to_vec(&serde_json::json!([
+            {
+                "tag_name": "v0.9.0",
+                "html_url": "https://github.com/KCFindstr/agent-connect/releases/tag/v0.9.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.2.0-rc.2",
+                "name": "v0.2.0 RC 2",
+                "html_url": "https://github.com/KCFindstr/agent-connect/releases/tag/v0.2.0-rc.2",
+                "draft": false,
+                "prerelease": true,
+                "assets": []
+            },
+            {
+                "tag_name": "v0.1.0",
+                "html_url": "https://github.com/KCFindstr/agent-connect/releases/tag/v0.1.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+            }
+        ]))
+        .unwrap();
+
+        let rc1_res = evaluate_releases_list_payload(
+            &list_payload,
+            "0.2.0-rc.1",
+            "windows",
+            "x86_64",
+            "2026-12-06T13:00:00Z".into(),
+        );
+        assert_eq!(rc1_res.status, UpdateCheckStatus::UpdateAvailable);
+        assert_eq!(rc1_res.latest_version.as_deref(), Some("0.2.0-rc.2"));
+
+        let stable_res = evaluate_releases_list_payload(
+            &list_payload,
+            "0.1.0",
+            "windows",
+            "x86_64",
+            "2026-12-06T13:00:00Z".into(),
+        );
+        assert_eq!(stable_res.status, UpdateCheckStatus::UpToDate);
+        assert_eq!(stable_res.latest_version.as_deref(), Some("0.1.0"));
+    }
+
+    #[test]
+    fn bounded_chunk_reader_propagates_network_and_size_errors() {
+        let mut buf = Vec::new();
+        assert_eq!(
+            accumulate_bounded_chunk::<&str>(&mut buf, Ok(Some(b"{\"ok\":true}")), 64),
+            Ok(true)
+        );
+        // A mid-stream transport failure must propagate Network instead of returning partial bytes.
+        assert_eq!(
+            accumulate_bounded_chunk(&mut buf, Err("connection reset"), 64),
+            Err(UpdateUnavailableReason::Network)
+        );
+        // Oversized chunks reject with InvalidResponse.
+        assert_eq!(
+            accumulate_bounded_chunk::<&str>(&mut buf, Ok(Some(&[b'x'; 80])), 64),
+            Err(UpdateUnavailableReason::InvalidResponse)
+        );
+        // Clean EOF finishes normally.
+        assert_eq!(
+            accumulate_bounded_chunk::<&str>(&mut buf, Ok(None), 64),
+            Ok(false)
+        );
     }
 }

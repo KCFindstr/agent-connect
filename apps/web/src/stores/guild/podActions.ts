@@ -292,15 +292,23 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
           const outcome = await origin.client.setProjectApprovalMode(projectId, mode);
           const current = get().snapshot;
           if (!current || !isScopeOriginActive(get, origin)) return;
+          const currentPod = findPod(current, projectId);
+          // Reject stale responses from an older policy revision (for example after another
+          // client updated this project back to the previous mode at a higher policyRevision).
+          if (currentPod && outcome.pod.policyRevision < currentPod.policyRevision) {
+            return;
+          }
           // Every seat in the answer, skipped ones included: they report the mode they kept.
           const answered = outcome.seats.filter((seat) => untouched(seat.seatId, findSeat(current, seat.seatId)?.approvalMode));
-          const currentPod = findPod(current, projectId);
           const podShown = currentPod?.defaultApprovalMode ?? null;
-          const adoptPod = podShown === mode || podShown === (pod.defaultApprovalMode ?? null);
+          const adoptPod =
+            (currentPod !== null && outcome.pod.policyRevision > currentPod.policyRevision) ||
+            podShown === mode ||
+            podShown === (pod.defaultApprovalMode ?? null);
           const podMode = adoptPod ? outcome.pod.defaultApprovalMode : podShown;
           const podPatch: Partial<ProjectPod> =
             adoptPod && currentPod
-              ? { defaultApprovalMode: podMode, policyRevision: Math.max(currentPod.policyRevision, outcome.pod.policyRevision) }
+              ? { defaultApprovalMode: podMode, policyRevision: outcome.pod.policyRevision }
               : { defaultApprovalMode: podMode };
           set({ snapshot: withModes(current, podPatch, new Map(answered.map((seat) => [seat.seatId, seat.approvalMode]))) });
           const applied = outcome.seats.filter((seat) => seat.skipped === null);
@@ -316,11 +324,13 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
           if (!isScopeOriginActive(get, origin)) return;
           const current = get().snapshot;
           if (current) {
-            // Undo only what still shows this change, so a newer edit is never rolled back.
+            // Undo only what still shows this change and has not advanced to a newer server revision.
             const podNow = findPod(current, projectId);
-            const restore = new Map([...previous].filter(([seatId]) => targets.has(seatId) && findSeat(current, seatId)?.approvalMode === targets.get(seatId)));
-            const podMode = podNow?.defaultApprovalMode === mode ? pod.defaultApprovalMode : (podNow?.defaultApprovalMode ?? null);
-            set({ snapshot: withModes(current, { defaultApprovalMode: podMode }, restore) });
+            if (!podNow || podNow.policyRevision <= pod.policyRevision) {
+              const restore = new Map([...previous].filter(([seatId]) => targets.has(seatId) && findSeat(current, seatId)?.approvalMode === targets.get(seatId)));
+              const podMode = podNow?.defaultApprovalMode === mode ? pod.defaultApprovalMode : (podNow?.defaultApprovalMode ?? null);
+              set({ snapshot: withModes(current, { defaultApprovalMode: podMode }, restore) });
+            }
           }
           reportError(error);
           // A newer edit to the same value looks like this one, so the daemon's own state settles the screen.

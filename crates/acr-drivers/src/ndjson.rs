@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::protocol::{DriverError, DriverResult};
 
-/// Default maximum NDJSON line length (`64 MiB`, per `docs/protocol-notes.md` §4).
+/// Default maximum NDJSON line length (`64 MiB`, see `docs/architecture.md`).
 pub const MAX_NDJSON_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Result of reading one NDJSON frame from a stdio stream.

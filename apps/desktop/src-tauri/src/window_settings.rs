@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use acr_core::error::{CoreError, CoreRejection, RejectionCode};
 use serde::{Deserialize, Serialize};
 use tauri::{
-    Emitter, LogicalPosition, LogicalSize, Manager, Monitor, State, Url, WebviewWindow, Window,
-    WindowEvent,
+    Emitter, LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, State,
+    Url, WebviewWindow, Window, WindowEvent,
 };
 use tauri_plugin_notification::NotificationExt;
 
@@ -17,7 +17,7 @@ pub(crate) const MIN_WINDOW_WIDTH: u32 = 960;
 pub(crate) const MIN_WINDOW_HEIGHT: u32 = 600;
 pub(crate) const MAX_WINDOW_WIDTH: u32 = 7680;
 pub(crate) const MAX_WINDOW_HEIGHT: u32 = 4320;
-const WINDOW_STATE_SCHEMA_VERSION: u32 = 1;
+const WINDOW_STATE_SCHEMA_VERSION: u32 = 2;
 const WINDOW_STATE_FILE: &str = "window-state.json";
 const MAX_WINDOW_STATE_BYTES: u64 = 16 * 1024;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
@@ -27,12 +27,66 @@ fn default_schema_version() -> u32 {
     WINDOW_STATE_SCHEMA_VERSION
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LogicalRect {
+/// Monitor work area in the platform's unified desktop coordinate space:
+/// physical desktop pixels on Windows/Linux (`coords_are_physical = true`),
+/// logical Cocoa desktop points on macOS (`coords_are_physical = false`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DesktopWorkArea {
     pub(crate) x: i32,
     pub(crate) y: i32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) scale_factor: f64,
+    pub(crate) coords_are_physical: bool,
+}
+
+impl DesktopWorkArea {
+    fn safe_scale(&self) -> f64 {
+        if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        }
+    }
+
+    fn logical_width(&self) -> u32 {
+        if self.coords_are_physical {
+            (f64::from(self.width) / self.safe_scale())
+                .floor()
+                .max(1.0) as u32
+        } else {
+            self.width.max(1)
+        }
+    }
+
+    fn logical_height(&self) -> u32 {
+        if self.coords_are_physical {
+            (f64::from(self.height) / self.safe_scale())
+                .floor()
+                .max(1.0) as u32
+        } else {
+            self.height.max(1)
+        }
+    }
+
+    fn size_to_desktop_units(&self, logical_w: u32, logical_h: u32) -> (u32, u32) {
+        if self.coords_are_physical {
+            let scale = self.safe_scale();
+            let w = (f64::from(logical_w) * scale).round().max(1.0) as u32;
+            let h = (f64::from(logical_h) * scale).round().max(1.0) as u32;
+            (w, h)
+        } else {
+            (logical_w.max(1), logical_h.max(1))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DesktopRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,20 +146,20 @@ pub(crate) fn window_state_path(data_dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn effective_min_size(
-    work_area: Option<LogicalRect>,
+    work_area: Option<DesktopWorkArea>,
     frame_overhead: (u32, u32),
 ) -> (u32, u32) {
     match work_area {
         Some(area) => {
-            let avail_w = area.width.saturating_sub(frame_overhead.0).max(1);
-            let avail_h = area.height.saturating_sub(frame_overhead.1).max(1);
+            let avail_w = area.logical_width().saturating_sub(frame_overhead.0).max(1);
+            let avail_h = area.logical_height().saturating_sub(frame_overhead.1).max(1);
             (MIN_WINDOW_WIDTH.min(avail_w), MIN_WINDOW_HEIGHT.min(avail_h))
         }
         None => (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
     }
 }
 
-fn intersection_area(a: LogicalRect, b: LogicalRect) -> u64 {
+fn intersection_area(a: DesktopRect, b: DesktopRect) -> u64 {
     let a_left = i64::from(a.x);
     let a_top = i64::from(a.y);
     let a_right = a_left + i64::from(a.width);
@@ -123,20 +177,31 @@ fn intersection_area(a: LogicalRect, b: LogicalRect) -> u64 {
 
 pub(crate) fn select_target_work_area(
     bounds: NormalWindowBounds,
-    monitors: &[LogicalRect],
-    fallback: Option<LogicalRect>,
-) -> Option<LogicalRect> {
+    monitors: &[DesktopWorkArea],
+    fallback: Option<DesktopWorkArea>,
+) -> Option<DesktopWorkArea> {
     if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
-        let candidate = LogicalRect {
-            x,
-            y,
-            width: bounds.width.clamp(1, MAX_WINDOW_WIDTH),
-            height: bounds.height.clamp(1, MAX_WINDOW_HEIGHT),
-        };
+        let clamped_w = bounds.width.clamp(1, MAX_WINDOW_WIDTH);
+        let clamped_h = bounds.height.clamp(1, MAX_WINDOW_HEIGHT);
         if let Some((best, area)) = monitors
             .iter()
             .copied()
-            .map(|monitor| (monitor, intersection_area(candidate, monitor)))
+            .map(|monitor| {
+                let (cand_w, cand_h) = monitor.size_to_desktop_units(clamped_w, clamped_h);
+                let candidate = DesktopRect {
+                    x,
+                    y,
+                    width: cand_w,
+                    height: cand_h,
+                };
+                let monitor_rect = DesktopRect {
+                    x: monitor.x,
+                    y: monitor.y,
+                    width: monitor.width,
+                    height: monitor.height,
+                };
+                (monitor, intersection_area(candidate, monitor_rect))
+            })
             .max_by_key(|(_, area)| *area)
         {
             if area > 0 {
@@ -149,7 +214,7 @@ pub(crate) fn select_target_work_area(
 
 pub(crate) fn clamp_normal_bounds(
     bounds: NormalWindowBounds,
-    work_area: Option<LogicalRect>,
+    work_area: Option<DesktopWorkArea>,
     frame_overhead: (u32, u32),
 ) -> NormalWindowBounds {
     let Some(area) = work_area else {
@@ -164,16 +229,20 @@ pub(crate) fn clamp_normal_bounds(
         return NormalWindowBounds { width, height, x, y };
     };
 
-    let avail_inner_w = area.width.saturating_sub(frame_overhead.0).max(1);
-    let avail_inner_h = area.height.saturating_sub(frame_overhead.1).max(1);
+    let avail_inner_w = area.logical_width().saturating_sub(frame_overhead.0).max(1);
+    let avail_inner_h = area.logical_height().saturating_sub(frame_overhead.1).max(1);
     let max_w = avail_inner_w.min(MAX_WINDOW_WIDTH).max(1);
     let max_h = avail_inner_h.min(MAX_WINDOW_HEIGHT).max(1);
     let (min_w, min_h) = effective_min_size(Some(area), frame_overhead);
     let width = bounds.width.clamp(min_w.min(max_w), max_w);
     let height = bounds.height.clamp(min_h.min(max_h), max_h);
 
-    let outer_w = width.saturating_add(frame_overhead.0).min(area.width);
-    let outer_h = height.saturating_add(frame_overhead.1).min(area.height);
+    let (outer_w_units, outer_h_units) = area.size_to_desktop_units(
+        width.saturating_add(frame_overhead.0),
+        height.saturating_add(frame_overhead.1),
+    );
+    let outer_w = outer_w_units.min(area.width);
+    let outer_h = outer_h_units.min(area.height);
     let max_x = i64::from(area.x) + i64::from(area.width.saturating_sub(outer_w));
     let max_y = i64::from(area.y) + i64::from(area.height.saturating_sub(outer_h));
     let min_x = i64::from(area.x);
@@ -222,33 +291,53 @@ fn save_window_state_to_path(path: &Path, state: &PersistedWindowState) -> std::
     Ok(())
 }
 
-fn monitor_work_area_logical(monitor: &Monitor) -> LogicalRect {
+fn monitor_work_area(monitor: &Monitor) -> DesktopWorkArea {
     let scale = monitor.scale_factor();
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     let area = monitor.work_area();
-    let pos = area.position.to_logical::<f64>(scale);
-    let size = area.size.to_logical::<f64>(scale);
-    LogicalRect {
-        x: pos.x.round() as i32,
-        y: pos.y.round() as i32,
-        width: size.width.floor().max(1.0) as u32,
-        height: size.height.floor().max(1.0) as u32,
+    #[cfg(target_os = "macos")]
+    {
+        let pos = area.position.to_logical::<f64>(scale);
+        let size = area.size.to_logical::<f64>(scale);
+        DesktopWorkArea {
+            x: pos.x.round() as i32,
+            y: pos.y.round() as i32,
+            width: size.width.floor().max(1.0) as u32,
+            height: size.height.floor().max(1.0) as u32,
+            scale_factor: scale,
+            coords_are_physical: false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        DesktopWorkArea {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width.max(1),
+            height: area.size.height.max(1),
+            scale_factor: scale,
+            coords_are_physical: true,
+        }
     }
 }
 
-fn collect_monitor_areas(window: &WebviewWindow) -> (Vec<LogicalRect>, Option<LogicalRect>) {
+fn collect_monitor_areas(window: &WebviewWindow) -> (Vec<DesktopWorkArea>, Option<DesktopWorkArea>) {
     let monitors = window
         .available_monitors()
         .unwrap_or_default()
         .iter()
-        .map(monitor_work_area_logical)
+        .map(monitor_work_area)
         .collect::<Vec<_>>();
     let fallback = window
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| window.primary_monitor().ok().flatten())
-        .map(|monitor| monitor_work_area_logical(&monitor));
+        .map(|monitor| monitor_work_area(&monitor));
     (monitors, fallback)
 }
 
@@ -289,10 +378,14 @@ fn capture_live_normal_bounds(window: &WebviewWindow) -> Option<NormalWindowBoun
     let (x, y) = window
         .outer_position()
         .ok()
-        .map(|pos| pos.to_logical::<f64>(scale))
         .and_then(|pos| {
-            let rx = pos.x.round() as i32;
-            let ry = pos.y.round() as i32;
+            #[cfg(target_os = "macos")]
+            let (rx, ry) = {
+                let logical = pos.to_logical::<f64>(scale);
+                (logical.x.round() as i32, logical.y.round() as i32)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (rx, ry) = (pos.x, pos.y);
             // Ignore Win32 iconic/minimized sentinel coordinates (-32000).
             if rx <= -16_000 || ry <= -16_000 {
                 None
@@ -309,9 +402,47 @@ fn capture_live_normal_bounds(window: &WebviewWindow) -> Option<NormalWindowBoun
     })
 }
 
-fn apply_min_size(window: &WebviewWindow, work_area: Option<LogicalRect>, overhead: (u32, u32)) {
+fn apply_min_size(window: &WebviewWindow, work_area: Option<DesktopWorkArea>, overhead: (u32, u32)) {
     let (min_w, min_h) = effective_min_size(work_area, overhead);
     let _ = window.set_min_size(Some(LogicalSize::new(f64::from(min_w), f64::from(min_h))));
+}
+
+fn apply_normal_bounds(
+    window: &WebviewWindow,
+    bounds: NormalWindowBounds,
+    target_area: Option<DesktopWorkArea>,
+    center_if_unpositioned: bool,
+) {
+    let use_physical = target_area
+        .map(|area| area.coords_are_physical)
+        .unwrap_or(!cfg!(target_os = "macos"));
+    if use_physical {
+        // Move in unified physical desktop coordinates first so mixed-DPI Windows moves land
+        // on the intended monitor without current-monitor scale distortion, then size using the
+        // target monitor's scale factor directly.
+        if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+            let _ = window.set_position(PhysicalPosition::new(x, y));
+        }
+        let target_scale = target_area
+            .map(|area| area.safe_scale())
+            .unwrap_or_else(|| safe_scale_factor(window));
+        let phys_w = (f64::from(bounds.width) * target_scale).round().max(1.0) as u32;
+        let phys_h = (f64::from(bounds.height) * target_scale).round().max(1.0) as u32;
+        let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
+        if (bounds.x.is_none() || bounds.y.is_none()) && center_if_unpositioned {
+            let _ = window.center();
+        }
+    } else {
+        let _ = window.set_size(LogicalSize::new(
+            f64::from(bounds.width),
+            f64::from(bounds.height),
+        ));
+        if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+            let _ = window.set_position(LogicalPosition::new(f64::from(x), f64::from(y)));
+        } else if center_if_unpositioned {
+            let _ = window.center();
+        }
+    }
 }
 
 struct WindowStateInner {
@@ -324,13 +455,18 @@ struct WindowStateInner {
     reconciling: bool,
 }
 
-pub(crate) struct WindowStateManager(Mutex<WindowStateInner>);
+pub(crate) struct WindowStateManager {
+    inner: Mutex<WindowStateInner>,
+    /// Serializes disk writes so an earlier debounced save can never overwrite a newer flush
+    /// or contend on the `.json.tmp` staging file.
+    write_lock: Mutex<()>,
+}
 
 struct ReconcileGuard<'a>(&'a WindowStateManager);
 
 impl Drop for ReconcileGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.0 .0.lock() {
+        if let Ok(mut inner) = self.0.inner.lock() {
             inner.reconciling = false;
         }
     }
@@ -341,38 +477,47 @@ impl WindowStateManager {
         let loaded = load_window_state_from_path(&path);
         let has_persisted_file = loaded.is_some();
         let state = loaded.unwrap_or_default();
-        Self(Mutex::new(WindowStateInner {
-            path: Some(path),
-            state,
-            has_persisted_file,
-            last_emitted_fullscreen: None,
-            save_generation: 0,
-            dirty: false,
-            reconciling: false,
-        }))
+        Self {
+            inner: Mutex::new(WindowStateInner {
+                path: Some(path),
+                state,
+                has_persisted_file,
+                last_emitted_fullscreen: None,
+                save_generation: 0,
+                dirty: false,
+                reconciling: false,
+            }),
+            write_lock: Mutex::new(()),
+        }
     }
 
     #[cfg(test)]
     fn in_memory(state: PersistedWindowState) -> Self {
-        Self(Mutex::new(WindowStateInner {
-            path: None,
-            state,
-            has_persisted_file: true,
-            last_emitted_fullscreen: None,
-            save_generation: 0,
-            dirty: false,
-            reconciling: false,
-        }))
+        Self {
+            inner: Mutex::new(WindowStateInner {
+                path: None,
+                state,
+                has_persisted_file: true,
+                last_emitted_fullscreen: None,
+                save_generation: 0,
+                dirty: false,
+                reconciling: false,
+            }),
+            write_lock: Mutex::new(()),
+        }
     }
 
     fn begin_reconcile(&self) -> Option<ReconcileGuard<'_>> {
-        let mut inner = self.0.lock().ok()?;
+        let mut inner = self.inner.lock().ok()?;
         inner.reconciling = true;
         Some(ReconcileGuard(self))
     }
 
     fn is_reconciling(&self) -> bool {
-        self.0.lock().map(|inner| inner.reconciling).unwrap_or(false)
+        self.inner
+            .lock()
+            .map(|inner| inner.reconciling)
+            .unwrap_or(false)
     }
 
     fn record_windowed_geometry(
@@ -380,7 +525,7 @@ impl WindowStateManager {
         maximized: bool,
         normal_bounds: Option<NormalWindowBounds>,
     ) -> Option<u64> {
-        let mut inner = self.0.lock().ok()?;
+        let mut inner = self.inner.lock().ok()?;
         if inner.state.fullscreen {
             return None;
         }
@@ -406,7 +551,7 @@ impl WindowStateManager {
     }
 
     fn reconcile_external_fullscreen(&self, live_fullscreen: bool) -> Option<bool> {
-        let mut inner = self.0.lock().ok()?;
+        let mut inner = self.inner.lock().ok()?;
         let changed_state = inner.state.fullscreen != live_fullscreen;
         let changed_emit = inner.last_emitted_fullscreen != Some(live_fullscreen);
         if !changed_state && !changed_emit {
@@ -421,13 +566,21 @@ impl WindowStateManager {
         Some(live_fullscreen)
     }
 
-    fn flush_if_generation(&self, generation: u64) {
+    fn flush_locked(&self, expected_generation: Option<u64>) {
+        let Ok(_write_guard) = self.write_lock.lock() else {
+            return;
+        };
         let payload = {
-            let Ok(mut inner) = self.0.lock() else {
+            let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
-            if !inner.dirty || inner.save_generation != generation {
+            if !inner.dirty {
                 return;
+            }
+            if let Some(gen) = expected_generation {
+                if inner.save_generation != gen {
+                    return;
+                }
             }
             let Some(path) = inner.path.clone() else {
                 inner.dirty = false;
@@ -439,22 +592,12 @@ impl WindowStateManager {
         let _ = save_window_state_to_path(&payload.0, &payload.1);
     }
 
+    fn flush_if_generation(&self, generation: u64) {
+        self.flush_locked(Some(generation));
+    }
+
     fn flush_now(&self) {
-        let payload = {
-            let Ok(mut inner) = self.0.lock() else {
-                return;
-            };
-            if !inner.dirty {
-                return;
-            }
-            let Some(path) = inner.path.clone() else {
-                inner.dirty = false;
-                return;
-            };
-            inner.dirty = false;
-            (path, inner.state.clone())
-        };
-        let _ = save_window_state_to_path(&payload.0, &payload.1);
+        self.flush_locked(None);
     }
 
     pub(crate) fn set_fullscreen(
@@ -492,7 +635,7 @@ impl WindowStateManager {
             let overhead = frame_overhead_logical(window);
             let (monitors, fallback) = collect_monitor_areas(window);
             let (saved_normal, should_maximize) = {
-                let inner = self.0.lock().map_err(|_| unavailable())?;
+                let inner = self.inner.lock().map_err(|_| unavailable())?;
                 (inner.state.normal, inner.state.maximized)
             };
             let target_area = select_target_work_area(saved_normal, &monitors, fallback);
@@ -505,21 +648,15 @@ impl WindowStateManager {
                     let _ = window.unmaximize();
                 }
                 let restored = clamp_normal_bounds(saved_normal, target_area, overhead);
-                let _ = window.set_size(LogicalSize::new(
-                    f64::from(restored.width),
-                    f64::from(restored.height),
-                ));
-                if let (Some(x), Some(y)) = (restored.x, restored.y) {
-                    let _ = window.set_position(LogicalPosition::new(f64::from(x), f64::from(y)));
-                }
-                if let Ok(mut inner) = self.0.lock() {
+                apply_normal_bounds(window, restored, target_area, false);
+                if let Ok(mut inner) = self.inner.lock() {
                     inner.state.normal = restored;
                 }
             }
         }
 
         {
-            let mut inner = self.0.lock().map_err(|_| unavailable())?;
+            let mut inner = self.inner.lock().map_err(|_| unavailable())?;
             inner.state.fullscreen = actual;
             inner.last_emitted_fullscreen = Some(actual);
             inner.dirty = true;
@@ -544,7 +681,7 @@ pub(crate) fn init_main_window(window: &WebviewWindow) {
         return;
     };
     let (saved, has_persisted) = {
-        let Ok(inner) = manager.0.lock() else {
+        let Ok(inner) = manager.inner.lock() else {
             return;
         };
         (inner.state.clone(), inner.has_persisted_file)
@@ -559,15 +696,7 @@ pub(crate) fn init_main_window(window: &WebviewWindow) {
     let size_differs_from_default =
         clamped.width != DEFAULT_WINDOW_WIDTH || clamped.height != DEFAULT_WINDOW_HEIGHT;
     if has_persisted || size_differs_from_default {
-        let _ = window.set_size(LogicalSize::new(
-            f64::from(clamped.width),
-            f64::from(clamped.height),
-        ));
-        if let (Some(x), Some(y)) = (clamped.x, clamped.y) {
-            let _ = window.set_position(LogicalPosition::new(f64::from(x), f64::from(y)));
-        } else if size_differs_from_default {
-            let _ = window.center();
-        }
+        apply_normal_bounds(window, clamped, target_area, size_differs_from_default);
     }
 
     if saved.fullscreen {
@@ -577,7 +706,7 @@ pub(crate) fn init_main_window(window: &WebviewWindow) {
     }
 
     let live_fullscreen = window.is_fullscreen().unwrap_or(saved.fullscreen);
-    if let Ok(mut inner) = manager.0.lock() {
+    if let Ok(mut inner) = manager.inner.lock() {
         inner.state.normal = clamped;
         inner.state.fullscreen = live_fullscreen;
         inner.last_emitted_fullscreen = Some(live_fullscreen);
@@ -947,14 +1076,20 @@ mod tests {
         assert_eq!(main["minHeight"], serde_json::json!(MIN_WINDOW_HEIGHT));
     }
 
+    fn logical_area(x: i32, y: i32, width: u32, height: u32) -> DesktopWorkArea {
+        DesktopWorkArea {
+            x,
+            y,
+            width,
+            height,
+            scale_factor: 1.0,
+            coords_are_physical: false,
+        }
+    }
+
     #[test]
     fn clamp_normal_bounds_respects_safe_min_max_and_work_area() {
-        let fhd = LogicalRect {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1040,
-        };
+        let fhd = logical_area(0, 0, 1920, 1040);
         let overhead = (16, 39);
 
         let too_small = clamp_normal_bounds(
@@ -986,12 +1121,7 @@ mod tests {
         assert_eq!((too_large.x, too_large.y), (Some(0), Some(0)));
 
         // Common 1080p laptop at 150% DPI scaling (1280x720 logical, 48px taskbar -> 1280x672).
-        let laptop_720 = LogicalRect {
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 672,
-        };
+        let laptop_720 = logical_area(0, 0, 1280, 672);
         let laptop_default =
             clamp_normal_bounds(NormalWindowBounds::default(), Some(laptop_720), overhead);
         assert_eq!(laptop_default.width, 1280 - 16);
@@ -1007,12 +1137,7 @@ mod tests {
                 x: Some(i32::MIN),
                 y: Some(i32::MAX),
             },
-            Some(LogicalRect {
-                x: -1920,
-                y: 0,
-                width: 10_000,
-                height: 6_000,
-            }),
+            Some(logical_area(-1920, 0, 10_000, 6_000)),
             overhead,
         );
         assert_eq!(extreme.width, MAX_WINDOW_WIDTH);
@@ -1036,23 +1161,10 @@ mod tests {
 
     #[test]
     fn effective_min_size_shrinks_gracefully_for_tiny_displays() {
-        let tiny = LogicalRect {
-            x: 0,
-            y: 0,
-            width: 800,
-            height: 552,
-        };
+        let tiny = logical_area(0, 0, 800, 552);
         assert_eq!(effective_min_size(Some(tiny), (16, 39)), (784, 513));
         assert_eq!(
-            effective_min_size(
-                Some(LogicalRect {
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1040,
-                }),
-                (16, 39),
-            ),
+            effective_min_size(Some(logical_area(0, 0, 1920, 1040)), (16, 39)),
             (MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         );
         assert_eq!(
@@ -1063,18 +1175,8 @@ mod tests {
 
     #[test]
     fn select_target_work_area_picks_largest_overlap_or_fallback() {
-        let primary = LogicalRect {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1040,
-        };
-        let secondary = LogicalRect {
-            x: 1920,
-            y: 0,
-            width: 2560,
-            height: 1400,
-        };
+        let primary = logical_area(0, 0, 1920, 1040);
+        let secondary = logical_area(1920, 0, 2560, 1400);
         let monitors = [primary, secondary];
 
         let on_secondary = NormalWindowBounds {
@@ -1098,6 +1200,62 @@ mod tests {
             select_target_work_area(disconnected, &monitors, Some(primary)),
             Some(primary)
         );
+    }
+
+    #[test]
+    fn mixed_dpi_windows_physical_coords_restore_to_intended_monitor() {
+        // Primary monitor: 1920x1040 at 100% scale; secondary monitor to the right: 2560x1400 at 150%.
+        let primary_100 = DesktopWorkArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+            scale_factor: 1.0,
+            coords_are_physical: true,
+        };
+        let secondary_150 = DesktopWorkArea {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1400,
+            scale_factor: 1.5,
+            coords_are_physical: true,
+        };
+        let monitors = [primary_100, secondary_150];
+
+        // Window saved on secondary (150%) monitor at physical (2040, 120), logical inner 1200x800.
+        let saved = NormalWindowBounds {
+            width: 1200,
+            height: 800,
+            x: Some(2040),
+            y: Some(120),
+        };
+        let selected = select_target_work_area(saved, &monitors, Some(primary_100));
+        assert_eq!(selected, Some(secondary_150));
+
+        // Clamping uses secondary_150's logical dimensions (1706x933) for size and physical rect
+        // [1920..4480) for position, so the window stays on secondary_150 without drifting left.
+        let clamped = clamp_normal_bounds(saved, selected, (16, 39));
+        assert_eq!(clamped.width, 1200);
+        assert_eq!(clamped.height, 800);
+        assert_eq!((clamped.x, clamped.y), (Some(2040), Some(120)));
+
+        // Pushing past the right edge of secondary_150 clamps inside [1920, 4480 - round(1216 * 1.5)].
+        let pushed_right = clamp_normal_bounds(
+            NormalWindowBounds {
+                width: 1200,
+                height: 800,
+                x: Some(4300),
+                y: Some(900),
+            },
+            selected,
+            (16, 39),
+        );
+        let expected_max_x = 1920 + 2560 - ((1200 + 16) as f64 * 1.5).round() as i32;
+        let expected_max_y = 1400 - ((800 + 39) as f64 * 1.5).round() as i32;
+        assert_eq!(pushed_right.x, Some(expected_max_x));
+        assert_eq!(pushed_right.y, Some(expected_max_y));
+        assert!(pushed_right.x.unwrap() >= 1920);
     }
 
     #[test]
@@ -1164,7 +1322,7 @@ mod tests {
         );
         assert!(gen1.is_some());
         {
-            let inner = mgr.0.lock().unwrap();
+            let inner = mgr.inner.lock().unwrap();
             assert!(inner.state.maximized);
             assert_eq!(inner.state.normal, initial_normal);
         }
@@ -1185,7 +1343,7 @@ mod tests {
             None
         );
         {
-            let inner = mgr.0.lock().unwrap();
+            let inner = mgr.inner.lock().unwrap();
             assert!(inner.state.fullscreen);
             assert!(inner.state.maximized);
             assert_eq!(inner.state.normal, initial_normal);
@@ -1194,7 +1352,7 @@ mod tests {
         // Exiting fullscreen preserves both saved normal bounds and prior maximized flag.
         assert_eq!(mgr.reconcile_external_fullscreen(false), Some(false));
         {
-            let inner = mgr.0.lock().unwrap();
+            let inner = mgr.inner.lock().unwrap();
             assert!(!inner.state.fullscreen);
             assert!(inner.state.maximized);
             assert_eq!(inner.state.normal, initial_normal);
@@ -1242,6 +1400,63 @@ mod tests {
         let reloaded = load_window_state_from_path(&path).unwrap();
         assert_eq!(reloaded.normal.width, 1320);
         assert_eq!(reloaded.normal.height, 820);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_flushes_serialize_and_never_revert_newer_state() {
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "acr-window-serial-flush-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = window_state_path(&dir);
+        let mgr = Arc::new(WindowStateManager::load(path.clone()));
+
+        let gen1 = mgr
+            .record_windowed_geometry(
+                false,
+                Some(NormalWindowBounds {
+                    width: 1111,
+                    height: 700,
+                    x: Some(10),
+                    y: Some(10),
+                }),
+            )
+            .unwrap();
+
+        // Hold the write_lock to simulate an active flush, queue a debounced gen1 flush behind it,
+        // then advance state to gen2 and flush immediately once released.
+        let guard = mgr.write_lock.lock().unwrap();
+        let mgr_bg = Arc::clone(&mgr);
+        let handle = std::thread::spawn(move || {
+            mgr_bg.flush_if_generation(gen1);
+        });
+
+        // Give the background thread a brief moment to block on write_lock.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let _gen2 = mgr
+            .record_windowed_geometry(
+                false,
+                Some(NormalWindowBounds {
+                    width: 1400,
+                    height: 860,
+                    x: Some(80),
+                    y: Some(60),
+                }),
+            )
+            .unwrap();
+        drop(guard);
+
+        handle.join().unwrap();
+        mgr.flush_now();
+
+        let reloaded = load_window_state_from_path(&path).unwrap();
+        assert_eq!(reloaded.normal.width, 1400);
+        assert_eq!(reloaded.normal.height, 860);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

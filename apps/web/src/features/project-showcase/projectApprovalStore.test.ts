@@ -132,6 +132,49 @@ export async function runProjectApprovalStoreTests(): Promise<{ passed: number }
     );
     passed += 1;
 
+    // A late response from an older policyRevision must NOT overwrite a newer snapshot even when
+    // another client returned the project to its previous value (ABA revision fence).
+    reset();
+    let releaseLateResponse: ((value: ProjectApprovalModeOutcome) => void) | null = null;
+    let markAnswerStarted: (() => void) | null = null;
+    const answerStarted = new Promise<void>((resolve) => {
+      markAnswerStarted = resolve;
+    });
+    answer = async () =>
+      new Promise<ProjectApprovalModeOutcome>((resolve) => {
+        releaseLateResponse = resolve;
+        markAnswerStarted?.();
+      });
+    const pendingLate = store().setProjectApprovalMode(pod.id, "auto_workspace");
+    await answerStarted;
+    // Deliver a strictly newer snapshot from another client that reverted back to the original mode (`null`) at rev + 2.
+    const newerRev = pod.policyRevision + 2;
+    store().setSnapshot({
+      ...room,
+      projects: room.projects.map((project) =>
+        project.id === pod.id ? { ...project, defaultApprovalMode: null, policyRevision: newerRev } : project,
+      ),
+      seats: room.seats.map((seat) =>
+        seat.projectId === pod.id ? { ...seat, approvalMode: "manual" } : seat,
+      ),
+    });
+    // Now the stale rev + 1 response arrives.
+    releaseLateResponse!({
+      pod: { ...pod, id: pod.id, defaultApprovalMode: "auto_workspace", policyRevision: pod.policyRevision + 1 },
+      seats: ids.map((seatId) => ({ seatId, approvalMode: "auto_workspace", appliesFrom: "now", skipped: null })),
+    });
+    await pendingLate;
+    const afterLate = store().snapshot?.projects.find((project) => project.id === pod.id);
+    assert(
+      afterLate?.defaultApprovalMode === null && afterLate.policyRevision === newerRev,
+      "late older-revision response cannot overwrite a newer ABA policy revision",
+    );
+    assert(
+      ids.every((seatId) => store().snapshot?.seats.find((seat) => seat.seatId === seatId)?.approvalMode === "manual"),
+      "late older-revision response cannot overwrite seats from a newer revision",
+    );
+    passed += 1;
+
     // End-to-end live demoSandbox path with live event subscription wired to the store.
     const demo = createDemoSandboxClient();
     try {

@@ -7,9 +7,11 @@
 import type { WhiteboardArtifact } from "@acr/shared-types";
 import { Code2, Globe, Maximize2, ShieldCheck } from "lucide-react";
 import type { ReactElement } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { buildTauriArtifactFrameUrl } from "../../services/tauriBridge";
+import { isRecord } from "../../services/wireGuards";
 import { getClient } from "../../stores/guild/support";
 import { GuildBadge, GuildButton, GuildModal, cx } from "../../ui";
 import { MarkdownLite } from "./MarkdownLite";
@@ -32,6 +34,33 @@ export const HTML_ARTIFACT_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'";
 
 const CSP_META_TAG = `<meta http-equiv="Content-Security-Policy" content="${HTML_ARTIFACT_CSP}">`;
+const ARTIFACT_ESCAPE_MESSAGE_TYPE = "acr:artifact-escape";
+const ARTIFACT_ESCAPE_TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+function createEscapeToken(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(12);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `esc_${Math.random().toString(36).slice(2, 14)}_${Date.now().toString(36)}`;
+}
+
+function buildHeadInjection(escapeToken?: string): string {
+  if (!escapeToken || !ARTIFACT_ESCAPE_TOKEN_RE.test(escapeToken)) {
+    return CSP_META_TAG;
+  }
+  return `${CSP_META_TAG}<script>(function(){window.addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&!e.isComposing){e.preventDefault();window.parent.postMessage({type:"${ARTIFACT_ESCAPE_MESSAGE_TYPE}",token:"${escapeToken}"},"*");}},true);})();</script>`;
+}
+
+export function isArtifactEscapeMessage(data: unknown, expectedToken: string): boolean {
+  return (
+    isRecord(data) &&
+    data.type === ARTIFACT_ESCAPE_MESSAGE_TYPE &&
+    typeof data.token === "string" &&
+    data.token === expectedToken
+  );
+}
 
 const MARKDOWN_PATH = /\.(md|markdown|mdx)$/i;
 const HTML_PATH = /\.(html?|xhtml)$/i;
@@ -95,11 +124,13 @@ function matchOpeningTagEnd(html: string, start: number, tagName: string): numbe
 }
 
 /**
- * Injects our strict defense-in-depth CSP `<meta>` tag into an HTML document or fragment while
- * preserving `<!doctype html>` standards mode and ignoring spoofed tags inside leading comments.
+ * Injects our strict defense-in-depth CSP `<meta>` tag (and optional Escape-forwarding bridge for
+ * fullscreen modals) into an HTML document or fragment while preserving `<!doctype html>` standards
+ * mode and ignoring spoofed tags inside leading comments.
  */
-export function buildSandboxedHtmlSrcDoc(rawHtml: string): string {
+export function buildSandboxedHtmlSrcDoc(rawHtml: string, escapeToken?: string): string {
   const clean = rawHtml.startsWith("\uFEFF") ? rawHtml.slice(1) : rawHtml;
+  const headInjection = buildHeadInjection(escapeToken);
   let pos = skipWsAndComments(clean, 0);
   let afterDoctype = -1;
   if (clean.slice(pos, pos + 9).toLowerCase() === "<!doctype") {
@@ -115,21 +146,21 @@ export function buildSandboxedHtmlSrcDoc(rawHtml: string): string {
     const headPos = skipWsAndComments(clean, afterHtml);
     const afterHead = matchOpeningTagEnd(clean, headPos, "head");
     if (afterHead !== -1) {
-      return `${clean.slice(0, afterHead)}${CSP_META_TAG}${clean.slice(afterHead)}`;
+      return `${clean.slice(0, afterHead)}${headInjection}${clean.slice(afterHead)}`;
     }
-    return `${clean.slice(0, afterHtml)}<head>${CSP_META_TAG}</head>${clean.slice(afterHtml)}`;
+    return `${clean.slice(0, afterHtml)}<head>${headInjection}</head>${clean.slice(afterHtml)}`;
   }
 
   const afterHead = matchOpeningTagEnd(clean, pos, "head");
   if (afterHead !== -1) {
-    return `${clean.slice(0, afterHead)}${CSP_META_TAG}${clean.slice(afterHead)}`;
+    return `${clean.slice(0, afterHead)}${headInjection}${clean.slice(afterHead)}`;
   }
 
   if (afterDoctype !== -1) {
-    return `${clean.slice(0, afterDoctype)}<head>${CSP_META_TAG}</head>${clean.slice(afterDoctype)}`;
+    return `${clean.slice(0, afterDoctype)}<head>${headInjection}</head>${clean.slice(afterDoctype)}`;
   }
 
-  return `<!doctype html><html><head><meta charset="utf-8">${CSP_META_TAG}</head><body>${clean}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${headInjection}</head><body>${clean}</body></html>`;
 }
 
 /** How to show these bytes: media by MIME type, UTF-8 HTML as sandboxed HTML, markdown or plain text otherwise. */
@@ -243,17 +274,47 @@ export function ArtifactView({
   title,
   large,
   htmlMode = "rendered",
+  artifact,
+  onIframeEscape,
 }: {
   content: ArtifactContent;
   title: string;
   large: boolean;
   htmlMode?: HtmlViewMode;
+  artifact?: Pick<WhiteboardArtifact, "projectId" | "artifactId">;
+  onIframeEscape?: () => void;
 }): ReactElement {
   const { t } = useI18n();
-  const sandboxedSrcDoc = useMemo(
-    () => (content.kind === "html" ? buildSandboxedHtmlSrcDoc(content.html) : ""),
-    [content],
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const escapeToken = useMemo(
+    () => (onIframeEscape ? createEscapeToken() : undefined),
+    [onIframeEscape],
   );
+  const onIframeEscapeRef = useRef(onIframeEscape);
+  onIframeEscapeRef.current = onIframeEscape;
+
+  const tauriFrameUrl = useMemo(() => {
+    if (content.kind !== "html" || htmlMode !== "rendered" || !artifact) return null;
+    return buildTauriArtifactFrameUrl(artifact.projectId, artifact.artifactId, escapeToken);
+  }, [artifact, content.kind, escapeToken, htmlMode]);
+
+  const sandboxedSrcDoc = useMemo(
+    () => (content.kind === "html" && tauriFrameUrl === null ? buildSandboxedHtmlSrcDoc(content.html, escapeToken) : ""),
+    [content, escapeToken, tauriFrameUrl],
+  );
+
+  useEffect(() => {
+    if (!escapeToken || content.kind !== "html" || htmlMode !== "rendered") return undefined;
+    const handleMessage = (event: MessageEvent): void => {
+      const frameWindow = iframeRef.current?.contentWindow;
+      if (!frameWindow || event.source !== frameWindow) return;
+      if (isArtifactEscapeMessage(event.data, escapeToken)) {
+        onIframeEscapeRef.current?.();
+      }
+    };
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [content.kind, escapeToken, htmlMode]);
 
   switch (content.kind) {
     case "loading":
@@ -274,10 +335,11 @@ export function ArtifactView({
           )}
         >
           <iframe
+            ref={iframeRef}
             title={title}
             sandbox={HTML_ARTIFACT_SANDBOX}
             referrerPolicy="no-referrer"
-            srcDoc={sandboxedSrcDoc}
+            {...(tauriFrameUrl !== null ? { src: tauriFrameUrl } : { srcDoc: sandboxedSrcDoc })}
             className="h-full w-full border-0 bg-white"
           />
         </div>
@@ -353,7 +415,14 @@ export function ArtifactFullscreenModal({
       <div className="flex h-[calc(100dvh_-_9rem)] min-h-0 flex-col gap-2">
         {content.kind === "html" ? <HtmlModeBar mode={htmlMode} onChange={onHtmlModeChange} /> : null}
         <div className="min-h-0 flex-1">
-          <ArtifactView content={content} title={artifact.title} large htmlMode={htmlMode} />
+          <ArtifactView
+            content={content}
+            title={artifact.title}
+            large
+            htmlMode={htmlMode}
+            artifact={artifact}
+            onIframeEscape={onClose}
+          />
         </div>
       </div>
     </GuildModal>
@@ -419,7 +488,7 @@ export function ArtifactPreviewBox({
     <div className="relative flex flex-col gap-1.5">
       {content.kind === "html" ? <HtmlModeBar mode={htmlMode} onChange={setHtmlMode} trailing={expandButton} /> : null}
       {isFullscreen && content.kind === "video" ? null : (
-        <ArtifactView content={content} title={artifact.title} large={false} htmlMode={htmlMode} />
+        <ArtifactView content={content} title={artifact.title} large={false} htmlMode={htmlMode} artifact={artifact} />
       )}
       {content.kind !== "html" && expandButton ? <div className="absolute end-1.5 top-1.5">{expandButton}</div> : null}
       {ownsModal && internalModalMounted ? (

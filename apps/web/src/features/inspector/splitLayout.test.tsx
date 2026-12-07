@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { INSPECTOR_SPLIT_DEFAULT_WIDTH_PX, parsePersistedUi, useUiStore } from "../../stores/uiStore";
 import { PanelResizeHandle, clampResizableWidth } from "../../ui";
+import { beginResizeDrag, finishResizeDrag, stepResizeDrag } from "../../ui/lib/useResizableWidth";
 import type { ResizeHandleProps } from "../../ui";
 import {
   INSPECTOR_SPLIT_DIVIDER_PX,
@@ -19,6 +20,7 @@ const noopHandle: ResizeHandleProps = {
   onPointerMove: () => undefined,
   onPointerUp: () => undefined,
   onPointerCancel: () => undefined,
+  onLostPointerCapture: () => undefined,
   onKeyDown: () => undefined,
 };
 
@@ -106,6 +108,26 @@ export function runSplitLayoutTests(): { passed: number } {
       dividerHtml.includes('class="pcr-drawer-resize pcr-split-divider-grip"'),
     "divider variant embeds the shared pcr-drawer-resize pill with dragging state and full ARIA attributes",
   );
+  passed += 1;
+
+  // 5. Pointer-ID isolation prevents multi-touch hijack and cleans up on lost pointer capture.
+  const active = beginResizeDrag(null, { pointerId: 1, pointerType: "touch", button: 0, clientX: 600 }, 520);
+  assert(active !== null && active.pointerId === 1, "first touch starts drag");
+  assert(
+    beginResizeDrag(active, { pointerId: 2, pointerType: "touch", button: 0, clientX: 400 }, 520) === null,
+    "second touch cannot hijack an in-progress drag",
+  );
+  assert(
+    stepResizeDrag(active, { pointerId: 2, clientX: 300 }, 340, 1000) === null,
+    "moves from a foreign pointerId are ignored",
+  );
+  assert(
+    stepResizeDrag(active, { pointerId: 1, clientX: 500 }, 340, 1000) === 620,
+    "primary pointerId updates clamped width",
+  );
+  assert(!finishResizeDrag(active, 2).ended, "foreign pointerId up/cancel/lostcapture cannot end active drag");
+  const finished = finishResizeDrag(active, 1);
+  assert(finished.ended && finished.commitWidth === 620, "active pointerId ends cleanly and commits final width");
   passed += 1;
 
   return { passed };

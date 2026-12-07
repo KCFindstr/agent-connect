@@ -35,6 +35,27 @@ interface TauriEventMessage<T> {
 interface TauriInternals {
   invoke: <R = unknown>(command: string, args?: object, options?: { headers: Record<string, string> }) => Promise<R>;
   transformCallback?: <M = unknown>(callback: (message: M) => void, once?: boolean) => number;
+  convertFileSrc?: (filePath: string, protocol?: string) => string;
+}
+
+const ARTIFACT_ESCAPE_TOKEN_RE = /^[A-Za-z0-9_-]{8,64}$/;
+
+/**
+ * Builds the dedicated read-only Tauri custom-protocol URL (`acr-artifact`) for rendering a
+ * verified HTML artifact inside a sandboxed iframe without weakening the main window's CSP.
+ * Returns `null` outside the Tauri desktop runtime so browser/demo falls back to `srcDoc`.
+ */
+export function buildTauriArtifactFrameUrl(
+  projectId: string,
+  artifactId: string,
+  escapeToken?: string,
+): string | null {
+  if (typeof window === "undefined") return null;
+  const convert = window.__TAURI_INTERNALS__?.convertFileSrc;
+  if (typeof convert !== "function") return null;
+  const base = convert(`${projectId}/${artifactId}`, "acr-artifact");
+  if (!escapeToken || !ARTIFACT_ESCAPE_TOKEN_RE.test(escapeToken)) return base;
+  return `${base}?escapeToken=${encodeURIComponent(escapeToken)}`;
 }
 
 interface TauriEventPluginInternals {

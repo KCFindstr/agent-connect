@@ -1,3 +1,4 @@
+mod artifact_protocol;
 mod folder_picker;
 mod ipc_commands;
 mod path_completion;
@@ -31,6 +32,10 @@ pub fn run() {
 
     let daemon_for_events = daemon.clone();
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol(
+            artifact_protocol::ARTIFACT_PROTOCOL_SCHEME,
+            artifact_protocol::handle_request,
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(window_settings::NotificationRate::default())
