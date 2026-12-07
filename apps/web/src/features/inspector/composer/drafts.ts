@@ -1,11 +1,12 @@
 /** Unsent text, files, mentions, artifact refs, line comments, and image annotations per conversation. */
 import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
-import type { ArtifactId, DispatchTarget } from "@acr/shared-types";
+import type { ArtifactId, DispatchTarget, ProjectId } from "@acr/shared-types";
 
 import type { DraftFile } from "./attachmentModel";
 
 export interface ArtifactDraftRef {
   artifactId: ArtifactId;
+  projectId?: ProjectId;
   title: string;
   mimeType?: string;
   sourceRelPath?: string;
@@ -134,6 +135,7 @@ function parseArtifactDraftRef(value: unknown): ArtifactDraftRef | null {
   return {
     artifactId: value.artifactId,
     title: value.title,
+    ...(isNonEmptyString(value.projectId) ? { projectId: value.projectId } : {}),
     ...(isString(value.mimeType) ? { mimeType: value.mimeType } : {}),
     ...(isString(value.sourceRelPath) ? { sourceRelPath: value.sourceRelPath } : {}),
   };

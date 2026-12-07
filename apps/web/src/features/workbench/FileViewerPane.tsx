@@ -4,13 +4,18 @@
  * scrolled to and highlighting `focusLine`; images render from a revoked-on-change `blob:` URL; other
  * binaries show a short note. Rows carry `data-line` for line-range and comment tools.
  */
-import type { WorkspaceFileView } from "@acr/shared-types";
+import type { ProjectId, SeatId, WorkspaceFileView } from "@acr/shared-types";
 import { Copy, FileCode2, FileWarning, GitBranch, RotateCw } from "lucide-react";
 import type { ReactElement } from "react";
+import { useMemo, useRef } from "react";
 
 import { useI18n } from "../../i18n";
 import { useGuildStore, useSeat } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
+import { fileReviewKey } from "../review/reviewDraftStore";
+import type { LineCommentTarget } from "../review/useViewerLineComments";
+import { useViewerLineComments } from "../review/useViewerLineComments";
+import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import { copyToClipboard } from "../shared/clipboard";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
@@ -36,16 +41,68 @@ function FileImage({ file }: { file: WorkspaceFileView }): ReactElement {
   );
 }
 
-function FileBody({
-  file,
-  focusLine,
-  focusEndLine,
-  focusNonce,
-}: {
-  file: WorkspaceFileView;
+interface FileFocus {
   focusLine?: number;
   focusEndLine?: number;
   focusNonce?: number;
+}
+
+/** Text file with line-range and selected-text review comments, queued in a bar under the code. */
+function CommentableFileText({
+  file,
+  text,
+  projectId,
+  seatId,
+  relPath,
+  focusLine,
+  focusEndLine,
+  focusNonce,
+}: FileFocus & { file: WorkspaceFileView; text: string; projectId: ProjectId; seatId: SeatId | undefined; relPath: string }): ReactElement {
+  const { t } = useI18n();
+  const reviewKey = fileReviewKey(projectId, seatId, relPath);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const target = useMemo<LineCommentTarget>(() => ({ targetKind: "file", relPath, title: pathBasename(relPath) }), [relPath]);
+  const review = useViewerLineComments({ reviewKey, target, containerRef });
+  return (
+    <>
+      {file.truncated ? (
+        <p role="note" className="flex-none border-b border-amber/40 bg-amber/10 px-3 py-1 text-[11.5px] font-bold text-ink-soft">
+          {t("fileViewer.truncated")}
+        </p>
+      ) : null}
+      <CodeLinesView
+        code={text}
+        lang={pathExtension(file.relPath)}
+        focusStart={focusLine}
+        focusEnd={focusEndLine}
+        focusNonce={focusNonce}
+        ariaLabel={file.relPath}
+        className="flex-1"
+        containerRef={containerRef}
+        selectedRange={review.selectedRange}
+        commentedLines={review.commentedLines}
+        onGutterPointerDown={review.onGutterPointerDown}
+        onGutterPointerEnter={review.onGutterPointerEnter}
+      />
+      <ViewerReviewBar reviewKey={reviewKey} preferredProjectId={projectId} />
+      {review.layer}
+    </>
+  );
+}
+
+function FileBody({
+  file,
+  projectId,
+  seatId,
+  relPath,
+  focusLine,
+  focusEndLine,
+  focusNonce,
+}: FileFocus & {
+  file: WorkspaceFileView;
+  projectId: ProjectId;
+  seatId: SeatId | undefined;
+  relPath: string;
 }): ReactElement {
   const { t } = useI18n();
   if (file.binary && isImageMime(file.mimeType) && file.base64 !== undefined && !file.truncated) return <FileImage file={file} />;
@@ -58,22 +115,16 @@ function FileBody({
     );
   }
   return (
-    <>
-      {file.truncated ? (
-        <p role="note" className="flex-none border-b border-amber/40 bg-amber/10 px-3 py-1 text-[11.5px] font-bold text-ink-soft">
-          {t("fileViewer.truncated")}
-        </p>
-      ) : null}
-      <CodeLinesView
-        code={file.text}
-        lang={pathExtension(file.relPath)}
-        focusStart={focusLine}
-        focusEnd={focusEndLine}
-        focusNonce={focusNonce}
-        ariaLabel={file.relPath}
-        className="flex-1"
-      />
-    </>
+    <CommentableFileText
+      file={file}
+      text={file.text}
+      projectId={projectId}
+      seatId={seatId}
+      relPath={relPath}
+      focusLine={focusLine}
+      focusEndLine={focusEndLine}
+      focusNonce={focusNonce}
+    />
   );
 }
 
@@ -152,7 +203,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
             </GuildButton>
           </div>
         ) : null}
-        <FileBody file={file} focusLine={tab.focusLine} focusEndLine={tab.focusEndLine} focusNonce={tab.focusNonce} />
+        <FileBody file={file} projectId={projectId} seatId={seatId} relPath={relPath} focusLine={tab.focusLine} focusEndLine={tab.focusEndLine} focusNonce={tab.focusNonce} />
       </>
     );
   } else if (query.error !== null) {

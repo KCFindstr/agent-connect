@@ -7,11 +7,16 @@
 import type { WhiteboardArtifact } from "@acr/shared-types";
 import { AtSign, Code2, Copy, Eye, GitCommitHorizontal, Maximize2, ShieldCheck } from "lucide-react";
 import type { ReactElement } from "react";
-import { useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { useUiStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
+import { toArtifactDraftRef } from "../inspector/composer/composerModel";
+import { artifactReviewKey } from "../review/reviewDraftStore";
+import type { LineCommentTarget } from "../review/useViewerLineComments";
+import { useViewerLineComments } from "../review/useViewerLineComments";
+import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import type { HtmlViewMode } from "../shared/artifactPreview";
 import { ArtifactFullscreenModal, ArtifactView, canOpenArtifactFullscreen, useArtifactContent } from "../shared/artifactPreview";
 import { ArtifactKindIcon, resolveArtifactProvenance } from "../shared/ArtifactCard";
@@ -49,6 +54,66 @@ function ModeToggle({ mode, onChange }: { mode: HtmlViewMode; onChange: (mode: H
       >
         <Code2 />
       </GuildButton>
+    </div>
+  );
+}
+
+/** Source lines of a passage picked from rendered Markdown, matching verbatim or by its first line. */
+function locateSourceLines(source: string, selectedText: string): { startLine: number; endLine: number } | null {
+  const normalizedSource = source.replace(/\r\n/g, "\n");
+  const normalizedSelection = selectedText.replace(/\r\n/g, "\n").trim();
+  if (normalizedSelection === "") return null;
+  const countLines = (text: string): number => text.split("\n").length - 1;
+  const exact = normalizedSource.indexOf(normalizedSelection);
+  if (exact >= 0) {
+    const startLine = countLines(normalizedSource.slice(0, exact)) + 1;
+    return { startLine, endLine: startLine + countLines(normalizedSelection) };
+  }
+  const firstLine = normalizedSelection.split("\n").find((line) => line.trim().length > 0)?.trim();
+  if (!firstLine) return null;
+  const approx = normalizedSource.indexOf(firstLine);
+  if (approx < 0) return null;
+  const startLine = countLines(normalizedSource.slice(0, approx)) + 1;
+  return { startLine, endLine: startLine + countLines(normalizedSelection) };
+}
+
+function artifactCommentTarget({ artifactId, sourceRelPath, title }: WhiteboardArtifact): LineCommentTarget {
+  return { targetKind: "artifact", artifactId, relPath: sourceRelPath, title };
+}
+
+/** Line-numbered source (code, text, HTML or Markdown source) with line-range and selected-text comments. */
+function CommentableSource({ artifact, code, lang }: { artifact: WhiteboardArtifact; code: string; lang: string }): ReactElement {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const target = useMemo(() => artifactCommentTarget(artifact), [artifact]);
+  const review = useViewerLineComments({ reviewKey: artifactReviewKey(artifact.artifactId), target, containerRef });
+  return (
+    <>
+      <CodeLinesView
+        code={code}
+        lang={lang}
+        ariaLabel={artifact.title}
+        className="flex-1"
+        containerRef={containerRef}
+        selectedRange={review.selectedRange}
+        commentedLines={review.commentedLines}
+        onGutterPointerDown={review.onGutterPointerDown}
+        onGutterPointerEnter={review.onGutterPointerEnter}
+      />
+      {review.layer}
+    </>
+  );
+}
+
+/** Rendered Markdown where any selected passage becomes a comment, located back in the source when possible. */
+function CommentableMarkdown({ artifact, text }: { artifact: WhiteboardArtifact; text: string }): ReactElement {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const target = useMemo(() => artifactCommentTarget(artifact), [artifact]);
+  const resolveLines = useCallback((selected: string) => locateSourceLines(text, selected), [text]);
+  const review = useViewerLineComments({ reviewKey: artifactReviewKey(artifact.artifactId), target, containerRef, resolveLines });
+  return (
+    <div ref={containerRef} className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3">
+      <MarkdownLite text={text} className="mx-auto max-w-[80ch] text-[14px] leading-relaxed text-ink" richContext={{ projectId: artifact.projectId }} />
+      {review.layer}
     </div>
   );
 }
@@ -107,17 +172,13 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
 
   let body: ReactElement;
   if (content.kind === "html" && mode === "source") {
-    body = <CodeLinesView code={content.html} lang="html" ariaLabel={artifact.title} className="flex-1" />;
+    body = <CommentableSource artifact={artifact} code={content.html} lang="html" />;
   } else if (content.kind === "markdown" && mode === "source") {
-    body = <CodeLinesView code={content.text} lang="markdown" ariaLabel={artifact.title} className="flex-1" />;
+    body = <CommentableSource artifact={artifact} code={content.text} lang="markdown" />;
   } else if (content.kind === "markdown") {
-    body = (
-      <div className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3">
-        <MarkdownLite text={content.text} className="mx-auto max-w-[80ch] text-[14px] leading-relaxed text-ink" richContext={{ projectId: artifact.projectId }} />
-      </div>
-    );
+    body = <CommentableMarkdown artifact={artifact} text={content.text} />;
   } else if (content.kind === "text") {
-    body = <CodeLinesView code={content.text} lang={pathExtension(relPath)} ariaLabel={artifact.title} className="flex-1" />;
+    body = <CommentableSource artifact={artifact} code={content.text} lang={pathExtension(relPath)} />;
   } else {
     body = (
       <div className="flex min-h-0 flex-1 flex-col p-2">
@@ -150,6 +211,7 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
         {hasSource ? <ModeToggle mode={mode} onChange={setMode} /> : null}
       </div>
       {body}
+      <ViewerReviewBar reviewKey={artifactReviewKey(artifact.artifactId)} preferredProjectId={artifact.projectId} artifactRef={toArtifactDraftRef(artifact)} />
       {fullscreenMounted ? (
         <ArtifactFullscreenModal
           artifact={artifact}

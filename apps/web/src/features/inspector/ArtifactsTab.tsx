@@ -7,8 +7,10 @@ import { useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatDiffEntry } from "../../services";
 import { useGuildStore } from "../../stores";
+import { diffReviewKey } from "../review/reviewDraftStore";
 import { ArtifactList } from "../shared/ArtifactCard";
 import { DiffBlock, diffStats } from "../shared/DiffBlock";
+import { pathBasename } from "../shared/richMedia";
 import { ChangesSection } from "./ChangesSection";
 
 export interface ArtifactsTabProps {
@@ -56,7 +58,16 @@ export function ArtifactsTab({ seat }: ArtifactsTabProps): ReactElement {
                   <span className="min-w-0 flex-1 truncate font-mono font-bold text-ink">{diff.filePath}</span>
                   <span className="font-mono font-bold text-mint-deep">{t("chat.diff.stats", { added: stats.added, removed: stats.removed })}</span>
                 </summary>
-                <DiffBlock unifiedDiff={diff.unifiedDiff} className="mt-2" />
+                <DiffBlock
+                  unifiedDiff={diff.unifiedDiff}
+                  className="mt-2"
+                  reviewTarget={{
+                    reviewKey: diffReviewKey(seat.seatId, diff.turnId ?? diff.id, diff.filePath),
+                    title: pathBasename(diff.filePath),
+                    relPath: diff.filePath,
+                    projectId: seat.projectId,
+                  }}
+                />
               </details>
             );
           })}

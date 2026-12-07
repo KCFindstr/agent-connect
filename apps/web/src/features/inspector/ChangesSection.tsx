@@ -13,8 +13,11 @@ import { useChatThread, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx } from "../../ui";
+import { diffReviewKey } from "../review/reviewDraftStore";
+import type { DiffReviewTarget } from "../shared/DiffBlock";
 import { DiffBlock } from "../shared/DiffBlock";
 import { useFormatters } from "../shared/format";
+import { pathBasename } from "../shared/richMedia";
 
 type WorkingTreeStatus = WorkingTreeFile["status"];
 
@@ -98,7 +101,19 @@ function FilePath({ path, oldPath }: { path: string; oldPath: string | null }): 
 }
 
 /** What an open file row shows: its diff, or why there is none. */
-export function FileDiffBody({ binary, pruned, error, diff }: { binary: boolean; pruned: boolean; error: string | null; diff: FileDiff | null }): ReactElement | null {
+export function FileDiffBody({
+  binary,
+  pruned,
+  error,
+  diff,
+  reviewTarget,
+}: {
+  binary: boolean;
+  pruned: boolean;
+  error: string | null;
+  diff: FileDiff | null;
+  reviewTarget?: DiffReviewTarget;
+}): ReactElement | null {
   const { t } = useI18n();
   if (binary) return null;
   if (pruned || diff?.pruned) return <p className="text-[11.5px] text-ink-muted">{t("changes.pruned")}</p>;
@@ -106,7 +121,7 @@ export function FileDiffBody({ binary, pruned, error, diff }: { binary: boolean;
   if (diff === null) return <p className="text-[12px] text-ink-muted">{t("common.loading")}</p>;
   return (
     <>
-      <DiffBlock unifiedDiff={diff.diff} />
+      <DiffBlock unifiedDiff={diff.diff} reviewTarget={reviewTarget} />
       {diff.truncated ? <p className="mt-1 text-[11.5px] text-ink-muted">{t("changes.truncated")}</p> : null}
     </>
   );
@@ -122,6 +137,8 @@ function FileRow({
   binary,
   pruned = false,
   load,
+  reviewKey,
+  projectId,
 }: {
   path: string;
   oldPath: string | null;
@@ -131,6 +148,8 @@ function FileRow({
   binary: boolean;
   pruned?: boolean;
   load: () => Promise<FileDiff>;
+  reviewKey: string;
+  projectId: ProjectId;
 }): ReactElement {
   const { t } = useI18n();
   const bodyId = useId();
@@ -171,7 +190,7 @@ function FileRow({
       </button>
       {open ? (
         <div id={bodyId} className="pb-1.5 ps-1.5">
-          <FileDiffBody binary={binary} pruned={pruned} error={error} diff={diff} />
+          <FileDiffBody binary={binary} pruned={pruned} error={error} diff={diff} reviewTarget={{ reviewKey, title: pathBasename(path), relPath: path, projectId }} />
         </div>
       ) : null}
     </li>
@@ -182,7 +201,7 @@ function turnTotals(turn: TurnChangeSet): { additions: number; deletions: number
   return turn.files.reduce((sum, file) => ({ additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions }), { additions: 0, deletions: 0 });
 }
 
-function TurnGroup({ seatId, turn, prompt, defaultOpen }: { seatId: SeatId; turn: TurnChangeSet; prompt: string | null; defaultOpen: boolean }): ReactElement {
+function TurnGroup({ seatId, projectId, turn, prompt, defaultOpen }: { seatId: SeatId; projectId: ProjectId; turn: TurnChangeSet; prompt: string | null; defaultOpen: boolean }): ReactElement {
   const { t } = useI18n();
   const { relative } = useFormatters();
   const bodyId = useId();
@@ -223,6 +242,8 @@ function TurnGroup({ seatId, turn, prompt, defaultOpen }: { seatId: SeatId; turn
               binary={file.binary}
               pruned={file.pruned}
               load={() => calls.getTurnFileDiff({ seatId, turnId: turn.turnId, path: file.path })}
+              reviewKey={diffReviewKey(seatId, turn.turnId, file.path)}
+              projectId={projectId}
             />
           ))}
         </ul>
@@ -254,6 +275,7 @@ function ByTurn({ seat }: { seat: SeatInstance }): ReactElement {
         <TurnGroup
           key={`${turn.turnId}:${focusedTurnId === turn.turnId ? "f" : ""}`}
           seatId={seat.seatId}
+          projectId={seat.projectId}
           turn={turn}
           prompt={prompts.get(turn.turnId) ?? null}
           defaultOpen={focusedTurnId ? focusedTurnId === turn.turnId : index === 0}
@@ -294,6 +316,8 @@ function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }):
               deletions={file.deletions}
               binary={file.binary}
               load={() => calls.getWorkingTreeFileDiff({ projectId: seat.projectId, seatId: seat.seatId, path: file.path })}
+              reviewKey={diffReviewKey(seat.seatId, "uncommitted", file.path)}
+              projectId={seat.projectId}
             />
           ))}
         </ul>

@@ -22,6 +22,10 @@
     --rc-gutter: color-mix(in srgb, var(--hl-plain) 46%, transparent);
     --rc-focus-line: rgb(255 210 122 / 0.16);
     --rc-focus-rail: #ffd27a;
+    --rc-select-line: rgb(169 220 255 / 0.16);
+    --rc-select-rail: #a9dcff;
+    --rc-comment-dot: #ffb59e;
+    --rc-gutter-bg: var(--color-oak-deep);
     color: var(--hl-plain);
   }
 
@@ -42,6 +46,9 @@
     --rc-gutter: #7d8597;
     --rc-focus-line: rgb(143 176 255 / 0.16);
     --rc-focus-rail: #8fb0ff;
+    --rc-select-line: rgb(78 201 176 / 0.16);
+    --rc-select-rail: #4ec9b0;
+    --rc-comment-dot: #dcdcaa;
   }
 
   :root[data-guild-theme="cyberpunk"] .rc-code {
@@ -61,6 +68,10 @@
     --rc-gutter: #5f7799;
     --rc-focus-line: rgb(0 240 255 / 0.12);
     --rc-focus-rail: #38f6ff;
+    --rc-select-line: rgb(255 77 158 / 0.13);
+    --rc-select-rail: #ff4d9e;
+    --rc-comment-dot: #ffc933;
+    --rc-gutter-bg: var(--cy-terminal);
   }
 
   .rc-code .hl-keyword {
@@ -114,6 +125,7 @@
   .rc-line-gutter {
     position: sticky;
     inset-inline-start: 0;
+    z-index: 1;
     flex: none;
     min-width: calc(var(--rc-digits, 3) * 1ch + 1.6rem);
     padding-inline: 0.75rem 0.85rem;
@@ -140,6 +152,144 @@
   }
   :root[data-guild-theme="cyberpunk"] .rc-line[data-focus="true"] > .rc-line-gutter {
     background: color-mix(in srgb, var(--rc-focus-rail) 14%, var(--cy-terminal));
+  }
+
+  /* Review: interactive gutters (press or drag to select lines), the selected range, and lines with a queued comment. */
+  .rc-line-gutter[data-interactive="true"],
+  .rc-diff-gutter[data-interactive="true"] {
+    cursor: pointer;
+    touch-action: none;
+  }
+  .rc-line-gutter[data-interactive="true"]:hover,
+  .rc-diff-gutter[data-interactive="true"]:hover {
+    color: var(--rc-select-rail);
+    background: color-mix(in srgb, var(--rc-select-rail) 14%, var(--rc-gutter-bg));
+  }
+  .rc-line-gutter[data-interactive="true"]:hover::before,
+  .rc-diff-gutter[data-interactive="true"]:hover::before {
+    content: "+";
+    position: absolute;
+    inset-inline-start: 0.3rem;
+    font-weight: 800;
+    color: var(--rc-select-rail);
+  }
+  .rc-line[data-selected="true"],
+  .rc-diff-row[data-selected="true"] {
+    background: var(--rc-select-line);
+  }
+  .rc-line[data-selected="true"] > .rc-line-gutter,
+  .rc-diff-row[data-selected="true"] > .rc-diff-gutter {
+    color: var(--rc-select-rail);
+    box-shadow: inset 2px 0 0 var(--rc-select-rail);
+    background: color-mix(in srgb, var(--rc-select-rail) 18%, var(--rc-gutter-bg));
+  }
+  .rc-line[data-commented="true"] > .rc-line-gutter::after,
+  .rc-diff-row[data-commented="true"] > .rc-diff-gutter[data-side="new"]::after {
+    content: "";
+    position: absolute;
+    inset-inline-end: 0.3rem;
+    top: 50%;
+    width: 0.4rem;
+    height: 0.4rem;
+    margin-top: -0.2rem;
+    border-radius: 999px;
+    background: var(--rc-comment-dot);
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-line[data-commented="true"] > .rc-line-gutter::after,
+  :root[data-guild-theme="cyberpunk"] .rc-diff-row[data-commented="true"] > .rc-diff-gutter[data-side="new"]::after {
+    border-radius: 0;
+    box-shadow: 0 0 6px var(--rc-comment-dot);
+  }
+
+  /* Diff rows: two sticky line-number gutters (old, new) ahead of the code cell. */
+  .rc-diff-row {
+    display: flex;
+    min-width: 100%;
+    width: max-content;
+  }
+  .rc-diff-gutter {
+    position: sticky;
+    z-index: 1;
+    flex: none;
+    box-sizing: border-box;
+    width: calc(var(--rc-diff-digits, 3) * 1ch + 1.1rem);
+    padding-inline: 0.4rem;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    color: var(--rc-gutter);
+    background: var(--rc-gutter-bg);
+    user-select: none;
+  }
+  .rc-diff-gutter[data-side="old"] {
+    inset-inline-start: 0;
+  }
+  .rc-diff-gutter[data-side="new"] {
+    inset-inline-start: calc(var(--rc-diff-digits, 3) * 1ch + 1.1rem);
+    width: calc(var(--rc-diff-digits, 3) * 1ch + 1.45rem);
+    padding-inline-end: 0.85rem;
+  }
+  .rc-diff-row[data-kind="add"] > .rc-diff-gutter {
+    background: color-mix(in srgb, var(--color-mint) 22%, var(--rc-gutter-bg));
+  }
+  .rc-diff-row[data-kind="del"] > .rc-diff-gutter {
+    background: color-mix(in srgb, var(--color-rose) 22%, var(--rc-gutter-bg));
+  }
+  .rc-diff-code {
+    flex: 1 0 auto;
+    padding-inline: 0.75rem 1rem;
+    white-space: pre;
+  }
+
+  /* Image review: numbered region markers over a displayed image. */
+  .rc-region {
+    position: absolute;
+    box-sizing: border-box;
+    border: 2px solid #fff;
+    box-shadow:
+      0 0 0 1.5px #161616,
+      inset 0 0 0 1.5px #161616;
+    background: rgb(255 255 255 / 0.08);
+    cursor: pointer;
+  }
+  .rc-region:hover,
+  .rc-region:focus-visible {
+    background: rgb(255 255 255 / 0.2);
+    outline: 2px solid var(--color-sky);
+    outline-offset: 2px;
+  }
+  .rc-region-label {
+    position: absolute;
+    top: 0;
+    inset-inline-start: 0;
+    transform: translateY(-100%);
+    padding: 0 0.35rem;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.5;
+    color: #fff;
+    background: #161616;
+    pointer-events: none;
+  }
+  .rc-region[data-shape="box"] > .rc-region-label {
+    transform: none;
+  }
+  .rc-region[data-shape="pin"] {
+    width: 1.25rem;
+    height: 1.25rem;
+    margin: -0.625rem 0 0 -0.625rem;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    background: #161616;
+  }
+  .rc-region[data-shape="pin"] > .rc-region-label {
+    position: static;
+    transform: none;
+    padding: 0;
+    background: transparent;
+  }
+  :root[data-guild-theme="cyberpunk"] .rc-region[data-shape="pin"] {
+    border-radius: 2px;
   }
 
   /* Inline rich-link chips sit on the text baseline without stretching the line box. */

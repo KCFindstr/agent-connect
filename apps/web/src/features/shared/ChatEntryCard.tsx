@@ -15,12 +15,15 @@ import type {
 } from "../../services";
 import type { JewelTone } from "../../ui";
 import { GuildBadge, cx, toneClass } from "../../ui";
+import { diffReviewKey } from "../review/reviewDraftStore";
 import { Collapsible } from "./Collapsible";
+import type { DiffReviewTarget } from "./DiffBlock";
 import { DiffBlock, diffStats } from "./DiffBlock";
 import { useFormatters } from "./format";
 import type { MarkdownRichContext } from "./MarkdownLite";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
+import { pathBasename } from "./richMedia";
 import { SentFiles } from "./SentFiles";
 
 const TOOL_TONE: Readonly<Record<ToolCallStatus, JewelTone>> = { running: "sky", succeeded: "mint", failed: "rose" };
@@ -93,8 +96,14 @@ function ToolCallView({ entry }: { entry: ChatToolCallEntry }): ReactElement {
   );
 }
 
-function DiffView({ entry, actions }: { entry: ChatDiffEntry; actions?: ReactNode }): ReactElement {
+function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actions?: ReactNode; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
+  const projectId = richContext?.projectId;
+  // Only diffs with a known project and file can take review comments; anywhere else stays read-only.
+  const reviewTarget: DiffReviewTarget | undefined =
+    projectId !== undefined && entry.filePath !== ""
+      ? { reviewKey: diffReviewKey(entry.seatId, entry.turnId ?? entry.id, entry.filePath), title: pathBasename(entry.filePath), relPath: entry.filePath, projectId }
+      : undefined;
   const stats = diffStats(entry.unifiedDiff);
   return (
     <Collapsible
@@ -106,7 +115,7 @@ function DiffView({ entry, actions }: { entry: ChatDiffEntry; actions?: ReactNod
         </>
       }
     >
-      <DiffBlock unifiedDiff={entry.unifiedDiff} />
+      <DiffBlock unifiedDiff={entry.unifiedDiff} reviewTarget={reviewTarget} />
       {actions ? <div className="flex justify-end">{actions}</div> : null}
     </Collapsible>
   );
@@ -168,7 +177,7 @@ export function ChatEntryCard({ entry, actions, richContext }: ChatEntryCardProp
     case "tool_call":
       return <ToolCallView entry={entry} />;
     case "diff":
-      return <DiffView entry={entry} actions={actions} />;
+      return <DiffView entry={entry} actions={actions} richContext={richContext} />;
     case "agent_exchange":
       return <ExchangeView entry={entry} richContext={richContext} />;
     case "plan":

@@ -16,6 +16,10 @@ import { detectExternalHtmlUrls, isRecord } from "../../services/wireGuards";
 import { findPod, useGuildStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import { GuildBadge, GuildButton, GuildModal, cx, pushToast } from "../../ui";
+import { toArtifactDraftRef } from "../inspector/composer/composerModel";
+import { ImageRegionAnnotator } from "../review/ImageRegionAnnotator";
+import { artifactReviewKey } from "../review/reviewDraftStore";
+import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
 
@@ -389,6 +393,18 @@ export function useArtifactExternalAssets(
   return { offer, busy: entry.pending, allow, frameKey: entry.generation };
 }
 
+/** True when the artifact carries everything an image review needs (title, MIME type, source path). */
+function isWhiteboardArtifact(artifact: Partial<WhiteboardArtifact> | undefined): artifact is WhiteboardArtifact {
+  return (
+    artifact !== undefined &&
+    typeof artifact.artifactId === "string" &&
+    typeof artifact.projectId === "string" &&
+    typeof artifact.title === "string" &&
+    typeof artifact.mimeType === "string" &&
+    typeof artifact.sourceRelPath === "string"
+  );
+}
+
 export function ArtifactView({
   content,
   title,
@@ -401,7 +417,8 @@ export function ArtifactView({
   title: string;
   large: boolean;
   htmlMode?: HtmlViewMode;
-  artifact?: Pick<WhiteboardArtifact, "projectId" | "artifactId">;
+  /** The full artifact in the large view enables image region review; a bare id pair only locates HTML frames. */
+  artifact?: Pick<WhiteboardArtifact, "projectId" | "artifactId"> & Partial<WhiteboardArtifact>;
   onIframeEscape?: () => void;
 }): ReactElement {
   const { t } = useI18n();
@@ -495,6 +512,9 @@ export function ArtifactView({
         </OakConsole>
       );
     case "image":
+      if (large && isWhiteboardArtifact(artifact)) {
+        return <ImageRegionAnnotator artifact={artifact} imageUrl={content.url} reviewKey={artifactReviewKey(artifact.artifactId)} className="h-full" />;
+      }
       return (
         <div className={cx("flex items-center justify-center rounded-xl border border-gold/50 bg-vellum/55", large ? "h-full p-4" : "p-3")}>
           <img src={content.url} alt={title} className={cx("rounded-lg object-contain", large ? "h-full w-full" : "max-h-40 w-auto")} />
@@ -559,6 +579,15 @@ export function ArtifactFullscreenModal({
             />
           )}
         </div>
+        {content.kind === "image" ? (
+          <ViewerReviewBar
+            reviewKey={artifactReviewKey(artifact.artifactId)}
+            preferredProjectId={artifact.projectId}
+            artifactRef={toArtifactDraftRef(artifact)}
+            onDelivered={onClose}
+            className="rounded-lg"
+          />
+        ) : null}
       </div>
     </GuildModal>
   );

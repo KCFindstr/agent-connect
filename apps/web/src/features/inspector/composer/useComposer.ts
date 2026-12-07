@@ -19,7 +19,7 @@
  * and goes out with the prompt as `artifactMentions` plus any line / region comments as attributed context.
  */
 import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
-import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, PromptFilesTarget, PromptOptions, ProjectId, SeatId, WhiteboardArtifact } from "@acr/shared-types";
+import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, PromptAttachment, PromptFilesTarget, PromptOptions, ProjectId, SeatId, WhiteboardArtifact } from "@acr/shared-types";
 import type { ChangeEvent, ClipboardEvent, KeyboardEvent, RefObject, SyntheticEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
@@ -29,8 +29,12 @@ import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention } from "../../../services";
 import { originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
+import type { ScopeOrigin } from "../../../stores/guild/support";
+import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/support";
 import { pushToast } from "../../../ui";
-import { handover, keptMentions, withMentions } from "./attachmentModel";
+import { subscribeComposerFocus } from "../../review/composerFocus";
+import { isAnnotatableRasterMime, renderAnnotatedImageFiles } from "../../review/imageAnnotationCanvas";
+import { MAX_FILES, MAX_TOTAL_BYTES, handover, keptMentions, withMentions } from "./attachmentModel";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
 import type { SelectedCommand } from "./composerModel";
 import {
@@ -47,7 +51,7 @@ import {
 } from "./composerModel";
 import type { ProjectFile } from "./projectFileSearch";
 import type { Attachments } from "./useAttachments";
-import type { Draft } from "./drafts";
+import type { ArtifactDraftRef, Draft, DraftImageAnnotation } from "./drafts";
 import {
   addDraftArtifactMention,
   consumeDraftContext,
@@ -64,6 +68,63 @@ import { useProjectFiles } from "./useProjectFiles";
 
 const COMPLETION_DEBOUNCE_MS = 140;
 const NO_ARTIFACTS: readonly WhiteboardArtifact[] = Object.freeze([]);
+
+function hasReviewContext(draft: Draft): boolean {
+  return draft.lineComments.length > 0 || draft.imageAnnotations.length > 0;
+}
+
+function resolveArtifactProjectId(
+  artifactId: string,
+  artifactMentions: readonly ArtifactDraftRef[],
+  fallbackProjectId: ProjectId | null,
+): ProjectId | null {
+  const fromMention = artifactMentions.find((ref) => ref.artifactId === artifactId)?.projectId;
+  if (fromMention !== undefined) return fromMention;
+  const boards = Object.values(useGuildStore.getState().whiteboardsByProject);
+  const fromBoard = boards.find((board) => board.artifacts.some((artifact) => artifact.artifactId === artifactId))?.projectId;
+  return fromBoard ?? fallbackProjectId;
+}
+
+async function uploadReviewImages(
+  origin: ScopeOrigin,
+  fallbackProjectId: ProjectId | null,
+  artifactMentions: readonly ArtifactDraftRef[],
+  annotations: readonly DraftImageAnnotation[],
+  attached: readonly PromptAttachment[],
+): Promise<PromptAttachment[]> {
+  const byArtifact = new Map<string, DraftImageAnnotation[]>();
+  for (const annotation of annotations) {
+    const group = byArtifact.get(annotation.artifactId);
+    if (group) group.push(annotation);
+    else byArtifact.set(annotation.artifactId, [annotation]);
+  }
+
+  const uploaded: PromptAttachment[] = [];
+  let totalBytes = attached.reduce((sum, file) => sum + file.sizeBytes, 0);
+  const { client } = origin;
+  const canUpload = () => attached.length + uploaded.length < MAX_FILES &&
+    totalBytes < MAX_TOTAL_BYTES && isScopeOriginActive(useGuildStore.getState, origin);
+  for (const [artifactId, group] of byArtifact) {
+    if (!canUpload()) break;
+    const ownerProjectId = resolveArtifactProjectId(artifactId, artifactMentions, fallbackProjectId);
+    if (ownerProjectId === null) continue;
+    const source = await client.readWhiteboardArtifact(ownerProjectId, artifactId).catch(() => null);
+    if (!source || !isAnnotatableRasterMime(source.mime)) continue;
+    const files = await renderAnnotatedImageFiles({ bytes: source.bytes, mimeType: source.mime, title: group[0]!.title }, group);
+    for (const file of files) {
+      if (!canUpload()) break;
+      if (totalBytes + file.size > MAX_TOTAL_BYTES) continue;
+      const attachment = await file.arrayBuffer()
+        .then((buffer) => client.addPromptAttachment({ name: file.name, bytes: new Uint8Array(buffer) }))
+        .catch(() => null);
+      if (attachment) {
+        uploaded.push(attachment);
+        totalBytes += attachment.sizeBytes;
+      }
+    }
+  }
+  return uploaded;
+}
 
 export type ComposerSuggestions =
   | { kind: "command"; items: CommandEntry[]; catalog: CommandCatalog | null }
@@ -101,7 +162,7 @@ export interface ComposerController {
   /** The agent the prompt goes to has a running turn. */
   running: boolean;
   promptOptions: PromptOptions | null;
-  /** Nothing typed and no files. */
+  /** Nothing typed, attached, or added as review context. */
   empty: boolean;
   canSend: boolean;
   /** Send would invoke a `/` command (the plain-text escape must stay visible). */
@@ -132,6 +193,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const ime = useImeGuard();
   const draft = draftKey(surface, target);
+  useEffect(() => subscribeComposerFocus(draft, () => textareaRef.current?.focus()), [draft]);
   // Shared draft state and send lock keep split composers on the same conversation in sync.
   const draftState = useSyncExternalStore(subscribeDrafts, () => readDraft(draft));
   const value = draftState.text;
@@ -353,13 +415,14 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   );
 
   const ready = attachments.files.every(({ state, kind }) => state === "ready" && handover(options, kind) !== "none");
-  const empty = value.trim() === "" && attachments.files.length === 0;
+  const empty = value.trim() === "" && attachments.files.length === 0 && !hasReviewContext(draftState);
   const canSend = ready && !empty;
   const send = useCallback(
     async (asPlainText: boolean): Promise<void> => {
-      const written = readDraft(draft).text;
+      const current = readDraft(draft);
+      const written = current.text;
       const text = written.trim();
-      if (!canSend || (text === "" && attachments.files.length === 0) || !tryAcquireDraftSendLock(draft)) return;
+      if (!ready || (text === "" && current.files.length === 0 && !hasReviewContext(current)) || !tryAcquireDraftSendLock(draft)) return;
       const match = asPlainText ? null : invocation;
       if (match?.kind === "ambiguous") {
         releaseDraftSendLock(draft);
@@ -383,36 +446,56 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           const sentMentionPaths = keptMentions(text, picked);
           const mentions = sentMentionPaths.map((path) => ({ path }));
           // Snapshot draft context for this submission so items added while in flight survive on success.
-          const { artifactMentions, lineComments, imageAnnotations } = readDraft(draft);
+          const { artifactMentions, lineComments, imageAnnotations } = current;
+          const mentionsInProject = artifactMentions.filter((ref) => ref.projectId === undefined || ref.projectId === projectId);
           const artifactIds = artifactMentions.map(({ artifactId }) => artifactId);
           const lineCommentIds = lineComments.map(({ id }) => id);
           const imageAnnotationIds = imageAnnotations.map(({ id }) => id);
-          ok = await submitPrompt(target, text, {
-            ...(sentFiles.length === 0 ? {} : { attachmentIds: sentFiles.map(({ attachmentId }) => attachmentId) }),
-            ...(mentions.length === 0 ? {} : { mentions }),
-            ...(artifactMentions.length === 0 ? {} : { artifactMentions }),
-            ...(lineComments.length === 0 ? {} : { lineComments }),
-            ...(imageAnnotations.length === 0 ? {} : { imageAnnotations }),
-          }, sentFiles);
-          if (!ok) {
-            attachments.restore(files);
-          } else {
+          let origin: ScopeOrigin | null = null;
+          let generated: PromptAttachment[] = [];
+          try {
+            if (imageAnnotations.length > 0 && talks &&
+              useGuildStore.getState().capabilities.promptAttachments && handover(options, "image") !== "none") {
+              origin = captureScopeOrigin(useGuildStore.getState);
+              generated = await uploadReviewImages(origin, projectId, artifactMentions, imageAnnotations, sentFiles);
+              if (!isScopeOriginActive(useGuildStore.getState, origin)) return;
+            }
+            const allFiles = [...sentFiles, ...generated];
+            const promptText = text || (hasReviewContext(current) ? t("review.composer.prompt") : "");
+            ok = await submitPrompt(target, promptText, {
+              ...(allFiles.length === 0 ? {} : { attachmentIds: allFiles.map(({ attachmentId }) => attachmentId) }),
+              ...(mentions.length === 0 ? {} : { mentions }),
+              ...(mentionsInProject.length === 0 ? {} : { artifactMentions: mentionsInProject }),
+              ...(lineComments.length === 0 ? {} : { lineComments }),
+              ...(imageAnnotations.length === 0 ? {} : { imageAnnotations }),
+            }, allFiles);
+            if (ok && imageAnnotations.length > 0 && generated.length === 0) {
+              pushToast({ tone: "info", title: t("review.image.annotate"), message: t("review.image.cropFallback") });
+            }
+          } finally {
+            if (!ok) {
+              attachments.restore(files);
+              for (const { attachmentId } of generated) {
+                void origin?.client.removePromptAttachment(attachmentId).catch(() => undefined);
+              }
+            }
+          }
+          if (ok) {
             for (const { previewUrl } of files) if (previewUrl !== null) URL.revokeObjectURL(previewUrl);
             consumeDraftContext(draft, { mentions: sentMentionPaths, artifactIds, lineCommentIds, imageAnnotationIds });
           }
         }
       } finally {
         releaseDraftSendLock(draft);
+        if (!ok) {
+          // Preserve the exact draft and explicit pick unless the user already typed something new.
+          if (readDraft(draft).text === "") writeDraft(draft, { text: written });
+          setSelected((current) => current ?? selection);
+        }
       }
-      if (ok) {
-        onSubmitted?.();
-        return;
-      }
-      // Preserve the exact draft (and the explicit pick) unless the user already typed something new.
-      if (readDraft(draft).text === "") writeDraft(draft, { text: written });
-      setSelected((current) => current ?? selection);
+      if (ok) onSubmitted?.();
     },
-    [canSend, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft],
+    [ready, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, options, projectId, talks, t],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {

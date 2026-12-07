@@ -89,6 +89,24 @@ try {
   const draftsMod = await server.ssrLoadModule("/src/features/inspector/composer/drafts.test.ts");
   console.log(`PASS drafts.test.ts (${draftsMod.runDraftsTests().passed} groups)`);
 
+  const diffHunkMod = await server.ssrLoadModule("/src/features/shared/diffHunkModel.test.ts");
+  console.log(`PASS diffHunkModel.test.ts (${diffHunkMod.runDiffHunkModelTests().passed} groups)`);
+
+  const reviewDraftMod = await server.ssrLoadModule("/src/features/review/reviewDraftStore.test.ts");
+  console.log(`PASS reviewDraftStore.test.ts (${reviewDraftMod.runReviewDraftStoreTests().passed} groups)`);
+
+  const commentSelectionMod = await server.ssrLoadModule("/src/features/review/commentSelection.test.ts");
+  console.log(`PASS commentSelection.test.ts (${commentSelectionMod.runCommentSelectionTests().passed} groups)`);
+
+  const deliverCommentsMod = await server.ssrLoadModule("/src/features/review/deliverComments.test.ts");
+  console.log(`PASS deliverComments.test.ts (${deliverCommentsMod.runDeliverCommentsTests().passed} groups)`);
+
+  const imageCanvasMod = await server.ssrLoadModule("/src/features/review/imageAnnotationCanvas.test.ts");
+  console.log(`PASS imageAnnotationCanvas.test.ts (${(await imageCanvasMod.runImageAnnotationCanvasTests()).passed} groups)`);
+
+  const reviewViewersMod = await server.ssrLoadModule("/src/features/review/reviewViewers.test.tsx");
+  console.log(`PASS reviewViewers.test.tsx (${reviewViewersMod.runReviewViewersTests().passed} groups)`);
+
   const undoMod = await server.ssrLoadModule("/src/features/inspector/undoModel.test.tsx");
   console.log(`PASS undoModel.test.tsx (${undoMod.runUndoModelTests().passed} groups)`);
 

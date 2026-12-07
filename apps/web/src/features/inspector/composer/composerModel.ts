@@ -132,6 +132,7 @@ export function filterArtifacts(
 export function toArtifactDraftRef(artifact: WhiteboardArtifact): ArtifactDraftRef {
   return {
     artifactId: artifact.artifactId,
+    projectId: artifact.projectId,
     title: artifact.title,
     mimeType: artifact.mimeType,
     sourceRelPath: artifact.sourceRelPath,
@@ -270,11 +271,13 @@ export function formatLineCommentContextBlocks(comments: readonly DraftLineComme
 
 export function formatImageAnnotationContextBlocks(annotations: readonly DraftImageAnnotation[]): AttributedContextBlock[] {
   const blocks: AttributedContextBlock[] = [];
-  for (let index = 0; index < annotations.length; index += 1) {
-    const annotation = annotations[index]!;
-    const sourceLabel = `${annotation.title} (#${index + 1})`;
+  const regionCounts = new Map<string, number>();
+  for (const annotation of annotations) {
+    const region = (regionCounts.get(annotation.artifactId) ?? 0) + 1;
+    regionCounts.set(annotation.artifactId, region);
+    const sourceLabel = `${annotation.title} (#${region})`;
     const lines: string[] = [
-      `Target: image artifact ${annotation.title} (region #${index + 1})`,
+      `Target: image artifact ${annotation.title} (region #${region})`,
       `Artifact ID: ${annotation.artifactId}`,
       `Shape: ${annotation.shape}`,
     ];
