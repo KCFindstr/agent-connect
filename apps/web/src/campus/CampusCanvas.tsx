@@ -72,6 +72,8 @@ export interface CampusCanvasProps {
   mentionTarget?: MentionSpotlightTarget | null;
   /** Width of the open Inspector drawer covering the canvas (auto-pan & arrow clamp). */
   rightInsetPx?: number;
+  /** True while an opaque full-screen surface (the Full-Screen Workbench) covers the canvas: rendering sleeps at 0 FPS. */
+  occluded?: boolean;
   /** Mouse hover delay (ms) before opening Character & Project Carpet stats cards. */
   hoverTipDelayMs?: number;
   /** Dev builds only: play a walk animation from the prior position to the drop target (always false in production). */
@@ -92,6 +94,7 @@ export function CampusCanvas({
   buildMode = BUILD_OFF,
   mentionTarget = null,
   rightInsetPx = 0,
+  occluded = false,
   hoverTipDelayMs = DEFAULT_HOVER_TIP_DELAY_MS,
   walkOnDrop = false,
   callbacks,
@@ -202,6 +205,7 @@ export function CampusCanvas({
   useEffect(() => engine?.setBuildMode(buildMode), [engine, buildMode]);
   useEffect(() => engine?.setMentionTarget(mentionTarget), [engine, mentionTarget]);
   useEffect(() => engine?.setRightInset(rightInsetPx), [engine, rightInsetPx]);
+  useEffect(() => engine?.setOccluded(occluded), [engine, occluded]);
   useEffect(() => engine?.setHoverTipDelayMs(hoverTipDelayMs), [engine, hoverTipDelayMs]);
   useEffect(() => engine?.setWalkOnDrop(walkOnDrop), [engine, walkOnDrop]);
   useEffect(() => engine?.setCharacterDropEnabled(characterDropEnabled), [engine, characterDropEnabled]);

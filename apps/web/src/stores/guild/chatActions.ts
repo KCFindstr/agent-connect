@@ -17,6 +17,7 @@ import {
   threadKeyForTarget,
 } from "../../services";
 import { pushToast } from "../../ui";
+import { buildOperationAdmissionRequest } from "../../features/inspector/composer/composerModel";
 import { findSeat, originSeatForTarget } from "../selectors";
 import type { GuildGet, GuildSet } from "./support";
 import { captureScopeOrigin, getClient, isScopeOriginActive, reportError, upsertThreadEntry } from "./support";
@@ -77,13 +78,19 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         return (get().chatByThread[threadKey] ?? []).some((entry) => entry.id === optimistic.id);
       };
       try {
-        const ack = await origin.client.admitOperation({
-          clientRequestId,
-          target,
-          input: { kind: "literal_prompt", text: trimmed, attributedContext: [] },
-          expectedTurnId: null,
-          ...extras,
-        });
+        // The composer's draft context (artifact chips, line comments, image regions) becomes mentions + attributed context.
+        const ack = await origin.client.admitOperation(
+          buildOperationAdmissionRequest({
+            clientRequestId,
+            target,
+            text: trimmed,
+            ...(extras.attachmentIds ? { attachmentIds: extras.attachmentIds } : {}),
+            ...(extras.mentions ? { fileMentions: extras.mentions.map(({ path }) => path) } : {}),
+            ...(extras.artifactMentions ? { artifactMentions: extras.artifactMentions } : {}),
+            ...(extras.lineComments ? { lineComments: extras.lineComments } : {}),
+            ...(extras.imageAnnotations ? { imageAnnotations: extras.imageAnnotations } : {}),
+          }),
+        );
         // Reconcile within the exact scope OR for a surviving entry across a same-credential reset (R10 P2 #4).
         if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return false;
         upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : ack.delivery === "queued" ? "queued" : "delivered" });

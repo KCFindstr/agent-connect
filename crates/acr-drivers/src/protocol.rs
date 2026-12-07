@@ -445,6 +445,8 @@ pub enum DriverRequest {
         client_request_id: String,
         expected_turn_id: String,
         input_text: String,
+        #[serde(default)]
+        attributed_context: Option<String>,
         target_thread: ThreadScope,
         child_handle: Option<ChildAddressHandle>,
     },

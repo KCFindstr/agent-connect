@@ -5,6 +5,7 @@
  */
 import type { SeatInstance, WhiteboardArtifact } from "@acr/shared-types";
 import {
+  AtSign,
   ChevronDown,
   Copy,
   Eye,
@@ -23,7 +24,7 @@ import type { ReactElement, ReactNode } from "react";
 import { Fragment, useMemo, useReducer } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
 import type { HtmlViewMode } from "./artifactPreview";
 import {
@@ -35,6 +36,7 @@ import {
 } from "./artifactPreview";
 import { copyToClipboard } from "./clipboard";
 import { formatBytes, useFormatters } from "./format";
+import { mentionArtifactInChat } from "./mentionInChat";
 
 export interface ArtifactViewState {
   previewOpen: boolean;
@@ -174,6 +176,8 @@ export interface ArtifactCardProps {
   showDetails?: boolean;
   /** Optional capability override (defaults to the active transport's `artifactPreview` flag). */
   canPreview?: boolean;
+  /** Start with the inline preview open (a dedicated artifact tab). */
+  defaultPreviewOpen?: boolean;
   className?: string;
 }
 
@@ -183,13 +187,16 @@ export function ArtifactCard({
   showPinnedBy = true,
   showDetails = true,
   canPreview: canPreviewOverride,
+  defaultPreviewOpen = false,
   className,
 }: ArtifactCardProps): ReactElement {
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
   const storeCanPreview = useGuildStore((state) => state.capabilities.artifactPreview);
+  // Only the campus shell hosts the workbench whose conversations an artifact can be mentioned in.
+  const canMention = useUiStore((state) => state.workbenchHosted);
   const canPreview = canPreviewOverride ?? storeCanPreview;
-  const [view, dispatch] = useReducer(artifactViewReducer, undefined, initialArtifactViewState);
+  const [view, dispatch] = useReducer(artifactViewReducer, defaultPreviewOpen, (open) => ({ ...initialArtifactViewState(), previewOpen: open }));
   const active = canPreview && shouldLoadArtifactContent(view);
   const content = useArtifactContent(artifact, active);
   const { branch, commit, relPath, producer } = resolveArtifactProvenance(artifact);
@@ -274,6 +281,11 @@ export function ArtifactCard({
         <GuildButton size="xs" variant="ghost" leadingIcon={<Copy />} onClick={() => copyToClipboard(relPath)}>
           {t("whiteboard.artifacts.copyPath")}
         </GuildButton>
+        {canMention ? (
+          <GuildButton size="xs" variant="ghost" leadingIcon={<AtSign />} onClick={() => mentionArtifactInChat(artifact)}>
+            {t("artifacts.mentionInChat")}
+          </GuildButton>
+        ) : null}
         {!showPinnedBy ? (
           <span className="ms-auto text-[11.5px] text-ink-muted">{relative(artifact.createdAt)}</span>
         ) : null}

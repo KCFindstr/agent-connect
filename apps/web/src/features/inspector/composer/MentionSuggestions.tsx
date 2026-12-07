@@ -1,38 +1,71 @@
-/** Canonical mention handles with live campus spotlight, then files of the agent's working folder. */
-import type { SeatId } from "@acr/shared-types";
+/** Canonical mention handles with live campus spotlight, then pinned artifacts, then files of the agent's working folder. */
+import type { SeatId, WhiteboardArtifact } from "@acr/shared-types";
 import { FileCode, Folder } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { cx } from "../../../ui";
+import { SuggestionSectionLabel, TargetSuggestions } from "../../shared/TargetSuggestions";
+import { ArtifactSuggestionRow } from "./ArtifactSuggestions";
 import type { ProjectFile } from "./projectFileSearch";
-import { TargetSuggestions } from "../../shared/TargetSuggestions";
 
 export interface MentionSuggestionsProps {
   listId: string;
   items: readonly MentionDirectoryEntry[];
+  artifacts?: readonly WhiteboardArtifact[];
   files?: readonly ProjectFile[];
   truncated?: boolean;
   activeIndex: number;
   onHover: (index: number, seatId: SeatId | null) => void;
   onPick: (entry: MentionDirectoryEntry) => void;
+  onPickArtifact?: (artifact: WhiteboardArtifact) => void;
   onPickFile?: (file: ProjectFile) => void;
 }
 
-export function MentionSuggestions({ listId, items, files = [], truncated = false, activeIndex, onHover, onPick, onPickFile }: MentionSuggestionsProps): ReactElement {
+export function MentionSuggestions({
+  listId,
+  items,
+  artifacts = [],
+  files = [],
+  truncated = false,
+  activeIndex,
+  onHover,
+  onPick,
+  onPickArtifact,
+  onPickFile,
+}: MentionSuggestionsProps): ReactElement {
   const { t } = useI18n();
+  const groups = Number(items.length > 0) + Number(artifacts.length > 0) + Number(files.length > 0);
+  const grouped = groups > 1;
+  const title = t(grouped ? "composer.mentions.both" : files.length > 0 ? "composer.mentions.files" : artifacts.length > 0 ? "composer.artifacts.title" : "composer.mentions.title");
   return (
     <TargetSuggestions
       listId={listId}
-      title={t(files.length === 0 ? "composer.mentions.title" : items.length === 0 ? "composer.mentions.files" : "composer.mentions.both")}
+      title={title}
       items={items.map((entry) => ({ ...entry, key: entry.seat.seatId, label: "@" + entry.handle }))}
+      sectionLabel={grouped ? t("composer.mentions.section.agents") : undefined}
       activeIndex={activeIndex}
       onHover={(index, entry) => onHover(index, entry?.seat.seatId ?? null)}
       onPick={onPick}
     >
-      {files.map((file, offset) => {
+      {artifacts.length > 0 && grouped ? <SuggestionSectionLabel>{t("composer.mentions.section.artifacts")}</SuggestionSectionLabel> : null}
+      {artifacts.map((artifact, offset) => {
         const index = items.length + offset;
+        return (
+          <ArtifactSuggestionRow
+            key={artifact.artifactId}
+            artifact={artifact}
+            id={`${listId}-${index}`}
+            active={index === activeIndex}
+            onHover={() => onHover(index, null)}
+            onPick={() => onPickArtifact?.(artifact)}
+          />
+        );
+      })}
+      {files.length > 0 && grouped ? <SuggestionSectionLabel>{t("composer.mentions.section.files")}</SuggestionSectionLabel> : null}
+      {files.map((file, offset) => {
+        const index = items.length + artifacts.length + offset;
         const folder = file.path.slice(0, Math.max(0, file.path.length - file.name.length - 1));
         const Icon = file.kind === "dir" ? Folder : FileCode;
         return (

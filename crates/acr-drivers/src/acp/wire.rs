@@ -975,6 +975,8 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
         "board_claim_task" => &["task_id", "expected_version"],
         "board_update_task" => &["task_id", "status", "expected_version"],
         "board_pin_artifact" => &["title", "rel_path", "mime_type"],
+        "board_list_artifacts" => &["limit"],
+        "board_read_artifact" => &["artifact_id", "start_line", "end_line", "max_bytes"],
         "world_message_agent" => &["to_seat_id", "message", "mode", "root_id"],
         "world_ask_user" => &["question", "options", "multiSelect", "allowFreeform"],
         _ => &[],
@@ -987,7 +989,8 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
                 "toolAction" | "toolSummary" => value.is_string(),
                 _ if !known.contains(&key) => false,
                 "include_screenshot" | "multiSelect" | "allowFreeform" => value.is_boolean(),
-                "cursor" | "expected_version" | "after_seq" | "limit" => value.as_i64().is_some(),
+                "cursor" | "expected_version" | "after_seq" | "limit" | "start_line"
+                | "end_line" | "max_bytes" => value.as_i64().is_some(),
                 "mention_seat_ids" | "options" => value
                     .as_array()
                     .is_some_and(|items| items.iter().all(Value::is_string)),

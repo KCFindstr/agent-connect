@@ -1,4 +1,8 @@
-/** Desktop / tablet: the wide-open sunlit campus, the minimal edge HUD (Build dock in Build Mode), and side drawers. */
+/**
+ * Desktop / tablet: the wide-open sunlit campus, the minimal edge HUD (Build dock in Build Mode), and the
+ * Guild Workbench overlay (Inspector, Project Talk, Whiteboard, artifacts, and Activity as tabs) plus the
+ * Activity drawer.
+ */
 import type { ProjectId, SeatId } from "@acr/shared-types";
 import type { ReactElement, RefObject } from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -8,21 +12,14 @@ import { CampusCanvas } from "../campus/CampusCanvas";
 import { ActivityDrawer } from "../features/activity";
 import { setDesktopCampusStatus } from "../features/build-mode/campusReadiness";
 import { GuildHudOverlay } from "../features/hud";
-import { InspectorDrawer } from "../features/inspector";
-import { ProjectTalkDrawer } from "../features/project-talk";
 import { useCampusSceneState } from "../features/shared/useCampusScene";
+import { GuildWorkbench } from "../features/workbench/GuildWorkbench";
+import { isWorkbenchOccluding, isWorkbenchVisible, workbenchRightInsetPx } from "../features/workbench/workbenchChrome";
+import { activeWorkbenchSeatId } from "../features/workbench/workbenchSelectors";
 import { getActiveFocusScope, isEditableElement, isImeComposing, useFocusScopeStore, useViewport } from "../hooks";
-import {
-  INSPECTOR_MAX_WIDTH_PX,
-  INSPECTOR_MIN_WIDTH_PX,
-  PROJECT_TALK_DRAWER_WIDTH_PX,
-  useCanvasRightInset,
-  useGuildStore,
-  useUiStore,
-} from "../stores";
+import { useCanvasRightInset, useGuildStore, useUiStore } from "../stores";
 import { useActivityStore } from "../stores/activityStore";
 import { pushToast } from "../ui";
-import { clampRightDrawerWidth } from "../ui/lib/drawerBounds";
 import { useCampusCallbacks } from "./useCampusCallbacks";
 
 function isTypingTarget(element: Element | null): boolean {
@@ -74,6 +71,8 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   const inspectorOpen = useUiStore((state) => state.inspectorOpen);
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const selectedChildId = useUiStore((state) => state.selectedChildId);
+  const workbenchSeatId = useUiStore((state) => (isWorkbenchVisible(state) ? activeWorkbenchSeatId(state.workbench) : null));
+  const workbenchOccludesCampus = useUiStore((state) => isWorkbenchOccluding(state));
   const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const reduceMotionOverride = useUiStore((state) => state.reduceMotionOverride);
@@ -96,6 +95,12 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   }, [campusStatus]);
   useEffect(() => () => setDesktopCampusStatus("booting"), []);
 
+  // While the campus shell is mounted, seat / Project Talk / Whiteboard openers land in workbench tabs.
+  useEffect(() => {
+    useUiStore.getState().setWorkbenchHosted(true);
+    return () => useUiStore.getState().setWorkbenchHosted(false);
+  }, []);
+
   const handleToggleActivity = useCallback(() => {
     toggleActivity();
   }, [toggleActivity]);
@@ -113,18 +118,9 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
       }
       closeActivity();
       useUiStore.getState().openInspector(seatId);
-      const inspectorInset = isDesktop
-        ? clampRightDrawerWidth(
-            useUiStore.getState().inspectorWidthPx,
-            window.innerWidth,
-            INSPECTOR_MIN_WIDTH_PX,
-            INSPECTOR_MAX_WIDTH_PX,
-            false,
-          )
-        : 0;
-      canvasRef.current?.focusSeat(seatId, inspectorInset);
+      canvasRef.current?.focusSeat(seatId, workbenchRightInsetPx(useUiStore.getState(), window.innerWidth));
     },
-    [canvasRef, closeActivity, isDesktop],
+    [canvasRef, closeActivity],
   );
 
   const handleFocusActivityProject = useCallback(
@@ -142,10 +138,10 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
       useUiStore.getState().openProjectTalk(projectId);
       const seat = liveSnapshot.seats.find((s) => s.projectId === projectId);
       if (seat) {
-        canvasRef.current?.focusSeat(seat.seatId, isDesktop ? PROJECT_TALK_DRAWER_WIDTH_PX : 0);
+        canvasRef.current?.focusSeat(seat.seatId, workbenchRightInsetPx(useUiStore.getState(), window.innerWidth));
       }
     },
-    [canvasRef, closeActivity, isDesktop],
+    [canvasRef, closeActivity],
   );
 
   // Global Zen / Cinema HUD hotkeys: `H` toggles Zen Mode; `Escape` exits Zen Mode cleanly when active.
@@ -189,7 +185,10 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
     [baseCallbacks],
   );
   const campusReady = campusStatus === "ready";
-  const sceneState = useCampusSceneState(inspectorOpen && !zenMode ? selectedSeatId : null, inspectorOpen && !zenMode ? selectedChildId : null);
+  // The focused workbench tab's seat is the selection; the legacy Inspector flag only matters outside the host.
+  const sceneSeatId = workbenchSeatId ?? (inspectorOpen && !zenMode ? selectedSeatId : null);
+  const sceneChildId = workbenchSeatId !== null ? (selectedSeatId === workbenchSeatId ? selectedChildId : null) : inspectorOpen && !zenMode ? selectedChildId : null;
+  const sceneState = useCampusSceneState(sceneSeatId, sceneChildId);
   const buildMode = useMemo<BuildModeState>(() => ({ enabled: buildModeEnabled, draft: buildDraft }), [buildModeEnabled, buildDraft]);
 
   return (
@@ -207,6 +206,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
           buildMode={buildMode}
           mentionTarget={mentionTarget}
           rightInsetPx={rightInset}
+          occluded={workbenchOccludesCampus}
           hoverTipDelayMs={hoverTipDelayMs}
           walkOnDrop={import.meta.env.DEV && devWalkOnDrop}
           callbacks={callbacks}
@@ -219,8 +219,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
         activityUnread={activityUnread}
         onToggleActivity={handleToggleActivity}
       />
-      {zenMode ? null : <InspectorDrawer />}
-      {zenMode ? null : <ProjectTalkDrawer />}
+      {zenMode ? null : <GuildWorkbench onFocusSeat={handleFocusActivitySeat} onFocusProject={handleFocusActivityProject} />}
       {zenMode ? null : (
         <ActivityDrawer onFocusSeat={handleFocusActivitySeat} onFocusProject={handleFocusActivityProject} />
       )}

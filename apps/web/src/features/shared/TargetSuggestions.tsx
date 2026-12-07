@@ -19,6 +19,8 @@ interface TargetSuggestionsProps<T extends TargetSuggestion> {
   listId: string;
   title: string;
   items: readonly T[];
+  /** Heading above `items` when `children` adds more groups (agents, then artifacts, then files). */
+  sectionLabel?: string;
   activeIndex: number;
   onHover: (index: number, item: T | null) => void;
   onPick: (item: T) => void;
@@ -26,10 +28,20 @@ interface TargetSuggestionsProps<T extends TargetSuggestion> {
   children?: ReactNode;
 }
 
+/** Group heading row inside a suggestion list (not an option, so the keyboard walks past it). */
+export function SuggestionSectionLabel({ children }: { children: ReactNode }): ReactElement {
+  return (
+    <li role="presentation" className="px-2 pt-1.5 pb-0.5 text-[11px] font-extrabold tracking-wide text-ink-muted uppercase">
+      {children}
+    </li>
+  );
+}
+
 export function TargetSuggestions<T extends TargetSuggestion>({
   listId,
   title,
   items,
+  sectionLabel,
   activeIndex,
   onHover,
   onPick,
@@ -44,13 +56,13 @@ export function TargetSuggestions<T extends TargetSuggestion>({
 
   useLayoutEffect(() => {
     const list = listRef.current;
-    const active = list?.children.item(activeIndex);
+    const active = list?.querySelector<HTMLElement>(`[id="${CSS.escape(`${listId}-${activeIndex}`)}"]`);
     if (!list || !active) return;
     const row = active.getBoundingClientRect();
     const viewport = list.getBoundingClientRect();
     if (row.top < viewport.top) list.scrollTop -= viewport.top - row.top;
     if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
-  }, [activeIndex, activeKey]);
+  }, [activeIndex, activeKey, listId]);
 
   return (
     <div className="pcr-target-menu pcr-panel pcr-panel--glass absolute inset-x-0 bottom-full z-10 mb-2 overflow-hidden">
@@ -58,6 +70,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
         <span className="pcr-display text-[12px] text-ink-soft">{title}</span>
       </div>
       <ul ref={listRef} id={listId} role="listbox" aria-label={title} className="pcr-panel-body pcr-scroll max-h-[min(15rem,calc(100dvh-11rem))] overflow-y-auto p-1">
+        {sectionLabel && items.length > 0 ? <SuggestionSectionLabel>{sectionLabel}</SuggestionSectionLabel> : null}
         {items.map((item, index) => {
           const { seat, pod, key, label } = item;
           const runtime = seat ? findRuntime(snapshot, seat.seatId) : null;

@@ -2106,6 +2106,7 @@ impl DriverSession for CodexSession {
                 client_request_id,
                 expected_turn_id,
                 input_text,
+                attributed_context,
                 target_thread,
                 child_handle,
             } => {
@@ -2125,7 +2126,7 @@ impl DriverSession for CodexSession {
                             expected_turn_id: expected_turn_id.clone(),
                             // P1.15: Apply `compose_literal_prompt` on steer paths too!
                             input: codex_prompt_input(
-                                compose_literal_prompt(&input_text, None),
+                                compose_literal_prompt(&input_text, attributed_context.as_deref()),
                                 mentions,
                                 files,
                             ),

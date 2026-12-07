@@ -436,6 +436,9 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       }
     },
 
+    setProjectCoordinator: (projectId, coordinatorSeatId) =>
+      get().updateProject({ projectId, coordinatorSeatId }),
+
     inspectProjectTrust: async (projectId) => {
       const origin = captureScopeOrigin(get);
       if (!get().capabilities.workspaceTrust) return { ok: false, message: translateCurrent("workspace.trust.unavailable") };

@@ -710,6 +710,7 @@ impl DriverSession for FakeSession {
                 expected_turn_id,
                 target_thread,
                 input_text,
+                attributed_context,
                 ..
             } => {
                 let st = self.state.lock().await;
@@ -719,6 +720,10 @@ impl DriverSession for FakeSession {
                         active: st.active_turn_id.clone(),
                     });
                 }
+                let composed = crate::ndjson::compose_literal_prompt(
+                    &input_text,
+                    attributed_context.as_deref(),
+                );
                 self.delta_tx.send(FencedDriverEvent {
                     fence: self.fence.clone(),
                     thread_scope: target_thread,
@@ -728,7 +733,7 @@ impl DriverSession for FakeSession {
                         turn_id: expected_turn_id,
                         child_id: None,
                         item_id: None,
-                        text_delta: format!("steered:{}", sanitize_outbound_text(&input_text)),
+                        text_delta: format!("steered:{composed}"),
                     },
                 });
             }
@@ -971,5 +976,107 @@ impl AgentDriver for FakeDriver {
                 ..DriverEventChannels::without_fault(control_rx, display.deltas)
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acr_core::domain::{ApprovalMode, AutonomyMode, CollaborationMode, TrustProfile};
+
+    #[tokio::test]
+    async fn steer_turn_preserves_attributed_context_through_compose_literal_prompt() {
+        let driver = FakeDriver::new(HarnessKind::Codex)
+            .with_fault_profile(FaultProfile::EmitConcurrentApprovals);
+        let req = DriverLaunchRequest {
+            connection_id: "conn-steer-ctx".into(),
+            seat_id: "seat-steer-ctx".into(),
+            harness: HarnessKind::Codex,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            model_slug: "gpt-6.2-sol".into(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: AutonomyMode::WorkFocused,
+            collaboration_mode: CollaborationMode::GuildSwarm,
+            trust_profile: TrustProfile::Untrusted,
+            resume_binding: None,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 4200,
+            env_allowlist: BTreeMap::new(),
+        };
+        let plan = driver.prepare_launch(req).await.unwrap();
+        let (session, mut channels) = driver.spawn_session(plan).await.unwrap();
+
+        // Start a turn that stays active (waiting on approvals) so SteerTurn succeeds.
+        session
+            .send_fenced(
+                session.fence(),
+                DriverRequest::StartTurn {
+                    client_request_id: "t-steer-base".into(),
+                    prompt_text: "start work".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let ctx_payload = r#"[{"sourceKind":"artifact_mention","sourceLabel":"Spec","content":"{\"artifactId\":\"art-1\"}"}]"#;
+        session
+            .send_fenced(
+                session.fence(),
+                DriverRequest::SteerTurn {
+                    client_request_id: "t-steer-1".into(),
+                    expected_turn_id: "fake-turn-t-steer-base".into(),
+                    input_text: "Focus on section 2".into(),
+                    attributed_context: Some(ctx_payload.to_string()),
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let delta = channels.deltas.recv().await.expect("expected steer delta");
+        let DriverEvent::AssistantDelta { text_delta, .. } = delta.event else {
+            panic!("expected AssistantDelta from SteerTurn");
+        };
+        let expected_composed =
+            crate::ndjson::compose_literal_prompt("Focus on section 2", Some(ctx_payload));
+        assert_eq!(text_delta, format!("steered:{expected_composed}"));
+        assert!(text_delta.contains("\"attributedData\""));
+        assert!(text_delta.contains("\"untrusted\":true"));
+        assert!(text_delta.contains("\"executable\":false"));
+        assert!(text_delta.contains("art-1"));
+        assert!(text_delta.ends_with("Focus on section 2"));
+
+        // Also verify leading slash neutralization when attributed_context is None.
+        session
+            .send_fenced(
+                session.fence(),
+                DriverRequest::SteerTurn {
+                    client_request_id: "t-steer-2".into(),
+                    expected_turn_id: "fake-turn-t-steer-base".into(),
+                    input_text: "/guild:admin".into(),
+                    attributed_context: None,
+                    target_thread: ThreadScope::Lead,
+                    child_handle: None,
+                },
+            )
+            .await
+            .unwrap();
+        let slash_delta = channels
+            .deltas
+            .recv()
+            .await
+            .expect("expected slash steer delta");
+        let DriverEvent::AssistantDelta { text_delta, .. } = slash_delta.event else {
+            panic!("expected AssistantDelta from slash SteerTurn");
+        };
+        assert_eq!(text_delta, "steered:[literal_message] /guild:admin");
     }
 }

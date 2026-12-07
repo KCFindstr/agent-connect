@@ -1,33 +1,56 @@
 /**
- * Project Showcase & Management: a multi-project selector over one project's live workspace hero,
- * 1-click hand-offs (Project-Talk, Whiteboard, Integrator queue), editable identity & repository,
- * collaboration mode, usage, and its seated agents. Mounted lazily by the app's modal layer on
- * both the campus and the Pocket Companion; every hand-off closes the showcase first.
+ * Project Settings: a project switcher over six ribbon tabs matching Settings (Overview, Workspace & Git,
+ * Permissions & Guardrails, Collaboration & Automation, Models & Harnesses, Danger Zone). Mounted lazily by
+ * the app's modal layer on both the campus and the Pocket Companion; every hand-off closes it first.
  */
 import type { ProjectId, ProjectPod } from "@acr/shared-types";
-import { Archive, Handshake, Plus, ShieldAlert } from "lucide-react";
+import { Archive, Cpu, GitBranch, Handshake, LayoutDashboard, Plus, ShieldCheck, TriangleAlert } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId, useMemo, useState } from "react";
 
+import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore } from "../../stores";
-import { GuildAssetIcon, GuildButton, GuildModal, GuildTabPanel } from "../../ui";
+import type { GuildTabItem } from "../../ui";
+import { GuildAssetIcon, GuildButton, GuildModal, GuildTabPanel, GuildTabs } from "../../ui";
 import { beginProjectCarpetPlacement } from "../build-mode";
 import { ProjectAgentTurnsSection } from "../chains";
-import { CollaborationModeSwitcher } from "../project-talk";
-import { ProjectActionBar } from "./ProjectActionBar";
+import { ProjectAutomationBar, ProjectQuickLinks } from "./ProjectActionBar";
 import { ProjectApprovalSection } from "./ProjectApprovalSection";
+import { ProjectCollaborationModeSection, ProjectCoordinatorSection } from "./ProjectCollaborationSection";
+import { ProjectDangerZone } from "./ProjectDangerZone";
+import { ProjectGitSection } from "./ProjectGitSection";
 import { identityDraftKey } from "./projectDrafts";
-import { ProjectIdentityForm } from "./ProjectIdentityForm";
+import { ProjectIdentityEditorProvider, ProjectIdentityFields, ProjectRepositoryFields } from "./ProjectIdentityEditor";
 import { ProjectModelsSection } from "./ProjectModelsSection";
 import { useProjectMetrics } from "./projectMetrics";
 import { ProjectRosterSection } from "./ProjectRosterSection";
 import { ProjectSelectorStrip } from "./ProjectSelectorStrip";
 import { ProjectShowcaseHero } from "./ProjectShowcaseHero";
+import { ProjectTrustSection } from "./ProjectTrustSection";
 import { ProjectUsageSection } from "./ProjectUsageSection";
 import { ProjectWorktreesSection } from "./ProjectWorktreesSection";
-import { ShowcaseSection } from "./ShowcaseSection";
 import type { ProjectShowcaseNavigator } from "./types";
+
+type ProjectSettingsTab = "overview" | "workspaceGit" | "permissionsGuardrails" | "collaborationAutomation" | "modelsHarnesses" | "dangerZone";
+
+interface TabMeta {
+  label: TranslationKey;
+  description: TranslationKey;
+  icon: LucideIcon;
+}
+
+const TAB_ORDER: readonly ProjectSettingsTab[] = ["overview", "workspaceGit", "permissionsGuardrails", "collaborationAutomation", "modelsHarnesses", "dangerZone"];
+
+const TAB_META: Readonly<Record<ProjectSettingsTab, TabMeta>> = {
+  overview: { label: "projectSettings.tab.overview", description: "projectSettings.overview.description", icon: LayoutDashboard },
+  workspaceGit: { label: "projectSettings.tab.workspaceGit", description: "projectSettings.workspaceGit.description", icon: GitBranch },
+  permissionsGuardrails: { label: "projectSettings.tab.permissionsGuardrails", description: "projectSettings.permissionsGuardrails.description", icon: ShieldCheck },
+  collaborationAutomation: { label: "projectSettings.tab.collaborationAutomation", description: "projectSettings.collaborationAutomation.description", icon: Handshake },
+  modelsHarnesses: { label: "projectSettings.tab.modelsHarnesses", description: "projectSettings.modelsHarnesses.description", icon: Cpu },
+  dangerZone: { label: "projectSettings.tab.dangerZone", description: "projectSettings.dangerZone.description", icon: TriangleAlert },
+};
 
 /** Active projects first (oldest first), then the archived shelf. */
 function showcaseOrder(a: ProjectPod, b: ProjectPod): number {
@@ -55,42 +78,7 @@ function ArchivedNotice({ canOpenStorage }: { canOpenStorage: boolean }): ReactE
   );
 }
 
-function ProjectSettingsNotice({ pod }: { pod: ProjectPod }): ReactElement | null {
-  const { t, locale } = useI18n();
-  const canAccept = useGuildStore((state) => state.capabilities.acceptProjectSettingsChange);
-  const accept = useGuildStore((state) => state.acceptProjectSettings);
-  const [busy, setBusy] = useState(false);
-  const settings = pod.projectSettings;
-  if (settings?.state !== "changed") return null;
-
-  const hash = settings.currentHash;
-  const files = new Intl.ListFormat(locale).format(settings.files);
-  const review = async (expectedHash: string): Promise<void> => {
-    setBusy(true);
-    try {
-      await accept(pod.id, expectedHash);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div role="status" className="flex flex-wrap items-center gap-2 rounded-2xl border-2 border-gold/50 bg-vellum/55 px-3 py-2">
-      <ShieldAlert size={16} aria-hidden="true" className="flex-none text-oak" />
-      <p className="min-w-0 flex-1 basis-56 break-words text-[12.5px] leading-snug text-ink">
-        {hash === null ? t("showcase.projectSettings.unreadable") : t("showcase.projectSettings.changed")}
-        {files ? <> <span className="font-mono">{files}</span></> : null}
-      </p>
-      {canAccept && hash !== null ? (
-        <GuildButton size="xs" variant="gold" loading={busy} onClick={() => void review(hash)}>
-          {t("showcase.projectSettings.accept")}
-        </GuildButton>
-      ) : null}
-    </div>
-  );
-}
-
-/** Distinct React sibling keys for keyed sections inside `ProjectShowcaseBody`. */
+/** Distinct React sibling keys for keyed sections inside `ProjectSettingsBody`. */
 export function showcaseSectionKeys(pod: ProjectPod): {
   settingsNotice: string;
   identity: string;
@@ -105,40 +93,73 @@ export function showcaseSectionKeys(pod: ProjectPod): {
   };
 }
 
-function ProjectShowcaseBody({ pod, navigator }: { pod: ProjectPod; navigator: ProjectShowcaseNavigator }): ReactElement | null {
+function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: ProjectSettingsTab; navigator: ProjectShowcaseNavigator }): ReactElement | null {
   const { t } = useI18n();
   const metrics = useProjectMetrics(pod);
   if (!metrics) return null;
   const keys = showcaseSectionKeys(pod);
+  const openProjectTalk = (): void => leaveShowcase(() => navigator.openProjectTalk(pod.id));
+  const openWhiteboard = (): void => leaveShowcase(() => useUiStore.getState().openWhiteboard(pod.id));
+  const openStorage = (): void => leaveShowcase(() => useUiStore.getState().setProjectStorageOpen(true));
+  const archived = pod.orphanedAt !== null;
 
   return (
     <div className="flex flex-col gap-4">
-      <ProjectShowcaseHero pod={pod} metrics={metrics} />
-      <ProjectSettingsNotice key={keys.settingsNotice} pod={pod} />
-      {pod.orphanedAt !== null ? <ArchivedNotice canOpenStorage={navigator.canBuild} /> : null}
-      <ProjectActionBar
-        pod={pod}
-        metrics={metrics}
-        onProjectTalk={() => leaveShowcase(() => navigator.openProjectTalk(pod.id))}
-        onWhiteboard={() => leaveShowcase(() => useUiStore.getState().openWhiteboard(pod.id))}
-        onActions={() => leaveShowcase(() => useUiStore.getState().openProjectActions(pod.id))}
-      />
-      <div className="grid items-start gap-4 lg:grid-cols-2">
-        <div className="flex min-w-0 flex-col gap-4">
-          <ProjectIdentityForm key={keys.identity} pod={pod} />
-          <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
+      <p className="text-[12.5px] leading-snug text-ink-muted">{t(TAB_META[tab].description)}</p>
+      {archived && tab !== "dangerZone" ? <ArchivedNotice canOpenStorage={navigator.canBuild} /> : null}
+      {/* One identity draft spans Overview and Workspace & Git, so a tab switch never drops unsaved edits. */}
+      <ProjectIdentityEditorProvider key={keys.identity} pod={pod}>
+        {tab === "overview" ? (
+          <>
+            <ProjectShowcaseHero pod={pod} metrics={metrics} />
+            <ProjectQuickLinks onProjectTalk={openProjectTalk} onWhiteboard={openWhiteboard} />
+            <div className="grid items-start gap-4 lg:grid-cols-2">
+              <ProjectIdentityFields />
+              <ProjectUsageSection metrics={metrics} />
+            </div>
+          </>
+        ) : null}
+        {tab === "workspaceGit" ? (
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <div className="flex min-w-0 flex-col gap-4">
+              <ProjectRepositoryFields />
+              <ProjectGitSection pod={pod} metrics={metrics} />
+            </div>
+            <ProjectWorktreesSection pod={pod} />
+          </div>
+        ) : null}
+      </ProjectIdentityEditorProvider>
+      {tab === "permissionsGuardrails" ? (
+        <div className="grid items-start gap-4 lg:grid-cols-2">
+          <ProjectTrustSection key={keys.settingsNotice} pod={pod} />
           <ProjectApprovalSection key={keys.approval} pod={pod} />
+        </div>
+      ) : null}
+      {tab === "collaborationAutomation" ? (
+        <div className="grid items-start gap-4 lg:grid-cols-2">
+          <div className="flex min-w-0 flex-col gap-4">
+            <ProjectCollaborationModeSection pod={pod} />
+            <ProjectCoordinatorSection key={pod.id} pod={pod} />
+          </div>
+          <div className="flex min-w-0 flex-col gap-4">
+            <ProjectAgentTurnsSection pod={pod} />
+            <ProjectAutomationBar
+              pod={pod}
+              metrics={metrics}
+              onProjectTalk={openProjectTalk}
+              onWhiteboard={openWhiteboard}
+              onActions={() => leaveShowcase(() => useUiStore.getState().openProjectActions(pod.id))}
+            />
+          </div>
+        </div>
+      ) : null}
+      {tab === "modelsHarnesses" ? (
+        <div className="grid items-start gap-4 lg:grid-cols-2">
           <ProjectModelsSection key={keys.models} pod={pod} />
+          <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
         </div>
-        <div className="flex min-w-0 flex-col gap-4">
-          <ProjectUsageSection metrics={metrics} />
-          <ProjectAgentTurnsSection pod={pod} />
-          <ProjectWorktreesSection pod={pod} />
-          <ShowcaseSection title={t("collaborationMode.label")} icon={<Handshake size={16} />}>
-            <CollaborationModeSwitcher pod={pod} showHeading={false} />
-          </ShowcaseSection>
-        </div>
-      </div>
+      ) : null}
+      {tab === "dangerZone" ? <ProjectDangerZone key={pod.id} pod={pod} canBuild={navigator.canBuild} onOpenStorage={openStorage} /> : null}
     </div>
   );
 }
@@ -165,6 +186,7 @@ interface ProjectShowcaseModalProps {
 export default function ProjectShowcaseModal({ navigator }: ProjectShowcaseModalProps): ReactElement {
   const { t } = useI18n();
   const idBase = useId();
+  const tabsId = useId();
   const open = useUiStore((state) => state.projectShowcaseOpen);
   const requestedId = useUiStore((state) => state.projectShowcasePodId);
   const closeProjectShowcase = useUiStore((state) => state.closeProjectShowcase);
@@ -172,33 +194,58 @@ export default function ProjectShowcaseModal({ navigator }: ProjectShowcaseModal
   const projects = useGuildStore((state) => state.snapshot?.projects);
   const canEditLayout = useGuildStore((state) => state.capabilities.buildEdit && state.capabilities.podCreation);
   const canFound = canEditLayout && navigator.canBuild;
+  const [tab, setTab] = useState<ProjectSettingsTab>("overview");
   // Hold the last selection while closing so the exit animation never swaps to another project.
   const [shownId, setShownId] = useState<ProjectId | null>(requestedId);
   if (open && shownId !== requestedId) setShownId(requestedId);
   const pods = useMemo(() => [...(projects ?? [])].sort(showcaseOrder), [projects]);
   const pod = pods.find((candidate) => candidate.id === shownId) ?? pods[0] ?? null;
   const startNewProject = (): void => leaveShowcase(beginProjectCarpetPlacement);
+  const settingsChanged = pod?.projectSettings?.state === "changed";
+  const tabs: GuildTabItem<ProjectSettingsTab>[] = TAB_ORDER.map((id) => {
+    const { label, icon: Icon } = TAB_META[id];
+    return { id, label: t(label), icon: <Icon size={14} />, badge: id === "permissionsGuardrails" && settingsChanged ? 1 : null };
+  });
 
   return (
     <GuildModal
       open={open}
       onClose={closeProjectShowcase}
       size="xl"
+      fixedHeight
       title={t("hud.projects")}
       emblem={<GuildAssetIcon name="shield" size={30} />}
+      tone="sky"
+      subHeader={
+        <div className="flex flex-col gap-2">
+          <ProjectSelectorStrip
+            pods={pods}
+            selectedId={pod?.id ?? null}
+            idBase={idBase}
+            onSelect={openProjectShowcase}
+            canFound={canFound}
+            onNewProject={startNewProject}
+          />
+          {pod ? (
+            <GuildTabs
+              idBase={tabsId}
+              items={tabs}
+              value={tab}
+              onChange={setTab}
+              variant="ribbon"
+              aria-label={t("projectSettings.tabs")}
+              className="pcr-no-scrollbar w-full overflow-x-auto [&_.pcr-tab]:px-2"
+            />
+          ) : null}
+        </div>
+      }
       bodyClassName="flex flex-col gap-4"
     >
-      <ProjectSelectorStrip
-        pods={pods}
-        selectedId={pod?.id ?? null}
-        idBase={idBase}
-        onSelect={openProjectShowcase}
-        canFound={canFound}
-        onNewProject={startNewProject}
-      />
       {pod ? (
         <GuildTabPanel idBase={idBase} tabId={pod.id} active className="rounded-2xl outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40">
-          <ProjectShowcaseBody pod={pod} navigator={navigator} />
+          <GuildTabPanel idBase={tabsId} tabId={tab} active>
+            <ProjectSettingsBody pod={pod} tab={tab} navigator={navigator} />
+          </GuildTabPanel>
         </GuildTabPanel>
       ) : (
         <EmptyShowcase canFound={canFound} onNewProject={startNewProject} />

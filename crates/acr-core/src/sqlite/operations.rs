@@ -13,7 +13,7 @@ use crate::commands::PromptInputEnvelope;
 use crate::domain::HarnessKind;
 use crate::domain::{ChildAddressHandle, DispatchTarget};
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, OperationId, SeatId};
+use crate::ids::{ConnGen, ConnectionId, DaemonEpoch, OperationId, ProjectId, SeatId};
 use crate::policy::{OperationAdmissionAck, OperationAdmissionRequest, Principal, PromptDelivery};
 use crate::runtime::{OperationKind, OperationRecord, OperationState, ThreadScope};
 
@@ -121,6 +121,24 @@ pub struct AdmittedDispatch {
 }
 
 impl SqliteStore {
+    /// Resolves a project's effective coordinator seat: explicit active `coordinator_seat_id`,
+    /// falling back to the earliest active `lead` seat when `coordinator_seat_id` is `NULL`.
+    pub async fn resolve_project_coordinator_seat(
+        &self,
+        project_id: &ProjectId,
+    ) -> CoreResult<Option<SeatId>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let resolved = resolve_project_coordinator_seat_tx(&mut tx, project_id).await?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(resolved)
+    }
+
     /// Atomically validates target, checks per-principal `(principal_id, client_request_id)` dedup
     /// against SHA-256 `request_digest`, verifies live remote grant inside the writer transaction,
     /// persists `causal_roots` + `operations`, and returns `AdmittedDispatch` (P0-1, P0-07, P1-3).
@@ -1190,21 +1208,16 @@ async fn resolve_dispatch_target(
             Ok((seat_id.clone(), ThreadScope::Lead, kind))
         }
         DispatchTarget::ProjectTalk { project_id } => {
-            let row = sqlx::query("SELECT coordinator_seat_id FROM projects WHERE id = ?")
-                .bind(project_id)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|e| CoreError::Storage(e.to_string()))?
-                .ok_or_else(|| CoreError::NotFound(format!("project `{project_id}`")))?;
-            let coord: Option<String> = row.get("coordinator_seat_id");
-            let seat_id = coord.ok_or_else(|| {
-                CoreError::rejected(
-                    RejectionCode::Conflict,
-                    format!(
-                        "project `{project_id}` has no assigned coordinator seat for Project-Talk"
-                    ),
-                )
-            })?;
+            let seat_id = resolve_project_coordinator_seat_tx(tx, project_id)
+                .await?
+                .ok_or_else(|| {
+                    CoreError::rejected(
+                        RejectionCode::Conflict,
+                        format!(
+                            "project `{project_id}` has no active coordinator or lead seat for Project-Talk"
+                        ),
+                    )
+                })?;
             ensure_active_seat(tx, &seat_id).await?;
             Ok((seat_id, ThreadScope::Lead, OperationKind::ProjectTalk))
         }
@@ -1256,6 +1269,43 @@ async fn resolve_dispatch_target(
             ))
         }
     }
+}
+
+async fn resolve_project_coordinator_seat_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &ProjectId,
+) -> CoreResult<Option<SeatId>> {
+    let row = sqlx::query("SELECT coordinator_seat_id FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("project `{project_id}`")))?;
+    let coord: Option<String> = row.get("coordinator_seat_id");
+    if let Some(seat_id) = coord {
+        let active: Option<String> = sqlx::query_scalar(
+            "SELECT seat_id FROM seat_instances
+             WHERE seat_id = ? AND project_id = ? AND lifecycle_state = 'active'",
+        )
+        .bind(&seat_id)
+        .bind(project_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if active.is_some() {
+            return Ok(Some(seat_id));
+        }
+    }
+    let fallback_lead: Option<String> = sqlx::query_scalar(
+        "SELECT seat_id FROM seat_instances
+         WHERE project_id = ? AND lifecycle_state = 'active' AND seat_role = 'lead'
+         ORDER BY rowid ASC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| CoreError::Storage(e.to_string()))?;
+    Ok(fallback_lead)
 }
 
 async fn ensure_active_seat(

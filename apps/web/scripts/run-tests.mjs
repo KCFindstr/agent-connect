@@ -83,6 +83,12 @@ try {
   const attachmentMod = await server.ssrLoadModule("/src/features/inspector/composer/attachmentModel.test.ts");
   console.log(`PASS attachmentModel.test.ts (${attachmentMod.runAttachmentModelTests().passed} groups)`);
 
+  const composerMod = await server.ssrLoadModule("/src/features/inspector/composer/composerModel.test.ts");
+  console.log(`PASS composerModel.test.ts (${(await composerMod.runComposerModelTests()).passed} groups)`);
+
+  const draftsMod = await server.ssrLoadModule("/src/features/inspector/composer/drafts.test.ts");
+  console.log(`PASS drafts.test.ts (${draftsMod.runDraftsTests().passed} groups)`);
+
   const undoMod = await server.ssrLoadModule("/src/features/inspector/undoModel.test.tsx");
   console.log(`PASS undoModel.test.tsx (${undoMod.runUndoModelTests().passed} groups)`);
 
@@ -157,6 +163,18 @@ try {
   const drawerBoundsMod = await server.ssrLoadModule("/src/ui/lib/drawerBounds.test.ts");
   const drawerBoundsRes = drawerBoundsMod.runDrawerBoundsTests();
   console.log(`PASS drawerBounds.test.ts (${drawerBoundsRes.passed} groups)`);
+
+  const workbenchLayoutMod = await server.ssrLoadModule("/src/features/workbench/workbenchLayout.test.ts");
+  const workbenchLayoutRes = workbenchLayoutMod.runWorkbenchLayoutTests();
+  console.log(`PASS workbenchLayout.test.ts (${workbenchLayoutRes.passed} groups)`);
+
+  const workbenchReducerMod = await server.ssrLoadModule("/src/features/workbench/workbenchReducer.test.ts");
+  const workbenchReducerRes = workbenchReducerMod.runWorkbenchReducerTests();
+  console.log(`PASS workbenchReducer.test.ts (${workbenchReducerRes.passed} groups)`);
+
+  const workbenchShellMod = await server.ssrLoadModule("/src/features/workbench/workbenchShell.test.tsx");
+  const workbenchShellRes = workbenchShellMod.runWorkbenchShellTests();
+  console.log(`PASS workbenchShell.test.tsx (${workbenchShellRes.passed} groups)`);
 
   const { en, zhCN } = await server.ssrLoadModule("/src/i18n/index.ts");
   const enKeys = Object.keys(en);

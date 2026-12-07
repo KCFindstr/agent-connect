@@ -267,6 +267,30 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                 "required": ["title", "rel_path"]
             }),
         ),
+        tool_def(
+            "board_list_artifacts",
+            "List pinned artifacts in this Project Pod, newest first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer" }
+                }
+            }),
+        ),
+        tool_def(
+            "board_read_artifact",
+            "Read a pinned artifact in this Project Pod by artifact_id. Text/code/markdown/HTML artifacts support 1-based start_line/end_line slicing and max_bytes capping; binary artifacts return metadata.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "max_bytes": { "type": "integer" }
+                },
+                "required": ["artifact_id"]
+            }),
+        ),
     ]
 }
 
@@ -396,7 +420,11 @@ impl WorldToolHandler {
             Err(_) => return Ok(McpToolOutcome::denied("unknown_seat", "reconnect_session")),
         };
 
-        if seat.autonomy_mode == AutonomyMode::Silent {
+        let is_artifact_tool = matches!(
+            tool_name,
+            "board_pin_artifact" | "board_list_artifacts" | "board_read_artifact"
+        );
+        if seat.autonomy_mode == AutonomyMode::Silent && !is_artifact_tool {
             return Ok(McpToolOutcome::denied(
                 "silent_mode",
                 "world_tools_disabled_for_seat",
@@ -920,8 +948,319 @@ impl WorldToolHandler {
                     "limit": acr_core::sqlite::inbox::PEER_MESSAGE_LIMIT
                 })))
             }
-            "board_read" | "board_post" | "board_claim_task" | "board_update_task"
-            | "board_pin_artifact" => {
+            "board_list_artifacts" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(20)
+                    .clamp(1, 50) as usize;
+                let artifacts = self.store.list_whiteboard_artifacts(&project.id).await?;
+                let items: Vec<Value> = artifacts
+                    .into_iter()
+                    .take(limit)
+                    .map(|art| {
+                        json!({
+                            "artifactId": art.artifact_id,
+                            "title": art.title,
+                            "relPath": art.source_rel_path,
+                            "mimeType": art.mime_type,
+                            "byteSize": art.byte_size,
+                            "sha256": art.sha256,
+                            "pinnedBySeatId": art.pinned_by_seat_id,
+                            "createdAt": art.created_at,
+                        })
+                    })
+                    .collect();
+                Ok(McpToolOutcome::ok(json!({
+                    "projectId": project.id,
+                    "count": items.len(),
+                    "artifacts": items,
+                })))
+            }
+            "board_read_artifact" => {
+                let Some(artifact_id) = args
+                    .get("artifact_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(McpToolOutcome::denied(
+                        "invalid_artifact_id",
+                        "pass_non_empty_artifact_id",
+                    ));
+                };
+                if acr_core::ids::validate_single_component_id("artifact_id", artifact_id).is_err()
+                {
+                    return Ok(McpToolOutcome::denied(
+                        "invalid_artifact_id",
+                        "pass_valid_artifact_id_from_board_list_artifacts",
+                    ));
+                }
+                let Some(artifact) = self.store.get_whiteboard_artifact(artifact_id).await? else {
+                    return Ok(McpToolOutcome::denied(
+                        "artifact_not_found",
+                        "call_board_list_artifacts",
+                    ));
+                };
+                if artifact.project_id != project.id {
+                    return Ok(McpToolOutcome::denied(
+                        "cross_project_denied",
+                        "artifact_belongs_to_another_project",
+                    ));
+                }
+                let start_line_arg = args.get("start_line").and_then(Value::as_i64);
+                let end_line_arg = args.get("end_line").and_then(Value::as_i64);
+                if let (Some(s), Some(e)) = (start_line_arg, end_line_arg) {
+                    if e < s {
+                        return Ok(McpToolOutcome::denied(
+                            "invalid_line_range",
+                            "end_line_must_be_ge_start_line",
+                        ));
+                    }
+                }
+                let max_bytes = args
+                    .get("max_bytes")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(65_536)
+                    .clamp(1, 131_072) as usize;
+                let blob_path = content_addressed_blob_path(&self.blobs_dir, &artifact.sha256)?;
+                let expected_size = u64::try_from(artifact.byte_size).unwrap_or(u64::MAX);
+                let sha = artifact.sha256.clone();
+                let bytes = match tokio::task::spawn_blocking(move || {
+                    acr_core::artifact_fs::read_verified_blob(
+                        &blob_path,
+                        &sha,
+                        expected_size,
+                        MAX_PINNED_ARTIFACT_BYTES,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    _ => {
+                        return Ok(McpToolOutcome::denied(
+                            "artifact_blob_unavailable",
+                            "re_pin_artifact_from_workspace",
+                        ));
+                    }
+                };
+                let mime = acr_core::artifact_fs::resolve_artifact_mime_type(
+                    Some(&artifact.mime_type),
+                    &artifact.source_rel_path,
+                    &bytes,
+                );
+                if is_text_artifact_mime(&mime) {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        let lines: Vec<&str> = text.lines().collect();
+                        let total_lines = lines.len();
+                        let start_line = start_line_arg.unwrap_or(1).max(1) as usize;
+                        let end_line = end_line_arg
+                            .map(|v| v.max(1) as usize)
+                            .unwrap_or(total_lines)
+                            .min(total_lines);
+                        let mut content = String::new();
+                        let mut truncated = false;
+                        let mut last_included = start_line.saturating_sub(1);
+                        if start_line <= total_lines && start_line <= end_line {
+                            for line_no in start_line..=end_line {
+                                let formatted = format!("{line_no}: {}\n", lines[line_no - 1]);
+                                if content.len() + formatted.len() > max_bytes {
+                                    let remain = max_bytes.saturating_sub(content.len());
+                                    if remain > 0 {
+                                        let cut = floor_char_boundary(&formatted, remain);
+                                        content.push_str(&formatted[..cut]);
+                                        if cut > 0 {
+                                            last_included = line_no;
+                                        }
+                                    }
+                                    truncated = true;
+                                    break;
+                                }
+                                content.push_str(&formatted);
+                                last_included = line_no;
+                            }
+                        }
+                        return Ok(McpToolOutcome::ok(json!({
+                            "artifactId": artifact.artifact_id,
+                            "title": artifact.title,
+                            "relPath": artifact.source_rel_path,
+                            "mimeType": mime,
+                            "byteSize": artifact.byte_size,
+                            "totalLines": total_lines,
+                            "startLine": if total_lines == 0 { 0 } else { start_line.min(total_lines) },
+                            "endLine": last_included,
+                            "truncated": truncated,
+                            "binary": false,
+                            "content": content,
+                        })));
+                    }
+                }
+                Ok(McpToolOutcome::ok(json!({
+                    "artifactId": artifact.artifact_id,
+                    "title": artifact.title,
+                    "relPath": artifact.source_rel_path,
+                    "mimeType": mime,
+                    "byteSize": artifact.byte_size,
+                    "sha256": artifact.sha256,
+                    "binary": true,
+                })))
+            }
+            "board_pin_artifact" => {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Artifact");
+                let rel_path = args
+                    .get("rel_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let provided_mime = args.get("mime_type").and_then(Value::as_str);
+                // Prefer the seat's bound out-of-repo worktree; refuse inactive/quarantined bindings
+                // rather than silently falling back to project.repo_path (P0-09).
+                let workspace_root =
+                    match self.store.lookup_seat_workspace(&seat.seat_id).await? {
+                        acr_core::sqlite::SeatWorkspaceLookup::ActiveWorktree(wt) => wt,
+                        acr_core::sqlite::SeatWorkspaceLookup::InactiveWorktree { .. } => {
+                            return Ok(McpToolOutcome::denied(
+                                "worktree_inactive",
+                                "seat_worktree_binding_is_quarantined_or_inactive",
+                            ));
+                        }
+                        acr_core::sqlite::SeatWorkspaceLookup::NoBinding => {
+                            match project.repo_path.as_deref() {
+                                Some(root) => root.to_string(),
+                                None => {
+                                    return Ok(McpToolOutcome::denied(
+                                        "no_repo_attached",
+                                        "attach_repository_to_project_pod",
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                let blob = match read_contained_workspace_artifact(
+                    Path::new(&workspace_root),
+                    rel_path,
+                    MAX_PINNED_ARTIFACT_BYTES,
+                ) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return Ok(McpToolOutcome::denied(
+                            "artifact_containment_rejected",
+                            "file_must_be_regular_in_seat_workspace_under_size_cap",
+                        ));
+                    }
+                };
+                let blob_path =
+                    content_addressed_blob_path(&self.blobs_dir, &blob.sha256_hex)?;
+                acr_core::artifact_fs::ensure_owner_dir(&self.blobs_dir)?;
+                if let Some(parent) = blob_path.parent() {
+                    let created_shard = !parent.exists();
+                    acr_core::artifact_fs::ensure_owner_dir(parent)?;
+                    if created_shard {
+                        acr_core::artifact_fs::sync_parent_dir(parent)?;
+                    }
+                }
+                let expected_size = u64::try_from(blob.byte_size).map_err(|_| {
+                    acr_core::error::CoreError::rejected(
+                        acr_core::error::RejectionCode::InvalidInput,
+                        "negative artifact byte size",
+                    )
+                })?;
+                // Durable atomic blob publication + bounded handle-verified SHA-256 +
+                // universal parent directory durability sync BEFORE SQLite commit (P0-09).
+                if blob_path.exists() {
+                    acr_core::artifact_fs::sync_parent_dir(&blob_path)?;
+                    acr_core::artifact_fs::verify_regular_file_sha256(
+                        &blob_path,
+                        &blob.sha256_hex,
+                        expected_size,
+                        MAX_PINNED_ARTIFACT_BYTES,
+                    )?;
+                } else {
+                    let tmp_path = blob_path
+                        .with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+                    {
+                        use std::io::Write;
+                        let mut tmp_file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&tmp_path)
+                            .map_err(|e| {
+                                acr_core::error::CoreError::Storage(format!(
+                                    "failed creating staging artifact blob: {e}"
+                                ))
+                            })?;
+                        tmp_file.write_all(&blob.bytes).map_err(|e| {
+                            acr_core::error::CoreError::Storage(format!(
+                                "failed writing artifact blob: {e}"
+                            ))
+                        })?;
+                        tmp_file.sync_all().map_err(|e| {
+                            acr_core::error::CoreError::Storage(format!(
+                                "failed syncing artifact blob: {e}"
+                            ))
+                        })?;
+                    }
+                    let published = match acr_core::artifact_fs::publish_file_durable(
+                        &tmp_path, &blob_path,
+                    ) {
+                        Ok(did_publish) => did_publish,
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            return Err(err);
+                        }
+                    };
+                    if !published {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        // Concurrent writer won; verify & flush existing blob before SQLite commit.
+                        acr_core::artifact_fs::sync_parent_dir(&blob_path)?;
+                    }
+                    acr_core::artifact_fs::verify_regular_file_sha256(
+                        &blob_path,
+                        &blob.sha256_hex,
+                        expected_size,
+                        MAX_PINNED_ARTIFACT_BYTES,
+                    )?;
+                }
+
+                let mime_type = acr_core::artifact_fs::resolve_artifact_mime_type(
+                    provided_mime,
+                    &blob.normalized_rel_path,
+                    &blob.bytes,
+                );
+                let art = self
+                    .store
+                    .pin_whiteboard_artifact(
+                        &project.id,
+                        title,
+                        &blob.sha256_hex,
+                        blob.byte_size,
+                        &mime_type,
+                        ArtifactProvenance::Repository {
+                            branch: "HEAD".to_string(),
+                            commit_sha: "workspace".to_string(),
+                            rel_path: blob.normalized_rel_path,
+                        },
+                        &blob_path.to_string_lossy(),
+                        Some(&seat.seat_id),
+                    )
+                    .await?;
+                let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+                    project_id: project.id.clone(),
+                });
+                record_and_broadcast_activity(
+                    &self.store,
+                    &self.events_tx,
+                    ActivityKind::WhiteboardUpdated,
+                    Some(&project.id),
+                    Some(&seat.seat_id),
+                    "Whiteboard artifact pinned",
+                    None,
+                )
+                .await;
+                Ok(McpToolOutcome::ok(serde_json::to_value(art)?))
+            }
+            "board_read" | "board_post" | "board_claim_task" | "board_update_task" => {
                 // Call-time physical Whiteboard gate (§6.3, §7.1).
                 if !self
                     .store
@@ -1140,170 +1479,46 @@ impl WorldToolHandler {
                             )),
                         }
                     }
-                    "board_pin_artifact" => {
-                        let title = args
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Artifact");
-                        let rel_path = args
-                            .get("rel_path")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let provided_mime = args.get("mime_type").and_then(Value::as_str);
-                        // Prefer the seat's bound out-of-repo worktree; refuse inactive/quarantined bindings
-                        // rather than silently falling back to project.repo_path (P0-09).
-                        let workspace_root =
-                            match self.store.lookup_seat_workspace(&seat.seat_id).await? {
-                                acr_core::sqlite::SeatWorkspaceLookup::ActiveWorktree(wt) => wt,
-                                acr_core::sqlite::SeatWorkspaceLookup::InactiveWorktree {
-                                    ..
-                                } => {
-                                    return Ok(McpToolOutcome::denied(
-                                        "worktree_inactive",
-                                        "seat_worktree_binding_is_quarantined_or_inactive",
-                                    ));
-                                }
-                                acr_core::sqlite::SeatWorkspaceLookup::NoBinding => {
-                                    match project.repo_path.as_deref() {
-                                        Some(root) => root.to_string(),
-                                        None => {
-                                            return Ok(McpToolOutcome::denied(
-                                                "no_repo_attached",
-                                                "attach_repository_to_project_pod",
-                                            ));
-                                        }
-                                    }
-                                }
-                            };
-                        let blob = match read_contained_workspace_artifact(
-                            Path::new(&workspace_root),
-                            rel_path,
-                            MAX_PINNED_ARTIFACT_BYTES,
-                        ) {
-                            Ok(b) => b,
-                            Err(_) => {
-                                return Ok(McpToolOutcome::denied(
-                                    "artifact_containment_rejected",
-                                    "file_must_be_regular_in_seat_workspace_under_size_cap",
-                                ));
-                            }
-                        };
-                        let blob_path =
-                            content_addressed_blob_path(&self.blobs_dir, &blob.sha256_hex)?;
-                        acr_core::artifact_fs::ensure_owner_dir(&self.blobs_dir)?;
-                        if let Some(parent) = blob_path.parent() {
-                            let created_shard = !parent.exists();
-                            acr_core::artifact_fs::ensure_owner_dir(parent)?;
-                            if created_shard {
-                                acr_core::artifact_fs::sync_parent_dir(parent)?;
-                            }
-                        }
-                        let expected_size = u64::try_from(blob.byte_size).map_err(|_| {
-                            acr_core::error::CoreError::rejected(
-                                acr_core::error::RejectionCode::InvalidInput,
-                                "negative artifact byte size",
-                            )
-                        })?;
-                        // Durable atomic blob publication + bounded handle-verified SHA-256 +
-                        // universal parent directory durability sync BEFORE SQLite commit (P0-09).
-                        if blob_path.exists() {
-                            acr_core::artifact_fs::sync_parent_dir(&blob_path)?;
-                            acr_core::artifact_fs::verify_regular_file_sha256(
-                                &blob_path,
-                                &blob.sha256_hex,
-                                expected_size,
-                                MAX_PINNED_ARTIFACT_BYTES,
-                            )?;
-                        } else {
-                            let tmp_path = blob_path
-                                .with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-                            {
-                                use std::io::Write;
-                                let mut tmp_file = std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(&tmp_path)
-                                    .map_err(|e| {
-                                        acr_core::error::CoreError::Storage(format!(
-                                            "failed creating staging artifact blob: {e}"
-                                        ))
-                                    })?;
-                                tmp_file.write_all(&blob.bytes).map_err(|e| {
-                                    acr_core::error::CoreError::Storage(format!(
-                                        "failed writing artifact blob: {e}"
-                                    ))
-                                })?;
-                                tmp_file.sync_all().map_err(|e| {
-                                    acr_core::error::CoreError::Storage(format!(
-                                        "failed syncing artifact blob: {e}"
-                                    ))
-                                })?;
-                            }
-                            let published = match acr_core::artifact_fs::publish_file_durable(
-                                &tmp_path, &blob_path,
-                            ) {
-                                Ok(did_publish) => did_publish,
-                                Err(err) => {
-                                    let _ = std::fs::remove_file(&tmp_path);
-                                    return Err(err);
-                                }
-                            };
-                            if !published {
-                                let _ = std::fs::remove_file(&tmp_path);
-                                // Concurrent writer won; verify & flush existing blob before SQLite commit.
-                                acr_core::artifact_fs::sync_parent_dir(&blob_path)?;
-                            }
-                            acr_core::artifact_fs::verify_regular_file_sha256(
-                                &blob_path,
-                                &blob.sha256_hex,
-                                expected_size,
-                                MAX_PINNED_ARTIFACT_BYTES,
-                            )?;
-                        }
-
-                        let mime_type = acr_core::artifact_fs::resolve_artifact_mime_type(
-                            provided_mime,
-                            &blob.normalized_rel_path,
-                            &blob.bytes,
-                        );
-                        let art = self
-                            .store
-                            .pin_whiteboard_artifact(
-                                &project.id,
-                                title,
-                                &blob.sha256_hex,
-                                blob.byte_size,
-                                &mime_type,
-                                ArtifactProvenance::Repository {
-                                    branch: "HEAD".to_string(),
-                                    commit_sha: "workspace".to_string(),
-                                    rel_path: blob.normalized_rel_path,
-                                },
-                                &blob_path.to_string_lossy(),
-                                Some(&seat.seat_id),
-                            )
-                            .await?;
-                        let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
-                            project_id: project.id.clone(),
-                        });
-                        record_and_broadcast_activity(
-                            &self.store,
-                            &self.events_tx,
-                            ActivityKind::WhiteboardUpdated,
-                            Some(&project.id),
-                            Some(&seat.seat_id),
-                            "Whiteboard artifact pinned",
-                            None,
-                        )
-                        .await;
-                        Ok(McpToolOutcome::ok(serde_json::to_value(art)?))
-                    }
                     _ => Ok(McpToolOutcome::denied("unknown_tool", "call_tools_list")),
                 }
             }
             _ => Ok(McpToolOutcome::denied("unknown_tool", "call_tools_list")),
         }
     }
+}
+
+fn is_text_artifact_mime(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/sql"
+                | "application/javascript"
+                | "application/typescript"
+                | "application/x-sh"
+                | "application/toml"
+                | "application/yaml"
+                | "image/svg+xml"
+        )
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 /// One line for the room: no controls, no invisible or direction characters, bounded.

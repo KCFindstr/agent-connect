@@ -9,6 +9,8 @@ export interface ResizableWidthOptions {
   max: number;
   /** Pixels per arrow-key press. */
   step?: number;
+  /** When true, idle width always follows `initial` (so clamped commits never leave a stale drag start). */
+  controlled?: boolean;
   /** Called on every width change (live during drag and on keyboard steps). */
   onChange?: (width: number) => void;
   /** Called once when a pointer drag finishes with a new width or a keyboard step commits. */
@@ -86,12 +88,13 @@ export function useResizableWidth({
   min,
   max,
   step = 24,
+  controlled = false,
   onChange,
   onCommit,
 }: ResizableWidthOptions): ResizableWidth {
   const [rawWidth, setRawWidth] = useState(initial);
   const [dragging, setDragging] = useState(false);
-  const width = clampResizableWidth(rawWidth, min, max);
+  const width = clampResizableWidth(controlled && !dragging ? initial : rawWidth, min, max);
   const widthRef = useRef(width);
   widthRef.current = width;
   const dragRef = useRef<ActiveResizeDrag | null>(null);
@@ -125,6 +128,11 @@ export function useResizableWidth({
     if (!result.ended) return;
     dragRef.current = null;
     setDragging(false);
+    if (controlled) {
+      const settled = clampResizableWidth(initial, min, max);
+      widthRef.current = settled;
+      setRawWidth(settled);
+    }
     if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
       event.currentTarget.releasePointerCapture?.(event.pointerId);
     }

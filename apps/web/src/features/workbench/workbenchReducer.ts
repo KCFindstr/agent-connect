@@ -1,0 +1,797 @@
+/**
+ * Pure immutable state reducer for the overlaid N-column Guild Workbench (1..4 column groups).
+ * Zero React or store side effects: every transition returns a fresh state or the exact input
+ * reference when the action is a no-op.
+ */
+import { clampDockedWidthPx, normalizeGroupWeights, resizeAdjacentGroups } from "./workbenchLayout";
+import {
+  MAX_WORKBENCH_GROUPS,
+  WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
+  WORKBENCH_MIN_DOCKED_WIDTH_PX,
+  type ActiveConversationTarget,
+  type WorkbenchGroup,
+  type WorkbenchMode,
+  type WorkbenchState,
+  type WorkbenchTab,
+} from "./workbenchTypes";
+
+export type OpenWorkbenchTabInput = Omit<WorkbenchTab, "id"> & { id?: string };
+
+export interface OpenWorkbenchTabOptions {
+  groupId?: string;
+  preview?: boolean;
+  openBeside?: boolean;
+  mode?: Exclude<WorkbenchMode, "closed">;
+}
+
+/** Deterministic default tab ID when callers omit an explicit `id`. */
+export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
+  switch (tab.kind) {
+    case "seat_chat":
+      return tab.childId ? `seat_chat:${tab.seatId ?? "unknown"}:${tab.childId}` : `seat_chat:${tab.seatId ?? "unknown"}`;
+    case "project_talk":
+      return `project_talk:${tab.projectId ?? "unknown"}`;
+    case "whiteboard":
+      return `whiteboard:${tab.projectId ?? "unknown"}`;
+    case "artifact":
+      return `artifact:${tab.artifactId ?? tab.relPath ?? "unknown"}`;
+    case "file":
+      return `file:${tab.projectId ?? ""}:${tab.relPath ?? "unknown"}`;
+    case "changes":
+      return `changes:${tab.seatId ?? tab.projectId ?? "unknown"}`;
+    case "subagents":
+      return `subagents:${tab.seatId ?? "unknown"}`;
+    case "seat_profile":
+      return tab.childId ? `seat_profile:${tab.seatId ?? "unknown"}:${tab.childId}` : `seat_profile:${tab.seatId ?? "unknown"}`;
+    case "seat_reward":
+      return `seat_reward:${tab.seatId ?? "unknown"}`;
+    case "activity":
+      return `activity:${tab.projectId ?? "global"}`;
+  }
+}
+
+function nextGroupId(groups: readonly WorkbenchGroup[]): string {
+  let maxNum = 0;
+  for (const group of groups) {
+    const match = /^group-(\d+)$/.exec(group.id);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > maxNum) maxNum = parsed;
+    }
+  }
+  let candidate = maxNum + 1;
+  const existing = new Set(groups.map((g) => g.id));
+  while (existing.has(`group-${candidate}`)) candidate += 1;
+  return `group-${candidate}`;
+}
+
+function withNormalizedWeights(groups: readonly WorkbenchGroup[]): WorkbenchGroup[] {
+  if (groups.length === 0) return [];
+  const weights = normalizeGroupWeights(groups.map((g) => g.weight));
+  return groups.map((group, index) => ({
+    ...group,
+    weight: weights[index] ?? 1 / groups.length,
+  }));
+}
+
+function resolveTabActiveAfterRemoval(tabs: readonly WorkbenchTab[], removedIndex: number, currentActiveId: string | null): string | null {
+  if (tabs.length === 0) return null;
+  if (currentActiveId !== null && tabs.some((t) => t.id === currentActiveId)) {
+    return currentActiveId;
+  }
+  const fallbackIndex = Math.min(removedIndex, tabs.length - 1);
+  return tabs[fallbackIndex]?.id ?? tabs[0]?.id ?? null;
+}
+
+function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab {
+  const id = input.id && input.id.length > 0 ? input.id : defaultWorkbenchTabId(input);
+  return {
+    id,
+    kind: input.kind,
+    title: input.title,
+    ...(input.seatId !== undefined ? { seatId: input.seatId } : {}),
+    ...(input.childId !== undefined ? { childId: input.childId } : {}),
+    ...(input.projectId !== undefined ? { projectId: input.projectId } : {}),
+    ...(input.artifactId !== undefined ? { artifactId: input.artifactId } : {}),
+    ...(input.relPath !== undefined ? { relPath: input.relPath } : {}),
+    ...(input.focusLine !== undefined ? { focusLine: input.focusLine } : {}),
+    preview,
+  };
+}
+
+function mergeUpdatedTab(existing: WorkbenchTab, incoming: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab {
+  return {
+    ...existing,
+    kind: incoming.kind,
+    title: incoming.title,
+    ...(incoming.seatId !== undefined ? { seatId: incoming.seatId } : {}),
+    ...(incoming.childId !== undefined ? { childId: incoming.childId } : {}),
+    ...(incoming.projectId !== undefined ? { projectId: incoming.projectId } : {}),
+    ...(incoming.artifactId !== undefined ? { artifactId: incoming.artifactId } : {}),
+    ...(incoming.relPath !== undefined ? { relPath: incoming.relPath } : {}),
+    ...(incoming.focusLine !== undefined ? { focusLine: incoming.focusLine } : {}),
+    // Opening non-preview pins an existing preview tab; opening preview never demotes a pinned tab.
+    preview: preview ? Boolean(existing.preview) : false,
+  };
+}
+
+export function createInitialWorkbenchState(dockedWidthPx = WORKBENCH_DEFAULT_DOCKED_WIDTH_PX): WorkbenchState {
+  const safeWidth =
+    Number.isFinite(dockedWidthPx) && dockedWidthPx > 0
+      ? Math.max(WORKBENCH_MIN_DOCKED_WIDTH_PX, Math.round(dockedWidthPx))
+      : WORKBENCH_DEFAULT_DOCKED_WIDTH_PX;
+  return {
+    mode: "closed",
+    dockedWidthPx: safeWidth,
+    groups: [],
+    activeGroupId: null,
+    soloGroupId: null,
+  };
+}
+
+/**
+ * Open a tab in the workbench.
+ * - Auto-opens from `"closed"` to `"docked"` (or `options.mode`).
+ * - Focuses an existing matching tab (pinning it if opened non-preview).
+ * - When `preview: true`, replaces any existing preview tab in the target group.
+ * - Supports `openBeside: true` to target or create a column to the right (up to `MAX_WORKBENCH_GROUPS`).
+ */
+export function openTab(
+  state: WorkbenchState,
+  tabInput: OpenWorkbenchTabInput,
+  options: OpenWorkbenchTabOptions = {},
+): WorkbenchState {
+  const preview = options.preview ?? Boolean(tabInput.preview);
+  const tabId = tabInput.id && tabInput.id.length > 0 ? tabInput.id : defaultWorkbenchTabId(tabInput);
+  const nextMode: WorkbenchMode = state.mode === "closed" ? (options.mode ?? "docked") : state.mode;
+
+  // Empty workbench: create the first group.
+  if (state.groups.length === 0) {
+    const newGroup: WorkbenchGroup = {
+      id: nextGroupId(state.groups),
+      tabs: [buildTab({ ...tabInput, id: tabId }, preview)],
+      activeTabId: tabId,
+      weight: 1,
+    };
+    return {
+      ...state,
+      mode: nextMode,
+      groups: [newGroup],
+      activeGroupId: newGroup.id,
+      soloGroupId: null,
+    };
+  }
+
+  const activeGroupIndex = Math.max(
+    0,
+    state.activeGroupId ? state.groups.findIndex((g) => g.id === state.activeGroupId) : 0,
+  );
+
+  // Resolve target group when openBeside is requested.
+  if (options.openBeside) {
+    const rightIndex = activeGroupIndex + 1;
+    if (rightIndex < state.groups.length) {
+      const rightGroup = state.groups[rightIndex];
+      if (rightGroup) {
+        return openTab(state, { ...tabInput, id: tabId }, { ...options, openBeside: false, groupId: rightGroup.id });
+      }
+    }
+    if (state.groups.length < MAX_WORKBENCH_GROUPS) {
+      const sourceGroup = state.groups[activeGroupIndex];
+      const splitWeight = (sourceGroup?.weight ?? 1 / state.groups.length) / 2;
+      const newGroup: WorkbenchGroup = {
+        id: nextGroupId(state.groups),
+        tabs: [buildTab({ ...tabInput, id: tabId }, preview)],
+        activeTabId: tabId,
+        weight: splitWeight,
+      };
+      const updatedGroups = state.groups.map((group, idx) =>
+        idx === activeGroupIndex ? { ...group, weight: splitWeight } : group,
+      );
+      updatedGroups.splice(activeGroupIndex + 1, 0, newGroup);
+      return {
+        ...state,
+        mode: nextMode,
+        groups: withNormalizedWeights(updatedGroups),
+        activeGroupId: newGroup.id,
+        soloGroupId: null,
+      };
+    }
+    const lastGroup = state.groups[state.groups.length - 1];
+    if (lastGroup) {
+      return openTab(state, { ...tabInput, id: tabId }, { ...options, openBeside: false, groupId: lastGroup.id });
+    }
+  }
+
+  const explicitGroup = options.groupId ? state.groups.find((g) => g.id === options.groupId) : undefined;
+  const targetGroup = explicitGroup ?? state.groups[activeGroupIndex] ?? state.groups[0];
+  if (!targetGroup) return state;
+
+  // Look for an existing matching tab: target group first, then any other group unless groupId was explicit.
+  let matchedGroup: WorkbenchGroup | undefined = targetGroup.tabs.some((t) => t.id === tabId) ? targetGroup : undefined;
+  if (!matchedGroup && !explicitGroup) {
+    matchedGroup = state.groups.find((g) => g.tabs.some((t) => t.id === tabId));
+  }
+
+  if (matchedGroup) {
+    const groups = state.groups.map((group) => {
+      if (group.id !== matchedGroup.id) return group;
+      return {
+        ...group,
+        tabs: group.tabs.map((tab) => (tab.id === tabId ? mergeUpdatedTab(tab, tabInput, preview) : tab)),
+        activeTabId: tabId,
+      };
+    });
+    return {
+      ...state,
+      mode: nextMode,
+      groups,
+      activeGroupId: matchedGroup.id,
+      soloGroupId: state.soloGroupId !== null && state.soloGroupId !== matchedGroup.id ? null : state.soloGroupId,
+    };
+  }
+
+  // No existing match: replace an existing preview tab in the target group when opening in preview mode.
+  const newTab = buildTab({ ...tabInput, id: tabId }, preview);
+  const groups = state.groups.map((group) => {
+    if (group.id !== targetGroup.id) return group;
+    if (preview) {
+      const previewIndex = group.tabs.findIndex((t) => t.preview === true);
+      if (previewIndex >= 0) {
+        const nextTabs = group.tabs.slice();
+        nextTabs[previewIndex] = newTab;
+        return {
+          ...group,
+          tabs: nextTabs,
+          activeTabId: newTab.id,
+        };
+      }
+    }
+    return {
+      ...group,
+      tabs: [...group.tabs, newTab],
+      activeTabId: newTab.id,
+    };
+  });
+
+  return {
+    ...state,
+    mode: nextMode,
+    groups,
+    activeGroupId: targetGroup.id,
+    soloGroupId: state.soloGroupId !== null && state.soloGroupId !== targetGroup.id ? null : state.soloGroupId,
+  };
+}
+
+/** Pin a preview tab so subsequent single-click previews do not replace it. */
+export function pinTab(state: WorkbenchState, groupId: string, tabId: string): WorkbenchState {
+  const group = state.groups.find((g) => g.id === groupId);
+  const tab = group?.tabs.find((t) => t.id === tabId);
+  if (!group || !tab || !tab.preview) return state;
+
+  return {
+    ...state,
+    groups: state.groups.map((g) =>
+      g.id === groupId
+        ? {
+            ...g,
+            tabs: g.tabs.map((t) => (t.id === tabId ? { ...t, preview: false } : t)),
+          }
+        : g,
+    ),
+  };
+}
+
+/** Focus an existing tab inside `groupId` and make `groupId` active. */
+export function focusTab(state: WorkbenchState, groupId: string, tabId: string): WorkbenchState {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group || !group.tabs.some((t) => t.id === tabId)) return state;
+
+  const nextMode: WorkbenchMode = state.mode === "closed" ? "docked" : state.mode;
+  const nextSolo = state.soloGroupId !== null && state.soloGroupId !== groupId ? null : state.soloGroupId;
+  if (
+    state.mode === nextMode &&
+    state.activeGroupId === groupId &&
+    group.activeTabId === tabId &&
+    state.soloGroupId === nextSolo
+  ) {
+    return state;
+  }
+
+  return {
+    ...state,
+    mode: nextMode,
+    activeGroupId: groupId,
+    soloGroupId: nextSolo,
+    groups: state.groups.map((g) => (g.id === groupId ? { ...g, activeTabId: tabId } : g)),
+  };
+}
+
+/**
+ * Split the given (or active) tab into a new column group immediately to its right,
+ * up to `MAX_WORKBENCH_GROUPS` (4).
+ * - Multi-tab source group: moves the tab out of the source group into the new right group.
+ * - Single-tab source group: clones the pinned tab into the new right group so both columns stay valid.
+ * - Already at `MAX_WORKBENCH_GROUPS`: no-op.
+ */
+export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: string): WorkbenchState {
+  if (state.groups.length === 0 || state.groups.length >= MAX_WORKBENCH_GROUPS) return state;
+
+  const sourceIndex = groupId
+    ? state.groups.findIndex((g) => g.id === groupId)
+    : state.activeGroupId
+      ? state.groups.findIndex((g) => g.id === state.activeGroupId)
+      : 0;
+  if (sourceIndex < 0) return state;
+
+  const sourceGroup = state.groups[sourceIndex];
+  if (!sourceGroup || sourceGroup.tabs.length === 0) return state;
+
+  const resolvedTabId = tabId ?? sourceGroup.activeTabId ?? sourceGroup.tabs[0]?.id ?? null;
+  if (!resolvedTabId) return state;
+
+  const tabIndex = sourceGroup.tabs.findIndex((t) => t.id === resolvedTabId);
+  if (tabIndex < 0) return state;
+  const sourceTab = sourceGroup.tabs[tabIndex];
+  if (!sourceTab) return state;
+
+  const splitWeight = sourceGroup.weight / 2;
+  const pinnedSplitTab: WorkbenchTab = { ...sourceTab, preview: false };
+  const newGroup: WorkbenchGroup = {
+    id: nextGroupId(state.groups),
+    tabs: [pinnedSplitTab],
+    activeTabId: pinnedSplitTab.id,
+    weight: splitWeight,
+  };
+
+  let nextSourceGroup: WorkbenchGroup;
+  if (sourceGroup.tabs.length > 1) {
+    const remainingTabs = sourceGroup.tabs.filter((_, idx) => idx !== tabIndex);
+    nextSourceGroup = {
+      ...sourceGroup,
+      tabs: remainingTabs,
+      activeTabId: resolveTabActiveAfterRemoval(remainingTabs, tabIndex, sourceGroup.activeTabId),
+      weight: splitWeight,
+    };
+  } else {
+    nextSourceGroup = {
+      ...sourceGroup,
+      tabs: [{ ...sourceTab, preview: false }],
+      activeTabId: sourceTab.id,
+      weight: splitWeight,
+    };
+  }
+
+  const nextGroups = state.groups.slice();
+  nextGroups[sourceIndex] = nextSourceGroup;
+  nextGroups.splice(sourceIndex + 1, 0, newGroup);
+
+  return {
+    ...state,
+    mode: state.mode === "closed" ? "docked" : state.mode,
+    groups: withNormalizedWeights(nextGroups),
+    activeGroupId: newGroup.id,
+    soloGroupId: null,
+  };
+}
+
+/**
+ * Move a tab within the same group (reordering to `targetIndex`) or into another existing group.
+ * Cleans up an emptied source group and re-normalizes remaining group weights.
+ */
+export function moveTabToGroup(
+  state: WorkbenchState,
+  fromGroupId: string,
+  tabId: string,
+  toGroupId: string,
+  targetIndex?: number,
+): WorkbenchState {
+  const fromIdx = state.groups.findIndex((g) => g.id === fromGroupId);
+  const toIdx = state.groups.findIndex((g) => g.id === toGroupId);
+  if (fromIdx < 0 || toIdx < 0) return state;
+
+  const fromGroup = state.groups[fromIdx];
+  const toGroup = state.groups[toIdx];
+  if (!fromGroup || !toGroup) return state;
+
+  const tabIdx = fromGroup.tabs.findIndex((t) => t.id === tabId);
+  if (tabIdx < 0) return state;
+  const movingTab = fromGroup.tabs[tabIdx];
+  if (!movingTab) return state;
+
+  // Reorder inside the same group.
+  if (fromGroupId === toGroupId) {
+    const maxPos = fromGroup.tabs.length - 1;
+    const clampedIndex =
+      targetIndex === undefined || !Number.isFinite(targetIndex)
+        ? maxPos
+        : Math.min(Math.max(0, Math.floor(targetIndex)), maxPos);
+    const reordered = fromGroup.tabs.filter((_, idx) => idx !== tabIdx);
+    reordered.splice(clampedIndex, 0, movingTab);
+    return {
+      ...state,
+      activeGroupId: fromGroupId,
+      groups: state.groups.map((g) =>
+        g.id === fromGroupId ? { ...g, tabs: reordered, activeTabId: movingTab.id } : g,
+      ),
+    };
+  }
+
+  // Cross-group move: explicitly moving a tab into another group pins it so a group never holds two previews.
+  const movedTab: WorkbenchTab = { ...movingTab, preview: false };
+  const remainingFromTabs = fromGroup.tabs.filter((_, idx) => idx !== tabIdx);
+  const existingInTarget = toGroup.tabs.findIndex((t) => t.id === tabId);
+  let nextToTabs: WorkbenchTab[];
+  if (existingInTarget >= 0) {
+    nextToTabs = toGroup.tabs.slice();
+    nextToTabs[existingInTarget] = movedTab;
+  } else {
+    const insertAt =
+      targetIndex === undefined || !Number.isFinite(targetIndex)
+        ? toGroup.tabs.length
+        : Math.min(Math.max(0, Math.floor(targetIndex)), toGroup.tabs.length);
+    nextToTabs = toGroup.tabs.slice();
+    nextToTabs.splice(insertAt, 0, movedTab);
+  }
+
+  const nextGroups: WorkbenchGroup[] = [];
+  for (const group of state.groups) {
+    if (group.id === fromGroupId) {
+      if (remainingFromTabs.length > 0) {
+        nextGroups.push({
+          ...group,
+          tabs: remainingFromTabs,
+          activeTabId: resolveTabActiveAfterRemoval(remainingFromTabs, tabIdx, group.activeTabId),
+        });
+      }
+      continue;
+    }
+    if (group.id === toGroupId) {
+      nextGroups.push({
+        ...group,
+        tabs: nextToTabs,
+        activeTabId: movingTab.id,
+      });
+      continue;
+    }
+    nextGroups.push(group);
+  }
+
+  const normalizedGroups = remainingFromTabs.length === 0 ? withNormalizedWeights(nextGroups) : nextGroups;
+  const nextSolo =
+    state.soloGroupId !== null && !normalizedGroups.some((g) => g.id === state.soloGroupId)
+      ? null
+      : state.soloGroupId !== null && state.soloGroupId !== toGroupId
+        ? null
+        : state.soloGroupId;
+
+  return {
+    ...state,
+    groups: normalizedGroups,
+    activeGroupId: toGroupId,
+    soloGroupId: nextSolo,
+  };
+}
+
+/**
+ * Close a single tab inside `groupId`. Removes empty groups, re-normalizes remaining weights,
+ * and closes the workbench if the last tab across all groups is closed.
+ */
+export function closeTab(state: WorkbenchState, groupId: string, tabId: string): WorkbenchState {
+  const groupIdx = state.groups.findIndex((g) => g.id === groupId);
+  if (groupIdx < 0) return state;
+  const group = state.groups[groupIdx];
+  if (!group) return state;
+
+  const tabIdx = group.tabs.findIndex((t) => t.id === tabId);
+  if (tabIdx < 0) return state;
+
+  const nextTabs = group.tabs.filter((_, idx) => idx !== tabIdx);
+  if (nextTabs.length > 0) {
+    return {
+      ...state,
+      groups: state.groups.map((g) =>
+        g.id === groupId
+          ? {
+              ...g,
+              tabs: nextTabs,
+              activeTabId: resolveTabActiveAfterRemoval(nextTabs, tabIdx, g.activeTabId),
+            }
+          : g,
+      ),
+    };
+  }
+
+  // Group became empty: remove it.
+  const remainingGroups = state.groups.filter((g) => g.id !== groupId);
+  if (remainingGroups.length === 0) {
+    return {
+      ...state,
+      mode: "closed",
+      groups: [],
+      activeGroupId: null,
+      soloGroupId: null,
+    };
+  }
+
+  const normalized = withNormalizedWeights(remainingGroups);
+  const nextActiveGroupId =
+    state.activeGroupId === groupId
+      ? (normalized[Math.min(groupIdx, normalized.length - 1)]?.id ?? normalized[0]?.id ?? null)
+      : state.activeGroupId;
+  const nextSoloGroupId = state.soloGroupId === groupId ? null : state.soloGroupId;
+
+  return {
+    ...state,
+    groups: normalized,
+    activeGroupId: nextActiveGroupId,
+    soloGroupId: nextSoloGroupId,
+  };
+}
+
+/** Close every tab in `groupId` except `tabId`. */
+export function closeOtherTabs(state: WorkbenchState, groupId: string, tabId: string): WorkbenchState {
+  const group = state.groups.find((g) => g.id === groupId);
+  const kept = group?.tabs.find((t) => t.id === tabId);
+  if (!group || !kept) return state;
+  if (group.tabs.length === 1 && group.activeTabId === tabId && state.activeGroupId === groupId) {
+    return state;
+  }
+
+  return {
+    ...state,
+    activeGroupId: groupId,
+    groups: state.groups.map((g) => (g.id === groupId ? { ...g, tabs: [kept], activeTabId: kept.id } : g)),
+  };
+}
+
+/** Close every tab to the right of `tabId` inside `groupId`. */
+export function closeTabsToRight(state: WorkbenchState, groupId: string, tabId: string): WorkbenchState {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group) return state;
+  const idx = group.tabs.findIndex((t) => t.id === tabId);
+  if (idx < 0 || idx === group.tabs.length - 1) return state;
+
+  const nextTabs = group.tabs.slice(0, idx + 1);
+  const activeStillPresent = group.activeTabId !== null && nextTabs.some((t) => t.id === group.activeTabId);
+
+  return {
+    ...state,
+    groups: state.groups.map((g) =>
+      g.id === groupId
+        ? {
+            ...g,
+            tabs: nextTabs,
+            activeTabId: activeStillPresent ? g.activeTabId : tabId,
+          }
+        : g,
+    ),
+  };
+}
+
+/**
+ * Close all tabs in `groupId` (removing that group and closing the workbench if none remain),
+ * or close all tabs across the entire workbench when `groupId` is omitted.
+ */
+export function closeAllTabs(state: WorkbenchState, groupId?: string): WorkbenchState {
+  if (groupId === undefined) {
+    if (state.mode === "closed" && state.groups.length === 0 && state.activeGroupId === null && state.soloGroupId === null) {
+      return state;
+    }
+    return {
+      ...state,
+      mode: "closed",
+      groups: [],
+      activeGroupId: null,
+      soloGroupId: null,
+    };
+  }
+
+  const groupIdx = state.groups.findIndex((g) => g.id === groupId);
+  if (groupIdx < 0) return state;
+
+  const remainingGroups = state.groups.filter((g) => g.id !== groupId);
+  if (remainingGroups.length === 0) {
+    return {
+      ...state,
+      mode: "closed",
+      groups: [],
+      activeGroupId: null,
+      soloGroupId: null,
+    };
+  }
+
+  const normalized = withNormalizedWeights(remainingGroups);
+  const nextActiveGroupId =
+    state.activeGroupId === groupId
+      ? (normalized[Math.min(groupIdx, normalized.length - 1)]?.id ?? normalized[0]?.id ?? null)
+      : state.activeGroupId;
+
+  return {
+    ...state,
+    groups: normalized,
+    activeGroupId: nextActiveGroupId,
+    soloGroupId: state.soloGroupId === groupId ? null : state.soloGroupId,
+  };
+}
+
+/** Transition between `"closed"`, `"docked"`, and `"fullscreen"` modes. */
+export function setMode(state: WorkbenchState, mode: WorkbenchMode): WorkbenchState {
+  if (state.mode === mode) return state;
+  return {
+    ...state,
+    mode,
+    soloGroupId: mode === "closed" ? null : state.soloGroupId,
+  };
+}
+
+/** Toggle solo-focus on a column group (when > 1 group exists), or restore all visible groups. */
+export function toggleSoloGroup(state: WorkbenchState, groupId?: string): WorkbenchState {
+  const targetId = groupId ?? state.activeGroupId;
+  if (!targetId || !state.groups.some((g) => g.id === targetId)) return state;
+  if (state.groups.length <= 1) {
+    return state.soloGroupId === null ? state : { ...state, soloGroupId: null };
+  }
+  if (state.soloGroupId === targetId) {
+    return { ...state, soloGroupId: null };
+  }
+  return {
+    ...state,
+    soloGroupId: targetId,
+    activeGroupId: targetId,
+  };
+}
+
+/** Update docked overlay width, clamping to viewport bounds when `viewportWidthPx` is supplied. */
+export function setDockedWidth(state: WorkbenchState, widthPx: number, viewportWidthPx?: number): WorkbenchState {
+  if (!Number.isFinite(widthPx)) return state;
+  const nextWidth =
+    viewportWidthPx !== undefined
+      ? clampDockedWidthPx(widthPx, viewportWidthPx)
+      : Math.max(WORKBENCH_MIN_DOCKED_WIDTH_PX, Math.round(widthPx));
+  if (nextWidth === state.dockedWidthPx) return state;
+  return {
+    ...state,
+    dockedWidthPx: nextWidth,
+  };
+}
+
+/** Resize the divider between `leftIndex` and `leftIndex + 1` by `deltaPx` inside `availableWidthPx`. */
+export function resizeGroups(
+  state: WorkbenchState,
+  leftIndex: number,
+  deltaPx: number,
+  availableWidthPx: number,
+): WorkbenchState {
+  if (state.groups.length < 2 || leftIndex < 0 || leftIndex >= state.groups.length - 1) {
+    return state;
+  }
+  const currentWeights = state.groups.map((g) => g.weight);
+  const nextWeights = resizeAdjacentGroups(currentWeights, leftIndex, deltaPx, availableWidthPx);
+  return {
+    ...state,
+    groups: state.groups.map((group, idx) => ({
+      ...group,
+      weight: nextWeights[idx] ?? group.weight,
+    })),
+  };
+}
+
+/** Make `groupId` the active column group (clearing solo if another group was soloed). */
+export function setActiveGroup(state: WorkbenchState, groupId: string): WorkbenchState {
+  if (!state.groups.some((g) => g.id === groupId)) return state;
+  const nextSolo = state.soloGroupId !== null && state.soloGroupId !== groupId ? null : state.soloGroupId;
+  if (state.activeGroupId === groupId && state.soloGroupId === nextSolo) return state;
+  return {
+    ...state,
+    activeGroupId: groupId,
+    soloGroupId: nextSolo,
+  };
+}
+
+/** Cycle the active tab in the active group by `delta` (+1 next, -1 previous), wrapping around. */
+export function cycleActiveGroupTab(state: WorkbenchState, delta: 1 | -1): WorkbenchState {
+  if (state.mode === "closed" || state.groups.length === 0) return state;
+  const group = state.groups.find((g) => g.id === state.activeGroupId) ?? state.groups[0];
+  if (!group || group.tabs.length <= 1) return state;
+
+  const currentIdx = group.activeTabId ? group.tabs.findIndex((t) => t.id === group.activeTabId) : 0;
+  const safeIdx = currentIdx >= 0 ? currentIdx : 0;
+  const nextIdx = (safeIdx + delta + group.tabs.length) % group.tabs.length;
+  const nextTab = group.tabs[nextIdx];
+  if (!nextTab || nextTab.id === group.activeTabId) return state;
+
+  return focusTab(state, group.id, nextTab.id);
+}
+
+/** Focus column group by 0-based index (0..3). */
+export function focusGroupByIndex(state: WorkbenchState, index: number): WorkbenchState {
+  if (state.mode === "closed" || !Number.isInteger(index) || index < 0 || index >= state.groups.length) {
+    return state;
+  }
+  const target = state.groups[index];
+  if (!target) return state;
+  return setActiveGroup(state, target.id);
+}
+
+function directConversationTargetOf(tab: WorkbenchTab | undefined): ActiveConversationTarget | null {
+  if (!tab) return null;
+  if (tab.kind === "seat_chat" && tab.seatId) {
+    return {
+      kind: "seat",
+      seatId: tab.seatId,
+      ...(tab.childId !== undefined ? { childId: tab.childId } : {}),
+      ...(tab.projectId !== undefined ? { projectId: tab.projectId } : {}),
+    };
+  }
+  if (tab.kind === "project_talk" && tab.projectId) {
+    return { kind: "project_talk", projectId: tab.projectId };
+  }
+  return null;
+}
+
+function fallbackConversationTargetOf(tab: WorkbenchTab | undefined): ActiveConversationTarget | null {
+  if (!tab) return null;
+  if (tab.seatId) {
+    return {
+      kind: "seat",
+      seatId: tab.seatId,
+      ...(tab.childId !== undefined ? { childId: tab.childId } : {}),
+      ...(tab.projectId !== undefined ? { projectId: tab.projectId } : {}),
+    };
+  }
+  if (tab.kind === "whiteboard" && tab.projectId) {
+    return { kind: "project_talk", projectId: tab.projectId };
+  }
+  return null;
+}
+
+/**
+ * Resolve the primary active conversation target (a seat chat or project talk) from workbench state.
+ * Priority:
+ * 1. Active tab in the primary (soloed or active) group if it is `seat_chat` or `project_talk`.
+ * 2. Active tab of another visible group (skipped when `soloGroupId` hides other groups).
+ * 3. Any open `seat_chat` or `project_talk` tab inside the primary group.
+ * 4. Any open `seat_chat` or `project_talk` tab in remaining (hidden) groups (active tabs first).
+ * 5. Seat-scoped or whiteboard active tab fallback in the primary group.
+ */
+export function resolveActiveConversationTarget(state: WorkbenchState): ActiveConversationTarget | null {
+  if (state.mode === "closed" || state.groups.length === 0) return null;
+
+  const soloGroup = state.soloGroupId !== null ? state.groups.find((g) => g.id === state.soloGroupId) : undefined;
+  const primaryGroup = soloGroup ?? state.groups.find((g) => g.id === state.activeGroupId) ?? state.groups[0];
+  const activeTab = primaryGroup?.tabs.find((t) => t.id === primaryGroup.activeTabId);
+
+  const directActive = directConversationTargetOf(activeTab);
+  if (directActive) return directActive;
+
+  if (!soloGroup) {
+    for (const group of state.groups) {
+      if (group.id === primaryGroup?.id) continue;
+      const tab = group.tabs.find((t) => t.id === group.activeTabId);
+      const match = directConversationTargetOf(tab);
+      if (match) return match;
+    }
+  }
+
+  if (primaryGroup) {
+    for (const tab of primaryGroup.tabs) {
+      const match = directConversationTargetOf(tab);
+      if (match) return match;
+    }
+  }
+
+  for (const group of state.groups) {
+    if (group.id === primaryGroup?.id) continue;
+    const active = group.tabs.find((t) => t.id === group.activeTabId);
+    const activeMatch = directConversationTargetOf(active);
+    if (activeMatch) return activeMatch;
+    for (const tab of group.tabs) {
+      if (tab.id === group.activeTabId) continue;
+      const match = directConversationTargetOf(tab);
+      if (match) return match;
+    }
+  }
+
+  return fallbackConversationTargetOf(activeTab);
+}

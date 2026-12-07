@@ -78,6 +78,13 @@ export interface ActivityDrawerProps {
   onFocusProject?: (projectId: ProjectId) => void;
 }
 
+export interface ActivityFeedProps extends ActivityDrawerProps {
+  /** True while the feed is on screen: it hydrates, ticks relative times, and pages older entries only then. */
+  active: boolean;
+  /** Runs after a card's Focus action succeeded (the drawer closes itself on narrow screens). */
+  onAfterJump?: () => void;
+}
+
 function renderKindIcon(kind: ActivityWireKind): ReactElement {
   const props = { size: 13, strokeWidth: 2.3, "aria-hidden": true as const };
   switch (kind) {
@@ -197,30 +204,11 @@ function ActivityCard({
   );
 }
 
-export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerProps): ReactElement {
-  const { locale, t } = useI18n();
-  const { isDesktop } = useViewport();
-
-  const open = useActivityStore((state) => state.open);
-  const entries = useActivityStore((state) => state.entries);
+/** Re-fetches the timeline from the live daemon scope; a no-op until the transport is installed. */
+export function useActivityRefresh(): { refresh: () => void; loading: boolean } {
   const loading = useActivityStore((state) => state.loading);
-  const hydrated = useActivityStore((state) => state.hydrated);
-  const attempted = useActivityStore((state) => state.attempted);
-  const error = useActivityStore((state) => state.error);
-  const filterKind = useActivityStore((state) => state.filterKind);
-  const filterProjectId = useActivityStore((state) => state.filterProjectId);
-  const closeDrawer = useActivityStore((state) => state.closeDrawer);
-  const setFilterKind = useActivityStore((state) => state.setFilterKind);
-  const setFilterProject = useActivityStore((state) => state.setFilterProject);
   const hydrate = useActivityStore((state) => state.hydrate);
-
-  const snapshot = useGuildStore((state) => state.snapshot);
-  const hydration = useGuildStore((state) => state.hydration);
-
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [query, setQuery] = useState("");
-
-  const handleRefresh = useCallback((): void => {
+  const refresh = useCallback((): void => {
     try {
       const client = getClient();
       const { sessionGen, confirmedEpoch } = useGuildStore.getState();
@@ -230,6 +218,29 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
       // Transport not yet installed; ignore until guild hydration completes.
     }
   }, [hydrate]);
+  return { refresh, loading };
+}
+
+/** Live Guild Activity feed body: search, filters, timeline cards, and older-entry paging. */
+export function ActivityFeed({ active: open, onFocusSeat, onFocusProject, onAfterJump }: ActivityFeedProps): ReactElement {
+  const { locale, t } = useI18n();
+
+  const entries = useActivityStore((state) => state.entries);
+  const hydrated = useActivityStore((state) => state.hydrated);
+  const attempted = useActivityStore((state) => state.attempted);
+  const error = useActivityStore((state) => state.error);
+  const filterKind = useActivityStore((state) => state.filterKind);
+  const filterProjectId = useActivityStore((state) => state.filterProjectId);
+  const setFilterKind = useActivityStore((state) => state.setFilterKind);
+  const setFilterProject = useActivityStore((state) => state.setFilterProject);
+
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const hydration = useGuildStore((state) => state.hydration);
+
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [query, setQuery] = useState("");
+
+  const { refresh: handleRefresh, loading } = useActivityRefresh();
 
   // Auto-hydrate once on first open when not yet attempted, and keep relative timestamps fresh while visible.
   useEffect(() => {
@@ -287,7 +298,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
         const seatExists = liveSnapshot?.seats.some((s) => s.seatId === entry.seatId) ?? false;
         if (seatExists) {
           onFocusSeat(entry.seatId);
-          if (!isDesktop) closeDrawer();
+          onAfterJump?.();
           return;
         }
       }
@@ -295,7 +306,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
         const podExists = liveSnapshot?.projects.some((p) => p.id === entry.projectId) ?? false;
         if (podExists) {
           onFocusProject(entry.projectId);
-          if (!isDesktop) closeDrawer();
+          onAfterJump?.();
           return;
         }
       }
@@ -305,7 +316,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
         message: locale === "zh-CN" ? "目标角色或项目小队已不存在。" : "That companion or project pod is no longer active.",
       });
     },
-    [onFocusSeat, onFocusProject, isDesktop, closeDrawer, locale, t],
+    [onFocusSeat, onFocusProject, onAfterJump, locale, t],
   );
 
   const resolveJump = useCallback(
@@ -322,33 +333,7 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
   );
 
   return (
-    <GuildDrawer
-      open={open}
-      onClose={closeDrawer}
-      title={t("activity.title")}
-      subtitle={t("activity.subtitle")}
-      aria-label={t("activity.ariaLabel")}
-      icon={<Activity size={18} strokeWidth={2.3} />}
-      modal={false}
-      defaultWidth={ACTIVITY_DRAWER_WIDTH_PX}
-      minWidth={320}
-      maxWidth={ACTIVITY_DRAWER_WIDTH_PX}
-      className="max-w-[380px]"
-      bodyClassName="flex flex-col gap-3"
-      headerActions={
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          loading={loading}
-          aria-label={t("activity.refresh")}
-          title={t("activity.refresh")}
-          onClick={handleRefresh}
-        >
-          <RefreshCw size={14} strokeWidth={2.4} />
-        </GuildButton>
-      }
-    >
+    <>
       <GuildPanel
         as="section"
         variant="vellum"
@@ -473,6 +458,53 @@ export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerPr
           {t(hasActiveFilter ? "activity.older.filtered" : "activity.older")}
         </GuildButton>
       ) : null}
+    </>
+  );
+}
+
+export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerProps): ReactElement {
+  const { t } = useI18n();
+  const { isDesktop } = useViewport();
+  const open = useActivityStore((state) => state.open);
+  const closeDrawer = useActivityStore((state) => state.closeDrawer);
+  const { refresh, loading } = useActivityRefresh();
+
+  return (
+    <GuildDrawer
+      open={open}
+      onClose={closeDrawer}
+      title={t("activity.title")}
+      subtitle={t("activity.subtitle")}
+      aria-label={t("activity.ariaLabel")}
+      icon={<Activity size={18} strokeWidth={2.3} />}
+      modal={false}
+      defaultWidth={ACTIVITY_DRAWER_WIDTH_PX}
+      minWidth={320}
+      maxWidth={ACTIVITY_DRAWER_WIDTH_PX}
+      className="max-w-[380px]"
+      bodyClassName="flex flex-col gap-3"
+      headerActions={
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          loading={loading}
+          aria-label={t("activity.refresh")}
+          title={t("activity.refresh")}
+          onClick={refresh}
+        >
+          <RefreshCw size={14} strokeWidth={2.4} />
+        </GuildButton>
+      }
+    >
+      <ActivityFeed
+        active={open}
+        onFocusSeat={onFocusSeat}
+        onFocusProject={onFocusProject}
+        onAfterJump={() => {
+          if (!isDesktop) closeDrawer();
+        }}
+      />
     </GuildDrawer>
   );
 }

@@ -637,6 +637,7 @@ mod native_command_tests {
                         },
                         expected_turn_id: None,
                         mentions: Vec::new(),
+                        artifact_mentions: Vec::new(),
                         attachment_ids: Vec::new(),
                     },
                 )

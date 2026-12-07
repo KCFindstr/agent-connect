@@ -76,6 +76,7 @@ async fn prompt(daemon: &DaemonHandle, request_id: &str) -> String {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
             },
         )
         .await
@@ -645,6 +646,7 @@ async fn companion_attachment_routes_and_search_share_live_scope_and_raw_bytes()
                 },
                 expected_turn_id: None,
                 mentions: vec![],
+                artifact_mentions: vec![],
                 attachment_ids: vec![attachment_id],
             },
         )
@@ -721,6 +723,7 @@ async fn untrusted_codex_fake_receives_a_read_only_attachment_copy_outside_the_p
                 },
                 expected_turn_id: None,
                 mentions: vec![],
+                artifact_mentions: vec![],
                 attachment_ids: vec![file.attachment_id.clone()],
             },
         )

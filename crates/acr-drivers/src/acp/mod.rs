@@ -2353,6 +2353,7 @@ impl DriverSession for AcpSession {
         let DriverRequest::SteerTurn {
             expected_turn_id,
             input_text,
+            attributed_context,
             target_thread: ThreadScope::Lead,
             ..
         } = request
@@ -2368,7 +2369,7 @@ impl DriverSession for AcpSession {
         }
         self.dispatch_steer_prompt(
             &expected_turn_id,
-            compose_literal_prompt(&input_text, None),
+            compose_literal_prompt(&input_text, attributed_context.as_deref()),
             mentions,
             true,
             files,
@@ -2428,6 +2429,7 @@ impl DriverSession for AcpSession {
             DriverRequest::SteerTurn {
                 expected_turn_id,
                 input_text,
+                attributed_context,
                 target_thread,
                 ..
             } => {
@@ -2444,7 +2446,7 @@ impl DriverSession for AcpSession {
                 // P1.15: Apply `compose_literal_prompt` on steer paths too!
                 self.dispatch_steer_prompt(
                     &expected_turn_id,
-                    compose_literal_prompt(&input_text, None),
+                    compose_literal_prompt(&input_text, attributed_context.as_deref()),
                     mentions,
                     false,
                     files,

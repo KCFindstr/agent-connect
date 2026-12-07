@@ -7,6 +7,35 @@ import { create } from "zustand";
 
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
 import type { BuildPlacementDraft, BuildPlacementPreview } from "../campus/types";
+import {
+  closeAllTabs,
+  closeOtherTabs,
+  closeTab,
+  closeTabsToRight,
+  createInitialWorkbenchState,
+  focusTab,
+  moveTabToGroup,
+  openTab,
+  pinTab,
+  resizeGroups,
+  resolveActiveConversationTarget,
+  setActiveGroup,
+  setDockedWidth,
+  setMode,
+  splitTabRight,
+  toggleSoloGroup,
+  type OpenWorkbenchTabInput,
+  type OpenWorkbenchTabOptions,
+} from "../features/workbench/workbenchReducer";
+import { activeWorkbenchTab, closeSeatTabs } from "../features/workbench/workbenchSelectors";
+import {
+  WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
+  WORKBENCH_MIN_DOCKED_WIDTH_PX,
+  type ActiveConversationTarget,
+  type WorkbenchMode,
+  type WorkbenchState,
+  type WorkbenchTabKind,
+} from "../features/workbench/workbenchTypes";
 import { prefersReducedMotion } from "../hooks/useReducedMotion";
 import type { GraphicsQuality, GuildTheme, LightingMood, MotionPreference } from "../ui/lib/theme";
 import {
@@ -62,6 +91,7 @@ export interface PersistedUi {
   showNameplates: "always" | "hover";
   inspectorWidthPx: number;
   inspectorSplitWidthPx: number;
+  workbenchDockedWidthPx: number;
   minimapOpen: boolean;
   hoverTipDelayMs: number;
   /** Size of everything in the window, in percent. */
@@ -123,6 +153,13 @@ export interface UiState extends PersistedUi {
   companionUnlocked: boolean;
   /** Manually locked Pocket Companion (tests the unlock flow on any transport). */
   companionLockPreview: boolean;
+  /** Overlaid N-column Guild Workbench state (1..4 column groups). */
+  workbench: WorkbenchState;
+  /**
+   * True while the campus shell hosts the Guild Workbench: seat, Project Talk, and Whiteboard openers then
+   * land in workbench tabs. The Pocket Companion never hosts it and keeps its own single-purpose surfaces.
+   */
+  workbenchHosted: boolean;
 }
 
 export interface UiActions {
@@ -130,7 +167,7 @@ export interface UiActions {
   closeInspector: () => void;
   clearFocusedApproval: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
-  selectChild: (childId: string | null) => void;
+  selectChild: (childId: string | null, seatId?: SeatId) => void;
   setInspectorWidth: (px: number) => void;
   setInspectorSplitWidth: (px: number) => void;
   openProjectTalk: (projectId: ProjectId) => void;
@@ -175,6 +212,22 @@ export interface UiActions {
   setMobileTab: (tab: MobileTab) => void;
   setCompanionUnlocked: (unlocked: boolean) => void;
   setCompanionLockPreview: (locked: boolean) => void;
+  openWorkbenchTab: (tab: OpenWorkbenchTabInput, options?: OpenWorkbenchTabOptions) => void;
+  pinWorkbenchTab: (groupId: string, tabId: string) => void;
+  focusWorkbenchTab: (groupId: string, tabId: string) => void;
+  splitWorkbenchTabRight: (groupId?: string, tabId?: string) => void;
+  moveWorkbenchTab: (fromGroupId: string, tabId: string, toGroupId: string, targetIndex?: number) => void;
+  closeWorkbenchTab: (groupId: string, tabId: string) => void;
+  closeOtherWorkbenchTabs: (groupId: string, tabId: string) => void;
+  closeWorkbenchTabsToRight: (groupId: string, tabId: string) => void;
+  closeAllWorkbenchTabs: (groupId?: string) => void;
+  setWorkbenchHosted: (hosted: boolean) => void;
+  setWorkbenchMode: (mode: WorkbenchMode) => void;
+  setWorkbenchDockedWidth: (widthPx: number, viewportWidthPx?: number) => void;
+  resizeWorkbenchGroups: (leftIndex: number, deltaPx: number, availableWidthPx: number) => void;
+  toggleWorkbenchSoloGroup: (groupId?: string) => void;
+  setActiveWorkbenchGroup: (groupId: string) => void;
+  getActiveConversationTarget: () => ActiveConversationTarget | null;
 }
 
 export type UiStore = UiState & UiActions;
@@ -196,6 +249,7 @@ function defaultPersistedUi(): PersistedUi {
     showNameplates: "always",
     inspectorWidthPx: INSPECTOR_DEFAULT_WIDTH_PX,
     inspectorSplitWidthPx: INSPECTOR_SPLIT_DEFAULT_WIDTH_PX,
+    workbenchDockedWidthPx: WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
     minimapOpen: false,
     hoverTipDelayMs: DEFAULT_HOVER_TIP_DELAY_MS,
     interfaceScale: DEFAULT_INTERFACE_SCALE,
@@ -222,6 +276,7 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
     const rawNameplates = own("showNameplates");
     const rawWidth = own("inspectorWidthPx");
     const rawSplitWidth = own("inspectorSplitWidthPx");
+    const rawWorkbenchWidth = own("workbenchDockedWidthPx");
     const rawMinimap = own("minimapOpen");
     const rawHover = own("hoverTipDelayMs");
     const rawScale = own("interfaceScale");
@@ -241,6 +296,10 @@ export function parsePersistedUi(raw: string | null): PersistedUi {
         typeof rawSplitWidth === "number" && Number.isFinite(rawSplitWidth) && rawSplitWidth > 0
           ? rawSplitWidth
           : fallback.inspectorSplitWidthPx,
+      workbenchDockedWidthPx:
+        typeof rawWorkbenchWidth === "number" && Number.isFinite(rawWorkbenchWidth) && rawWorkbenchWidth >= WORKBENCH_MIN_DOCKED_WIDTH_PX
+          ? Math.round(rawWorkbenchWidth)
+          : fallback.workbenchDockedWidthPx,
       minimapOpen: rawMinimap === true,
       hoverTipDelayMs: typeof rawHover === "number" && Number.isFinite(rawHover) ? clampHoverTipDelayMs(rawHover) : fallback.hoverTipDelayMs,
       interfaceScale: typeof rawScale === "number" && Number.isFinite(rawScale) ? clampInterfaceScale(rawScale) : fallback.interfaceScale,
@@ -275,6 +334,7 @@ function savePersistedUi(state: PersistedUi): void {
       showNameplates: state.showNameplates,
       inspectorWidthPx: state.inspectorWidthPx,
       inspectorSplitWidthPx: state.inspectorSplitWidthPx,
+      workbenchDockedWidthPx: state.workbenchDockedWidthPx,
       minimapOpen: state.minimapOpen,
       hoverTipDelayMs: state.hoverTipDelayMs,
       interfaceScale: state.interfaceScale,
@@ -325,6 +385,15 @@ const SHELL_ALL_RESET = {
   buildDraft: null,
 } as const;
 
+/** Inspector sections map one-to-one onto seat-scoped workbench tab kinds. */
+const INSPECTOR_TAB_KIND: Readonly<Record<InspectorTab, WorkbenchTabKind>> = {
+  chat: "seat_chat",
+  profile: "seat_profile",
+  subagents: "subagents",
+  artifacts: "changes",
+  reward: "seat_reward",
+};
+
 const persisted = loadPersistedUi();
 applyGuildTheme(persisted.guildTheme);
 applyLightingMood(persisted.lightingMood);
@@ -372,35 +441,93 @@ export const useUiStore = create<UiStore>()((set, get) => {
   mobileTab: "squad",
   companionUnlocked: false,
   companionLockPreview: false,
+  workbench: createInitialWorkbenchState(persisted.workbenchDockedWidthPx),
+  workbenchHosted: false,
 
   openInspector: (seatId, options = {}) => {
     useActivityStore.getState().closeDrawer();
-    set((state) => ({
-      ...SHELL_ALL_RESET,
-      inspectorOpen: true,
-      selectedSeatId: seatId,
-      selectedChildId: options.childId === undefined ? (state.selectedSeatId === seatId ? state.selectedChildId : null) : options.childId,
-      inspectorTab: options.tab ?? (state.inspectorOpen ? state.inspectorTab : "chat"),
-      focusedApprovalId: options.approvalId ?? null,
-      focusedApprovalNonce: options.approvalId ? state.focusedApprovalNonce + 1 : state.focusedApprovalNonce,
-      focusedTurn: options.turnId ? { seatId, turnId: options.turnId } : null,
-    }));
+    set((state) => {
+      const selection = {
+        selectedSeatId: seatId,
+        selectedChildId: options.childId === undefined ? (state.selectedSeatId === seatId ? state.selectedChildId : null) : options.childId,
+        focusedApprovalId: options.approvalId ?? null,
+        focusedApprovalNonce: options.approvalId ? state.focusedApprovalNonce + 1 : state.focusedApprovalNonce,
+        focusedTurn: options.turnId ? { seatId, turnId: options.turnId } : null,
+      };
+      if (state.workbenchHosted) {
+        const tab = options.tab ?? "chat";
+        const tabChildId = selection.selectedChildId;
+        // A plain campus or pill click previews; reviewing an approval, a turn, or a subagent is deliberate and pins.
+        const preview = (tab === "chat" || tab === "profile") && !options.approvalId && !options.turnId && tabChildId === null;
+        return {
+          ...SHELL_ALL_RESET,
+          ...selection,
+          workbench: openTab(
+            state.workbench,
+            {
+              kind: INSPECTOR_TAB_KIND[tab],
+              seatId,
+              ...(tabChildId !== null ? { childId: tabChildId } : {}),
+              title: seatId,
+            },
+            { preview },
+          ),
+        };
+      }
+      return {
+        ...SHELL_ALL_RESET,
+        ...selection,
+        inspectorOpen: true,
+        inspectorTab: options.tab ?? (state.inspectorOpen ? state.inspectorTab : "chat"),
+      };
+    });
   },
-  closeInspector: () => set({ inspectorOpen: false, focusedApprovalId: null }),
+  closeInspector: () =>
+    set((state) => {
+      if (!state.workbenchHosted) return { inspectorOpen: false, focusedApprovalId: null };
+      const next = state.selectedSeatId === null ? state.workbench : closeSeatTabs(state.workbench, state.selectedSeatId);
+      return { workbench: next, focusedApprovalId: null };
+    }),
   clearFocusedApproval: () => set({ focusedApprovalId: null }),
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
-  selectChild: (childId) => set({ selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null }),
+  selectChild: (childId, targetSeatId) =>
+    set((state) => {
+      const seatId = targetSeatId ?? state.selectedSeatId;
+      if (!state.workbenchHosted || seatId === null) {
+        return { selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null };
+      }
+      const workbench = openTab(
+        state.workbench,
+        { kind: "seat_chat", seatId, ...(childId !== null ? { childId } : {}), title: seatId },
+        { preview: false },
+      );
+      return { selectedSeatId: seatId, selectedChildId: childId, inspectorTab: "chat", focusedApprovalId: null, workbench };
+    }),
   setInspectorWidth: (px) => setPersisted({ inspectorWidthPx: Math.round(px) }),
   setInspectorSplitWidth: (px) => setPersisted({ inspectorSplitWidthPx: Math.round(px) }),
   // One right-hand drawer at a time: Project Talk, Inspector, and Activity replace each other (and exit Build Mode).
   openProjectTalk: (projectId) => {
     useActivityStore.getState().closeDrawer();
-    set({ ...SHELL_ALL_RESET, projectTalkPodId: projectId });
+    set((state) =>
+      state.workbenchHosted
+        ? {
+            ...SHELL_ALL_RESET,
+            workbench: openTab(state.workbench, { kind: "project_talk", projectId, title: projectId }, { preview: false }),
+          }
+        : { ...SHELL_ALL_RESET, projectTalkPodId: projectId },
+    );
   },
   closeProjectTalk: () => set({ projectTalkPodId: null }),
   openWhiteboard: (projectId) => {
     useActivityStore.getState().closeDrawer();
-    set({ ...SHELL_ALL_RESET, whiteboardPodId: projectId });
+    set((state) =>
+      state.workbenchHosted
+        ? {
+            ...SHELL_ALL_RESET,
+            workbench: openTab(state.workbench, { kind: "whiteboard", projectId, title: projectId }, { preview: false }),
+          }
+        : { ...SHELL_ALL_RESET, whiteboardPodId: projectId },
+    );
   },
   closeWhiteboard: () => set({ whiteboardPodId: null }),
   markWhiteboardSeen: (projectId, seq) =>
@@ -535,6 +662,89 @@ export const useUiStore = create<UiStore>()((set, get) => {
   setMobileTab: (tab) => set({ mobileTab: tab }),
   setCompanionUnlocked: (unlocked) => set(unlocked ? { companionUnlocked: true, companionLockPreview: false } : { companionUnlocked: false }),
   setCompanionLockPreview: (locked) => set(locked ? { companionLockPreview: true, companionUnlocked: false } : { companionLockPreview: false }),
+  openWorkbenchTab: (tab, options) =>
+    set((state) => {
+      const next = openTab(state.workbench, tab, options);
+      if (next === state.workbench) return {};
+      return next.mode !== "closed" && state.zenMode
+        ? { workbench: next, zenMode: false, zenBeforePalette: false }
+        : { workbench: next };
+    }),
+  pinWorkbenchTab: (groupId, tabId) =>
+    set((state) => {
+      const next = pinTab(state.workbench, groupId, tabId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  focusWorkbenchTab: (groupId, tabId) =>
+    set((state) => {
+      const next = focusTab(state.workbench, groupId, tabId);
+      if (next === state.workbench) return {};
+      return next.mode !== "closed" && state.zenMode
+        ? { workbench: next, zenMode: false, zenBeforePalette: false }
+        : { workbench: next };
+    }),
+  splitWorkbenchTabRight: (groupId, tabId) =>
+    set((state) => {
+      const next = splitTabRight(state.workbench, groupId, tabId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  moveWorkbenchTab: (fromGroupId, tabId, toGroupId, targetIndex) =>
+    set((state) => {
+      const next = moveTabToGroup(state.workbench, fromGroupId, tabId, toGroupId, targetIndex);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  closeWorkbenchTab: (groupId, tabId) =>
+    set((state) => {
+      const next = closeTab(state.workbench, groupId, tabId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  closeOtherWorkbenchTabs: (groupId, tabId) =>
+    set((state) => {
+      const next = closeOtherTabs(state.workbench, groupId, tabId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  closeWorkbenchTabsToRight: (groupId, tabId) =>
+    set((state) => {
+      const next = closeTabsToRight(state.workbench, groupId, tabId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  closeAllWorkbenchTabs: (groupId) =>
+    set((state) => {
+      const next = closeAllTabs(state.workbench, groupId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  setWorkbenchHosted: (hosted) => set((state) => (state.workbenchHosted === hosted ? {} : { workbenchHosted: hosted })),
+  setWorkbenchMode: (mode) =>
+    set((state) => {
+      const next = setMode(state.workbench, mode);
+      if (next === state.workbench) return {};
+      return next.mode !== "closed" && state.zenMode
+        ? { workbench: next, zenMode: false, zenBeforePalette: false }
+        : { workbench: next };
+    }),
+  setWorkbenchDockedWidth: (widthPx, viewportWidthPx) => {
+    const current = get().workbench;
+    const next = setDockedWidth(current, widthPx, viewportWidthPx);
+    if (next === current && get().workbenchDockedWidthPx === next.dockedWidthPx) return;
+    set({ workbench: next, workbenchDockedWidthPx: next.dockedWidthPx });
+    savePersistedUi(get());
+  },
+  resizeWorkbenchGroups: (leftIndex, deltaPx, availableWidthPx) =>
+    set((state) => {
+      const next = resizeGroups(state.workbench, leftIndex, deltaPx, availableWidthPx);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  toggleWorkbenchSoloGroup: (groupId) =>
+    set((state) => {
+      const next = toggleSoloGroup(state.workbench, groupId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  setActiveWorkbenchGroup: (groupId) =>
+    set((state) => {
+      const next = setActiveGroup(state.workbench, groupId);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
+  getActiveConversationTarget: () => resolveActiveConversationTarget(get().workbench),
   };
 });
 
@@ -560,6 +770,17 @@ useUiStore.subscribe((state, previous) => {
   if (state.graphicsQuality !== previous.graphicsQuality) {
     applyGraphicsQuality(state.graphicsQuality);
   }
+});
+
+// The seat (and subagent) shown in the focused workbench tab is the campus selection (pills, scene highlight, quick prompt).
+useUiStore.subscribe((state, previous) => {
+  if (!state.workbenchHosted || state.workbench === previous.workbench) return;
+  const tab = activeWorkbenchTab(state.workbench);
+  const seatId = tab?.seatId ?? null;
+  const childId = tab?.childId ?? null;
+  if (seatId === null) return;
+  if (seatId === state.selectedSeatId && childId === state.selectedChildId) return;
+  useUiStore.setState({ selectedSeatId: seatId, selectedChildId: childId, focusedApprovalId: null, focusedTurn: null });
 });
 
 // Mutual exclusion: opening the Activity Drawer exits Zen Mode, Build Mode, Palette, modals, setup previews, and competing drawers.
@@ -590,7 +811,14 @@ useActivityStore.subscribe((state, previous) => {
 export function syncUiStoreFromLiveStorage(): void {
   try {
     if (typeof window === "undefined") return;
-    useUiStore.setState(parsePersistedUi(window.localStorage.getItem(UI_STORAGE_KEY)));
+    const parsed = parsePersistedUi(window.localStorage.getItem(UI_STORAGE_KEY));
+    useUiStore.setState((state) => ({
+      ...parsed,
+      workbench:
+        state.workbench.dockedWidthPx === parsed.workbenchDockedWidthPx
+          ? state.workbench
+          : { ...state.workbench, dockedWidthPx: parsed.workbenchDockedWidthPx },
+    }));
   } catch {
     // Storage read unavailable: keep current in-memory preferences.
   }

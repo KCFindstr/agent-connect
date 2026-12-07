@@ -44,6 +44,7 @@ import type {
   MentionSpotlightTarget,
   SeatActivityHint,
 } from "../../campus/types";
+import type { ArtifactDraftRef, DraftImageAnnotation, DraftLineComment } from "../../features/inspector/composer/drafts";
 import type {
   ApprovalDeliveryOutcome,
   BuildEditRequest,
@@ -63,6 +64,16 @@ import type {
 } from "../../services";
 
 export type HydrationState = "idle" | "loading" | "ready" | "error";
+
+/**
+ * What a prompt carries besides its text. Artifact chips, line comments, and image regions arrive as the
+ * composer's draft entries; the send path turns them into `artifactMentions` and attributed context blocks.
+ */
+export interface PromptSubmitExtras extends Omit<PromptExtras, "artifactMentions"> {
+  artifactMentions?: readonly ArtifactDraftRef[];
+  lineComments?: readonly DraftLineComment[];
+  imageAnnotations?: readonly DraftImageAnnotation[];
+}
 
 export interface PaperAirplaneRequest {
   id: string;
@@ -166,7 +177,7 @@ export interface GuildConnectionActions {
 }
 
 export interface GuildChatActions {
-  submitPrompt: (target: DispatchTarget, text: string, extras?: PromptExtras, attachments?: PromptAttachment[]) => Promise<boolean>;
+  submitPrompt: (target: DispatchTarget, text: string, extras?: PromptSubmitExtras, attachments?: PromptAttachment[]) => Promise<boolean>;
   /** `catalogRevision` carries the revision the user explicitly picked the command from. */
   invokeSlashCommand: (
     seatId: SeatId,
@@ -228,6 +239,8 @@ export interface GuildPodActions {
    * Rejects with `UNAVAILABLE_ON_REMOTE` if `repoPath` is supplied when `!capabilities.projectRepoPathEdit`.
    */
   updateProject: (request: UpdateProjectRequest) => Promise<ProjectPod | null>;
+  /** Assign (or clear with `null`) the Project Talk coordinator seat, fenced by epoch and policyRevision. */
+  setProjectCoordinator: (projectId: ProjectId, coordinatorSeatId: SeatId | null) => Promise<ProjectPod | null>;
   /** What trusting the project's folder would let its agents load (host authority only). */
   inspectProjectTrust: (projectId: ProjectId) => Promise<ProjectTrustReview>;
   /** Trust exactly what `inspection` listed. `stale`: the folder changed since, so it must be reviewed again. */

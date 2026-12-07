@@ -438,7 +438,7 @@ impl DaemonHandle {
     pub(crate) async fn admit_operation_inner(
         &self,
         principal: &Principal,
-        request: OperationAdmissionRequest,
+        mut request: OperationAdmissionRequest,
         action: Option<acr_core::sqlite::project_actions::ActionAdmission<'_>>,
     ) -> CoreResult<OperationAdmissionAck> {
         if self.scheduler.is_draining().await {
@@ -480,9 +480,8 @@ impl DaemonHandle {
                 acr_core::domain::DispatchTarget::ProjectTalk { project_id } => {
                     let coord = self
                         .store
-                        .get_project(project_id)
-                        .await?
-                        .coordinator_seat_id;
+                        .resolve_project_coordinator_seat(project_id)
+                        .await?;
                     if coord.as_deref() != Some(cmd_req.target_seat_id.as_str()) {
                         return Err(CoreError::rejected(
                             RejectionCode::InvalidInput,
@@ -574,7 +573,7 @@ impl DaemonHandle {
             }
         }
 
-        if !request.mentions.is_empty() {
+        if !request.mentions.is_empty() || !request.artifact_mentions.is_empty() {
             use acr_core::domain::DispatchTarget;
             let (project, seat) = match &request.target {
                 DispatchTarget::Seat { seat_id }
@@ -592,13 +591,84 @@ impl DaemonHandle {
                 DispatchTarget::ProjectTalk { project_id } => (
                     project_id.clone(),
                     self.store
-                        .get_project(project_id)
-                        .await?
-                        .coordinator_seat_id,
+                        .resolve_project_coordinator_seat(project_id)
+                        .await?,
                 ),
             };
-            self.validate_mentions(principal, &project, seat.as_deref(), &request.mentions)
-                .await?;
+            if !request.mentions.is_empty() {
+                self.validate_mentions(principal, &project, seat.as_deref(), &request.mentions)
+                    .await?;
+            }
+            if !request.artifact_mentions.is_empty() {
+                if request.artifact_mentions.len() > acr_core::policy::MAX_ARTIFACT_MENTIONS {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        format!(
+                            "artifactMentions exceeds maximum of {} items",
+                            acr_core::policy::MAX_ARTIFACT_MENTIONS
+                        ),
+                    ));
+                }
+                let acr_core::commands::PromptInputEnvelope::LiteralPrompt {
+                    ref mut attributed_context,
+                    ..
+                } = request.input
+                else {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "artifactMentions are only supported on literal prompts",
+                    ));
+                };
+                let mut seen = std::collections::HashSet::new();
+                for mention in &request.artifact_mentions {
+                    acr_core::ids::validate_single_component_id(
+                        "artifactId",
+                        &mention.artifact_id,
+                    )?;
+                    if !seen.insert(mention.artifact_id.clone()) {
+                        continue;
+                    }
+                    let artifact = self
+                        .store
+                        .get_whiteboard_artifact(&mention.artifact_id)
+                        .await?
+                        .ok_or_else(|| {
+                            CoreError::rejected(
+                                RejectionCode::NotFound,
+                                format!("artifact `{}` not found", mention.artifact_id),
+                            )
+                        })?;
+                    if artifact.project_id != project {
+                        return Err(CoreError::rejected(
+                            RejectionCode::CrossProjectDenied,
+                            format!(
+                                "artifact `{}` belongs to another project",
+                                mention.artifact_id
+                            ),
+                        ));
+                    }
+                    attributed_context.push(acr_core::commands::AttributedContextBlock {
+                        source_kind: "artifact_mention".to_string(),
+                        source_label: artifact.title.clone(),
+                        content: serde_json::json!({
+                            "artifactId": artifact.artifact_id,
+                            "title": artifact.title,
+                            "relPath": artifact.source_rel_path,
+                            "mimeType": artifact.mime_type,
+                            "byteSize": artifact.byte_size,
+                            "readViaTool": "board_read_artifact",
+                        })
+                        .to_string(),
+                    });
+                }
+            }
+        }
+        if let acr_core::commands::PromptInputEnvelope::LiteralPrompt {
+            ref attributed_context,
+            ..
+        } = request.input
+        {
+            validate_attributed_context_caps(attributed_context)?;
         }
         let admitted = if let Some(action) = action {
             self.store
@@ -996,6 +1066,7 @@ impl DaemonHandle {
                     input: acr_core::commands::PromptInputEnvelope::RegistryCommand { request },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
                 },
             )
             .await?;
@@ -1964,6 +2035,48 @@ pub fn write_atomic_owner_file(dest: &std::path::Path, content: &str) -> CoreRes
     Ok(())
 }
 
+fn validate_attributed_context_caps(
+    blocks: &[acr_core::commands::AttributedContextBlock],
+) -> CoreResult<()> {
+    if blocks.len() > acr_core::policy::MAX_ATTRIBUTED_BLOCKS {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!(
+                "attributedContext exceeds maximum of {} blocks",
+                acr_core::policy::MAX_ATTRIBUTED_BLOCKS
+            ),
+        ));
+    }
+    let mut total_bytes: usize = 0;
+    for (idx, block) in blocks.iter().enumerate() {
+        let block_bytes = block
+            .source_kind
+            .len()
+            .saturating_add(block.source_label.len())
+            .saturating_add(block.content.len());
+        if block_bytes > acr_core::policy::MAX_ATTRIBUTED_BLOCK_BYTES {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!(
+                    "attributedContext block {idx} exceeds maximum of {} bytes",
+                    acr_core::policy::MAX_ATTRIBUTED_BLOCK_BYTES
+                ),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(block_bytes);
+        if total_bytes > acr_core::policy::MAX_ATTRIBUTED_TOTAL_BYTES {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!(
+                    "attributedContext total size exceeds maximum of {} bytes",
+                    acr_core::policy::MAX_ATTRIBUTED_TOTAL_BYTES
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 const TERMINAL_ONLY_REASON: &str = "This command runs only in the CLI's own terminal.";
 
 pub(crate) struct SeatCommandCatalog {
@@ -2148,6 +2261,7 @@ mod command_catalog_tests {
                         input: PromptInputEnvelope::RegistryCommand { request },
                         expected_turn_id: None,
                         mentions: Vec::new(),
+                        artifact_mentions: Vec::new(),
                     },
                 )
                 .await

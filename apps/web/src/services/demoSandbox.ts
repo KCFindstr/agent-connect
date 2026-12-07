@@ -5,8 +5,16 @@ import { isWakeDebounceSeconds } from "./projectPatch";
  * Rich interactive local sandbox: active when neither the Tauri daemon nor a Companion responds,
  * so the whole Guildhouse is playable in the browser. Nothing leaves the page.
  */
+import {
+  MAX_ARTIFACT_MENTIONS,
+  MAX_ATTRIBUTED_BLOCKS,
+  MAX_ATTRIBUTED_BLOCK_BYTES,
+  MAX_ATTRIBUTED_TOTAL_BYTES,
+} from "@acr/shared-types";
 import type {
   ApprovalModeEffect,
+  ArtifactMention,
+  AttributedContextBlock,
   BuildEditRequest,
   DerivedAnimationState,
   HarnessHealth,
@@ -23,6 +31,7 @@ import type {
   SeatRuntimeSnapshot,
   UpdateCheckResult,
   UpdateProjectRequest,
+  WhiteboardArtifact,
 } from "@acr/shared-types";
 
 import { APP_INFO } from "../app/appInfo";
@@ -46,13 +55,14 @@ import { startDemoOperation, completeDemoCommand, decideDemoApproval, invokeDemo
 import { createDemoActions } from "./demo/actions";
 import { DemoScheduler } from "./demo/scheduler";
 import { toFullPayloadView } from "./demo/seedApprovals";
-import { cloneOut, createDemoWorld, relocalizeDemoWorld, syncProjectWorkspaces } from "./demo/world";
+import { cloneOut, createDemoWorld, relocalizeDemoWorld, syncProjectWorkspaces, type DemoWorld } from "./demo/world";
 import { ClientEventEmitter } from "./emitter";
 import { DaemonClientError, toDaemonClientError, unsupported } from "./errors";
 import { randomId } from "./requestId";
 import { findApproval, patchPod, patchRuntime, patchSeat } from "./snapshotPatch";
 import { podThreadKey, seatThreadKey, threadKeyForTarget } from "./threadKeys";
 import type { DaemonClient, TransportCapabilities } from "./types";
+import { isArtifactMentionList } from "./wireGuards";
 
 const LATENCY_MS = 120;
 const PAIRING_TTL_SECS = 300;
@@ -200,6 +210,85 @@ const DEMO_FILES = ["README.md", "src", "src/main.ts", "src/config.ts", "docs", 
 function validateDemoMentions(mentions: readonly FileMention[]): void {
   if (mentions.length > 50 || mentions.some(({ path }) => !DEMO_FILES.includes(path))) {
     throw new DaemonClientError("INVALID_INPUT", "Expected existing relative workspace paths");
+  }
+}
+
+const UTF8_ENCODER = new TextEncoder();
+
+function validateDemoArtifactMentions(
+  world: DemoWorld,
+  projectId: ProjectId,
+  artifactMentions: readonly ArtifactMention[],
+): AttributedContextBlock[] {
+  if (artifactMentions.length === 0) return [];
+  if (!isArtifactMentionList(artifactMentions)) {
+    throw new DaemonClientError(
+      "INVALID_INPUT",
+      `artifactMentions must contain up to ${MAX_ARTIFACT_MENTIONS} valid artifact references`,
+    );
+  }
+  const projectArtifacts = new Map<string, WhiteboardArtifact>(
+    (world.whiteboards[projectId]?.artifacts ?? []).map((item) => [item.artifactId, item]),
+  );
+  const seen = new Set<string>();
+  const resolvedBlocks: AttributedContextBlock[] = [];
+  for (const { artifactId } of artifactMentions) {
+    if (seen.has(artifactId)) continue;
+    seen.add(artifactId);
+    const artifact = projectArtifacts.get(artifactId);
+    if (artifact) {
+      resolvedBlocks.push({
+        sourceKind: "artifact_mention",
+        sourceLabel: artifact.title,
+        content: JSON.stringify({
+          artifactId: artifact.artifactId,
+          title: artifact.title,
+          relPath: artifact.sourceRelPath,
+          mimeType: artifact.mimeType,
+          byteSize: artifact.byteSize,
+          readViaTool: "board_read_artifact",
+        }),
+      });
+      continue;
+    }
+    const belongsElsewhere = Object.entries(world.whiteboards).some(
+      ([otherProjectId, board]) =>
+        otherProjectId !== projectId && board.artifacts.some((item) => item.artifactId === artifactId),
+    );
+    if (belongsElsewhere) {
+      throw new DaemonClientError("CROSS_PROJECT_DENIED", `Artifact \`${artifactId}\` belongs to another project`);
+    }
+    throw new DaemonClientError("NOT_FOUND", `Artifact \`${artifactId}\` not found in target project`);
+  }
+  return resolvedBlocks;
+}
+
+function validateDemoAttributedContext(blocks: readonly AttributedContextBlock[]): void {
+  if (blocks.length > MAX_ATTRIBUTED_BLOCKS) {
+    throw new DaemonClientError(
+      "INVALID_INPUT",
+      `attributedContext exceeds maximum of ${MAX_ATTRIBUTED_BLOCKS} blocks`,
+    );
+  }
+  let totalBytes = 0;
+  for (const block of blocks) {
+    const bytes =
+      UTF8_ENCODER.encode(block.sourceKind).length +
+      UTF8_ENCODER.encode(block.sourceLabel).length +
+      UTF8_ENCODER.encode(block.content).length;
+    if (bytes > MAX_ATTRIBUTED_BLOCK_BYTES) {
+      throw new DaemonClientError(
+        "INVALID_INPUT",
+        `attributedContext block exceeds ${MAX_ATTRIBUTED_BLOCK_BYTES} bytes`,
+      );
+    }
+    totalBytes += bytes;
+    if (totalBytes > MAX_ATTRIBUTED_TOTAL_BYTES) {
+      throw new DaemonClientError(
+        "INVALID_INPUT",
+        `attributedContext exceeds total budget of ${MAX_ATTRIBUTED_TOTAL_BYTES} bytes`,
+      );
+    }
   }
 }
 
@@ -505,6 +594,13 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     }
     if (!seatId) throw new DaemonClientError("NOT_FOUND", "Seat not found");
     const seat = requireManagedDemoSeat(world, seatId);
+    if (request.input.kind !== "literal_prompt" && (request.artifactMentions?.length ?? 0) > 0) {
+      throw new DaemonClientError("INVALID_INPUT", "artifactMentions are only supported on literal prompts");
+    }
+    const resolvedArtifactBlocks = validateDemoArtifactMentions(world, seat.projectId, request.artifactMentions ?? []);
+    if (request.input.kind === "literal_prompt") {
+      validateDemoAttributedContext([...request.input.attributedContext, ...resolvedArtifactBlocks]);
+    }
     if (seat.harness === "claude_code" && /^\/usage(?:\s|$)/.test(demoPrompt)) {
       throw new DaemonClientError("POLICY_DENIED", "This command runs only in the CLI's own terminal.");
     }

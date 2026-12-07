@@ -49,6 +49,7 @@ import type { Guard } from "./wireGuards";
 import {
   isActivityEntryList,
   isActivityPage,
+  isArtifactMentionList,
   isPromptAttachment,
   isAttachmentMime,
   isAdmissionAck,
@@ -188,6 +189,7 @@ function companionUpdateBody(
     ...(request.agentWakes !== undefined ? { agentWakes: request.agentWakes } : {}),
     ...(request.agentTurnsPerMinute !== undefined ? { agentTurnsPerMinute: request.agentTurnsPerMinute } : {}),
     ...(request.noWorktrees !== undefined ? { noWorktrees: request.noWorktrees } : {}),
+    ...(request.coordinatorSeatId !== undefined ? { coordinatorSeatId: request.coordinatorSeatId } : {}),
     ...(expectedDaemonEpoch !== null ? { expectedDaemonEpoch } : {}),
   };
 }
@@ -739,6 +741,11 @@ export function createCompanionClient(): DaemonClient {
       return send("POST /api/v1/seats/:seatId/commands/invoke", { params: { seatId: request.targetSeatId }, body: request }, isCommandInvokeResponse);
     },
     admitOperation: (request) => {
+      if (request.artifactMentions !== undefined && !isArtifactMentionList(request.artifactMentions)) {
+        return Promise.reject(
+          new DaemonClientError("INVALID_INPUT", "artifactMentions must contain up to 10 valid artifact references"),
+        );
+      }
       return send("POST /api/v1/operations", { body: request }, isAdmissionAck);
     },
     getApprovalPayload: (approvalId) =>

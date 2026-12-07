@@ -305,6 +305,7 @@ async fn prompt(daemon: &DaemonHandle, id: &str) -> String {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
             },
         )
         .await
@@ -839,6 +840,7 @@ async fn all_cli_seats_launch_untrusted_for_missing_hash() {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
                 },
             )
             .await
@@ -1306,6 +1308,7 @@ async fn claude_usage_is_rejected_before_admission() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
             },
         )
         .await;

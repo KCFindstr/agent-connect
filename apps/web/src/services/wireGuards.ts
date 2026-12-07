@@ -2,9 +2,11 @@
  * Slim shape and discriminator guards for the Remote Companion HTTP/WS boundary.
  * Local in-process Rust Tauri IPC is trusted via `TauriIpcContract` directly.
  */
+import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
 import type {
   AccountQuotaRecord, ActionRun, ActivityWireEntry, ActivityWireKind, ApprovalChoice, ApprovalDecisionState,
-  ApprovalFullPayloadView, ApprovalMode, ApprovalModeOutcome, ApprovalRiskClass, CancelQueuedPromptResult,
+  ApprovalFullPayloadView, ApprovalMode, ApprovalModeOutcome, ApprovalRiskClass, ArtifactMention,
+  AttributedContextBlock, CancelQueuedPromptResult,
   CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
@@ -57,6 +59,15 @@ const ATTACHMENT_MIME =
 
 export const isNoContent: Guard<undefined> = (v): v is undefined => v === undefined;
 export const isAttachmentMime: Guard<string> = (v): v is string => isStr(v) && ATTACHMENT_MIME.test(v);
+
+export const isArtifactMention: Guard<ArtifactMention> = (v): v is ArtifactMention =>
+  isRecord(v) && isNeStr(v.artifactId) && Object.keys(v).length === 1;
+
+export const isArtifactMentionList: Guard<ArtifactMention[]> = (v): v is ArtifactMention[] =>
+  Array.isArray(v) && v.length <= MAX_ARTIFACT_MENTIONS && v.every(isArtifactMention);
+
+export const isAttributedContextBlock: Guard<AttributedContextBlock> = (v): v is AttributedContextBlock =>
+  isRecord(v) && isNeStr(v.sourceKind) && isStr(v.sourceLabel) && isStr(v.content);
 
 export const isCompanionHealth: Guard<CompanionHealthResponse> = (v): v is CompanionHealthResponse =>
   isRecord(v) && v.status === "ok" && isCount(v.daemonEpoch);

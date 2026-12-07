@@ -66,6 +66,7 @@ const UPDATABLE_FIELDS = [
   "agentTurnsPerMinute",
   "noWorktrees",
   "defaultModels",
+  "coordinatorSeatId",
 ] as const satisfies readonly (keyof ProjectPod)[];
 
 function sortedJson(value: unknown): string {
@@ -109,6 +110,24 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
     throw new DaemonClientError("CONFLICT", `Stale daemon epoch ${request.expectedDaemonEpoch} (current ${world.snapshot.daemonEpoch})`);
   }
   assertValidProjectPatch(request);
+  let coordinatorSeatId = existing.coordinatorSeatId;
+  if (request.coordinatorSeatId !== undefined) {
+    if (request.coordinatorSeatId === null) {
+      coordinatorSeatId = null;
+    } else {
+      const seat = world.snapshot.seats.find((candidate) => candidate.seatId === request.coordinatorSeatId);
+      if (!seat) {
+        throw new DaemonClientError("SEAT_NOT_FOUND", `seat \`${request.coordinatorSeatId}\``);
+      }
+      if (seat.projectId !== existing.id) {
+        throw new DaemonClientError("CROSS_PROJECT_DENIED", "Coordinator seat belongs to another project");
+      }
+      if (seat.lifecycleState === "retired") {
+        throw invalid("Coordinator seat must be an active seat in this project");
+      }
+      coordinatorSeatId = seat.seatId;
+    }
+  }
   const repoPath = request.repoPath === undefined ? existing.repoPath : request.repoPath?.trim() || null;
   const next: ProjectPod = {
     ...existing,
@@ -126,6 +145,7 @@ export function updateDemoProject(world: DemoWorld, request: UpdateProjectReques
     agentTurnsPerMinute: request.agentTurnsPerMinute === undefined ? existing.agentTurnsPerMinute : request.agentTurnsPerMinute,
     noWorktrees: request.noWorktrees ?? existing.noWorktrees,
     defaultModels: request.defaultModels ?? existing.defaultModels,
+    coordinatorSeatId,
   };
   // By value, key order aside: `defaultModels` arrives as a fresh object even when nothing in it changed.
   if (!UPDATABLE_FIELDS.some((key) => sortedJson(next[key]) !== sortedJson(existing[key]))) return existing;

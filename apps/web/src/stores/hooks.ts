@@ -14,6 +14,7 @@ import type {
 import { useMemo } from "react";
 
 import { useViewport } from "../hooks";
+import { workbenchRightInsetPx } from "../features/workbench/workbenchChrome";
 import type { ChatEntry, ChatThreadKey, MentionDirectoryEntry } from "../services";
 import { buildMentionDirectory } from "../services";
 import { NON_MODAL_DRAWER_CAMPUS_GUTTER_PX, clampRightDrawerWidth } from "../ui/lib/drawerBounds";
@@ -89,9 +90,10 @@ export function useMentionDirectory(): MentionDirectoryEntry[] {
 }
 
 /**
- * Right inset covered by whichever right-hand drawer (Inspector, Project Talk, or the non-modal
- * Activity Drawer) is actually rendered on desktop. The canvas camera, the edge HUD overlay (and so
- * `TopRightOrbCluster`), and minimap panning all read this one value so they shift in lockstep.
+ * Right inset covered by whichever right-hand surface (the docked Guild Workbench, Inspector, Project
+ * Talk, or the non-modal Activity Drawer) is actually rendered on desktop. The canvas camera, the edge
+ * HUD overlay (and so `TopRightOrbCluster`), and minimap panning all read this one value so they shift in
+ * lockstep. The 3D canvas itself never resizes: only its camera framing and the HUD move.
  */
 export function useCanvasRightInset(isDesktop: boolean): number {
   const { width: viewportWidth } = useViewport();
@@ -100,10 +102,13 @@ export function useCanvasRightInset(isDesktop: boolean): number {
   const inspectorWidthPx = useUiStore((state) => state.inspectorWidthPx);
   const projectTalkPodId = useUiStore((state) => state.projectTalkPodId);
   const zenMode = useUiStore((state) => state.zenMode);
+  const workbenchInset = useUiStore((state) => workbenchRightInsetPx(state, viewportWidth));
   const activityOpen = useActivityStore((state) => state.open);
   const hasSeat = useGuildStore((state) => findSeat(state.snapshot, selectedSeatId) !== null);
   const hasPod = useGuildStore((state) => findPod(state.snapshot, projectTalkPodId) !== null);
-  if (!isDesktop) return 0;
+  const maxSafeInset = Math.max(0, viewportWidth - NON_MODAL_DRAWER_CAMPUS_GUTTER_PX);
+  // Tablet drawers are bottom sheets, but the workbench is a right overlay at every width the campus shows.
+  if (!isDesktop) return Math.min(workbenchInset, maxSafeInset);
   const clampedInspectorWidth = clampRightDrawerWidth(
     inspectorWidthPx,
     viewportWidth,
@@ -115,6 +120,5 @@ export function useCanvasRightInset(isDesktop: boolean): number {
     inspectorOpen && hasSeat ? clampedInspectorWidth : projectTalkPodId !== null && hasPod ? PROJECT_TALK_DRAWER_WIDTH_PX : 0;
   // The Activity Drawer is hidden in Zen Mode (and auto-closes there), so it never reserves space then.
   const activityInset = activityOpen && !zenMode ? ACTIVITY_DRAWER_WIDTH_PX : 0;
-  const maxSafeInset = Math.max(0, viewportWidth - NON_MODAL_DRAWER_CAMPUS_GUTTER_PX);
-  return Math.min(Math.max(drawerInset, activityInset), maxSafeInset);
+  return Math.min(Math.max(drawerInset, activityInset, workbenchInset), maxSafeInset);
 }

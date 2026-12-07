@@ -59,7 +59,7 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
   return (
     <div role="group" aria-label={t("inspector.controls")} className="flex items-center gap-1">
       {child ? (
-        <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} aria-label={backLabel} title={backLabel} onClick={() => selectChild(null)} className="max-w-[7.5rem]">
+        <GuildButton size="xs" variant="ghost" leadingIcon={<ArrowLeft />} aria-label={backLabel} title={backLabel} onClick={() => selectChild(null, seat.seatId)} className="max-w-[7.5rem]">
           <span className="min-w-0 truncate">{seat.displayName}</span>
         </GuildButton>
       ) : null}

@@ -781,6 +781,7 @@ impl RuntimeManager {
                     client_request_id: operation_id.to_owned(),
                     expected_turn_id: turn,
                     input_text: intent.prompt_text(),
+                    attributed_context: intent.attributed_context_json(),
                     target_thread: ThreadScope::Lead,
                     child_handle: None,
                 };
@@ -2046,6 +2047,7 @@ impl RuntimeManager {
                 client_request_id: op.client_request_id.clone(),
                 expected_turn_id: expected_turn_id.clone(),
                 input_text: localized_prompt,
+                attributed_context: intent.attributed_context_json(),
                 target_thread: op.target_thread.clone(),
                 child_handle: intent.child_handle.clone(),
             },
@@ -4440,6 +4442,7 @@ mod health_tests {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
                 },
             )
             .await

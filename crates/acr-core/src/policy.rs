@@ -4,9 +4,15 @@ use serde::{Deserialize, Serialize};
 use crate::commands::PromptInputEnvelope;
 use crate::domain::{ApprovalMode, DispatchTarget};
 use crate::ids::{
-    ApprovalId, ClientRequestId, ConnGen, ConnectionId, DaemonEpoch, DeviceId, OperationId,
-    PrincipalId, RootCausalId, SeatId,
+    ApprovalId, ArtifactId, ClientRequestId, ConnGen, ConnectionId, DaemonEpoch, DeviceId,
+    OperationId, PrincipalId, RootCausalId, SeatId,
 };
+
+/// Server-side caps for prompt-attached artifact mentions and P1.15 attributed context blocks.
+pub const MAX_ARTIFACT_MENTIONS: usize = 10;
+pub const MAX_ATTRIBUTED_BLOCKS: usize = 32;
+pub const MAX_ATTRIBUTED_BLOCK_BYTES: usize = 16 * 1024;
+pub const MAX_ATTRIBUTED_TOTAL_BYTES: usize = 64 * 1024;
 use crate::runtime::{
     ApprovalChoice, ApprovalRiskClass, PendingRequestPayload, PendingRequestResolution,
 };
@@ -75,6 +81,8 @@ pub struct OperationAdmissionRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<FileMention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_mentions: Vec<ArtifactMention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
 }
 
@@ -97,6 +105,12 @@ pub struct OperationAdmissionAck {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileMention {
     pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactMention {
+    pub artifact_id: ArtifactId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

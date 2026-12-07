@@ -193,6 +193,7 @@ export interface UpdateProjectRequest {
   agentTurnsPerMinute?: number | null;
   noWorktrees?: boolean;
   defaultModels?: ModelDefaults;
+  coordinatorSeatId?: SeatId | null;
   /** Optional daemon boot epoch fence; rejects stale cross-epoch writes with `CONFLICT` (HTTP 409). */
   expectedDaemonEpoch?: DaemonEpoch;
 }

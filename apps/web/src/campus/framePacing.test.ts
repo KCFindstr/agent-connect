@@ -26,7 +26,7 @@ function assert(cond: unknown, msg: string): asserts cond {
 export async function runFramePacingTests(): Promise<{ passed: number }> {
   let passed = 0;
 
-  // 1. Hidden window always sleeps at 0 FPS across every quality mode.
+  // 1. Hidden or occluded window always sleeps at 0 FPS across every quality mode.
   {
     for (const quality of ["high", "balanced", "eco"] as const) {
       assert(
@@ -36,9 +36,30 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
           windowFocused: true,
           reduceMotion: false,
           activeInteraction: true,
-
         }) === 0,
         `hidden window must sleep at 0 FPS in ${quality}`,
+      );
+      assert(
+        targetFpsFor({
+          quality,
+          documentHidden: false,
+          occluded: true,
+          windowFocused: true,
+          reduceMotion: false,
+          activeInteraction: true,
+        }) === 0,
+        `occluded canvas must sleep at 0 FPS in ${quality}`,
+      );
+      assert(
+        targetFpsFor({
+          quality,
+          documentHidden: false,
+          occluded: false,
+          windowFocused: true,
+          reduceMotion: false,
+          activeInteraction: true,
+        }) > 0,
+        `restored non-occluded canvas resumes rendering in ${quality}`,
       );
     }
     passed += 1;

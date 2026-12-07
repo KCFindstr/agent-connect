@@ -13,39 +13,62 @@
  *
  * A prompt for an agent at work joins its queue. Files follow what the CLI takes; a failed send gives them
  * back, and an unsent draft outlives the panel.
+ *
+ * Pinned artifacts: `#query` (and `@query`, grouped under agents and files) offers the project's pinned
+ * artifacts; a pick becomes a removable chip kept with the draft (`DraftContextStrip`) rather than text,
+ * and goes out with the prompt as `artifactMentions` plus any line / region comments as attributed context.
  */
-import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, PromptFilesTarget, PromptOptions, SeatId } from "@acr/shared-types";
+import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
+import type { CommandCatalog, CommandEntry, CompletionCandidate, DispatchTarget, PromptFilesTarget, PromptOptions, ProjectId, SeatId, WhiteboardArtifact } from "@acr/shared-types";
 import type { ChangeEvent, ClipboardEvent, KeyboardEvent, RefObject, SyntheticEvent } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import type { CompositionHandlers } from "../../../hooks";
 import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
+import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
 import { leadingMention } from "../../../services";
 import { originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
+import { pushToast } from "../../../ui";
 import { handover, keptMentions, withMentions } from "./attachmentModel";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "./composerKeyPolicy";
 import type { SelectedCommand } from "./composerModel";
 import {
   argumentSpan,
   detectToken,
+  filterArtifacts,
   filterCommands,
   filterMentions,
+  insertArtifactChipReference,
   matchCommandInvocation,
   replaceRange,
   selectionStillApplies,
+  toArtifactDraftRef,
 } from "./composerModel";
 import type { ProjectFile } from "./projectFileSearch";
 import type { Attachments } from "./useAttachments";
-import { draftKey, readDraft, subscribeDraftRestore, subscribeDrafts, writeDraft } from "./drafts";
+import type { Draft } from "./drafts";
+import {
+  addDraftArtifactMention,
+  consumeDraftContext,
+  draftKey,
+  isDraftSending,
+  readDraft,
+  releaseDraftSendLock,
+  subscribeDrafts,
+  tryAcquireDraftSendLock,
+  writeDraft,
+} from "./drafts";
 import { useAttachments } from "./useAttachments";
 import { useProjectFiles } from "./useProjectFiles";
 
 const COMPLETION_DEBOUNCE_MS = 140;
+const NO_ARTIFACTS: readonly WhiteboardArtifact[] = Object.freeze([]);
 
 export type ComposerSuggestions =
   | { kind: "command"; items: CommandEntry[]; catalog: CommandCatalog | null }
-  | { kind: "mention"; items: MentionDirectoryEntry[]; files: readonly ProjectFile[]; truncated: boolean }
+  | { kind: "mention"; items: MentionDirectoryEntry[]; artifacts: WhiteboardArtifact[]; files: readonly ProjectFile[]; truncated: boolean }
+  | { kind: "artifact"; items: WhiteboardArtifact[] }
   | { kind: "completion"; items: CompletionCandidate[] }
   | null;
 
@@ -68,6 +91,13 @@ export interface ComposerController {
   setActiveIndex: (index: number) => void;
   directTarget: MentionDirectoryEntry | null;
   attachments: Attachments;
+  /** Everything kept with this draft besides its text: artifact chips, line comments, image regions. */
+  draftKey: string;
+  draftContext: Pick<Draft, "artifactMentions" | "lineComments" | "imageAnnotations">;
+  /** Project whose pinned artifacts `#` and `@` search (null for a conversation outside any project). */
+  projectId: ProjectId | null;
+  /** Rows across every suggestion group, in the order the keyboard walks them. */
+  suggestionCount: number;
   /** The agent the prompt goes to has a running turn. */
   running: boolean;
   promptOptions: PromptOptions | null;
@@ -79,6 +109,7 @@ export interface ComposerController {
   acceptCommand: (entry: CommandEntry) => void;
   acceptMention: (entry: MentionDirectoryEntry) => void;
   acceptFile: (file: ProjectFile) => void;
+  acceptArtifact: (artifact: WhiteboardArtifact) => void;
   acceptCompletion: (candidate: CompletionCandidate) => void;
   previewMention: (seatId: SeatId | null) => void;
   /** Replace the whole draft (starter templates) and park the caret at its end; ignored mid-IME composition. */
@@ -97,22 +128,22 @@ export interface ComposerController {
 }
 
 export function useComposer({ target, commandSeatId, surface, onSubmitted, onEscape }: ComposerOptions): ComposerController {
+  const { t } = useI18n();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const ime = useImeGuard();
   const draft = draftKey(surface, target);
-  const [value, setValue] = useState(() => readDraft(draft).text);
-  useEffect(() => writeDraft(draft, { text: value }), [draft, value]);
-  useEffect(() => subscribeDraftRestore((key, text) => key === draft && setValue(text)), [draft]);
+  // Shared draft state and send lock keep split composers on the same conversation in sync.
+  const draftState = useSyncExternalStore(subscribeDrafts, () => readDraft(draft));
+  const value = draftState.text;
+  const busy = useSyncExternalStore(subscribeDrafts, () => isDraftSending(draft));
   const [caret, setCaret] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [focused, setFocused] = useState(false);
   const [hoverSeatId, setHoverSeatId] = useState<SeatId | null>(null);
   const [selected, setSelected] = useState<SelectedCommand | null>(null);
   const [ambiguous, setAmbiguous] = useState<CommandEntry[] | null>(null);
   const [completions, setCompletions] = useState<CompletionCandidate[]>([]);
-  const busyRef = useRef(false);
   useRegisterFocusScope("composer", focused);
 
   const catalog = useGuildStore((state) => (commandSeatId ? (state.commandCatalogsBySeat[commandSeatId] ?? null) : null));
@@ -121,18 +152,21 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const invokeSlashCommand = useGuildStore((state) => state.invokeSlashCommand);
   const completeCommand = useGuildStore((state) => state.completeCommand);
+  const refreshWhiteboard = useGuildStore((state) => state.refreshWhiteboard);
   const setMentionTarget = useGuildStore((state) => state.setMentionTarget);
   const enterToSend = useUiStore((state) => state.enterToSend);
   const directory = useMentionDirectory();
   const fileMentions = useGuildStore((state) => state.capabilities.fileMentions);
   // Kept with the draft, so a panel that closes or remounts still sends what was picked.
-  const picked = useSyncExternalStore(subscribeDrafts, () => readDraft(draft).mentions);
+  const picked = draftState.mentions;
   const talks = target.kind === "seat" || target.kind === "project_talk";
   const originSeatId = originSeatForTarget(snapshot, target);
   const runtime = useRuntime(originSeatId);
   const options = runtime?.promptOptions ?? null;
   const running = runtime?.activeOperation != null && talks;
   const projectId = target.kind === "project_talk" ? target.projectId : (snapshot?.seats.find(({ seatId }) => seatId === originSeatId)?.projectId ?? null);
+  // The project's pinned artifacts, searched by `#` and `@` (loaded on first use).
+  const pinned = useGuildStore((state) => (projectId === null ? undefined : state.whiteboardsByProject[projectId]?.artifacts));
   // Picked and dropped files inside this agent's project stay where they are, as mentions.
   const filesTarget = useMemo<PromptFilesTarget | null>(
     () => (fileMentions && talks && projectId !== null ? { projectId, seatId: originSeatId } : null),
@@ -151,6 +185,10 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   );
   const token = useMemo(() => detectToken(value, caret), [value, caret]);
   const { items: files, truncated } = useProjectFiles(projectId, originSeatId, token.kind === "mention" && !dismissed ? token.query : null);
+  const wantsArtifacts = (token.kind === "artifact" || token.kind === "mention") && !dismissed;
+  useEffect(() => {
+    if (wantsArtifacts && projectId !== null && pinned === undefined) void refreshWhiteboard(projectId);
+  }, [wantsArtifacts, projectId, pinned, refreshWhiteboard]);
 
   // Typed argument completion for a resolved command whose arguments hold the caret.
   const span = invocation?.kind === "match" ? argumentSpan(value) : null;
@@ -184,12 +222,17 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     }
     if (token.kind === "mention") {
       const items = filterMentions(directory, token.query);
-      return items.length + files.length > 0 || truncated ? { kind: "mention", items, files, truncated } : null;
+      const artifacts = filterArtifacts(pinned ?? NO_ARTIFACTS, token.query);
+      return items.length + artifacts.length + files.length > 0 || truncated ? { kind: "mention", items, artifacts, files, truncated } : null;
+    }
+    if (token.kind === "artifact") {
+      // Silent until the project pinned something: a stray `#` (an issue number) must not pop an empty list.
+      return pinned !== undefined && pinned.length > 0 ? { kind: "artifact", items: filterArtifacts(pinned, token.query) } : null;
     }
     if (completions.length > 0) return { kind: "completion", items: completions };
     return null;
-  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, directory, files, truncated, completions]);
-  const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.files.length : 0);
+  }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, directory, files, truncated, pinned, completions]);
+  const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.artifacts.length + suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
   const directTarget = useMemo(() => leadingMention(value, directory), [value, directory]);
 
@@ -203,7 +246,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   useEffect(() => () => setMentionTarget(null), [setMentionTarget]);
 
   const applyValue = useCallback((next: string, nextCaret: number): void => {
-    setValue(next);
+    writeDraft(draft, { text: next });
     setCaret(nextCaret);
     setActiveIndex(0);
     setDismissed(false);
@@ -213,7 +256,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       element.focus();
       element.setSelectionRange(nextCaret, nextCaret);
     });
-  }, []);
+  }, [draft]);
 
   const acceptCommand = useCallback(
     (entry: CommandEntry): void => {
@@ -265,6 +308,27 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     [token, insertMentions],
   );
 
+  /** A pinned artifact becomes a chip kept with the draft; its `#query` / `@query` text is taken back out. */
+  const acceptArtifact = useCallback(
+    (artifact: WhiteboardArtifact): void => {
+      if (token.kind !== "artifact" && token.kind !== "mention") return;
+      const result = insertArtifactChipReference(value, token, readDraft(draft).artifactMentions, toArtifactDraftRef(artifact));
+      if (result.atLimit) {
+        setDismissed(true);
+        pushToast({
+          tone: "warning",
+          title: t("composer.artifacts.title"),
+          message: t("composer.artifacts.limit", { count: MAX_ARTIFACT_MENTIONS }),
+        });
+        return;
+      }
+      addDraftArtifactMention(draft, toArtifactDraftRef(artifact));
+      setHoverSeatId(null);
+      applyValue(result.value, result.caret);
+    },
+    [token, value, draft, applyValue, t],
+  );
+
   const acceptCompletion = useCallback(
     (candidate: CompletionCandidate): void => {
       const current = argumentSpan(value);
@@ -293,50 +357,62 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const canSend = ready && !empty;
   const send = useCallback(
     async (asPlainText: boolean): Promise<void> => {
-      const written = value;
+      const written = readDraft(draft).text;
       const text = written.trim();
-      if (!canSend || busyRef.current) return;
+      if (!canSend || (text === "" && attachments.files.length === 0) || !tryAcquireDraftSendLock(draft)) return;
       const match = asPlainText ? null : invocation;
       if (match?.kind === "ambiguous") {
+        releaseDraftSendLock(draft);
         // Same spelling, several commands: the user must pick, never guess.
         setAmbiguous(match.entries);
         setDismissed(false);
         setActiveIndex(0);
         return;
       }
-      busyRef.current = true;
-      setBusy(true);
       const selection = selected;
       applyValue("", 0);
       setSelected(null);
-      let ok: boolean;
-      if (match && commandSeatId) {
-        const response = await invokeSlashCommand(commandSeatId, match.entry, match.args, match.catalogRevision ?? undefined);
-        ok = response !== null && response.kind !== "rejected";
-      } else {
-        const files = attachments.take();
-        const sentFiles = files.flatMap(({ attachment }) => (attachment === null ? [] : [attachment]));
-        const mentions = keptMentions(text, picked).map((path) => ({ path }));
-        ok = await submitPrompt(target, text, {
-          ...(sentFiles.length === 0 ? {} : { attachmentIds: sentFiles.map(({ attachmentId }) => attachmentId) }),
-          ...(mentions.length === 0 ? {} : { mentions }),
-        }, sentFiles);
-        if (!ok) attachments.restore(files);
-        else for (const { previewUrl } of files) if (previewUrl !== null) URL.revokeObjectURL(previewUrl);
+      let ok = false;
+      try {
+        if (match && commandSeatId) {
+          const response = await invokeSlashCommand(commandSeatId, match.entry, match.args, match.catalogRevision ?? undefined);
+          ok = response !== null && response.kind !== "rejected";
+        } else {
+          const files = attachments.take();
+          const sentFiles = files.flatMap(({ attachment }) => (attachment === null ? [] : [attachment]));
+          const sentMentionPaths = keptMentions(text, picked);
+          const mentions = sentMentionPaths.map((path) => ({ path }));
+          // Snapshot draft context for this submission so items added while in flight survive on success.
+          const { artifactMentions, lineComments, imageAnnotations } = readDraft(draft);
+          const artifactIds = artifactMentions.map(({ artifactId }) => artifactId);
+          const lineCommentIds = lineComments.map(({ id }) => id);
+          const imageAnnotationIds = imageAnnotations.map(({ id }) => id);
+          ok = await submitPrompt(target, text, {
+            ...(sentFiles.length === 0 ? {} : { attachmentIds: sentFiles.map(({ attachmentId }) => attachmentId) }),
+            ...(mentions.length === 0 ? {} : { mentions }),
+            ...(artifactMentions.length === 0 ? {} : { artifactMentions }),
+            ...(lineComments.length === 0 ? {} : { lineComments }),
+            ...(imageAnnotations.length === 0 ? {} : { imageAnnotations }),
+          }, sentFiles);
+          if (!ok) {
+            attachments.restore(files);
+          } else {
+            for (const { previewUrl } of files) if (previewUrl !== null) URL.revokeObjectURL(previewUrl);
+            consumeDraftContext(draft, { mentions: sentMentionPaths, artifactIds, lineCommentIds, imageAnnotationIds });
+          }
+        }
+      } finally {
+        releaseDraftSendLock(draft);
       }
-      busyRef.current = false;
-      setBusy(false);
       if (ok) {
-        writeDraft(draft, { mentions: [] });
         onSubmitted?.();
         return;
       }
       // Preserve the exact draft (and the explicit pick) unless the user already typed something new.
       if (readDraft(draft).text === "") writeDraft(draft, { text: written });
-      setValue((current) => (current === "" ? written : current));
       setSelected((current) => current ?? selection);
     },
-    [value, canSend, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft],
+    [canSend, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
@@ -355,9 +431,18 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           if (isAccept) {
             event.preventDefault();
             const pick = suggestions.items[safeIndex];
-            const file = suggestions.files[safeIndex - suggestions.items.length];
+            const artifact = suggestions.artifacts[safeIndex - suggestions.items.length];
+            const file = suggestions.files[safeIndex - suggestions.items.length - suggestions.artifacts.length];
             if (pick) acceptMention(pick);
+            else if (artifact) acceptArtifact(artifact);
             else if (file) acceptFile(file);
+            return;
+          }
+        } else if (suggestions.kind === "artifact") {
+          if (isAccept) {
+            event.preventDefault();
+            const pick = suggestions.items[safeIndex];
+            if (pick) acceptArtifact(pick);
             return;
           }
         } else if (suggestions.kind === "completion") {
@@ -415,6 +500,10 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     setActiveIndex,
     directTarget,
     attachments,
+    draftKey: draft,
+    draftContext: draftState,
+    projectId,
+    suggestionCount: itemCount,
     running,
     promptOptions: options,
     empty,
@@ -423,6 +512,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     acceptCommand,
     acceptMention,
     acceptFile,
+    acceptArtifact,
     acceptCompletion,
     previewMention: setHoverSeatId,
     prefill,
@@ -432,12 +522,13 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       ...ime.compositionHandlers,
       value,
       onChange: (event) => {
-        setValue(event.target.value);
+        const nextValue = event.target.value;
+        writeDraft(draft, { text: nextValue });
         setCaret(event.target.selectionStart);
         setActiveIndex(0);
         setDismissed(false);
         setAmbiguous(null);
-        if (!selectionStillApplies(event.target.value, selected)) setSelected(null);
+        if (!selectionStillApplies(nextValue, selected)) setSelected(null);
       },
       onKeyDown,
       onPaste: (event) => {

@@ -1,5 +1,5 @@
-export { ActivityDrawer } from "./ActivityDrawer";
-export type { ActivityDrawerProps } from "./ActivityDrawer";
+export { ActivityDrawer, ActivityFeed } from "./ActivityDrawer";
+export type { ActivityDrawerProps, ActivityFeedProps } from "./ActivityDrawer";
 export {
   ACTIVITY_FILTER_KINDS,
   ACTIVITY_MAX_ENTRIES,

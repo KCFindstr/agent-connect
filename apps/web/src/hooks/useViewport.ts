@@ -1,12 +1,20 @@
 import { useMemo, useSyncExternalStore } from "react";
 
+import { isTauriAvailable } from "../services/tauriBridge";
+
 export type Breakpoint = "phone" | "tablet" | "desktop";
 
-/** `<40rem` (`640px`) phone · `40rem–<64rem` tablet · `>=64rem` (`1024px`) desktop (exact Tailwind `sm` / `lg` parity). */
+/**
+ * Browser / Companion breakpoints: `<40rem` (`640px`) phone, `40rem-<64rem` tablet, `>=64rem` (`1024px`) desktop.
+ * Inside Tauri desktop, right-side docked overlay mode stays active down to `740px` CSS width
+ * (`960x600` safe at 100%-125% scale) without affecting phone Companion viewports.
+ */
 export const TABLET_MIN_WIDTH = 640;
 export const DESKTOP_MIN_WIDTH = 1024;
+export const TAURI_DESKTOP_MIN_WIDTH = 740;
 const TABLET_MEDIA_QUERY = "(min-width: 40rem)";
 const DESKTOP_MEDIA_QUERY = "(min-width: 64rem)";
+const TAURI_DESKTOP_MEDIA_QUERY = `(min-width: ${TAURI_DESKTOP_MIN_WIDTH}px)`;
 
 export interface ViewportSize {
   readonly width: number;
@@ -29,22 +37,25 @@ const SERVER_SNAPSHOT: ViewportSize = {
   breakpoint: "desktop",
 };
 
-export function getBreakpoint(width: number): Breakpoint {
+export function getBreakpoint(width: number, tauriDesktop = false): Breakpoint {
   if (width < TABLET_MIN_WIDTH) return "phone";
-  if (width < DESKTOP_MIN_WIDTH) return "tablet";
+  const desktopMin = tauriDesktop ? TAURI_DESKTOP_MIN_WIDTH : DESKTOP_MIN_WIDTH;
+  if (width < desktopMin) return "tablet";
   return "desktop";
 }
 
 function readBreakpoint(width: number): Breakpoint {
+  const tauriDesktop = isTauriAvailable();
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    if (window.matchMedia(DESKTOP_MEDIA_QUERY).matches) return "desktop";
+    const desktopQuery = tauriDesktop ? TAURI_DESKTOP_MEDIA_QUERY : DESKTOP_MEDIA_QUERY;
+    if (window.matchMedia(desktopQuery).matches) return "desktop";
     if (window.matchMedia(TABLET_MEDIA_QUERY).matches) return "tablet";
     return "phone";
   }
-  return getBreakpoint(width);
+  return getBreakpoint(width, tauriDesktop);
 }
 
-/** Shared desktop predicate aligned with Tailwind `lg` (`64rem`) for imperative callers. */
+/** Shared desktop predicate (740px CSS width inside Tauri desktop, 64rem / 1024px in browser/Companion). */
 export function isDesktopViewport(): boolean {
   if (typeof window === "undefined") return true;
   return readBreakpoint(window.innerWidth) === "desktop";
@@ -75,6 +86,7 @@ let snapshot: ViewportSize = readViewport();
 const listeners = new Set<() => void>();
 let detachTabletMq: (() => void) | null = null;
 let detachDesktopMq: (() => void) | null = null;
+let detachTauriDesktopMq: (() => void) | null = null;
 
 function handleResize(): void {
   const next = readViewport();
@@ -90,6 +102,7 @@ function subscribe(listener: () => void): () => void {
     if (typeof window.matchMedia === "function") {
       detachTabletMq = attachMediaListener(window.matchMedia(TABLET_MEDIA_QUERY), handleResize);
       detachDesktopMq = attachMediaListener(window.matchMedia(DESKTOP_MEDIA_QUERY), handleResize);
+      detachTauriDesktopMq = attachMediaListener(window.matchMedia(TAURI_DESKTOP_MEDIA_QUERY), handleResize);
     }
     handleResize();
   }
@@ -101,8 +114,10 @@ function subscribe(listener: () => void): () => void {
       window.removeEventListener("orientationchange", handleResize);
       detachTabletMq?.();
       detachDesktopMq?.();
+      detachTauriDesktopMq?.();
       detachTabletMq = null;
       detachDesktopMq = null;
+      detachTauriDesktopMq = null;
     }
   };
 }

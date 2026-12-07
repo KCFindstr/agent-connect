@@ -975,6 +975,7 @@ mod tests {
                 },
                 expected_turn_id: None,
                 mentions: vec![],
+                artifact_mentions: vec![],
                 attachment_ids: attachments,
             }
         }

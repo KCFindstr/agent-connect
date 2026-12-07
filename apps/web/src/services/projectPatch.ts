@@ -9,7 +9,8 @@ export function hasProjectChanges(request: UpdateProjectRequest): boolean {
     request.accentColor !== undefined || request.shapeGlyph !== undefined ||
     request.collaborationMode !== undefined ||
     request.agentWakes !== undefined || request.agentTurnsPerMinute !== undefined ||
-    request.noWorktrees !== undefined || request.defaultModels !== undefined;
+    request.noWorktrees !== undefined || request.defaultModels !== undefined ||
+    request.coordinatorSeatId !== undefined;
 }
 
 // ── Project names ────────────────────────────────────────────────────────────
@@ -52,5 +53,12 @@ export function assertValidProjectPatch(request: UpdateProjectRequest): void {
   }
   if (request.noWorktrees !== undefined && typeof request.noWorktrees !== "boolean") {
     throw new DaemonClientError("INVALID_INPUT", "noWorktrees must be a boolean");
+  }
+  if (
+    request.coordinatorSeatId !== undefined &&
+    request.coordinatorSeatId !== null &&
+    (typeof request.coordinatorSeatId !== "string" || request.coordinatorSeatId.trim() === "")
+  ) {
+    throw new DaemonClientError("INVALID_INPUT", "coordinatorSeatId must be null or a non-empty seat ID");
   }
 }

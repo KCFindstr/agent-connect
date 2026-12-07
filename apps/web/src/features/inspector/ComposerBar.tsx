@@ -14,10 +14,12 @@ import { useId, useState } from "react";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useSeat, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton, cx } from "../../ui";
+import { ArtifactSuggestions } from "./composer/ArtifactSuggestions";
 import { DraftFiles } from "./composer/AttachmentStrip";
 import { CommandSuggestions } from "./composer/CommandSuggestions";
 import { CompletionSuggestions } from "./composer/CompletionSuggestions";
 import { ComposerToolbar } from "./composer/ComposerToolbar";
+import { DraftContextStrip } from "./composer/DraftContextStrip";
 import { MentionSuggestions } from "./composer/MentionSuggestions";
 import { QueuedPrompts, useQueuedPrompts } from "./composer/QueuedPrompts";
 import { useAutosizeTextarea } from "./composer/useAutosizeTextarea";
@@ -107,10 +109,20 @@ export function ComposerBar({
           onPick={composer.acceptCompletion}
         />
       ) : null}
+      {suggestions?.kind === "artifact" ? (
+        <ArtifactSuggestions
+          listId={listId}
+          items={suggestions.items}
+          activeIndex={activeIndex}
+          onHover={composer.setActiveIndex}
+          onPick={composer.acceptArtifact}
+        />
+      ) : null}
       {suggestions?.kind === "mention" ? (
         <MentionSuggestions
           listId={listId}
           items={suggestions.items}
+          artifacts={suggestions.artifacts}
           files={suggestions.files}
           truncated={suggestions.truncated}
           activeIndex={activeIndex}
@@ -119,6 +131,7 @@ export function ComposerBar({
             composer.previewMention(hovered);
           }}
           onPick={composer.acceptMention}
+          onPickArtifact={composer.acceptArtifact}
           onPickFile={composer.acceptFile}
         />
       ) : null}
@@ -156,6 +169,7 @@ export function ComposerBar({
         </div>
       ) : null}
       {seatId === null ? null : <QueuedPrompts prompts={queued} running={composer.running} options={composer.promptOptions} />}
+      <DraftContextStrip draftKey={composer.draftKey} context={composer.draftContext} projectId={composer.projectId} />
       <DraftFiles files={attachments.files} options={composer.promptOptions} onRemove={attachments.remove} />
       <div className="flex items-end gap-2">
         {compact && attachments.supported ? (
@@ -173,7 +187,7 @@ export function ComposerBar({
           aria-autocomplete="list"
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
-          aria-activedescendant={suggestions && (suggestions.items.length + (suggestions.kind === "mention" ? suggestions.files.length : 0)) > 0 ? `${listId}-${activeIndex}` : undefined}
+          aria-activedescendant={composer.suggestionCount > 0 ? `${listId}-${activeIndex}` : undefined}
           className={cx(
             "pcr-scroll min-w-0 flex-1 resize-none rounded-2xl border-2 border-gold bg-parchment-elevated px-3 py-2 text-[14px] leading-normal text-ink shadow-xs outline-none",
             "placeholder:text-ink-muted focus-visible:border-gold-deep focus-visible:ring-[3px] focus-visible:ring-sky/40",

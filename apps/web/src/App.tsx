@@ -20,6 +20,7 @@ import { useCommandPaletteHotkey, useIdeShortcuts } from "./features/palette";
 import { useInterfaceScale } from "./features/settings/useInterfaceScale";
 import { useWindowFullscreen } from "./features/settings/windowFullscreen";
 import { useAutoUpdateCheck } from "./features/updates/useAutoUpdateCheck";
+import { workbenchRightInsetPx } from "./features/workbench/workbenchChrome";
 import { isDesktopViewport, useViewport } from "./hooks";
 import { DesignSystemPreview } from "./preview/DesignSystemPreview";
 import { usePersonaSync } from "./persona";
@@ -37,15 +38,13 @@ function useCanvasActions(): { canvasRef: RefObject<CampusCanvasHandle | null>; 
   const canvas = useMemo<CanvasActions>(
     () => ({
       focusSeat: (seatId) => {
-        const inset = isDesktopViewport() && useUiStore.getState().inspectorOpen
-          ? clampRightDrawerWidth(
-              useUiStore.getState().inspectorWidthPx,
-              window.innerWidth,
-              INSPECTOR_MIN_WIDTH_PX,
-              INSPECTOR_MAX_WIDTH_PX,
-              false,
-            )
-          : 0;
+        const ui = useUiStore.getState();
+        // The workbench overlays the right edge at every width the campus shows; the legacy drawer only on desktop.
+        const inset = ui.workbenchHosted
+          ? workbenchRightInsetPx(ui, window.innerWidth)
+          : isDesktopViewport() && ui.inspectorOpen
+            ? clampRightDrawerWidth(ui.inspectorWidthPx, window.innerWidth, INSPECTOR_MIN_WIDTH_PX, INSPECTOR_MAX_WIDTH_PX, false)
+            : 0;
         canvasRef.current?.focusSeat(seatId, inset);
       },
       resetCamera: () => canvasRef.current?.resetCamera(),

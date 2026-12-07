@@ -287,6 +287,8 @@ pub struct CompanionUpdateProjectBody {
     pub shape_glyph: Option<String>,
     #[serde(default)]
     pub collaboration_mode: Option<CollaborationMode>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub coordinator_seat_id: Option<Option<SeatId>>,
     #[serde(default)]
     pub agent_wakes: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option_companion")]
@@ -316,6 +318,7 @@ impl CompanionUpdateProjectBody {
             accent_color: self.accent_color,
             shape_glyph: self.shape_glyph,
             collaboration_mode: self.collaboration_mode,
+            coordinator_seat_id: self.coordinator_seat_id,
             agent_wakes: self.agent_wakes,
             agent_turns_per_minute: self.agent_turns_per_minute,
             no_worktrees: self.no_worktrees,
@@ -2812,18 +2815,18 @@ async fn admit_operation_handler(
                 .await
                 .map_err(map_error_response)?;
             // Also verify resolved project coordinator seat against seat-scoped grants (P0-07).
-            let proj = state
+            let coord_id = state
                 .daemon
                 .store()
-                .get_project(project_id)
+                .resolve_project_coordinator_seat(project_id)
                 .await
-                .map_err(map_error_response)?;
-            let coord_id = proj.coordinator_seat_id.ok_or_else(|| {
-                map_error_response(CoreError::rejected(
-                    RejectionCode::NotFound,
-                    "project has no active coordinator seat",
-                ))
-            })?;
+                .map_err(map_error_response)?
+                .ok_or_else(|| {
+                    map_error_response(CoreError::rejected(
+                        RejectionCode::NotFound,
+                        "project has no active coordinator or lead seat",
+                    ))
+                })?;
             require_seat_scope(&principal, &coord_id, project_id).map_err(map_error_response)?;
         }
     }

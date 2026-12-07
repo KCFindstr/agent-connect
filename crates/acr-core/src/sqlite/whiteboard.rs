@@ -1004,6 +1004,21 @@ impl SqliteStore {
         })
     }
 
+    pub async fn get_whiteboard_artifact(
+        &self,
+        artifact_id: &str,
+    ) -> CoreResult<Option<WhiteboardArtifact>> {
+        let row = sqlx::query(
+            "SELECT artifact_id, project_id, title, sha256, byte_size, mime_type, provenance_kind, source_branch, source_commit_sha, source_rel_path, pinned_by_seat_id, created_at
+             FROM whiteboard_artifacts WHERE artifact_id = ?",
+        )
+        .bind(artifact_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        row.map(row_to_whiteboard_artifact).transpose()
+    }
+
     pub async fn list_whiteboard_artifacts(
         &self,
         project_id: &ProjectId,
@@ -1017,42 +1032,42 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let prov_kind: String = r.get("provenance_kind");
-            let branch: Option<String> = r.get("source_branch");
-            let commit: Option<String> = r.get("source_commit_sha");
-            let rel_path: String = r.get("source_rel_path");
-            let provenance = if prov_kind == "repository" {
-                ArtifactProvenance::Repository {
-                    branch: branch.clone().unwrap_or_default(),
-                    commit_sha: commit.clone().unwrap_or_default(),
-                    rel_path: rel_path.clone(),
-                }
-            } else {
-                ArtifactProvenance::Generated {
-                    producer: "guild".to_string(),
-                    rel_path: rel_path.clone(),
-                }
-            };
-            let created_raw: String = r.get("created_at");
-            out.push(WhiteboardArtifact {
-                artifact_id: r.get("artifact_id"),
-                project_id: r.get("project_id"),
-                title: r.get("title"),
-                sha256: r.get("sha256"),
-                byte_size: r.get("byte_size"),
-                mime_type: r.get("mime_type"),
-                provenance,
-                source_branch: branch,
-                source_commit_sha: commit,
-                source_rel_path: rel_path,
-                pinned_by_seat_id: r.get("pinned_by_seat_id"),
-                created_at: parse_rfc3339(&created_raw)?,
-            });
-        }
-        Ok(out)
+        rows.into_iter().map(row_to_whiteboard_artifact).collect()
     }
+}
+
+fn row_to_whiteboard_artifact(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardArtifact> {
+    let prov_kind: String = r.get("provenance_kind");
+    let branch: Option<String> = r.get("source_branch");
+    let commit: Option<String> = r.get("source_commit_sha");
+    let rel_path: String = r.get("source_rel_path");
+    let provenance = if prov_kind == "repository" {
+        ArtifactProvenance::Repository {
+            branch: branch.clone().unwrap_or_default(),
+            commit_sha: commit.clone().unwrap_or_default(),
+            rel_path: rel_path.clone(),
+        }
+    } else {
+        ArtifactProvenance::Generated {
+            producer: "guild".to_string(),
+            rel_path: rel_path.clone(),
+        }
+    };
+    let created_raw: String = r.get("created_at");
+    Ok(WhiteboardArtifact {
+        artifact_id: r.get("artifact_id"),
+        project_id: r.get("project_id"),
+        title: r.get("title"),
+        sha256: r.get("sha256"),
+        byte_size: r.get("byte_size"),
+        mime_type: r.get("mime_type"),
+        provenance,
+        source_branch: branch,
+        source_commit_sha: commit,
+        source_rel_path: rel_path,
+        pinned_by_seat_id: r.get("pinned_by_seat_id"),
+        created_at: parse_rfc3339(&created_raw)?,
+    })
 }
 
 fn row_to_whiteboard_post(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardPost> {

@@ -1985,6 +1985,7 @@ impl DriverSession for ClaudeSession {
                 client_request_id,
                 expected_turn_id,
                 input_text,
+                attributed_context,
                 child_handle,
                 ..
             } => {
@@ -1997,7 +1998,8 @@ impl DriverSession for ClaudeSession {
                     });
                 }
                 // P1.15: Apply `compose_literal_prompt` on steer paths too!
-                let literal_steer = compose_literal_prompt(&input_text, None);
+                let literal_steer =
+                    compose_literal_prompt(&input_text, attributed_context.as_deref());
                 let steer_text = match child_handle {
                     Some(ChildAddressHandle::ParentRelayOnly { tool_use_id }) => {
                         format!("[Steer subagent `{tool_use_id}`]: {literal_steer}")

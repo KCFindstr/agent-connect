@@ -9,6 +9,8 @@ import { MAX_FRAME_DT_S } from "./constants";
 export interface FramePacingState {
   quality: GraphicsQuality;
   documentHidden: boolean;
+  /** True when an opaque full-screen UI surface (such as Full-Screen Workbench) completely covers the canvas. */
+  occluded?: boolean;
   windowFocused: boolean;
   reduceMotion: boolean;
   /** True while camera is panning/zooming, a drag/brush is active, or FX flights are in motion. */
@@ -17,10 +19,10 @@ export interface FramePacingState {
 
 /**
  * Target render rate (FPS) for the current frame state.
- * `0` means skip rendering completely (true zero-GPU sleep while hidden or idle under Reduce Motion).
+ * `0` means skip rendering completely (true zero-GPU sleep while hidden, occluded, or idle under Reduce Motion).
  */
 export function targetFpsFor(state: FramePacingState): number {
-  if (state.documentHidden) return 0;
+  if (state.documentHidden || state.occluded) return 0;
   if (state.reduceMotion) {
     if (!state.activeInteraction) return 0;
     return state.quality === "eco" ? 24 : 30;

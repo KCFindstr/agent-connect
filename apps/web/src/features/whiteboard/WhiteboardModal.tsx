@@ -1,86 +1,22 @@
 /**
- * Full-screen Guild Whiteboard: pod tabs, live collaboration-mode chip, a missing-board tip for
- * multi-seat pods, and three panes (Comms · Quests · Artifacts) — side by side on desktop, tabbed
- * on tablet and phone.
+ * Full-screen Guild Whiteboard modal for the Pocket Companion: wraps the shared `WhiteboardView`. On the
+ * campus the same view lives in a Guild Workbench tab instead.
  */
-import type { ProjectPod } from "@acr/shared-types";
-import { Hammer, MessagesSquare, Pin, ScrollText, TriangleAlert, Users } from "lucide-react";
-import type { ReactElement, ReactNode } from "react";
-import { useEffect, useId, useMemo, useState } from "react";
+import type { ReactElement } from "react";
 
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
-import type { WhiteboardSnapshot } from "../../services";
-import { seatsInPod, useGuildStore, useUiStore } from "../../stores";
-import type { GuildTabItem } from "../../ui";
-import { CollaborationModeChip, GuildAssetIcon, GuildBadge, GuildButton, GuildModal, GuildPanel, GuildTabPanel, GuildTabs, PodShapeGlyph } from "../../ui";
-import { CommsFeedPane } from "./CommsFeedPane";
-import { PinnedArtifactsPane } from "./PinnedArtifactsPane";
-import { QuestChecklistPane } from "./QuestChecklistPane";
-
-type Pane = "comms" | "quests" | "artifacts";
-
-const PANE_ICON: Readonly<Record<Pane, ReactNode>> = {
-  comms: <MessagesSquare size={14} />,
-  quests: <ScrollText size={14} />,
-  artifacts: <Pin size={14} />,
-};
-
-function latestSeq(board: WhiteboardSnapshot | undefined): number {
-  return [...(board?.guildPosts ?? []), ...(board?.nativeProjectionPosts ?? [])].reduce((max, post) => Math.max(max, post.seq), 0);
-}
-
-function PaneContent({ pane, pod, board }: { pane: Pane; pod: ProjectPod; board: WhiteboardSnapshot | undefined }): ReactElement {
-  if (pane === "comms") return <CommsFeedPane pod={pod} board={board} />;
-  if (pane === "quests") return <QuestChecklistPane pod={pod} board={board} />;
-  return <PinnedArtifactsPane board={board} />;
-}
-
-function MissingBoardTip({ onPlace }: { onPlace: (() => void) | null }): ReactElement {
-  const { t } = useI18n();
-  return (
-    <div role="note" className="flex flex-wrap items-center gap-2 rounded-2xl border-2 border-amber/70 bg-amber/12 px-3 py-2">
-      <TriangleAlert size={16} aria-hidden="true" className="flex-none text-amber-deep" />
-      <p className="min-w-0 flex-1 text-[12.5px] leading-snug text-ink">{t("whiteboard.noBoardWarning")}</p>
-      {onPlace ? (
-        <GuildButton size="xs" variant="gold" leadingIcon={<Hammer />} onClick={onPlace}>
-          {t("whiteboard.placeBoard")}
-        </GuildButton>
-      ) : null}
-    </div>
-  );
-}
+import { useUiStore } from "../../stores";
+import { GuildAssetIcon, GuildModal } from "../../ui";
+import { WhiteboardView, useWhiteboardPod } from "./WhiteboardView";
 
 export function WhiteboardModal(): ReactElement {
   const { t } = useI18n();
-  const idBase = useId();
   const { isDesktop } = useViewport();
   const podId = useUiStore((state) => state.whiteboardPodId);
   const openWhiteboard = useUiStore((state) => state.openWhiteboard);
   const closeWhiteboard = useUiStore((state) => state.closeWhiteboard);
-  const markWhiteboardSeen = useUiStore((state) => state.markWhiteboardSeen);
-  const snapshot = useGuildStore((state) => state.snapshot);
-  const boards = useGuildStore((state) => state.whiteboardsByProject);
-  const refreshWhiteboard = useGuildStore((state) => state.refreshWhiteboard);
-  const canBuild = useGuildStore((state) => state.capabilities.buildEdit);
-  const [pane, setPane] = useState<Pane>("comms");
-  const pods = useMemo(() => (snapshot?.projects ?? []).filter((pod) => pod.orphanedAt === null), [snapshot]);
-  const pod = pods.find((candidate) => candidate.id === podId) ?? null;
-  const board = podId ? boards[podId] : undefined;
-  const seatCount = pod ? seatsInPod(snapshot, pod.id).length : 0;
-  // A scoped (Companion) snapshot carries no spatial objects: the board's own flag is authoritative there.
-  const scopedObjects = !snapshot || snapshot.objects.length === 0;
-  const placedBoard = pod ? (snapshot?.objects.some((object) => object.kind === "guild_whiteboard" && object.projectId === pod.id) ?? false) : true;
-  const hasBoard = !pod || (scopedObjects ? (board?.hasPhysicalWhiteboard ?? false) : placedBoard || board?.hasPhysicalWhiteboard === true);
-  const seq = latestSeq(board);
-
-  useEffect(() => {
-    if (podId) void refreshWhiteboard(podId);
-  }, [podId, refreshWhiteboard]);
-
-  useEffect(() => {
-    if (podId && seq > 0) markWhiteboardSeen(podId, seq);
-  }, [podId, seq, markWhiteboardSeen]);
+  const pod = useWhiteboardPod(podId);
 
   const placeBoard = (): void => {
     const ui = useUiStore.getState();
@@ -88,13 +24,6 @@ export function WhiteboardModal(): ReactElement {
     ui.setBuildMode(true);
     ui.setBuildDraft({ assetId: "whiteboard", stationKind: "guild_whiteboard", rot: 0, movingObjectId: null });
   };
-
-  const paneItems: GuildTabItem<Pane>[] = [
-    { id: "comms", label: t("whiteboard.pane.comms"), icon: PANE_ICON.comms, badge: (board?.guildPosts.length ?? 0) + (board?.nativeProjectionPosts.length ?? 0) },
-    { id: "quests", label: t("whiteboard.pane.quests"), icon: PANE_ICON.quests, badge: board?.tasks.filter((task) => task.status !== "done").length ?? 0 },
-    { id: "artifacts", label: t("whiteboard.pane.artifacts"), icon: PANE_ICON.artifacts, badge: board?.artifacts.length ?? 0 },
-  ];
-  const podItems: GuildTabItem<string>[] = pods.map((candidate) => ({ id: candidate.id, label: <PodShapeGlyph pod={candidate} size={16} showName /> }));
 
   return (
     <GuildModal
@@ -106,52 +35,7 @@ export function WhiteboardModal(): ReactElement {
       emblem={<GuildAssetIcon name="quest" size={30} />}
       bodyClassName="flex flex-col gap-3"
     >
-      {pod ? (
-        <>
-          <div className="flex flex-wrap items-center gap-2">
-            {pods.length > 1 ? (
-              <GuildTabs items={podItems} value={pod.id} onChange={openWhiteboard} aria-label={t("whiteboard.pods")} className="pcr-no-scrollbar min-w-0 overflow-x-auto" />
-            ) : (
-              <PodShapeGlyph pod={pod} size={20} showName />
-            )}
-            <span className="ms-auto flex items-center gap-1.5">
-              <CollaborationModeChip mode={pod.collaborationMode} size="sm" />
-              <GuildBadge size="sm" tone="mint" variant="outline" icon={<Users size={12} strokeWidth={2.6} />}>
-                {t("campus.podSeats", { count: seatCount })}
-              </GuildBadge>
-            </span>
-          </div>
-          {seatCount > 1 && !hasBoard ? <MissingBoardTip onPlace={canBuild ? placeBoard : null} /> : null}
-          {isDesktop ? (
-            <div className="grid min-h-0 flex-1 grid-cols-3 gap-3">
-              {paneItems.map((item) => (
-                <GuildPanel
-                  key={item.id}
-                  variant="vellum"
-                  padding="sm"
-                  flourishes={false}
-                  title={item.label}
-                  headerIcon={PANE_ICON[item.id]}
-                  headingLevel={3}
-                  className="min-h-0"
-                  bodyClassName="flex min-h-0 flex-1 flex-col"
-                >
-                  <PaneContent pane={item.id} pod={pod} board={board} />
-                </GuildPanel>
-              ))}
-            </div>
-          ) : (
-            <>
-              <GuildTabs idBase={idBase} items={paneItems} value={pane} onChange={setPane} variant="ribbon" block aria-label={t("whiteboard.panes")} />
-              <GuildTabPanel idBase={idBase} tabId={pane} active className="flex min-h-0 flex-1 flex-col">
-                <PaneContent pane={pane} pod={pod} board={board} />
-              </GuildTabPanel>
-            </>
-          )}
-        </>
-      ) : (
-        <p className="py-10 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>
-      )}
+      <WhiteboardView podId={podId} layout={isDesktop ? "columns" : "tabs"} onSelectPod={openWhiteboard} onPlaceBoard={placeBoard} />
     </GuildModal>
   );
 }

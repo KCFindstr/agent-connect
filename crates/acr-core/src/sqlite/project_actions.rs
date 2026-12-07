@@ -78,7 +78,9 @@ impl ProjectTargets {
             ActionTarget::Lead {} => coordinator()
                 .or_else(lead)
                 .ok_or(ActionBrokenReason::SeatMissing),
-            ActionTarget::ProjectTalk {} => coordinator().ok_or(ActionBrokenReason::SeatMissing),
+            ActionTarget::ProjectTalk {} => coordinator()
+                .or_else(lead)
+                .ok_or(ActionBrokenReason::SeatMissing),
         }
     }
 }

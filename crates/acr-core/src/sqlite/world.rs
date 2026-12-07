@@ -1570,6 +1570,39 @@ impl SqliteStore {
         let next_mode = req
             .collaboration_mode
             .unwrap_or(existing.collaboration_mode);
+        let next_coordinator_seat_id = match &req.coordinator_seat_id {
+            Some(Some(seat_id)) => {
+                crate::ids::validate_single_component_id("coordinatorSeatId", seat_id)?;
+                let seat_row: Option<(String, String)> = sqlx::query_as(
+                    "SELECT project_id, lifecycle_state FROM seat_instances WHERE seat_id = ?",
+                )
+                .bind(seat_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(e.to_string()))?;
+                let Some((seat_project_id, lifecycle_state)) = seat_row else {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        format!("coordinator seat `{seat_id}` does not exist"),
+                    ));
+                };
+                if seat_project_id != req.project_id {
+                    return Err(CoreError::rejected(
+                        RejectionCode::CrossProjectDenied,
+                        format!("coordinator seat `{seat_id}` belongs to another project"),
+                    ));
+                }
+                if lifecycle_state != "active" {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        format!("coordinator seat `{seat_id}` is not active"),
+                    ));
+                }
+                Some(seat_id.clone())
+            }
+            Some(None) => None,
+            None => existing.coordinator_seat_id.clone(),
+        };
         let next_agent_wakes = req.agent_wakes.unwrap_or(existing.agent_wakes);
         let next_agent_rate = req
             .agent_turns_per_minute
@@ -1594,6 +1627,7 @@ impl SqliteStore {
             || next_accent != existing.accent_color
             || next_glyph != existing.shape_glyph
             || next_mode != existing.collaboration_mode
+            || next_coordinator_seat_id != existing.coordinator_seat_id
             || next_agent_wakes != existing.agent_wakes
             || next_agent_rate != existing.agent_turns_per_minute
             || next_no_worktrees != existing.no_worktrees
@@ -1681,6 +1715,7 @@ impl SqliteStore {
                  accent_color = ?,
                  shape_glyph = ?,
                  collaboration_mode = ?,
+                 coordinator_seat_id = ?,
                  agent_wakes = ?,
                  agent_turns_per_minute = ?,
                  no_worktrees = ?,
@@ -1694,6 +1729,7 @@ impl SqliteStore {
         .bind(&next_accent)
         .bind(&next_glyph)
         .bind(enum_str(&next_mode)?)
+        .bind(&next_coordinator_seat_id)
         .bind(next_agent_wakes)
         .bind(next_agent_rate)
         .bind(next_no_worktrees)

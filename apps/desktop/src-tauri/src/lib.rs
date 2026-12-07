@@ -14,24 +14,12 @@ use tauri::{Emitter, Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Bootstrap SQLite, OS-hardened Local IPC listener, and supervised durable dispatch worker
-    // strictly INSIDE Tauri's Tokio runtime so PollEvented registration never panics (P0-11, P1-17).
-    let daemon_config = DaemonConfig::default();
-    let window_state_path = window_settings::window_state_path(&daemon_config.data_dir);
-    let daemon = tauri::async_runtime::block_on(async {
-        let daemon = DaemonHandle::bootstrap(daemon_config).await?;
-        let ipc_task = daemon.start_local_ipc_server()?;
-        daemon.track_background_task(ipc_task).await;
-        if let Some(comp_task) = daemon.start_companion_server().await? {
-            daemon.track_background_task(comp_task).await;
-        }
-        daemon.start_dispatch_worker().await;
-        Ok::<DaemonHandle, acr_core::error::CoreError>(daemon)
-    })
-    .expect("failed to bootstrap acr-daemon and local IPC server");
-
-    let daemon_for_events = daemon.clone();
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        tray::show_main_window(app);
+    }));
+    builder
         .register_asynchronous_uri_scheme_protocol(
             artifact_protocol::ARTIFACT_PROTOCOL_SCHEME,
             artifact_protocol::handle_request,
@@ -39,9 +27,29 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(window_settings::NotificationRate::default())
-        .manage(window_settings::WindowStateManager::load(window_state_path))
-        .manage(daemon)
         .setup(move |app| {
+            // Bootstrap SQLite, OS-hardened Local IPC listener, and supervised dispatch worker
+            // strictly inside `.setup()` AFTER `tauri-plugin-single-instance` has verified this
+            // process is the primary instance (so duplicate launches never touch SQLite/IPC).
+            let daemon_config = DaemonConfig::default();
+            let window_state_path = window_settings::window_state_path(&daemon_config.data_dir);
+            app.manage(window_settings::WindowStateManager::load(window_state_path));
+
+            let daemon = tauri::async_runtime::block_on(async {
+                let daemon = DaemonHandle::bootstrap(daemon_config).await?;
+                let ipc_task = daemon.start_local_ipc_server()?;
+                daemon.track_background_task(ipc_task).await;
+                if let Some(comp_task) = daemon.start_companion_server().await? {
+                    daemon.track_background_task(comp_task).await;
+                }
+                daemon.start_dispatch_worker().await;
+                Ok::<DaemonHandle, acr_core::error::CoreError>(daemon)
+            })
+            .expect("failed to bootstrap acr-daemon and local IPC server");
+
+            let daemon_for_events = daemon.clone();
+            app.manage(daemon);
+
             tray::setup_tray(app.handle())?;
             if let Some(window) = app.get_webview_window("main") {
                 window_settings::init_main_window(&window);

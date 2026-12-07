@@ -64,7 +64,7 @@ export function SubagentsTab({ seat, runtime, selectedChildId }: SubagentsTabPro
               size="xs"
               variant={selected ? "sky" : "ghost"}
               leadingIcon={<MessagesSquare />}
-              onClick={() => selectChild(child.childId)}
+              onClick={() => selectChild(child.childId, seat.seatId)}
             >
               {t("subagents.open")}
             </GuildButton>

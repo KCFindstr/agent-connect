@@ -28,6 +28,8 @@ pub const FROZEN_WORLD_TOOL_NAMES: &[&str] = &[
     "board_claim_task",
     "board_update_task",
     "board_pin_artifact",
+    "board_list_artifacts",
+    "board_read_artifact",
 ];
 
 /// Returns whether `tool_name` is an exact member of the frozen `acr_world` MCP tool manifest.
@@ -50,6 +52,8 @@ pub const PREAPPROVED_WORLD_TOOL_NAMES: &[&str] = &[
     "board_claim_task",
     "board_update_task",
     "board_pin_artifact",
+    "board_list_artifacts",
+    "board_read_artifact",
     "world_message_agent",
     "world_ask_user",
 ];

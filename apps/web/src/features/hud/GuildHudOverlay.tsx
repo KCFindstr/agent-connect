@@ -3,6 +3,8 @@
  * hugging the edges opt back in), so the sunlit Guildhouse canvas stays wide open. In Build Mode the
  * Build dock takes the bottom edge and the party bar / minimap step aside. In Zen / Cinema Mode all
  * peripheral HUD chrome hides and only the floating `ZenRestorePill` remains in the top-right corner.
+ * While the Full-Screen Workbench covers the campus, only the top crest + orb row stays, floating over the
+ * workbench's reserved top band.
  */
 import type { ReactElement, RefObject } from "react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -12,6 +14,7 @@ import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
 import { useCanvasRightInset, usePendingApprovals, useUiStore } from "../../stores";
 import { BuildModeDock } from "../build-mode";
+import { isWorkbenchOccluding } from "../workbench/workbenchChrome";
 import { ApprovalAlertSeal } from "./ApprovalAlertSeal";
 import { BottomPartyAndPromptBar } from "./BottomPartyAndPromptBar";
 import { CampusMinimap } from "./CampusMinimap";
@@ -47,6 +50,7 @@ export function GuildHudOverlay({
   const { locale } = useI18n();
   const { isDesktop, width: viewportWidth } = useViewport();
   const zenMode = useUiStore((state) => state.zenMode);
+  const workbenchFullscreen = useUiStore((state) => isWorkbenchOccluding(state));
   const baseRightInset = useCanvasRightInset(isDesktop);
   const rightInset = zenMode ? 0 : baseRightInset;
   const building = useUiStore((state) => state.buildModeEnabled);
@@ -95,7 +99,7 @@ export function GuildHudOverlay({
   }, [isDesktop, rightInset]);
 
   useLayoutEffect(() => {
-    if (zenMode) return undefined;
+    if (zenMode || workbenchFullscreen) return undefined;
     updateSealTop();
     const rafId = window.requestAnimationFrame(updateSealTop);
     window.addEventListener("resize", updateSealTop);
@@ -110,7 +114,7 @@ export function GuildHudOverlay({
       window.removeEventListener("resize", updateSealTop);
       observer?.disconnect();
     };
-  }, [updateSealTop, viewportWidth, pendingCount, locale, zenMode]);
+  }, [updateSealTop, viewportWidth, pendingCount, locale, zenMode, workbenchFullscreen]);
 
   if (zenMode) {
     return (
@@ -147,21 +151,25 @@ export function GuildHudOverlay({
           />
         </div>
       </div>
-      <div ref={sealRowRef} className="pointer-events-none absolute inset-x-0 flex justify-center" style={{ top: sealTopPx }}>
-        <div ref={sealWrapRef} data-campus-hud-obstacle="true" className="inline-flex">
-          <ApprovalAlertSeal canvasRef={canvasRef} />
-        </div>
-      </div>
-      {building || !campusReady ? null : (
-        <div data-campus-hud-obstacle="true" className="absolute" style={{ right: EDGE_PX, bottom: EDGE_PX + 80 }}>
-          <CampusMinimap canvasRef={canvasRef} />
-        </div>
+      {workbenchFullscreen ? null : (
+        <>
+          <div ref={sealRowRef} className="pointer-events-none absolute inset-x-0 flex justify-center" style={{ top: sealTopPx }}>
+            <div ref={sealWrapRef} data-campus-hud-obstacle="true" className="inline-flex">
+              <ApprovalAlertSeal canvasRef={canvasRef} />
+            </div>
+          </div>
+          {building || !campusReady ? null : (
+            <div data-campus-hud-obstacle="true" className="absolute" style={{ right: EDGE_PX, bottom: EDGE_PX + 80 }}>
+              <CampusMinimap canvasRef={canvasRef} />
+            </div>
+          )}
+          <div className="pointer-events-none absolute inset-x-0 flex justify-center px-3" style={{ bottom: EDGE_PX }}>
+            <div data-campus-hud-obstacle="true" className="inline-flex max-w-full">
+              {building ? <BuildModeDock campusReady={campusReady} /> : <BottomPartyAndPromptBar canvasRef={canvasRef} />}
+            </div>
+          </div>
+        </>
       )}
-      <div className="pointer-events-none absolute inset-x-0 flex justify-center px-3" style={{ bottom: EDGE_PX }}>
-        <div data-campus-hud-obstacle="true" className="inline-flex max-w-full">
-          {building ? <BuildModeDock campusReady={campusReady} /> : <BottomPartyAndPromptBar canvasRef={canvasRef} />}
-        </div>
-      </div>
     </div>
   );
 }

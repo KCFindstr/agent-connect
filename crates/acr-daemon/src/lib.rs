@@ -58,7 +58,8 @@ mod tests {
     #[test]
     fn frozen_mcp_tool_manifest_obeys_flat_lcd_schema() {
         let tools = frozen_world_tool_manifest();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), acr_core::ids::FROZEN_WORLD_TOOL_NAMES.len());
+        assert_eq!(tools.len(), 18);
         for t in &tools {
             let name = t.get("name").and_then(serde_json::Value::as_str).unwrap();
             assert!(

@@ -188,6 +188,7 @@ impl RuntimeManager {
             client_request_id: format!("inbox-{}", items[0].id),
             expected_turn_id: turn,
             input_text: quote_inbox(&items, locale),
+            attributed_context: None,
             target_thread: ThreadScope::Lead,
             child_handle: None,
         };

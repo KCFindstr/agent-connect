@@ -292,6 +292,7 @@ export class CampusEngine {
   private showSpeechBubbles: boolean;
   private showNameplates: "always" | "hover";
   private documentHidden = typeof document !== "undefined" ? document.hidden : false;
+  private occluded = false;
   private windowFocused = typeof document !== "undefined" && typeof document.hasFocus === "function" ? document.hasFocus() : true;
   private nextRenderDeadlineMs: number | null = null;
   private renderTargetFps = 0;
@@ -670,6 +671,26 @@ export class CampusEngine {
     if (this.graphicsQuality === quality) return;
     this.graphicsQuality = quality;
     this.handleResize();
+    this.markRenderDirty(true);
+  }
+
+  get isOccluded(): boolean {
+    return this.occluded;
+  }
+
+  /** Pause 3D rendering at 0 FPS when fully covered (e.g. Full-Screen Workbench) and wake in 1 frame on restore. */
+  setOccluded(occluded: boolean): void {
+    if (occluded === this.occluded) return;
+    this.occluded = occluded;
+    if (occluded) {
+      this.clearHoverState();
+      this.cancelAllDrags();
+      this.lastFrameMs = null;
+      this.nextRenderDeadlineMs = null;
+      this.renderDirty = false;
+      return;
+    }
+    this.nextRenderDeadlineMs = null;
     this.markRenderDirty(true);
   }
 
@@ -1885,7 +1906,7 @@ export class CampusEngine {
     const layers = this.layers;
     const renderer = this.renderer;
     if (!layers || !renderer || this.status !== "ready") return;
-    if (this.documentHidden) {
+    if (this.documentHidden || this.occluded) {
       this.lastFrameMs = null;
       return;
     }
@@ -1902,6 +1923,7 @@ export class CampusEngine {
     const targetFps = targetFpsFor({
       quality: this.graphicsQuality,
       documentHidden: this.documentHidden,
+      occluded: this.occluded,
       windowFocused: this.windowFocused,
       reduceMotion: this.reduceMotion,
       activeInteraction,
@@ -2067,7 +2089,7 @@ export class CampusEngine {
 
   private pushOverlayFrame(): void {
     const layers = this.layers;
-    if (!layers) return;
+    if (!layers || this.occluded) return;
     this.frameStamp += 1;
     const viewportWidth = this.camera.viewportWidth;
     const viewportHeight = this.camera.viewportHeight;

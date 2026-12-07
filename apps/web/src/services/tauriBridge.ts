@@ -26,7 +26,7 @@ import type {
   TauriResult,
   TransportCapabilities,
 } from "./types";
-import { isAttachmentMime, isRecord } from "./wireGuards";
+import { isArtifactMentionList, isAttachmentMime, isRecord } from "./wireGuards";
 
 interface TauriEventMessage<T> {
   payload?: T;
@@ -374,7 +374,14 @@ export function createTauriClient(): DaemonClient {
       chat.rememberCommand(request.clientRequestId);
       return invokeFenced("invoke_command", { request });
     },
-    admitOperation: (request) => invokeFenced("admit_operation", { request }),
+    admitOperation: (request) => {
+      if (request.artifactMentions !== undefined && !isArtifactMentionList(request.artifactMentions)) {
+        return Promise.reject(
+          new DaemonClientError("INVALID_INPUT", "artifactMentions must contain up to 10 valid artifact references"),
+        );
+      }
+      return invokeFenced("admit_operation", { request });
+    },
     getApprovalPayload: (approvalId) => readHistory("get_approval_full_payload", { approvalId }),
     decideApproval: async (request) => {
       await tauriInvoke("decide_approval", { request });

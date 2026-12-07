@@ -341,7 +341,7 @@ pub struct ProjectWorkspaceSummary {
 }
 
 /// Partial project update payload for `update_project`.
-/// For nullable fields (`repo_path`, `agent_turns_per_minute`), omitted key -> `None` (unchanged),
+/// For nullable fields (`repo_path`, `agent_turns_per_minute`, `coordinator_seat_id`), omitted key -> `None` (unchanged),
 /// explicit JSON `null` -> `Some(None)` (clear), and value -> `Some(Some(val))`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -361,6 +361,12 @@ pub struct UpdateProjectRequest {
     pub shape_glyph: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaboration_mode: Option<CollaborationMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub coordinator_seat_id: Option<Option<SeatId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_wakes: Option<bool>,
     #[serde(

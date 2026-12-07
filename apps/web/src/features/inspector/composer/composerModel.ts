@@ -1,24 +1,59 @@
-/** Pure composer parsing: `/` command & `@` mention tokens, filtering, and text replacement. */
-import type { CommandEntry } from "@acr/shared-types";
+/** Pure composer parsing: `/` command, `@` mention, `#` artifact tokens, filtering, chip insertion, and admission payload building. */
+import {
+  MAX_ARTIFACT_MENTIONS,
+  MAX_ATTRIBUTED_BLOCKS,
+  MAX_ATTRIBUTED_BLOCK_BYTES,
+  MAX_ATTRIBUTED_TOTAL_BYTES,
+} from "@acr/shared-types";
+import type {
+  ArtifactMention,
+  AttributedContextBlock,
+  ClientRequestId,
+  CommandEntry,
+  DispatchTarget,
+  FileMention,
+  OperationAdmissionRequest,
+  WhiteboardArtifact,
+} from "@acr/shared-types";
 
 import type { MentionDirectoryEntry } from "../../../services";
+import type { ArtifactDraftRef, DraftImageAnnotation, DraftLineComment } from "./drafts";
 
 export type ComposerToken =
   | { kind: "command"; query: string }
   | { kind: "mention"; query: string; start: number; end: number }
+  | { kind: "artifact"; query: string; start: number; end: number }
   | { kind: "none" };
 
 const MAX_COMMANDS = 8;
 const MAX_MENTIONS = 6;
+const MAX_ARTIFACTS = 8;
+const MIN_ARTIFACT_MENTION_RESERVE_BYTES = 512;
+const UTF8_ENCODER = new TextEncoder();
 
-/** Token under the caret: a leading `/command` (before the first space) or an `@handle`. */
+function utf8Bytes(text: string): number {
+  return UTF8_ENCODER.encode(text).length;
+}
+
+/** Exact UTF-8 byte count matching daemon `validate_attributed_context_caps` (`sourceKind + sourceLabel + content`). */
+export function attributedContextBlockBytes(block: AttributedContextBlock): number {
+  return utf8Bytes(block.sourceKind) + utf8Bytes(block.sourceLabel) + utf8Bytes(block.content);
+}
+
+/** Token under the caret: a leading `/command` (before the first space), an `@handle`, or a `#artifact` trigger. */
 export function detectToken(value: string, caret: number): ComposerToken {
-  const before = value.slice(0, caret);
+  const safeCaret = Math.min(Math.max(0, caret), value.length);
+  const before = value.slice(0, safeCaret);
   if (/^\/\S*$/.test(before)) return { kind: "command", query: before.slice(1).toLowerCase() };
   const mention = /(^|\s)@([^\s@]*)$/u.exec(before);
   if (mention) {
     const query = mention[2] ?? "";
-    return { kind: "mention", query: query.toLowerCase(), start: caret - query.length - 1, end: caret };
+    return { kind: "mention", query: query.toLowerCase(), start: safeCaret - query.length - 1, end: safeCaret };
+  }
+  const artifact = /(^|\s)#([^\s#]*)$/u.exec(before);
+  if (artifact) {
+    const query = artifact[2] ?? "";
+    return { kind: "artifact", query: query.toLowerCase(), start: safeCaret - query.length - 1, end: safeCaret };
   }
   return { kind: "none" };
 }
@@ -42,15 +77,326 @@ export function filterCommands(entries: readonly CommandEntry[], query: string):
 }
 
 export function filterMentions(directory: readonly MentionDirectoryEntry[], query: string): MentionDirectoryEntry[] {
+  const normalized = query.trim().toLowerCase();
   return directory
     .filter(
       (entry) =>
-        !query ||
-        entry.handle.toLowerCase().startsWith(query) ||
-        entry.seat.displayName.toLowerCase().includes(query) ||
-        (entry.pod?.name.toLowerCase().includes(query) ?? false),
+        !normalized ||
+        entry.handle.toLowerCase().startsWith(normalized) ||
+        entry.seat.displayName.toLowerCase().includes(normalized) ||
+        (entry.pod?.name.toLowerCase().includes(normalized) ?? false),
     )
     .slice(0, MAX_MENTIONS);
+}
+
+function artifactBasename(relPath: string): string {
+  const normalized = relPath.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx === -1 ? normalized : normalized.slice(idx + 1);
+}
+
+function artifactRank(artifact: WhiteboardArtifact, query: string): number {
+  const title = artifact.title.toLowerCase();
+  const relPath = artifact.sourceRelPath.toLowerCase();
+  const base = artifactBasename(relPath);
+  const id = artifact.artifactId.toLowerCase();
+  if (title === query || base === query || id === query) return 0;
+  if (title.startsWith(query) || base.startsWith(query) || id.startsWith(query)) return 1;
+  if (title.includes(query) || base.includes(query)) return 2;
+  if (relPath.includes(query) || artifact.mimeType.toLowerCase().includes(query) || id.includes(query)) return 3;
+  return -1;
+}
+
+/** Match and rank pinned project artifacts for both `#query` and `@query` composer popovers. */
+export function filterArtifacts(
+  artifacts: readonly WhiteboardArtifact[],
+  query: string,
+  limit = MAX_ARTIFACTS,
+): WhiteboardArtifact[] {
+  const normalized = query.trim().toLowerCase();
+  const cap = Math.max(0, limit);
+  if (cap === 0) return [];
+  return artifacts
+    .map((artifact) => ({ artifact, rank: normalized ? artifactRank(artifact, normalized) : 1 }))
+    .filter((item) => item.rank >= 0)
+    .sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        b.artifact.createdAt.localeCompare(a.artifact.createdAt) ||
+        a.artifact.title.localeCompare(b.artifact.title),
+    )
+    .slice(0, cap)
+    .map((item) => item.artifact);
+}
+
+export function toArtifactDraftRef(artifact: WhiteboardArtifact): ArtifactDraftRef {
+  return {
+    artifactId: artifact.artifactId,
+    title: artifact.title,
+    mimeType: artifact.mimeType,
+    sourceRelPath: artifact.sourceRelPath,
+  };
+}
+
+export interface ArtifactChipInsertResult {
+  value: string;
+  caret: number;
+  artifactMentions: ArtifactDraftRef[];
+  added: boolean;
+  atLimit: boolean;
+}
+
+/**
+ * Insert a structured artifact chip reference into `currentMentions` and cleanly remove any triggering
+ * `#query` or `@query` token range from `value` without corrupting neighboring text or newlines.
+ */
+export function insertArtifactChipReference(
+  value: string,
+  token: { start: number; end: number } | null,
+  currentMentions: readonly ArtifactDraftRef[],
+  artifact: ArtifactDraftRef,
+): ArtifactChipInsertResult {
+  const existingIndex = currentMentions.findIndex((item) => item.artifactId === artifact.artifactId);
+  let artifactMentions: ArtifactDraftRef[];
+  let added = false;
+  let atLimit = false;
+
+  if (existingIndex !== -1) {
+    artifactMentions = currentMentions.map((item, idx) => (idx === existingIndex ? artifact : item));
+  } else if (currentMentions.length >= MAX_ARTIFACT_MENTIONS) {
+    artifactMentions = [...currentMentions];
+    atLimit = true;
+  } else {
+    artifactMentions = [...currentMentions, artifact];
+    added = true;
+  }
+
+  if (token === null) {
+    return { value, caret: value.length, artifactMentions, added, atLimit };
+  }
+
+  const start = Math.min(Math.max(0, token.start), value.length);
+  const end = Math.max(start, Math.min(token.end, value.length));
+  const before = value.slice(0, start);
+  const after = value.slice(end);
+
+  let nextValue: string;
+  let nextCaret: number;
+
+  if (before === "" && /^[ \t]+/.test(after)) {
+    const trimmedAfter = after.replace(/^[ \t]+/, "");
+    nextValue = trimmedAfter;
+    nextCaret = 0;
+  } else if (/[ \t]$/.test(before) && /^[ \t]/.test(after)) {
+    const trimmedAfter = after.replace(/^[ \t]+/, "");
+    nextValue = `${before}${trimmedAfter}`;
+    nextCaret = before.length;
+  } else if (/[ \t]$/.test(before) && /^\r?\n/.test(after)) {
+    const trimmedBefore = before.replace(/[ \t]+$/, "");
+    nextValue = `${trimmedBefore}${after}`;
+    nextCaret = trimmedBefore.length;
+  } else {
+    nextValue = `${before}${after}`;
+    nextCaret = before.length;
+  }
+
+  return { value: nextValue, caret: nextCaret, artifactMentions, added, atLimit };
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (UTF8_ENCODER.encode(text).length <= maxBytes) return text;
+  const suffix = "...";
+  const suffixBytes = UTF8_ENCODER.encode(suffix).length;
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  let used = 0;
+  let out = "";
+  for (const char of text) {
+    const size = UTF8_ENCODER.encode(char).length;
+    if (used + size > budget) break;
+    used += size;
+    out += char;
+  }
+  return budget > 0 ? `${out}${suffix}` : out;
+}
+
+function formatLineRange(startLine: number, endLine: number): string {
+  const start = Math.min(startLine, endLine);
+  const end = Math.max(startLine, endLine);
+  return start === end ? `L${start}` : `L${start}-L${end}`;
+}
+
+function fitAttributedBlock(
+  sourceKind: string,
+  sourceLabel: string,
+  content: string,
+  maxBytes: number,
+): AttributedContextBlock | null {
+  const kindBytes = utf8Bytes(sourceKind);
+  if (kindBytes > maxBytes) return null;
+  const label = truncateUtf8(sourceLabel, maxBytes - kindBytes);
+  const headerBytes = kindBytes + utf8Bytes(label);
+  const contentBudget = maxBytes - headerBytes;
+  if (contentBudget === 0 && content.length > 0) return null;
+  const cappedContent = truncateUtf8(content, contentBudget);
+  return { sourceKind, sourceLabel: label, content: cappedContent };
+}
+
+export function formatLineCommentContextBlocks(comments: readonly DraftLineComment[]): AttributedContextBlock[] {
+  const blocks: AttributedContextBlock[] = [];
+  for (const comment of comments) {
+    const range = formatLineRange(comment.startLine, comment.endLine);
+    const sourceKind =
+      comment.targetKind === "artifact"
+        ? "artifact_comment"
+        : comment.targetKind === "diff"
+          ? "diff_comment"
+          : "file_comment";
+    const sourceLabel = `${comment.title} (${range})`;
+    const lines: string[] = [
+      `Target: ${comment.targetKind} ${comment.title} (${range})`,
+    ];
+    if (comment.artifactId) lines.push(`Artifact ID: ${comment.artifactId}`);
+    if (comment.relPath) lines.push(`Path: ${comment.relPath}`);
+    if (comment.contextBefore) lines.push(`Context before:\n${comment.contextBefore}`);
+    if (comment.selectedText) lines.push(`Selected text:\n${comment.selectedText}`);
+    if (comment.contextAfter) lines.push(`Context after:\n${comment.contextAfter}`);
+    lines.push(`Comment: ${comment.body}`);
+    const fitted = fitAttributedBlock(sourceKind, sourceLabel, lines.join("\n"), MAX_ATTRIBUTED_BLOCK_BYTES);
+    if (fitted) blocks.push(fitted);
+  }
+  return blocks;
+}
+
+export function formatImageAnnotationContextBlocks(annotations: readonly DraftImageAnnotation[]): AttributedContextBlock[] {
+  const blocks: AttributedContextBlock[] = [];
+  for (let index = 0; index < annotations.length; index += 1) {
+    const annotation = annotations[index]!;
+    const sourceLabel = `${annotation.title} (#${index + 1})`;
+    const lines: string[] = [
+      `Target: image artifact ${annotation.title} (region #${index + 1})`,
+      `Artifact ID: ${annotation.artifactId}`,
+      `Shape: ${annotation.shape}`,
+    ];
+    if (annotation.rect) {
+      const { x, y, width, height } = annotation.rect;
+      lines.push(
+        `Normalized rect: x=${x.toFixed(4)}, y=${y.toFixed(4)}, w=${width.toFixed(4)}, h=${height.toFixed(4)}`,
+      );
+    }
+    if (annotation.points && annotation.points.length > 0) {
+      const coords = annotation.points.map((p) => `(${p.x.toFixed(4)}, ${p.y.toFixed(4)})`).join(", ");
+      lines.push(`Normalized points: ${coords}`);
+    }
+    lines.push(`Comment: ${annotation.body}`);
+    const fitted = fitAttributedBlock("image_annotation", sourceLabel, lines.join("\n"), MAX_ATTRIBUTED_BLOCK_BYTES);
+    if (fitted) blocks.push(fitted);
+  }
+  return blocks;
+}
+
+function reservedArtifactMentionBytes(ref: ArtifactDraftRef): number {
+  const sampleContent = JSON.stringify({
+    artifactId: ref.artifactId,
+    title: ref.title,
+    relPath: ref.sourceRelPath ?? "",
+    mimeType: ref.mimeType ?? "",
+    byteSize: 9_007_199_254_740_991,
+    readViaTool: "board_read_artifact",
+  });
+  const estimated = utf8Bytes("artifact_mention") + utf8Bytes(ref.title) + utf8Bytes(sampleContent) + 64;
+  return Math.max(MIN_ARTIFACT_MENTION_RESERVE_BYTES, estimated);
+}
+
+function capAttributedContextBlocks(
+  blocks: readonly AttributedContextBlock[],
+  maxBlocks: number,
+  maxTotalBytes: number,
+): AttributedContextBlock[] {
+  const result: AttributedContextBlock[] = [];
+  let totalBytes = 0;
+  for (const block of blocks) {
+    if (result.length >= maxBlocks) break;
+    const remaining = maxTotalBytes - totalBytes;
+    if (remaining <= 0) break;
+    const fitted = fitAttributedBlock(
+      block.sourceKind,
+      block.sourceLabel,
+      block.content,
+      Math.min(MAX_ATTRIBUTED_BLOCK_BYTES, remaining),
+    );
+    if (!fitted) break;
+    const blockBytes = attributedContextBlockBytes(fitted);
+    if (blockBytes === 0 && (block.sourceLabel.length > 0 || block.content.length > 0)) break;
+    result.push(fitted);
+    totalBytes += blockBytes;
+  }
+  return result;
+}
+
+export interface BuildOperationAdmissionRequestParams {
+  clientRequestId: ClientRequestId;
+  target: DispatchTarget;
+  text: string;
+  expectedTurnId?: string | null;
+  attachmentIds?: readonly string[];
+  fileMentions?: readonly string[];
+  artifactMentions?: readonly ArtifactDraftRef[];
+  lineComments?: readonly DraftLineComment[];
+  imageAnnotations?: readonly DraftImageAnnotation[];
+  extraAttributedContext?: readonly AttributedContextBlock[];
+}
+
+/**
+ * Assemble a canonical `OperationAdmissionRequest` carrying deduplicated `attachmentIds`, file `mentions`,
+ * capped `artifactMentions`, and UTF-8-bounded P1.15 `attributedContext` blocks for line comments and image annotations.
+ * Reserves block slots and byte budget for daemon-appended `artifact_mention` blocks so requests never trip daemon caps.
+ */
+export function buildOperationAdmissionRequest(
+  params: BuildOperationAdmissionRequestParams,
+): OperationAdmissionRequest {
+  const attachmentIds = [...new Set((params.attachmentIds ?? []).filter((id) => id.length > 0))];
+  const mentions: FileMention[] = [...new Set((params.fileMentions ?? []).filter((path) => path.length > 0))].map(
+    (path) => ({ path }),
+  );
+  const uniqueArtifactRefs: ArtifactDraftRef[] = [];
+  const seenArtifactIds = new Set<string>();
+  for (const ref of params.artifactMentions ?? []) {
+    if (!ref.artifactId || seenArtifactIds.has(ref.artifactId)) continue;
+    seenArtifactIds.add(ref.artifactId);
+    uniqueArtifactRefs.push(ref);
+    if (uniqueArtifactRefs.length >= MAX_ARTIFACT_MENTIONS) break;
+  }
+  const artifactMentions: ArtifactMention[] = uniqueArtifactRefs.map(({ artifactId }) => ({ artifactId }));
+
+  const reservedBlocks = artifactMentions.length;
+  const reservedBytes = uniqueArtifactRefs.reduce((sum, ref) => sum + reservedArtifactMentionBytes(ref), 0);
+  const maxClientBlocks = Math.max(0, MAX_ATTRIBUTED_BLOCKS - reservedBlocks);
+  const maxClientBytes = Math.max(0, MAX_ATTRIBUTED_TOTAL_BYTES - reservedBytes);
+
+  const attributedContext = capAttributedContextBlocks(
+    [
+      ...(params.extraAttributedContext ?? []),
+      ...formatLineCommentContextBlocks(params.lineComments ?? []),
+      ...formatImageAnnotationContextBlocks(params.imageAnnotations ?? []),
+    ],
+    maxClientBlocks,
+    maxClientBytes,
+  );
+
+  return {
+    clientRequestId: params.clientRequestId,
+    target: params.target,
+    input: {
+      kind: "literal_prompt",
+      text: params.text.trim(),
+      attributedContext,
+    },
+    expectedTurnId: params.expectedTurnId ?? null,
+    ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
+    ...(mentions.length > 0 ? { mentions } : {}),
+    ...(artifactMentions.length > 0 ? { artifactMentions } : {}),
+  };
 }
 
 /** A command the user explicitly picked from the suggestion list (disambiguates duplicate spellings). */
@@ -80,10 +426,10 @@ export function selectionStillApplies(value: string, selected: SelectedCommand |
 
 /**
  * Resolve what Send would invoke for `value`:
- *   · the explicitly selected `(commandId, catalogRevision)` while the draft still starts with it;
- *   · otherwise the unique catalog entry with that exact spelling;
- *   · `ambiguous` when several entries share the spelling (never "first one wins");
- *   · `null` when the draft would be sent as plain text.
+ *   - the explicitly selected `(commandId, catalogRevision)` while the draft still starts with it;
+ *   - otherwise the unique catalog entry with that exact spelling;
+ *   - `ambiguous` when several entries share the spelling (never "first one wins");
+ *   - `null` when the draft would be sent as plain text.
  */
 export function matchCommandInvocation(
   value: string,

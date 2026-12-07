@@ -1,18 +1,315 @@
-/** Unsent text, files and picked mentions per conversation, kept while a panel is closed, switched or enlarged. */
-import type { DispatchTarget } from "@acr/shared-types";
+/** Unsent text, files, mentions, artifact refs, line comments, and image annotations per conversation. */
+import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
+import type { ArtifactId, DispatchTarget } from "@acr/shared-types";
 
 import type { DraftFile } from "./attachmentModel";
+
+export interface ArtifactDraftRef {
+  artifactId: ArtifactId;
+  title: string;
+  mimeType?: string;
+  sourceRelPath?: string;
+}
+
+export type DraftCommentTargetKind = "artifact" | "file" | "diff";
+
+export interface DraftLineComment {
+  id: string;
+  targetKind: DraftCommentTargetKind;
+  artifactId?: ArtifactId;
+  relPath?: string;
+  title: string;
+  startLine: number;
+  endLine: number;
+  selectedText?: string;
+  contextBefore?: string;
+  contextAfter?: string;
+  body: string;
+}
+
+export interface NormalizedImageRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface NormalizedImagePoint {
+  x: number;
+  y: number;
+}
+
+export type DraftImageAnnotationShape = "box" | "pin";
+
+export interface DraftImageAnnotation {
+  id: string;
+  artifactId: ArtifactId;
+  title: string;
+  shape: DraftImageAnnotationShape;
+  rect?: NormalizedImageRect;
+  points?: readonly NormalizedImagePoint[];
+  body: string;
+}
 
 export interface Draft {
   text: string;
   files: readonly DraftFile[];
   /** Project files picked, dropped or chosen from `@` for this draft; sent as mentions while the text still names them. */
   mentions: readonly string[];
+  /** Pinned artifacts referenced via `#`, `@`, or "Mention in chat" for this draft. */
+  artifactMentions: readonly ArtifactDraftRef[];
+  /** Draft line or substring review comments attached to this conversation. */
+  lineComments: readonly DraftLineComment[];
+  /** Draft image region box/pin annotations attached to this conversation. */
+  imageAnnotations: readonly DraftImageAnnotation[];
 }
 
-const EMPTY: Draft = { text: "", files: [], mentions: [] };
+interface PersistedDraft {
+  text: string;
+  mentions: readonly string[];
+  artifactMentions: readonly ArtifactDraftRef[];
+  lineComments: readonly DraftLineComment[];
+  imageAnnotations: readonly DraftImageAnnotation[];
+}
+
+const STORAGE_PREFIX = "acr:composer-draft:v1:";
+
+const EMPTY: Draft = Object.freeze({
+  text: "",
+  files: Object.freeze([]),
+  mentions: Object.freeze([]),
+  artifactMentions: Object.freeze([]),
+  lineComments: Object.freeze([]),
+  imageAnnotations: Object.freeze([]),
+});
+
 const drafts = new Map<string, Draft>();
+const sendingDrafts = new Set<string>();
 const listeners = new Set<() => void>();
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+function isUnitNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function isCommentTargetKind(value: unknown): value is DraftCommentTargetKind {
+  return value === "artifact" || value === "file" || value === "diff";
+}
+
+function isImageAnnotationShape(value: unknown): value is DraftImageAnnotationShape {
+  return value === "box" || value === "pin";
+}
+
+function isNormalizedRect(value: unknown): value is NormalizedImageRect {
+  return (
+    isRecord(value) &&
+    isUnitNumber(value.x) &&
+    isUnitNumber(value.y) &&
+    isUnitNumber(value.width) &&
+    isUnitNumber(value.height)
+  );
+}
+
+function isNormalizedPoint(value: unknown): value is NormalizedImagePoint {
+  return isRecord(value) && isUnitNumber(value.x) && isUnitNumber(value.y);
+}
+
+function parseArtifactDraftRef(value: unknown): ArtifactDraftRef | null {
+  if (!isRecord(value) || !isNonEmptyString(value.artifactId) || !isString(value.title)) return null;
+  return {
+    artifactId: value.artifactId,
+    title: value.title,
+    ...(isString(value.mimeType) ? { mimeType: value.mimeType } : {}),
+    ...(isString(value.sourceRelPath) ? { sourceRelPath: value.sourceRelPath } : {}),
+  };
+}
+
+function parseDraftLineComment(value: unknown): DraftLineComment | null {
+  if (
+    !isRecord(value) ||
+    !isNonEmptyString(value.id) ||
+    !isCommentTargetKind(value.targetKind) ||
+    !isString(value.title) ||
+    !isPositiveInt(value.startLine) ||
+    !isPositiveInt(value.endLine) ||
+    !isString(value.body)
+  ) {
+    return null;
+  }
+  const startLine = Math.min(value.startLine, value.endLine);
+  const endLine = Math.max(value.startLine, value.endLine);
+  return {
+    id: value.id,
+    targetKind: value.targetKind,
+    ...(isNonEmptyString(value.artifactId) ? { artifactId: value.artifactId } : {}),
+    ...(isNonEmptyString(value.relPath) ? { relPath: value.relPath } : {}),
+    title: value.title,
+    startLine,
+    endLine,
+    ...(isString(value.selectedText) ? { selectedText: value.selectedText } : {}),
+    ...(isString(value.contextBefore) ? { contextBefore: value.contextBefore } : {}),
+    ...(isString(value.contextAfter) ? { contextAfter: value.contextAfter } : {}),
+    body: value.body,
+  };
+}
+
+function parseDraftImageAnnotation(value: unknown): DraftImageAnnotation | null {
+  if (
+    !isRecord(value) ||
+    !isNonEmptyString(value.id) ||
+    !isNonEmptyString(value.artifactId) ||
+    !isString(value.title) ||
+    !isImageAnnotationShape(value.shape) ||
+    !isString(value.body)
+  ) {
+    return null;
+  }
+  const rect = value.rect === undefined ? undefined : isNormalizedRect(value.rect) ? value.rect : null;
+  if (rect === null) return null;
+  let points: NormalizedImagePoint[] | undefined;
+  if (value.points !== undefined) {
+    if (!Array.isArray(value.points)) return null;
+    const parsedPoints: NormalizedImagePoint[] = [];
+    for (const point of value.points) {
+      if (!isNormalizedPoint(point)) return null;
+      parsedPoints.push({ x: point.x, y: point.y });
+    }
+    points = parsedPoints;
+  }
+  return {
+    id: value.id,
+    artifactId: value.artifactId,
+    title: value.title,
+    shape: value.shape,
+    ...(rect !== undefined ? { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } } : {}),
+    ...(points !== undefined ? { points } : {}),
+    body: value.body,
+  };
+}
+
+function getSessionStorage(): Storage | null {
+  try {
+    if (typeof globalThis === "undefined" || !("sessionStorage" in globalThis)) return null;
+    const storage = globalThis.sessionStorage;
+    return storage && typeof storage.getItem === "function" && typeof storage.setItem === "function" ? storage : null;
+  } catch {
+    return null;
+  }
+}
+
+function storageKey(key: string): string {
+  return `${STORAGE_PREFIX}${key}`;
+}
+
+function isEmptyDraft(draft: Draft): boolean {
+  return (
+    draft.text === "" &&
+    draft.files.length === 0 &&
+    draft.artifactMentions.length === 0 &&
+    draft.lineComments.length === 0 &&
+    draft.imageAnnotations.length === 0
+  );
+}
+
+function loadPersistedDraft(key: string): Draft | null {
+  const storage = getSessionStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(storageKey(key));
+    if (raw === null) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || !isString(parsed.text)) return null;
+    const mentions = Array.isArray(parsed.mentions) ? parsed.mentions.filter(isNonEmptyString) : [];
+    const artifactMentions: ArtifactDraftRef[] = [];
+    if (Array.isArray(parsed.artifactMentions)) {
+      const seen = new Set<string>();
+      for (const item of parsed.artifactMentions) {
+        const ref = parseArtifactDraftRef(item);
+        if (ref && !seen.has(ref.artifactId) && artifactMentions.length < MAX_ARTIFACT_MENTIONS) {
+          seen.add(ref.artifactId);
+          artifactMentions.push(ref);
+        }
+      }
+    }
+    const lineComments: DraftLineComment[] = [];
+    if (Array.isArray(parsed.lineComments)) {
+      for (const item of parsed.lineComments) {
+        const comment = parseDraftLineComment(item);
+        if (comment) lineComments.push(comment);
+      }
+    }
+    const imageAnnotations: DraftImageAnnotation[] = [];
+    if (Array.isArray(parsed.imageAnnotations)) {
+      for (const item of parsed.imageAnnotations) {
+        const annotation = parseDraftImageAnnotation(item);
+        if (annotation) imageAnnotations.push(annotation);
+      }
+    }
+    const hydrated: Draft = {
+      text: parsed.text,
+      files: [],
+      mentions,
+      artifactMentions,
+      lineComments,
+      imageAnnotations,
+    };
+    return isEmptyDraft(hydrated) ? null : hydrated;
+  } catch {
+    return null;
+  }
+}
+
+function persistDraft(key: string, draft: Draft): void {
+  const storage = getSessionStorage();
+  if (!storage) return;
+  try {
+    const payload: PersistedDraft = {
+      text: draft.text,
+      mentions: draft.mentions,
+      artifactMentions: draft.artifactMentions,
+      lineComments: draft.lineComments,
+      imageAnnotations: draft.imageAnnotations,
+    };
+    const hasSerializable =
+      payload.text !== "" ||
+      payload.artifactMentions.length > 0 ||
+      payload.lineComments.length > 0 ||
+      payload.imageAnnotations.length > 0;
+    if (!hasSerializable) storage.removeItem(storageKey(key));
+    else storage.setItem(storageKey(key), JSON.stringify(payload));
+  } catch {
+    // Ignore quota or storage security errors; in-memory state stays authoritative for the session.
+  }
+}
+
+function removePersistedDraft(key: string): void {
+  const storage = getSessionStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(storageKey(key));
+  } catch {
+    // Ignore storage removal errors.
+  }
+}
+
+function emitDraftsChanged(): void {
+  for (const listener of listeners) listener();
+}
 
 /** `surface` keeps the quick prompt apart from the panel of the same agent. */
 export function draftKey(surface: "panel" | "quick", target: DispatchTarget): string {
@@ -20,14 +317,142 @@ export function draftKey(surface: "panel" | "quick", target: DispatchTarget): st
 }
 
 export function readDraft(key: string): Draft {
-  return drafts.get(key) ?? EMPTY;
+  const cached = drafts.get(key);
+  if (cached !== undefined) return cached;
+  const hydrated = loadPersistedDraft(key);
+  if (hydrated !== null) {
+    drafts.set(key, hydrated);
+    return hydrated;
+  }
+  return EMPTY;
 }
 
 export function writeDraft(key: string, patch: Partial<Draft>): void {
-  const next = { ...readDraft(key), ...patch };
-  if (next.text === "" && next.files.length === 0) drafts.delete(key);
-  else drafts.set(key, next);
-  for (const listener of listeners) listener();
+  const next: Draft = { ...readDraft(key), ...patch };
+  if (isEmptyDraft(next)) {
+    drafts.delete(key);
+    removePersistedDraft(key);
+  } else {
+    drafts.set(key, next);
+    persistDraft(key, next);
+  }
+  emitDraftsChanged();
+}
+
+export function addDraftArtifactMention(key: string, ref: ArtifactDraftRef): boolean {
+  const current = readDraft(key).artifactMentions;
+  const existingIndex = current.findIndex((item) => item.artifactId === ref.artifactId);
+  if (existingIndex !== -1) {
+    const updated = current.map((item, idx) => (idx === existingIndex ? ref : item));
+    writeDraft(key, { artifactMentions: updated });
+    return true;
+  }
+  if (current.length >= MAX_ARTIFACT_MENTIONS) return false;
+  writeDraft(key, { artifactMentions: [...current, ref] });
+  return true;
+}
+
+export function removeDraftArtifactMention(key: string, artifactId: ArtifactId): void {
+  const current = readDraft(key).artifactMentions;
+  const next = current.filter((item) => item.artifactId !== artifactId);
+  if (next.length !== current.length) writeDraft(key, { artifactMentions: next });
+}
+
+export function addDraftLineComments(key: string, comments: readonly DraftLineComment[]): void {
+  if (comments.length === 0) return;
+  const byId = new Map<string, DraftLineComment>();
+  for (const existing of readDraft(key).lineComments) byId.set(existing.id, existing);
+  for (const incoming of comments) byId.set(incoming.id, incoming);
+  writeDraft(key, { lineComments: [...byId.values()] });
+}
+
+export function removeDraftLineComment(key: string, commentId: string): void {
+  const current = readDraft(key).lineComments;
+  const next = current.filter((item) => item.id !== commentId);
+  if (next.length !== current.length) writeDraft(key, { lineComments: next });
+}
+
+export function addDraftImageAnnotations(key: string, annotations: readonly DraftImageAnnotation[]): void {
+  if (annotations.length === 0) return;
+  const byId = new Map<string, DraftImageAnnotation>();
+  for (const existing of readDraft(key).imageAnnotations) byId.set(existing.id, existing);
+  for (const incoming of annotations) byId.set(incoming.id, incoming);
+  writeDraft(key, { imageAnnotations: [...byId.values()] });
+}
+
+export function removeDraftImageAnnotation(key: string, annotationId: string): void {
+  const current = readDraft(key).imageAnnotations;
+  const next = current.filter((item) => item.id !== annotationId);
+  if (next.length !== current.length) writeDraft(key, { imageAnnotations: next });
+}
+
+export interface ConsumedDraftContext {
+  mentions?: readonly string[];
+  artifactIds?: readonly ArtifactId[];
+  lineCommentIds?: readonly string[];
+  imageAnnotationIds?: readonly string[];
+}
+
+/** Remove only the exact context items captured for a completed send, preserving items added while in flight. */
+export function consumeDraftContext(key: string, consumed: ConsumedDraftContext): void {
+  const current = readDraft(key);
+  const removedMentions = consumed.mentions && consumed.mentions.length > 0 ? new Set(consumed.mentions) : null;
+  const removedArtifacts = consumed.artifactIds && consumed.artifactIds.length > 0 ? new Set(consumed.artifactIds) : null;
+  const removedComments = consumed.lineCommentIds && consumed.lineCommentIds.length > 0 ? new Set(consumed.lineCommentIds) : null;
+  const removedAnnotations = consumed.imageAnnotationIds && consumed.imageAnnotationIds.length > 0 ? new Set(consumed.imageAnnotationIds) : null;
+
+  const mentions = removedMentions ? current.mentions.filter((path) => !removedMentions.has(path)) : current.mentions;
+  const artifactMentions = removedArtifacts
+    ? current.artifactMentions.filter((ref) => !removedArtifacts.has(ref.artifactId))
+    : current.artifactMentions;
+  const lineComments = removedComments
+    ? current.lineComments.filter((comment) => !removedComments.has(comment.id))
+    : current.lineComments;
+  const imageAnnotations = removedAnnotations
+    ? current.imageAnnotations.filter((annotation) => !removedAnnotations.has(annotation.id))
+    : current.imageAnnotations;
+
+  if (
+    mentions.length === current.mentions.length &&
+    artifactMentions.length === current.artifactMentions.length &&
+    lineComments.length === current.lineComments.length &&
+    imageAnnotations.length === current.imageAnnotations.length
+  ) {
+    return;
+  }
+  writeDraft(key, { mentions, artifactMentions, lineComments, imageAnnotations });
+}
+
+export function clearDraftContext(key: string): void {
+  writeDraft(key, {
+    mentions: [],
+    artifactMentions: [],
+    lineComments: [],
+    imageAnnotations: [],
+  });
+}
+
+/** Shared per-draft send lock so split composers bound to the same conversation never double-submit. */
+export function isDraftSending(key: string): boolean {
+  return sendingDrafts.has(key);
+}
+
+export function tryAcquireDraftSendLock(key: string): boolean {
+  if (sendingDrafts.has(key)) return false;
+  sendingDrafts.add(key);
+  emitDraftsChanged();
+  return true;
+}
+
+export function releaseDraftSendLock(key: string): void {
+  if (!sendingDrafts.delete(key)) return;
+  emitDraftsChanged();
+}
+
+/** Clears only the in-memory draft map so tests can verify `sessionStorage` rehydration cleanly. */
+export function resetDraftMemoryCache(): void {
+  drafts.clear();
+  sendingDrafts.clear();
 }
 
 const restoreListeners = new Set<(key: string, text: string) => void>();

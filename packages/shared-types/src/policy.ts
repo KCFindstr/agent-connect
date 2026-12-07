@@ -2,6 +2,7 @@ import type { PromptInputEnvelope } from "./commands";
 import type { ApprovalMode, DispatchTarget, ProjectPod } from "./domain";
 import type {
   ApprovalId,
+  ArtifactId,
   ClientRequestId,
   ConnGen,
   ConnectionId,
@@ -20,9 +21,16 @@ import type {
   PendingRequestResolution,
 } from "./runtime";
 
+/** Server-side caps for prompt-attached artifact mentions and P1.15 attributed context blocks. */
+export const MAX_ARTIFACT_MENTIONS = 10;
+export const MAX_ATTRIBUTED_BLOCKS = 32;
+export const MAX_ATTRIBUTED_BLOCK_BYTES = 16 * 1024;
+export const MAX_ATTRIBUTED_TOTAL_BYTES = 64 * 1024;
+
 export interface PromptExtras {
   attachmentIds?: string[];
   mentions?: FileMention[];
+  artifactMentions?: ArtifactMention[];
 }
 
 export type PromptCapability = "promptAttachments" | "promptQueue" | "fileMentions";
@@ -46,6 +54,7 @@ export interface OperationAdmissionAck {
 }
 
 export interface FileMention { path: string }
+export interface ArtifactMention { artifactId: ArtifactId }
 export type AttachmentKind = "image" | "audio" | "video" | "pdf" | "text" | "other";
 export type AttachmentHandover = "native" | "path" | "none";
 export type AttachmentSupport = Record<AttachmentKind, AttachmentHandover>;

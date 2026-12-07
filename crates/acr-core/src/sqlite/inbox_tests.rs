@@ -456,6 +456,7 @@ async fn human_turn(store: &SqliteStore, seat: &str, key: &str) -> String {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
             },
         )
         .await
@@ -760,6 +761,7 @@ async fn stopped_seat_holds_waiting_agent_message_until_a_human_prompt() {
                 },
                 expected_turn_id: None,
                 mentions: Vec::new(),
+                artifact_mentions: Vec::new(),
             },
         )
         .await
@@ -798,6 +800,7 @@ async fn stale_steer_returns_to_the_front_without_a_dispatch_race() {
                     },
                     expected_turn_id: None,
                     mentions: Vec::new(),
+                    artifact_mentions: Vec::new(),
                 },
             )
             .await
