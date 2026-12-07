@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Core domain models, 5-axis runtime state machine, SQLite WAL store, command registry, causal controls, ledgers, and policy contracts for Agent Connect: Re:Code."
+description = "Core domain models, 5-axis runtime state machine, SQLite WAL store, command registry, causal controls, ledgers, and policy contracts for Agent Connect! Re: Code."
 
 [features]
 default = []
-sqlite = ["dep:sqlx", "dep:tokio", "dep:uuid"]
+sqlite = ["dep:sqlx", "dep:tokio"]
 
 [dependencies]
 chrono.workspace = true
@@ -20,7 +20,7 @@ sha2.workspace = true
 sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
-uuid = { workspace = true, optional = true }
+uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
