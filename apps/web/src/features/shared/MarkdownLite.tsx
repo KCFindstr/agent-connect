@@ -28,7 +28,7 @@ import { CodeBlock } from "./HighlightedCode";
 import { InlineHtmlArtifact } from "./InlineHtmlArtifact";
 import { InlineWorkspaceImage } from "./InlineWorkspaceImage";
 import type { MarkdownAstBlock, MarkdownInlineNode, ParsedMarkdownDocument, RichLinkTarget, TableAlignment } from "./markdownParser";
-import { MAX_MARKDOWN_CHARS, extractFileCandidates, parseMarkdown, parseMarkdownInline } from "./markdownParser";
+import { MAX_MARKDOWN_CHARS, extractFileCandidates, normalizeAbsoluteLocalPath, parseMarkdown, parseMarkdownInline } from "./markdownParser";
 import type { MarkdownRefs, ResolvedMarkdownRefs } from "./markdownRefs";
 import {
   EMPTY_RESOLVED_REFS,
@@ -65,6 +65,7 @@ interface RenderEnv {
   projectId?: ProjectId;
   seatId?: SeatId;
   interactive: boolean;
+  canOpenLocalFiles: boolean;
   verifiedPaths: ReadonlySet<string>;
   resolved: ResolvedMarkdownRefs;
 }
@@ -80,7 +81,7 @@ function useVerifiedPaths(
 ): ReadonlySet<string> {
   const canRead = useGuildStore((state) => state.capabilities.workspaceFileRead);
   const sessionGen = useGuildStore((state) => state.sessionGen);
-  const candidates = useMemo(() => extractFileCandidates(blocks), [blocks]);
+  const candidates = useMemo(() => extractFileCandidates(blocks).filter((path) => !normalizeAbsoluteLocalPath(path)), [blocks]);
   // A streaming message re-parses per chunk: key on content so unchanged candidates never re-query.
   const scope =
     interactive && canRead && projectId && candidates.length > 0
@@ -200,7 +201,7 @@ function fileLabelSuffix(startLine?: number, endLine?: number): string {
 }
 
 function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: RenderEnv, key: string): ReactNode {
-  const label = renderInlines(node.children, env, key);
+  const label = renderInlines(node.children, { ...env, interactive: false }, key);
   const text = inlineText(node.children);
   const target = node.target;
   switch (target.kind) {
@@ -220,6 +221,9 @@ function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: Re
     }
     case "file": {
       const path = `${target.relPath}${fileLabelSuffix(target.startLine, target.endLine)}`;
+      if (normalizeAbsoluteLocalPath(target.relPath) && !env.canOpenLocalFiles) {
+        return <BidiSafeText key={key} text={text || path} />;
+      }
       return (
         <FileChip
           key={key}
@@ -286,7 +290,9 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
         break;
       case "code_span": {
         const candidate = node.fileCandidate;
-        if (candidate && env.interactive && env.verifiedPaths.has(candidate.relPath)) {
+        if (candidate && env.interactive && (normalizeAbsoluteLocalPath(candidate.relPath)
+          ? env.canOpenLocalFiles
+          : env.verifiedPaths.has(candidate.relPath))) {
           const target: RichLinkTarget = {
             kind: "file",
             relPath: candidate.relPath,
@@ -315,6 +321,15 @@ function renderInlines(nodes: readonly MarkdownInlineNode[], env: RenderEnv, key
         out.push(renderLink(node, env, key));
         break;
       case "image":
+        if (node.source.kind === "workspace" && normalizeAbsoluteLocalPath(node.source.relPath)) {
+          const label = node.alt || pathBasename(node.source.relPath);
+          out.push(renderLink({
+            kind: "link",
+            target: { kind: "file", relPath: node.source.relPath },
+            children: [{ kind: "text", text: label }],
+          }, env, key));
+          break;
+        }
         out.push(
           <InlineWorkspaceImage
             key={key}
@@ -537,12 +552,13 @@ function useRenderEnv(blocks: readonly MarkdownAstBlock[], richContext: Markdown
   const projectId = richContext?.projectId;
   const seatId = richContext?.seatId;
   const interactive = useUiStore((state) => state.workbenchHosted);
+  const canOpenLocalFiles = useGuildStore((state) => state.transportMode === "tauri" && state.capabilities.workspaceFileRead);
   const refs = useMemo(() => collectMarkdownRefs(blocks), [blocks]);
   const resolved = useResolvedRefs(refs, projectId);
   const verifiedPaths = useVerifiedPaths(blocks, projectId, seatId, interactive);
   return useMemo(
-    () => ({ t, interactive, verifiedPaths, resolved, ...(projectId ? { projectId } : {}), ...(seatId ? { seatId } : {}) }),
-    [t, interactive, verifiedPaths, resolved, projectId, seatId],
+    () => ({ t, interactive, canOpenLocalFiles, verifiedPaths, resolved, ...(projectId ? { projectId } : {}), ...(seatId ? { seatId } : {}) }),
+    [t, interactive, canOpenLocalFiles, verifiedPaths, resolved, projectId, seatId],
   );
 }
 

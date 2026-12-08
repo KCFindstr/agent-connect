@@ -2,7 +2,7 @@
 //! UnifiedScheduler, Command Registry, WorldToolHandler, Local IPC, WorktreeManager & Companion Auth.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -220,6 +220,40 @@ pub enum WorkspacePathMode {
     Reveal,
 }
 
+fn local_file_root(path: &str) -> CoreResult<(PathBuf, String)> {
+    let invalid = || {
+        CoreError::rejected(RejectionCode::InvalidInput, "expected an absolute local file path")
+    };
+    let path = Path::new(path);
+    #[cfg(windows)]
+    let path = {
+        use std::path::{Component, Prefix};
+        let path = acr_core::artifact_fs::normalize_windows_verbatim_prefix(path)?;
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || path.components().skip(1).any(|part| part.as_os_str().to_string_lossy().contains(':'))
+        {
+            return Err(invalid());
+        }
+        path
+    };
+    let canonical = path.canonicalize().map_err(|err| {
+        CoreError::rejected(
+            RejectionCode::NotFound,
+            format!("could not locate local file: {err}"),
+        )
+    })?;
+    #[cfg(windows)]
+    if !matches!(canonical.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))) {
+        return Err(invalid());
+    }
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    let parent = canonical.parent().ok_or_else(invalid)?;
+    Ok((parent.to_path_buf(), name.to_owned()))
+}
+
 impl DaemonHandle {
     /// Bootstraps the daemon with SQLite WAL + FULL durability, schema rollback guard,
     /// persisted `daemon_epoch`, optional starter campus seed, and runtime hydration.
@@ -254,7 +288,7 @@ impl DaemonHandle {
         );
         if !config.in_memory_db {
             release_earlier_runs(&store).await?;
-            let _ = runtime.register_builtin_drivers().await;
+            runtime.register_builtin_drivers().await?;
         }
         runtime.hydrate_from_store().await?;
 
@@ -1609,12 +1643,11 @@ impl DaemonHandle {
         rel_path: &str,
     ) -> CoreResult<String> {
         self.require_desktop(principal, None)?;
-        let root = self
-            .resolve_workspace_root(principal, project_id, seat_id)
+        let (root, path) = self
+            .resolve_desktop_file_target(principal, project_id, seat_id, rel_path)
             .await?;
-        let rel_path = rel_path.to_owned();
         tokio::task::spawn_blocking(move || {
-            acr_core::artifact_fs::resolve_contained_workspace_path(&root, &rel_path)
+            acr_core::artifact_fs::resolve_contained_workspace_path(&root, &path)
         })
         .await
         .map_err(|err| CoreError::Storage(err.to_string()))?
@@ -1726,7 +1759,36 @@ impl DaemonHandle {
         Ok((blob.normalized_rel_path, mime, blob.bytes))
     }
 
-    /// Reads a containment-verified workspace file into a structured text/binary `WorkspaceFileView`,
+    /// Resolves file viewer targets. Raw reads for HTML subresources and project artifacts use the
+    /// workspace root directly, so they cannot use this desktop-only absolute path branch.
+    async fn resolve_desktop_file_target(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        seat_id: Option<&str>,
+        path: &str,
+    ) -> CoreResult<(PathBuf, String)> {
+        if principal.is_remote() {
+            return Err(CoreError::rejected(
+                RejectionCode::UnavailableOnRemote,
+                "desktop file access is unavailable on Remote Companion",
+            ));
+        }
+        if !Path::new(path).is_absolute() {
+            let root = self
+                .resolve_workspace_root(principal, project_id, seat_id)
+                .await?;
+            return Ok((root, path.to_owned()));
+        }
+
+        self.require_desktop(principal, None)?;
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || local_file_root(&path))
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))?
+    }
+
+    /// Reads a workspace file or an explicit desktop file path into a text/binary `WorkspaceFileView`,
     /// returning `truncated: true` cleanly when the file exceeds `max_bytes`.
     pub async fn read_workspace_file(
         &self,
@@ -1736,15 +1798,14 @@ impl DaemonHandle {
         rel_path: &str,
         max_bytes: Option<u64>,
     ) -> CoreResult<WorkspaceFileView> {
-        let root = self
-            .resolve_workspace_root(principal, project_id, seat_id)
+        let (root, file_path) = self
+            .resolve_desktop_file_target(principal, project_id, seat_id, rel_path)
             .await?;
         let cap = max_bytes
             .unwrap_or(DEFAULT_WORKSPACE_FILE_BYTES)
             .clamp(1, MAX_PINNED_ARTIFACT_BYTES);
-        let rel_owned = rel_path.to_owned();
         let prefix = tokio::task::spawn_blocking(move || {
-            read_contained_workspace_prefix(&root, &rel_owned, cap)
+            read_contained_workspace_prefix(&root, &file_path, cap)
         })
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))??;

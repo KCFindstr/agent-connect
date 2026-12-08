@@ -66,6 +66,7 @@ fn main() {
             "set_project_trust",
             "accept_project_settings_change",
             "probe_harnesses",
+            "change_harness_executable",
             "get_setup_state",
             "set_setup_state",
             "get_harness_sign_in_command",

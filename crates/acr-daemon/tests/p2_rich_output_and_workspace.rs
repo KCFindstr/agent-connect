@@ -320,7 +320,7 @@ async fn read_workspace_file_covers_text_binary_truncation_containment_worktree_
     assert_eq!(mime, "image/png");
     assert_eq!(raw, png_bytes);
 
-    // 5. Traversal, absolute path, colon/ADS, and symlink/junction escape rejected
+    // 5. Relative paths still cannot escape the workspace.
     for bad in ["../outside/secret.txt", "escape_link/secret.txt", "src/a:b.txt"] {
         let err = daemon
             .read_workspace_file(&Principal::Desktop, &project_id, None, bad, None)
@@ -337,6 +337,31 @@ async fn read_workspace_file_covers_text_binary_truncation_containment_worktree_
             "expected Forbidden for `{bad}`, got {err:?}"
         );
     }
+
+    // Explicit desktop file links can read files elsewhere, without widening HTML asset reads.
+    let external_file = outside.join("secret.txt");
+    let external_path = external_file.to_str().unwrap();
+    let file = daemon
+        .read_workspace_file(&Principal::Desktop, &project_id, None, external_path, None)
+        .await
+        .unwrap();
+    assert_eq!(file.text.as_deref(), Some("top-secret"));
+    let resolved = daemon
+        .resolve_workspace_full_path(&Principal::Desktop, &project_id, None, external_path)
+        .await
+        .unwrap();
+    assert_eq!(
+        Path::new(&resolved).canonicalize().unwrap(),
+        external_file.canonicalize().unwrap(),
+    );
+    assert!(daemon
+        .read_workspace_file_bytes(&Principal::Desktop, &project_id, None, external_path, None)
+        .await
+        .is_err());
+    assert!(daemon
+        .read_workspace_file(&remote_principal(), &project_id, None, external_path, None)
+        .await
+        .is_err());
 
     // 6. Remote principal denied with UnavailableOnRemote (P1-13)
     let remote_err = daemon

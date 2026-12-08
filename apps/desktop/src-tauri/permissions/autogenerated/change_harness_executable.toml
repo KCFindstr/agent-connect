@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-change-harness-executable"
+description = "Enables the change_harness_executable command without any pre-configured scope."
+commands.allow = ["change_harness_executable"]
+
+[[permission]]
+identifier = "deny-change-harness-executable"
+description = "Denies the change_harness_executable command without any pre-configured scope."
+commands.deny = ["change_harness_executable"]

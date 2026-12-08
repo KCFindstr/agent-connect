@@ -655,7 +655,7 @@ export const enCore = {
   "fileViewer.loading": "Loading file...",
   "fileViewer.binary": "Binary file preview is not shown as text.",
   "fileViewer.truncated": "File preview was truncated to stay responsive.",
-  "fileViewer.error": "Could not load this workspace file.",
+  "fileViewer.error": "Could not load this file.",
   "fileViewer.copyPath": "Copy path",
   "fileViewer.lineRange": "Lines {start}-{end}",
 

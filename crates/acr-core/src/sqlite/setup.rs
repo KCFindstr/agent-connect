@@ -1,11 +1,24 @@
 use chrono::Utc;
 
+use crate::domain::HarnessKind;
 use crate::error::{CoreError, CoreResult, RejectionCode};
 use crate::harness_health::{SetupState, SetupStatePatch};
 
 use super::SqliteStore;
 
 const SELECT_SETUP: &str = "SELECT value FROM daemon_meta WHERE key = 'setup_state'";
+
+fn executable_key(harness: HarnessKind) -> CoreResult<&'static str> {
+    match harness {
+        HarnessKind::Codex => Ok("codex_executable"),
+        HarnessKind::ClaudeCode => Ok("claude_executable"),
+        HarnessKind::Acp => Ok("agy_executable"),
+        HarnessKind::Byok => Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "this harness does not use a CLI executable",
+        )),
+    }
+}
 
 fn decode(saved: Option<String>) -> CoreResult<SetupState> {
     saved
@@ -16,6 +29,37 @@ fn decode(saved: Option<String>) -> CoreResult<SetupState> {
 }
 
 impl SqliteStore {
+    pub async fn harness_executable(&self, harness: HarnessKind) -> CoreResult<Option<String>> {
+        sqlx::query_scalar("SELECT value FROM daemon_meta WHERE key = ?")
+            .bind(executable_key(harness)?)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| CoreError::Storage(err.to_string()))
+    }
+
+    pub async fn set_harness_executable(
+        &self,
+        harness: HarnessKind,
+        path: Option<&str>,
+    ) -> CoreResult<()> {
+        let key = executable_key(harness)?;
+        let result = if let Some(path) = path {
+            let now = Utc::now();
+            sqlx::query("INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms)
+                VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET
+                value = excluded.value, updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms")
+                .bind(key).bind(path).bind(now.to_rfc3339()).bind(now.timestamp_millis())
+                .execute(&self.pool).await
+        } else {
+            sqlx::query("DELETE FROM daemon_meta WHERE key = ?")
+                .bind(key)
+                .execute(&self.pool)
+                .await
+        };
+        result.map_err(|err| CoreError::Storage(err.to_string()))?;
+        Ok(())
+    }
+
     pub async fn load_setup_state(&self) -> CoreResult<SetupState> {
         let saved = sqlx::query_scalar(SELECT_SETUP)
             .fetch_optional(&self.pool)

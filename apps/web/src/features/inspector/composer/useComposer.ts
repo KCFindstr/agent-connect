@@ -1,6 +1,6 @@
 /**
  * Composer controller: `/` Command Registry autocomplete, `@mention` picker with live campus
- * spotlight, leading "Direct to @Target" detection, typed argument completion, and IME-safe
+ * spotlight, leading mention detection, typed argument completion, and IME-safe
  * Enter / Tab / Escape handling.
  *
  * Slash-command intent (P1-07):
@@ -152,7 +152,7 @@ export interface ComposerController {
   suggestions: ComposerSuggestions;
   activeIndex: number;
   setActiveIndex: (index: number) => void;
-  directTarget: MentionDirectoryEntry | null;
+  leadingAgentMention: MentionDirectoryEntry | null;
   attachments: Attachments;
   /** Everything kept with this draft besides its text: artifact chips, line comments, image regions. */
   draftKey: string;
@@ -301,11 +301,11 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, directory, files, truncated, pinned, completions]);
   const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.artifacts.length + suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
-  const directTarget = useMemo(() => leadingMention(value, directory), [value, directory]);
+  const leadingAgentMention = useMemo(() => leadingMention(value, directory), [value, directory]);
 
   // Live campus spotlight: hovered / highlighted pick first, then the leading @Target.
   const highlighted = suggestions?.kind === "mention" ? suggestions.items[safeIndex] : undefined;
-  const spotlightSeatId = hoverSeatId ?? highlighted?.seat.seatId ?? directTarget?.seat.seatId ?? null;
+  const spotlightSeatId = hoverSeatId ?? highlighted?.seat.seatId ?? leadingAgentMention?.seat.seatId ?? null;
   useEffect(() => {
     const origin = originSeatId && originSeatId !== spotlightSeatId ? { kind: "seat" as const, seatId: originSeatId } : null;
     setMentionTarget(spotlightSeatId, origin);
@@ -600,7 +600,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     suggestions,
     activeIndex: safeIndex,
     setActiveIndex,
-    directTarget,
+    leadingAgentMention,
     attachments,
     draftKey: draft,
     draftContext: draftState,

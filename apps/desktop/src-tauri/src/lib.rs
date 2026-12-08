@@ -159,6 +159,7 @@ pub fn run() {
             ipc_commands::set_project_trust,
             ipc_commands::accept_project_settings_change,
             ipc_commands::probe_harnesses,
+            ipc_commands::change_harness_executable,
             ipc_commands::get_setup_state,
             ipc_commands::set_setup_state,
             ipc_commands::get_harness_sign_in_command,

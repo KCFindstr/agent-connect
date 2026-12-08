@@ -41,6 +41,7 @@ On first launch (or anytime from **Settings -> Harnesses & Trust -> Run setup**)
 
 1. **Welcome:** Choose your language (`English` or `简体中文`) and Guild Theme.
 2. **Your CLIs:** Checks which CLIs are installed, signed in, and healthy. If a CLI is signed out, copy its sign-in command directly from the card, sign in, and click **Check again**.
+   Use **Locate CLI…** for a custom installation. You can change the saved path or choose **Use auto-detect** later under **Settings → Harnesses & Trust**.
 3. **Project:** Bind a Project Pod to a local folder (Git repository or plain directory).
 4. **Agents & Personas:** Pick starting models, thinking levels (reasoning effort), and optional character personas.
 5. **Safety:** Keep the repository untrusted in `Manual` mode or review its hooks/MCP servers/instructions to trust it.
@@ -198,6 +199,7 @@ Open the **Changes & Artifacts** tab (or any **File / Artifact Viewer** tab) to 
 - **Image Region Annotations:** Click and drag boxes on image previews in the Artifact/File Viewer to attach region-specific comments.
 - **Expandable Draft Chips & Batch Send:** Review comments queue into the target companion's composer as expandable per-file draft chips that link back to the originating worktree. If a review exceeds the per-message budget, the composer offers **Send first batch (X)** and keeps unsent comments safely in the draft.
 - **Desktop File Actions:** Supported files and artifacts offer **Open with default app** (PDFs, images, videos, HTML, and common source/config files; executables and script-launching formats are excluded) and **Show in folder**.
+- **Local File Links:** An absolute path in an agent reply opens in the desktop Workbench, including files in a CLI’s temporary directory. For paths with spaces, the agent can wrap the path in backticks or use a Markdown link.
 
 ### Guild Whiteboard & Pinned Artifact Previews
 

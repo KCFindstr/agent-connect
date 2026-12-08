@@ -7,7 +7,7 @@ import { rejectionMessage } from "../../services/errors";
 import { canEditSeatModel } from "../agents/SeatModelButton";
 import { launchRejectionText, useHarnessHealth } from "../../stores";
 import { SETUP_STEPS, isSetupStep } from "../../stores/setupWizardStore";
-import { defaultModelLabel, effortHints, healthAdvice, isUsable, modelHints, quotaWindowLabel } from "../harness/harnessModel";
+import { defaultModelLabel, effortHints, healthAdvice, isUsable, modelHints, quotaWindowLabel, signInCommand } from "../harness/harnessModel";
 import { neighbourStep, repositoryNote, testProgress } from "./setupModel";
 
 function assert(condition: boolean, message: string): void {
@@ -54,6 +54,9 @@ export function runSetupTests(): { passed: number } {
     assert(!isUsable(health({ state })), `${state} cannot be used`);
   }
   assert(healthAdvice(health({ state: "signed_out" }))?.signIn === true && !isUsable(null), "signed out offers the sign-in command");
+  assert(signInCommand("codex login") === "codex login", "auto-detected sign-in uses the normal command");
+  assert(signInCommand("claude auth login", "C:\\My CLI's\\claude.exe") === "& 'C:\\My CLI''s\\claude.exe' auth login", "PowerShell quoting for a custom executable");
+  assert(signInCommand("agy acp --login", "/opt/my cli/agy") === "'/opt/my cli/agy' acp --login", "POSIX quoting for a custom executable");
   passed += 1;
 
   // Quota windows

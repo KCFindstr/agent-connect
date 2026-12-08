@@ -1,5 +1,5 @@
 /** Pure wording rules for CLI health: what is wrong, and what the person can do about it. */
-import type { HarnessHealth, HarnessInstallState, HarnessKind, HarnessModelOption, HarnessQuotaWindow } from "@acr/shared-types";
+import type { HarnessHealth, HarnessInstallState, HarnessKind, HarnessModelOption, HarnessQuotaWindow, HarnessSignInCommand } from "@acr/shared-types";
 
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { PortraitFamily, ToneName } from "../../ui";
@@ -25,6 +25,13 @@ export interface HealthAdvice {
   signIn?: boolean;
 }
 
+export function signInCommand(command: HarnessSignInCommand, path?: string): string {
+  if (!path) return command;
+  const args = command.slice(command.indexOf(" ") + 1);
+  const windows = /^(?:[A-Za-z]:[/\\]|\\\\)/.test(path);
+  return windows ? `& '${path.replaceAll("'", "''")}' ${args}` : `'${path.replaceAll("'", "'\"'\"'")}' ${args}`;
+}
+
 /** An agent can work with this CLI right now. */
 export function isUsable(health: HarnessHealth | null): boolean {
   return health !== null && (health.state === "ready" || health.state === "untested_version");
@@ -43,6 +50,7 @@ export function healthAdvice(health: HarnessHealth): HealthAdvice | null {
     case "missing":
       return { key: "harness.advice.missing" };
     case "blocked":
+      if (health.executableOverride && health.reasonCode === "PATH_NOT_TRUSTED") return { key: "harness.advice.override" };
       return { key: health.reasonCode === "DACL_UNSAFE" ? "harness.advice.dacl" : health.reasonCode === "PATH_NOT_TRUSTED" ? "harness.advice.path" : "harness.advice.blocked" };
     case "handshake_failed":
       return { key: health.reasonCode === "PROBE_TIMEOUT" ? "harness.advice.timeout" : health.reasonCode === "DRIVER_UNAVAILABLE" ? "harness.advice.driver" : "harness.advice.handshake_failed" };

@@ -657,7 +657,7 @@ export const zhCNCore = {
   "fileViewer.loading": "正在加载文件...",
   "fileViewer.binary": "二进制文件不以文本形式预览。",
   "fileViewer.truncated": "为保持流畅，文件内容已截断显示。",
-  "fileViewer.error": "无法加载此工作区文件。",
+  "fileViewer.error": "无法加载此文件。",
   "fileViewer.copyPath": "复制路径",
   "fileViewer.lineRange": "第 {start}-{end} 行",
 

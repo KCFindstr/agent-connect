@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use acr_core::domain::HarnessKind;
-use acr_core::error::CoreResult;
+use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::harness_health::{
     HarnessAuth, HarnessHealth, HarnessInstallState, HarnessQuotaWindow, SetupState,
     SetupStatePatch,
@@ -148,13 +148,16 @@ pub(crate) async fn probe_drivers(
 ) -> Vec<HarnessHealth> {
     async fn probe(harness: HarnessKind, driver: Option<Arc<dyn AgentDriver>>) -> HarnessHealth {
         if let Some(driver) = driver {
-            if let Ok(health) =
-                tokio::time::timeout(Duration::from_secs(25), driver.probe_health()).await
-            {
-                return health;
-            }
-            let mut health = HarnessHealth::new(harness, HarnessInstallState::HandshakeFailed);
-            health.reason_code = Some("PROBE_TIMEOUT".into());
+            let mut health = tokio::time::timeout(Duration::from_secs(25), driver.probe_health())
+                .await
+                .unwrap_or_else(|_| {
+                    let mut health = HarnessHealth::new(harness, HarnessInstallState::HandshakeFailed);
+                    health.reason_code = Some("PROBE_TIMEOUT".into());
+                    health
+                });
+            health.executable_override = driver
+                .executable_override()
+                .map(|path| path.to_string_lossy().into_owned());
             return health;
         }
         let mut health = HarnessHealth::new(harness, HarnessInstallState::Blocked);
@@ -179,6 +182,43 @@ pub async fn probe_local_harnesses() -> Vec<HarnessHealth> {
 }
 
 impl DaemonHandle {
+    pub async fn set_harness_executable(
+        &self,
+        principal: &Principal,
+        harness: HarnessKind,
+        path: Option<String>,
+        epoch: DaemonEpoch,
+    ) -> CoreResult<Vec<HarnessHealth>> {
+        self.require_desktop(principal, Some(epoch))?;
+        if !HARNESSES.contains(&harness) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "this harness does not use a CLI executable",
+            ));
+        }
+        let path = tokio::task::spawn_blocking(move || {
+            if let Some(path) = &path {
+                use acr_drivers::discovery::{validate_executable, verify_vendor_artifact_identity};
+                let check = validate_executable(std::path::Path::new(path))
+                    .and_then(|binary| verify_vendor_artifact_identity(harness, None, &binary));
+                check.map_err(|err| {
+                    CoreError::rejected(RejectionCode::InvalidInput, err.to_string())
+                })?;
+            }
+            Ok::<_, CoreError>(path)
+        })
+        .await
+        .map_err(|err| CoreError::Storage(err.to_string()))??;
+
+        let mut cache = self.harness_health_cache.lock().await;
+        self.store()
+            .set_harness_executable(harness, path.as_deref())
+            .await?;
+        cache.0 = None;
+        self.runtime().replace_harness_driver(harness, path).await;
+        Ok(self.refresh_harness_health(&mut cache).await)
+    }
+
     pub async fn probe_harnesses(
         &self,
         principal: &Principal,
@@ -201,6 +241,10 @@ impl DaemonHandle {
                 return results.clone();
             }
         }
+        self.refresh_harness_health(&mut cache).await
+    }
+
+    async fn refresh_harness_health(&self, cache: &mut HealthCache) -> Vec<HarnessHealth> {
         let health = self.runtime().probe_harness_health().await;
         cache.0 = Some((Instant::now(), health.clone()));
         let _ = self.events_tx.send(DaemonEvent::HarnessHealthUpdated {

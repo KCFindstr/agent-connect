@@ -166,6 +166,8 @@ pub struct HarnessHealth {
     pub tested_version: Option<String>,
     pub minimum_version: Option<String>,
     pub display_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_override: Option<String>,
     pub auth: HarnessAuth,
     pub account_label: Option<String>,
     pub quota: Vec<HarnessQuotaWindow>,
@@ -212,6 +214,7 @@ impl HarnessHealth {
             tested_version: None,
             minimum_version: None,
             display_path: None,
+            executable_override: None,
             auth: HarnessAuth::Unknown,
             account_label: None,
             quota: Vec::new(),

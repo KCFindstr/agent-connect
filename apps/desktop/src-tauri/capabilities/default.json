@@ -65,6 +65,7 @@
     "allow-set-project-trust",
     "allow-accept-project-settings-change",
     "allow-probe-harnesses",
+    "allow-change-harness-executable",
     "allow-get-setup-state",
     "allow-set-setup-state",
     "allow-get-harness-sign-in-command",

@@ -231,6 +231,10 @@ pub trait DriverSession: Send + Sync {
 /// Core adapter trait implemented by every harness.
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
+    fn executable_override(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Static versioned manifest describing executable candidates and capabilities.
     fn manifest(&self) -> &DriverManifest;
 

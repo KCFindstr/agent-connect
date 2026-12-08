@@ -154,7 +154,15 @@ export function runMarkdownParserTests(): { passed: number } {
     assert(classifyLinkTarget("mailto:guild@example.com")?.kind === "external", "mailto allowed");
     assert(classifyLinkTarget("javascript:alert(1)") === null, "javascript rejected");
     assert(classifyLinkTarget("data:text/html,<script>alert(1)</script>") === null, "data rejected");
-    assert(classifyLinkTarget("file:///etc/passwd") === null, "file scheme rejected");
+    const absoluteLink = classifyLinkTarget("file:///tmp/my%20output.txt#L2-L5");
+    assert(absoluteLink?.kind === "file" && absoluteLink.relPath === "/tmp/my output.txt" &&
+      absoluteLink.startLine === 2 && absoluteLink.endLine === 5, "local file URLs become internal file links");
+    assert(classifyLinkTarget("file://host/share/output.txt") === null, "network file URLs are rejected");
+    assert(classifyLinkTarget("file:///C:/scratch/out.txt:stream") === null, "alternate data streams are rejected");
+    const windows = parseFileCandidate("C:\\my folder\\out.txt:6");
+    assert(windows?.relPath === "C:/my folder/out.txt" && windows.startLine === 6, "Windows path with spaces and line number");
+    const bare = parseMarkdownInline("See /tmp/out.txt and (C:\\scratch\\out.txt). Try /help.");
+    assert(bare.filter((node) => node.kind === "link" && node.target.kind === "file").length === 2, "bare file paths link without matching slash commands");
     assert(classifyLinkTarget("vbscript:msgbox(1)") === null, "vbscript rejected");
 
     assert(classifyImageSource("acr://artifact/art-1")?.kind === "artifact", "artifact image allowed");

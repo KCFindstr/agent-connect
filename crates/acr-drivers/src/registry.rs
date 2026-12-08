@@ -48,6 +48,10 @@ impl DriverRegistry {
         self.drivers.get(&harness).cloned()
     }
 
+    pub fn replace(&mut self, driver: Arc<dyn AgentDriver>) {
+        self.drivers.insert(driver.manifest().harness, driver);
+    }
+
     /// Returns registered manifests sorted deterministically by `driver_id` (`P2.2`).
     pub fn list_manifests(&self) -> Vec<DriverManifest> {
         let mut manifests: Vec<DriverManifest> = self

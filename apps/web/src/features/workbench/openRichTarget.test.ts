@@ -12,6 +12,7 @@ export async function runOpenRichTargetTests(): Promise<{ passed: number }> {
   const prevWorkbench = useUiStore.getState().workbench;
   const prevBoards = useGuildStore.getState().whiteboardsByProject;
   const prevSnapshot = useGuildStore.getState().snapshot;
+  const prevTransport = useGuildStore.getState().transportMode;
 
   try {
     useUiStore.setState({ workbench: createInitialWorkbenchState() });
@@ -170,9 +171,23 @@ export async function runOpenRichTargetTests(): Promise<{ passed: number }> {
       assert(opened.length === 3, `expected exactly 3 allowed external calls, got ${opened.length}`);
       passed += 1;
     }
+
+    // Absolute file links go to the desktop viewer only.
+    {
+      const local = { kind: "file" as const, relPath: "C:\\Temp\\my output.txt", startLine: 4 };
+      const context = { projectId: "pod-alpha", seatId: "seat-claude" };
+      useGuildStore.setState({ transportMode: "companion" });
+      assert(!(await openRichTarget(local, context)), "Companion cannot open a host path");
+      useGuildStore.setState({ transportMode: "tauri" });
+      assert(await openRichTarget(local, context), "desktop can open the referenced file");
+      const tabs = useUiStore.getState().workbench.groups.flatMap((group) => group.tabs);
+      const tab = tabs.find((item) => item.relPath === "C:/Temp/my output.txt");
+      assert(tab?.kind === "file" && tab.focusLine === 4, "absolute path and line reach the file viewer");
+      passed += 1;
+    }
   } finally {
     useUiStore.setState({ workbench: prevWorkbench });
-    useGuildStore.setState({ whiteboardsByProject: prevBoards, snapshot: prevSnapshot });
+    useGuildStore.setState({ whiteboardsByProject: prevBoards, snapshot: prevSnapshot, transportMode: prevTransport });
   }
 
   return { passed };

@@ -182,7 +182,7 @@ export const zhCNInspector = {
   "composer.mode.direct": "直连原生线程",
   "composer.mode.relay": "经由 {lead} 转达",
   "composer.mode.pod": "项目总管",
-  "composer.directTo": "直接发给 @{name}",
+  "composer.mentions": "提及 @{name}",
   "composer.sendPlain": "作为纯文本发送",
   "composer.starters": "快捷开场",
   "composer.commands.title": "原生命令",

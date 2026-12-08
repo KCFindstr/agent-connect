@@ -21,7 +21,7 @@ const PROJECT: &str = "proj-starter-guild";
 const SEAT: &str = "seat-claude-lead";
 const LOCAL: Principal = Principal::Desktop;
 
-async fn boot() -> DaemonHandle {
+fn test_config() -> DaemonConfig {
     let mut config = DaemonConfig::for_testing();
     let root = std::env::temp_dir().join(format!("acr-be2-{}", uuid::Uuid::new_v4()));
     config.data_dir = root.clone();
@@ -29,7 +29,11 @@ async fn boot() -> DaemonHandle {
     config.worktrees_dir = root.join("worktrees");
     config.blobs_dir = root.join("blobs");
     config.seed_starter_campus = true;
-    DaemonHandle::bootstrap(config).await.unwrap()
+    config
+}
+
+async fn boot() -> DaemonHandle {
+    DaemonHandle::bootstrap(test_config()).await.unwrap()
 }
 
 fn code<T: std::fmt::Debug>(result: Result<T, CoreError>) -> RejectionCode {
@@ -480,6 +484,7 @@ async fn companion_principal_cannot_use_any_desktop_management_entry_point() {
         settings: settings(),
     };
     let failures = [
+        code(daemon.set_harness_executable(&remote, HarnessKind::Codex, None, epoch).await),
         code(
             daemon
                 .set_seat_autonomy_mode(&remote, SEAT, AutonomyMode::Living, epoch)
@@ -524,7 +529,7 @@ async fn companion_principal_cannot_use_any_desktop_management_entry_point() {
         code(daemon.list_managed_devices(&remote).await),
         code(daemon.revoke_device(&remote, "missing", epoch).await),
     ];
-    assert_eq!(failures, [RejectionCode::Forbidden; 15]);
+    assert_eq!(failures, [RejectionCode::Forbidden; 16]);
     daemon.graceful_shutdown().await.unwrap();
 }
 
@@ -937,6 +942,54 @@ async fn setup_patch_is_epoch_fenced_and_health_is_cached() {
         health
     );
     assert!(events.try_recv().is_err());
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cli_path_override_survives_restart_and_can_be_cleared() {
+    let mut config = test_config();
+    config.in_memory_db = false;
+    let daemon = DaemonHandle::bootstrap(config.clone()).await.unwrap();
+    let epoch = daemon.daemon_epoch();
+    let executable = config.data_dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+    // Probe fails without a working binary, but still shows the configured path.
+    std::fs::write(&executable, b"").unwrap();
+    let path = executable.to_str().unwrap().to_owned();
+    let health = daemon
+        .set_harness_executable(&LOCAL, HarnessKind::Codex, Some(path.clone()), epoch)
+        .await
+        .unwrap();
+    assert_eq!(health[0].executable_override.as_deref(), Some(path.as_str()));
+    assert_eq!(
+        daemon.store().harness_executable(HarnessKind::Codex).await.unwrap(),
+        Some(path.clone()),
+    );
+    assert_eq!(
+        code(daemon.set_harness_executable(&LOCAL, HarnessKind::Codex, Some("missing".into()), epoch).await),
+        RejectionCode::InvalidInput,
+    );
+    assert_eq!(
+        code(daemon.set_harness_executable(&LOCAL, HarnessKind::Codex, None, epoch + 1).await),
+        RejectionCode::Conflict,
+    );
+    assert_eq!(
+        daemon.probe_harnesses(&LOCAL, false, epoch).await.unwrap()[0].executable_override.as_deref(),
+        Some(path.as_str()),
+    );
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    std::fs::remove_file(executable).unwrap();
+
+    let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+    let epoch = daemon.daemon_epoch();
+    let health = daemon.probe_harnesses(&LOCAL, false, epoch).await.unwrap();
+    assert_eq!(health[0].executable_override.as_deref(), Some(path.as_str()));
+    let health = daemon
+        .set_harness_executable(&LOCAL, HarnessKind::Codex, None, epoch)
+        .await
+        .unwrap();
+    assert_eq!(health[0].executable_override, None);
+    assert_eq!(daemon.store().harness_executable(HarnessKind::Codex).await.unwrap(), None);
     daemon.graceful_shutdown().await.unwrap();
 }
 

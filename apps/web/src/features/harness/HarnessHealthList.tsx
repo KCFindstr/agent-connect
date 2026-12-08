@@ -1,20 +1,21 @@
 /** One row per coding CLI: does it work, who is signed in, how much quota is left, and what to do if it does not work. */
-import type { HarnessHealth, HarnessKind } from "@acr/shared-types";
-import { ClipboardCopy, RefreshCw, TriangleAlert } from "lucide-react";
+import type { HarnessHealth, HarnessKind, HarnessSignInCommand } from "@acr/shared-types";
+import { ClipboardCopy, FolderOpen, RefreshCw, TriangleAlert } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { toDaemonClientError } from "../../services";
 import { healthFor, probeHarnesses, useGuildStore, useHarnessHealth } from "../../stores";
-import { getClient, settle } from "../../stores/guild/support";
+import { captureScopeOrigin, getClient, isScopeOriginActive, settle } from "../../stores/guild/support";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, cx, toneClass } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
-import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, healthAdvice, quotaWindowLabel } from "./harnessModel";
+import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, healthAdvice, quotaWindowLabel, signInCommand } from "./harnessModel";
 
-function SignInCommand({ harness }: { harness: HarnessKind }): ReactElement | null {
+function SignInCommand({ harness, executable }: { harness: HarnessKind; executable?: string }): ReactElement | null {
   const { t } = useI18n();
-  const [command, setCommand] = useState<string | null>(null);
+  const [command, setCommand] = useState<HarnessSignInCommand | null>(null);
   useEffect(() => {
     let cancelled = false;
     void settle(getClient().getHarnessSignInCommand(harness), null).then((value) => {
@@ -25,10 +26,11 @@ function SignInCommand({ harness }: { harness: HarnessKind }): ReactElement | nu
     };
   }, [harness]);
   if (command === null) return null;
+  const text = signInCommand(command, executable);
   return (
     <span className="flex min-w-0 max-w-full items-center gap-1 self-start rounded-xl bg-parchment-elevated py-0.5 pe-0.5 ps-2.5">
-      <code className="min-w-0 truncate font-mono text-[12.5px] text-ink">{command}</code>
-      <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("harness.copyCommand")} title={t("harness.copyCommand")} onClick={() => copyToClipboard(command)}>
+      <code className="min-w-0 truncate font-mono text-[12.5px] text-ink" title={text}>{text}</code>
+      <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("harness.copyCommand")} title={t("harness.copyCommand")} onClick={() => copyToClipboard(text)}>
         <ClipboardCopy />
       </GuildButton>
     </span>
@@ -42,6 +44,7 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
   const name = t(`settings.harness.name.${harness}`);
   const advice = health ? healthAdvice(health) : null;
   const tone = health ? HEALTH_TONE[health.state] : "neutral";
+  const path = health?.executableOverride ?? health?.displayPath;
   const account = health === null ? null : (health.accountLabel ?? (health.auth === "signed_in" ? t("harness.account.signedIn") : null));
   return (
     <li className={cx("flex min-w-0 flex-wrap items-start gap-x-4 gap-y-3 rounded-2xl border-s-4 border-[var(--tone)] bg-vellum/55 p-3", toneClass(tone))}>
@@ -59,10 +62,10 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
         {harness === "codex" && health?.windowsSandbox === "missing" ? (
           <p className="text-[12.5px] font-bold leading-snug text-amber-deep">{t("harness.windowsSandbox.missing")}</p>
         ) : null}
-        {advice?.signIn ? <SignInCommand harness={harness} /> : null}
-        {health?.displayPath && advice ? (
-          <p className="truncate font-mono text-[11.5px] text-ink-muted" title={health.displayPath}>
-            {health.displayPath}
+        {advice?.signIn ? <SignInCommand harness={harness} executable={health?.executableOverride} /> : null}
+        {path ? (
+          <p dir="auto" className="truncate font-mono text-[11.5px] text-ink-muted" title={path}>
+            {path}
           </p>
         ) : null}
         {footer}
@@ -99,14 +102,32 @@ export interface HarnessHealthListProps {
 export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: HarnessHealthListProps): ReactElement {
   const { t } = useI18n();
   const supported = useGuildStore((state) => state.capabilities.harnessHealth);
+  const canChoose = useGuildStore((state) => state.capabilities.folderPicker && state.transportMode === "tauri");
   const problems = useGuildStore((state) => state.snapshot?.healthProblems);
   const health = useHarnessHealth((state) => state.health);
   const checking = useHarnessHealth((state) => state.checking);
   const error = useHarnessHealth((state) => state.error);
+  const [changing, setChanging] = useState<{ harness: HarnessKind; autoDetect: boolean } | null>(null);
+  const [pathError, setPathError] = useState<{ harness: HarnessKind; message: string } | null>(null);
 
   useEffect(() => {
     if (useHarnessHealth.getState().health === null) void probeHarnesses(false);
   }, [supported]);
+
+  async function changePath(harness: HarnessKind, autoDetect: boolean): Promise<void> {
+    const get = useGuildStore.getState;
+    setChanging({ harness, autoDetect });
+    setPathError(null);
+    try {
+      const origin = captureScopeOrigin(get);
+      const result = await origin.client.changeHarnessExecutable?.(harness, autoDetect);
+      if (result && isScopeOriginActive(get, origin)) useHarnessHealth.getState().apply(result);
+    } catch (err) {
+      setPathError({ harness, message: toDaemonClientError(err).message });
+    } finally {
+      setChanging(null);
+    }
+  }
 
   return (
     <div className="flex min-w-0 flex-col gap-2.5">
@@ -117,13 +138,39 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
         </p>
       ))}
       <ul className="flex min-w-0 flex-col gap-2.5">
-        {harnesses.map((harness) => (
-          <HarnessRow key={harness} harness={harness} health={healthFor(health, harness)} footer={footerFor?.(harness) ?? null} />
-        ))}
+        {harnesses.map((harness) => {
+          const item = healthFor(health, harness);
+          return (
+            <HarnessRow key={harness} harness={harness} health={item} footer={(
+              <>
+                {canChoose && harness !== "byok" ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    <GuildButton size="xs" variant="ghost" leadingIcon={<FolderOpen />} disabled={checking || changing !== null}
+                      loading={changing?.harness === harness && !changing.autoDetect} onClick={() => void changePath(harness, false)}>
+                      {t(item?.executableOverride ? "harness.executable.change" : "harness.executable.choose")}
+                    </GuildButton>
+                    {item?.executableOverride ? (
+                      <GuildButton size="xs" variant="ghost" disabled={checking || changing !== null}
+                        loading={changing?.harness === harness && changing.autoDetect} onClick={() => void changePath(harness, true)}>
+                        {t("harness.executable.auto")}
+                      </GuildButton>
+                    ) : null}
+                  </div>
+                ) : null}
+                {pathError?.harness === harness ? (
+                  <p role="alert" className="break-words text-[12.5px] text-rose-deep">
+                    {t("harness.executable.error", { message: pathError.message })}
+                  </p>
+                ) : null}
+                {footerFor?.(harness)}
+              </>
+            )} />
+          );
+        })}
       </ul>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         {supported ? (
-          <GuildButton size="sm" variant="sky" leadingIcon={<RefreshCw />} loading={checking} onClick={() => void probeHarnesses(true)}>
+          <GuildButton size="sm" variant="sky" leadingIcon={<RefreshCw />} loading={checking} disabled={changing !== null} onClick={() => void probeHarnesses(true)}>
             {t("harness.check")}
           </GuildButton>
         ) : null}

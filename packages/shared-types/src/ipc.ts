@@ -488,6 +488,7 @@ export interface TauriIpcContract {
   retire_seat: { args: { seatId: SeatId; expectedDaemonEpoch: DaemonEpoch }; result: SeatInstance };
   relocate_seat: { args: { request: SeatRelocationRequest & { expectedDaemonEpoch: DaemonEpoch } }; result: SeatInstance };
   probe_harnesses: { args: { refresh: boolean; expectedDaemonEpoch: DaemonEpoch }; result: HarnessHealth[] };
+  change_harness_executable: { args: { harness: HarnessKind; autoDetect: boolean; expectedDaemonEpoch: DaemonEpoch }; result: HarnessHealth[] | null };
   get_setup_state: { args: { expectedDaemonEpoch: DaemonEpoch }; result: SetupState };
   set_setup_state: { args: { patch: SetupStatePatch; expectedDaemonEpoch: DaemonEpoch }; result: SetupState };
   get_harness_sign_in_command: { args: { harness: HarnessKind }; result: HarnessSignInCommand | null };

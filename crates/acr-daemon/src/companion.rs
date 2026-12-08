@@ -3642,6 +3642,7 @@ fn companion_harness_health(
         .as_object_mut()
         .ok_or_else(|| CoreError::Storage("invalid health record".into()))?;
     fields.remove("displayPath");
+    fields.remove("executableOverride");
     fields.remove("quota");
     Ok(value)
 }
@@ -4407,6 +4408,7 @@ mod chat_scope_tests {
             HarnessInstallState::Ready,
         );
         health.display_path = Some("~/.local/bin/codex".into());
+        health.executable_override = Some("/home/desktop/.local/bin/codex".into());
         health.quota.push(HarnessQuotaWindow {
             gate: Default::default(),
             label: "primary".into(),
@@ -4422,6 +4424,7 @@ mod chat_scope_tests {
         let public = companion_harness_health(health).unwrap();
         assert_eq!(public["harness"], "codex");
         assert!(public.get("displayPath").is_none());
+        assert!(public.get("executableOverride").is_none());
         assert!(public.get("quota").is_none());
     }
 

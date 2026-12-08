@@ -8,7 +8,7 @@ import type { ProjectId, SeatId } from "@acr/shared-types";
 
 import { isAllowedExternalUrl, openExternalUrl } from "../../services/externalLinks";
 import { findSeat, useGuildStore, useUiStore } from "../../stores";
-import { normalizeSafeRelativePath, type RichLinkTarget } from "../shared/markdownParser";
+import { normalizeAbsoluteLocalPath, normalizeSafeRelativePath, type RichLinkTarget } from "../shared/markdownParser";
 import { resolveWorkbenchContext } from "./workbenchOpeners";
 
 export type { RichLinkTarget };
@@ -86,7 +86,9 @@ export async function openRichTarget(
     }
 
     case "file": {
-      const safePath = normalizeSafeRelativePath(target.relPath, { allowSpaces: true });
+      const absolute = normalizeAbsoluteLocalPath(target.relPath);
+      if (absolute && useGuildStore.getState().transportMode !== "tauri") return false;
+      const safePath = absolute ?? normalizeSafeRelativePath(target.relPath, { allowSpaces: true });
       if (!safePath) return false;
       const context = resolveWorkbenchContext();
       const projectId = options.projectId ?? context.projectId ?? undefined;

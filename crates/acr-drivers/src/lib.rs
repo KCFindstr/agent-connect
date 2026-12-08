@@ -24,8 +24,10 @@ pub mod registry;
 pub mod trait_def;
 pub mod transport;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use acr_core::domain::HarnessKind;
 use acr_core::error::CoreError;
 
 pub use acp::{AcpVendor, GenericAcpDriver};
@@ -45,16 +47,35 @@ pub use protocol::{
 pub use registry::DriverRegistry;
 pub use trait_def::{AgentDriver, DriverEventChannels, DriverSession, PromptFile};
 
+pub fn builtin_driver(harness: HarnessKind, executable: Option<PathBuf>) -> Arc<dyn AgentDriver> {
+    match harness {
+        HarnessKind::Codex => Arc::new(match executable {
+            Some(path) => CodexDriver::new().with_executable_override(path),
+            None => CodexDriver::new(),
+        }),
+        HarnessKind::ClaudeCode => Arc::new(match executable {
+            Some(path) => ClaudeCodeDriver::new().with_executable_override(path),
+            None => ClaudeCodeDriver::new(),
+        }),
+        HarnessKind::Acp => {
+            let driver = GenericAcpDriver::new(AcpVendor::Antigravity);
+            Arc::new(match executable {
+                Some(path) => driver.with_executable_override(path),
+                None => driver,
+            })
+        }
+        HarnessKind::Byok => Arc::new(ByokApiDriver::new(Arc::new(FailClosedByokSecretProvider))),
+    }
+}
+
 /// Atomically registers all 4 built-in production harness drivers (`CodexDriver`,
 /// `ClaudeCodeDriver`, `GenericAcpDriver` for Antigravity ACP, and fail-closed `ByokApiDriver`)
 /// into `registry` (`P2.2`).
 pub fn register_builtin_drivers(registry: &mut DriverRegistry) -> Result<(), CoreError> {
-    let drivers: Vec<Arc<dyn AgentDriver>> = vec![
-        Arc::new(CodexDriver::new()),
-        Arc::new(ClaudeCodeDriver::new()),
-        Arc::new(GenericAcpDriver::new(AcpVendor::Antigravity)),
-        Arc::new(ByokApiDriver::new(Arc::new(FailClosedByokSecretProvider))),
-    ];
+    let drivers = [HarnessKind::Codex, HarnessKind::ClaudeCode, HarnessKind::Acp, HarnessKind::Byok]
+        .into_iter()
+        .map(|harness| builtin_driver(harness, None))
+        .collect();
     registry.register_batch(drivers).map_err(CoreError::from)
 }
 

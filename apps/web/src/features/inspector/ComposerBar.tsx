@@ -1,6 +1,6 @@
 /**
  * Shared IME-safe composer (Inspector chat, Project Talk goals, HUD quick prompt, Pocket chat) with the
- * native `/` Command Registry, the `@mention` live spotlight picker, a "Direct to @Target" chip, and
+ * native `/` Command Registry, the `@mention` live spotlight picker, a mention chip, and
  * optional starter-template chips that prefill the draft.
  * The field auto-expands with its content: 2 rows up to ~6 in the drawers, 1 row up to ~4 when `compact`.
  * Below it: files, the agent's model and approval mode. Above it: the queue. With nothing typed, the send button stops
@@ -135,12 +135,12 @@ export function ComposerBar({
           onPickFile={composer.acceptFile}
         />
       ) : null}
-      {compact || (!modeLabel && !composer.directTarget) ? null : (
+      {compact || (!modeLabel && !composer.leadingAgentMention) ? null : (
         <div className="flex min-w-0 items-center gap-1.5">
           {modeLabel}
-          {composer.directTarget ? (
+          {composer.leadingAgentMention ? (
             <GuildBadge size="sm" tone="lavender" icon={<AtSign size={11} strokeWidth={3} />}>
-              {t("composer.directTo", { name: composer.directTarget.handle })}
+              {t("composer.mentions", { name: composer.leadingAgentMention.handle })}
             </GuildBadge>
           ) : null}
         </div>

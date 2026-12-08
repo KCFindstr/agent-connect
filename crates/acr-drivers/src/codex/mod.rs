@@ -1405,6 +1405,10 @@ pub struct CodexProcessHandle {
 
 #[async_trait]
 impl AgentDriver for CodexDriver {
+    fn executable_override(&self) -> Option<&std::path::Path> {
+        self.executable_override.as_deref()
+    }
+
     fn manifest(&self) -> &DriverManifest {
         &self.manifest
     }

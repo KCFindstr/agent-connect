@@ -180,7 +180,7 @@ export const enInspector = {
   "composer.mode.direct": "Direct native thread",
   "composer.mode.relay": "Relayed through {lead}",
   "composer.mode.pod": "Chief of Staff",
-  "composer.directTo": "Direct to @{name}",
+  "composer.mentions": "Mentions @{name}",
   "composer.sendPlain": "Send as plain text",
   "composer.starters": "Starter prompts",
   "composer.commands.title": "Native commands",

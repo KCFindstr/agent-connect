@@ -486,6 +486,10 @@ export function createTauriClient(): DaemonClient {
       return invokeFenced("set_setup_state", { patch, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     getHarnessSignInCommand: (harness) => invokeFenced("get_harness_sign_in_command", { harness }),
+    changeHarnessExecutable: async (harness, autoDetect) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("change_harness_executable", { harness, autoDetect, expectedDaemonEpoch }, expectedDaemonEpoch);
+    },
     inspectRepository: (path) => invokeFenced("inspect_repository", { path }),
     listProjectWorktrees: (projectId) => invokeFenced("list_project_worktrees", { projectId }),
     removeWorktree: async (request) => {

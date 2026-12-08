@@ -416,6 +416,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   getSetupState(): Promise<SetupState>;
   setSetupState(patch: SetupStatePatch): Promise<SetupState>;
   getHarnessSignInCommand(harness: HarnessKind): Promise<HarnessSignInCommand | null>;
+  changeHarnessExecutable?(harness: HarnessKind, autoDetect: boolean): Promise<HarnessHealth[] | null>;
   inspectRepository(path: string): Promise<RepositoryInspection>;
   listProjectWorktrees(projectId: ProjectId): Promise<ProjectWorktree[]>;
   removeWorktree(request: Omit<RemoveWorktreeRequest, "expectedDaemonEpoch">): Promise<RemoveWorktreeOutcome>;

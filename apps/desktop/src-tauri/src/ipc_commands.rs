@@ -782,6 +782,53 @@ pub async fn probe_harnesses(
 }
 
 #[tauri::command]
+pub async fn change_harness_executable(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    harness: acr_core::domain::HarnessKind,
+    auto_detect: bool,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<Option<Vec<acr_core::harness_health::HarnessHealth>>, CoreRejection> {
+    use acr_core::error::{CoreError, RejectionCode};
+    use tauri_plugin_dialog::DialogExt;
+
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
+    let path = if auto_detect {
+        None
+    } else {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let dialog = window.dialog().file().set_parent(&window);
+        #[cfg(windows)]
+        let dialog = dialog.add_filter("Executables", &["exe"]);
+        dialog.pick_file(move |path| {
+            let _ = send.send(path);
+        });
+        let Some(chosen) = receive.await.map_err(|_| {
+            CoreError::Storage("could not open the file picker".into()).to_wire_rejection()
+        })? else {
+            return Ok(None);
+        };
+        let path = chosen
+            .into_path()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .ok_or_else(|| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "choose a local executable with a valid path",
+                )
+                .to_wire_rejection()
+            })?;
+        Some(path)
+    };
+    daemon
+        .set_harness_executable(&Principal::Desktop, harness, path, expected_daemon_epoch)
+        .await
+        .map(Some)
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn get_setup_state(
     daemon: State<'_, DaemonHandle>,
     expected_daemon_epoch: DaemonEpoch,
@@ -1066,7 +1113,7 @@ fn attachment_rejection() -> CoreRejection {
     acr_core::attachments::unreadable().to_wire_rejection()
 }
 
-fn require_main_prompt_window(
+fn require_main_window(
     window: &tauri::WebviewWindow,
     daemon: &DaemonHandle,
     epoch: DaemonEpoch,
@@ -1076,7 +1123,7 @@ fn require_main_prompt_window(
     if window.label() != "main" {
         return Err(CoreError::rejected(
             RejectionCode::Forbidden,
-            "Only the main window may collect prompt files",
+            "This operation requires the main window",
         )
         .to_wire_rejection());
     }
@@ -1097,7 +1144,7 @@ pub async fn pick_prompt_files(
 ) -> Result<PickedPromptFiles, CoreRejection> {
     use tauri_plugin_dialog::DialogExt;
 
-    require_main_prompt_window(&window, &daemon, expected_daemon_epoch)?;
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     window
         .dialog()
@@ -1134,7 +1181,7 @@ pub async fn take_dropped_prompt_files(
     drop_id: String,
     target: Option<PromptFilesTarget>,
 ) -> Result<PickedPromptFiles, CoreRejection> {
-    require_main_prompt_window(&window, &daemon, expected_daemon_epoch)?;
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
     let paths = inbox
         .take(&drop_id)
         .await
@@ -1159,7 +1206,7 @@ pub async fn take_dropped_prompt_files(
     drop_id: String,
     target: Option<PromptFilesTarget>,
 ) -> Result<PickedPromptFiles, CoreRejection> {
-    require_main_prompt_window(&window, &daemon, expected_daemon_epoch)?;
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
     let _ = (drop_id, target);
     Err(acr_core::error::CoreError::rejected(
         acr_core::error::RejectionCode::InvalidInput,

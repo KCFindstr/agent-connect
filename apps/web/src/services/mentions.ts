@@ -64,7 +64,7 @@ export function parseMentions(text: string, directory: readonly MentionDirectory
   return result;
 }
 
-/** Leading `@Target` (the "Direct to @Target" chip). */
+/** Leading `@Target` for the composer mention chip. */
 export function leadingMention(text: string, directory: readonly MentionDirectoryEntry[]): MentionDirectoryEntry | null {
   const match = /^\s*@([^\s@]+)/u.exec(text);
   return match ? resolveMention(match[1] ?? "", directory) : null;

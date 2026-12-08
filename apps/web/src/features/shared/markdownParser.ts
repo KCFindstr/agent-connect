@@ -6,7 +6,7 @@
  * - Bounded input (`MAX_MARKDOWN_CHARS = 64_000`), bounded block count, bounded quote/inline depth.
  * - Strict link & image URL allowlisting (`acr://agent`, `acr://file`, `acr://artifact`,
  *   `https:`, `http:`, `mailto:` for links; `acr://artifact`, safe workspace paths, `https:`/`http:`
- *   for images). Disallowed schemes (`javascript:`, `data:`, `file:`, `vbscript:`, etc.) safely
+ *   for images). Local file references become internal file targets. Other schemes safely
  *   downgrade to plain text.
  * - Tracks HTML artifact auto-expansion cap (`MAX_AUTO_EXPANDED_HTML_EMBEDS = 2` per message).
  */
@@ -84,6 +84,8 @@ export interface ParsedMarkdownDocument {
 const SINGLE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SCHEME_PREFIX_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const LINE_SUFFIX_RE = /^(.*?):([1-9]\d{0,6})(?:-([1-9]\d{0,6})|:([1-9]\d{0,6}))?$/;
+const DRIVE_PATH_RE = /^[A-Za-z]:[/\\]/;
+const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[/\\]|\/)[^\s<>"'()[\]\x60]{1,4096}/y;
 const KNOWN_BASENAME_EXT_RE = /\.[A-Za-z0-9]{1,12}$/;
 const KNOWN_EXTENSIONLESS_FILES = new Set([
   "Dockerfile",
@@ -135,6 +137,16 @@ export function normalizeSafeRelativePath(
   return segments.length > 0 ? segments.join("/") : null;
 }
 
+export function normalizeAbsoluteLocalPath(raw: string): string | null {
+  if (raw.length > 4096 || raw !== raw.trim() || hasControlChars(raw)) return null;
+  const windows = DRIVE_PATH_RE.test(raw);
+  const path = windows ? raw.replace(/\\/g, "/") : raw;
+  const body = windows ? path.slice(3) : path.slice(1);
+  if ((!windows && !path.startsWith("/")) || !body || body.startsWith("/") || body.endsWith("/")) return null;
+  if (windows && body.includes(":")) return null;
+  return path;
+}
+
 function parsePositiveLine(raw: string | null | undefined): number | undefined {
   if (!raw || !/^[1-9]\d{0,6}$/.test(raw)) return undefined;
   const parsed = Number(raw);
@@ -144,7 +156,7 @@ function parsePositiveLine(raw: string | null | undefined): number | undefined {
 /** Parses a workspace file candidate such as `README.md:42`, `src/app.ts:42`, or `crates/acr-core/src/lib.rs:10-25`. */
 export function parseFileCandidate(raw: string): FilePathCandidate | undefined {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 520 || hasControlOrWhitespace(trimmed)) return undefined;
+  if (!trimmed || trimmed.length > 4104 || hasControlChars(trimmed)) return undefined;
   if (trimmed.includes("://")) return undefined;
 
   let pathPart = trimmed;
@@ -166,6 +178,8 @@ export function parseFileCandidate(raw: string): FilePathCandidate | undefined {
     }
   }
 
+  const absolute = normalizeAbsoluteLocalPath(pathPart);
+  if (absolute) return { relPath: absolute, startLine, endLine };
   if (SCHEME_PREFIX_RE.test(pathPart)) return undefined;
 
   const relPath = normalizeSafeRelativePath(pathPart);
@@ -195,12 +209,30 @@ function safeDecodeSegment(value: string): string | null {
   }
 }
 
+function localFileLink(href: string): FilePathCandidate | undefined {
+  const uri = href.slice(0, 8).toLowerCase() === "file:///";
+  if (hasControlChars(href) || (!uri && !href.startsWith("/") && !DRIVE_PATH_RE.test(href))) return undefined;
+  const [encodedPath = "", fragment] = href.split("#", 2);
+  const decoded = safeDecodeSegment(uri ? encodedPath.slice(7) : encodedPath);
+  if (!decoded) return undefined;
+  const path = /^\/[A-Za-z]:[/\\]/.test(decoded) ? decoded.slice(1) : decoded;
+  const candidate = parseFileCandidate(path);
+  if (!candidate || !normalizeAbsoluteLocalPath(candidate.relPath)) return undefined;
+  const lines = fragment?.match(/^L([1-9]\d{0,6})(?:-L?([1-9]\d{0,6}))?$/i);
+  if (!lines) return candidate;
+  const startLine = parsePositiveLine(lines[1]);
+  const endLine = parsePositiveLine(lines[2]);
+  return { relPath: candidate.relPath, startLine, endLine: endLine && startLine && endLine >= startLine ? endLine : undefined };
+}
+
 /** Classifies a markdown link `href` into an allowlisted `RichLinkTarget`, or `null` if unsafe. */
 export function classifyLinkTarget(rawHref: string): RichLinkTarget | null {
   let href = rawHref.trim();
   if (href.startsWith("<") && href.endsWith(">") && href.length >= 2) {
     href = href.slice(1, -1).trim();
   }
+  const local = localFileLink(href);
+  if (local) return { kind: "file", ...local };
   if (!href || hasControlOrWhitespace(href)) return null;
 
   const lower = href.toLowerCase();
@@ -248,7 +280,7 @@ export function classifyLinkTarget(rawHref: string): RichLinkTarget | null {
       }
     }
 
-    const relPath = normalizeSafeRelativePath(relPathCandidate, { allowSpaces: true });
+    const relPath = normalizeAbsoluteLocalPath(relPathCandidate) ?? normalizeSafeRelativePath(relPathCandidate, { allowSpaces: true });
     if (!relPath) return null;
 
     if (queryPart) {
@@ -289,6 +321,8 @@ export function classifyImageSource(rawSrc: string): MarkdownImageSource | null 
   if (src.startsWith("<") && src.endsWith(">") && src.length >= 2) {
     src = src.slice(1, -1).trim();
   }
+  const local = localFileLink(src);
+  if (local) return { kind: "workspace", relPath: local.relPath };
   if (!src || hasControlOrWhitespace(src)) return null;
 
   const lower = src.toLowerCase();
@@ -303,7 +337,7 @@ export function classifyImageSource(rawSrc: string): MarkdownImageSource | null 
     return isAllowedExternalUrl(src) ? { kind: "external", url: src } : null;
   }
 
-  // Reject any other scheme (javascript:, data:, file:, vbscript:, mailto:, blob:, etc.).
+  // Reject any other scheme (javascript:, data:, vbscript:, mailto:, blob:, etc.).
   if (SCHEME_PREFIX_RE.test(src)) return null;
 
   const relPath = normalizeSafeRelativePath(src);
@@ -630,7 +664,7 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
           const children = parseMarkdownInline(match.label, depth + 1);
           nodes.push({ kind: "link", target, children });
         } else {
-          // Downgrade disallowed schemes (javascript:, data:, file:, etc.) safely to plain text.
+          // Downgrade disallowed schemes safely to plain text.
           pushText(nodes, match.label || input.slice(i, match.nextIndex));
         }
         i = match.nextIndex;
@@ -736,6 +770,23 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
       }
     }
 
+    // Bare absolute paths are also file references. Spaces in paths use a code span or link.
+    if (i === 0 || /[\s("'[]/.test(input[i - 1] ?? "")) {
+      ABSOLUTE_PATH_TOKEN_RE.lastIndex = i;
+      const match = ABSOLUTE_PATH_TOKEN_RE.exec(input);
+      if (match && match[0].length <= 4096) {
+        const raw = trimTrailingPunctuation(match[0]);
+        const file = parseFileCandidate(raw);
+        const filename = file?.relPath.split("/").at(-1) ?? "";
+        if (file && normalizeAbsoluteLocalPath(file.relPath) &&
+          (KNOWN_BASENAME_EXT_RE.test(filename) || KNOWN_EXTENSIONLESS_FILES.has(filename))) {
+          nodes.push({ kind: "link", target: { kind: "file", ...file }, children: [{ kind: "text", text: raw }] });
+          i += raw.length;
+          continue;
+        }
+      }
+    }
+
     // Default: consume plain text up to the next potential syntax trigger.
     const textStart = i;
     i += 1;
@@ -743,7 +794,8 @@ export function parseMarkdownInline(input: string, depth = 0): MarkdownInlineNod
       const next = input[i];
       if (
         next === "\\" || next === "`" || next === "!" || next === "[" ||
-        next === "*" || next === "_" || next === "~" || next === "@" || next === "a"
+        next === "*" || next === "_" || next === "~" || next === "@" || next === "a" ||
+        /[\s("'[]/.test(input[i - 1] ?? "")
       ) {
         break;
       }

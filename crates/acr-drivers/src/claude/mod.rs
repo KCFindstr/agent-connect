@@ -1412,6 +1412,10 @@ fn build_claude_launch_args_for_profile(
 
 #[async_trait]
 impl AgentDriver for ClaudeCodeDriver {
+    fn executable_override(&self) -> Option<&std::path::Path> {
+        self.executable_override.as_deref()
+    }
+
     fn manifest(&self) -> &DriverManifest {
         &self.manifest
     }

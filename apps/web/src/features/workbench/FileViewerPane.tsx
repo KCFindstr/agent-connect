@@ -1,6 +1,6 @@
 /**
- * Workbench file tab: a containment-verified read of one workspace file (the seat's worktree when the
- * tab names a seat, the project root otherwise). Text renders line-numbered and syntax-highlighted,
+ * Workbench file tab for explicit local paths and paths relative to the originating workspace.
+ * Text renders line-numbered and syntax-highlighted,
  * scrolled to and highlighting `focusLine`; images render from a revoked-on-change `blob:` URL; other
  * binaries show a short note. Rows carry `data-line` for line-range and comment tools.
  */
@@ -19,6 +19,7 @@ import { ViewerReviewBar } from "../review/ViewerReviewBar";
 import { copyToClipboard } from "../shared/clipboard";
 import { formatBytes } from "../shared/format";
 import { CodeLinesView } from "../shared/HighlightedCode";
+import { normalizeAbsoluteLocalPath } from "../shared/markdownParser";
 import { isImageMime, pathBasename, pathExtension, useBase64ObjectUrl } from "../shared/richMedia";
 import { useClientQuery } from "../shared/useClientQuery";
 import { WorkspacePathButtons } from "../shared/workspacePathActions";
@@ -158,7 +159,7 @@ export function FileViewerPane({ tab }: { tab: WorkbenchTab }): ReactElement {
             : t("workbench.pane.fileLine", { line: tab.focusLine })}
         </GuildBadge>
       ) : null}
-      {seat ? (
+      {seat && relPath && !normalizeAbsoluteLocalPath(relPath) ? (
         <GuildBadge size="sm" tone="lavender" variant="outline" icon={<GitBranch size={11} strokeWidth={2.4} />} className="max-w-[30%] min-w-0 shrink">
           <span className="min-w-0 truncate">{seat.displayName}</span>
         </GuildBadge>

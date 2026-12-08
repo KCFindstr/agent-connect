@@ -46,6 +46,7 @@ export interface HarnessHealth {
   testedVersion: string | null;
   minimumVersion: string | null;
   displayPath: string | null;
+  executableOverride?: string;
   auth: HarnessAuth;
   accountLabel: string | null;
   quota: HarnessQuotaWindow[];
@@ -56,7 +57,7 @@ export interface HarnessHealth {
   checkedAt: IsoTimestamp;
 }
 
-export type CompanionHarnessHealth = Omit<HarnessHealth, "displayPath" | "quota">;
+export type CompanionHarnessHealth = Omit<HarnessHealth, "displayPath" | "executableOverride" | "quota">;
 export type HarnessSignInCommand = "codex login" | "claude auth login" | "agy acp --login";
 
 export interface SetupState {

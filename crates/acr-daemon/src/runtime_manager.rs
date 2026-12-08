@@ -3711,8 +3711,25 @@ impl RuntimeManager {
     /// Registers all 4 built-in production harness drivers (`CodexDriver`, `ClaudeCodeDriver`,
     /// `GenericAcpDriver`, `ByokApiDriver`) from `acr-drivers`.
     pub async fn register_builtin_drivers(&self) -> CoreResult<()> {
+        let mut overrides = Vec::new();
+        for harness in crate::harness_health::HARNESSES {
+            if let Some(path) = self.store.harness_executable(harness).await? {
+                overrides.push(acr_drivers::builtin_driver(harness, Some(path.into())));
+            }
+        }
         let mut reg = self.drivers.write().await;
-        acr_drivers::register_builtin_drivers(&mut reg)
+        acr_drivers::register_builtin_drivers(&mut reg)?;
+        for driver in overrides {
+            reg.replace(driver);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn replace_harness_driver(&self, harness: HarnessKind, path: Option<String>) {
+        self.drivers
+            .write()
+            .await
+            .replace(acr_drivers::builtin_driver(harness, path.map(Into::into)));
     }
 
     /// Registers deterministic `FakeDriver` adapters for headless M0/chaos testing.
