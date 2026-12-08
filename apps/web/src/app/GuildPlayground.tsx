@@ -13,6 +13,7 @@ import { ActivityDrawer } from "../features/activity";
 import { setDesktopCampusStatus } from "../features/build-mode/campusReadiness";
 import { GuildHudOverlay } from "../features/hud";
 import { SeatContextMenu } from "../features/inspector/SeatContextMenu";
+import { ProjectContextMenu } from "../features/project-talk/ProjectContextMenu";
 import { useCampusSceneState } from "../features/shared/useCampusScene";
 import { GuildWorkbench } from "../features/workbench/GuildWorkbench";
 import { isWorkbenchOccluding, isWorkbenchVisible, workbenchRightInsetPx } from "../features/workbench/workbenchChrome";
@@ -102,6 +103,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
     return () => {
       const ui = useUiStore.getState();
       ui.closeSeatContextMenu();
+      ui.closeProjectContextMenu();
       ui.setWorkbenchHosted(false);
     };
   }, []);
@@ -229,6 +231,7 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
         <ActivityDrawer onFocusSeat={handleFocusActivitySeat} onFocusProject={handleFocusActivityProject} />
       )}
       <SeatContextMenu />
+      <ProjectContextMenu />
     </main>
   );
 }

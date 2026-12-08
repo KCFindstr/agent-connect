@@ -585,6 +585,61 @@
     --cy-br: 0px;
     --cy-bl: 0px;
   }
+  /* Full-screen workbench and maximized drawers fill edge-to-edge without chamfered corners. */
+  :root[data-guild-theme="cyberpunk"] .pcr-panel.rounded-none {
+    --cy-tl: 0px;
+    --cy-tr: 0px;
+    --cy-br: 0px;
+    --cy-bl: 0px;
+  }
+  /* Clip inner workbench, modal, and drawer content surfaces along the host's inner chamfer polygon
+   * (hosts themselves keep overflow visible for outer resize handles and corner reticles). */
+  :root[data-guild-theme="cyberpunk"] .pcr-drawer--right > .pcr-workbench-frame,
+  :root[data-guild-theme="cyberpunk"] .pcr-modal > .pcr-modal-body--top:last-child {
+    clip-path: polygon(
+      max(0px, calc(var(--cy-tl) - 2.59px)) 0,
+      calc(100% - max(0px, calc(var(--cy-tr) - 2.59px))) 0,
+      100% max(0px, calc(var(--cy-tr) - 2.59px)),
+      100% calc(100% - max(0px, calc(var(--cy-br) - 2.59px))),
+      calc(100% - max(0px, calc(var(--cy-br) - 2.59px))) 100%,
+      max(0px, calc(var(--cy-bl) - 2.59px)) 100%,
+      0 calc(100% - max(0px, calc(var(--cy-bl) - 2.59px))),
+      0 max(0px, calc(var(--cy-tl) - 2.59px))
+    );
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-modal > .pcr-modal-body--top:not(:last-child) {
+    clip-path: polygon(
+      max(0px, calc(var(--cy-tl) - 2.59px)) 0,
+      calc(100% - max(0px, calc(var(--cy-tr) - 2.59px))) 0,
+      100% max(0px, calc(var(--cy-tr) - 2.59px)),
+      100% 100%,
+      0 100%,
+      0 max(0px, calc(var(--cy-tl) - 2.59px))
+    );
+  }
+  :root[data-guild-theme="cyberpunk"] :is(.pcr-drawer, .pcr-modal) > :is(.pcr-modal-scroll-wrap, .pcr-panel-body, .pcr-modal-footer):not(.pcr-modal-body--top):last-child {
+    clip-path: polygon(
+      0 0,
+      100% 0,
+      100% calc(100% - max(0px, calc(var(--cy-br) - 2.59px))),
+      calc(100% - max(0px, calc(var(--cy-br) - 2.59px))) 100%,
+      max(0px, calc(var(--cy-bl) - 2.59px)) 100%,
+      0 calc(100% - max(0px, calc(var(--cy-bl) - 2.59px)))
+    );
+  }
+  /* Build Mode quick-actions: let the chamfered tactical icon buttons float cleanly without an oval pill wrapper. */
+  :root[data-guild-theme="cyberpunk"] .pcr-build-actions {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
+    gap: 0.1875rem;
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-build-actions .pcr-btn {
+    --btn-h: 30px;
+    --btn-font: 14px;
+  }
   /* Short viewports scroll the modal host itself: fall back to a flat sheet so layers never drift */
   @media (max-height: 520px) {
     :root[data-guild-theme="cyberpunk"] .pcr-modal--fixed-height {

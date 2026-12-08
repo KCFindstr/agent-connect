@@ -378,7 +378,7 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 9. P0-1: Project Carpets, computed Guild Tables, and manual floor seat coordinates are strictly protected.
+  // 9. P0-1: Project Carpets and manual floor seat coordinates are strictly protected.
   {
     const world = makeWorld(makeDemoSnapshot());
     const furniture = getFurnitureManifest("fantasy");
@@ -386,10 +386,9 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
     const corePodId = world.snapshot.projects[0]?.id;
     assert(corePodId !== undefined, "demo snapshot has Core project pod");
     const coreBefore = layoutsBefore.find((layout) => layout.projectId === corePodId);
-    assert(coreBefore !== undefined && coreBefore.tableTile !== null, "Core pod has a computed Guild Table");
-    const coreTable = coreBefore.tableTile;
+    assert(coreBefore !== undefined, "Core pod has a computed layout");
 
-    // Import plants onto Core Project Carpet (1,1), Core Guild Table (3,4), and a live manual floor seat (6,4),
+    // Import plants onto Core Project Carpet (1,1) and a live manual floor seat (6,4),
     // plus one valid open lounge cell (10,8).
     const imported = validateLayoutImport(
       {
@@ -398,7 +397,6 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
         tiles: [],
         decor: [
           { assetId: "prop_plant", gx: 1, gz: 1, rot: 0 },
-          { assetId: "prop_plant", gx: coreTable.gx, gz: coreTable.gz, rot: 0 },
           { assetId: "prop_plant", gx: 6, gz: 4, rot: 0 },
           { assetId: "prop_arcade", gx: 10, gz: 8, rot: 0 },
         ],
@@ -409,18 +407,12 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       [{ gx: 6.5, gz: 4.5 }],
     );
     assert(imported.ok, "protected import validates cleanly");
-    assert(imported.plan.skippedDecorCount === 3, `expected 3 protected skips (carpet, guild table, seat), got ${imported.plan.skippedDecorCount}`);
+    assert(imported.plan.skippedDecorCount === 2, `expected 2 protected skips (carpet, seat), got ${imported.plan.skippedDecorCount}`);
     assert(imported.plan.appliedDecorCount === 1, "only unblocked lounge arcade is applied");
     const placed = imported.plan.edits.filter((e) => e.kind === "place_object");
     assert(placed.length === 1 && placed[0]?.kind === "place_object" && placed[0].object.assetId === "prop_arcade", "only prop_arcade placed");
 
     applyDemoBuildEdit(world, { kind: "batch", label: imported.plan.label, edits: imported.plan.edits });
-    const layoutsAfter = computePodLayouts(indexScene(world.snapshot, furniture), furniture);
-    const coreAfter = layoutsAfter.find((layout) => layout.projectId === corePodId);
-    assert(
-      coreAfter?.tableTile?.gx === coreTable.gx && coreAfter?.tableTile?.gz === coreTable.gz,
-      "Core Guild Table was never displaced",
-    );
     const hasDecorOnCarpet = world.snapshot.objects.some(
       (obj) => obj.kind === "decor" && obj.gx >= 1 && obj.gx < 6 && obj.gz >= 1 && obj.gz < 7,
     );
@@ -755,25 +747,25 @@ export async function runRoomPresetsTests(): Promise<{ passed: number }> {
       ],
     };
     const modernLayouts = computePodLayouts(indexScene(modernSnap, modernManifest), modernManifest);
-    const modernTable = modernLayouts[0]?.tableTile;
-    assert(modernTable !== null && modernTable !== undefined, "modern test layout produces a Guild Table");
-    const importAtModernTable = validateLayoutImport(
+    const modernRug = modernLayouts[0]?.rug;
+    assert(modernRug !== null && modernRug !== undefined, "modern test layout produces a project rug");
+    const importOnModernRug = validateLayoutImport(
       {
         schemaVersion: 1,
         exportedAt: "",
         tiles: [],
-        decor: [{ assetId: "prop_plant", gx: modernTable.gx, gz: modernTable.gz, rot: 0 }],
+        decor: [{ assetId: "prop_plant", gx: modernRug.minGx, gz: modernRug.minGz, rot: 0 }],
       },
       modernSnap,
-      "Modern pack table protection",
+      "Modern pack carpet protection",
       undefined,
       [],
       modernManifest,
     );
-    assert(importAtModernTable.ok, "modern pack import validates cleanly");
+    assert(importOnModernRug.ok, "modern pack import validates cleanly");
     assert(
-      importAtModernTable.plan.skippedDecorCount === 1,
-      `plant at active-pack Guild Table (${modernTable.gx},${modernTable.gz}) must be skipped`,
+      importOnModernRug.plan.skippedDecorCount === 1,
+      `plant on active-pack Project Carpet (${modernRug.minGx},${modernRug.minGz}) must be skipped`,
     );
     passed += 1;
   }

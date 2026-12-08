@@ -152,6 +152,7 @@ export function GuildModal({
     <GuildCloseButton onClick={onClose} />
   );
   const hasRibbon = header === undefined && title !== undefined;
+  const bodyAtTop = header === undefined && !hasRibbon && subHeader === undefined;
 
   return createPortal(
     <div
@@ -200,7 +201,7 @@ export function GuildModal({
           ) : null)}
         {subHeader ? <div className="relative z-[1] flex-none px-5 pt-3">{subHeader}</div> : null}
         {fixedHeight ? (
-          <div className={cx("pcr-modal-scroll-wrap relative flex min-h-0 flex-1 flex-col overflow-hidden", !footer && BODY_EDGE)}>
+          <div className={cx("pcr-modal-scroll-wrap relative flex min-h-0 flex-1 flex-col overflow-hidden", !footer && BODY_EDGE, bodyAtTop && "rounded-t-[inherit] pcr-modal-body--top")}>
             <div
               ref={bodyRef}
               onScroll={syncOverflow}
@@ -225,6 +226,7 @@ export function GuildModal({
             className={cx(
               "pcr-panel-body pcr-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4",
               !footer && BODY_EDGE,
+              bodyAtTop && "rounded-t-[inherit] pcr-modal-body--top",
               subHeader ? "pt-3" : undefined,
               bodyClassName,
             )}

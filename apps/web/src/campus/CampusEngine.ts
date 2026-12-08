@@ -33,7 +33,7 @@ import { CharacterLayer, type DropMarker } from "./CharacterLayer";
 import { DEFAULT_CONTACT_SHADOW } from "./constants";
 import { nearestFreeFloorPoint, planDragLanding, type DragLanding } from "./dragLanding";
 import { advanceFrameDeadline, pixelRatioForViewport, shouldRenderFrame, simulationSteps, targetFpsFor } from "./framePacing";
-import { FurnitureLayer, type PodTablePlacement } from "./FurnitureLayer";
+import { FurnitureLayer } from "./FurnitureLayer";
 import {
   baseFootprint,
   buildOccupancy,
@@ -168,7 +168,11 @@ const HIDDEN_ANCHOR: Readonly<OverlayAnchor> = Object.freeze({ x: 0, y: 0, visib
  */
 const POD_HOVER_GRACE_MS = 320;
 /** Time to move the pointer from a piece of furniture up onto its quick actions. */
-const BUILD_ACTIONS_GRACE_MS = 400;
+const BUILD_ACTIONS_GRACE_MS = 900;
+/** Delay before switching quick actions to a neighboring piece crossed inside the upward corridor. */
+const BUILD_ACTIONS_CORRIDOR_SWITCH_MS = 450;
+/** Corridor padding (CSS px) keeping quick actions locked while moving toward the floating bar. */
+const BUILD_ACTIONS_CORRIDOR_PAD_PX = 20;
 /** How long a blocked turn shows its red footprint. */
 const BLOCKED_TURN_FLASH_MS = 900;
 /** Short hover grace (ms) while crossing between a character rig and its expanded DOM stats card. */
@@ -281,7 +285,6 @@ export class CampusEngine {
   private scene: CampusSceneState = { snapshot: null, selection: EMPTY_CAMPUS_SELECTION, activityHints: {} };
   private index: SceneIndex = indexScene(null);
   private podLayouts: PodLayout[] = [];
-  private podTables: PodTablePlacement[] = [];
   private guildTheme: GuildTheme;
   private themeGen = 0;
   private vignetteCleanup: (() => void) | null = null;
@@ -350,7 +353,11 @@ export class CampusEngine {
   /** Build Mode: the furniture whose quick actions are showing, and whether the pointer is on them. */
   private buildActionsObjectId: ObjectId | null = null;
   private buildActionsHovered = false;
+  private buildActionsAnchor: { x: number; y: number } | null = null;
+  private lastBuildObjectHoverScreen: { x: number; y: number } | null = null;
   private buildActionsTimer: ReturnType<typeof setTimeout> | null = null;
+  private buildActionsSwitchTimer: ReturnType<typeof setTimeout> | null = null;
+  private buildActionsPendingObjectId: ObjectId | null = null;
   private blockedTurnTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly podHover = new HoverCardController<ProjectId>();
   /** Character hover/focus sources: 3D character billboard, DOM nameplate pointer hover, and keyboard focus. */
@@ -588,6 +595,7 @@ export class CampusEngine {
     if (this.destroyed) return;
     this.destroyed = true;
     if (this.buildActionsTimer !== null) clearTimeout(this.buildActionsTimer);
+    if (this.buildActionsSwitchTimer !== null) clearTimeout(this.buildActionsSwitchTimer);
     if (this.blockedTurnTimer !== null) clearTimeout(this.blockedTurnTimer);
     this.cancelExternalDrag();
     this.input?.destroy();
@@ -793,7 +801,7 @@ export class CampusEngine {
       }
     }
     this.clearHoverState();
-    this.callbacks.onOpenProjectShowcase?.(projectId);
+    this.callbacks.onOpenProjectTalk?.(projectId);
   }
 
   /** Update measured DOM dimensions of the floating Project Carpet card (ignoring stale reports from prior pods). */
@@ -1394,7 +1402,7 @@ export class CampusEngine {
     tileMap.setTiles(this.index.tiles, this.index.bounds);
     if (this.tileBrushStroke.size > 0) tileMap.setPreviewTiles(this.tileBrushStroke);
     furnitureLayer.setFocusObjects(this.interactiveObjectIds());
-    furnitureLayer.setObjects(this.index.objects, this.podTables);
+    furnitureLayer.setObjects(this.index.objects);
     tileMap.setPods(this.podLayouts, (id) => furnitureLayer.getObjectCenter(id));
     furnitureLayer.setSelectedObject(this.scene.selection.objectId);
     furnitureLayer.setMovingObject(this.activeDraft()?.movingObjectId ?? null);
@@ -1424,11 +1432,10 @@ export class CampusEngine {
     this.index = indexScene(this.scene.snapshot, furniture);
     if (this.buildActionsObjectId !== null && !this.index.objectsById.has(this.buildActionsObjectId)) this.dismissBuildActions();
     this.podLayouts = computePodLayouts(this.index, furniture);
-    this.podTables = this.podLayouts.flatMap((p) => (p.tableTile ? [{ projectId: p.projectId, tile: p.tableTile }] : []));
 
     const tilesChanged = layers.tileMap.setTiles(this.index.tiles, this.index.bounds);
     layers.furniture.setFocusObjects(this.interactiveObjectIds());
-    layers.furniture.setObjects(this.index.objects, this.podTables);
+    layers.furniture.setObjects(this.index.objects);
     this.applyViewportCulling(layers);
     const podsChanged = layers.tileMap.setPods(this.podLayouts, (id) => layers.furniture.getObjectCenter(id));
     if (tilesChanged || podsChanged) this.staticPassesDirty = true;
@@ -2130,7 +2137,14 @@ export class CampusEngine {
         continue;
       }
       if (item.kind === "build_actions") {
-        place(item.key, layers.furniture.getObjectTop(item.objectId), 0, -4);
+        const top = layers.furniture.getObjectScreenTop(item.objectId, (x, y, z) => this.camera.project(x, y, z));
+        // OverlayBuildActions includes a bottom hover bridge (`pb-2`), so `dy = 2` keeps the
+        // visible toolbar 6px above the furniture's visual top while removing any dead hover gap.
+        const x = top ? top.x : 0;
+        const y = top ? top.y + 2 : 0;
+        const visible = top !== null && isPointInViewport({ x, y }, viewport, 48);
+        this.buildActionsAnchor = visible ? { x, y } : null;
+        this.writeAnchor(item.key, visible ? x : HIDDEN_ANCHOR.x, visible ? y : HIDDEN_ANCHOR.y, visible, 0);
         continue;
       }
       if (item.kind === "bell_tag") {
@@ -2379,6 +2393,11 @@ export class CampusEngine {
         this.clearHoverState();
         this.callbacks.onSeatContextMenu?.(seatId, clientX, clientY);
       },
+      onProjectContextMenu: (projectId, clientX, clientY) => {
+        if (this.build.enabled) return;
+        this.clearHoverState();
+        this.callbacks.onProjectContextMenu?.(projectId, clientX, clientY);
+      },
       isBuildPlacing: () => this.status === "ready" && this.build.enabled && this.activeDraft() !== null && this.objectDragId === null,
       isTileBrushing: () =>
         this.status === "ready" && this.build.enabled && (this.isTileBrushDraft() || this.isRugDraft()) && this.objectDragId === null,
@@ -2435,6 +2454,9 @@ export class CampusEngine {
           this.podHover.armRelease(POD_HOVER_GRACE_MS, CampusEngine.monotonicNowMs());
         }
       }
+      if (this.build.enabled) {
+        this.syncBuildActionsHover(sx, sy, hit);
+      }
       return;
     }
     this.hoverSignature = signature;
@@ -2474,18 +2496,122 @@ export class CampusEngine {
         ? hit.objectId
         : null,
     );
-    this.setBuildActionsTarget(this.build.enabled && !this.activeDraft() && hit?.kind === "object" ? hit.objectId : null);
+    this.syncBuildActionsHover(sx, sy, hit);
     this.callbacks.onHoverChange?.(hit);
   }
 
-  /** Show quick actions over `objectId` now; hide them after a short grace unless the pointer is on them. */
+  /** Funnel from the last hover point on the active furniture piece up to its floating quick actions bar. */
+  private isPointerInBuildActionsCorridor(sx: number, sy: number): boolean {
+    const anchor = this.buildActionsAnchor;
+    if (!anchor) return false;
+    const x0 = anchor.x - 92;
+    const x1 = anchor.x + 92;
+    const y0 = anchor.y - 48;
+    const y1 = anchor.y + 6;
+    if (sx >= x0 - 8 && sx <= x1 + 8 && sy >= y0 - 8 && sy <= y1 + 8) return true;
+    const origin = this.lastBuildObjectHoverScreen;
+    if (!origin) return false;
+    const edges: Array<readonly [number, number, number, number]> = [];
+    if (origin.y > y1) edges.push([x0, y1, x1, y1]);
+    else if (origin.y < y0) edges.push([x0, y0, x1, y0]);
+    if (origin.x < x0) edges.push([x0, y0, x0, y1]);
+    else if (origin.x > x1) edges.push([x1, y0, x1, y1]);
+    if (edges.length === 0) return false;
+    const padSq = BUILD_ACTIONS_CORRIDOR_PAD_PX * BUILD_ACTIONS_CORRIDOR_PAD_PX;
+    for (const [ax, ay, bx, by] of edges) {
+      if (
+        CampusEngine.pointInTriangle(sx, sy, origin.x, origin.y, ax, ay, bx, by) ||
+        CampusEngine.pointToSegmentDistSq(sx, sy, origin.x, origin.y, ax, ay) <= padSq ||
+        CampusEngine.pointToSegmentDistSq(sx, sy, origin.x, origin.y, bx, by) <= padSq ||
+        CampusEngine.pointToSegmentDistSq(sx, sy, ax, ay, bx, by) <= padSq
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private clearBuildActionsSwitchTimer(): void {
+    if (this.buildActionsSwitchTimer !== null) clearTimeout(this.buildActionsSwitchTimer);
+    this.buildActionsSwitchTimer = null;
+    this.buildActionsPendingObjectId = null;
+  }
+
+  private syncBuildActionsHover(sx: number, sy: number, hit: CampusHitResult | null): void {
+    if (!this.build.enabled || this.activeDraft()) {
+      this.setBuildActionsTarget(null, true);
+      return;
+    }
+    const hitObjectId = hit?.kind === "object" ? hit.objectId : null;
+    if (hitObjectId !== null && hitObjectId === this.buildActionsObjectId) {
+      if (sx >= 0) this.lastBuildObjectHoverScreen = { x: sx, y: sy };
+      this.clearBuildActionsSwitchTimer();
+      this.setBuildActionsTarget(hitObjectId);
+      return;
+    }
+    if (this.buildActionsHovered) {
+      this.clearBuildActionsSwitchTimer();
+      if (this.buildActionsTimer !== null) {
+        clearTimeout(this.buildActionsTimer);
+        this.buildActionsTimer = null;
+      }
+      return;
+    }
+    const inCorridor = this.buildActionsObjectId !== null && sx >= 0 && this.isPointerInBuildActionsCorridor(sx, sy);
+    if (hitObjectId !== null) {
+      if (inCorridor) {
+        if (this.buildActionsTimer !== null) {
+          clearTimeout(this.buildActionsTimer);
+          this.buildActionsTimer = null;
+        }
+        if (this.buildActionsPendingObjectId !== hitObjectId) {
+          this.clearBuildActionsSwitchTimer();
+          this.buildActionsPendingObjectId = hitObjectId;
+          this.buildActionsSwitchTimer = setTimeout(() => {
+            this.buildActionsSwitchTimer = null;
+            const nextId = this.buildActionsPendingObjectId;
+            this.buildActionsPendingObjectId = null;
+            if (!this.buildActionsHovered && nextId !== null && this.build.enabled && !this.activeDraft()) {
+              this.setBuildActionsTarget(nextId);
+              if (this.lastPointer) this.lastBuildObjectHoverScreen = { ...this.lastPointer };
+            }
+          }, BUILD_ACTIONS_CORRIDOR_SWITCH_MS);
+        }
+        return;
+      }
+      this.clearBuildActionsSwitchTimer();
+      this.setBuildActionsTarget(hitObjectId);
+      this.lastBuildObjectHoverScreen = sx >= 0 ? { x: sx, y: sy } : null;
+      return;
+    }
+    this.clearBuildActionsSwitchTimer();
+    if (inCorridor) {
+      if (this.buildActionsTimer !== null) {
+        clearTimeout(this.buildActionsTimer);
+        this.buildActionsTimer = null;
+      }
+      return;
+    }
+    this.setBuildActionsTarget(null);
+  }
+
+  /** Show quick actions over `objectId` now; hide them after a generous grace unless the pointer is on them. */
   private setBuildActionsTarget(objectId: ObjectId | null, immediate = false): void {
     if (objectId !== null || immediate) {
       if (this.buildActionsTimer !== null) clearTimeout(this.buildActionsTimer);
       this.buildActionsTimer = null;
-      if (immediate) this.buildActionsHovered = false;
+      if (immediate) {
+        this.clearBuildActionsSwitchTimer();
+        this.buildActionsHovered = false;
+        this.buildActionsAnchor = null;
+        this.lastBuildObjectHoverScreen = null;
+      }
       if (objectId === this.buildActionsObjectId) return;
       this.buildActionsObjectId = objectId;
+      if (objectId === null) {
+        this.buildActionsAnchor = null;
+        this.lastBuildObjectHoverScreen = null;
+      }
       this.refreshOverlayItems();
       return;
     }
@@ -2499,9 +2625,12 @@ export class CampusEngine {
   /** The pointer entered or left the quick actions over a piece of furniture. */
   setBuildActionsHover(hovered: boolean): void {
     this.buildActionsHovered = hovered;
-    if (hovered && this.buildActionsTimer !== null) {
-      clearTimeout(this.buildActionsTimer);
-      this.buildActionsTimer = null;
+    if (hovered) {
+      this.clearBuildActionsSwitchTimer();
+      if (this.buildActionsTimer !== null) {
+        clearTimeout(this.buildActionsTimer);
+        this.buildActionsTimer = null;
+      }
     }
     if (!hovered) this.setBuildActionsTarget(null);
   }
@@ -2555,13 +2684,9 @@ export class CampusEngine {
         cb.onSelectObject?.(hit.objectId);
         cb.onInspectStation?.(hit.objectId);
         return;
-      case "pod_table":
-        this.clearHoverState();
-        cb.onOpenProjectTalk?.(hit.projectId);
-        return;
       case "pod_rug":
         this.clearHoverState();
-        cb.onOpenProjectShowcase?.(hit.projectId);
+        cb.onOpenProjectTalk?.(hit.projectId);
         return;
       default: {
         const sel = this.scene.selection;
@@ -3198,11 +3323,9 @@ export class CampusEngine {
     if (!this.activeDraft()) this.layers?.ghost.hide();
   }
 
-  /** Cells claimed by solid furniture and the Pods' Guild Tables. */
+  /** Cells claimed by solid furniture. */
   private furnitureOccupancy(furniture: FurnitureManifest, excludeObjectId: ObjectId | null): Map<string, ObjectId> {
-    const occupancy = buildOccupancy(this.index.objects, furniture, excludeObjectId);
-    for (const table of this.podTables) occupancy.set(cellKey(table.tile.gx, table.tile.gz), `pod-table:${table.projectId}`);
-    return occupancy;
+    return buildOccupancy(this.index.objects, furniture, excludeObjectId);
   }
 
   private setBuildPreview(preview: BuildPlacementPreview | null): void {

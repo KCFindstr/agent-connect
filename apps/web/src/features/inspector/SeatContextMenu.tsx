@@ -111,8 +111,8 @@ function SeatContextMenuBody({ request, seat }: { request: SeatContextRequest; s
       ref={menuRef}
       role="menu"
       aria-label={t("inspector.seatMenu", { name: seat.displayName })}
-      className={cx("pcr-menu w-max max-w-[min(16rem,calc(100vw-16px))] overflow-y-auto", place === null && "invisible")}
-      style={{ left: place?.left ?? request.x, top: place?.top ?? request.y, maxHeight: `calc(100dvh - ${2 * MARGIN_PX}px)` }}
+      className={cx("pcr-menu w-max max-w-[min(16rem,calc(100vw-16px))]", place === null && "invisible")}
+      style={{ left: place?.left ?? request.x, top: place?.top ?? request.y }}
       onContextMenu={(event) => event.preventDefault()}
       onKeyDown={onMenuKeyDown}
     >

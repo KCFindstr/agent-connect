@@ -35,7 +35,7 @@ export const enCampus = {
   "campus.overlay.inspect": "Inspect {name}",
   "campus.overlay.subagent": "{nickname} · {role}",
   "campus.overlay.preview": "Live preview",
-  "campus.projectTag.open": "Open {name} in the Project Showcase",
+  "campus.projectTag.open": "Open Project Talk for {name}",
   "campus.projectTag.seats": "Active seats: {count}",
   "campus.projectTag.crew": "{active}/{total} active",
   "campus.projectTag.seated": "{count} seated",
@@ -50,7 +50,7 @@ export const enCampus = {
   "campus.projectTag.spendToday": "{spent} today",
   "campus.projectTag.turnsThisHour": "{used} turns/hr",
   "campus.projectTag.turnOne": "1 turn/hr",
-  "campus.projectTag.manageCue": "Click to manage project",
+  "campus.projectTag.manageCue": "Click for Project Talk · Right-click for menu",
   "campus.nameplate.underMinute": "<1m",
   "campus.nameplate.minutes": "{count}m",
   "campus.nameplate.hours": "{count}h",
@@ -488,6 +488,8 @@ export const enCampus = {
 
   // ── projectTalk ───────────────────────────────────────────
   "projectTalk.title": "Project Talk",
+  "projectTalk.openSettings": "Project settings",
+  "project.contextMenu": "{name} project actions",
   "projectTalk.placeholder": "Talk to {name}… (/ for commands, @ to mention)",
   "projectTalk.send": "Send",
   "projectTalk.sending": "Sending…",

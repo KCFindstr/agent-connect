@@ -1,11 +1,10 @@
 /**
- * Pure snapshot → scene model derivation (no renderer): indexing, default room synthesis, rig family
- * resolution, Project Pod layouts (rug region, Guild Table, cable chain) and seat homes.
+ * Pure snapshot -> scene model derivation (no renderer): indexing, default room synthesis, rig family
+ * resolution, Project Pod layouts (rug region, cable chain) and seat homes.
  */
 import type {
   CampusSnapshot,
   DerivedAnimationState,
-  GridCoord,
   ObjectId,
   ProjectId,
   ProjectPod,
@@ -20,13 +19,10 @@ import { compareUtf8Bytes } from "../services/projectWorkspaces";
 import { resolvePortraitFamily } from "../ui";
 import { DEFAULT_ROOM_TILES, SEATABLE_STATION_KINDS } from "./constants";
 import {
-  buildOccupancy,
-  crewSlotPoints,
   placementCells,
   resolveItemSpec,
   rugBounds,
   seatPlacementFor,
-  type Occupancy,
   type SeatPlacement,
 } from "./furnitureGeometry";
 import { boundsOfCells, cellKey } from "./IsoMath";
@@ -157,8 +153,6 @@ export interface PodLayout {
   /** Continuous rug rectangle on the floor plane. */
   rug: GridBounds;
   center: GridPoint;
-  /** Free tile hosting the Pod Guild Table (Project-Talk), if one fits. */
-  tableTile: GridCoord | null;
   /** Desks wired together by the glowing cable bridge, in chain order. */
   deskChain: readonly ObjectId[];
 }
@@ -181,44 +175,6 @@ function nearestNeighbourChain(objects: readonly TownObject[]): ObjectId[] {
     current = bestIndex >= 0 ? remaining.splice(bestIndex, 1)[0] : undefined;
   }
   return chain.map((o) => o.id);
-}
-
-/**
- * Floor a Guild Table should leave open around one seated station: the 2×2 block between the sitter
- * and the camera (rooted at the seat for a back-3/4 sitter, at the station for a front-3/4 sitter)
- * plus every mini-chibi crew slot.
- */
-function seatKeepClearCells(station: TownObject, placement: SeatPlacement): GridCoord[] {
-  const stage = placement.isBack
-    ? { gx: Math.floor(placement.point.gx), gz: Math.floor(placement.point.gz) }
-    : { gx: station.gx, gz: station.gz };
-  const block = [stage, { gx: stage.gx + 1, gz: stage.gz }, { gx: stage.gx, gz: stage.gz + 1 }, { gx: stage.gx + 1, gz: stage.gz + 1 }];
-  const crew = crewSlotPoints(placement.crewOrigin).map((p) => ({ gx: Math.floor(p.gx), gz: Math.floor(p.gz) }));
-  return [...block, ...crew];
-}
-
-/** Nearest free tile to the rug centre, preferring tiles that keep sitters and their crews in view. */
-function findTableTile(
-  rug: GridBounds,
-  occupancy: Occupancy,
-  walkable: ReadonlySet<string>,
-  taken: ReadonlySet<string>,
-  keepClear: ReadonlySet<string>,
-): GridCoord | null {
-  const cx = (rug.minGx + rug.maxGx) / 2;
-  const cz = (rug.minGz + rug.maxGz) / 2;
-  let best: { tile: GridCoord; blocksView: boolean; dist: number } | null = null;
-  for (let gx = Math.floor(rug.minGx) - 1; gx <= Math.ceil(rug.maxGx); gx += 1) {
-    for (let gz = Math.floor(rug.minGz) - 1; gz <= Math.ceil(rug.maxGz); gz += 1) {
-      const key = cellKey(gx, gz);
-      if (!walkable.has(key) || occupancy.has(key) || taken.has(key)) continue;
-      const blocksView = keepClear.has(key);
-      const dist = Math.hypot(gx + 0.5 - cx, gz + 0.5 - cz);
-      const better = !best || (blocksView === best.blocksView ? dist < best.dist : best.blocksView);
-      if (better) best = { tile: { gx, gz }, blocksView, dist };
-    }
-  }
-  return best?.tile ?? null;
 }
 
 /**
@@ -258,14 +214,6 @@ function podRug(
 }
 
 export function computePodLayouts(index: SceneIndex, furniture: FurnitureManifest): PodLayout[] {
-  const occupancy = buildOccupancy(index.objects, furniture);
-  const keepClear = new Set<string>();
-  for (const obj of index.objects) {
-    const item = resolveItemSpec(furniture, obj.kind, obj.assetId);
-    const placement = item ? seatPlacementFor(item, obj) : null;
-    if (placement) for (const cell of seatKeepClearCells(obj, placement)) keepClear.add(cellKey(cell.gx, cell.gz));
-  }
-  const taken = new Set<string>();
   const layouts: PodLayout[] = [];
   const rugIdByProject = new Map(
     (index.snapshot?.projectWorkspaces ?? []).map((ws) => [ws.projectId, ws.rugObjectId ?? null] as const),
@@ -275,15 +223,12 @@ export function computePodLayouts(index: SceneIndex, furniture: FurnitureManifes
     const podObjects = index.objects.filter((o) => o.projectId === pod.id);
     const rug = podRug(podObjects, index.bounds, furniture, rugIdByProject.get(pod.id) ?? null);
     if (!rug) continue;
-    const tableTile = findTableTile(rug, occupancy, index.walkable, taken, keepClear);
-    if (tableTile) taken.add(cellKey(tableTile.gx, tableTile.gz));
     layouts.push({
       projectId: pod.id,
       accentColor: parseHexColor(pod.accentColor) ?? 0xc99342,
       shapeGlyph: pod.shapeGlyph,
       rug,
       center: { gx: (rug.minGx + rug.maxGx) / 2, gz: (rug.minGz + rug.maxGz) / 2 },
-      tableTile,
       deskChain: nearestNeighbourChain(podObjects.filter((o) => o.kind === "coding_desk" || o.kind === "browser_bay")),
     });
   }
@@ -314,10 +259,10 @@ export function computeSeatHome(
     if (placement) return { point: placement.point, placement, objectId: obj.id };
   }
   const layout = podLayouts.get(seat.projectId);
-  if (layout?.tableTile) {
+  if (layout) {
     const angle = (loungeSlot % LOUNGE_RING_SLOTS) * ((Math.PI * 2) / LOUNGE_RING_SLOTS) + Math.PI / 6;
     return {
-      point: { gx: layout.tableTile.gx + 0.5 + Math.cos(angle) * 0.95, gz: layout.tableTile.gz + 0.5 + Math.sin(angle) * 0.95 },
+      point: { gx: layout.center.gx + Math.cos(angle) * 0.95, gz: layout.center.gz + Math.sin(angle) * 0.95 },
       placement: null,
       objectId: null,
     };

@@ -116,6 +116,7 @@ export interface UiState extends PersistedUi {
   selectedChildId: string | null;
   inspectorTab: InspectorTab;
   seatContextMenu: { seatId: SeatId; x: number; y: number } | null;
+  projectContextMenu: { projectId: ProjectId; x: number; y: number } | null;
   /** Pending approval the Inspector chat should scroll to / highlight inline (HUD seal, roster, campus). */
   focusedApprovalId: ApprovalId | null;
   /** Monotonic counter bumped on each explicit approval-focus request so repeated clicks re-scroll (P2 #4). */
@@ -172,6 +173,8 @@ export interface UiActions {
   closeInspector: () => void;
   openSeatContextMenu: (seatId: SeatId, x: number, y: number) => void;
   closeSeatContextMenu: () => void;
+  openProjectContextMenu: (projectId: ProjectId, x: number, y: number) => void;
+  closeProjectContextMenu: () => void;
   clearFocusedApproval: () => void;
   setInspectorTab: (tab: InspectorTab) => void;
   selectChild: (childId: string | null, seatId?: SeatId) => void;
@@ -377,6 +380,7 @@ export function motionPreferenceOf(override: boolean | null): MotionPreference {
  */
 const SHELL_MODAL_RESET = {
   seatContextMenu: null,
+  projectContextMenu: null,
   zenMode: false,
   zenBeforePalette: false,
   paletteOpen: false,
@@ -432,6 +436,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   selectedChildId: null,
   inspectorTab: "chat",
   seatContextMenu: null,
+  projectContextMenu: null,
   focusedApprovalId: null,
   focusedApprovalNonce: 0,
   focusedTurn: null,
@@ -509,8 +514,10 @@ export const useUiStore = create<UiStore>()((set, get) => {
       const next = state.selectedSeatId === null ? state.workbench : closeSeatTabs(state.workbench, state.selectedSeatId);
       return { workbench: next, focusedApprovalId: null };
     }),
-  openSeatContextMenu: (seatId, x, y) => set({ seatContextMenu: { seatId, x, y } }),
+  openSeatContextMenu: (seatId, x, y) => set({ seatContextMenu: { seatId, x, y }, projectContextMenu: null }),
   closeSeatContextMenu: () => set({ seatContextMenu: null }),
+  openProjectContextMenu: (projectId, x, y) => set({ projectContextMenu: { projectId, x, y }, seatContextMenu: null }),
+  closeProjectContextMenu: () => set({ projectContextMenu: null }),
   clearFocusedApproval: () => set({ focusedApprovalId: null }),
   setInspectorTab: (tab) => set({ inspectorTab: tab, focusedApprovalId: null }),
   selectChild: (childId, targetSeatId) =>

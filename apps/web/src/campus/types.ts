@@ -687,7 +687,6 @@ export type CampusHitResult =
   | { kind: "seat"; seatId: SeatId }
   | { kind: "subagent"; parentSeatId: SeatId; childId: string }
   | { kind: "object"; objectId: ObjectId }
-  | { kind: "pod_table"; projectId: ProjectId }
   | { kind: "pod_rug"; projectId: ProjectId }
   | { kind: "tile"; gx: number; gz: number };
 
@@ -893,7 +892,8 @@ export interface CampusActionCallbacks {
   onOpenApprovals?: (seatId: SeatId) => void;
   onInspectStation?: (objectId: ObjectId) => void;
   onOpenProjectTalk?: (projectId: ProjectId) => void;
-  /** A Project Carpet (or its floating tag) was clicked outside Build Mode. */
+  /** A Project Carpet (or its floating tag) was right-clicked outside Build Mode. */
+  onProjectContextMenu?: (projectId: ProjectId, clientX: number, clientY: number) => void;
   onOpenProjectShowcase?: (projectId: ProjectId) => void;
   onCharacterDrop?: (drop: CharacterDropResult) => void;
   onBuildPreviewChange?: (preview: BuildPlacementPreview | null) => void;

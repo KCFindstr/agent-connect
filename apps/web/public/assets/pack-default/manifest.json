@@ -9,12 +9,12 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 151,
-    "totalBytes": 7089792,
+    "totalWebpCount": 156,
+    "totalBytes": 7921648,
     "countsByCategory": {
       "characters": 89,
       "tiles": 6,
-      "furniture": 46,
+      "furniture": 51,
       "portraits": 3,
       "icons": 7
     }
@@ -922,6 +922,14 @@
         "sha256": "801933ccf3f9e0de"
       },
       {
+        "id": "prop_aquarium_nw",
+        "file": "furniture/prop_aquarium_nw.webp",
+        "width": 296,
+        "height": 440,
+        "bytes": 149326,
+        "sha256": "97a7cdbbd81a89cf"
+      },
+      {
         "id": "prop_arcade_nw",
         "file": "furniture/prop_arcade_nw.webp",
         "width": 208,
@@ -962,12 +970,28 @@
         "sha256": "306f451f7bb01fc9"
       },
       {
+        "id": "prop_cafe_nw",
+        "file": "furniture/prop_cafe_nw.webp",
+        "width": 470,
+        "height": 502,
+        "bytes": 252148,
+        "sha256": "e2bc47f9245cceb8"
+      },
+      {
         "id": "prop_cat_tree",
         "file": "furniture/prop_cat_tree.webp",
         "width": 306,
         "height": 502,
         "bytes": 56736,
         "sha256": "4f57b9a4bc3bd132"
+      },
+      {
+        "id": "prop_cat_tree_nw",
+        "file": "furniture/prop_cat_tree_nw.webp",
+        "width": 306,
+        "height": 502,
+        "bytes": 161344,
+        "sha256": "9233a205deb58b23"
       },
       {
         "id": "prop_coffee_bar_nw",
@@ -1010,12 +1034,28 @@
         "sha256": "5790963d907c7a3c"
       },
       {
+        "id": "prop_lantern_nw",
+        "file": "furniture/prop_lantern_nw.webp",
+        "width": 147,
+        "height": 512,
+        "bytes": 61150,
+        "sha256": "69a7f4e1c4d00e0d"
+      },
+      {
         "id": "prop_plant",
         "file": "furniture/prop_plant.webp",
         "width": 398,
         "height": 512,
         "bytes": 80944,
         "sha256": "d8cbf050ba0cb71b"
+      },
+      {
+        "id": "prop_plant_nw",
+        "file": "furniture/prop_plant_nw.webp",
+        "width": 398,
+        "height": 512,
+        "bytes": 207888,
+        "sha256": "2820c9a8fd5bd458"
       },
       {
         "id": "prop_snack_bar_nw",

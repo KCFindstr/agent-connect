@@ -135,6 +135,7 @@ export function CampusCanvas({
       onOpenApprovals: (seatId) => callbacksRef.current?.onOpenApprovals?.(seatId),
       onInspectStation: (objectId) => callbacksRef.current?.onInspectStation?.(objectId),
       onOpenProjectTalk: (projectId) => callbacksRef.current?.onOpenProjectTalk?.(projectId),
+      onProjectContextMenu: (projectId, x, y) => callbacksRef.current?.onProjectContextMenu?.(projectId, x, y),
       onOpenProjectShowcase: (projectId) => callbacksRef.current?.onOpenProjectShowcase?.(projectId),
       onCharacterDrop: (drop) => callbacksRef.current?.onCharacterDrop?.(drop),
       onBuildPreviewChange: (preview) => callbacksRef.current?.onBuildPreviewChange?.(preview),
@@ -260,7 +261,15 @@ export function CampusCanvas({
           engine.activateProjectTag(projectId, clientX, clientY);
           return;
         }
+        callbacksRef.current?.onOpenProjectTalk?.(projectId);
+      },
+      onOpenProjectSettings: (projectId) => {
+        engine?.clearHoverState();
         callbacksRef.current?.onOpenProjectShowcase?.(projectId);
+      },
+      onProjectContextMenu: (projectId, x, y) => {
+        engine?.clearHoverState();
+        callbacksRef.current?.onProjectContextMenu?.(projectId, x, y);
       },
       onHoverProjectTag: (projectId) => engine?.setProjectTagHover(projectId),
       onMeasureProjectTag: (projectId, width, height) => engine?.setProjectTagSize(projectId, width, height),
@@ -292,7 +301,7 @@ export function CampusCanvas({
         tabIndex={status === "ready" ? 0 : -1}
         className="absolute inset-0 outline-none focus-visible:ring-[3px] focus-visible:ring-inset focus-visible:ring-sky"
       />
-      {engine ? <DomOverlayBridge channel={engine.overlay} disabled={status !== "ready"} {...overlayActions} /> : null}
+      {engine ? <DomOverlayBridge channel={engine.overlay} disabled={status !== "ready"} buildMode={buildMode.enabled} {...overlayActions} /> : null}
       {status !== "ready" ? <CampusStatusVeil status={status} /> : null}
     </div>
   );

@@ -587,6 +587,16 @@
   .pcr-toast:focus-within .pcr-toast-timer {
     animation-play-state: paused;
   }
+
+  /* Build Mode floating quick-actions pill (overridden to frameless tactical buttons in Cyberpunk). */
+  .pcr-build-actions {
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border-radius: 9999px;
+    border: 1.5px solid var(--color-gold);
+    background: color-mix(in srgb, var(--color-parchment-elevated) 95%, transparent);
+    box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+  }
 }
 
 @keyframes pcr-layouts-pop {

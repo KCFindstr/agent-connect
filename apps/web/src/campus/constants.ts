@@ -73,9 +73,6 @@ export const STATION_ITEM_BY_KIND: Readonly<Record<StationKind, string>> = Objec
   rug_pod: "rug_pod",
 });
 
-/** Item used for the per-pod Guild Table (Project-Talk). */
-export const POD_GUILD_TABLE_ITEM = "prop_cafe";
-
 /** Stations a character can be seated at (they expose a seat anchor). */
 export const SEATABLE_STATION_KINDS: ReadonlySet<StationKind> = new Set<StationKind>([
   "coding_desk",

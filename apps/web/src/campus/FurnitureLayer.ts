@@ -8,12 +8,11 @@
  * and passing walkers per pixel with no painter keys. Soft elliptical contact shadows, hover /
  * selection / drag-compatibility footprints live in the painter-ordered decal pass.
  */
-import type { AxialRotation, GridCoord, ObjectId, ProjectId, StationKind, TownObject } from "@acr/shared-types";
+import type { AxialRotation, GridCoord, ObjectId, StationKind, TownObject } from "@acr/shared-types";
 import { Group, Mesh, type MeshBasicMaterial, type Object3D, type Raycaster } from "three";
 
 import type { AssetPackLoader } from "./AssetPackLoader";
 import type { ScreenPoint } from "./CameraController";
-import { POD_GUILD_TABLE_ITEM } from "./constants";
 import { itemAnchorPoint, resolveItemSpec, type SeatPlacement } from "./furnitureGeometry";
 import { boundsOfCells, cellKey, gridToWorld, type IsoProjection } from "./IsoMath";
 import type { CampusPalette } from "./palette";
@@ -53,12 +52,7 @@ export interface FurnitureLayerDeps {
   shadow: { color: number; alpha: number; enabled: boolean };
 }
 
-export interface PodTablePlacement {
-  projectId: ProjectId;
-  tile: GridCoord;
-}
-
-type FurnitureSource = { kind: "object"; objectId: ObjectId } | { kind: "pod_table"; projectId: ProjectId };
+type FurnitureSource = { kind: "object"; objectId: ObjectId };
 
 interface PlacedSprite {
   quad: SpriteQuad;
@@ -97,7 +91,6 @@ export interface GlowPoint {
   hue: GlowHue;
 }
 
-const POD_TABLE_PREFIX = "pod-table:";
 const HIGHLIGHT_Y = ROOM_HEIGHTS.decal * 2.2;
 /** Minimum art alpha under the pointer for a sprite pixel to count as a hit. */
 const HIT_ALPHA = 0.3;
@@ -124,7 +117,7 @@ export class FurnitureLayer {
     this.decalRoot.name = "campus:furniture-decals";
   }
 
-  setObjects(objects: readonly TownObject[], podTables: readonly PodTablePlacement[]): void {
+  setObjects(objects: readonly TownObject[]): void {
     type Description = ReturnType<FurnitureLayer["describe"]>;
     const next = new Map<string, Description>();
     for (const obj of objects) {
@@ -136,13 +129,6 @@ export class FurnitureLayer {
       const item = resolveItemSpec(this.deps.furniture, obj.kind, obj.assetId);
       if (!item) continue;
       next.set(obj.id, this.describe({ kind: "object", objectId: obj.id }, obj.id, obj.kind, item, obj.gx, obj.gz, obj.rot));
-    }
-    const tableItem = this.deps.furniture.items[POD_GUILD_TABLE_ITEM];
-    if (tableItem) {
-      for (const table of podTables) {
-        const key = `${POD_TABLE_PREFIX}${table.projectId}`;
-        next.set(key, this.describe({ kind: "pod_table", projectId: table.projectId }, key, "decor", tableItem, table.tile.gx, table.tile.gz, 1));
-      }
     }
     for (const [key, entry] of this.placed) {
       const desc = next.get(key);
@@ -161,15 +147,14 @@ export class FurnitureLayer {
     this.applyFocus();
   }
 
-  /** These objects and every project table count as things you can click: the mood wash darkens them less. */
+  /** These objects count as things you can click: the mood wash darkens them less. */
   setFocusObjects(ids: ReadonlySet<ObjectId>): void {
     this.focusIds = ids;
     this.applyFocus();
   }
 
   setHover(hit: CampusHitResult | null): void {
-    this.hoverKey =
-      hit?.kind === "object" ? hit.objectId : hit?.kind === "pod_table" ? `${POD_TABLE_PREFIX}${hit.projectId}` : null;
+    this.hoverKey = hit?.kind === "object" ? hit.objectId : null;
   }
 
   setSelectedObject(objectId: ObjectId | null): void {
@@ -203,14 +188,39 @@ export class FurnitureLayer {
   }
 
   /**
-   * Above the top corner tile of a placed object's footprint, at the height of its tallest art (world
-   * space). Turns keep that corner in place (`anchorTurnedInPlace`), so the spot stays under the pointer.
+   * Visual top-centre of a placed object in screen space (horizontal centre of its rendered sprites,
+   * just above the silhouette's top edge, falling back to the footprint centre for flat floor items).
    */
-  getObjectTop(objectId: ObjectId): Vec3 | null {
+  getObjectScreenTop(
+    objectId: ObjectId,
+    project: (x: number, y: number, z: number) => { x: number; y: number; inFront: boolean },
+  ): { x: number; y: number } | null {
     const entry = this.placed.get(objectId);
     if (!entry) return null;
-    const height = Math.max(0, ...entry.sprites.map(({ topLeft }) => topLeft.y));
-    return { x: entry.bounds.minGx + 0.5, y: height, z: entry.bounds.minGz + 0.5 };
+    if (entry.sprites.length > 0) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const sprite of entry.sprites) {
+        const a = project(sprite.topLeft.x, sprite.topLeft.y, sprite.topLeft.z);
+        const b = project(sprite.bottomRight.x, sprite.bottomRight.y, sprite.bottomRight.z);
+        if (!a.inFront || !b.inFront) continue;
+        minX = Math.min(minX, a.x, b.x);
+        maxX = Math.max(maxX, a.x, b.x);
+        minY = Math.min(minY, a.y, b.y);
+        maxY = Math.max(maxY, a.y, b.y);
+      }
+      if (Number.isFinite(minX) && Number.isFinite(minY)) {
+        // Trim transparent PNG top padding (~6% of sprite height) so the bar hugs the art closely.
+        const topY = minY + (maxY - minY) * 0.06;
+        return { x: Math.round((minX + maxX) / 2), y: Math.round(topY) };
+      }
+    }
+    const cx = (entry.bounds.minGx + entry.bounds.maxGx) / 2;
+    const cz = (entry.bounds.minGz + entry.bounds.maxGz) / 2;
+    const p = project(cx, 0, cz);
+    return p.inFront ? { x: Math.round(p.x), y: Math.round(p.y) } : null;
   }
 
   /** Placed object (not a Guild Table) whose footprint covers tile `(gx, gz)`. */
@@ -435,13 +445,11 @@ export class FurnitureLayer {
   }
 
   private resultOf(entry: PlacedFurniture): CampusHitResult {
-    return entry.source.kind === "object"
-      ? { kind: "object", objectId: entry.source.objectId }
-      : { kind: "pod_table", projectId: entry.source.projectId };
+    return { kind: "object", objectId: entry.source.objectId };
   }
 
   private isMoving(entry: PlacedFurniture): boolean {
-    return entry.source.kind === "object" && entry.source.objectId === this.movingObjectId;
+    return entry.source.objectId === this.movingObjectId;
   }
 
   private rebuildPickables(): void {
@@ -457,10 +465,10 @@ export class FurnitureLayer {
 
   private applyOpacity(): void {
     for (const entry of this.placed.values()) {
-      const objectId = entry.source.kind === "object" ? entry.source.objectId : null;
+      const objectId = entry.source.objectId;
       let opacity = 1;
-      if (objectId !== null && objectId === this.movingObjectId) opacity = 0.3;
-      else if (this.compatibility && objectId !== null && this.compatibility.get(objectId) === false) opacity = 0.5;
+      if (objectId === this.movingObjectId) opacity = 0.3;
+      else if (this.compatibility && this.compatibility.get(objectId) === false) opacity = 0.5;
       else if (this.compatibility && entry.seat === null) opacity = 0.72;
       if (opacity === entry.opacity) continue;
       entry.opacity = opacity;
@@ -470,7 +478,7 @@ export class FurnitureLayer {
 
   private applyFocus(): void {
     for (const entry of this.placed.values()) {
-      const focus = entry.source.kind === "pod_table" || this.focusIds.has(entry.source.objectId);
+      const focus = this.focusIds.has(entry.source.objectId);
       for (const sprite of entry.sprites) sprite.quad.setFocus(focus);
     }
   }

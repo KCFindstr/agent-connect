@@ -37,7 +37,7 @@ export const zhCNCampus = {
   "campus.overlay.inspect": "查看 {name}",
   "campus.overlay.subagent": "{nickname} · {role}",
   "campus.overlay.preview": "实时预览",
-  "campus.projectTag.open": "在项目展厅中打开 {name}",
+  "campus.projectTag.open": "打开 {name} 的项目对话",
   "campus.projectTag.seats": "活跃席位：{count}",
   "campus.projectTag.crew": "{active}/{total} 活跃",
   "campus.projectTag.seated": "{count} 位就座",
@@ -52,7 +52,7 @@ export const zhCNCampus = {
   "campus.projectTag.spendToday": "今日 {spent}",
   "campus.projectTag.turnsThisHour": "本小时 {used} 轮",
   "campus.projectTag.turnOne": "本小时 1 轮",
-  "campus.projectTag.manageCue": "点击管理项目",
+  "campus.projectTag.manageCue": "点击打开项目对话 · 右键打开菜单",
   "campus.nameplate.underMinute": "不足 1 分钟",
   "campus.nameplate.minutes": "{count} 分钟",
   "campus.nameplate.hours": "{count} 小时",
@@ -490,6 +490,8 @@ export const zhCNCampus = {
 
   // ── projectTalk ───────────────────────────────────────────
   "projectTalk.title": "项目对话",
+  "projectTalk.openSettings": "项目设置",
+  "project.contextMenu": "{name} 项目操作",
   "projectTalk.placeholder": "和 {name} 说点什么…（/ 打开命令，@ 提及伙伴）",
   "projectTalk.send": "发送",
   "projectTalk.sending": "发送中…",

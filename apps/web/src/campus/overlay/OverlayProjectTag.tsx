@@ -1,5 +1,5 @@
 import type { ProjectId } from "@acr/shared-types";
-import { ArrowRight, BellRing, Coins, Folder, FolderTree, GitBranch, Hourglass, ScrollText, Users } from "lucide-react";
+import { ArrowRight, BellRing, Coins, Folder, FolderTree, GitBranch, Hourglass, ScrollText, Settings, Users } from "lucide-react";
 import type { ReactElement } from "react";
 import { useId } from "react";
 
@@ -11,6 +11,8 @@ import type { OverlayStateTone, ProjectTagOverlayItem } from "../types";
 export interface OverlayProjectTagProps {
   item: ProjectTagOverlayItem;
   onOpenProjectShowcase: (projectId: ProjectId, clientX: number, clientY: number) => void;
+  onOpenProjectSettings?: (projectId: ProjectId) => void;
+  onProjectContextMenu?: (projectId: ProjectId, clientX: number, clientY: number) => void;
   /** Pointer enter / leave, so crossing from the carpet onto the card keeps it open. */
   onHoverChange: (projectId: ProjectId | null) => void;
 }
@@ -29,7 +31,7 @@ const SEAT_DOT: Readonly<Record<OverlayStateTone, string>> = {
  * Uses phrasing content inside `<button>` with an `aria-describedby` telemetry summary, and stays
  * stationary on hover so the painted card never drifts outside its verified collision box.
  */
-export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }: OverlayProjectTagProps): ReactElement {
+export function OverlayProjectTag({ item, onOpenProjectShowcase, onOpenProjectSettings, onProjectContextMenu, onHoverChange }: OverlayProjectTagProps): ReactElement {
   const { t, locale } = useI18n();
   const descriptionId = useId();
   const visibleSeats = item.seatSummaries.slice(0, MAX_LISTED_SEATS);
@@ -76,22 +78,32 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }
   ];
 
   return (
-    <button
-      type="button"
-      onClick={(event) => onOpenProjectShowcase(item.projectId, event.clientX, event.clientY)}
+    <div
       onPointerEnter={() => onHoverChange(item.projectId)}
       onPointerLeave={() => onHoverChange(null)}
-      aria-label={t("campus.projectTag.open", { name: item.name })}
-      aria-describedby={descriptionId}
+      onContextMenu={(event) => {
+        if (!onProjectContextMenu) return;
+        event.preventDefault();
+        const bounds = event.currentTarget.getBoundingClientRect();
+        onProjectContextMenu(item.projectId, event.clientX || bounds.left, event.clientY || bounds.bottom);
+      }}
       className={cx(
         "pcr-project-tag-card group pointer-events-auto flex w-[min(276px,var(--overlay-max-w,276px))] -translate-x-1/2 flex-col overflow-hidden rounded-2xl",
         "border-2 border-gold-deep bg-parchment-elevated text-left text-ink shadow-lg",
-        "transition-[border-color,box-shadow] hover:border-oak hover:shadow-xl focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-sky",
+        "transition-[border-color,box-shadow] hover:border-oak hover:shadow-xl",
       )}
     >
       <span id={descriptionId} className="sr-only">
         {summaryParts.join(" · ")}
       </span>
+
+      <button
+        type="button"
+        onClick={(event) => onOpenProjectShowcase(item.projectId, event.clientX, event.clientY)}
+        aria-label={t("campus.projectTag.open", { name: item.name })}
+        aria-describedby={descriptionId}
+        className="flex w-full cursor-pointer flex-col text-left outline-none focus-visible:ring-[3px] focus-visible:ring-inset focus-visible:ring-sky"
+      >
 
       {/* Warm wood & gold dossier header */}
       <span className="flex items-start gap-2 border-b border-gold/55 bg-gradient-to-b from-gold-hi/40 via-vellum/85 to-vellum/60 px-3 py-2">
@@ -207,15 +219,33 @@ export function OverlayProjectTag({ item, onOpenProjectShowcase, onHoverChange }
         ) : null}
       </span>
 
-      {/* Subtle footer action cue */}
-      <span className="flex items-center justify-between border-t border-gold/35 bg-vellum/55 px-3 py-1.5 font-display text-[10.5px] font-extrabold text-ink-soft">
-        <span>{t("campus.projectTag.manageCue")}</span>
-        <ArrowRight
-          aria-hidden="true"
-          size={12}
-          className="flex-none text-gold-deep transition-transform group-hover:translate-x-0.5"
-        />
-      </span>
-    </button>
+      </button>
+
+      {/* Footer action bar: Project Talk + direct Project Settings button */}
+      <div className="flex items-center justify-between gap-1.5 border-t border-gold/35 bg-vellum/55 px-2.5 py-1.5 font-display text-[10.5px] font-extrabold text-ink-soft">
+        <button
+          type="button"
+          onClick={(event) => onOpenProjectShowcase(item.projectId, event.clientX, event.clientY)}
+          className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-left transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky"
+        >
+          <span className="truncate">{t("projectTalk.title")}</span>
+          <ArrowRight
+            aria-hidden="true"
+            size={12}
+            className="flex-none text-gold-deep transition-transform group-hover:translate-x-0.5"
+          />
+        </button>
+        {onOpenProjectSettings ? (
+          <button
+            type="button"
+            onClick={() => onOpenProjectSettings(item.projectId)}
+            className="inline-flex flex-none cursor-pointer items-center gap-1 rounded-md border border-gold/55 bg-parchment-elevated/85 px-2 py-0.5 text-[10.5px] font-extrabold text-ink transition-colors hover:border-gold-deep hover:bg-parchment-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky"
+          >
+            <Settings aria-hidden="true" size={11} className="flex-none text-gold-deep" />
+            <span>{t("projectTalk.openSettings")}</span>
+          </button>
+        ) : null}
+      </div>
+    </div>
   );
 }

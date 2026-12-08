@@ -28,6 +28,8 @@ export interface DomOverlayActions {
   onSelectSubagent: (parentSeatId: SeatId, childId: string) => void;
   onFocusSeat: (seatId: SeatId) => void;
   onOpenProjectShowcase: (projectId: ProjectId, clientX: number, clientY: number) => void;
+  onOpenProjectSettings?: (projectId: ProjectId) => void;
+  onProjectContextMenu?: (projectId: ProjectId, clientX: number, clientY: number) => void;
   /** Pointer entered (project) or left (`null`) the floating Project Carpet tag. */
   onHoverProjectTag: (projectId: ProjectId | null) => void;
   /** Measured CSS size of the rendered floating Project Carpet tag for 2D occlusion checks. */
@@ -52,6 +54,8 @@ export interface DomOverlayBridgeProps extends DomOverlayActions {
   channel: OverlayChannel;
   /** True while the WebGL renderer is booting, failed, or recovering from context loss. */
   disabled?: boolean;
+  /** True while Build Mode is active: non-build overlays pass pointer events through to furniture underneath. */
+  buildMode?: boolean;
   className?: string;
 }
 
@@ -90,7 +94,13 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
       return <OverlaySubagentBadge item={item} onSelectSubagent={actions.onSelectSubagent} />;
     case "project_tag":
       return (
-        <OverlayProjectTag item={item} onOpenProjectShowcase={actions.onOpenProjectShowcase} onHoverChange={actions.onHoverProjectTag} />
+        <OverlayProjectTag
+          item={item}
+          onOpenProjectShowcase={actions.onOpenProjectShowcase}
+          onOpenProjectSettings={actions.onOpenProjectSettings}
+          onProjectContextMenu={actions.onProjectContextMenu}
+          onHoverChange={actions.onHoverProjectTag}
+        />
       );
     case "bell_tag":
       return <OverlayBellTag item={item} />;
@@ -107,7 +117,7 @@ function renderItem(item: ProjectedOverlayItem, actions: DomOverlayActions): Rea
   }
 }
 
-export function DomOverlayBridge({ channel, disabled = false, className, ...actions }: DomOverlayBridgeProps): ReactElement {
+export function DomOverlayBridge({ channel, disabled = false, buildMode = false, className, ...actions }: DomOverlayBridgeProps): ReactElement {
   const items = useSyncExternalStore(channel.subscribe, channel.getItems, channel.getItems);
   const rootRef = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLDivElement>());
@@ -237,6 +247,7 @@ export function DomOverlayBridge({ channel, disabled = false, className, ...acti
           className={cx(
             "invisible absolute left-0 top-0 will-change-transform",
             item.kind === "nameplate" && item.hovered ? "z-[38]" : Z_BY_KIND[item.kind],
+            buildMode && item.kind !== "build_actions" && "pointer-events-none [&_*]:!pointer-events-none",
           )}
         >
           {renderItem(item, actions)}

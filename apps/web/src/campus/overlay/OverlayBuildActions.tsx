@@ -41,23 +41,27 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
   };
   return (
     <div
-      role="toolbar"
-      aria-label={t("build.quickActions")}
-      className="pointer-events-auto flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-full border-[1.5px] border-gold bg-parchment-elevated/95 p-1 shadow-md"
+      className="pointer-events-auto -translate-x-1/2 -translate-y-full pb-2"
       onPointerEnter={() => onHoverChange(true)}
       onPointerLeave={() => onHoverChange(false)}
     >
-      {turnButton(1, `${t("build.rotate")} (R)`, <RotateCw />)}
-      {turnButton(2, t("build.flip"), <FlipHorizontal2 />)}
-      <span role="status" className="sr-only">
-        {blocked !== null ? t("build.turnBlocked") : ""}
-      </span>
-      <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("build.move")} title={t("build.move")} onClick={() => onMove(item.objectId)}>
-        <Move />
-      </GuildButton>
-      <GuildButton size="xs" variant="ghost" iconOnly aria-label={removeLabel} title={removeLabel} onClick={() => onRemove(item.objectId)} className="text-rose-deep">
-        {item.sendsToStorage ? <Archive /> : <Trash2 />}
-      </GuildButton>
+      <div
+        role="toolbar"
+        aria-label={t("build.quickActions")}
+        className="pcr-build-actions flex items-center"
+      >
+        {turnButton(1, `${t("build.rotate")} (R)`, <RotateCw />)}
+        {turnButton(2, t("build.flip"), <FlipHorizontal2 />)}
+        <span role="status" className="sr-only">
+          {blocked !== null ? t("build.turnBlocked") : ""}
+        </span>
+        <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("build.move")} title={t("build.move")} onClick={() => onMove(item.objectId)}>
+          <Move />
+        </GuildButton>
+        <GuildButton size="xs" variant="ghost" iconOnly aria-label={removeLabel} title={removeLabel} onClick={() => onRemove(item.objectId)} className="text-rose-deep">
+          {item.sendsToStorage ? <Archive /> : <Trash2 />}
+        </GuildButton>
+      </div>
     </div>
   );
 }

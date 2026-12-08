@@ -134,7 +134,6 @@ export function collectProtectedStationCells(
   const layouts = computePodLayouts(index, activeFurniture);
   for (const layout of layouts) {
     for (const cell of cellsOfBounds(layout.rug)) blocked.add(cellKey(cell.gx, cell.gz));
-    if (layout.tableTile) blocked.add(cellKey(layout.tableTile.gx, layout.tableTile.gz));
   }
   const podById = new Map(layouts.map((layout) => [layout.projectId, layout] as const));
   const loungeSlots = new Map<ProjectId, number>();

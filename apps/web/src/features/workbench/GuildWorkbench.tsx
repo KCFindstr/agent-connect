@@ -203,7 +203,7 @@ function WorkbenchShell({ fullscreen, onContextMenu }: { fullscreen: boolean; on
         ) : (
           <PanelResizeHandle variant="edge-seam" label={t("common.resizePanel")} value={shownWidth} min={Math.min(WORKBENCH_MIN_DOCKED_WIDTH_PX, maxLive)} max={maxLive} handleProps={handleProps} />
         )}
-        <div className={cx("flex min-h-0 min-w-0 flex-1 overflow-clip rounded-[inherit]", !fullscreen && dragging && "pointer-events-none select-none")}>
+        <div className={cx("pcr-workbench-frame flex min-h-0 min-w-0 flex-1 overflow-clip rounded-[inherit]", !fullscreen && dragging && "pointer-events-none select-none")}>
           <WorkbenchColumns onContextMenu={onContextMenu} />
           <WorkbenchActivityRail />
         </div>

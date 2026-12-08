@@ -45,6 +45,7 @@ export function useCampusCallbacks(): CampusActionCallbacks {
         ui().openInspector(seatId, { childId: first?.childId ?? null, tab: "chat", approvalId: first?.approvalId ?? null });
       },
       onOpenProjectTalk: (projectId) => ui().openProjectTalk(projectId),
+      onProjectContextMenu: (projectId, x, y) => ui().openProjectContextMenu(projectId, x, y),
       onOpenProjectShowcase: (projectId) => ui().openProjectShowcase(projectId),
       onInspectStation: (objectId) => {
         const snapshot = guild().snapshot;

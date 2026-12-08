@@ -6,7 +6,7 @@
  * - primary click → select / build commit
  * - two touch pointers → pinch zoom; wheel → quantized zoom at the cursor, Shift + wheel → sideways pan
  */
-import type { SeatId } from "@acr/shared-types";
+import type { ProjectId, SeatId } from "@acr/shared-types";
 
 import type { CameraController } from "./CameraController";
 import { DRAG_THRESHOLD_PX } from "./constants";
@@ -17,6 +17,7 @@ export interface InputRouterHandlers {
   isInteractive?(): boolean;
   hitTest(sx: number, sy: number): CampusHitResult | null;
   onSeatContextMenu?(seatId: SeatId, clientX: number, clientY: number): void;
+  onProjectContextMenu?(projectId: ProjectId, clientX: number, clientY: number): void;
   /** Build Mode with an active placement draft (clicks commit, moves preview). */
   isBuildPlacing(): boolean;
   /** Build Mode with an active floor-brush draft (primary press/drag paints one atomic stroke). */
@@ -140,8 +141,13 @@ export class InputRouter {
     if (this.rightDrag || (this.handlers.isInteractive && !this.handlers.isInteractive())) return;
     const point = this.local(e);
     const hit = this.handlers.hitTest(point.x, point.y);
-    if (hit?.kind !== "seat") return;
-    const open = (): void => this.handlers.onSeatContextMenu?.(hit.seatId, e.clientX, e.clientY);
+    let open: (() => void) | null = null;
+    if (hit?.kind === "seat") {
+      open = () => this.handlers.onSeatContextMenu?.(hit.seatId, e.clientX, e.clientY);
+    } else if (hit?.kind === "pod_rug") {
+      open = () => this.handlers.onProjectContextMenu?.(hit.projectId, e.clientX, e.clientY);
+    }
+    if (!open) return;
     // Some platforms emit contextmenu on press. Wait for release so a right drag can still pan.
     if (this.rightPress) this.rightPress.openMenu = open;
     else open();
