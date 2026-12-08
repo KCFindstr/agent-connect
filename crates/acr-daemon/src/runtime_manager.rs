@@ -2513,6 +2513,14 @@ impl RuntimeManager {
                             {
                                 current_state = OperationState::Accepted;
                                 peer_items.clear();
+                                if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await
+                                {
+                                    crate::chat::broadcast_entry(
+                                        &self.events_tx,
+                                        self.store.daemon_epoch(),
+                                        entry,
+                                    );
+                                }
                                 if wake {
                                     self.note_agent_wake_started(&seat, &op).await;
                                 }

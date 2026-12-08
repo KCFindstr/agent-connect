@@ -41,6 +41,44 @@ impl From<OperationState> for ChatTurnStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatUserDelivery {
+    Sending,
+    Queued,
+    Delivered,
+    Canceled,
+    Failed,
+    Unknown,
+}
+
+impl ChatUserDelivery {
+    fn from_operation(state: OperationState, has_started: bool) -> Self {
+        match state {
+            OperationState::Queued => Self::Queued,
+            OperationState::Dispatching => Self::Sending,
+            OperationState::Accepted | OperationState::Cancelling | OperationState::Completed => {
+                Self::Delivered
+            }
+            OperationState::Interrupted => {
+                if has_started {
+                    Self::Delivered
+                } else {
+                    Self::Canceled
+                }
+            }
+            OperationState::Failed => {
+                if has_started {
+                    Self::Delivered
+                } else {
+                    Self::Failed
+                }
+            }
+            OperationState::Indeterminate => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -51,6 +89,8 @@ pub enum ChatContent {
     User {
         text: String,
         client_request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<ChatUserDelivery>,
     },
     Assistant {
         text: String,
@@ -218,7 +258,7 @@ async fn write_message(
 static CHAT_SELECT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let attachments = super::prompt_attachments::ATTACHMENTS_JSON_SQL;
     format!("SELECT c.*, CASE WHEN m.role = 'user' THEN {attachments} ELSE '[]' END AS attachments, m.role, m.content_md, t.tool_name, t.status AS tool_status, t.input_json, t.output_summary,
-            o.harness_turn_id, o.state AS operation_state, o.client_request_id, o.terminal_at, o.rewound_at
+            o.harness_turn_id, o.started_at_ms, o.state AS operation_state, o.client_request_id, o.terminal_at, o.rewound_at
      FROM chat_entries c
      LEFT JOIN messages m ON m.id = c.id
      LEFT JOIN tool_calls t ON t.tool_call_id = c.id
@@ -233,16 +273,22 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
     let mut updated_at: String = row.try_get("updated_at").map_err(storage)?;
     let content = match role.as_deref() {
         Some("user") => {
-            if let Some(state) = row
+            let operation_state = row
                 .try_get::<Option<&str>, _>("operation_state")
                 .map_err(storage)?
-            {
-                turn_status = parse_enum::<OperationState>(state)?.into();
+                .map(parse_enum::<OperationState>)
+                .transpose()?;
+            if let Some(state) = operation_state {
+                turn_status = state.into();
             }
-            if let Some(native) = row
+            let native_turn_id = row
                 .try_get::<Option<String>, _>("harness_turn_id")
-                .map_err(storage)?
-            {
+                .map_err(storage)?;
+            let started_at_ms = row
+                .try_get::<Option<i64>, _>("started_at_ms")
+                .map_err(storage)?;
+            let has_started = native_turn_id.is_some() || started_at_ms.is_some();
+            if let Some(native) = native_turn_id {
                 turn_id = native;
             }
             if let Some(terminal) = row
@@ -251,6 +297,8 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
             {
                 updated_at = terminal;
             }
+            let delivery =
+                operation_state.map(|state| ChatUserDelivery::from_operation(state, has_started));
             let request_id: Option<String> = row.try_get("client_request_id").map_err(storage)?;
             ChatContent::User {
                 text: row.try_get("content_md").map_err(storage)?,
@@ -258,6 +306,7 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                     crate::ids::validate_single_component_id("clientRequestId", id).is_ok()
                         && redact_sensitive_text(id) == *id
                 }),
+                delivery,
             }
         }
         Some("assistant") => ChatContent::Assistant {
@@ -594,5 +643,46 @@ impl SqliteStore {
         Ok(ChatHistoryAroundResult {
             entries: rows.iter().map(decode_entry).collect::<CoreResult<_>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_delivery_separates_canceled_queue_from_stopped_and_failed_turns() {
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Queued, false),
+            ChatUserDelivery::Queued
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Dispatching, false),
+            ChatUserDelivery::Sending
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Accepted, true),
+            ChatUserDelivery::Delivered
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Interrupted, false),
+            ChatUserDelivery::Canceled
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Interrupted, true),
+            ChatUserDelivery::Delivered
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Failed, true),
+            ChatUserDelivery::Delivered
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Failed, false),
+            ChatUserDelivery::Failed
+        );
+        assert_eq!(
+            ChatUserDelivery::from_operation(OperationState::Indeterminate, false),
+            ChatUserDelivery::Unknown
+        );
     }
 }

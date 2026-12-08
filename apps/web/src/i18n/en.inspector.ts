@@ -266,6 +266,7 @@ export const enInspector = {
   "chat.delivery.sending": "Sending…",
   "chat.delivery.queued": "Queued",
   "chat.delivery.delivered": "Delivered",
+  "chat.delivery.canceled": "Canceled",
   "chat.delivery.failed": "Not delivered",
   "chat.delivery.unknown": "Delivery unconfirmed",
 
@@ -278,7 +279,8 @@ export const enInspector = {
   "approvals.risk.medium": "Medium risk",
   "approvals.risk.high": "High risk",
   "approvals.choice.allow_once": "Approve",
-  "approvals.choice.allow_always": "Always approve in session",
+  "approvals.choice.allow_session": "Always approve in session",
+  "approvals.choice.allow_always": "Always approve",
   "approvals.choice.reject_once": "Deny",
   "approvals.choice.reject_always": "Always deny",
   "approvals.choice.cancel": "Cancel",

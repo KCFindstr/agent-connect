@@ -55,15 +55,28 @@ export function createArtifactFrameToken(): string {
   return `frame_${Math.random().toString(36).slice(2, 14)}_${Date.now().toString(36)}`;
 }
 
-export type InlineHtmlTheme = Pick<CSSStyleDeclaration, "color" | "fontFamily" | "fontSize" | "fontWeight" | "lineHeight">;
+export interface InlineHtmlTheme {
+  color: string;
+  colorScheme: "light" | "dark";
+  fontFamily: string;
+  fontSize: string;
+  fontWeight: string;
+  lineHeight: string;
+}
+
+export type InlineHtmlThemeInput = Pick<CSSStyleDeclaration, "color" | "fontFamily" | "fontSize" | "fontWeight" | "lineHeight"> & {
+  colorScheme?: string;
+};
 
 function safeCssValue(value: string, maxLength: number, disallowed: RegExp, fallback: string): string {
   return value.length > 0 && value.length <= maxLength && !disallowed.test(value) ? value : fallback;
 }
 
-export function sanitizeInlineHtmlTheme(theme: InlineHtmlTheme): InlineHtmlTheme {
+export function sanitizeInlineHtmlTheme(theme: InlineHtmlThemeInput): InlineHtmlTheme {
+  const colorScheme = typeof theme.colorScheme === "string" && /\bdark\b/i.test(theme.colorScheme) ? "dark" : "light";
   return {
     color: safeCssValue(theme.color, 128, /[^a-zA-Z0-9 #.,%()+/-]/, "CanvasText"),
+    colorScheme,
     fontFamily: safeCssValue(theme.fontFamily, 256, /[^a-zA-Z0-9 ,"'-]/, "system-ui"),
     fontSize: safeCssValue(theme.fontSize, 24, /[^0-9.px]/, "13px"),
     fontWeight: safeCssValue(theme.fontWeight, 12, /[^0-9.]/, "400"),
@@ -76,11 +89,17 @@ export interface InlineHtmlFrameOptions {
   theme: InlineHtmlTheme;
 }
 
-function buildHeadInjection(escapeToken?: string, inline?: InlineHtmlFrameOptions): string {
+export interface InlineHtmlSrcDocOptions {
+  heightToken: string;
+  theme: InlineHtmlThemeInput;
+}
+
+function buildHeadInjection(escapeToken?: string, inline?: InlineHtmlSrcDocOptions): string {
   let injected = CSP_META_TAG;
   if (inline && ARTIFACT_HEIGHT_TOKEN_RE.test(inline.heightToken)) {
-    const { color, fontFamily, fontSize, fontWeight, lineHeight } = sanitizeInlineHtmlTheme(inline.theme);
-    injected += `<style>:where(html,body){margin:0;padding:0;height:auto;background:transparent;color:${color};font-family:${fontFamily};font-size:${fontSize};font-weight:${fontWeight};line-height:${lineHeight};-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}:where(html){overflow-y:auto;}:where(body){display:flow-root;}:where(p){margin:0;}</style>`;
+    const { color, colorScheme, fontFamily, fontSize, fontWeight, lineHeight } = sanitizeInlineHtmlTheme(inline.theme);
+    injected += `<meta name="color-scheme" content="${colorScheme}">`;
+    injected += `<style>:where(html,body){margin:0;padding:0;height:auto;color-scheme:${colorScheme};background:transparent;color:${color};font-family:${fontFamily};font-size:${fontSize};font-weight:${fontWeight};line-height:${lineHeight};-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}:where(html){overflow-y:auto;}:where(body){display:flow-root;}:where(p){margin:0;}</style>`;
     injected += `<script data-height-token="${inline.heightToken}">${artifactHeightReporter}</script>`;
   }
   if (escapeToken && ARTIFACT_ESCAPE_TOKEN_RE.test(escapeToken)) {
@@ -183,7 +202,7 @@ function matchOpeningTagEnd(html: string, start: number, tagName: string): numbe
  * fullscreen modals) into an HTML document or fragment while preserving `<!doctype html>` standards
  * mode and ignoring spoofed tags inside leading comments.
  */
-export function buildSandboxedHtmlSrcDoc(rawHtml: string, escapeToken?: string, inline?: InlineHtmlFrameOptions): string {
+export function buildSandboxedHtmlSrcDoc(rawHtml: string, escapeToken?: string, inline?: InlineHtmlSrcDocOptions): string {
   const clean = rawHtml.startsWith("\uFEFF") ? rawHtml.slice(1) : rawHtml;
   const headInjection = buildHeadInjection(escapeToken, inline);
   let pos = skipWsAndComments(clean, 0);

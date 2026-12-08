@@ -25,10 +25,43 @@ export interface PeerDiffReviewInput {
   files?: readonly PeerDiffReviewFile[];
   roundPrompt?: string | null;
   omittedFiles?: number;
+  failedFiles?: number;
+  truncatedFiles?: number;
 }
 
-/** Leave headroom below the daemon's 2 MiB generated-artifact cap. */
-const MAX_DIFF_ARTIFACT_CHARS = 1_900_000;
+/** Leave headroom below the daemon's 2 MiB UTF-8 generated-artifact cap. */
+const MAX_DIFF_ARTIFACT_BYTES = 1_900_000;
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).length;
+}
+
+/** Slices `text` to at most `maxBytes` UTF-8 bytes without splitting a Unicode scalar value. */
+function sliceUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const size = utf8Encoder.encode(ch).length;
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += ch.length;
+  }
+  return text.slice(0, end);
+}
+
+function buildCompletenessNotes(input: PeerDiffReviewInput): string[] {
+  const omitted = input.omittedFiles && input.omittedFiles > 0 ? input.omittedFiles : 0;
+  const failed = input.failedFiles && input.failedFiles > 0 ? input.failedFiles : 0;
+  const truncatedFiles = input.truncatedFiles && input.truncatedFiles > 0 ? input.truncatedFiles : 0;
+  return [
+    ...(omitted > 0 ? [`[${omitted} binary or pruned ${omitted === 1 ? "file" : "files"} omitted.]`] : []),
+    ...(failed > 0 ? [`[${failed} ${failed === 1 ? "file" : "files"} failed to load and ${failed === 1 ? "is" : "are"} missing from this review.]`] : []),
+    ...(truncatedFiles > 0 ? [`[${truncatedFiles} file ${truncatedFiles === 1 ? "diff was" : "diffs were"} truncated by the daemon.]`] : []),
+  ];
+}
 
 /** Session cache so asking two peers to review the same round reuses one pinned diff artifact. */
 const pinnedRoundArtifacts = new Map<string, { content: string; artifact: WhiteboardArtifact }>();
@@ -80,24 +113,25 @@ export function buildPeerDiffArtifactTitle(input: PeerDiffReviewInput): string {
     : `${author} · ${files.length} files`;
 }
 
-/** Full unified diff text stored inside the generated review artifact (bounded safely under 2 MiB). */
+/** Full unified diff text stored inside the generated review artifact (bounded safely under 2 MiB UTF-8, including footer). */
 export function buildPeerDiffArtifactContent(
   input: PeerDiffReviewInput,
-  maxChars = MAX_DIFF_ARTIFACT_CHARS,
+  maxBytes = MAX_DIFF_ARTIFACT_BYTES,
 ): { content: string; truncated: boolean } {
   const files = resolveReviewFiles(input);
   const combined = buildCombinedDiff(files);
-  const truncated = combined.length > maxChars;
-  const body = combined.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/u, "");
-  const omitted = input.omittedFiles && input.omittedFiles > 0 ? input.omittedFiles : 0;
-  const footer = [
-    ...(omitted > 0 ? [`# [${omitted} binary or pruned ${omitted === 1 ? "file" : "files"} omitted.]`] : []),
-    ...(truncated ? ["# [Diff truncated at the 2 MiB artifact ceiling.]"] : []),
-  ];
-  return {
-    content: footer.length > 0 ? `${body}\n\n${footer.join("\n")}\n` : body,
-    truncated,
-  };
+  const baseFooter = buildCompletenessNotes(input).map((note) => `# ${note}`);
+  const baseSuffix = baseFooter.length > 0 ? `\n\n${baseFooter.join("\n")}\n` : "";
+  const full = `${combined}${baseSuffix}`;
+  if (utf8ByteLength(full) <= maxBytes) {
+    return { content: full, truncated: false };
+  }
+  const truncatedFooter = [...baseFooter, "# [Diff truncated at the 2 MiB artifact ceiling.]"];
+  const truncatedSuffix = `\n\n${truncatedFooter.join("\n")}\n`;
+  const bodyBudget = Math.max(0, maxBytes - utf8ByteLength(truncatedSuffix));
+  const body = sliceUtf8Bytes(combined, bodyBudget);
+  const content = body.length > 0 ? `${body}${truncatedSuffix}` : sliceUtf8Bytes(truncatedFooter.join("\n"), maxBytes);
+  return { content, truncated: true };
 }
 
 function formatAuthorRef(input: PeerDiffReviewInput): string {
@@ -114,13 +148,13 @@ export function buildPeerReviewArtifactPrompt(input: PeerDiffReviewInput, artifa
       ? `Please review the changes from ${author} to ${oneLine(files[0]!.relPath)} in the attached diff artifact${artifactTitle ? ` (${oneLine(artifactTitle)})` : ""}.`
       : `Please review the changes from ${author} in this round (${files.length} files: ${formatFileList(files)}) using the attached diff artifact${artifactTitle ? ` (${oneLine(artifactTitle)})` : ""}.`;
   const promptLine = input.roundPrompt ? oneLine(input.roundPrompt).slice(0, 240) : "";
-  const omitted = input.omittedFiles && input.omittedFiles > 0 ? input.omittedFiles : 0;
+  const notes = buildCompletenessNotes(input);
 
   return [
     heading,
     ...(promptLine ? [`Round prompt: ${promptLine}`] : []),
     "Focus on concrete bugs, regressions, and missing tests. List findings by severity with file and line references when possible. If you find no issues, say so and note any testing gaps. Leave the files unchanged.",
-    ...(omitted > 0 ? [`[${omitted} binary or pruned ${omitted === 1 ? "file" : "files"} omitted.]`] : []),
+    ...notes,
   ].join("\n\n");
 }
 
@@ -141,14 +175,14 @@ export function buildPeerDiffReviewPrompt({
   const diff = combined.slice(0, maxDiffChars).replace(/[\uD800-\uDBFF]$/u, "");
   const fence = "`".repeat(Math.max(3, ...(diff.match(/`+/g) ?? []).map((run) => run.length + 1)));
   const promptLine = input.roundPrompt ? oneLine(input.roundPrompt).slice(0, 240) : "";
-  const omitted = input.omittedFiles && input.omittedFiles > 0 ? input.omittedFiles : 0;
+  const notes = buildCompletenessNotes(input);
 
   return [
     heading,
     ...(promptLine ? [`Round prompt: ${promptLine}`] : []),
     "Focus on concrete bugs, regressions, and missing tests. List findings by severity with file and line references when possible. If you find no issues, say so and note any testing gaps. Leave the files unchanged.",
     `${fence}diff\n${diff}\n${fence}`,
-    ...(omitted > 0 ? [`[${omitted} binary or pruned ${omitted === 1 ? "file" : "files"} omitted.]`] : []),
+    ...notes,
     ...(truncated ? ["[Diff truncated. Review the excerpt above.]"] : []),
   ].join("\n\n");
 }

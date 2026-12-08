@@ -105,6 +105,7 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
       ? { reviewKey: diffReviewKey(entry.seatId, entry.turnId ?? entry.id, entry.filePath), title: pathBasename(entry.filePath), relPath: entry.filePath, projectId }
       : undefined;
   const stats = diffStats(entry.unifiedDiff);
+  const isSummaryOnly = entry.filePath === "" && !entry.unifiedDiff.includes("\n") && !/^(?:diff --git |@@ |[+-])/.test(entry.unifiedDiff);
   return (
     <Collapsible
       defaultOpen
@@ -115,7 +116,11 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
         </>
       }
     >
-      <DiffBlock unifiedDiff={entry.unifiedDiff} reviewTarget={reviewTarget} />
+      {isSummaryOnly ? (
+        <p className="rounded-xl border border-gold/35 bg-vellum/45 px-2.5 py-1.5 font-mono text-[12px] text-ink-soft">{entry.unifiedDiff}</p>
+      ) : (
+        <DiffBlock unifiedDiff={entry.unifiedDiff} reviewTarget={reviewTarget} />
+      )}
       {actions ? <div className="flex justify-end">{actions}</div> : null}
     </Collapsible>
   );

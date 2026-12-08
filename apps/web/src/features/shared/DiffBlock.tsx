@@ -29,6 +29,13 @@ export function diffStats(unifiedDiff: string): DiffStats {
     if (line.startsWith("+")) added += 1;
     else if (line.startsWith("-")) removed += 1;
   }
+  if (added === 0 && removed === 0) {
+    // Daemon turn summaries carry prose counts ("1 files changed, 1 lines added, 0 lines removed") instead of patch lines.
+    const summaryMatch = /(\d+)\s+lines?\s+added,\s*(\d+)\s+lines?\s+removed\b/i.exec(unifiedDiff);
+    if (summaryMatch) {
+      return { added: Number(summaryMatch[1]), removed: Number(summaryMatch[2]) };
+    }
+  }
   return { added, removed };
 }
 

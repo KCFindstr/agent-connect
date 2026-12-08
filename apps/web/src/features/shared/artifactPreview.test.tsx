@@ -308,6 +308,16 @@ export async function runArtifactPreviewTests(): Promise<{ passed: number }> {
     const withoutEsc = buildSandboxedHtmlSrcDoc(rawDoc);
     assert(!withoutEsc.includes("acr:artifact-escape"), "inline srcDoc omits Escape bridge when no token passed");
 
+    const darkInline = buildSandboxedHtmlSrcDoc("<div>Dawnlight Check</div>", undefined, {
+      heightToken: "height_abcdef12",
+      theme: { color: "rgb(230, 244, 255)", colorScheme: "dark", fontFamily: "sans-serif", fontSize: "13px", fontWeight: "400", lineHeight: "19px" },
+    });
+    assert(
+      darkInline.includes('<meta name="color-scheme" content="dark">') &&
+        darkInline.includes("color-scheme:dark;background:transparent;color:rgb(230, 244, 255);"),
+      "dark inline HTML srcDoc injects matching dark color-scheme so Chromium keeps the iframe transparent",
+    );
+
     const withEsc = buildSandboxedHtmlSrcDoc(rawDoc, "tok_abcdef1234");
     assert(withEsc.includes("acr:artifact-escape") && withEsc.includes("tok_abcdef1234"), "fullscreen srcDoc injects scoped Escape bridge");
     assert(isArtifactEscapeMessage({ type: "acr:artifact-escape", token: "tok_abcdef1234" }, "tok_abcdef1234"), "accepts matching Escape message");

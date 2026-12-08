@@ -1,3 +1,4 @@
+import { diffStats } from "./DiffBlock";
 import { parseUnifiedDiffLines } from "./diffHunkModel";
 
 export function runDiffHunkModelTests(): { passed: number } {
@@ -16,5 +17,15 @@ export function runDiffHunkModelTests(): { passed: number } {
   if (JSON.stringify(numbering) !== JSON.stringify(expected) || lines[7]?.text !== "+++added" || lines[7].index !== 7) {
     throw new Error("diffHunkModel: expected exact counters, source text and indices across hunks");
   }
-  return { passed: 1 };
+  const summaryStats = diffStats("1 files changed, 1 lines added, 0 lines removed");
+  const multiSummaryStats = diffStats("3 files changed, 12 lines added, 4 lines removed");
+  const patchStats = diffStats("--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n Line\n+Added");
+  if (
+    summaryStats.added !== 1 || summaryStats.removed !== 0 ||
+    multiSummaryStats.added !== 12 || multiSummaryStats.removed !== 4 ||
+    patchStats.added !== 1 || patchStats.removed !== 0
+  ) {
+    throw new Error("diffHunkModel: diffStats must parse both daemon prose summaries and unified diffs");
+  }
+  return { passed: 2 };
 }

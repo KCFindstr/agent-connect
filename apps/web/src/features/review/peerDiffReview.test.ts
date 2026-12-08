@@ -48,6 +48,29 @@ export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
     "Artifact-backed round prompt uses real @mention handle while full combined diff lives in the artifact",
   );
 
+  // Incomplete / daemon-truncated inputs are explicitly surfaced and UTF-8 multi-byte diffs respect the byte cap (including footer).
+  const partialRound = {
+    ...multiRound,
+    failedFiles: 1,
+    truncatedFiles: 2,
+  };
+  const partialPrompt = buildPeerReviewArtifactPrompt(partialRound, "Gemini · 2 files");
+  const partialArtifact = buildPeerDiffArtifactContent(partialRound).content;
+  assert(
+    partialPrompt.includes("1 file failed to load") &&
+      partialPrompt.includes("2 file diffs were truncated by the daemon") &&
+      partialArtifact.includes("# [1 file failed to load") &&
+      partialArtifact.includes("# [2 file diffs were truncated by the daemon"),
+    "Failed and daemon-truncated files are surfaced in both the prompt and artifact footer",
+  );
+  const cjkDiff = `+${"汉".repeat(120)}`;
+  const bounded = buildPeerDiffArtifactContent({ authorName: "Gemini", relPath: "src/i18n.ts", unifiedDiff: cjkDiff }, 160);
+  const byteLen = new TextEncoder().encode(bounded.content).length;
+  assert(
+    bounded.truncated && byteLen <= 160 && bounded.content.includes("Diff truncated at the 2 MiB artifact ceiling"),
+    `UTF-8 byte ceiling must bound multi-byte content including footer (got ${byteLen} bytes)`,
+  );
+
   const [home, other] = seedProjects();
   const [author] = seedSeats();
   assert(home && other && author, "Demo fixtures exist");

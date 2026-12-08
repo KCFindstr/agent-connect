@@ -244,7 +244,7 @@ export type { ProjectPodDraft } from "@acr/shared-types";
 export type ChatThreadKey = string;
 
 export type ChatAuthorKind = "human" | "agent" | "system";
-export type ChatDeliveryState = "sending" | "queued" | "delivered" | "failed" | "unknown";
+export type ChatDeliveryState = "sending" | "queued" | "delivered" | "canceled" | "failed" | "unknown";
 export type ToolCallStatus = "running" | "succeeded" | "failed";
 export type ChatTone = "info" | "success" | "warning" | "danger";
 

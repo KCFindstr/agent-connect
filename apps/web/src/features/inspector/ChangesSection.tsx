@@ -5,7 +5,7 @@
 import type { FileDiff, ProjectId, SeatId, SeatInstance, TurnChangeSet, WorkingTreeChanges, WorkingTreeFile } from "@acr/shared-types";
 import { ChevronDown, RefreshCw, Undo2, UserRoundSearch } from "lucide-react";
 import type { ReactElement } from "react";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { mentionHandle, toDaemonClientError } from "../../services";
@@ -67,8 +67,10 @@ function useTurnChanges(seatId: SeatId): { turns: readonly TurnChangeSet[] | nul
 }
 
 /** The folder's uncommitted changes, loaded when shown and on request. */
-export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined, active: boolean): { tree: WorkingTreeChanges | null; loading: boolean; refresh: () => void } {
-  const [tree, setTree] = useState<WorkingTreeChanges | null>(null);
+export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined, active: boolean): { tree: WorkingTreeChanges | null; loading: boolean; revision: number; refresh: () => void } {
+  const session = useGuildStore((state) => `${state.sessionGen}:${state.confirmedEpoch ?? "-"}`);
+  const key = `${session}:${projectId}:${seatId ?? ""}`;
+  const [state, setState] = useState<{ key: string; tree: WorkingTreeChanges | null; revision: number }>({ key: "", tree: null, revision: 0 });
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
@@ -83,10 +85,10 @@ export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined,
     void getClient()
       .getWorkingTreeChanges(seatId ? { projectId, seatId } : { projectId })
       .then((next) => {
-        if (!cancelled) setTree(next);
+        if (!cancelled) setState((prev) => ({ key, tree: next, revision: prev.revision + 1 }));
       })
       .catch(() => {
-        if (!cancelled) setTree(null);
+        if (!cancelled) setState((prev) => ({ key, tree: null, revision: prev.revision + 1 }));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -94,8 +96,8 @@ export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined,
     return () => {
       cancelled = true;
     };
-  }, [projectId, seatId, active, nonce]);
-  return { tree, loading, refresh };
+  }, [key, projectId, seatId, active, nonce]);
+  return { tree: state.key === key ? state.tree : null, loading, revision: state.key === key ? state.revision : 0, refresh };
 }
 
 function FilePath({ path, oldPath }: { path: string; oldPath: string | null }): ReactElement {
@@ -145,6 +147,7 @@ export function FileRow({
   binary,
   pruned = false,
   load,
+  refreshKey,
   reviewKey,
   projectId,
 }: {
@@ -156,23 +159,46 @@ export function FileRow({
   binary: boolean;
   pruned?: boolean;
   load: () => Promise<FileDiff>;
+  /** Incremented when the parent working tree refreshes, invalidating cached patches. */
+  refreshKey?: number;
   reviewKey: string;
   projectId: ProjectId;
 }): ReactElement {
   const { t } = useI18n();
   const bodyId = useId();
   const [open, setOpen] = useState(false);
-  const [diff, setDiff] = useState<FileDiff | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [diffState, setDiffState] = useState<{ rev: number | undefined; diff: FileDiff | null; error: string | null }>({
+    rev: refreshKey,
+    diff: null,
+    error: null,
+  });
+  const diff = diffState.rev === refreshKey ? diffState.diff : null;
+  const error = diffState.rev === refreshKey ? diffState.error : null;
+  const loadRef = useRef(load);
+  loadRef.current = load;
+
+  useEffect(() => {
+    if (!open || binary || pruned) return undefined;
+    if (diffState.rev === refreshKey && (diffState.diff !== null || diffState.error !== null)) return undefined;
+    let cancelled = false;
+    loadRef.current()
+      .then((next) => {
+        if (!cancelled) setDiffState({ rev: refreshKey, diff: next, error: null });
+      })
+      .catch((caught: unknown) => {
+        if (!cancelled) setDiffState({ rev: refreshKey, diff: null, error: toDaemonClientError(caught).message });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, binary, pruned, refreshKey, diffState.rev, diffState.diff, diffState.error]);
+
   const toggle = (): void => {
     const next = !open;
-    setOpen(next);
-    if (next && diff === null && !binary && !pruned) {
-      setError(null);
-      load()
-        .then(setDiff)
-        .catch((caught: unknown) => setError(toDaemonClientError(caught).message));
+    if (next && diff === null && error !== null) {
+      setDiffState({ rev: refreshKey, diff: null, error: null });
     }
+    setOpen(next);
   };
   return (
     <li className="min-w-0">
@@ -246,17 +272,26 @@ export function TurnGroup({
       );
       const files: PeerDiffReviewFile[] = [];
       let prunedCount = 0;
+      let failedCount = 0;
+      let truncatedCount = 0;
       for (const result of settled) {
-        if (result.status !== "fulfilled") continue;
+        if (result.status !== "fulfilled") {
+          failedCount += 1;
+          continue;
+        }
         if (result.value.diff.pruned) {
           prunedCount += 1;
           continue;
         }
+        if (result.value.diff.truncated) truncatedCount += 1;
         files.push({ relPath: result.value.relPath, unifiedDiff: result.value.diff.diff });
       }
       if (files.length === 0) {
         pushToast({ tone: "warning", title: t("changes.failed") });
         return;
+      }
+      if (failedCount > 0) {
+        pushToast({ tone: "warning", title: t("changes.failed") });
       }
       const omittedFiles = turn.files.length - reviewableFiles.length + prunedCount;
       const authorPod = findPod(useGuildStore.getState().snapshot, projectId);
@@ -268,6 +303,8 @@ export function TurnGroup({
         files,
         roundPrompt: prompt,
         ...(omittedFiles > 0 ? { omittedFiles } : {}),
+        ...(failedCount > 0 ? { failedFiles: failedCount } : {}),
+        ...(truncatedCount > 0 ? { truncatedFiles: truncatedCount } : {}),
       });
     } finally {
       setLoadingPeer(false);
@@ -381,7 +418,7 @@ function ByTurn({ seat }: { seat: SeatInstance }): ReactElement {
 
 function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }): ReactElement {
   const { t } = useI18n();
-  const { tree, loading, refresh } = useWorkingTree(seat.projectId, seat.seatId, active);
+  const { tree, loading, revision, refresh } = useWorkingTree(seat.projectId, seat.seatId, active);
   const calls = getClient();
   return (
     <div className="flex flex-col gap-1.5">
@@ -409,6 +446,7 @@ function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }):
               additions={file.additions}
               deletions={file.deletions}
               binary={file.binary}
+              refreshKey={revision}
               load={() => calls.getWorkingTreeFileDiff({ projectId: seat.projectId, seatId: seat.seatId, path: file.path })}
               reviewKey={diffReviewKey(seat.seatId, "uncommitted", file.path)}
               projectId={seat.projectId}

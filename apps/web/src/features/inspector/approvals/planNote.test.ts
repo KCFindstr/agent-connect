@@ -83,6 +83,31 @@ export async function runPlanNoteTests(): Promise<{ passed: number }> {
       standardZh.map((opt) => opt.label).join("|") === "批准|本会话始终批准|拒绝|取消",
       "real Codex offered choices localize cleanly into zh-CN",
     );
+    const acpApproval: ApprovalRecord = {
+      ...approval,
+      requestPayload: undefined,
+      allowedChoices: ["allow_once", "allow_always", "reject_once"] satisfies ApprovalChoice[],
+      offeredChoices: [
+        { choiceId: "opt_once", normalizedChoice: "allow_once", label: "Allow once" },
+        { choiceId: "opt_always_workspace", normalizedChoice: "allow_always", label: "Always allow in workspace" },
+        { choiceId: "opt_reject", normalizedChoice: "reject_once", label: "Reject" },
+      ],
+    };
+    const acpEn = decisionOptions(acpApproval, undefined, enT);
+    assert(
+      acpEn.map((opt) => opt.label).join("|") === "Allow once|Always allow in workspace|Reject",
+      "unknown/ACP vendor choiceIds preserve verbatim vendor scope labels instead of misstating session scope",
+    );
+    const fallbackApproval: ApprovalRecord = {
+      ...approval,
+      requestPayload: undefined,
+      allowedChoices: ["allow_once", "allow_always", "reject_once", "cancel"] satisfies ApprovalChoice[],
+      offeredChoices: [],
+    };
+    assert(
+      decisionOptions(fallbackApproval, undefined, enT).map((opt) => opt.label).join("|") === "Approve|Always approve|Deny|Cancel",
+      "generic fallback allow_always avoids falsely claiming session-only scope",
+    );
     const multiScopeApproval: ApprovalRecord = {
       ...approval,
       requestPayload: undefined,

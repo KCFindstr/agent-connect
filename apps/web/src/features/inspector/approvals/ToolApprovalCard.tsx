@@ -75,10 +75,24 @@ export interface DecisionOption {
   label: string;
 }
 
+/** Standard driver choice IDs whose exact scope semantics we know (Codex, Claude, Demo). */
+const KNOWN_CHOICE_LABEL_KEY: Readonly<Record<string, "approvals.choice.allow_once" | "approvals.choice.allow_session" | "approvals.choice.reject_once" | "approvals.choice.cancel">> = {
+  accept: "approvals.choice.allow_once",
+  allow: "approvals.choice.allow_once",
+  approved: "approvals.choice.allow_once",
+  acceptForSession: "approvals.choice.allow_session",
+  approved_for_session: "approvals.choice.allow_session",
+  decline: "approvals.choice.reject_once",
+  deny: "approvals.choice.reject_once",
+  denied: "approvals.choice.reject_once",
+  cancel: "approvals.choice.cancel",
+  abort: "approvals.choice.cancel",
+};
+
 /**
  * Only what the daemon allows: vendor choices within the authoritative allowed set, else that set itself.
- * Uses the concise localized label for standard 1:1 normalized choices, keeping verbatim vendor text when
- * multiple choices share a normalized kind (e.g. distinct scope rules) so users can still tell them apart.
+ * Applies concise localized copy only to known standard driver choice IDs where scope semantics are
+ * guaranteed, preserving verbatim vendor labels for ACP or custom choices whose scope is vendor-defined.
  */
 export function decisionOptions(approval: ApprovalRecord, view: ApprovalFullPayloadView | undefined, t: TranslateFn): DecisionOption[] {
   const allowed = authoritativeAllowedChoices(approval, view);
@@ -90,12 +104,16 @@ export function decisionOptions(approval: ApprovalRecord, view: ApprovalFullPayl
     for (const choice of filtered) {
       counts.set(choice.normalizedChoice, (counts.get(choice.normalizedChoice) ?? 0) + 1);
     }
-    return filtered.map((choice) => ({
-      key: `id:${choice.choiceId}`,
-      choiceId: choice.choiceId,
-      normalizedChoice: choice.normalizedChoice,
-      label: (counts.get(choice.normalizedChoice) ?? 0) === 1 ? t(`approvals.choice.${choice.normalizedChoice}`) : choice.label,
-    }));
+    return filtered.map((choice) => {
+      const knownKey = KNOWN_CHOICE_LABEL_KEY[choice.choiceId];
+      const useKnownLabel = knownKey !== undefined && (counts.get(choice.normalizedChoice) ?? 0) === 1;
+      return {
+        key: `id:${choice.choiceId}`,
+        choiceId: choice.choiceId,
+        normalizedChoice: choice.normalizedChoice,
+        label: useKnownLabel ? t(knownKey) : choice.label,
+      };
+    });
   }
   return allowed.map((choice) => ({ key: `n:${choice}`, choiceId: null, normalizedChoice: choice, label: t(`approvals.choice.${choice}`) }));
 }

@@ -268,6 +268,7 @@ export const zhCNInspector = {
   "chat.delivery.sending": "发送中…",
   "chat.delivery.queued": "已排队",
   "chat.delivery.delivered": "已送达",
+  "chat.delivery.canceled": "已取消",
   "chat.delivery.failed": "未送达",
   "chat.delivery.unknown": "送达状态未知",
 
@@ -280,7 +281,8 @@ export const zhCNInspector = {
   "approvals.risk.medium": "中风险",
   "approvals.risk.high": "高风险",
   "approvals.choice.allow_once": "批准",
-  "approvals.choice.allow_always": "本会话始终批准",
+  "approvals.choice.allow_session": "本会话始终批准",
+  "approvals.choice.allow_always": "始终批准",
   "approvals.choice.reject_once": "拒绝",
   "approvals.choice.reject_always": "始终拒绝",
   "approvals.choice.cancel": "取消",

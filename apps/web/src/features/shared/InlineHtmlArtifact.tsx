@@ -98,6 +98,7 @@ function HtmlFrame({ title, html, handle, escapeToken, inline, frameRef }: HtmlF
       title={title}
       sandbox={HTML_ARTIFACT_SANDBOX}
       referrerPolicy="no-referrer"
+      style={inline ? { colorScheme: inline.theme.colorScheme } : undefined}
       {...(src ? { src } : { srcDoc })}
       className={inline ? "block h-full w-full border-0 bg-transparent" : "h-full w-full border-0 bg-white"}
     />
@@ -265,8 +266,16 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
 
   useLayoutEffect(() => {
     if (!showInlineFrame || !sectionRef.current) return;
-    const next = sanitizeInlineHtmlTheme(getComputedStyle(sectionRef.current));
-    setTheme((current) => current?.color === next.color && current.fontFamily === next.fontFamily &&
+    const computed = getComputedStyle(sectionRef.current);
+    const next = sanitizeInlineHtmlTheme({
+      color: computed.color,
+      colorScheme: computed.colorScheme || (guildTheme === "cyberpunk" ? "dark" : "light"),
+      fontFamily: computed.fontFamily,
+      fontSize: computed.fontSize,
+      fontWeight: computed.fontWeight,
+      lineHeight: computed.lineHeight,
+    });
+    setTheme((current) => current?.color === next.color && current.colorScheme === next.colorScheme && current.fontFamily === next.fontFamily &&
       current.fontSize === next.fontSize && current.fontWeight === next.fontWeight && current.lineHeight === next.lineHeight ? current : next);
   }, [showInlineFrame, guildTheme, lightingMood]);
 

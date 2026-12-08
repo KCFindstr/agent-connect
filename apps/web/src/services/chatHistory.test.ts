@@ -102,6 +102,15 @@ export function runChatHistoryTests(): number {
   check(upsertThreadEntry(reconciled, threadKey, { ...optimistic, delivery: "queued" })[threadKey]?.[0]?.id === user.id, "an admission ack cannot replace an already settled prompt");
   check(mergeThreads({ [threadKey]: [settled] }, local)[threadKey]?.length === 1, "history hydration also reconciles the prompt");
   check(createChatProjection().shouldPublish(user), "prompt echoes are delivered for reconciliation");
+  const deliveryProjection = createChatProjection();
+  const queuedUser: ChatWireEntry = { ...user, id: "user-q", turnStatus: "streaming", delivery: "queued" };
+  const canceledUser: ChatWireEntry = { ...queuedUser, turnStatus: "interrupted", delivery: "canceled" };
+  const stoppedFailedUser: ChatWireEntry = { ...user, id: "user-stop", turnStatus: "failed", delivery: "delivered" };
+  check(deliveryProjection.shouldPublish(queuedUser) && deliveryProjection.shouldPublish(canceledUser), "same-timestamp queued -> canceled transition publishes");
+  const canceledUi = chatEntryForUi(canceledUser);
+  const stoppedUi = chatEntryForUi(stoppedFailedUser);
+  check(canceledUi.kind === "message" && canceledUi.delivery === "canceled", "canceled queued prompt reports canceled delivery");
+  check(stoppedUi.kind === "message" && stoppedUi.delivery === "delivered", "stopped already-started prompt stays delivered even when turn failed");
 
   // Companion boundary guards (shape + host-path redaction + vendor accountLabel openness).
   const publicHealth = {

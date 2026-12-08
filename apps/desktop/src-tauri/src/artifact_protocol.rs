@@ -348,6 +348,7 @@ pub(crate) enum ArtifactRoute {
 pub(crate) struct InlineHtmlFrameOptions {
     height_token: String,
     color: String,
+    color_scheme: String,
     font_family: String,
     font_size: String,
     font_weight: String,
@@ -528,6 +529,7 @@ fn safe_css_value(raw: &str, max_len: usize, allowed: impl Fn(u8) -> bool) -> Op
 fn parse_inline_frame_query(parsed: &tauri::Url) -> Option<Option<InlineHtmlFrameOptions>> {
     let mut height_token = None;
     let mut color = None;
+    let mut color_scheme = None;
     let mut font_family = None;
     let mut font_size = None;
     let mut font_weight = None;
@@ -541,6 +543,13 @@ fn parse_inline_frame_query(parsed: &tauri::Url) -> Option<Option<InlineHtmlFram
                 color = safe_css_value(&value, 128, |b| {
                     b.is_ascii_alphanumeric() || b" #.,%()+/-".contains(&b)
                 });
+            }
+            "colorScheme" => {
+                color_scheme = match value.as_ref() {
+                    "dark" => Some("dark".to_owned()),
+                    "light" => Some("light".to_owned()),
+                    _ => None,
+                };
             }
             "fontFamily" => {
                 font_family = safe_css_value(&value, 256, |b| {
@@ -556,6 +565,7 @@ fn parse_inline_frame_query(parsed: &tauri::Url) -> Option<Option<InlineHtmlFram
     Some(height_token.map(|height_token| InlineHtmlFrameOptions {
         height_token,
         color: color.unwrap_or_else(|| "CanvasText".to_owned()),
+        color_scheme: color_scheme.unwrap_or_else(|| "light".to_owned()),
         font_family: font_family.unwrap_or_else(|| "system-ui".to_owned()),
         font_size: font_size.unwrap_or_else(|| "13px".to_owned()),
         font_weight: font_weight.unwrap_or_else(|| "400".to_owned()),
@@ -817,6 +827,7 @@ fn build_head_injection(
     if let Some(InlineHtmlFrameOptions {
         height_token,
         color,
+        color_scheme,
         font_family,
         font_size,
         font_weight,
@@ -825,7 +836,8 @@ fn build_head_injection(
     {
         let reporter = include_str!("../../../web/src/features/shared/artifactHeightReporter.js");
         injected.push_str(&format!(
-            "<style>:where(html,body){{margin:0;padding:0;height:auto;background:transparent;\
+            "<meta name=\"color-scheme\" content=\"{color_scheme}\">\
+             <style>:where(html,body){{margin:0;padding:0;height:auto;color-scheme:{color_scheme};background:transparent;\
              color:{color};font-family:{font_family};font-size:{font_size};font-weight:{font_weight};line-height:{line_height};-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;}}\
              :where(html){{overflow-y:auto;}}:where(body){{display:flow-root;}}:where(p){{margin:0;}}</style>\
              <script data-height-token=\"{height_token}\">{reporter}</script>"
@@ -1644,6 +1656,25 @@ mod tests {
                 .is_none(),
             "Route B must never emit wildcard CORS headers"
         );
+    }
+
+    #[test]
+    fn inline_route_forwards_dark_color_scheme_and_sanitizes_invalid_values() {
+        let dark_uri = "http://acr-artifact.localhost/_inline%2Finl_12345678?heightToken=height_12345678&color=%23e6f4ff&colorScheme=dark";
+        let Some(ArtifactRoute::InlinePreview { inline, .. }) = parse_protocol_uri(dark_uri) else {
+            panic!("expected inline preview route");
+        };
+        let dark_html = prepare_html_artifact_document("<div>Hi</div>", false, None, None, inline.as_ref());
+        assert!(dark_html.contains(r#"<meta name="color-scheme" content="dark">"#));
+        assert!(dark_html.contains("color-scheme:dark;background:transparent;color:#e6f4ff;"));
+
+        let bad_uri = "http://acr-artifact.localhost/_inline%2Finl_12345678?heightToken=height_12345678&colorScheme=dark%3Bbackground%3Ared";
+        let Some(ArtifactRoute::InlinePreview { inline: bad_inline, .. }) = parse_protocol_uri(bad_uri) else {
+            panic!("expected inline preview route");
+        };
+        let fallback_html = prepare_html_artifact_document("<div>Hi</div>", false, None, None, bad_inline.as_ref());
+        assert!(fallback_html.contains(r#"<meta name="color-scheme" content="light">"#));
+        assert!(!fallback_html.contains("background:red"));
     }
 
     #[test]

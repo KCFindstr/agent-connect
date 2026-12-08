@@ -98,7 +98,7 @@ function WorkingTreeCard({
   active: boolean;
 }): ReactElement {
   const { t } = useI18n();
-  const { tree, loading, refresh } = useWorkingTree(projectId, seat?.seatId, active);
+  const { tree, loading, revision, refresh } = useWorkingTree(projectId, seat?.seatId, active);
   const calls = getClient();
 
   return (
@@ -158,6 +158,7 @@ function WorkingTreeCard({
               additions={file.additions}
               deletions={file.deletions}
               binary={file.binary}
+              refreshKey={revision}
               load={() =>
                 calls.getWorkingTreeFileDiff(
                   seat ? { projectId, seatId: seat.seatId, path: file.path } : { projectId, path: file.path },

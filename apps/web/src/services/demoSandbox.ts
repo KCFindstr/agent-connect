@@ -681,10 +681,16 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, userPaused: stopped }));
   };
 
-  const publishPrompt = (request: OperationAdmissionRequest, operationId: string, attachments: PromptAttachment[], turnId = operationId, failed = false): void => {
+  const publishPrompt = (
+    request: OperationAdmissionRequest,
+    operationId: string,
+    attachments: PromptAttachment[],
+    turnId = operationId,
+    delivery: "delivered" | "canceled" | "failed" = "delivered",
+  ): void => {
     if (request.input.kind !== "literal_prompt") return;
     scheduler.upsertChat(threadKeyForTarget(request.target), {
-      ...humanMessage(request.input.text, failed ? "failed" : "delivered"), id: operationId, turnId, clientRequestId: request.clientRequestId, attachments,
+      ...humanMessage(request.input.text, delivery), id: operationId, turnId, clientRequestId: request.clientRequestId, attachments,
     });
   };
 
@@ -695,7 +701,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     if (provider?.models.length && seat.modelSlug && !provider.models.some((entry) => entry.id === seat.modelSlug)) {
       emitter.emit({ kind: "harness_launch_rejected", daemonEpoch: world.snapshot.daemonEpoch, seatId,
         rejection: { code: "model_not_available", message: "The CLI rejected model " + seat.modelSlug + "." } });
-      publishPrompt(request, operationId, attachments, operationId, true);
+      publishPrompt(request, operationId, attachments, operationId, "failed");
       settleOperation(operationId, false);
       return;
     }
@@ -1043,7 +1049,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       if (!queued) return { outcome: "already_started" } as const;
       prompts.delete(operationId);
       cancelled.add(operationId);
-      publishPrompt(queued.request, operationId, queued.record.attachments, operationId, true);
+      publishPrompt(queued.request, operationId, queued.record.attachments, operationId, "canceled");
       settleOperation(operationId, false);
       publishQueue(queued.record.seatId);
       return { outcome: "cancelled" } as const;

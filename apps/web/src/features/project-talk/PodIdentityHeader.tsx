@@ -7,12 +7,16 @@ import { useI18n } from "../../i18n";
 import { latestArtifactBranch } from "../../services";
 import { useActiveSeatCounts, useGuildStore, projectCoordinator, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton, PodShapeGlyph } from "../../ui";
+import { useWorkingTree } from "../inspector/ChangesSection";
 
 export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
   const { t } = useI18n();
   const counts = useActiveSeatCounts(pod.id);
   const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, pod.id));
-  const branch = useGuildStore((state) => latestArtifactBranch(state.whiteboardsByProject[pod.id]));
+  const canReadGit = useGuildStore((state) => state.capabilities.diffReview) && Boolean(pod.repoPath);
+  const { tree } = useWorkingTree(pod.id, undefined, canReadGit);
+  const artifactBranch = useGuildStore((state) => latestArtifactBranch(state.whiteboardsByProject[pod.id]));
+  const branch = (tree?.git ? tree.branch : null) ?? artifactBranch;
 
   return (
     <div className="flex flex-col gap-2">

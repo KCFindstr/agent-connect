@@ -19,8 +19,10 @@ interface ChatWireEntryBase {
   attachments?: PromptAttachment[];
 }
 
+export type ChatUserDelivery = "sending" | "queued" | "delivered" | "canceled" | "failed" | "unknown";
+
 export type ChatWireEntry = ChatWireEntryBase & (
-  | { kind: "user"; text: string; clientRequestId: string | null }
+  | { kind: "user"; text: string; clientRequestId: string | null; delivery?: ChatUserDelivery }
   | { kind: "assistant"; text: string; authorLabel: string }
   | { kind: "tool_call"; toolName: string; input: string; output: string | null; succeeded: boolean | null }
   | { kind: "diff"; summary: string }

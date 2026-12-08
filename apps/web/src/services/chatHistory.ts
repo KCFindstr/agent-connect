@@ -38,7 +38,7 @@ export function createChatProjection() {
         const oldTime = comparableTime(previous.updatedAt);
         const newTime = comparableTime(entry.updatedAt);
         const settledUserEntry = previous.kind === "user" && entry.kind === "user" &&
-          previous.turnStatus === "streaming" && entry.turnStatus !== "streaming";
+          ((previous.turnStatus === "streaming" && entry.turnStatus !== "streaming") || previous.delivery !== entry.delivery);
         if (oldTime > newTime || (oldTime === newTime && !settledUserEntry)) return false;
       }
       live.delete(entry.id);
@@ -70,7 +70,7 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
       return {
         ...base, kind: "message", author: "human", authorLabel: "Guild Master", seatId: null, text: entry.text,
         ...(entry.clientRequestId === null ? {} : { clientRequestId: entry.clientRequestId }),
-        delivery: turnStatus === "failed" ? "failed" : turnStatus === "indeterminate" ? "unknown" : "delivered",
+        delivery: entry.delivery ?? (turnStatus === "failed" ? "failed" : turnStatus === "indeterminate" ? "unknown" : "delivered"),
       };
     case "assistant":
       return {

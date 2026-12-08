@@ -592,6 +592,7 @@ impl SqliteStore {
                         content: ChatContent::User {
                             text,
                             client_request_id: None,
+                            delivery: None,
                         },
                     },
                 )
