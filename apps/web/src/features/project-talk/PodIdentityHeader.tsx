@@ -1,12 +1,12 @@
 /** Pod identity: shape glyph, repo path, branch, active seats, Chief of Staff, collaboration chip. */
 import type { ProjectPod } from "@acr/shared-types";
-import { FolderGit2, GitBranch, Users } from "lucide-react";
+import { FolderGit2, GitBranch, Settings, Users } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import { latestArtifactBranch } from "../../services";
-import { useActiveSeatCounts, useGuildStore, projectCoordinator } from "../../stores";
-import { GuildBadge, PodShapeGlyph } from "../../ui";
+import { useActiveSeatCounts, useGuildStore, projectCoordinator, useUiStore } from "../../stores";
+import { GuildBadge, GuildButton, PodShapeGlyph } from "../../ui";
 
 export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
   const { t } = useI18n();
@@ -24,6 +24,17 @@ export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
             {coordinator ? t("projectTalk.coordinator", { name: coordinator.displayName }) : t("projectTalk.noCoordinator")}
           </p>
         </div>
+        <GuildButton
+          size="xs"
+          variant="ghost"
+          iconOnly
+          aria-label={t("projectTalk.openSettings")}
+          title={t("projectTalk.openSettings")}
+          onClick={() => useUiStore.getState().openProjectShowcase(pod.id)}
+          className="flex-none"
+        >
+          <Settings size={15} />
+        </GuildButton>
       </div>
       <dl className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1 text-[12.5px]">
         <dt className="flex items-center gap-1 font-bold text-ink-muted">

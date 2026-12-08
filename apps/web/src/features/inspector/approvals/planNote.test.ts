@@ -1,13 +1,14 @@
 /** "Keep planning" on a plan carries an optional note; Approve never does. */
-import type { ApprovalDecisionRequest } from "@acr/shared-types";
+import type { ApprovalChoice, ApprovalDecisionRequest, ApprovalRecord } from "@acr/shared-types";
 
+import { translate } from "../../../i18n";
 import { createDemoSandboxClient } from "../../../services/demoSandbox";
 import type { DaemonClient } from "../../../services/types";
 import { collectPendingApprovals } from "../../../stores/selectors";
 import { installClient } from "../../../stores/guild/support";
 import { useGuildStore } from "../../../stores/guildStore";
 import { useToastStore } from "../../../ui";
-import { planNoteOf } from "./ToolApprovalCard";
+import { decisionOptions, planNoteOf } from "./ToolApprovalCard";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`planNote: ${message}`);
@@ -56,6 +57,47 @@ export async function runPlanNoteTests(): Promise<{ passed: number }> {
     const approve = await decide("allow_once", "Ignored");
     assert(approve?.choice === "allow_once" && !("note" in approve), "Approve never sends a note");
     assert(useToastStore.getState().toasts.every((toast) => toast.tone !== "danger"), "no error was shown");
+    passed += 1;
+
+    const enT = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]): string => translate("en", key, params);
+    const zhT = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]): string => translate("zh-CN", key, params);
+    const codexApproval: ApprovalRecord = {
+      ...approval,
+      requestPayload: undefined,
+      allowedChoices: ["allow_once", "allow_always", "reject_once", "cancel"] satisfies ApprovalChoice[],
+      offeredChoices: [
+        { choiceId: "accept", normalizedChoice: "allow_once", label: "Allow once" },
+        { choiceId: "acceptForSession", normalizedChoice: "allow_always", label: "Allow for session" },
+        { choiceId: "decline", normalizedChoice: "reject_once", label: "Decline" },
+        { choiceId: "cancel", normalizedChoice: "cancel", label: "Cancel turn" },
+      ],
+    };
+    const standardEn = decisionOptions(codexApproval, undefined, enT);
+    assert(
+      standardEn.map((opt) => `${opt.choiceId}:${opt.label}`).join("|") ===
+        "accept:Approve|acceptForSession:Always approve in session|decline:Deny|cancel:Cancel",
+      "real Codex offered choices use concise localized labels while keeping opaque choiceIds",
+    );
+    const standardZh = decisionOptions(codexApproval, undefined, zhT);
+    assert(
+      standardZh.map((opt) => opt.label).join("|") === "批准|本会话始终批准|拒绝|取消",
+      "real Codex offered choices localize cleanly into zh-CN",
+    );
+    const multiScopeApproval: ApprovalRecord = {
+      ...approval,
+      requestPayload: undefined,
+      allowedChoices: ["allow_always", "reject_once"] satisfies ApprovalChoice[],
+      offeredChoices: [
+        { choiceId: "allow_dir", normalizedChoice: "allow_always", label: "Allow in /tmp" },
+        { choiceId: "allow_all", normalizedChoice: "allow_always", label: "Allow everywhere" },
+        { choiceId: "deny", normalizedChoice: "reject_once", label: "Decline" },
+      ],
+    };
+    const multiEn = decisionOptions(multiScopeApproval, undefined, enT);
+    assert(
+      multiEn.map((opt) => opt.label).join("|") === "Allow in /tmp|Allow everywhere|Deny",
+      "duplicate normalizedChoice variants keep verbatim vendor labels so users can tell them apart",
+    );
     passed += 1;
   } finally {
     client.dispose();

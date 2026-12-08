@@ -8,9 +8,10 @@ import { useEffect } from "react";
 import { getActiveFocusScope, isImeComposing } from "../../hooks";
 import { isTauriAvailable } from "../../services";
 import { INTERFACE_SCALES, liveSeats, useGuildStore, useUiStore } from "../../stores";
-import { useActivityStore } from "../../stores/activityStore";
 import { useWindowFullscreenStore } from "../settings/windowFullscreen";
+import { isWorkbenchVisible } from "../workbench/workbenchChrome";
 import { cycleActiveGroupTab } from "../workbench/workbenchReducer";
+import { activeWorkbenchGroup, activeWorkbenchTab } from "../workbench/workbenchSelectors";
 
 /** Desktop WebView accelerators with no meaning here: save, find next, history, view source, open, new window. */
 const NATIVE_CHORDS = new Set(["s", "g", "h", "u", "o", "n", "shift+s", "shift+o", "shift+n"]);
@@ -134,9 +135,16 @@ export function runIdeShortcut(chord: string): boolean {
     case "shift+b":
       ui.setBuildMode(!ui.buildModeEnabled);
       return true;
-    case "j":
-      useActivityStore.getState().toggleDrawer();
+    case "j": {
+      const activeGroup = activeWorkbenchGroup(ui.workbench);
+      const activeTab = activeWorkbenchTab(ui.workbench);
+      if (isWorkbenchVisible(ui) && activeGroup && activeTab?.kind === "activity") {
+        ui.closeWorkbenchTab(activeGroup.id, activeTab.id);
+      } else {
+        ui.openActivity();
+      }
       return true;
+    }
     case "`":
       if (ui.zenMode || ui.buildModeEnabled) return false;
       ui.setQuickPromptExpanded(!ui.quickPromptExpanded);

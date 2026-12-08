@@ -45,6 +45,8 @@ export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
       return `file:${tab.projectId ?? ""}:${tab.seatId ?? "_root"}:${tab.relPath ?? "unknown"}`;
     case "activity":
       return `activity:${tab.projectId ?? "global"}`;
+    case "roster":
+      return "roster:global";
   }
 }
 

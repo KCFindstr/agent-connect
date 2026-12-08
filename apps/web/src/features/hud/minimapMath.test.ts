@@ -203,19 +203,20 @@ export function runMinimapMathTests(): { passed: number } {
     assert(useUiStore.getState().zenMode === false, "opening palette exits Zen Mode");
     useUiStore.getState().setPaletteOpen(false);
 
-    // Entering Build Mode closes Activity Drawer, and opening Activity Drawer exits Build Mode & Zen.
-    useActivityStore.getState().openDrawer();
-    assert(useActivityStore.getState().open === true, "Activity Drawer opens");
+    // Entering Build Mode hides the Activity workbench tab, and opening Activity exits Build Mode & Zen.
+    useUiStore.getState().openActivity();
+    assert(useActivityStore.getState().viewing === true, "Activity workbench tab opens");
     useUiStore.getState().setBuildMode(true);
-    assert(useActivityStore.getState().open === false, "entering Build Mode closes Activity Drawer");
-    useActivityStore.getState().openDrawer();
-    assert(useUiStore.getState().buildModeEnabled === false, "opening Activity Drawer exits Build Mode");
+    assert(useActivityStore.getState().viewing === false, "entering Build Mode hides Activity tab");
+    useUiStore.getState().openActivity();
+    assert(useUiStore.getState().buildModeEnabled === false, "opening Activity exits Build Mode");
     useUiStore.getState().setZenMode(true);
-    assert(useActivityStore.getState().open === false, "entering Zen Mode closes Activity Drawer");
+    assert(useActivityStore.getState().viewing === false, "entering Zen Mode hides Activity tab");
     useUiStore.getState().setBuildMode(false);
     assert(useUiStore.getState().zenMode === true, "exiting Build Mode does not unexpectedly toggle Zen Mode off");
     useUiStore.getState().setZenMode(false);
     assert(useUiStore.getState().zenMode === false, "setZenMode(false) exits Zen Mode");
+    useUiStore.getState().closeAllWorkbenchTabs();
     useActivityStore.getState().reset();
   }
   passed += 1;

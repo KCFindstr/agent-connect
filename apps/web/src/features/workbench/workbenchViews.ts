@@ -22,6 +22,7 @@ export const WORKBENCH_VIEW_META: readonly WorkbenchViewMeta[] = [
   { view: "artifacts", labelKey: "workbench.rail.artifacts", icon: FileCode2, kinds: ["artifact", "file"] },
   { view: "changes", labelKey: "workbench.rail.changes", icon: GitCompareArrows, kinds: ["project_changes"] },
   { view: "activity", labelKey: "workbench.rail.activity", icon: Activity, kinds: ["activity"] },
+  { view: "roster", labelKey: "workbench.rail.roster", icon: Users, kinds: ["roster"] },
 ];
 
 /** Seat-scoped inspector views offered in the tab-bar `+` menu without crowding the Activity Rail. */
@@ -53,7 +54,7 @@ export function railControlState(input: { mode: WorkbenchMode; groupCount: numbe
 /** Whether a view opener has a live target to open right now (shared by the Activity Rail and the `+` menu). */
 export function isWorkbenchViewAvailable(view: WorkbenchView, availability: { hasSeat: boolean; hasPod: boolean }): boolean {
   if (view === "chat" || view === "seat_changes" || view === "profile" || view === "subagents" || view === "reward") return availability.hasSeat;
-  if (view === "activity") return true;
+  if (view === "activity" || view === "roster") return true;
   return availability.hasPod;
 }
 

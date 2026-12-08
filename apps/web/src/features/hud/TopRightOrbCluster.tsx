@@ -29,19 +29,15 @@ import { useMemo } from "react";
 import type { TranslateFn } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useGuildStore, useUiStore, useUpdateStore } from "../../stores";
+import { useActivityStore } from "../../stores/activityStore";
 import { GuildButton, GuildTooltip } from "../../ui";
+import { isWorkbenchVisible } from "../workbench/workbenchChrome";
+import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
 import { HudOrbButton } from "./HudOrbButton";
 import { LanguageMenu } from "./LanguageMenu";
 import { useCompanionSignOut } from "../companion/useCompanionSignOut";
 
-export interface TopRightOrbClusterProps {
-  /** Optional Activity Drawer open state (wired by coordinator). */
-  activityOpen?: boolean;
-  /** Optional unread badge count on the Activity Drawer orb button. */
-  activityUnread?: number;
-  /** Optional toggle callback; renders the Activity Feed orb button when provided. */
-  onToggleActivity?: () => void;
-}
+export type TopRightOrbClusterProps = Record<never, never>;
 
 /** Pod the whiteboard orb opens: the inspected seat's pod, else the first live pod. */
 function useWhiteboardPod(): { podId: string | null; unread: number; latestSeq: number } {
@@ -86,11 +82,7 @@ export function UpdateAvailablePill({
   );
 }
 
-export function TopRightOrbCluster({
-  activityOpen = false,
-  activityUnread = 0,
-  onToggleActivity,
-}: TopRightOrbClusterProps = {}): ReactElement {
+export function TopRightOrbCluster(): ReactElement {
   const { t } = useI18n();
   const liveCompanion = useGuildStore((state) => state.transportMode === "companion");
   const { ask, dialog } = useCompanionSignOut();
@@ -98,6 +90,8 @@ export function TopRightOrbCluster({
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
   const minimapOpen = useUiStore((state) => state.minimapOpen);
   const zenMode = useUiStore((state) => state.zenMode);
+  const activeTabKind = useUiStore((state) => (isWorkbenchVisible(state) ? (activeWorkbenchTab(state.workbench)?.kind ?? null) : null));
+  const activityUnread = useActivityStore((state) => state.unreadCount);
   const ui = useUiStore.getState;
   const activeDevices = useGuildStore((state) => state.companionDevices.filter((device) => device.revokedAt === null).length);
   const whiteboard = useWhiteboardPod();
@@ -118,6 +112,7 @@ export function TopRightOrbCluster({
         <HudOrbButton
           label={t("hud.whiteboard")}
           icon={ClipboardList}
+          pressed={activeTabKind === "whiteboard"}
           badge={whiteboard.unread}
           disabled={whiteboard.podId === null}
           onClick={() => {
@@ -126,15 +121,13 @@ export function TopRightOrbCluster({
             ui().markWhiteboardSeen(whiteboard.podId, whiteboard.latestSeq);
           }}
         />
-        {onToggleActivity ? (
-          <HudOrbButton
-            label={t("hud.activity")}
-            icon={Activity}
-            pressed={activityOpen}
-            badge={activityUnread}
-            onClick={onToggleActivity}
-          />
-        ) : null}
+        <HudOrbButton
+          label={t("hud.activity")}
+          icon={Activity}
+          pressed={activeTabKind === "activity"}
+          badge={activityUnread}
+          onClick={() => ui().openActivity()}
+        />
         <HudOrbButton
           label={buildModeEnabled ? t("build.exit") : t("build.enter")}
           icon={Hammer}
@@ -142,7 +135,12 @@ export function TopRightOrbCluster({
           onClick={() => ui().setBuildMode(!buildModeEnabled)}
         />
         <HudOrbButton label={t("hud.treasury")} icon={Trophy} onClick={() => ui().setStatsOpen(true)} />
-        <HudOrbButton label={t("hud.roster")} icon={Users} onClick={() => ui().setRosterOpen(true)} />
+        <HudOrbButton
+          label={t("hud.roster")}
+          icon={Users}
+          pressed={activeTabKind === "roster"}
+          onClick={() => ui().openRoster()}
+        />
       </div>
       <div role="group" aria-label={t("hud.rail.canvas")} className="pcr-hud-rail-group pointer-events-auto">
         <HudOrbButton label={t("hud.minimap")} icon={MapIcon} pressed={minimapOpen} onClick={() => ui().toggleMinimap()} />

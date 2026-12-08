@@ -607,6 +607,7 @@ export const zhCNCore = {
   "workbench.rail.artifacts": "产物",
   "workbench.rail.changes": "项目更改",
   "workbench.rail.activity": "活动动态",
+  "workbench.rail.roster": "伙伴名册",
   "workbench.rail.splitRight": "向右拆分",
   "workbench.rail.expandFullscreen": "展开全屏",
   "workbench.rail.dockPanel": "停靠侧栏",

@@ -11,7 +11,7 @@ import { ProjectSetupModal, ProjectStorageDrawer } from "../features/build-mode"
 import { goToPocketTab } from "../features/companion";
 import { SeatMoveConfirmModal } from "../features/drag-guard";
 import type { CanvasActions } from "../features/palette";
-import { AccessibleRosterDrawer, CommandPaletteModal } from "../features/palette";
+import { CommandPaletteModal } from "../features/palette";
 import type { ProjectShowcaseNavigator } from "../features/project-showcase";
 import { loadProjectShowcaseModal } from "../features/project-showcase";
 import { loadSearchModal, useSearchHotkey } from "../features/search";
@@ -127,7 +127,6 @@ export function ModalLayer({ canvas, campus }: ModalLayerProps): ReactElement {
       <CommandPaletteModal canvas={canvas} />
       {campus ? (
         <>
-          <AccessibleRosterDrawer onFocusSeat={canvas.focusSeat} />
           <ProjectSetupModal />
           <ProjectStorageDrawer />
           <SeatMoveConfirmModal />

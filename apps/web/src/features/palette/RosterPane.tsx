@@ -1,19 +1,20 @@
 /**
- * Keyboard- and screen-reader-first roster: every Project Pod (shape glyph + collaboration mode),
- * its seats with live state text, and nested subagents. ↑/↓ jump between rows' primary actions.
+ * Keyboard- and screen-reader-first companion roster pane for the Guild Workbench: every Project Pod
+ * (shape glyph + collaboration mode), its seats with live state text, and nested subagents.
+ * Up/Down arrows jump between rows' primary actions.
  */
 import type { ProjectPod, SeatId } from "@acr/shared-types";
-import { ListTree } from "lucide-react";
 import type { KeyboardEvent, ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { findRuntime, liveSeats, useGuildStore, useUiStore } from "../../stores";
-import { CollaborationModeChip, GuildBadge, GuildButton, GuildDrawer, PodShapeGlyph } from "../../ui";
+import { CollaborationModeChip, GuildBadge, GuildButton, PodShapeGlyph } from "../../ui";
+import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
 import { RosterSeatRow } from "./RosterSeatRow";
 
-export interface AccessibleRosterDrawerProps {
-  onFocusSeat: (seatId: SeatId) => void;
+export interface RosterPaneProps {
+  onFocusSeat?: (seatId: SeatId) => void;
 }
 
 function moveRowFocus(event: KeyboardEvent<HTMLDivElement>): void {
@@ -27,15 +28,9 @@ function moveRowFocus(event: KeyboardEvent<HTMLDivElement>): void {
   targets[next]?.focus();
 }
 
-export function AccessibleRosterDrawer({ onFocusSeat }: AccessibleRosterDrawerProps): ReactElement {
+export function RosterPane({ onFocusSeat }: RosterPaneProps): ReactElement {
   const { t } = useI18n();
-  const open = useUiStore((state) => state.rosterOpen);
-  const setRosterOpen = useUiStore((state) => state.setRosterOpen);
   const openProjectTalk = useUiStore((state) => state.openProjectTalk);
-  const focusSeat = (seatId: SeatId): void => {
-    setRosterOpen(false);
-    onFocusSeat(seatId);
-  };
   const snapshot = useGuildStore((state) => state.snapshot);
   const seats = useMemo(() => liveSeats(snapshot), [snapshot]);
   const pods = useMemo<ProjectPod[]>(
@@ -44,17 +39,12 @@ export function AccessibleRosterDrawer({ onFocusSeat }: AccessibleRosterDrawerPr
   );
 
   return (
-    <GuildDrawer
-      open={open}
-      onClose={() => setRosterOpen(false)}
-      title={t("hud.roster")}
-      subtitle={t("roster.subtitle", { pods: pods.length, seats: seats.length })}
-      icon={<ListTree size={20} />}
-      defaultWidth={460}
-      bodyClassName="flex flex-col gap-4"
-    >
+    <WorkbenchPaneLayout bodyClassName="flex flex-col gap-4">
       <div onKeyDown={moveRowFocus} className="flex flex-col gap-4">
-        <p className="text-[12px] text-ink-muted">{t("roster.hint")}</p>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <p className="text-[12px] font-bold text-ink-soft">{t("roster.subtitle", { pods: pods.length, seats: seats.length })}</p>
+          <p className="text-[12px] text-ink-muted">{t("roster.hint")}</p>
+        </div>
         {pods.length === 0 ? <p className="text-[13px] text-ink-muted">{t("campus.noPods")}</p> : null}
         {pods.map((pod) => {
           const podSeats = seats.filter((seat) => seat.projectId === pod.id).sort((a, b) => Number(b.seatRole === "lead") - Number(a.seatRole === "lead"));
@@ -68,14 +58,7 @@ export function AccessibleRosterDrawer({ onFocusSeat }: AccessibleRosterDrawerPr
                 <CollaborationModeChip mode={pod.collaborationMode} size="sm" />
                 {pod.orphanedAt ? <GuildBadge size="sm" tone="neutral">{t("cmdk.pod.stored")}</GuildBadge> : null}
                 {pod.orphanedAt ? null : (
-                  <GuildButton
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => {
-                      setRosterOpen(false);
-                      openProjectTalk(pod.id);
-                    }}
-                  >
+                  <GuildButton size="xs" variant="ghost" onClick={() => openProjectTalk(pod.id)}>
                     {t("roster.projectTalk")}
                   </GuildButton>
                 )}
@@ -85,7 +68,7 @@ export function AccessibleRosterDrawer({ onFocusSeat }: AccessibleRosterDrawerPr
               ) : (
                 <ul aria-label={t("roster.seatsOf", { name: pod.name })} className="flex flex-col gap-2">
                   {podSeats.map((seat) => (
-                    <RosterSeatRow key={seat.seatId} seat={seat} runtime={findRuntime(snapshot, seat.seatId)} onFocusSeat={focusSeat} />
+                    <RosterSeatRow key={seat.seatId} seat={seat} runtime={findRuntime(snapshot, seat.seatId)} onFocusSeat={onFocusSeat} />
                   ))}
                 </ul>
               )}
@@ -93,6 +76,6 @@ export function AccessibleRosterDrawer({ onFocusSeat }: AccessibleRosterDrawerPr
           );
         })}
       </div>
-    </GuildDrawer>
+    </WorkbenchPaneLayout>
   );
 }

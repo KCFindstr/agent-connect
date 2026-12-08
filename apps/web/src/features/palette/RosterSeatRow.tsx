@@ -11,15 +11,13 @@ import { TIER_TONE } from "../inspector/tierMeta";
 export interface RosterSeatRowProps {
   seat: SeatInstance;
   runtime: SeatRuntimeSnapshot | null;
-  onFocusSeat: (seatId: string) => void;
+  onFocusSeat?: (seatId: string) => void;
 }
 
 export function RosterSeatRow({ seat, runtime, onFocusSeat }: RosterSeatRowProps): ReactElement {
   const { t } = useI18n();
   const openInspector = useUiStore((state) => state.openInspector);
-  const setRosterOpen = useUiStore((state) => state.setRosterOpen);
   const inspect = (options: Parameters<typeof openInspector>[1]): void => {
-    setRosterOpen(false);
     openInspector(seat.seatId, options);
   };
   const approvals = useSeatApprovals(seat.seatId, null);
@@ -47,9 +45,11 @@ export function RosterSeatRow({ seat, runtime, onFocusSeat }: RosterSeatRowProps
         </div>
       </div>
       <div className="flex flex-wrap gap-1.5">
-        <GuildButton size="xs" variant="ghost" leadingIcon={<Crosshair />} onClick={() => onFocusSeat(seat.seatId)}>
-          {t("roster.focus")}
-        </GuildButton>
+        {onFocusSeat ? (
+          <GuildButton size="xs" variant="ghost" leadingIcon={<Crosshair />} onClick={() => onFocusSeat(seat.seatId)}>
+            {t("roster.focus")}
+          </GuildButton>
+        ) : null}
         <GuildButton data-roster-focus size="xs" variant="sky" leadingIcon={<MessagesSquare />} onClick={() => inspect({ childId: null, tab: "chat" })}>
           {t("roster.inspect")}
         </GuildButton>
@@ -64,15 +64,28 @@ export function RosterSeatRow({ seat, runtime, onFocusSeat }: RosterSeatRowProps
         </GuildButton>
       </div>
       {children.length > 0 ? (
-        <ul aria-label={t("roster.subagentsOf", { name: seat.displayName })} className="ms-5 flex flex-col gap-1 border-s-2 border-dashed border-gold/50 ps-3">
+        <ul aria-label={t("roster.subagentsOf", { name: seat.displayName })} className="ms-4 flex flex-col gap-1.5 border-s-2 border-dashed border-gold/50 ps-2.5">
           {children.map((child) => (
-            <li key={child.childId} className="flex flex-wrap items-center gap-1.5 text-[12px]">
-              <span className="font-extrabold text-ink">{child.nickname}</span>
-              <span className="text-ink-muted">{child.roleLabel}</span>
-              <GuildBadge size="sm" tone={TIER_TONE[child.interactionTier]} variant="outline">{t(`inspector.tier.${child.interactionTier}`)}</GuildBadge>
-              <span className="text-ink-soft">{child.statusLabel}</span>
-              {child.pendingApprovalCount > 0 ? <GuildBadge size="sm" tone="rose">{t("hud.pendingApprovals", { count: child.pendingApprovalCount })}</GuildBadge> : null}
-              <GuildButton data-roster-focus size="xs" variant="ghost" className="ms-auto" onClick={() => inspect({ childId: child.childId, tab: "chat" })} aria-label={`${t("roster.inspect")}: ${child.nickname}`}>
+            <li key={child.childId} className="flex items-center gap-2 text-[12px] leading-snug">
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  <span className="font-extrabold text-ink">{child.nickname}</span>
+                  <span className="text-ink-muted">{child.roleLabel}</span>
+                  <GuildBadge size="sm" tone={TIER_TONE[child.interactionTier]} variant="outline">{t(`inspector.tier.${child.interactionTier}`)}</GuildBadge>
+                  {child.pendingApprovalCount > 0 ? <GuildBadge size="sm" tone="rose">{t("hud.pendingApprovals", { count: child.pendingApprovalCount })}</GuildBadge> : null}
+                </div>
+                <p className="truncate text-[11.5px] leading-tight text-ink-soft" title={child.statusLabel}>
+                  {child.statusLabel}
+                </p>
+              </div>
+              <GuildButton
+                data-roster-focus
+                size="xs"
+                variant="ghost"
+                className="flex-none"
+                onClick={() => inspect({ childId: child.childId, tab: "chat" })}
+                aria-label={`${t("roster.inspect")}: ${child.nickname}`}
+              >
                 {t("roster.inspect")}
               </GuildButton>
             </li>

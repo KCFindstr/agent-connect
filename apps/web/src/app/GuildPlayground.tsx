@@ -1,7 +1,6 @@
 /**
  * Desktop / tablet: the wide-open sunlit campus, the minimal edge HUD (Build dock in Build Mode), and the
- * Guild Workbench overlay (Inspector, Project Talk, Whiteboard, artifacts, and Activity as tabs) plus the
- * Activity drawer.
+ * Guild Workbench overlay (Inspector, Project Talk, Whiteboard, artifacts, Activity, and Roster as tabs).
  */
 import type { ProjectId, SeatId } from "@acr/shared-types";
 import type { ReactElement, RefObject } from "react";
@@ -9,7 +8,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { BuildModeState, CampusCanvasHandle, RendererStatus } from "../campus";
 import { CampusCanvas } from "../campus/CampusCanvas";
-import { ActivityDrawer } from "../features/activity";
 import { setDesktopCampusStatus } from "../features/build-mode/campusReadiness";
 import { GuildHudOverlay } from "../features/hud";
 import { SeatContextMenu } from "../features/inspector/SeatContextMenu";
@@ -20,7 +18,6 @@ import { isWorkbenchOccluding, isWorkbenchVisible, workbenchRightInsetPx } from 
 import { activeWorkbenchSeatId } from "../features/workbench/workbenchSelectors";
 import { getActiveFocusScope, isEditableElement, isImeComposing, useFocusScopeStore, useViewport } from "../hooks";
 import { useCanvasRightInset, useGuildStore, useUiStore } from "../stores";
-import { useActivityStore } from "../stores/activityStore";
 import { pushToast } from "../ui";
 import { useCampusCallbacks } from "./useCampusCallbacks";
 
@@ -47,7 +44,6 @@ function hasOpenModalOrDialog(target?: Element | null, active?: Element | null):
     ui.whiteboardPodId !== null ||
     ui.projectSetupPreview !== null ||
     ui.seatMoveRequest !== null ||
-    ui.rosterOpen ||
     ui.projectStorageOpen
   ) {
     return true;
@@ -84,10 +80,6 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
   const buildDraft = useUiStore((state) => state.buildDraft);
   const zenMode = useUiStore((state) => state.zenMode);
-  const activityOpen = useActivityStore((state) => state.open);
-  const activityUnread = useActivityStore((state) => state.unreadCount);
-  const toggleActivity = useActivityStore((state) => state.toggleDrawer);
-  const closeActivity = useActivityStore((state) => state.closeDrawer);
   const baseRightInset = useCanvasRightInset(isDesktop);
   const rightInset = zenMode ? 0 : baseRightInset;
   const [campusStatus, setCampusStatus] = useState<RendererStatus>("booting");
@@ -108,9 +100,16 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
     };
   }, []);
 
-  const handleToggleActivity = useCallback(() => {
-    toggleActivity();
-  }, [toggleActivity]);
+  const handleFocusCampusSeat = useCallback(
+    (seatId: SeatId) => {
+      const ui = useUiStore.getState();
+      if (ui.workbench.mode === "fullscreen") {
+        ui.setWorkbenchMode("docked");
+      }
+      canvasRef.current?.focusSeat(seatId, workbenchRightInsetPx(useUiStore.getState(), window.innerWidth));
+    },
+    [canvasRef],
+  );
 
   const handleFocusActivitySeat = useCallback(
     (seatId: SeatId) => {
@@ -123,11 +122,10 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
         });
         return;
       }
-      closeActivity();
       useUiStore.getState().openInspector(seatId);
       canvasRef.current?.focusSeat(seatId, workbenchRightInsetPx(useUiStore.getState(), window.innerWidth));
     },
-    [canvasRef, closeActivity],
+    [canvasRef],
   );
 
   const handleFocusActivityProject = useCallback(
@@ -141,14 +139,13 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
         });
         return;
       }
-      closeActivity();
       useUiStore.getState().openProjectTalk(projectId);
       const seat = liveSnapshot.seats.find((s) => s.projectId === projectId);
       if (seat) {
         canvasRef.current?.focusSeat(seat.seatId, workbenchRightInsetPx(useUiStore.getState(), window.innerWidth));
       }
     },
-    [canvasRef, closeActivity],
+    [canvasRef],
   );
 
   // Global Zen / Cinema HUD hotkeys: `H` toggles Zen Mode; `Escape` exits Zen Mode cleanly when active.
@@ -222,13 +219,13 @@ export function GuildPlayground({ canvasRef }: { canvasRef: RefObject<CampusCanv
       <GuildHudOverlay
         canvasRef={canvasRef}
         campusReady={campusReady}
-        activityOpen={activityOpen}
-        activityUnread={activityUnread}
-        onToggleActivity={handleToggleActivity}
       />
-      {zenMode ? null : <GuildWorkbench onFocusSeat={handleFocusActivitySeat} onFocusProject={handleFocusActivityProject} />}
       {zenMode ? null : (
-        <ActivityDrawer onFocusSeat={handleFocusActivitySeat} onFocusProject={handleFocusActivityProject} />
+        <GuildWorkbench
+          onFocusSeat={handleFocusActivitySeat}
+          onFocusCampusSeat={handleFocusCampusSeat}
+          onFocusProject={handleFocusActivityProject}
+        />
       )}
       <SeatContextMenu />
       <ProjectContextMenu />

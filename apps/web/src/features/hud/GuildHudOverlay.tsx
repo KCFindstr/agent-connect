@@ -32,20 +32,11 @@ export interface GuildHudOverlayProps {
   canvasRef: RefObject<CampusCanvasHandle | null>;
   /** True only when the owning desktop campus WebGL renderer is in the `"ready"` state. */
   campusReady?: boolean;
-  /** Optional Activity Drawer open state forwarded to `TopRightOrbCluster`. */
-  activityOpen?: boolean;
-  /** Optional unread badge count for the Activity Drawer button. */
-  activityUnread?: number;
-  /** Optional toggle callback for the Activity Drawer button. */
-  onToggleActivity?: () => void;
 }
 
 export function GuildHudOverlay({
   canvasRef,
   campusReady = true,
-  activityOpen,
-  activityUnread,
-  onToggleActivity,
 }: GuildHudOverlayProps): ReactElement {
   const { locale } = useI18n();
   const { isDesktop, width: viewportWidth } = useViewport();
@@ -144,11 +135,7 @@ export function GuildHudOverlay({
           <TopLeftGuildCrest />
         </div>
         <div ref={toolbarWrapRef} data-campus-hud-obstacle="true" className="flex min-w-0 shrink justify-end">
-          <TopRightOrbCluster
-            activityOpen={activityOpen}
-            activityUnread={activityUnread}
-            onToggleActivity={onToggleActivity}
-          />
+          <TopRightOrbCluster />
         </div>
       </div>
       {workbenchFullscreen ? null : (

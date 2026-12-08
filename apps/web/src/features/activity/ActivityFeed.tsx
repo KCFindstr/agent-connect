@@ -1,11 +1,10 @@
 /**
- * Live Guild Activity Timeline slide-over drawer.
- * Built on shared Guild UI primitives (`GuildDrawer`, `GuildPanel`, `GuildBadge`, `GuildButton`,
- * `GuildSelect`) so Modern Studio, Sunlit Fantasy, and Cyberpunk Loft themes inherit automatically.
+ * Live Guild Activity Timeline feed for the Guild Workbench.
+ * Built on shared Guild UI primitives (`GuildPanel`, `GuildBadge`, `GuildButton`, `GuildSelect`)
+ * so Modern Studio, Sunlit Fantasy, and Cyberpunk Loft themes inherit automatically.
  */
 import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 import {
-  Activity,
   CheckCircle2,
   ClipboardList,
   Crosshair,
@@ -25,16 +24,14 @@ import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { ACTIVITY_DRAWER_WIDTH_PX, useActivityStore } from "../../stores/activityStore";
+import { useActivityStore } from "../../stores/activityStore";
 import { seatNoticeCode, seatNoticeText } from "../../services/seatNotices";
 import { getClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
 import {
   GuildBadge,
   GuildButton,
-  GuildDrawer,
   GuildPanel,
   GuildSelect,
   GuildTextField,
@@ -73,16 +70,11 @@ interface ActivityJump {
   target: ActivityJumpTarget;
 }
 
-export interface ActivityDrawerProps {
-  onFocusSeat?: (seatId: SeatId) => void;
-  onFocusProject?: (projectId: ProjectId) => void;
-}
-
-export interface ActivityFeedProps extends ActivityDrawerProps {
+export interface ActivityFeedProps {
   /** True while the feed is on screen: it hydrates, ticks relative times, and pages older entries only then. */
   active: boolean;
-  /** Runs after a card's Focus action succeeded (the drawer closes itself on narrow screens). */
-  onAfterJump?: () => void;
+  onFocusSeat?: (seatId: SeatId) => void;
+  onFocusProject?: (projectId: ProjectId) => void;
 }
 
 function renderKindIcon(kind: ActivityWireKind): ReactElement {
@@ -222,7 +214,7 @@ export function useActivityRefresh(): { refresh: () => void; loading: boolean } 
 }
 
 /** Live Guild Activity feed body: search, filters, timeline cards, and older-entry paging. */
-export function ActivityFeed({ active: open, onFocusSeat, onFocusProject, onAfterJump }: ActivityFeedProps): ReactElement {
+export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: ActivityFeedProps): ReactElement {
   const { locale, t } = useI18n();
 
   const entries = useActivityStore((state) => state.entries);
@@ -298,7 +290,6 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject, onAfte
         const seatExists = liveSnapshot?.seats.some((s) => s.seatId === entry.seatId) ?? false;
         if (seatExists) {
           onFocusSeat(entry.seatId);
-          onAfterJump?.();
           return;
         }
       }
@@ -306,7 +297,6 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject, onAfte
         const podExists = liveSnapshot?.projects.some((p) => p.id === entry.projectId) ?? false;
         if (podExists) {
           onFocusProject(entry.projectId);
-          onAfterJump?.();
           return;
         }
       }
@@ -316,7 +306,7 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject, onAfte
         message: locale === "zh-CN" ? "目标角色或项目小队已不存在。" : "That companion or project pod is no longer active.",
       });
     },
-    [onFocusSeat, onFocusProject, onAfterJump, locale, t],
+    [onFocusSeat, onFocusProject, locale, t],
   );
 
   const resolveJump = useCallback(
@@ -343,7 +333,31 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject, onAfte
         aria-label={t("activity.filter.ariaLabel")}
         bodyClassName="flex flex-col gap-2"
       >
-        <GuildTextField size="sm" type="search" aria-label={t("activity.search")} placeholder={t("activity.search")} leadingIcon={<Search size={14} />} value={query} maxLength={120} onValueChange={setQuery} />
+        <div className="flex items-center gap-1.5">
+          <GuildTextField
+            size="sm"
+            type="search"
+            aria-label={t("activity.search")}
+            placeholder={t("activity.search")}
+            leadingIcon={<Search size={14} />}
+            value={query}
+            maxLength={120}
+            onValueChange={setQuery}
+            className="min-w-0 flex-1"
+          />
+          <GuildButton
+            size="xs"
+            variant="ghost"
+            iconOnly
+            loading={loading}
+            aria-label={t("activity.refresh")}
+            title={t("activity.refresh")}
+            onClick={handleRefresh}
+            className="flex-none"
+          >
+            <RefreshCw size={14} strokeWidth={2.4} />
+          </GuildButton>
+        </div>
         <div role="group" aria-label={t("activity.filter.ariaLabel")} className="pcr-filter-chips">
           {ACTIVITY_FILTER_KINDS.map((kind: ActivityFilterKind) => {
             const active = filterKind === kind;
@@ -461,52 +475,3 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject, onAfte
     </>
   );
 }
-
-export function ActivityDrawer({ onFocusSeat, onFocusProject }: ActivityDrawerProps): ReactElement {
-  const { t } = useI18n();
-  const { isDesktop } = useViewport();
-  const open = useActivityStore((state) => state.open);
-  const closeDrawer = useActivityStore((state) => state.closeDrawer);
-  const { refresh, loading } = useActivityRefresh();
-
-  return (
-    <GuildDrawer
-      open={open}
-      onClose={closeDrawer}
-      title={t("activity.title")}
-      subtitle={t("activity.subtitle")}
-      aria-label={t("activity.ariaLabel")}
-      icon={<Activity size={18} strokeWidth={2.3} />}
-      modal={false}
-      defaultWidth={ACTIVITY_DRAWER_WIDTH_PX}
-      minWidth={320}
-      maxWidth={ACTIVITY_DRAWER_WIDTH_PX}
-      className="max-w-[380px]"
-      bodyClassName="flex flex-col gap-3"
-      headerActions={
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          loading={loading}
-          aria-label={t("activity.refresh")}
-          title={t("activity.refresh")}
-          onClick={refresh}
-        >
-          <RefreshCw size={14} strokeWidth={2.4} />
-        </GuildButton>
-      }
-    >
-      <ActivityFeed
-        active={open}
-        onFocusSeat={onFocusSeat}
-        onFocusProject={onFocusProject}
-        onAfterJump={() => {
-          if (!isDesktop) closeDrawer();
-        }}
-      />
-    </GuildDrawer>
-  );
-}
-
-export default ActivityDrawer;

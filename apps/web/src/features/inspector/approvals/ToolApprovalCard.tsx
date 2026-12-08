@@ -75,15 +75,27 @@ export interface DecisionOption {
   label: string;
 }
 
-/** Only what the daemon allows: vendor choices (verbatim) within the authoritative allowed set, else that set itself. */
+/**
+ * Only what the daemon allows: vendor choices within the authoritative allowed set, else that set itself.
+ * Uses the concise localized label for standard 1:1 normalized choices, keeping verbatim vendor text when
+ * multiple choices share a normalized kind (e.g. distinct scope rules) so users can still tell them apart.
+ */
 export function decisionOptions(approval: ApprovalRecord, view: ApprovalFullPayloadView | undefined, t: TranslateFn): DecisionOption[] {
   const allowed = authoritativeAllowedChoices(approval, view);
   const tagged = authoritativeRequestPayload(approval, view);
   const offered = tagged?.kind === "tool_approval" ? tagged.offeredChoices : approval.offeredChoices;
   if (offered && offered.length > 0) {
-    return offered
-      .filter((choice) => allowed.includes(choice.normalizedChoice))
-      .map((choice) => ({ key: `id:${choice.choiceId}`, choiceId: choice.choiceId, normalizedChoice: choice.normalizedChoice, label: choice.label }));
+    const filtered = offered.filter((choice) => allowed.includes(choice.normalizedChoice));
+    const counts = new Map<ApprovalChoice, number>();
+    for (const choice of filtered) {
+      counts.set(choice.normalizedChoice, (counts.get(choice.normalizedChoice) ?? 0) + 1);
+    }
+    return filtered.map((choice) => ({
+      key: `id:${choice.choiceId}`,
+      choiceId: choice.choiceId,
+      normalizedChoice: choice.normalizedChoice,
+      label: (counts.get(choice.normalizedChoice) ?? 0) === 1 ? t(`approvals.choice.${choice.normalizedChoice}`) : choice.label,
+    }));
   }
   return allowed.map((choice) => ({ key: `n:${choice}`, choiceId: null, normalizedChoice: choice, label: t(`approvals.choice.${choice}`) }));
 }

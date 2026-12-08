@@ -605,6 +605,7 @@ export const enCore = {
   "workbench.rail.artifacts": "Artifacts",
   "workbench.rail.changes": "Project Changes",
   "workbench.rail.activity": "Activity",
+  "workbench.rail.roster": "Companion Roster",
   "workbench.rail.splitRight": "Split Right",
   "workbench.rail.expandFullscreen": "Expand Full-Screen",
   "workbench.rail.dockPanel": "Dock Panel",

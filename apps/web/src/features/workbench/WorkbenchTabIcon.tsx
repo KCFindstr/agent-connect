@@ -35,6 +35,7 @@ export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>>
   artifact: FileCode2,
   file: FileText,
   activity: Activity,
+  roster: Users,
 };
 
 export function isAgentScopedTab(kind: WorkbenchTabKind): boolean {
@@ -95,6 +96,9 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
       break;
     case "activity":
       label = t("workbench.rail.activity");
+      break;
+    case "roster":
+      label = t("workbench.rail.roster");
       break;
   }
   return { label, seat, pod };

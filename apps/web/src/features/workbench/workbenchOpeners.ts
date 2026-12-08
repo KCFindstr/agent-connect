@@ -6,9 +6,9 @@ import { findPod, findSeat, liveSeats, seatsInPod, useGuildStore, useUiStore } f
 import type { OpenWorkbenchTabInput, OpenWorkbenchTabOptions } from "./workbenchReducer";
 import { activeWorkbenchTab } from "./workbenchSelectors";
 
-export type WorkbenchView = "chat" | "project_talk" | "whiteboard" | "artifacts" | "changes" | "activity" | "profile" | "subagents" | "seat_changes" | "reward";
+export type WorkbenchView = "chat" | "project_talk" | "whiteboard" | "artifacts" | "changes" | "activity" | "roster" | "profile" | "subagents" | "seat_changes" | "reward";
 
-export const WORKBENCH_VIEWS: readonly WorkbenchView[] = ["chat", "project_talk", "whiteboard", "artifacts", "changes", "activity"];
+export const WORKBENCH_VIEWS: readonly WorkbenchView[] = ["chat", "project_talk", "whiteboard", "artifacts", "changes", "activity", "roster"];
 
 export interface WorkbenchContext {
   seatId: SeatId | null;
@@ -71,5 +71,7 @@ export function openWorkbenchView(view: WorkbenchView, options: OpenWorkbenchTab
         : false;
     case "activity":
       return openInWorkbench({ kind: "activity", title: translateCurrent("workbench.rail.activity") }, options);
+    case "roster":
+      return openInWorkbench({ kind: "roster", title: translateCurrent("workbench.rail.roster") }, options);
   }
 }

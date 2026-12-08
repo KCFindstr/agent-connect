@@ -8,11 +8,11 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 58,
-    "totalBytes": 3128764,
+    "totalWebpCount": 59,
+    "totalBytes": 3336936,
     "countsByCategory": {
       "tiles": 6,
-      "furniture": 51,
+      "furniture": 52,
       "icons": 1
     }
   },
@@ -209,8 +209,8 @@
         "file": "furniture/prop_aquarium_nw.webp",
         "width": 251,
         "height": 500,
-        "bytes": 129782,
-        "sha256": "b4633e041d14d585"
+        "bytes": 138576,
+        "sha256": "3777b426ca64c209"
       },
       {
         "id": "prop_arcade_nw",
@@ -259,6 +259,14 @@
         "height": 458,
         "bytes": 179878,
         "sha256": "f4bdd0471cfa832d"
+      },
+      {
+        "id": "prop_cafe_sw",
+        "file": "furniture/prop_cafe_sw.webp",
+        "width": 470,
+        "height": 458,
+        "bytes": 199378,
+        "sha256": "975dfbd754a64ef1"
       },
       {
         "id": "prop_cat_tree",

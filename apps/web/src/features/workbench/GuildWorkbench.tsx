@@ -236,7 +236,7 @@ function useDockedColumnFit(): void {
 
 export type GuildWorkbenchProps = WorkbenchHostActions;
 
-export function GuildWorkbench({ onFocusSeat, onFocusProject }: GuildWorkbenchProps): ReactElement | null {
+export function GuildWorkbench({ onFocusSeat, onFocusCampusSeat, onFocusProject }: GuildWorkbenchProps): ReactElement | null {
   const visible = useUiStore((state) => isWorkbenchVisible(state));
   const fullscreen = useUiStore((state) => state.workbench.mode === "fullscreen");
   const [menu, setMenu] = useState<TabContextRequest | null>(null);
@@ -247,9 +247,10 @@ export function GuildWorkbench({ onFocusSeat, onFocusProject }: GuildWorkbenchPr
   const host = useMemo<WorkbenchHostActions>(
     () => ({
       ...(onFocusSeat ? { onFocusSeat } : {}),
+      ...(onFocusCampusSeat ? { onFocusCampusSeat } : {}),
       ...(onFocusProject ? { onFocusProject } : {}),
     }),
-    [onFocusSeat, onFocusProject],
+    [onFocusSeat, onFocusCampusSeat, onFocusProject],
   );
   useDockedColumnFit();
 

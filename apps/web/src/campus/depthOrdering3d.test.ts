@@ -24,6 +24,7 @@ import { RIG_LAYER_STEP_UNITS } from "./RigAnimator";
 import {
   computeArtScale,
   furnitureSpritePlanes,
+  glowAnchorFor,
   pointInTile,
   SEAT_FACE_GAP_TILES,
   wallSpecFor,
@@ -243,6 +244,13 @@ export function runDepthOrdering3dTests(): { passed: number } {
       const pixel = rectCenter(prop.rect);
       assertNearer(camera, { gx: anchor.gx + 0.5, gz: anchor.gz + 0.5 }, prop.ground, pixel, `${packId} ${id}: walker in front occludes the prop`);
       assertNearer(camera, prop.ground, { gx: anchor.gx - 0.5, gz: anchor.gz - 0.5 }, pixel, `${packId} ${id}: prop occludes walker behind`);
+      if (id === "prop_lantern") {
+        for (const rot of [0, 1, 2, 3] as const) {
+          const turned = furnitureSpritePlanes(item, { ...AT, rot, kind: "decor" }, artScale, proj);
+          const file = turned.planes[0]?.file ?? "";
+          assert(glowAnchorFor(packId, file) !== null, `${packId} prop_lantern rot ${rot} (${file}) must emit a glow point`);
+        }
+      }
     }
     for (const item of rotatedItems(furniture)) {
       for (const rot of [0, 1, 2, 3] as const) {

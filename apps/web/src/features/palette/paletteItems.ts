@@ -13,7 +13,6 @@ import {
   FolderKanban,
   Hammer,
   Languages,
-  ListTree,
   LockKeyhole,
   Map as MapIcon,
   Plus,
@@ -21,6 +20,7 @@ import {
   Settings,
   SunMoon,
   Trophy,
+  Users,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -30,7 +30,6 @@ import type { Locale, TranslateFn } from "../../i18n";
 import { SUPPORTED_LOCALES, localeDescriptor, useI18n } from "../../i18n";
 import { configureAmbient, getAmbientConfig, syncAmbientScene } from "../../services/ambientAudio";
 import { liveSeats, selectLocale, useGuildStore, useUiStore } from "../../stores";
-import { useActivityStore } from "../../stores/activityStore";
 import type { GuildTheme } from "../../ui";
 import { LIGHTING_MOODS } from "../../ui";
 import { beginProjectCarpetPlacement } from "../build-mode";
@@ -111,10 +110,7 @@ function quickActions({ t, locale, snapshot, canvas }: CatalogContext): PaletteI
       t("activity.title"),
       t("cmdk.action.activity"),
       Activity,
-      () => {
-        ui().setPaletteOpen(false);
-        useActivityStore.getState().openDrawer();
-      },
+      () => ui().openActivity(),
       "activity timeline feed events log history 动态 活动 时间线 日志",
     ),
     action("build", state.buildModeEnabled ? t("build.exit") : t("build.enter"), t("cmdk.action.build"), Hammer, () => ui().setBuildMode(!state.buildModeEnabled), "build furniture layout"),
@@ -153,7 +149,7 @@ function quickActions({ t, locale, snapshot, canvas }: CatalogContext): PaletteI
       },
       "ambient audio sound music rain hearth 氛围 音效 音乐 白噪音 雨声",
     ),
-    action("roster", t("hud.roster"), t("cmdk.action.roster"), ListTree, () => ui().setRosterOpen(!state.rosterOpen), "seats list accessible"),
+    action("roster", t("hud.roster"), t("cmdk.action.roster"), Users, () => ui().openRoster(), "seats list accessible"),
     action("language", t("cmdk.action.language", { language: localeDescriptor(nextLocale).nativeName }), t("settings.language"), Languages, () => selectLocale(nextLocale), "language locale english chinese 中文"),
     action("camera", t("campus.resetCamera"), t("cmdk.action.camera"), Camera, canvas.resetCamera, "camera view home"),
     action("found", t("campus.createPod"), t("cmdk.action.found"), Plus, beginProjectCarpetPlacement, "new project pod carpet rug desk"),
@@ -229,7 +225,6 @@ export function usePaletteResults(query: string, canvas: CanvasActions): Palette
   const guildTheme = useUiStore((state) => state.guildTheme);
   const lightingMood = useUiStore((state) => state.lightingMood);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
-  const rosterOpen = useUiStore((state) => state.rosterOpen);
   const zenMode = useUiStore((state) => state.zenMode);
   const zenBeforePalette = useUiStore((state) => state.zenBeforePalette);
   const minimapOpen = useUiStore((state) => state.minimapOpen);
@@ -239,12 +234,11 @@ export function usePaletteResults(query: string, canvas: CanvasActions): Palette
     void guildTheme;
     void lightingMood;
     void buildModeEnabled;
-    void rosterOpen;
     void zenMode;
     void zenBeforePalette;
     void minimapOpen;
     void selectedSeatId;
     return buildPaletteCatalog({ t, locale, snapshot, canvas });
-  }, [open, guildTheme, lightingMood, buildModeEnabled, rosterOpen, zenMode, zenBeforePalette, minimapOpen, selectedSeatId, t, locale, snapshot, canvas]);
+  }, [open, guildTheme, lightingMood, buildModeEnabled, zenMode, zenBeforePalette, minimapOpen, selectedSeatId, t, locale, snapshot, canvas]);
   return useMemo(() => filterPaletteItems(items, query), [items, query]);
 }

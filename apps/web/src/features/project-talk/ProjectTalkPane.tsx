@@ -3,14 +3,13 @@
  * same-family toggle, the pod coordination feed, the Pod Integrator queue, and the high-level goal composer.
  */
 import type { ProjectId } from "@acr/shared-types";
-import { Settings } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { podThreadKey } from "../../services";
-import { useChatThread, usePod, projectCoordinator, useGuildStore, useUiStore } from "../../stores";
-import { GuildBadge, GuildButton, PodShapeGlyph } from "../../ui";
+import { useChatThread, usePod, projectCoordinator, useGuildStore } from "../../stores";
+import { GuildBadge } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { ChatTimeline } from "../shared/ChatTimeline";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
@@ -30,22 +29,6 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
 
   return (
     <WorkbenchPaneLayout
-      header={
-        <>
-          <PodShapeGlyph pod={pod} size={22} />
-          <span className="pcr-display min-w-0 truncate text-[13.5px] text-ink">{t("projectTalk.title")}</span>
-          <span className="min-w-0 truncate text-[12px] font-bold text-ink-muted">{pod.name}</span>
-          <GuildButton
-            size="xs"
-            variant="ghost"
-            leadingIcon={<Settings size={13} />}
-            onClick={() => useUiStore.getState().openProjectShowcase(pod.id)}
-            className="ms-auto flex-none"
-          >
-            {t("projectTalk.openSettings")}
-          </GuildButton>
-        </>
-      }
       footer={
         <div className="flex w-full min-w-0 flex-col gap-1">
           <span className="pcr-display text-[12.5px] text-ink-soft">{t("projectTalk.goal")}</span>

@@ -270,6 +270,7 @@ export interface GlowAnchorSpec {
 
 const DEFAULT_GLOW_ANCHORS: Readonly<Record<string, GlowAnchorSpec>> = {
   "furniture/prop_lantern.webp": { u: 0.5, v: 0.14, radiusPx: 150, hue: "primary" },
+  "furniture/prop_lantern_nw.webp": { u: 0.5, v: 0.14, radiusPx: 150, hue: "primary" },
   "furniture/desk_front_se.webp": { u: 0.22, v: 0.2, radiusPx: 80, hue: "primary" },
   "furniture/desk_front_nw.webp": { u: 0.79, v: 0.2, radiusPx: 80, hue: "primary" },
 };
@@ -277,11 +278,13 @@ const DEFAULT_GLOW_ANCHORS: Readonly<Record<string, GlowAnchorSpec>> = {
 const PACK_GLOW_ANCHORS: Readonly<Record<string, Readonly<Record<string, GlowAnchorSpec>>>> = {
   "pack-modern": {
     "furniture/prop_lantern.webp": { u: 0.5, v: 0.08, radiusPx: 150, hue: "primary" },
+    "furniture/prop_lantern_nw.webp": { u: 0.5, v: 0.08, radiusPx: 150, hue: "primary" },
     "furniture/desk_front_se.webp": { u: 0.24, v: 0.07, radiusPx: 80, hue: "primary" },
     "furniture/desk_front_nw.webp": { u: 0.78, v: 0.06, radiusPx: 80, hue: "primary" },
   },
   "pack-cyberpunk": {
     "furniture/prop_lantern.webp": { u: 0.5, v: 0.27, radiusPx: 150, hue: "secondary" },
+    "furniture/prop_lantern_nw.webp": { u: 0.5, v: 0.27, radiusPx: 150, hue: "secondary" },
     "furniture/desk_front_se.webp": { u: 0.3, v: 0.24, radiusPx: 84, hue: "primary" },
     "furniture/desk_front_nw.webp": { u: 0.72, v: 0.2, radiusPx: 84, hue: "secondary" },
     "furniture/browser_bay_se.webp": { u: 0.42, v: 0.22, radiusPx: 84, hue: "secondary" },

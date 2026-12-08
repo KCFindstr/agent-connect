@@ -19,6 +19,7 @@ import { ProfileTab } from "../inspector/ProfileTab";
 import { QuestChatTab, QuestComposer } from "../inspector/QuestChatTab";
 import { RewardTab } from "../inspector/RewardTab";
 import { SubagentsTab } from "../inspector/SubagentsTab";
+import { RosterPane } from "../palette/RosterPane";
 import { ProjectTalkPane } from "../project-talk/ProjectTalkPane";
 import { ArtifactList } from "../shared/ArtifactCard";
 import { WhiteboardView } from "../whiteboard/WhiteboardView";
@@ -31,6 +32,8 @@ import type { WorkbenchTab } from "./workbenchTypes";
 /** Campus-side actions the shell lends to panes (camera moves live outside the workbench). */
 export interface WorkbenchHostActions {
   onFocusSeat?: (seatId: SeatId) => void;
+  /** Pan the campus camera to a seat without opening or switching workbench tabs. */
+  onFocusCampusSeat?: (seatId: SeatId) => void;
   onFocusProject?: (projectId: ProjectId) => void;
 }
 
@@ -196,6 +199,11 @@ function ActivityPane(): ReactElement {
   );
 }
 
+function RosterPaneHost(): ReactElement {
+  const { onFocusCampusSeat } = useContext(WorkbenchHostContext);
+  return <RosterPane onFocusSeat={onFocusCampusSeat} />;
+}
+
 export interface WorkbenchPaneProps {
   groupId: string;
   tab: WorkbenchTab;
@@ -223,5 +231,7 @@ export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }:
       return <FileViewerPane tab={tab} />;
     case "activity":
       return <ActivityPane />;
+    case "roster":
+      return <RosterPaneHost />;
   }
 });

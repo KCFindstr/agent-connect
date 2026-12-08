@@ -1,5 +1,5 @@
 import type { ObjectId } from "@acr/shared-types";
-import { Archive, FlipHorizontal2, Move, RotateCw, Trash2 } from "lucide-react";
+import { Archive, Move, RefreshCw, RotateCw, Trash2 } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
@@ -51,7 +51,7 @@ export function OverlayBuildActions({ item, onTurn, onMove, onRemove, onHoverCha
         className="pcr-build-actions flex items-center"
       >
         {turnButton(1, `${t("build.rotate")} (R)`, <RotateCw />)}
-        {turnButton(2, t("build.flip"), <FlipHorizontal2 />)}
+        {turnButton(2, t("build.flip"), <RefreshCw />)}
         <span role="status" className="sr-only">
           {blocked !== null ? t("build.turnBlocked") : ""}
         </span>

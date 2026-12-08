@@ -40,6 +40,7 @@ export const WORKBENCH_TAB_KINDS = [
   "seat_profile",
   "seat_reward",
   "activity",
+  "roster",
 ] as const;
 export type WorkbenchTabKind = (typeof WORKBENCH_TAB_KINDS)[number];
 

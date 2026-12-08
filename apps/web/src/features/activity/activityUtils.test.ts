@@ -22,6 +22,8 @@ import { getClient, installClient } from "../../stores/guild/support";
 import { useGuildStore } from "../../stores/guildStore";
 import { useUiStore } from "../../stores/uiStore";
 import { buildPaletteCatalog } from "../palette/paletteItems";
+import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
+import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
 import {
   activityKindsOf,
   serverSearchWord,
@@ -134,15 +136,15 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     assert(useActivityStore.getState().unreadCount === 2, "store counts 2 unique unread entries while closed");
     assert(useActivityStore.getState().entries[0]?.id === "store-2", "store keeps newest first");
 
-    useActivityStore.getState().openDrawer();
-    assert(useActivityStore.getState().open === true, "openDrawer opens drawer");
-    assert(useActivityStore.getState().unreadCount === 0, "openDrawer clears unread count");
+    useActivityStore.getState().setViewing(true);
+    assert(useActivityStore.getState().viewing === true, "setViewing(true) marks activity visible");
+    assert(useActivityStore.getState().unreadCount === 0, "setViewing(true) clears unread count");
 
     useActivityStore.getState().pushEntry(e3);
-    assert(useActivityStore.getState().unreadCount === 0, "pushEntry while open does not increment unread");
+    assert(useActivityStore.getState().unreadCount === 0, "pushEntry while viewing does not increment unread");
 
-    useActivityStore.getState().closeDrawer();
-    assert(useActivityStore.getState().open === false, "closeDrawer closes drawer");
+    useActivityStore.getState().setViewing(false);
+    assert(useActivityStore.getState().viewing === false, "setViewing(false) marks activity hidden");
     useActivityStore.getState().reset();
     assert(useActivityStore.getState().entries.length === 0, "reset clears store entries");
     passed += 1;
@@ -269,18 +271,18 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     assert(useUiStore.getState().whiteboardPodId === "pod-acr-core" && useUiStore.getState().zenMode === false, "openWhiteboard() exits Zen");
     useUiStore.getState().closeWhiteboard();
 
-    useActivityStore.getState().openDrawer();
-    assert(useActivityStore.getState().open === true, "Activity Drawer open");
-    useUiStore.getState().setPaletteOpen(true);
-    assert(useUiStore.getState().paletteOpen === true && useActivityStore.getState().open === false, "setPaletteOpen(true) closes Activity Drawer");
-    useUiStore.getState().setPaletteOpen(false);
+    useUiStore.getState().openActivity();
+    assert(
+      activeWorkbenchTab(useUiStore.getState().workbench)?.kind === "activity" &&
+        useActivityStore.getState().viewing === true &&
+        useActivityStore.getState().unreadCount === 0,
+      "openActivity opens the Activity workbench tab and marks it viewed",
+    );
+    useUiStore.getState().setZenMode(true);
+    assert(useUiStore.getState().zenMode === true && useActivityStore.getState().viewing === false, "Zen Mode hides Activity tab and resumes unread tracking");
+    useUiStore.getState().setZenMode(false);
 
-    useActivityStore.getState().openDrawer();
-    useUiStore.getState().setSettingsOpen(true);
-    assert(useUiStore.getState().settingsOpen === true && useActivityStore.getState().open === false, "setSettingsOpen(true) closes Activity Drawer");
-    useUiStore.getState().setSettingsOpen(false);
-
-    // openProjectSetup <-> openDrawer mutual exclusion (#341).
+    // openActivity exits competing modals and projectSetupPreview.
     const mockPreview = {
       assetId: "coding_desk",
       stationKind: "coding_desk" as const,
@@ -296,14 +298,15 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
     useUiStore.getState().setZenMode(true);
     useUiStore.getState().openProjectSetup(mockPreview);
     assert(useUiStore.getState().projectSetupPreview !== null && useUiStore.getState().zenMode === false, "openProjectSetup exits Zen");
-    useActivityStore.getState().openDrawer();
+    useUiStore.getState().openActivity();
     assert(
-      useActivityStore.getState().open === true && useUiStore.getState().projectSetupPreview === null,
-      "openDrawer clears projectSetupPreview",
+      activeWorkbenchTab(useUiStore.getState().workbench)?.kind === "activity" && useUiStore.getState().projectSetupPreview === null,
+      "openActivity clears projectSetupPreview",
     );
     useUiStore.getState().openProjectSetup(mockPreview);
-    assert(useActivityStore.getState().open === false && useUiStore.getState().projectSetupPreview !== null, "openProjectSetup closes Activity Drawer");
+    assert(useUiStore.getState().projectSetupPreview !== null, "openProjectSetup opens cleanly");
     useUiStore.getState().closeProjectSetup();
+    useUiStore.setState({ workbench: createInitialWorkbenchState() });
     useActivityStore.getState().reset();
     passed += 1;
   }
@@ -386,11 +389,9 @@ export async function runActivityUtilsTests(): Promise<{ passed: number }> {
       { name: "whiteboard", open: () => useUiStore.getState().openWhiteboard("pod-1"), isOpen: () => useUiStore.getState().whiteboardPodId !== null },
       { name: "showcase", open: () => useUiStore.getState().openProjectShowcase(), isOpen: () => useUiStore.getState().projectShowcaseOpen },
       { name: "palette", open: () => useUiStore.getState().setPaletteOpen(true), isOpen: () => useUiStore.getState().paletteOpen },
-      { name: "roster", open: () => useUiStore.getState().setRosterOpen(true), isOpen: () => useUiStore.getState().rosterOpen },
       { name: "projectStorage", open: () => useUiStore.getState().setProjectStorageOpen(true), isOpen: () => useUiStore.getState().projectStorageOpen },
       { name: "projectSetup", open: () => useUiStore.getState().openProjectSetup(mockPreview), isOpen: () => useUiStore.getState().projectSetupPreview !== null },
       { name: "zen", open: () => useUiStore.getState().setZenMode(true), isOpen: () => useUiStore.getState().zenMode },
-      { name: "activity", open: () => useActivityStore.getState().openDrawer(), isOpen: () => useActivityStore.getState().open },
     ];
 
     for (const first of openers) {

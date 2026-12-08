@@ -29,6 +29,7 @@ import {
   type OpenWorkbenchTabInput,
   type OpenWorkbenchTabOptions,
 } from "../features/workbench/workbenchReducer";
+import { isWorkbenchVisible } from "../features/workbench/workbenchChrome";
 import { activeWorkbenchTab, closeSeatTabs } from "../features/workbench/workbenchSelectors";
 import {
   WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
@@ -149,7 +150,6 @@ export interface UiState extends PersistedUi {
   /** Emitted when the cross-pod confirmation modal is cancelled so the campus restores the prior seat. */
   seatMoveCancelled: { seatId: SeatId; nonce: number } | null;
   paletteOpen: boolean;
-  rosterOpen: boolean;
   quickPromptExpanded: boolean;
   /** Session-only Zen / Cinema HUD mode (never persisted to localStorage). */
   zenMode: boolean;
@@ -184,6 +184,8 @@ export interface UiActions {
   closeProjectTalk: () => void;
   openWhiteboard: (projectId: ProjectId) => void;
   closeWhiteboard: () => void;
+  openActivity: () => void;
+  openRoster: () => void;
   markWhiteboardSeen: (projectId: ProjectId, seq: number) => void;
   setBuildMode: (enabled: boolean) => void;
   setBuildDraft: (draft: BuildPlacementDraft | null) => void;
@@ -202,7 +204,6 @@ export interface UiActions {
   requestSeatMove: (request: SeatMoveRequest | null) => void;
   cancelSeatMove: () => void;
   setPaletteOpen: (open: boolean) => void;
-  setRosterOpen: (open: boolean) => void;
   setQuickPromptExpanded: (expanded: boolean) => void;
   setZenMode: (enabled: boolean) => void;
   toggleZenMode: () => void;
@@ -391,7 +392,6 @@ const SHELL_MODAL_RESET = {
   whiteboardPodId: null,
   projectShowcaseOpen: false,
   projectShowcasePodId: null,
-  rosterOpen: false,
   projectStorageOpen: false,
   projectSetupPreview: null,
 } as const;
@@ -460,7 +460,6 @@ export const useUiStore = create<UiStore>()((set, get) => {
   seatMoveRequest: null,
   seatMoveCancelled: null,
   paletteOpen: false,
-  rosterOpen: false,
   quickPromptExpanded: false,
   zenMode: false,
   zenBeforePalette: false,
@@ -471,7 +470,6 @@ export const useUiStore = create<UiStore>()((set, get) => {
   workbenchHosted: false,
 
   openInspector: (seatId, options = {}) => {
-    useActivityStore.getState().closeDrawer();
     set((state) => {
       const selection = {
         selectedSeatId: seatId,
@@ -538,7 +536,6 @@ export const useUiStore = create<UiStore>()((set, get) => {
   setInspectorSplitWidth: (px) => setPersisted({ inspectorSplitWidthPx: Math.round(px) }),
   // One right-hand drawer at a time: Project Talk, Inspector, and Activity replace each other (and exit Build Mode).
   openProjectTalk: (projectId) => {
-    useActivityStore.getState().closeDrawer();
     set((state) =>
       state.workbenchHosted
         ? {
@@ -550,7 +547,6 @@ export const useUiStore = create<UiStore>()((set, get) => {
   },
   closeProjectTalk: () => set({ projectTalkPodId: null }),
   openWhiteboard: (projectId) => {
-    useActivityStore.getState().closeDrawer();
     set((state) =>
       state.workbenchHosted
         ? {
@@ -561,13 +557,25 @@ export const useUiStore = create<UiStore>()((set, get) => {
     );
   },
   closeWhiteboard: () => set({ whiteboardPodId: null }),
+  openActivity: () => {
+    set((state) => ({
+      ...SHELL_ALL_RESET,
+      workbench: openTab(state.workbench, { kind: "activity", title: "Activity" }, { preview: false }),
+    }));
+    useActivityStore.getState().markRead();
+  },
+  openRoster: () => {
+    set((state) => ({
+      ...SHELL_ALL_RESET,
+      workbench: openTab(state.workbench, { kind: "roster", title: "Companion Roster" }, { preview: false }),
+    }));
+  },
   markWhiteboardSeen: (projectId, seq) =>
     set((state) =>
       (state.whiteboardSeenSeq[projectId] ?? 0) >= seq ? {} : { whiteboardSeenSeq: { ...state.whiteboardSeenSeq, [projectId]: seq } },
     ),
   setBuildMode: (enabled) => {
     if (enabled) {
-      useActivityStore.getState().closeDrawer();
       set({ ...SHELL_ALL_RESET, buildModeEnabled: true });
       return;
     }
@@ -577,20 +585,17 @@ export const useUiStore = create<UiStore>()((set, get) => {
   setCreativeModeUnlocked: (unlocked) => set({ creativeModeUnlocked: unlocked }),
   setSearchOpen: (open) => {
     if (open) {
-      useActivityStore.getState().closeDrawer();
       set({ ...SHELL_ALL_RESET, searchOpen: true });
       return;
     }
     set({ searchOpen: false });
   },
   openProjectActions: (projectId) => {
-    useActivityStore.getState().closeDrawer();
     set({ ...SHELL_ALL_RESET, actionsPodId: projectId });
   },
   closeProjectActions: () => set({ actionsPodId: null }),
   setStatsOpen: (open, tab) => {
     if (open) {
-      useActivityStore.getState().closeDrawer();
       set((state) => ({
         ...SHELL_ALL_RESET,
         statsOpen: true,
@@ -602,7 +607,6 @@ export const useUiStore = create<UiStore>()((set, get) => {
   },
   setSettingsOpen: (open, tab) => {
     if (open) {
-      useActivityStore.getState().closeDrawer();
       set((state) => ({
         ...SHELL_ALL_RESET,
         settingsOpen: true,
@@ -613,7 +617,6 @@ export const useUiStore = create<UiStore>()((set, get) => {
     set((state) => ({ settingsOpen: false, settingsTab: tab ?? state.settingsTab }));
   },
   openProjectSetup: (preview) => {
-    useActivityStore.getState().closeDrawer();
     set((state) => ({
       ...SHELL_MODAL_RESET,
       ...SHELL_DRAWER_RESET,
@@ -625,14 +628,12 @@ export const useUiStore = create<UiStore>()((set, get) => {
   clearProjectFoundingDraft: () => set({ projectFoundingDraftId: null }),
   setProjectStorageOpen: (open) => {
     if (open) {
-      useActivityStore.getState().closeDrawer();
       set({ ...SHELL_MODAL_RESET, ...SHELL_DRAWER_RESET, projectStorageOpen: true });
       return;
     }
     set({ projectStorageOpen: false });
   },
   openProjectShowcase: (projectId = null) => {
-    useActivityStore.getState().closeDrawer();
     set({ ...SHELL_ALL_RESET, projectShowcaseOpen: true, projectShowcasePodId: projectId });
   },
   closeProjectShowcase: () => set({ projectShowcaseOpen: false, projectShowcasePodId: null }),
@@ -646,7 +647,6 @@ export const useUiStore = create<UiStore>()((set, get) => {
     })),
   setPaletteOpen: (open) => {
     if (open) {
-      useActivityStore.getState().closeDrawer();
       set((state) => ({
         ...SHELL_ALL_RESET,
         paletteOpen: true,
@@ -656,18 +656,9 @@ export const useUiStore = create<UiStore>()((set, get) => {
     }
     set({ paletteOpen: false, zenBeforePalette: false });
   },
-  setRosterOpen: (open) => {
-    if (open) {
-      useActivityStore.getState().closeDrawer();
-      set({ ...SHELL_ALL_RESET, rosterOpen: true });
-      return;
-    }
-    set({ rosterOpen: false });
-  },
   setQuickPromptExpanded: (expanded) => set({ quickPromptExpanded: expanded }),
   setZenMode: (enabled) => {
     if (enabled) {
-      useActivityStore.getState().closeDrawer();
       set({ ...SHELL_ALL_RESET, zenMode: true });
       return;
     }
@@ -834,28 +825,26 @@ useUiStore.subscribe((state, previous) => {
   useUiStore.setState({ selectedSeatId: seatId, selectedChildId: childId, focusedApprovalId: null, focusedTurn: null });
 });
 
-// Mutual exclusion: opening the Activity Drawer exits Zen Mode, Build Mode, Palette, modals, setup previews, and competing drawers.
-useActivityStore.subscribe((state, previous) => {
-  if (!state.open || previous.open) return;
-  const ui = useUiStore.getState();
+function isActivityTabVisible(state: Pick<UiState, "workbench" | "zenMode" | "buildModeEnabled">): boolean {
+  if (!isWorkbenchVisible(state)) return false;
+  const { groups, soloGroupId } = state.workbench;
+  const shown = soloGroupId !== null ? groups.filter((group) => group.id === soloGroupId) : groups;
+  return shown.some((group) => {
+    const active = group.tabs.find((tab) => tab.id === group.activeTabId) ?? group.tabs[0];
+    return active?.kind === "activity";
+  });
+}
+
+// Keep Activity store's unread suppression synced with whether an Activity workbench tab is visible.
+useUiStore.subscribe((state, previous) => {
   if (
-    ui.zenMode ||
-    ui.buildModeEnabled ||
-    ui.paletteOpen ||
-    ui.inspectorOpen ||
-    ui.projectTalkPodId !== null ||
-    ui.searchOpen ||
-    ui.actionsPodId !== null ||
-    ui.statsOpen ||
-    ui.settingsOpen ||
-    ui.whiteboardPodId !== null ||
-    ui.projectShowcaseOpen ||
-    ui.rosterOpen ||
-    ui.projectStorageOpen ||
-    ui.projectSetupPreview !== null
+    state.workbench === previous.workbench &&
+    state.zenMode === previous.zenMode &&
+    state.buildModeEnabled === previous.buildModeEnabled
   ) {
-    useUiStore.setState({ ...SHELL_ALL_RESET });
+    return;
   }
+  useActivityStore.getState().setViewing(isActivityTabVisible(state));
 });
 
 /** Re-read live `localStorage` for `acr.ui` without echoing a write back. */

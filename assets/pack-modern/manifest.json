@@ -8,11 +8,11 @@
     "furniture": "furniture.json"
   },
   "stats": {
-    "totalWebpCount": 58,
-    "totalBytes": 2714430,
+    "totalWebpCount": 59,
+    "totalBytes": 2883280,
     "countsByCategory": {
       "tiles": 6,
-      "furniture": 51,
+      "furniture": 52,
       "icons": 1
     }
   },
@@ -259,6 +259,14 @@
         "height": 476,
         "bytes": 182266,
         "sha256": "b70e11d3c79a6469"
+      },
+      {
+        "id": "prop_cafe_sw",
+        "file": "furniture/prop_cafe_sw.webp",
+        "width": 470,
+        "height": 476,
+        "bytes": 168850,
+        "sha256": "4a5bfa67bfcc2420"
       },
       {
         "id": "prop_cat_tree",

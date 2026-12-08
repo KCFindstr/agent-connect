@@ -30,7 +30,6 @@ import {
   liveSeats,
   seatApprovals,
 } from "./selectors";
-import { ACTIVITY_DRAWER_WIDTH_PX, useActivityStore } from "./activityStore";
 import {
   INSPECTOR_MAX_WIDTH_PX,
   INSPECTOR_MIN_WIDTH_PX,
@@ -90,10 +89,10 @@ export function useMentionDirectory(): MentionDirectoryEntry[] {
 }
 
 /**
- * Right inset covered by whichever right-hand surface (the docked Guild Workbench, Inspector, Project
- * Talk, or the non-modal Activity Drawer) is actually rendered on desktop. The canvas camera, the edge
- * HUD overlay (and so `TopRightOrbCluster`), and minimap panning all read this one value so they shift in
- * lockstep. The 3D canvas itself never resizes: only its camera framing and the HUD move.
+ * Right inset covered by whichever right-hand surface (the docked Guild Workbench, Inspector, or Project
+ * Talk) is actually rendered on desktop. The canvas camera, the edge HUD overlay (and so
+ * `TopRightOrbCluster`), and minimap panning all read this one value so they shift in lockstep. The 3D
+ * canvas itself never resizes: only its camera framing and the HUD move.
  */
 export function useCanvasRightInset(isDesktop: boolean): number {
   const { width: viewportWidth } = useViewport();
@@ -101,9 +100,7 @@ export function useCanvasRightInset(isDesktop: boolean): number {
   const selectedSeatId = useUiStore((state) => state.selectedSeatId);
   const inspectorWidthPx = useUiStore((state) => state.inspectorWidthPx);
   const projectTalkPodId = useUiStore((state) => state.projectTalkPodId);
-  const zenMode = useUiStore((state) => state.zenMode);
   const workbenchInset = useUiStore((state) => workbenchRightInsetPx(state, viewportWidth));
-  const activityOpen = useActivityStore((state) => state.open);
   const hasSeat = useGuildStore((state) => findSeat(state.snapshot, selectedSeatId) !== null);
   const hasPod = useGuildStore((state) => findPod(state.snapshot, projectTalkPodId) !== null);
   const maxSafeInset = Math.max(0, viewportWidth - NON_MODAL_DRAWER_CAMPUS_GUTTER_PX);
@@ -118,7 +115,5 @@ export function useCanvasRightInset(isDesktop: boolean): number {
   );
   const drawerInset =
     inspectorOpen && hasSeat ? clampedInspectorWidth : projectTalkPodId !== null && hasPod ? PROJECT_TALK_DRAWER_WIDTH_PX : 0;
-  // The Activity Drawer is hidden in Zen Mode (and auto-closes there), so it never reserves space then.
-  const activityInset = activityOpen && !zenMode ? ACTIVITY_DRAWER_WIDTH_PX : 0;
-  return Math.min(Math.max(drawerInset, activityInset, workbenchInset), maxSafeInset);
+  return Math.min(Math.max(drawerInset, workbenchInset), maxSafeInset);
 }

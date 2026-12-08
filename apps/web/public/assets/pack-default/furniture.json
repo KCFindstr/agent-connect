@@ -2816,13 +2816,13 @@
         },
         "1": {
           "dir": "SW",
-          "flipX": true,
+          "flipX": false,
           "footprint": {
             "w": 1,
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_cafe.webp",
+            "file": "furniture/prop_cafe_sw.webp",
             "width": 470,
             "height": 502,
             "verticalStrips": [
@@ -2906,7 +2906,7 @@
             "h": 1
           },
           "frontLayer": {
-            "file": "furniture/prop_cafe_nw.webp",
+            "file": "furniture/prop_cafe_sw.webp",
             "width": 470,
             "height": 502,
             "verticalStrips": [

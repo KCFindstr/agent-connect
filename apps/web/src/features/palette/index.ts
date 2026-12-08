@@ -1,5 +1,5 @@
-export { AccessibleRosterDrawer } from "./AccessibleRosterDrawer";
-export type { AccessibleRosterDrawerProps } from "./AccessibleRosterDrawer";
+export { RosterPane } from "./RosterPane";
+export type { RosterPaneProps } from "./RosterPane";
 export { CommandPaletteModal } from "./CommandPaletteModal";
 export type { CommandPaletteModalProps } from "./CommandPaletteModal";
 export { fuzzyScore, rankMatches } from "../shared/fuzzy";

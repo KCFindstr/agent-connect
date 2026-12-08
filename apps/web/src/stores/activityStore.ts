@@ -1,6 +1,6 @@
 /**
  * Dedicated Zustand store for the Live Guild Activity Timeline.
- * Holds the newest-first, deduplicated, 200-entry capped timeline alongside drawer visibility,
+ * Holds the newest-first, deduplicated, 200-entry capped timeline alongside tab visibility,
  * unread badge count, and category / Project Pod filters.
  */
 import type { ActivityWireEntry, ProjectId } from "@acr/shared-types";
@@ -19,7 +19,7 @@ import type { DaemonClient, ListActivityOptions } from "../services/types";
 export interface ActivityHydrateOptions extends ListActivityOptions {
   /** Explicit `(sessionGen:daemonEpoch)` scope identity fencing in-flight fetches across rollovers. */
   scopeKey?: string;
-  /** When true (e.g. Tauri polling fallback after initial hydrate), newly discovered entries bump unread while closed. */
+  /** When true (e.g. Tauri polling fallback after initial hydrate), newly discovered entries bump unread while hidden. */
   countNewAsUnread?: boolean;
 }
 
@@ -30,7 +30,8 @@ export interface ActivityPushOptions {
 
 export interface ActivityState {
   entries: ActivityWireEntry[];
-  open: boolean;
+  /** True while an Activity workbench tab is visible on screen (suppresses and clears unread badges). */
+  viewing: boolean;
   loading: boolean;
   hydrated: boolean;
   attempted: boolean;
@@ -41,9 +42,8 @@ export interface ActivityState {
 }
 
 export interface ActivityActions {
-  openDrawer: () => void;
-  closeDrawer: () => void;
-  toggleDrawer: () => void;
+  setViewing: (viewing: boolean) => void;
+  markRead: () => void;
   setFilterKind: (filterKind: ActivityFilterKind) => void;
   setFilterProject: (projectId: ProjectId | "all") => void;
   hydrate: (client: DaemonClient, options?: ActivityHydrateOptions) => Promise<void>;
@@ -56,12 +56,9 @@ export interface ActivityActions {
 
 export type ActivityStore = ActivityState & ActivityActions;
 
-/** Rendered desktop width of the non-modal Activity Drawer; right-anchored HUD chrome shifts left by exactly this much. */
-export const ACTIVITY_DRAWER_WIDTH_PX = 380;
-
 export const INITIAL_ACTIVITY_STATE: ActivityState = {
   entries: [],
-  open: false,
+  viewing: false,
   loading: false,
   hydrated: false,
   attempted: false,
@@ -87,22 +84,14 @@ let pendingReconcile: {
 export const useActivityStore = create<ActivityStore>()((set, get) => ({
   ...INITIAL_ACTIVITY_STATE,
 
-  openDrawer: () =>
-    set({
-      open: true,
-      unreadCount: 0,
+  setViewing: (viewing) =>
+    set((state) => {
+      if (state.viewing === viewing && (!viewing || state.unreadCount === 0)) return state;
+      return viewing ? { viewing: true, unreadCount: 0 } : { viewing: false };
     }),
 
-  closeDrawer: () =>
-    set({
-      open: false,
-    }),
-
-  toggleDrawer: () =>
-    set((state) => ({
-      open: !state.open,
-      unreadCount: state.open ? state.unreadCount : 0,
-    })),
+  markRead: () =>
+    set((state) => (state.unreadCount === 0 ? state : { unreadCount: 0 })),
 
   setFilterKind: (filterKind) =>
     set({
@@ -145,9 +134,9 @@ export const useActivityStore = create<ActivityStore>()((set, get) => ({
         set((state) => {
           const { entries, addedCount } = mergeActivityEntries(state.entries, fetched, ACTIVITY_MAX_ENTRIES);
           const unreadCount =
-            options?.countNewAsUnread && state.hydrated && !state.open
+            options?.countNewAsUnread && state.hydrated && !state.viewing
               ? state.unreadCount + addedCount
-              : state.open
+              : state.viewing
                 ? 0
                 : state.unreadCount;
           return {
@@ -220,7 +209,7 @@ export const useActivityStore = create<ActivityStore>()((set, get) => ({
       const { entries, isNew } = insertActivityEntry(state.entries, entry, ACTIVITY_MAX_ENTRIES);
       return {
         entries,
-        unreadCount: computeNextUnreadCount(state.unreadCount, state.open, options?.silent ? false : isNew),
+        unreadCount: computeNextUnreadCount(state.unreadCount, state.viewing, options?.silent ? false : isNew),
       };
     });
   },

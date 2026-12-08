@@ -235,7 +235,7 @@ export function runWorkbenchShellTests(): { passed: number } {
   {
     // A static render reads the store's initial (closed, empty) state, so it shows every control and nothing to split.
     const initial = renderToStaticMarkup(<WorkbenchActivityRail />);
-    for (const label of ["Chat", "Project Talk", "Whiteboard", "Artifacts", "Project Changes", "Activity", "Split Right", "Expand Full-Screen", "Close Workbench"]) {
+    for (const label of ["Chat", "Project Talk", "Whiteboard", "Artifacts", "Project Changes", "Activity", "Companion Roster", "Split Right", "Expand Full-Screen", "Close Workbench"]) {
       assert(initial.includes(`aria-label="${label}"`), `rail offers ${label}`);
     }
     assert(/<button[^>]*aria-label="Split Right"[^>]*disabled=""/.test(initial), "Split Right is disabled with nothing to split");
@@ -263,7 +263,13 @@ export function runWorkbenchShellTests(): { passed: number } {
     assert(WORKBENCH_EXTRA_TAB_VIEWS.map((meta) => meta.view).join() === "profile,subagents,seat_changes,reward", "tab + menu exposes all four non-chat seat views equally");
     assert(WORKBENCH_EXTRA_TAB_VIEWS.every(({ view }) => !isWorkbenchViewAvailable(view, { hasSeat: false, hasPod: true }) && isWorkbenchViewAvailable(view, { hasSeat: true, hasPod: false })), "extra seat views gate on hasSeat");
     assert(!isWorkbenchViewAvailable("project_talk", { hasSeat: true, hasPod: false }) && !isWorkbenchViewAvailable("whiteboard", { hasSeat: true, hasPod: false }) && !isWorkbenchViewAvailable("artifacts", { hasSeat: true, hasPod: false }), "pod views disable with no live pod");
+    assert(
+      activeRailViews("roster").join() === "roster" &&
+        activeRailViews("activity").join() === "activity",
+      "activity and roster tabs light their own Activity Rail openers",
+    );
     assert(isWorkbenchViewAvailable("activity", { hasSeat: false, hasPod: false }), "activity view stays available without seats or pods");
+    assert(isWorkbenchViewAvailable("roster", { hasSeat: false, hasPod: false }), "roster view stays available without seats or pods");
     passed += 1;
   }
 

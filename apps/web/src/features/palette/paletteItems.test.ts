@@ -15,6 +15,8 @@ import {
 } from "../../services/ambientAudio";
 import { useUiStore } from "../../stores";
 import { useActivityStore } from "../../stores/activityStore";
+import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
+import { activeWorkbenchTab } from "../workbench/workbenchSelectors";
 import {
   GROUP_LIMIT,
   buildPaletteCatalog,
@@ -86,7 +88,7 @@ export function runPaletteItemsTests(): { passed: number } {
     zenMode: useUiStore.getState().zenMode,
     minimapOpen: useUiStore.getState().minimapOpen,
     buildModeEnabled: useUiStore.getState().buildModeEnabled,
-    rosterOpen: useUiStore.getState().rosterOpen,
+    workbench: useUiStore.getState().workbench,
   };
   const initialAmbient = getAmbientConfig();
   const prevWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -100,9 +102,9 @@ export function runPaletteItemsTests(): { passed: number } {
       zenMode: false,
       minimapOpen: false,
       buildModeEnabled: false,
-      rosterOpen: false,
+      workbench: createInitialWorkbenchState(),
     });
-    useActivityStore.getState().closeDrawer();
+    useActivityStore.getState().reset();
 
     const enT = makeTranslator("en");
     const zhT = makeTranslator("zh-CN");
@@ -179,11 +181,11 @@ export function runPaletteItemsTests(): { passed: number } {
     assert(useUiStore.getState().guildTheme === "modern", "theme:modern switches guildTheme to modern");
     passed += 1;
 
-    // 3. Guild Activity Timeline action & clean mutual exclusion with paletteOpen.
-    useActivityStore.getState().closeDrawer();
+    // 3. Guild Activity Timeline & Companion Roster actions open workbench tabs and close palette cleanly.
+    useUiStore.setState({ workbench: createInitialWorkbenchState() });
     useUiStore.getState().setPaletteOpen(true);
     assert(useUiStore.getState().paletteOpen === true, "palette should be open before running activity action");
-    assert(useActivityStore.getState().open === false, "activity drawer should start closed");
+    assert(useActivityStore.getState().viewing === false, "activity tab should start hidden");
 
     const activityCatalogEn = buildPaletteCatalog({ t: enT, locale: "en", snapshot: null, canvas: NOOP_CANVAS });
     assert(filterPaletteItems(activityCatalogEn, "activity")[0]?.id === "action:activity", 'EN query "activity" finds action:activity');
@@ -193,16 +195,25 @@ export function runPaletteItemsTests(): { passed: number } {
     // Simulate CommandPaletteModal.run(item): closes palette then runs item.run().
     useUiStore.getState().setPaletteOpen(false);
     activityItem.run();
-    assert(useUiStore.getState().paletteOpen === false, "palette remains closed after opening activity drawer");
-    assert(useActivityStore.getState().open === true, "activity drawer opens cleanly without mutual-exclusion fighting");
+    assert(useUiStore.getState().paletteOpen === false, "palette remains closed after opening activity tab");
+    assert(
+      activeWorkbenchTab(useUiStore.getState().workbench)?.kind === "activity" && useActivityStore.getState().viewing === true,
+      "activity tab opens cleanly inside the workbench",
+    );
 
-    // Also verify direct invocation while paletteOpen is still true.
-    useActivityStore.getState().closeDrawer();
+    // Also verify direct invocation while paletteOpen is still true, plus Companion Roster tab opener.
+    useUiStore.setState({ workbench: createInitialWorkbenchState() });
     useUiStore.getState().setPaletteOpen(true);
     activityItem.run();
     assert(useUiStore.getState().paletteOpen === false, "direct action:activity closes palette");
-    assert(useActivityStore.getState().open === true, "direct action:activity opens activity drawer");
-    useActivityStore.getState().closeDrawer();
+    assert(activeWorkbenchTab(useUiStore.getState().workbench)?.kind === "activity", "direct action:activity opens activity tab");
+
+    const rosterItem = findById(activityCatalogEn, "action:roster");
+    useUiStore.getState().setPaletteOpen(true);
+    rosterItem.run();
+    assert(useUiStore.getState().paletteOpen === false, "action:roster closes palette");
+    assert(activeWorkbenchTab(useUiStore.getState().workbench)?.kind === "roster", "action:roster opens Companion Roster tab");
+    useUiStore.setState({ workbench: createInitialWorkbenchState() });
     passed += 1;
 
     // 4. Zen / Cinema HUD Mode action (bilingual search, dynamic labels, toggle behavior).
@@ -339,7 +350,7 @@ export function runPaletteItemsTests(): { passed: number } {
     }
     configureAmbient({ enabled: initialAmbient.enabled, volume: initialAmbient.volume });
     disposeAmbientAudio();
-    useActivityStore.getState().closeDrawer();
+    useActivityStore.getState().reset();
     useUiStore.setState(initialUi);
   }
 
