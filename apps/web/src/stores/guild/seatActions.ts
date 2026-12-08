@@ -15,7 +15,6 @@ import {
   DaemonClientError,
   REMOTE_APPROVE_BLOCK_MESSAGE,
   getCompanionCredGen,
-  getDemoRequireStepUp,
   newClientRequestId,
   patchSeat,
   remoteApprovalModeBlock,
@@ -199,7 +198,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
           reportError(new DaemonClientError("INVALID_INPUT", translateCurrent("approvals.choiceNotAllowed")));
           return null;
         }
-        // Companion uses ONLY daemon-confirmed snapshot policy & step-up; Demo reads live `getDemoRequireStepUp()` (P2).
+        // On a live Companion, trust only the policy confirmed by the daemon.
         const remote = transportMode === "companion" || decision.remotePolicy !== null;
         if (remote && isAllowChoice(decision.choice)) {
           const confirmedPolicy = selectConfirmedRemotePolicy(state);
@@ -207,9 +206,7 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
           const effectiveStepUp =
             transportMode === "companion"
               ? selectConfirmedRequireStepUp(state)
-              : transportMode === "demo"
-                ? getDemoRequireStepUp()
-                : (decision.requireStepUpForHighRisk ?? true);
+              : (decision.requireStepUpForHighRisk ?? false);
           const block = remoteApproveBlock(effectivePolicy, view?.riskClass ?? approval.riskClass, effectiveStepUp);
           if (block) {
             const code = block === "step_up_required" ? "FORBIDDEN" : "POLICY_DENIED";

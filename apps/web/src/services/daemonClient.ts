@@ -1,10 +1,8 @@
 /**
  * Unified daemon client selection:
  *   1. Tauri v2 desktop IPC when `window.__TAURI_INTERNALS__` is present,
- *   2. Remote Companion HTTP + read-only WS - only when this page itself is served over HTTPS and its
- *      own origin answers `/api/v1/health` (P0-04, P1-02). There is no `?companion=` override and no
- *      remembered backend: the trust boundary is the authenticated page origin. Loopback dev HTTP
- *      (`http://127.0.0.1:*`, which expects a dev token + WS ticket) is never selected as Companion.
+ *   2. Remote Companion when this page's HTTPS or private IPv4 HTTP origin answers
+ *      `/api/v1/health`. Requests stay on that origin and loopback dev HTTP remains separate.
  *   3. otherwise the rich interactive local sandbox.
  */
 import { pinnedCompanionOrigin, probeCompanion } from "./companionBridge";

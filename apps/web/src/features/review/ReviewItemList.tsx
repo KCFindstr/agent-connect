@@ -26,7 +26,13 @@ export interface ReviewItemListProps {
   className?: string;
 }
 
-export function lineBadgeText(t: TranslateFn, comment: Pick<DraftLineComment, "startLine" | "endLine">): string {
+export function lineBadgeText(t: TranslateFn, comment: Pick<DraftLineComment, "startLine" | "endLine" | "diffSides">): string {
+  const sides = comment.diffSides;
+  if (sides) {
+    const start = t(`review.comment.${sides.start}Line`, { line: comment.startLine });
+    return sides.start === sides.end && comment.startLine === comment.endLine ? start
+      : `${start} – ${t(`review.comment.${sides.end}Line`, { line: comment.endLine })}`;
+  }
   return comment.endLine > comment.startLine
     ? t("review.comment.lineRange", { start: comment.startLine, end: comment.endLine })
     : t("review.comment.lineSingle", { line: comment.startLine });
@@ -183,7 +189,7 @@ export function ReviewItemList({
             setEditingId(null);
           }}
           onDelete={() => onDeleteComment(comment)}
-          onOpen={onOpenComment ? () => onOpenComment(comment) : undefined}
+          onOpen={onOpenComment && comment.targetKind !== "diff" ? () => onOpenComment(comment) : undefined}
           openTitle={onOpenComment ? t("composer.chips.open", { name: comment.title }) : undefined}
           head={
             <GuildBadge size="sm" tone="sky" variant="soft" className="flex-none font-mono">

@@ -248,7 +248,6 @@ impl SqliteStore {
     /// Deadline-aware variant of `record_usage_sample` (`R14/R15/R16 P1/P2`):
     /// Uses a semaphore-gated cancellation-independent store-owned task + explicit transaction,
     /// building/binding every SQL statement AND generating UUIDs BEFORE each final deadline check,
-    /// backfilling baselines from legacy v4 cumulative rows if no `__watermark__` row exists yet,
     /// and firing `on_committed` strictly after confirmed `tx.commit().await`.
     pub async fn record_usage_sample_before_deadline(
         &self,

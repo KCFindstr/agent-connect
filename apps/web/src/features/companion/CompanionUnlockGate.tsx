@@ -41,7 +41,8 @@ export function CompanionUnlockGate(): ReactElement {
   const live = transportMode === "companion";
   const [passphrase, setPassphrase] = useState("");
   const [code, setCode] = useState("");
-  const [challengeId, setChallengeId] = useState(() => challengeFromLocation() ?? "");
+  const challengeId = live ? challengeFromLocation() : null;
+  const showEnrollment = !live || challengeId !== null;
   const [label, setLabel] = useState(() => t("unlock.defaultDevice"));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -82,9 +83,8 @@ export function CompanionUnlockGate(): ReactElement {
     setBusy(true);
     try {
       if (live) {
-        const challenge = challengeId.trim();
-        if (!challenge) return fail(t("unlock.noChallenge"));
-        await enrollThisDevice({ passphrase, challengeId: challenge, sixDigitCode: code, deviceLabel: label.trim() || t("unlock.defaultDevice") });
+        if (!challengeId) return;
+        await enrollThisDevice({ passphrase, challengeId, sixDigitCode: code, deviceLabel: label.trim() || t("unlock.defaultDevice") });
         await succeed();
         return;
       }
@@ -133,7 +133,7 @@ export function CompanionUnlockGate(): ReactElement {
             {t("unlock.resume")}
           </GuildButton>
         ) : null}
-        <form className="flex flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void enroll())}>
+        {showEnrollment ? <form className="flex flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void enroll())}>
           <p className="flex items-center gap-1.5 text-[12.5px] font-bold text-ink-soft">
             <Smartphone size={14} aria-hidden="true" />
             {t("unlock.mode.enroll")}
@@ -159,23 +159,14 @@ export function CompanionUnlockGate(): ReactElement {
             onValueChange={(value) => setCode(value.replace(/\D/g, "").slice(0, 6))}
             fieldClassName="text-center text-[22px] tracking-[0.4em] placeholder:text-ink-muted/45"
           />
-          {live ? (
-            <GuildTextField
-              size="sm"
-              mono
-              label={t("unlock.challenge")}
-              description={challengeFromLocation() ? t("unlock.challengeReady") : t("unlock.scanFirst")}
-              value={challengeId}
-              maxLength={128}
-              onValueChange={setChallengeId}
-            />
-          ) : null}
           <GuildTextField size="sm" label={t("unlock.deviceLabel")} value={label} maxLength={48} onValueChange={setLabel} />
           {error ? <p role="alert" className="text-[12.5px] font-bold text-rose-deep">{error}</p> : null}
-          <GuildButton type="submit" variant="gold" size="lg" block leadingIcon={<LockKeyholeOpen />} loading={busy} disabled={!passphrase || coolingDown}>
+          <GuildButton type="submit" variant="gold" size="lg" block leadingIcon={<LockKeyholeOpen />} loading={busy} disabled={!passphrase || code.length !== 6 || coolingDown}>
             {t("unlock.enroll")}
           </GuildButton>
-        </form>
+        </form> : (
+          <p className="text-[12.5px] text-ink-soft" role={error ? "alert" : undefined}>{error ?? t("unlock.scanFirst")}</p>
+        )}
         {live ? null : (
           <GuildButton size="sm" variant="ghost" leadingIcon={<X />} onClick={() => setCompanionLockPreview(false)} className="self-center">
             {t("unlock.exitPreview")}

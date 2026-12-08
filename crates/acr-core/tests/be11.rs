@@ -576,7 +576,7 @@ async fn starting_a_quest_checks_live_seat_visibility_before_reporting_input_or_
     let seat_scope = format!("seat:{GPT}");
     let live = vec!["companion:write".into(), seat_scope];
     store
-        .enroll_device(&"scoped".into(), "Scoped", &live, None)
+        .enroll_device(&"scoped".into(), "Scoped", &live)
         .await
         .unwrap();
     // The authenticated request predates the live grant narrowing.

@@ -5,7 +5,7 @@
  */
 import type { RemoteApprovalPolicy } from "@acr/shared-types";
 
-import { selectConfirmedRequireStepUp, useCompanionConfigStore, useGuildStore, useRemoteApprovalPolicy } from "../../../stores";
+import { selectConfirmedRequireStepUp, useGuildStore, useRemoteApprovalPolicy } from "../../../stores";
 
 export type ApprovalSurface = "inspector" | "pocket";
 
@@ -23,8 +23,7 @@ export function useApprovalSurface(surface: ApprovalSurface): ApprovalSurfacePol
   const transportMode = useGuildStore((state) => state.transportMode);
   const policy = useRemoteApprovalPolicy();
   const confirmedStepUp = useGuildStore(selectConfirmedRequireStepUp);
-  const localStepUp = useCompanionConfigStore((state) => state.config.requireStepUpForHighRisk);
   const remote = transportMode === "companion" || (surface === "pocket" && transportMode === "demo");
-  const requireStepUpForHighRisk = transportMode === "companion" ? confirmedStepUp : remote ? localStepUp : false;
+  const requireStepUpForHighRisk = transportMode === "companion" ? confirmedStepUp : false;
   return { policy, requireStepUpForHighRisk, remote, remotePolicy: remote ? policy : null };
 }

@@ -508,7 +508,6 @@ mod storage_tests {
                 &device_id.into(),
                 "Search fixture",
                 &["companion:read".into(), format!("seat:{seat}")],
-                None,
             )
             .await
             .unwrap();

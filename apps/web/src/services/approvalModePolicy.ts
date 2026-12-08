@@ -43,17 +43,6 @@ export function remoteApproveBlock(
   return null;
 }
 
-/** Shared demo-sandbox mirror of the Pocket preview's `requireStepUpForHighRisk` toggle (P2 #2). */
-let demoRequireStepUp = true;
-
-export function getDemoRequireStepUp(): boolean {
-  return demoRequireStepUp;
-}
-
-export function setDemoRequireStepUp(enabled: boolean): void {
-  demoRequireStepUp = enabled;
-}
-
 const MODE_RANK: Readonly<Record<ApprovalMode, number>> = {
   manual: 0,
   auto_workspace: 1,

@@ -4058,7 +4058,6 @@ async fn polish_gemini_seed_axial_rot_project_carpet_update_and_localized_prompt
                 "companion:write".into(),
                 "project:proj-starter-guild".into(),
             ],
-            None,
         )
         .await
         .unwrap();
@@ -4223,7 +4222,6 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
             &"dev-seat-only".into(),
             "SeatPhone",
             &["companion:write".into(), "seat:seat-claude-lead".into()],
-            None,
         )
         .await
         .unwrap();
@@ -4287,7 +4285,6 @@ async fn sol_review_polish_r2_p1_and_p2_invariants() {
                 "companion:write".into(),
                 "project:proj-starter-guild".into(),
             ],
-            None,
         )
         .await
         .unwrap();
@@ -4922,7 +4919,6 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                 &"dev-bare-write".into(),
                 "BareWrite",
                 &["companion:write".into()],
-                None,
             )
             .await
             .unwrap();
@@ -4960,7 +4956,6 @@ async fn sol_review_polish_r3_all_five_p1_and_p2_invariants() {
                 &"dev-wildcard-proj".into(),
                 "WildcardAdmin",
                 &["companion:write".into(), "project:*".into()],
-                None,
             )
             .await
             .unwrap();
@@ -11677,6 +11672,74 @@ async fn sol_review_polish_r12_queued_compact_child_bytes_and_incomplete_startup
 }
 
 /// Companion project metadata and rug bounds stay scoped and omit host paths.
+#[tokio::test]
+async fn local_companion_serves_http_and_authenticates_the_private_origin() {
+    use acr_daemon::companion::companion_lan_address;
+
+    for invalid in ["http://0.0.0.0:41732", "http://127.0.0.1", "http://8.8.8.8", "http://example.test"] {
+        assert!(companion_lan_address(invalid).is_err(), "{invalid}");
+    }
+
+    let dir = unique_temp_dir("companion-lan");
+    let web = dir.join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<title>Companion</title>").unwrap();
+    let authority = "192.168.1.20:41732";
+    let origin = format!("http://{authority}");
+    let mut config = DaemonConfig::for_testing();
+    config.data_dir = dir.clone();
+    config.worktrees_dir = dir.join("worktrees");
+    config.blobs_dir = dir.join("blobs");
+    config.static_web_dir = Some(web);
+    config.companion.transport_mode = CompanionTransportMode::LanHttp;
+    config.companion.allowed_origin = Some(origin.clone());
+    let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+    let router = build_companion_router(
+        daemon.clone(),
+        daemon.companion_auth().clone(),
+        daemon.ws_registry().clone(),
+    )
+    .unwrap();
+
+    let get = |path, host| Request::get(path).header(header::HOST, host).body(Body::empty()).unwrap();
+    let wrong_host = router.clone().oneshot(get("/api/v1/health", "other.example")).await.unwrap();
+    assert_eq!(wrong_host.status(), StatusCode::FORBIDDEN);
+    let page = router.clone().oneshot(get("/pair", authority)).await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str().unwrap().contains(&format!("connect-src 'self' ws://{authority};")));
+
+    let passphrase = "LAN test passphrase";
+    daemon.set_companion_passphrase(passphrase).unwrap();
+    let (challenge, url) = daemon.create_companion_pairing_challenge(vec![], None).unwrap();
+    assert!(url.starts_with(&format!("{origin}/pair?challenge=")));
+    let payload = json!({
+        "passphrase": passphrase, "challengeId": challenge.challenge_id,
+        "sixDigitCode": challenge.six_digit_code, "deviceLabel": "Test phone",
+        "scopes": ["companion:read", "companion:write"],
+    });
+    let enroll = |origin: &str| Request::post("/api/v1/auth/enroll")
+        .header(header::HOST, authority)
+        .header(header::ORIGIN, origin)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload.to_string())).unwrap();
+    let wrong_origin = router.clone().oneshot(enroll("http://192.168.1.21:41732")).await.unwrap();
+    assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
+    let enrolled = router.clone().oneshot(enroll(&origin)).await.unwrap();
+    assert_eq!(enrolled.status(), StatusCode::CREATED);
+    let cookie = enrolled.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.contains("HttpOnly; SameSite=Strict"));
+    assert!(!cookie.contains("Secure"));
+    let snapshot = router.oneshot(Request::get("/api/v1/snapshot")
+        .header(header::HOST, authority)
+        .header(header::COOKIE, cookie.split(';').next().unwrap())
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(snapshot.status(), StatusCode::OK);
+    daemon.graceful_shutdown().await.unwrap();
+    drop(daemon);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Legacy cap keys are accepted on update and omitted from the response.
 #[tokio::test]
 async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
@@ -11833,7 +11896,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
                 "companion:write".into(),
                 "project:proj-starter-guild".into(),
             ],
-            None,
         )
         .await
         .unwrap();
@@ -11843,7 +11905,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             &"dev-secret-sync".into(),
             "SecretTablet",
             &["companion:read".into(), "project:proj-secret-scope".into()],
-            None,
         )
         .await
         .unwrap();
@@ -11853,7 +11914,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
             &"dev-nocarpet-sync".into(),
             "NoCarpetTablet",
             &["companion:read".into(), "project:proj-no-carpet".into()],
-            None,
         )
         .await
         .unwrap();
@@ -14339,12 +14399,12 @@ async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_sco
     let seat_only_device = "seat-only-device".to_owned();
     let scopes = ["companion:read".to_owned(), format!("project:{project}")];
     store
-        .enroll_device(&project_device, "Project device", &scopes, None)
+        .enroll_device(&project_device, "Project device", &scopes)
         .await
         .unwrap();
     let seat_scopes = [scopes[0].clone(), scopes[1].clone(), format!("seat:{seat}")];
     store
-        .enroll_device(&seat_device, "Seat device", &seat_scopes, None)
+        .enroll_device(&seat_device, "Seat device", &seat_scopes)
         .await
         .unwrap();
     let seat_only_scopes = ["companion:read".to_owned(), format!("seat:{seat}")];
@@ -14353,7 +14413,6 @@ async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_sco
             &seat_only_device,
             "Seat-only device",
             &seat_only_scopes,
-            None,
         )
         .await
         .unwrap();
@@ -14502,7 +14561,7 @@ async fn companion_activity_http_and_live_websocket_isolate_project_and_seat_sco
     );
     let unscoped = "activity-unscoped".to_owned();
     store
-        .enroll_device(&unscoped, "Unscoped", &["companion:read".into()], None)
+        .enroll_device(&unscoped, "Unscoped", &["companion:read".into()])
         .await
         .unwrap();
     assert_eq!(
@@ -15680,7 +15739,6 @@ async fn activity_excludes_free_text_opaque_credentials_and_records_task_creatio
             &task_device,
             "Task device",
             &["companion:read".into(), "companion:write".into()],
-            None,
         )
         .await
         .unwrap();

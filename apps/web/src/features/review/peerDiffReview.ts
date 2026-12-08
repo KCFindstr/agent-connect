@@ -1,9 +1,7 @@
 import type { CampusSnapshot, ProjectId, SeatId } from "@acr/shared-types";
 
 import { useUiStore } from "../../stores/uiStore";
-import { withMentions } from "../inspector/composer/attachmentModel";
 import { draftKey, readDraft, writeDraft } from "../inspector/composer/drafts";
-import { normalizeSafeRelativePath } from "../shared/markdownParser";
 import { requestComposerFocus } from "./composerFocus";
 import { buildCommentRecipients, type CommentRecipient } from "./deliverComments";
 
@@ -45,11 +43,8 @@ export function deliverPeerDiffReview(recipient: CommentRecipient, review: PeerD
   const key = draftKey("panel", target);
   const current = readDraft(key);
   const prompt = buildPeerDiffReviewPrompt(review);
-  const path = normalizeSafeRelativePath(review.relPath, { allowSpaces: true });
-  const reviewText = path ? withMentions(prompt, 0, 0, [path]).value : prompt;
   writeDraft(key, {
-    text: [current.text, reviewText].filter(Boolean).join("\n\n"),
-    mentions: path ? [...new Set([...current.mentions, path])] : current.mentions,
+    text: [current.text, prompt].filter(Boolean).join("\n\n"),
   });
 
   const ui = useUiStore.getState();

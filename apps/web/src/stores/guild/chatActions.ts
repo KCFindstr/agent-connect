@@ -17,7 +17,7 @@ import {
   threadKeyForTarget,
 } from "../../services";
 import { pushToast } from "../../ui";
-import { buildOperationAdmissionRequest } from "../../features/inspector/composer/composerModel";
+import { preparePromptSubmission } from "../../features/inspector/composer/composerModel";
 import { findSeat, originSeatForTarget } from "../selectors";
 import type { GuildGet, GuildSet } from "./support";
 import { captureScopeOrigin, getClient, isScopeOriginActive, reportError, upsertThreadEntry } from "./support";
@@ -60,6 +60,20 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       const originSeat = originSeatForTarget(snapshot, target);
       const agent = findSeat(snapshot, originSeat)?.displayName;
       const clientRequestId = newClientRequestId();
+      const { request, contextFits } = preparePromptSubmission({
+        clientRequestId,
+        target,
+        text: trimmed,
+        attachmentIds: extras.attachmentIds,
+        fileMentions: extras.mentions?.map(({ path }) => path),
+        artifactMentions: extras.artifactMentions,
+        lineComments: extras.lineComments,
+        imageAnnotations: extras.imageAnnotations,
+      });
+      if (!contextFits) {
+        pushToast({ tone: "warning", title: translateCurrent("review.composer.limit") });
+        return false;
+      }
       const optimistic = { ...humanMessage(trimmed, "sending"), clientRequestId, ...(attachments.length > 0 ? { attachments } : {}) };
       upsert(threadKey, optimistic);
       const directory = buildMentionDirectory(snapshot.seats, snapshot.projects);
@@ -79,18 +93,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       };
       try {
         // The composer's draft context (artifact chips, line comments, image regions) becomes mentions + attributed context.
-        const ack = await origin.client.admitOperation(
-          buildOperationAdmissionRequest({
-            clientRequestId,
-            target,
-            text: trimmed,
-            ...(extras.attachmentIds ? { attachmentIds: extras.attachmentIds } : {}),
-            ...(extras.mentions ? { fileMentions: extras.mentions.map(({ path }) => path) } : {}),
-            ...(extras.artifactMentions ? { artifactMentions: extras.artifactMentions } : {}),
-            ...(extras.lineComments ? { lineComments: extras.lineComments } : {}),
-            ...(extras.imageAnnotations ? { imageAnnotations: extras.imageAnnotations } : {}),
-          }),
-        );
+        const ack = await origin.client.admitOperation(request);
         // Reconcile within the exact scope OR for a surviving entry across a same-credential reset (R10 P2 #4).
         if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return false;
         upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : ack.delivery === "queued" ? "queued" : "delivered" });

@@ -11,6 +11,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useI18n } from "../../i18n";
 import { cx, useLatestRef } from "../../ui";
 import { BidiSafeText, hasHiddenControls } from "./bidiSafe";
+import { writeClipboardText } from "./clipboard";
 import type { HighlightToken } from "./highlightCode";
 import { highlightCode, splitHighlightLines } from "./highlightCode";
 
@@ -45,8 +46,7 @@ export function useCopyFeedback(): { copied: boolean; copy: (text: string) => vo
     [],
   );
   const copy = useCallback((text: string) => {
-    if (typeof navigator === "undefined" || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(text).then(
+    void writeClipboardText(text).then(
       () => {
         setCopied(true);
         if (timerRef.current !== null) window.clearTimeout(timerRef.current);

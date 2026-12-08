@@ -89,7 +89,6 @@ async fn usage_query_pages_all_rows_and_counts_unpriced_turns_per_group() {
             &device,
             "Fixture",
             &["companion:read".into(), "seat:seat-claude-lead".into()],
-            None,
         )
         .await
         .unwrap();
@@ -163,7 +162,6 @@ async fn activity_filter_is_literal_and_checks_live_device_scope_on_each_page() 
             &id,
             "Device",
             &["companion:read".into(), "seat:seat-claude-lead".into()],
-            None,
         )
         .await
         .unwrap();

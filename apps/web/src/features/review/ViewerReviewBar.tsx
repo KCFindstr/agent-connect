@@ -23,13 +23,13 @@ import {
 
 export interface ViewerReviewBarProps {
   reviewKey: string;
-  preferredProjectId?: ProjectId | null;
+  sourceProjectId?: ProjectId | null;
   artifactRef?: ArtifactDraftRef;
   onDelivered?: () => void;
   className?: string;
 }
 
-export function ViewerReviewBar({ reviewKey, preferredProjectId, artifactRef, onDelivered, className }: ViewerReviewBarProps): ReactElement | null {
+export function ViewerReviewBar({ reviewKey, sourceProjectId, artifactRef, onDelivered, className }: ViewerReviewBarProps): ReactElement | null {
   const { t } = useI18n();
   const { comments, regions } = useViewerReview(reviewKey);
   const [expanded, setExpanded] = useState(false);
@@ -94,7 +94,7 @@ export function ViewerReviewBar({ reviewKey, preferredProjectId, artifactRef, on
         onClose={() => setPickerOpen(false)}
         onDelivered={onDelivered}
         reviewKey={reviewKey}
-        preferredProjectId={preferredProjectId}
+        sourceProjectId={sourceProjectId}
         artifactRef={artifactRef}
       />
     </div>

@@ -292,7 +292,6 @@ export const zhCNInspector = {
   "approvals.digest": "操作摘要",
   "approvals.payloadTruncated": "内容已截断（{size}），批准前请查看完整请求。",
   "approvals.acknowledgeFull": "我已查看完整内容",
-  "approvals.stepUpRequired": "高风险操作：请用通行密钥确认",
   "approvals.inline.title": "{count} 项待你处理",
   "approvals.viewFull": "查看完整命令",
   "approvals.collapse": "收起",
@@ -513,6 +512,8 @@ export const zhCNInspector = {
   "review.comment.cancel": "取消",
   "review.comment.delete": "删除评论",
   "review.comment.lineSingle": "第 {line} 行",
+  "review.comment.oldLine": "旧版第 {line} 行",
+  "review.comment.newLine": "新版第 {line} 行",
   "review.comment.lineRange": "第 {start} 至 {end} 行",
   "review.comment.selectionQuote": "选中文本：「{text}」",
   "review.comment.editAria": "编辑评论",
@@ -542,4 +543,6 @@ export const zhCNInspector = {
   "review.image.commentPlaceholder": "为此区域添加评论",
   "review.image.cropFallback": "图像评论和坐标将以文本发送。",
   "review.composer.prompt": "请查看这些审阅评论。",
+  "review.composer.limit": "本次审阅内容过多，无法发送。请移除部分评论、标注区域或产物引用后重试。",
+  "review.composer.projectMismatch": "请移除对其他项目产物的引用后再发送。",
 } as const satisfies Readonly<Record<keyof typeof enInspector, string>>;

@@ -276,7 +276,7 @@ impl WorktreeManager {
                     arg("update-ref"),
                     arg("-d"),
                     arg(&branch_ref),
-                    arg(&repo.head_oid),
+                    arg(&head_oid),
                 ],
             )
             .await;
@@ -290,7 +290,7 @@ impl WorktreeManager {
             repo_common_dir: repo.common_dir.to_string_lossy().into_owned(),
             worktree_path: path.to_string_lossy().into_owned(),
             branch_ref,
-            base_oid: repo.head_oid.clone(),
+            base_oid: head_oid,
             created_at: Utc::now().to_rfc3339(),
         })
     }
@@ -746,6 +746,25 @@ mod tests {
             test_git(&other, &["worktree", "list", "--porcelain"]),
             worktrees
         );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_records_the_configured_base_commit() {
+        let temp = Scratch::new().unwrap();
+        let repo = test_repo(temp.path());
+        test_git(&repo, &["branch", "base"]);
+        test_git(&repo, &["commit", "--allow-empty", "--quiet", "-m", "advance main"]);
+        let manager =
+            WorktreeManager::new(temp.path().join("worktrees"), temp.path().join("app")).unwrap();
+        let split = manager.split_repo(repo.to_str().unwrap()).await.unwrap();
+        let worktree = manager
+            .create(&split, "project", "seat-a", Some("base"), None)
+            .await
+            .unwrap();
+        let base = test_git(&repo, &["rev-parse", "base"]);
+        assert_ne!(split.head_oid, base.trim());
+        assert_eq!(worktree.base_oid, base.trim());
+        assert_eq!(test_git(Path::new(&worktree.worktree_path), &["rev-parse", "HEAD"]), base);
     }
 
     #[tokio::test]

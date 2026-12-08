@@ -42,7 +42,8 @@ export function useRewindPoints(seatId: SeatId | null): { support: RewindSupport
         .catch(() => undefined);
     };
     const unsubscribe = getClient().subscribe((event) => {
-      if ((event.kind === "seat_rewound" || event.kind === "turn_changes_updated") && event.seatId === seatId) load();
+      if (event.kind === "desktop_resynced" ||
+        ((event.kind === "seat_rewound" || event.kind === "turn_changes_updated") && event.seatId === seatId)) load();
     });
     load();
     return () => {

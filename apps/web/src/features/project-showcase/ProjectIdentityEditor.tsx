@@ -42,8 +42,7 @@ function useIdentityEditor(): IdentityEditor {
   return editor;
 }
 
-/** Mount with a `key` on the confirmed identity fields so a saved change refreshes the draft. */
-export function ProjectIdentityEditorProvider({ pod, children }: { pod: ProjectPod; children: ReactNode }): ReactElement {
+export function ProjectIdentityEditorProvider({ pod, confirmedKey, children }: { pod: ProjectPod; confirmedKey: string; children: ReactNode }): ReactElement {
   const { t } = useI18n();
   const demo = useGuildStore((state) => state.transportMode === "demo");
   const updateProject = useGuildStore((state) => state.updateProject);
@@ -54,6 +53,11 @@ export function ProjectIdentityEditorProvider({ pod, children }: { pod: ProjectP
   const savingKey = projectSavingKey(sessionGen, confirmedEpoch, pod.id);
   const savingProject = useGuildStore((state) => (state.savingProjectCounts[savingKey] ?? 0) > 0);
   const [draft, setDraft] = useState<IdentityDraft>(() => identityDraftOf(pod));
+  const [draftKey, setDraftKey] = useState(confirmedKey);
+  if (draftKey !== confirmedKey) {
+    setDraftKey(confirmedKey);
+    setDraft(identityDraftOf(pod));
+  }
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const busy = busyKey === savingKey || savingProject;
   const patch = identityPatch(pod, draft, repoEditable);

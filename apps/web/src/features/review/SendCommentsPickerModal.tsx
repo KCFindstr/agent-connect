@@ -24,7 +24,7 @@ export interface SendCommentsPickerModalProps {
   onClose: () => void;
   onDelivered?: () => void;
   reviewKey: string;
-  preferredProjectId?: ProjectId | null;
+  sourceProjectId?: ProjectId | null;
   artifactRef?: ArtifactDraftRef;
 }
 
@@ -36,18 +36,18 @@ const GROUP_ICON = {
   projectTalk: <Users size={18} aria-hidden="true" className="flex-none text-lavender-deep" />,
 } satisfies Record<CommentRecipient["group"], ReactElement>;
 
-export function SendCommentsPickerModal({ open, onClose, onDelivered, reviewKey, preferredProjectId, artifactRef }: SendCommentsPickerModalProps): ReactElement {
+export function SendCommentsPickerModal({ open, onClose, onDelivered, reviewKey, sourceProjectId, artifactRef }: SendCommentsPickerModalProps): ReactElement {
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
   const items = useMemo<RecipientItem[]>(() => {
     if (!open) return [];
     // Read once per opening: the active target is derived, so it is not a stable store selection.
     const activeTarget = useUiStore.getState().getActiveConversationTarget();
-    return buildCommentRecipients(snapshot, activeTarget, preferredProjectId).map((recipient) => ({ ...recipient, visual: GROUP_ICON[recipient.group] }));
-  }, [open, snapshot, preferredProjectId]);
+    return buildCommentRecipients(snapshot, activeTarget, sourceProjectId).map((recipient) => ({ ...recipient, visual: GROUP_ICON[recipient.group] }));
+  }, [open, snapshot, sourceProjectId]);
 
   const pick = (item: RecipientItem): void => {
-    deliverReviewToRecipient(reviewKey, item, { ...(artifactRef ? { artifactRef } : {}), focusComposer: true });
+    if (!deliverReviewToRecipient(reviewKey, item, { artifactRef, sourceProjectId, focusComposer: true })) return;
     onClose();
     onDelivered?.();
     pushToast({ tone: "success", title: t("review.bar.delivered", { name: item.title }) });

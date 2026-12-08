@@ -209,6 +209,15 @@ export interface CreatePairingChallengePayload {
   ttlSecs?: number;
 }
 
+export interface CompanionSetupView {
+  enabled: boolean;
+  savedOrigin: string | null;
+  activeOrigin: string | null;
+  restartNeeded: boolean;
+  passwordConfigured: boolean;
+  startupError: string | null;
+}
+
 export interface CreatePairingChallengeResponse {
   challengeId: string;
   code: string;
@@ -655,6 +664,14 @@ export interface TauriIpcContract {
   check_for_updates: {
     args: Record<string, never>;
     result: UpdateCheckResult;
+  };
+  get_companion_setup: {
+    args: Record<string, never>;
+    result: CompanionSetupView;
+  };
+  save_companion_setup: {
+    args: { enabled: boolean; origin: string | null };
+    result: CompanionSetupView;
   };
   set_companion_passphrase: {
     args: SetCompanionPassphrasePayload;

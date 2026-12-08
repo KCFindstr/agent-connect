@@ -13,8 +13,9 @@ import type {
   SeatInstance,
 } from "@acr/shared-types";
 
+import { projectCoordinator } from "../../stores/selectors";
 import { translateCurrent } from "../../i18n";
-import { getDemoRequireStepUp, remoteApproveBlock } from "../approvalModePolicy";
+import { remoteApproveBlock } from "../approvalModePolicy";
 import { agentMessage, commandResultEntry, systemMessage } from "../chatFactory";
 import { DaemonClientError } from "../errors";
 import { parseMentions } from "../mentions";
@@ -34,10 +35,7 @@ function promptText(request: OperationAdmissionRequest): string {
 function targetSeat(ctx: SandboxContext, target: DispatchTarget): SeatInstance {
   if (target.kind === "seat") return requireSeat(ctx, target.seatId);
   if (target.kind === "project_talk") {
-    const pod = ctx.world.snapshot.projects.find((candidate) => candidate.id === target.projectId);
-    const active = ctx.world.snapshot.seats.filter((seat) => seat.projectId === target.projectId && seat.lifecycleState !== "retired");
-    const coordinator = active.find((seat) => seat.seatId === pod?.coordinatorSeatId) ??
-      active.find((seat) => seat.seatRole === "lead");
+    const coordinator = projectCoordinator(ctx.world.snapshot, target.projectId);
     if (!coordinator) throw new DaemonClientError("NOT_FOUND", translateCurrent("projectTalk.noCoordinator"));
     return coordinator;
   }
@@ -195,7 +193,7 @@ function assertDecisionAllowed(ctx: SandboxContext, approval: ApprovalRecord, re
       throw new DaemonClientError("INVALID_INPUT", "Remote challenge token is invalid, expired, or does not match this request");
     }
     if (allowing) {
-      const block = remoteApproveBlock(ctx.world.settings.remoteApprovalPolicy, approval.riskClass, getDemoRequireStepUp());
+      const block = remoteApproveBlock(ctx.world.settings.remoteApprovalPolicy, approval.riskClass, false);
       if (block === "step_up_required") {
         throw new DaemonClientError("FORBIDDEN", "High-risk remote approval requires step-up authentication on the desktop");
       }

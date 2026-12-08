@@ -8,30 +8,28 @@ import { Copy, QrCode, RefreshCw, Smartphone } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
-import { PAIRING_TTL_MS, useCompanionConfigStore, useGuildStore, useUiStore } from "../../../stores";
+import { PAIRING_TTL_MS, useCompanionConfigStore, useUiStore } from "../../../stores";
 import { GuildButton, GuildGaugeBar, GuildToggle } from "../../../ui";
 import { IsolatedLabel } from "../../shared/bidiSafe";
 import { copyToClipboard } from "../../shared/clipboard";
 import { formatCountdown, useNow } from "../../shared/useNow";
 import { SettingsSection } from "../SettingsSection";
-import { CompanionAdminBadge, useCompanionAdminMode } from "./adminMode";
+import { useCompanionAdminMode } from "./adminMode";
 import { QrCodeSvg } from "./QrCodeSvg";
 
 export function PairingCard(): ReactElement {
   const { t } = useI18n();
   const now = useNow(1000);
   const mode = useCompanionAdminMode();
-  const transportMode = useGuildStore((state) => state.transportMode);
-  const config = useCompanionConfigStore((state) => state.config);
   const pairing = useCompanionConfigStore((state) => state.pairing);
   const pairingBusy = useCompanionConfigStore((state) => state.pairingBusy);
   const startPairing = useCompanionConfigStore((state) => state.startPairing);
   const cancelPairing = useCompanionConfigStore((state) => state.cancelPairing);
   const lockPreview = useUiStore((state) => state.companionLockPreview);
   const setCompanionLockPreview = useUiStore((state) => state.setCompanionLockPreview);
-  const enabled = config.transportMode !== "disabled";
-  // The daemon refuses challenges without a passphrase; the sandbox mirrors that with its local flag.
-  const ready = enabled && mode !== "unavailable" && (mode === "daemon" || config.passwordConfigured);
+  const setup = useCompanionConfigStore((state) => state.setup);
+  const enabled = setup.activeOrigin !== null && !setup.restartNeeded;
+  const ready = enabled && mode !== "unavailable" && setup.passwordConfigured;
   const remaining = pairing ? pairing.expiresAt - now : 0;
   const expired = pairing !== null && remaining <= 0;
   const code = pairing ? `${pairing.sixDigitCode.slice(0, 3)} ${pairing.sixDigitCode.slice(3)}` : "";
@@ -39,14 +37,15 @@ export function PairingCard(): ReactElement {
   return (
     <SettingsSection
       title={t("companion.pairDevice")}
-      description={t("settings.companion.pairing.subtitle")}
+      description={t(mode === "demo" ? "settings.companion.pairing.demoSubtitle" : "settings.companion.pairing.subtitle")}
       icon={<QrCode size={16} />}
-      actions={<CompanionAdminBadge mode={mode} />}
     >
       {!ready ? (
         mode === "unavailable" ? null : (
           <p className="rounded-2xl border border-gold/55 bg-vellum/60 px-3 py-2 text-[12.5px] text-ink-muted">
-            {enabled ? t("settings.companion.pairing.needPassphrase") : t("settings.companion.pairing.enableTransport")}
+            {t(enabled ? "settings.companion.pairing.needPassphrase" :
+              setup.startupError ? "settings.companion.setup.failed" :
+                setup.restartNeeded ? "settings.companion.setup.pending" : "settings.companion.pairing.enableTransport")}
           </p>
         )
       ) : pairing && !expired ? (
@@ -79,7 +78,7 @@ export function PairingCard(): ReactElement {
                 {t("settings.companion.pairing.regenerate")}
               </GuildButton>
               <GuildButton size="xs" variant="ghost" onClick={cancelPairing}>
-                {t("common.cancel")}
+                {t("settings.companion.pairing.hide")}
               </GuildButton>
             </div>
           </div>
@@ -92,7 +91,7 @@ export function PairingCard(): ReactElement {
           {expired ? <span className="text-[12px] font-bold text-rose-deep">{t("settings.companion.pairing.expired")}</span> : null}
         </div>
       )}
-      {transportMode === "companion" ? null : (
+      {mode !== "demo" ? null : (
         <GuildToggle
           size="sm"
           tone="lavender"

@@ -20,12 +20,10 @@ export { dispatchDaemonEvent } from "./daemonEvents";
 export { adaptCompanionSnapshot } from "./companionSnapshot";
 export {
   REMOTE_APPROVE_BLOCK_MESSAGE,
-  getDemoRequireStepUp,
   isRemoteApprovalModeTransitionAllowed,
   remoteApprovalModeBlock,
   remoteApproveBlock,
   seatModeFor,
-  setDemoRequireStepUp,
 } from "./approvalModePolicy";
 export type { RemoteApproveBlock, RemoteModeBlock } from "./approvalModePolicy";
 export {

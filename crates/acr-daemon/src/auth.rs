@@ -438,6 +438,10 @@ impl DefaultCompanionAuthService {
         }
     }
 
+    pub fn passphrase_configured(&self) -> CoreResult<bool> {
+        Ok(self.vault.get_secret(VAULT_PASSPHRASE_HASH_KEY)?.is_some())
+    }
+
     /// Sets or rotates the Companion passphrase hashed with Argon2id inside `SecretVault` (§10.1).
     pub fn set_passphrase(&self, passphrase: &str) -> CoreResult<()> {
         if passphrase.len() < 8 {
@@ -745,7 +749,7 @@ impl DefaultCompanionAuthService {
 
         let device_id = format!("dev-{}", Uuid::new_v4().simple());
         self.store
-            .enroll_device(&device_id, device_label, &effective_scopes, None)
+            .enroll_device(&device_id, device_label, &effective_scopes)
             .await?;
 
         self.issue_session_for_device(&device_id)
@@ -779,10 +783,11 @@ impl DefaultCompanionAuthService {
         })
     }
 
-    /// Formats a hardened `Set-Cookie` header value (`Secure; HttpOnly; SameSite=Strict`).
-    pub fn format_set_cookie_header(session: &IssuedCompanionSession) -> String {
+    /// Direct LAN HTTP omits `Secure` so browsers can accept the cookie on the local IP.
+    pub fn format_set_cookie_header(session: &IssuedCompanionSession, secure: bool) -> String {
+        let secure = if secure { "; Secure" } else { "" };
         format!(
-            "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=86400",
+            "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly{secure}; SameSite=Strict; Max-Age=86400",
             session.session_cookie_value
         )
     }

@@ -21,17 +21,16 @@ export function runDeliverCommentsTests(): { passed: number } {
     projects: [alpha, beta, archived],
     seats: [
       { ...agent, projectId: alpha.id },
-      { ...agent, seatId: "review-beta", projectId: beta.id },
+      { ...agent, seatId: "review-beta", projectId: beta.id, seatRole: "lead" },
       { ...agent, seatId: "review-retired", projectId: alpha.id, lifecycleState: "retired" },
       { ...agent, seatId: "review-archived", projectId: archived.id },
     ],
   };
   assert(buildCommentRecipients(null, null).length === 0, "no recipients without a snapshot");
   const recipients = buildCommentRecipients(snapshot, { kind: "project_talk", projectId: alpha.id }, beta.id);
-  const [talk, firstAgent, secondAgent, otherTalk] = recipients;
-  assert(recipients.length === 4 && talk?.group === "active" && talk.projectId === alpha.id &&
-    firstAgent?.seatId === "review-beta" && secondAgent?.seatId === agent.seatId && otherTalk?.group === "projectTalk",
-  "the active conversation leads, with preferred recipients first in their groups and archived seats omitted");
+  const [firstAgent, talk] = recipients;
+  assert(recipients.length === 2 && firstAgent?.seatId === "review-beta" && talk?.group === "projectTalk" && talk.projectId === beta.id,
+    "only the source project is offered, with Project Talk routed via its automatic lead");
 
   const key = artifactReviewKey("review-chart");
   const draft = draftKey("panel", firstAgent.target);
@@ -44,7 +43,7 @@ export function runDeliverCommentsTests(): { passed: number } {
     addViewerImageRegion(key, { id: "pin", artifactId: "review-chart", title: "Chart", shape: "pin", points: [{ x: 0.5, y: 0.5 }], body: "Here" });
     const result = deliverReviewToRecipient(key, firstAgent, { focusComposer: false });
     const sent = readDraft(draft);
-    assert(result.commentsDelivered === 1 && result.regionsDelivered === 1 && readViewerReview(key).comments.length === 0 &&
+    assert(result?.commentsDelivered === 1 && result.regionsDelivered === 1 && readViewerReview(key).comments.length === 0 &&
       readViewerReview(key).regions.length === 0, "delivery clears the pending review and returns both counts");
     assert(sent.text === "Existing draft" && sent.lineComments[0]?.body === "Verify" && sent.imageAnnotations[0]?.body === "Here" &&
       sent.artifactMentions.length === 1 && sent.artifactMentions[0]?.artifactId === "review-chart", "delivery appends review and infers one artifact mention");

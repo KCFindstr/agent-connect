@@ -4,7 +4,7 @@
  *   · `demo`: the Demo Sandbox simulates them locally (always badged "Demo Sandbox");
  *   · `unavailable`: e.g. a phone on the Companion itself; daemon administration is desktop-only.
  */
-import { FlaskConical, MonitorSmartphone, ShieldCheck } from "lucide-react";
+import { FlaskConical, MonitorSmartphone } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
@@ -20,7 +20,7 @@ export function useCompanionAdminMode(): CompanionAdminMode {
   return transportMode === "demo" ? "demo" : "daemon";
 }
 
-export function CompanionAdminBadge({ mode }: { mode: CompanionAdminMode }): ReactElement {
+export function CompanionAdminBadge({ mode }: { mode: CompanionAdminMode }): ReactElement | null {
   const { t } = useI18n();
   if (mode === "demo") {
     return (
@@ -29,13 +29,7 @@ export function CompanionAdminBadge({ mode }: { mode: CompanionAdminMode }): Rea
       </GuildBadge>
     );
   }
-  if (mode === "daemon") {
-    return (
-      <GuildBadge size="sm" tone="mint" variant="outline" icon={<ShieldCheck size={11} strokeWidth={2.6} />}>
-        {t("settings.companion.daemonBadge")}
-      </GuildBadge>
-    );
-  }
+  if (mode === "daemon") return null;
   return (
     <GuildBadge size="sm" tone="neutral" variant="outline" icon={<MonitorSmartphone size={11} strokeWidth={2.6} />}>
       {t("settings.companion.desktopOnlyBadge")}

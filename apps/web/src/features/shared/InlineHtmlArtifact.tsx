@@ -193,7 +193,7 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
   } | null>(null);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
   const [fullscreenMounted, setFullscreenMounted] = useState(false);
-  const pinKey = projectId ? `${sessionGen}\0${projectId}\0${contentKey(code)}` : null;
+  const pinKey = projectId ? previewScope : null;
   const [, setPinRevision] = useState(0);
   const [pinBusyKey, setPinBusyKey] = useState<string | null>(null);
   const pinned = getPinnedArtifact(pinKey, code);
@@ -318,6 +318,7 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
       try {
         const artifact = await getClient().pinGeneratedArtifact({
           projectId: reqProjectId,
+          ...(seatId !== undefined ? { seatId } : {}),
           title: reqTitle,
           content: reqCode,
           filename: inlineHtmlFilename(reqDocTitle, reqCode),

@@ -3,6 +3,7 @@
  * reveal it in the OS file manager. Every surface gates on `capabilities.workspacePathActions` so the
  * Remote Companion and Demo Sandbox simply omit them.
  */
+import editorExtensions from "../../../../../packages/shared-types/src/editorExtensions.json";
 import type { ProjectId, SeatId, WorkspacePathMode } from "@acr/shared-types";
 import { ClipboardCopy, FolderOpen, SquareArrowOutUpRight, type LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
@@ -25,6 +26,13 @@ export const WORKSPACE_PATH_ACTIONS: readonly { id: WorkspacePathActionId; icon:
   { id: "openInEditor", icon: SquareArrowOutUpRight, labelKey: "artifacts.openInEditor", menuLabelKey: "workbench.tabMenu.openInEditor" },
   { id: "revealInFolder", icon: FolderOpen, labelKey: "artifacts.revealInFolder", menuLabelKey: "workbench.tabMenu.revealInFolder" },
 ];
+
+export function workspacePathActions(relPath: string) {
+  const filename = relPath.split(/[\\/]/).at(-1) ?? "";
+  const dot = filename.lastIndexOf(".");
+  const editable = dot > 0 && editorExtensions.includes(filename.slice(dot + 1).toLowerCase());
+  return WORKSPACE_PATH_ACTIONS.filter(({ id }) => id !== "openInEditor" || editable);
+}
 
 const OPEN_MODE: Readonly<Record<Exclude<WorkspacePathActionId, "copyFullPath">, WorkspacePathMode>> = {
   openInEditor: "editor",
@@ -66,7 +74,7 @@ export function WorkspacePathButtons({ target, omit, className }: WorkspacePathB
   if (!enabled || !target) return null;
   return (
     <span className={cx("flex flex-none items-center gap-0.5", className)}>
-      {WORKSPACE_PATH_ACTIONS.filter((action) => !omit?.includes(action.id)).map(({ id, icon: Icon, labelKey }) => (
+      {workspacePathActions(target.relPath).filter((action) => !omit?.includes(action.id)).map(({ id, icon: Icon, labelKey }) => (
         <GuildButton key={id} size="xs" variant="ghost" iconOnly aria-label={t(labelKey)} title={t(labelKey)} onClick={() => void runWorkspacePathAction(id, target)}>
           <Icon />
         </GuildButton>

@@ -13,7 +13,7 @@ import { useI18n } from "../../../i18n";
 import { useCompanionConfigStore } from "../../../stores";
 import { GuildBadge, GuildButton, GuildTextField, pushToast } from "../../../ui";
 import { SettingsSection } from "../SettingsSection";
-import { CompanionAdminBadge, useCompanionAdminMode } from "./adminMode";
+import { useCompanionAdminMode } from "./adminMode";
 
 const MIN_LENGTH = 12;
 
@@ -21,14 +21,15 @@ export function PassphraseCard(): ReactElement {
   const { t } = useI18n();
   const ime = useImeGuard();
   const mode = useCompanionAdminMode();
-  const configured = useCompanionConfigStore((state) => state.config.passwordConfigured);
+  const configured = useCompanionConfigStore((state) => state.setup.passwordConfigured);
+  const setupBusy = useCompanionConfigStore((state) => state.setupBusy);
   const submitPassphrase = useCompanionConfigStore((state) => state.submitPassphrase);
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
   const [revealed, setRevealed] = useState(false);
   const [attempted, setAttempted] = useState(false);
   const [busy, setBusy] = useState(false);
-  const available = mode !== "unavailable";
+  const available = mode !== "unavailable" && !setupBusy;
   const tooShort = passphrase.length > 0 && passphrase.length < MIN_LENGTH;
   const mismatch = confirm.length > 0 && confirm !== passphrase;
   const valid = passphrase.length >= MIN_LENGTH && confirm === passphrase;
@@ -65,14 +66,9 @@ export function PassphraseCard(): ReactElement {
       title={t("companion.password")}
       description={t("settings.companion.passphrase.subtitle")}
       icon={<KeyRound size={16} />}
-      actions={
-        <span className="flex flex-wrap items-center gap-1">
-          <CompanionAdminBadge mode={mode} />
-          <GuildBadge size="sm" tone={configured ? "mint" : mode === "daemon" ? "gold" : "rose"} variant="solid" icon={<LockKeyhole size={11} strokeWidth={3} />}>
-            {configured ? t("companion.passwordSet") : mode === "daemon" ? t("companion.passwordUnconfirmed") : t("companion.passwordMissing")}
-          </GuildBadge>
-        </span>
-      }
+      actions={setupBusy ? null : <GuildBadge size="sm" tone={configured ? "mint" : "gold"} variant="solid" icon={<LockKeyhole size={11} strokeWidth={3} />}>
+        {t(configured ? "companion.passwordSet" : "companion.passwordMissing")}
+      </GuildBadge>}
     >
       <form className="grid gap-2 sm:grid-cols-2" autoComplete="off" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void submit())}>
         <GuildTextField
@@ -98,11 +94,6 @@ export function PassphraseCard(): ReactElement {
           <GuildButton type="submit" size="sm" variant="gold" leadingIcon={<KeyRound />} loading={busy} disabled={!valid || !available}>
             {configured ? t("settings.companion.passphrase.change") : t("settings.companion.passphrase.set")}
           </GuildButton>
-          {mode === "daemon" ? null : (
-            <span className="text-[11.5px] text-ink-muted">
-              {mode === "demo" ? t("settings.companion.passphrase.demoHint") : t("settings.companion.adminPending")}
-            </span>
-          )}
         </div>
       </form>
     </SettingsSection>

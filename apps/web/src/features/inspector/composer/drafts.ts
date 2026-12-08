@@ -1,6 +1,6 @@
 /** Unsent text, files, mentions, artifact refs, line comments, and image annotations per conversation. */
 import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
-import type { ArtifactId, DispatchTarget, ProjectId } from "@acr/shared-types";
+import type { ArtifactId, DispatchTarget, ProjectId, SeatId } from "@acr/shared-types";
 
 import type { DraftFile } from "./attachmentModel";
 
@@ -14,14 +14,18 @@ export interface ArtifactDraftRef {
 
 export type DraftCommentTargetKind = "artifact" | "file" | "diff";
 
+export type DiffSide = "old" | "new";
+
 export interface DraftLineComment {
   id: string;
   targetKind: DraftCommentTargetKind;
   artifactId?: ArtifactId;
   relPath?: string;
+  seatId?: SeatId;
   title: string;
   startLine: number;
   endLine: number;
+  diffSides?: { start: DiffSide; end: DiffSide };
   selectedText?: string;
   contextBefore?: string;
   contextAfter?: string;
@@ -153,16 +157,22 @@ function parseDraftLineComment(value: unknown): DraftLineComment | null {
   ) {
     return null;
   }
-  const startLine = Math.min(value.startLine, value.endLine);
-  const endLine = Math.max(value.startLine, value.endLine);
+  const sides = value.diffSides;
+  const diffSides = value.targetKind === "diff" && isRecord(sides) &&
+    (sides.start === "old" || sides.start === "new") && (sides.end === "old" || sides.end === "new")
+    ? { start: sides.start, end: sides.end } as const : undefined;
+  const startLine = diffSides ? value.startLine : Math.min(value.startLine, value.endLine);
+  const endLine = diffSides ? value.endLine : Math.max(value.startLine, value.endLine);
   return {
     id: value.id,
     targetKind: value.targetKind,
     ...(isNonEmptyString(value.artifactId) ? { artifactId: value.artifactId } : {}),
     ...(isNonEmptyString(value.relPath) ? { relPath: value.relPath } : {}),
+    ...(isNonEmptyString(value.seatId) ? { seatId: value.seatId } : {}),
     title: value.title,
     startLine,
     endLine,
+    ...(diffSides ? { diffSides } : {}),
     ...(isString(value.selectedText) ? { selectedText: value.selectedText } : {}),
     ...(isString(value.contextBefore) ? { contextBefore: value.contextBefore } : {}),
     ...(isString(value.contextAfter) ? { contextAfter: value.contextAfter } : {}),

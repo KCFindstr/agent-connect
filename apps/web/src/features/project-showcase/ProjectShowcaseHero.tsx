@@ -4,7 +4,7 @@ import { BellRing, FolderTree, GitBranch, Info, LayoutGrid, ScrollText, ShieldAl
 import type { ReactElement, ReactNode } from "react";
 
 import { useI18n } from "../../i18n";
-import { useActiveSeatCounts, useGuildStore, useSeat } from "../../stores";
+import { useActiveSeatCounts, useGuildStore, projectCoordinator } from "../../stores";
 import { useTrustReview } from "../../stores/trustReviewStore";
 import type { ToneName } from "../../ui";
 import { CollaborationModeChip, GuildBadge, GuildButton, PodShapeGlyph, cx } from "../../ui";
@@ -31,7 +31,7 @@ function TelemetryPill({ tone, icon, title, emphasis = false, mono = false, chil
 export function ProjectShowcaseHero({ pod, metrics }: { pod: ProjectPod; metrics: ProjectMetrics }): ReactElement {
   const { t } = useI18n();
   const counts = useActiveSeatCounts(pod.id);
-  const coordinator = useSeat(pod.coordinatorSeatId);
+  const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, pod.id));
   const canTrust = useGuildStore((state) => state.capabilities.workspaceTrust);
   const openTrustReview = useTrustReview((state) => state.open);
   const repoHidden = useGuildStore((state) => !state.capabilities.projectRepoPathEdit) && pod.repoPath === null;

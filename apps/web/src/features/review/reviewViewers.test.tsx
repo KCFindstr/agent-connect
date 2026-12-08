@@ -25,7 +25,7 @@ export function runReviewViewersTests(): { passed: number } {
   assert(plain.includes("rc-diff-gutter") && !plain.includes("data-line="), "read-only diff has gutters but no commentable rows");
   assert(plain.includes("keep"), "diff context text renders");
   const reviewable = renderToStaticMarkup(<DiffBlock unifiedDiff={DIFF} reviewTarget={{ reviewKey: "diff:test", title: "x.ts", relPath: "x.ts" }} />);
-  assert(reviewable.includes('data-line="1"') && reviewable.includes('data-interactive="true"'), "reviewable diff rows carry data-line and interactive gutters");
+  assert(reviewable.includes('data-side="old" data-review-line="9"') && reviewable.includes('data-side="new" data-review-line="12"'), "a deleted line and its replacement have distinct interactive anchors");
   assert(!reviewable.includes('data-line="0"'), "header rows are not commentable");
 
   const code = renderToStaticMarkup(<CodeLinesView code={"a\nb\n"} lang="txt" />);

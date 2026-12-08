@@ -10,7 +10,7 @@ import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, useChatThread, useGuildStore, useRuntime, useSeatApprovals } from "../../stores";
+import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, projectCoordinator, useChatThread, useGuildStore, useRuntime, useSeatApprovals } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
@@ -70,7 +70,8 @@ export function MobileChatTab(): ReactElement {
     if (!target) return null;
     if (target.kind === "pod") {
       const pod = findPod(snapshot, target.projectId);
-      return { dispatch: { kind: "project_talk", projectId: target.projectId }, placeholder: t("composer.placeholder.pod", { name: pod?.name ?? "" }), commandSeatId: null };
+      const coordinator = projectCoordinator(snapshot, target.projectId);
+      return { dispatch: { kind: "project_talk", projectId: target.projectId }, placeholder: t("composer.placeholder.pod", { name: coordinator?.displayName ?? pod?.name ?? "" }), commandSeatId: null };
     }
     const seat = findSeat(snapshot, target.seatId);
     const child = target.kind === "child" ? findSubagent(snapshot, target.seatId, target.childId) : null;

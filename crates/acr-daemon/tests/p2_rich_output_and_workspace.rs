@@ -543,6 +543,7 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
         .pin_generated_artifact(
             &Principal::Desktop,
             &project_id,
+            Some(&seat_id),
             "Metrics Dashboard",
             html_report,
             "reports/metrics.html",
@@ -551,6 +552,7 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
         .await
         .unwrap();
     assert_eq!(art.mime_type, "text/html");
+    assert_eq!(art.pinned_by_seat_id.as_deref(), Some(seat_id.as_str()));
     assert_eq!(
         art.provenance,
         ArtifactProvenance::Generated {
@@ -581,6 +583,7 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
         .pin_generated_artifact(
             &Principal::Desktop,
             &project_id,
+            None,
             "Bad",
             "hi",
             "../escape.html",
@@ -594,6 +597,7 @@ async fn pin_generated_artifact_and_mcp_board_pin_artifact_zero_git_dirt() {
             .pin_generated_artifact(
                 &Principal::Desktop,
                 &project_id,
+                None,
                 "Huge",
                 &too_big,
                 "huge.txt",

@@ -12,7 +12,7 @@ import { useGuildStore, useUiStore } from "../../stores";
 import { cx } from "../../ui";
 import { resolveArtifactProvenance } from "../shared/ArtifactCard";
 import type { WorkspacePathTarget } from "../shared/workspacePathActions";
-import { WORKSPACE_PATH_ACTIONS, runWorkspacePathAction } from "../shared/workspacePathActions";
+import { workspacePathActions, runWorkspacePathAction } from "../shared/workspacePathActions";
 import type { TabContextRequest } from "./WorkbenchTabBar";
 import { MAX_WORKBENCH_GROUPS } from "./workbenchTypes";
 
@@ -115,7 +115,7 @@ function TabContextMenuBody({ request, onClose }: { request: TabContextRequest; 
   })();
   const pathEntries: (MenuEntry | "separator")[] = pathTarget
     ? [
-        ...WORKSPACE_PATH_ACTIONS.map(({ id, icon, menuLabelKey }) => ({
+        ...workspacePathActions(pathTarget.relPath).map(({ id, icon, menuLabelKey }) => ({
           key: id,
           labelKey: menuLabelKey,
           icon,

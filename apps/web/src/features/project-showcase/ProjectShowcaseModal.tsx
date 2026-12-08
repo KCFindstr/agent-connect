@@ -116,19 +116,17 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
       <p className="text-[12.5px] leading-snug text-ink-muted">{t(TAB_META[tab].description)}</p>
       {archived && tab !== "dangerZone" ? <ArchivedNotice canOpenStorage={navigator.canBuild} /> : null}
       {/* One identity draft spans Overview and Workspace & Git, so a tab switch never drops unsaved edits. */}
-      <ProjectIdentityEditorProvider key={keys.identity} pod={pod}>
-        {tab === "overview" ? (
-          <>
-            <ProjectShowcaseHero pod={pod} metrics={metrics} />
-            <ProjectQuickLinks onProjectTalk={openProjectTalk} onWhiteboard={openWhiteboard} />
-            <div className="grid items-start gap-4 lg:grid-cols-2">
-              <ProjectIdentityFields />
-              <ProjectUsageSection metrics={metrics} />
-            </div>
-            <ProjectCustomInstructionsSection key={customInstructionsKey(pod)} pod={pod} />
-          </>
-        ) : null}
-        {tab === "workspaceGit" ? (
+      <ProjectIdentityEditorProvider confirmedKey={keys.identity} pod={pod}>
+        <div hidden={tab !== "overview"} className="space-y-4">
+          <ProjectShowcaseHero pod={pod} metrics={metrics} />
+          <ProjectQuickLinks onProjectTalk={openProjectTalk} onWhiteboard={openWhiteboard} />
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <ProjectIdentityFields />
+            <ProjectUsageSection metrics={metrics} />
+          </div>
+          <ProjectCustomInstructionsSection key={customInstructionsKey(pod)} pod={pod} />
+        </div>
+        <div hidden={tab !== "workspaceGit"}>
           <div className="grid items-start gap-4 lg:grid-cols-2">
             <div className="flex min-w-0 flex-col gap-4">
               <ProjectRepositoryFields />
@@ -136,10 +134,10 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
             </div>
             <div className="flex min-w-0 flex-col gap-4">
               <ProjectWorktreePolicySection key={worktreePolicyKey(pod)} pod={pod} />
-              <ProjectWorktreesSection pod={pod} />
+              {tab === "workspaceGit" ? <ProjectWorktreesSection pod={pod} /> : null}
             </div>
           </div>
-        ) : null}
+        </div>
       </ProjectIdentityEditorProvider>
       {tab === "permissionsGuardrails" ? (
         <div className="grid items-start gap-4 lg:grid-cols-2">
@@ -147,14 +145,14 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
           <ProjectApprovalSection key={keys.approval} pod={pod} />
         </div>
       ) : null}
-      {tab === "collaborationAutomation" ? (
+      <div hidden={tab !== "collaborationAutomation"}>
         <div className="grid items-start gap-4 lg:grid-cols-2">
           <div className="flex min-w-0 flex-col gap-4">
             <ProjectCollaborationModeSection pod={pod} />
             <ProjectCoordinatorSection key={pod.id} pod={pod} />
           </div>
           <div className="flex min-w-0 flex-col gap-4">
-            <ProjectAgentTurnsSection pod={pod} />
+            {tab === "collaborationAutomation" ? <ProjectAgentTurnsSection pod={pod} /> : null}
             <ProjectAutomationSettingsSection key={automationKey(pod)} pod={pod} />
             <ProjectAutomationBar
               pod={pod}
@@ -165,13 +163,13 @@ function ProjectSettingsBody({ pod, tab, navigator }: { pod: ProjectPod; tab: Pr
             />
           </div>
         </div>
-      ) : null}
-      {tab === "modelsHarnesses" ? (
+      </div>
+      <div hidden={tab !== "modelsHarnesses"}>
         <div className="grid items-start gap-4 lg:grid-cols-2">
           <ProjectModelsSection key={keys.models} pod={pod} />
           <ProjectRosterSection pod={pod} onOpenSeat={(seat) => leaveShowcase(() => navigator.openSeat(seat.seatId))} />
         </div>
-      ) : null}
+      </div>
       {tab === "dangerZone" ? <ProjectDangerZone key={pod.id} pod={pod} canBuild={navigator.canBuild} onOpenStorage={openStorage} /> : null}
     </div>
   );
@@ -257,7 +255,7 @@ export default function ProjectShowcaseModal({ navigator }: ProjectShowcaseModal
       {pod ? (
         <GuildTabPanel idBase={idBase} tabId={pod.id} active className="rounded-2xl outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40">
           <GuildTabPanel idBase={tabsId} tabId={tab} active>
-            <ProjectSettingsBody pod={pod} tab={tab} navigator={navigator} />
+            <ProjectSettingsBody key={pod.id} pod={pod} tab={tab} navigator={navigator} />
           </GuildTabPanel>
         </GuildTabPanel>
       ) : (

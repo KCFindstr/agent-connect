@@ -102,7 +102,7 @@ export function seedRewardEvents(locale: Locale = "en"): RewardEvent[] {
 
 export function seedDevices(locale: Locale = "en"): DeviceGrant[] {
   return [
-    { deviceId: "dev-iphone", label: translate(locale, "demo.device.iphone"), scopes: ["companion:read", "companion:write"], hasWebauthnCredential: true, createdAt: isoAgo(12 * DAY_MS), lastSeenAt: isoAgo(8 * MINUTE_MS), revokedAt: null },
-    { deviceId: "dev-ipad", label: translate(locale, "demo.device.ipad"), scopes: ["companion:read"], hasWebauthnCredential: false, createdAt: isoAgo(30 * DAY_MS), lastSeenAt: isoAgo(4 * DAY_MS), revokedAt: null },
+    { deviceId: "dev-iphone", label: translate(locale, "demo.device.iphone"), scopes: ["companion:read", "companion:write"], createdAt: isoAgo(12 * DAY_MS), lastSeenAt: isoAgo(8 * MINUTE_MS), revokedAt: null },
+    { deviceId: "dev-ipad", label: translate(locale, "demo.device.ipad"), scopes: ["companion:read"], createdAt: isoAgo(30 * DAY_MS), lastSeenAt: isoAgo(4 * DAY_MS), revokedAt: null },
   ];
 }

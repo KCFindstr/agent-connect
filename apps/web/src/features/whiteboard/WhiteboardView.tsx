@@ -12,7 +12,7 @@ import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import { seatsInPod, useGuildStore, useUiStore } from "../../stores";
 import type { GuildTabItem } from "../../ui";
-import { CollaborationModeChip, GuildBadge, GuildButton, GuildPanel, GuildTabPanel, GuildTabs, PodShapeGlyph } from "../../ui";
+import { CollaborationModeChip, GuildBadge, GuildButton, GuildPanel, GuildTabs, PodShapeGlyph, cx, tabDomId, tabPanelDomId } from "../../ui";
 import { CommsFeedPane } from "./CommsFeedPane";
 import { PinnedArtifactsPane } from "./PinnedArtifactsPane";
 import { QuestChecklistPane } from "./QuestChecklistPane";
@@ -116,32 +116,36 @@ export function WhiteboardView({ podId, layout, onSelectPod, onPlaceBoard }: Whi
         </span>
       </div>
       {seatCount > 1 && !hasBoard ? <MissingBoardTip onPlace={canBuild ? onPlaceBoard : null} /> : null}
-      {layout === "columns" ? (
-        <div className="grid min-h-0 flex-1 grid-cols-3 gap-3">
-          {paneItems.map((item) => (
+      {layout === "tabs" ? (
+        <GuildTabs idBase={idBase} items={paneItems} value={pane} onChange={setPane} variant="ribbon" block dense aria-label={t("whiteboard.panes")} />
+      ) : null}
+      <div className={cx("min-h-0 flex-1", layout === "columns" ? "grid grid-cols-3 gap-3" : "flex flex-col")}>
+        {paneItems.map((item) => {
+          const columns = layout === "columns";
+          const hidden = !columns && item.id !== pane;
+          return (
             <GuildPanel
               key={item.id}
-              variant="vellum"
-              padding="sm"
+              variant={columns ? "vellum" : "parchment"}
+              padding={columns ? "sm" : "none"}
               flourishes={false}
-              title={item.label}
+              innerBorder={columns}
+              title={columns ? item.label : undefined}
               headerIcon={PANE_ICON[item.id]}
               headingLevel={3}
-              className="min-h-0"
+              hidden={hidden}
+              role={columns ? undefined : "tabpanel"}
+              id={tabPanelDomId(idBase, item.id)}
+              aria-labelledby={columns ? undefined : tabDomId(idBase, item.id)}
+              tabIndex={columns ? undefined : 0}
+              className={cx("min-h-0 flex-1", !columns && "!border-0 !bg-transparent !shadow-none", hidden && "!hidden")}
               bodyClassName="flex min-h-0 flex-1 flex-col"
             >
               <PaneContent pane={item.id} pod={pod} board={board} />
             </GuildPanel>
-          ))}
-        </div>
-      ) : (
-        <>
-          <GuildTabs idBase={idBase} items={paneItems} value={pane} onChange={setPane} variant="ribbon" block dense aria-label={t("whiteboard.panes")} />
-          <GuildTabPanel idBase={idBase} tabId={pane} active className="flex min-h-0 flex-1 flex-col">
-            <PaneContent pane={pane} pod={pod} board={board} />
-          </GuildTabPanel>
-        </>
-      )}
+          );
+        })}
+      </div>
     </div>
   );
 }

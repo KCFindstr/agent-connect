@@ -44,10 +44,14 @@ export function useChains(projectId: ProjectId | null, activeOnly: boolean): Cha
   useEffect(() => {
     if (!supported) return undefined;
     return getClient().subscribe((event) => {
+      if (event.kind === "desktop_resynced") {
+        setLive({ session, chains: NONE });
+        return;
+      }
       const chain = chainUpdate(event);
       if (chain !== null) put(chain);
     });
-  }, [supported, put]);
+  }, [supported, put, session]);
 
   const { items, ...rest } = query;
   const chains = useMemo(() => mergeChains(items, live.session === session ? live.chains : NONE, projectId, activeOnly), [items, live, session, projectId, activeOnly]);

@@ -51,7 +51,8 @@ function useTurnChanges(seatId: SeatId): { turns: readonly TurnChangeSet[] | nul
         });
     };
     const unsubscribe = getClient().subscribe((event) => {
-      if ((event.kind !== "turn_changes_updated" && event.kind !== "seat_rewound") || event.seatId !== seatId) return;
+      if (event.kind !== "desktop_resynced" &&
+        ((event.kind !== "turn_changes_updated" && event.kind !== "seat_rewound") || event.seatId !== seatId)) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(load, 300);
     });
@@ -70,6 +71,11 @@ function useWorkingTree(projectId: ProjectId, seatId: SeatId, active: boolean): 
   const [tree, setTree] = useState<WorkingTreeChanges | null>(null);
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
+  const refresh = useCallback(() => setNonce((n) => n + 1), []);
+  useEffect(() => {
+    if (!active) return undefined;
+    return getClient().subscribe((event) => { if (event.kind === "desktop_resynced") refresh(); });
+  }, [active, refresh]);
   useEffect(() => {
     if (!active) return undefined;
     let cancelled = false;
@@ -89,7 +95,7 @@ function useWorkingTree(projectId: ProjectId, seatId: SeatId, active: boolean): 
       cancelled = true;
     };
   }, [projectId, seatId, active, nonce]);
-  return { tree, loading, refresh: useCallback(() => setNonce((n) => n + 1), []) };
+  return { tree, loading, refresh };
 }
 
 function FilePath({ path, oldPath }: { path: string; oldPath: string | null }): ReactElement {

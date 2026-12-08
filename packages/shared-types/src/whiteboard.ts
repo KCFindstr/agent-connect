@@ -111,6 +111,8 @@ export interface InlineHtmlPreviewHandle {
 /** Request to pin an in-memory generated artifact without writing to the project repository. */
 export interface PinGeneratedArtifactRequest {
   projectId: ProjectId;
+  /** Seat whose workspace supplies relative assets. */
+  seatId?: SeatId;
   title: string;
   content: string;
   filename: string;

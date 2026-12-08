@@ -64,6 +64,9 @@ try {
   const activityRes = await activityMod.runActivityUtilsTests();
   console.log(`PASS activityUtils.test.ts (${activityRes.passed} groups)`);
 
+  const companionOriginMod = await server.ssrLoadModule("/src/services/companionBridge.test.ts");
+  console.log(`PASS companionBridge.test.ts (${(await companionOriginMod.runCompanionOriginTests()).passed} origins)`);
+
   const minimapMod = await server.ssrLoadModule("/src/features/hud/minimapMath.test.ts");
   const minimapRes = minimapMod.runMinimapMathTests();
   console.log(`PASS minimapMath.test.ts (${minimapRes.passed} groups)`);

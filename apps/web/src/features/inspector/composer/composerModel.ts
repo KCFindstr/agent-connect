@@ -246,7 +246,12 @@ function fitAttributedBlock(
 export function formatLineCommentContextBlocks(comments: readonly DraftLineComment[]): AttributedContextBlock[] {
   const blocks: AttributedContextBlock[] = [];
   for (const comment of comments) {
-    const range = formatLineRange(comment.startLine, comment.endLine);
+    const sides = comment.diffSides;
+    const range = sides
+      ? sides.start === sides.end
+        ? `${sides.start} ${formatLineRange(comment.startLine, comment.endLine)}`
+        : `${sides.start} L${comment.startLine} to ${sides.end} L${comment.endLine}`
+      : formatLineRange(comment.startLine, comment.endLine);
     const sourceKind =
       comment.targetKind === "artifact"
         ? "artifact_comment"
@@ -263,8 +268,7 @@ export function formatLineCommentContextBlocks(comments: readonly DraftLineComme
     if (comment.selectedText) lines.push(`Selected text:\n${comment.selectedText}`);
     if (comment.contextAfter) lines.push(`Context after:\n${comment.contextAfter}`);
     lines.push(`Comment: ${comment.body}`);
-    const fitted = fitAttributedBlock(sourceKind, sourceLabel, lines.join("\n"), MAX_ATTRIBUTED_BLOCK_BYTES);
-    if (fitted) blocks.push(fitted);
+    blocks.push({ sourceKind, sourceLabel, content: lines.join("\n") });
   }
   return blocks;
 }
@@ -292,8 +296,7 @@ export function formatImageAnnotationContextBlocks(annotations: readonly DraftIm
       lines.push(`Normalized points: ${coords}`);
     }
     lines.push(`Comment: ${annotation.body}`);
-    const fitted = fitAttributedBlock("image_annotation", sourceLabel, lines.join("\n"), MAX_ATTRIBUTED_BLOCK_BYTES);
-    if (fitted) blocks.push(fitted);
+    blocks.push({ sourceKind: "image_annotation", sourceLabel, content: lines.join("\n") });
   }
   return blocks;
 }
@@ -358,6 +361,13 @@ export interface BuildOperationAdmissionRequestParams {
 export function buildOperationAdmissionRequest(
   params: BuildOperationAdmissionRequestParams,
 ): OperationAdmissionRequest {
+  return preparePromptSubmission(params).request;
+}
+
+export function preparePromptSubmission(params: BuildOperationAdmissionRequestParams): {
+  request: OperationAdmissionRequest;
+  contextFits: boolean;
+} {
   const attachmentIds = [...new Set((params.attachmentIds ?? []).filter((id) => id.length > 0))];
   const mentions: FileMention[] = [...new Set((params.fileMentions ?? []).filter((path) => path.length > 0))].map(
     (path) => ({ path }),
@@ -377,17 +387,18 @@ export function buildOperationAdmissionRequest(
   const maxClientBlocks = Math.max(0, MAX_ATTRIBUTED_BLOCKS - reservedBlocks);
   const maxClientBytes = Math.max(0, MAX_ATTRIBUTED_TOTAL_BYTES - reservedBytes);
 
-  const attributedContext = capAttributedContextBlocks(
-    [
-      ...(params.extraAttributedContext ?? []),
-      ...formatLineCommentContextBlocks(params.lineComments ?? []),
-      ...formatImageAnnotationContextBlocks(params.imageAnnotations ?? []),
-    ],
-    maxClientBlocks,
-    maxClientBytes,
-  );
+  const context = [
+    ...(params.extraAttributedContext ?? []),
+    ...formatLineCommentContextBlocks(params.lineComments ?? []),
+    ...formatImageAnnotationContextBlocks(params.imageAnnotations ?? []),
+  ];
+  const attributedContext = capAttributedContextBlocks(context, maxClientBlocks, maxClientBytes);
+  const contextFits = context.length === attributedContext.length && context.every((block, index) => {
+    const capped = attributedContext[index];
+    return capped?.content === block.content && capped.sourceLabel === block.sourceLabel;
+  });
 
-  return {
+  const request: OperationAdmissionRequest = {
     clientRequestId: params.clientRequestId,
     target: params.target,
     input: {
@@ -400,6 +411,7 @@ export function buildOperationAdmissionRequest(
     ...(mentions.length > 0 ? { mentions } : {}),
     ...(artifactMentions.length > 0 ? { artifactMentions } : {}),
   };
+  return { request, contextFits };
 }
 
 /** A command the user explicitly picked from the suggestion list (disambiguates duplicate spellings). */

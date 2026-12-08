@@ -99,28 +99,32 @@ function WorkbenchColumns({ onContextMenu }: { onContextMenu: (request: TabConte
   return (
     <div ref={containerRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex min-h-0 min-w-0 flex-1">
-        {visible.map((group, index) => (
-          <Fragment key={group.id}>
-            {index > 0 ? (
-              <WorkbenchDivider
-                leftWidthPx={widths[index - 1] ?? 0}
-                rightWidthPx={widths[index] ?? 0}
-                getLeftWidth={() => readLayout().pixels[index - 1] ?? 0}
-                onMoveTo={(next) => moveDivider(index - 1, next)}
-                onDraggingChange={setResizing}
+        {groups.map((group) => {
+          const index = visible.findIndex((candidate) => candidate.id === group.id);
+          return (
+            <Fragment key={group.id}>
+              {index > 0 ? (
+                <WorkbenchDivider
+                  leftWidthPx={widths[index - 1] ?? 0}
+                  rightWidthPx={widths[index] ?? 0}
+                  getLeftWidth={() => readLayout().pixels[index - 1] ?? 0}
+                  onMoveTo={(next) => moveDivider(index - 1, next)}
+                  onDraggingChange={setResizing}
+                />
+              ) : null}
+              <WorkbenchColumnGroup
+                group={group}
+                hidden={index < 0}
+                active={group.id === (activeGroupId ?? visible[0]?.id)}
+                multi={visible.length > 1}
+                widthPx={widths[index] ?? 0}
+                fill={visible.length === 1}
+                resizing={resizing}
+                onContextMenu={onContextMenu}
               />
-            ) : null}
-            <WorkbenchColumnGroup
-              group={group}
-              active={group.id === (activeGroupId ?? visible[0]?.id)}
-              multi={visible.length > 1}
-              widthPx={widths[index] ?? 0}
-              fill={visible.length === 1}
-              resizing={resizing}
-              onContextMenu={onContextMenu}
-            />
-          </Fragment>
-        ))}
+            </Fragment>
+          );
+        })}
       </div>
       {hiddenCount > 0 ? (
         <div className="flex flex-none items-center justify-end border-t border-gold/40 bg-vellum/60 px-2 py-1">
@@ -157,8 +161,9 @@ function SnapOverlay(): ReactElement {
   );
 }
 
-function DockedShell({ onContextMenu }: { onContextMenu: (request: TabContextRequest) => void }): ReactElement {
+function WorkbenchShell({ fullscreen, onContextMenu }: { fullscreen: boolean; onContextMenu: (request: TabContextRequest) => void }): ReactElement {
   const { t } = useI18n();
+  const bandPx = useHudTopBandPx(fullscreen);
   const { width: viewportWidth } = useViewport();
   const dockedWidthPx = useUiStore((state) => state.workbench.dockedWidthPx);
   const setDockedWidth = useUiStore((state) => state.setWorkbenchDockedWidth);
@@ -185,36 +190,26 @@ function DockedShell({ onContextMenu }: { onContextMenu: (request: TabContextReq
     <>
       <aside
         aria-label={t("workbench.title")}
-        style={{ width: shownWidth + chromePx }}
-        className="pcr-panel pcr-panel--no-inner pcr-drawer pcr-drawer--right absolute inset-y-0 right-0 z-20 max-w-full"
+        style={fullscreen ? { paddingTop: bandPx } : { width: shownWidth + chromePx }}
+        className={cx(
+          "pcr-panel pcr-panel--no-inner absolute z-20",
+          fullscreen
+            ? "inset-0 flex flex-col overflow-clip rounded-none border-0 shadow-none"
+            : "pcr-drawer pcr-drawer--right inset-y-0 right-0 max-w-full",
+        )}
       >
-        <PanelResizeHandle variant="edge-seam" label={t("common.resizePanel")} value={shownWidth} min={Math.min(WORKBENCH_MIN_DOCKED_WIDTH_PX, maxLive)} max={maxLive} handleProps={handleProps} />
-        <div className={cx("flex min-h-0 min-w-0 flex-1 overflow-clip rounded-[inherit]", dragging && "pointer-events-none select-none")}>
+        {fullscreen ? (
+          <div aria-hidden="true" className="absolute inset-x-0 top-0 border-b-2 border-gold/50 bg-vellum/60" style={{ height: bandPx }} />
+        ) : (
+          <PanelResizeHandle variant="edge-seam" label={t("common.resizePanel")} value={shownWidth} min={Math.min(WORKBENCH_MIN_DOCKED_WIDTH_PX, maxLive)} max={maxLive} handleProps={handleProps} />
+        )}
+        <div className={cx("flex min-h-0 min-w-0 flex-1 overflow-clip rounded-[inherit]", !fullscreen && dragging && "pointer-events-none select-none")}>
           <WorkbenchColumns onContextMenu={onContextMenu} />
           <WorkbenchActivityRail />
         </div>
       </aside>
-      {snapping ? <SnapOverlay /> : null}
+      {!fullscreen && snapping ? <SnapOverlay /> : null}
     </>
-  );
-}
-
-function FullscreenShell({ onContextMenu }: { onContextMenu: (request: TabContextRequest) => void }): ReactElement {
-  const { t } = useI18n();
-  const bandPx = useHudTopBandPx();
-  return (
-    <section
-      aria-label={t("workbench.title")}
-      style={{ paddingTop: bandPx }}
-      className="pcr-panel pcr-panel--no-inner absolute inset-0 z-20 flex flex-col overflow-clip rounded-none border-0 shadow-none"
-    >
-      {/* The HUD crest and orb row float over this band, so it stays free of workbench content. */}
-      <div aria-hidden="true" className="absolute inset-x-0 top-0 border-b-2 border-gold/50 bg-vellum/60" style={{ height: bandPx }} />
-      <div className="flex min-h-0 min-w-0 flex-1 overflow-clip">
-        <WorkbenchColumns onContextMenu={onContextMenu} />
-        <WorkbenchActivityRail />
-      </div>
-    </section>
   );
 }
 
@@ -261,7 +256,7 @@ export function GuildWorkbench({ onFocusSeat, onFocusProject }: GuildWorkbenchPr
   if (!visible) return null;
   return (
     <WorkbenchHostContext.Provider value={host}>
-      {fullscreen ? <FullscreenShell onContextMenu={setMenu} /> : <DockedShell onContextMenu={setMenu} />}
+      <WorkbenchShell fullscreen={fullscreen} onContextMenu={setMenu} />
       <WorkbenchTabContextMenu request={menu} onClose={closeMenu} />
     </WorkbenchHostContext.Provider>
   );

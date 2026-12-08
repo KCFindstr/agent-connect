@@ -41,6 +41,7 @@ import { APP_INFO } from "../app/appInfo";
 import { readDemoArtifact } from "./demo/demoArtifactContent";
 import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import type { Locale, TranslationKey } from "../i18n";
+import { projectCoordinator } from "../stores/selectors";
 import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { pushToast } from "../ui";
 import { humanMessage, systemMessage } from "./chatFactory";
@@ -606,10 +607,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     const target = request.target;
     if (target.kind === "seat") return target.seatId;
     if (target.kind === "project_talk") {
-      const pod = world.snapshot.projects.find((candidate) => candidate.id === target.projectId);
-      const active = world.snapshot.seats.filter((seat) => seat.projectId === target.projectId && seat.lifecycleState !== "retired");
-      const coordinator = active.find((seat) => seat.seatId === pod?.coordinatorSeatId) ??
-        active.find((seat) => seat.seatRole === "lead");
+      const coordinator = projectCoordinator(world.snapshot, target.projectId);
       return coordinator?.seatId ?? null;
     }
     return target.parentSeatId;
@@ -1396,6 +1394,11 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     pinGeneratedArtifact: (request) =>
       respond(() => {
         const board = demoWhiteboard(ctx, request.projectId);
+        if (request.seatId !== undefined && !world.snapshot.seats.some((seat) =>
+          seat.seatId === request.seatId && seat.projectId === request.projectId
+        )) {
+          throw new DaemonClientError("CROSS_PROJECT_DENIED", "Seat does not belong to project");
+        }
         const title = request.title.trim();
         if (!title) throw new DaemonClientError("INVALID_INPUT", "Artifact title is required");
         const cleanFilename = normalizeDemoRelPath(request.filename);
@@ -1417,7 +1420,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
           sourceBranch: null,
           sourceCommitSha: null,
           sourceRelPath: cleanFilename,
-          pinnedBySeatId: null,
+          pinnedBySeatId: request.seatId ?? null,
           createdAt: nowIso(),
         };
         generatedArtifacts.set(artifactId, { projectId: request.projectId, mime: mimeType, bytes });

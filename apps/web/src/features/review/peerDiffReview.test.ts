@@ -30,8 +30,8 @@ export function runPeerDiffReviewTests(): { passed: number } {
     ],
   };
   const recipients = buildPeerReviewRecipients(snapshot, author.seatId, home.id);
-  const [peer, second] = recipients;
-  assert(recipients.length === 2 && peer?.seatId === "home-peer" && second?.seatId === "other-peer", "Live project peers come first");
+  const [peer] = recipients;
+  assert(recipients.length === 1 && peer?.seatId === "home-peer", "Only live peers in the author’s project are offered");
 
   const state = useUiStore.getState();
   const key = draftKey("panel", peer.target);
@@ -40,7 +40,7 @@ export function runPeerDiffReviewTests(): { passed: number } {
     writeDraft(key, { text: "Existing draft" });
     deliverPeerDiffReview(peer, review);
     const draft = readDraft(key);
-    assert(draft.text.startsWith("Existing draft") && draft.text.includes(prompt) && draft.mentions.includes(review.relPath), "Delivery keeps the draft and adds the prompt and mention");
+    assert(draft.text.startsWith("Existing draft") && draft.text.includes(prompt) && draft.mentions.length === 0, "Delivery adds the diff without linking to the recipient’s checkout");
     deliverPeerDiffReview(peer, { ...review, relPath: "../outside.txt" });
     assert(!readDraft(key).mentions.includes("../outside.txt"), "Traversal never becomes a file mention");
     const active = useUiStore.getState().getActiveConversationTarget();

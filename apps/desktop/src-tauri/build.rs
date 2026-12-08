@@ -95,6 +95,8 @@ fn main() {
             "open_external_url",
             "get_settings",
             "update_settings",
+            "get_companion_setup",
+            "save_companion_setup",
             "set_companion_passphrase",
             "create_pairing_challenge",
             "interrupt_turn",

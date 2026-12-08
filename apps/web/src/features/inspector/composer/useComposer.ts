@@ -447,13 +447,16 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           const mentions = sentMentionPaths.map((path) => ({ path }));
           // Snapshot draft context for this submission so items added while in flight survive on success.
           const { artifactMentions, lineComments, imageAnnotations } = current;
-          const mentionsInProject = artifactMentions.filter((ref) => ref.projectId === undefined || ref.projectId === projectId);
           const artifactIds = artifactMentions.map(({ artifactId }) => artifactId);
           const lineCommentIds = lineComments.map(({ id }) => id);
           const imageAnnotationIds = imageAnnotations.map(({ id }) => id);
           let origin: ScopeOrigin | null = null;
           let generated: PromptAttachment[] = [];
           try {
+            if (artifactMentions.some((ref) => ref.projectId !== undefined && ref.projectId !== projectId)) {
+              pushToast({ tone: "warning", title: t("review.composer.projectMismatch") });
+              return;
+            }
             if (imageAnnotations.length > 0 && talks &&
               useGuildStore.getState().capabilities.promptAttachments && handover(options, "image") !== "none") {
               origin = captureScopeOrigin(useGuildStore.getState);
@@ -465,7 +468,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
             ok = await submitPrompt(target, promptText, {
               ...(allFiles.length === 0 ? {} : { attachmentIds: allFiles.map(({ attachmentId }) => attachmentId) }),
               ...(mentions.length === 0 ? {} : { mentions }),
-              ...(mentionsInProject.length === 0 ? {} : { artifactMentions: mentionsInProject }),
+              ...(artifactMentions.length === 0 ? {} : { artifactMentions }),
               ...(lineComments.length === 0 ? {} : { lineComments }),
               ...(imageAnnotations.length === 0 ? {} : { imageAnnotations }),
             }, allFiles);

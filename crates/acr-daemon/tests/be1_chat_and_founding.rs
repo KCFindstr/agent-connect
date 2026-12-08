@@ -247,7 +247,7 @@ async fn fake_chat_overflow_reconciles_final_reply_and_pages_scoped_history() {
     ] {
         daemon
             .store()
-            .enroll_device(&id.to_owned(), id, &["companion:read".into(), scope], None)
+            .enroll_device(&id.to_owned(), id, &["companion:read".into(), scope])
             .await
             .unwrap();
         let session = daemon
@@ -534,7 +534,7 @@ async fn companion_attachment_routes_and_search_share_live_scope_and_raw_bytes()
     ] {
         daemon
             .store()
-            .enroll_device(&id.into(), id, &scopes, None)
+            .enroll_device(&id.into(), id, &scopes)
             .await
             .unwrap();
     }

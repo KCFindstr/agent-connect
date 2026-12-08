@@ -417,9 +417,15 @@ pub async fn set_companion_passphrase(
 #[tauri::command]
 pub async fn create_pairing_challenge(
     daemon: State<'_, DaemonHandle>,
+    setup: State<'_, crate::companion_setup::CompanionSetup>,
     scopes: Vec<String>,
     ttl_secs: Option<i64>,
 ) -> Result<CreatePairingChallengeResponse, CoreRejection> {
+    if !setup.can_pair() {
+        return Err(acr_core::error::CoreError::rejected(
+            acr_core::error::RejectionCode::PolicyDenied, "Enable Remote Companion and restart the desktop app before pairing",
+        ).to_wire_rejection());
+    }
     let (ch, pairing_url) = daemon
         .create_companion_pairing_challenge(scopes, ttl_secs)
         .map_err(|e| e.to_wire_rejection())?;
@@ -1384,6 +1390,7 @@ pub async fn check_workspace_paths(
 pub async fn pin_generated_artifact(
     daemon: State<'_, DaemonHandle>,
     project_id: ProjectId,
+    seat_id: Option<SeatId>,
     title: String,
     content: String,
     filename: String,
@@ -1393,6 +1400,7 @@ pub async fn pin_generated_artifact(
         .pin_generated_artifact(
             &Principal::Desktop,
             &project_id,
+            seat_id.as_ref(),
             &title,
             &content,
             &filename,

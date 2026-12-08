@@ -17,6 +17,7 @@ const INTERACTIVE_SELECTOR = "button, a[href], input, textarea, select, summary,
 
 export interface WorkbenchColumnGroupProps {
   group: WorkbenchGroup;
+  hidden?: boolean;
   active: boolean;
   /** More than one column is open: the active column is outlined. */
   multi: boolean;
@@ -29,7 +30,7 @@ export interface WorkbenchColumnGroupProps {
   onContextMenu: (request: TabContextRequest) => void;
 }
 
-export function WorkbenchColumnGroup({ group, active, multi, widthPx, fill, resizing, onContextMenu }: WorkbenchColumnGroupProps): ReactElement {
+export function WorkbenchColumnGroup({ group, hidden = false, active, multi, widthPx, fill, resizing, onContextMenu }: WorkbenchColumnGroupProps): ReactElement {
   const idBase = useId();
   const activeTab = group.tabs.find((tab) => tab.id === group.activeTabId) ?? group.tabs[0] ?? null;
   const pinIfPreview = (): void => {
@@ -42,12 +43,13 @@ export function WorkbenchColumnGroup({ group, active, multi, widthPx, fill, resi
 
   return (
     <section
+      hidden={hidden}
       data-workbench-group={group.id}
       data-active={active ? "true" : undefined}
       style={fill || widthPx <= 0 ? undefined : { width: widthPx }}
       onPointerDownCapture={activateGroup}
       onFocusCapture={activateGroup}
-      className={cx("relative flex min-h-0 min-w-0 flex-col", fill || widthPx <= 0 ? "flex-1" : "flex-none")}
+      className={cx("relative min-h-0 min-w-0 flex-col", hidden ? "hidden" : "flex", fill || widthPx <= 0 ? "flex-1" : "flex-none")}
     >
       <WorkbenchTabBar group={group} groupActive={active} idBase={idBase} onContextMenu={onContextMenu} />
       <div

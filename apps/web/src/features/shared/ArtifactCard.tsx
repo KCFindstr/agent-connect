@@ -383,7 +383,8 @@ export function ArtifactList({
         <ArtifactCard
           key={artifact.artifactId}
           artifact={artifact}
-          pinnedBy={artifact.pinnedBySeatId ? (seatsById.get(artifact.pinnedBySeatId) ?? null) : null}
+          pinnedBy={artifact.pinnedBySeatId && !(artifact.provenance?.kind === "generated" && artifact.provenance.producer === "guild")
+            ? (seatsById.get(artifact.pinnedBySeatId) ?? null) : null}
           showPinnedBy={showPinnedBy}
           showDetails={showDetails}
           canPreview={canPreview}

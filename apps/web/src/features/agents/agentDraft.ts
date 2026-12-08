@@ -105,6 +105,7 @@ function settingsFor(preset: SeatPreset, defaults: AgentDefaults | null, pod: Pr
     if (DEFAULT_MODES.includes(mode)) base.approvalMode = seatModeFor(mode, { available: smart, reason: null });
     base.autonomyMode = defaults.defaultAutonomyMode;
   }
+  base.autonomyMode = pod.defaultAutonomyMode ?? base.autonomyMode;
   if (projectMode !== null) base.approvalMode = seatModeFor(projectMode, { available: smart, reason: null });
   return modeNeedsTrust(base.approvalMode, trusted) ? { ...base, approvalMode: "manual" } : base;
 }
@@ -139,9 +140,12 @@ export function sameSettings(a: SeatSettings, b: SeatSettings): boolean {
  * Untouched settings name the preset. The daemon gives a preset draft its project's saved mode, so with one
  * saved the preset is named only when that is the mode shown; otherwise every setting is sent.
  */
-export function seatDraftOf(form: AgentForm, preset: SeatPreset, pod: Pick<ProjectPod, "id" | "defaultApprovalMode">): SeatDraft {
+export function seatDraftOf(form: AgentForm, preset: SeatPreset, pod: Pick<ProjectPod, "id" | "defaultApprovalMode" | "defaultAutonomyMode">): SeatDraft {
   const projectMode = pod.defaultApprovalMode ?? null;
-  const asPreset = sameSettings(form.settings, preset.settings) && (projectMode === null || form.settings.approvalMode === projectMode);
+  const effectivePreset = { ...preset.settings,
+    autonomyMode: pod.defaultAutonomyMode ?? preset.settings.autonomyMode,
+  };
+  const asPreset = sameSettings(form.settings, effectivePreset) && (projectMode === null || form.settings.approvalMode === projectMode);
   return {
     projectId: pod.id,
     displayName: form.name.trim(),

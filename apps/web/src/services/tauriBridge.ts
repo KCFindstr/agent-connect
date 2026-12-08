@@ -162,6 +162,8 @@ export function createTauriClient(): DaemonClient {
   let unlisten: (() => void) | null = null;
   let listenGen = 0;
   let needsPostListenReconcile = false;
+  let needsResourceReconcile = false;
+  let snapshotStartedBeforeResync = false;
   let subscribed = false;
   let disposed = false;
   let lastState: ConnectionState | null = null;
@@ -175,7 +177,10 @@ export function createTauriClient(): DaemonClient {
   let lastTauriEpoch: number | null = null;
   let tauriScopeGen = 0;
   const refresher = createSnapshotRefresher({
-    fetch: () => tauriInvoke("get_campus_snapshot", NO_ARGS),
+    fetch: () => {
+      snapshotStartedBeforeResync = false;
+      return tauriInvoke("get_campus_snapshot", NO_ARGS);
+    },
     publish: (snapshot) => {
       if (lastTauriEpoch !== null && snapshot.daemonEpoch > lastTauriEpoch) {
         tauriScopeGen += 1;
@@ -183,10 +188,17 @@ export function createTauriClient(): DaemonClient {
       }
       lastTauriEpoch = snapshot.daemonEpoch;
       setState("connected");
-      const reconcileActivity = unlisten === null || needsPostListenReconcile;
+      const reconcileResources = needsResourceReconcile && !snapshotStartedBeforeResync;
+      const reconcileActivity = unlisten === null || needsPostListenReconcile || reconcileResources;
       needsPostListenReconcile = false;
       emitter.emit(reconcileActivity ? { kind: "snapshot", snapshot, reconcileActivity: true } : { kind: "snapshot", snapshot });
       if (reconcileActivity && subscribed) refreshChat("history");
+      if (reconcileResources && subscribed) {
+        needsResourceReconcile = false;
+        refreshLedgers("ledgers");
+        for (const { id } of snapshot.projects) refreshWhiteboard(id);
+        emitter.emit({ kind: "desktop_resynced" });
+      }
     },
     onError: () => setState("reconnecting"),
   });
@@ -234,9 +246,15 @@ export function createTauriClient(): DaemonClient {
     subscribed = true;
     const myListenGen = ++listenGen;
     schedulePoll(FALLBACK_POLL_MS);
-    void listenTauriEvent<DaemonEvent>(DAEMON_EVENT, (event) => {
+    void listenTauriEvent<DaemonEvent | { kind: "desktop_resync" }>(DAEMON_EVENT, (event) => {
       if (disposed || !subscribed || myListenGen !== listenGen) return;
       if (!isRecord(event) || typeof event.kind !== "string") return;
+      if (event.kind === "desktop_resync") {
+        needsResourceReconcile = true;
+        snapshotStartedBeforeResync = true;
+        refresher.refresh();
+        return;
+      }
       // Drop delayed `activity_logged` pushes arriving before a confirmed epoch or from a mismatched epoch.
       if (event.kind === "activity_logged") {
         if (lastTauriEpoch === null) return;
@@ -555,6 +573,7 @@ export function createTauriClient(): DaemonClient {
     pinGeneratedArtifact: async (request) => {
       const artifact = await invokeFenced("pin_generated_artifact", {
         projectId: request.projectId,
+        ...(request.seatId !== undefined ? { seatId: request.seatId } : {}),
         title: request.title,
         content: request.content,
         filename: request.filename,

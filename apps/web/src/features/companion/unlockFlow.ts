@@ -20,7 +20,7 @@ export interface EnrollmentInput {
   deviceLabel: string;
 }
 
-/** Enroll this browser with the daemon on the pinned HTTPS origin. */
+/** Enroll this browser with the daemon on the pinned Companion origin. */
 export async function enrollThisDevice(input: EnrollmentInput): Promise<void> {
   await enrollCompanionDevice({ ...input, scopes: [...COMPANION_DEVICE_SCOPES] });
 }

@@ -49,6 +49,10 @@ export function useClientQuery<T>(key: string, enabled: boolean, run: (client: D
 
   const current = state.scope === scope;
   const reload = useCallback(() => setTick((value) => value + 1), []);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    return getClient().subscribe((event) => { if (event.kind === "desktop_resynced") reload(); });
+  }, [scope, enabled, reload]);
   return {
     data: enabled && current ? state.data : null,
     loading: enabled && (!current || !state.settled),

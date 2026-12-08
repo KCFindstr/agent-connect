@@ -297,12 +297,7 @@ impl SqliteStore {
                     "refusing incompatible rollback: database schema v{ver} > binary v{SCHEMA_VERSION}"
                 )));
             }
-            Some(ver) if ver == SCHEMA_VERSION => {
-                if run_daemon_startup {
-                    ensure_whiteboard_artifacts_generated_producer_column(&pool).await?;
-                    ensure_project_policy_columns(&pool).await?;
-                }
-            }
+            Some(ver) if ver == SCHEMA_VERSION => {}
             Some(ver) => {
                 return Err(CoreError::Storage(format!(
                     "unsupported legacy database schema v{ver}; expected v{SCHEMA_VERSION}"
@@ -681,64 +676,6 @@ async fn read_existing_daemon_epoch(pool: &SqlitePool) -> CoreResult<DaemonEpoch
     Ok(epoch)
 }
 
-async fn ensure_project_policy_columns(pool: &SqlitePool) -> CoreResult<()> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('projects')")
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-    for (column, definition) in [
-        ("custom_instructions_md", "TEXT"),
-        ("worktree_base_branch", "TEXT"),
-        ("worktree_branch_prefix", "TEXT"),
-        (
-            "auto_cleanup_worktrees_on_retire",
-            "INTEGER NOT NULL DEFAULT 0",
-        ),
-        ("default_autonomy_mode", "TEXT"),
-        ("wake_debounce_seconds", "INTEGER"),
-        ("max_concurrent_turns", "INTEGER"),
-    ] {
-        if !columns.iter().any(|name| name == column) {
-            sqlx::query(&format!(
-                "ALTER TABLE projects ADD COLUMN {column} {definition}"
-            ))
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        }
-    }
-    tx.commit()
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))
-}
-
-async fn ensure_whiteboard_artifacts_generated_producer_column(
-    pool: &SqlitePool,
-) -> CoreResult<()> {
-    let rows = sqlx::query("PRAGMA table_info(whiteboard_artifacts)")
-        .fetch_all(pool)
-        .await
-        .map_err(|e| CoreError::Storage(format!("failed inspecting whiteboard_artifacts: {e}")))?;
-    let has_col = rows
-        .iter()
-        .any(|row| row.try_get::<String, _>("name").ok().as_deref() == Some("generated_producer"));
-    if !has_col {
-        sqlx::query("ALTER TABLE whiteboard_artifacts ADD COLUMN generated_producer TEXT")
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                CoreError::Storage(format!(
-                    "failed adding generated_producer column to whiteboard_artifacts: {e}"
-                ))
-            })?;
-    }
-    Ok(())
-}
-
 async fn open_disk_pool(
     db_path: &Path,
     create_if_missing: bool,
@@ -787,23 +724,6 @@ mod history_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn project_policy_columns_can_be_added_to_an_existing_database_twice() {
-        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT)")
-            .execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO projects (id, name) VALUES ('old', 'Existing project')")
-            .execute(&pool).await.unwrap();
-
-        ensure_project_policy_columns(&pool).await.unwrap();
-        ensure_project_policy_columns(&pool).await.unwrap();
-        let row = sqlx::query("SELECT * FROM projects WHERE id = 'old'").fetch_one(&pool).await.unwrap();
-        assert_eq!(row.get::<String, _>("name"), "Existing project");
-        assert!(!row.get::<bool, _>("auto_cleanup_worktrees_on_retire"));
-        assert_eq!(row.get::<Option<String>, _>("custom_instructions_md"), None);
-        assert_eq!(row.get::<Option<i64>, _>("max_concurrent_turns"), None);
-    }
 
     #[test]
     fn sibling_lock_file_lease_blocks_concurrent_writer() {

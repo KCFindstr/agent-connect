@@ -219,7 +219,7 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
         {hasSource ? <ModeToggle mode={mode} onChange={setMode} /> : null}
       </div>
       {body}
-      <ViewerReviewBar reviewKey={artifactReviewKey(artifact.artifactId)} preferredProjectId={artifact.projectId} artifactRef={toArtifactDraftRef(artifact)} />
+      <ViewerReviewBar reviewKey={artifactReviewKey(artifact.artifactId)} sourceProjectId={artifact.projectId} artifactRef={toArtifactDraftRef(artifact)} />
       {fullscreenMounted ? (
         <ArtifactFullscreenModal
           artifact={artifact}

@@ -1255,7 +1255,6 @@ mod tests {
                     &id.into(),
                     "Fixture",
                     &[scope.into(), format!("seat:{seat}")],
-                    None,
                 )
                 .await
                 .unwrap();

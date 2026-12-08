@@ -5,13 +5,13 @@ import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
 import { latestArtifactBranch } from "../../services";
-import { useActiveSeatCounts, useGuildStore, useSeat } from "../../stores";
+import { useActiveSeatCounts, useGuildStore, projectCoordinator } from "../../stores";
 import { GuildBadge, PodShapeGlyph } from "../../ui";
 
 export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
   const { t } = useI18n();
   const counts = useActiveSeatCounts(pod.id);
-  const coordinator = useSeat(pod.coordinatorSeatId);
+  const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, pod.id));
   const branch = useGuildStore((state) => latestArtifactBranch(state.whiteboardsByProject[pod.id]));
 
   return (

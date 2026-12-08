@@ -1656,16 +1656,39 @@ impl DaemonHandle {
             .await?;
         let mut command = match mode {
             WorkspacePathMode::Editor => {
+                let extension = std::path::Path::new(&path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(str::to_ascii_lowercase);
+                let supported: Vec<&str> = serde_json::from_str(include_str!(
+                    "../../../packages/shared-types/src/editorExtensions.json"
+                ))?;
+                if !extension.as_deref().is_some_and(|ext| supported.contains(&ext)) {
+                    return Err(CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        "This file format cannot be opened in a text editor",
+                    ));
+                }
                 #[cfg(windows)]
+                let command = std::process::Command::new("notepad.exe");
+                #[cfg(target_os = "macos")]
                 let command = {
-                    let mut command = std::process::Command::new("rundll32.exe");
-                    command.arg("url.dll,FileProtocolHandler");
+                    let mut command = std::process::Command::new("/usr/bin/open");
+                    command.arg("-t");
                     command
                 };
-                #[cfg(target_os = "macos")]
-                let command = std::process::Command::new("open");
                 #[cfg(all(not(windows), not(target_os = "macos")))]
-                let command = std::process::Command::new("xdg-open");
+                {
+                    for editor in ["gedit", "kate", "mousepad", "xed", "pluma", "code"] {
+                        match std::process::Command::new(editor).arg(&path).spawn() {
+                            Ok(_) => return Ok(()),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(err) => return Err(CoreError::Storage(format!("could not start editor: {err}"))),
+                        }
+                    }
+                    return Err(CoreError::NotFound("No supported graphical text editor was found".into()));
+                }
+                #[cfg(any(windows, target_os = "macos"))]
                 command
             }
             WorkspacePathMode::Reveal => {
@@ -1886,6 +1909,7 @@ impl DaemonHandle {
         &self,
         principal: &Principal,
         project_id: &ProjectId,
+        seat_id: Option<&SeatId>,
         title: &str,
         content: &str,
         filename: &str,
@@ -1909,8 +1933,17 @@ impl DaemonHandle {
             ));
         }
 
-        // Verify project exists and remote scope BEFORE writing any blob bytes to disk.
+        // Validate the asset source before publishing the blob.
         let _ = self.store.get_project(project_id).await?;
+        if let Some(seat_id) = seat_id {
+            self.require_desktop(principal, None)?;
+            if self.store.get_seat(seat_id).await?.project_id != *project_id {
+                return Err(CoreError::rejected(
+                    RejectionCode::CrossProjectDenied,
+                    "seat does not belong to project",
+                ));
+            }
+        }
         self.store
             .verify_remote_project_write(principal, project_id)
             .await?;
@@ -1948,7 +1981,7 @@ impl DaemonHandle {
                     rel_path: clean_filename,
                 },
                 &blob_path.to_string_lossy(),
-                None,
+                seat_id,
             )
             .await?;
 

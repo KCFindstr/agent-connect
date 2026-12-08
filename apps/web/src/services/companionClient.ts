@@ -210,12 +210,12 @@ function remoteDesktopAction(): Promise<never> {
 }
 
 function wsUrl(origin: string): string {
-  return `${origin.replace(/^https:/i, "wss:")}/api/v1/ws`;
+  return `${origin.replace(/^http/, "ws")}/api/v1/ws`;
 }
 
 export function createCompanionClient(): DaemonClient {
   const origin = pinnedCompanionOrigin();
-  if (!origin) throw new DaemonClientError("FORBIDDEN", "Remote Companion requires an HTTPS same-origin page");
+  if (!origin) throw new DaemonClientError("FORBIDDEN", "Open Remote Companion using its LAN or HTTPS address");
   const emitter = new ClientEventEmitter();
   const chat = createChatProjection();
   let socket: WebSocket | null = null;

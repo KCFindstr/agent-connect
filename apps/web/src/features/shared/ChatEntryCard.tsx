@@ -173,6 +173,9 @@ export interface ChatEntryCardProps {
 }
 
 export function ChatEntryCard({ entry, actions, richContext }: ChatEntryCardProps): ReactElement {
+  if (richContext && "seatId" in entry && entry.seatId) {
+    richContext = { ...richContext, seatId: entry.seatId };
+  }
   switch (entry.kind) {
     case "message":
       return <MessageView entry={entry} actions={actions} richContext={richContext} />;

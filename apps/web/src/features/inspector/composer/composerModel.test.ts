@@ -13,6 +13,7 @@ import { isArtifactMentionList, isAttributedContextBlock } from "../../../servic
 import {
   attributedContextBlockBytes,
   buildOperationAdmissionRequest,
+  preparePromptSubmission,
   detectToken,
   filterArtifacts,
   insertArtifactChipReference,
@@ -213,7 +214,7 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
     endLine: 2,
     body: "x".repeat(MAX_ATTRIBUTED_BLOCK_BYTES + 2048),
   }));
-  const cappedReq = buildOperationAdmissionRequest({
+  const { request: cappedReq, contextFits } = preparePromptSubmission({
     clientRequestId: "req-cap",
     target: { kind: "seat", seatId: "seat-claude" },
     text: "Check all",
@@ -221,6 +222,7 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
   });
   const blocks = cappedReq.input.kind === "literal_prompt" ? cappedReq.input.attributedContext : [];
   const totalBytes = blocks.reduce((sum, block) => sum + attributedContextBlockBytes(block), 0);
+  assert(!contextFits, "oversized reviews are identified before dispatch");
   assert(blocks.length <= MAX_ATTRIBUTED_BLOCKS, "caps attributedContext block count");
   assert(
     blocks.every((block) => attributedContextBlockBytes(block) <= MAX_ATTRIBUTED_BLOCK_BYTES),

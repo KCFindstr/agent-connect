@@ -139,6 +139,7 @@ export type RemoteApprovalPolicy =
 
 export type CompanionTransportMode =
   | "disabled"
+  | "lan_http"
   | "lan_https"
   | "tailscale_https"
   | "cloudflare_named_tunnel";
@@ -148,7 +149,6 @@ export interface CompanionAuthConfig {
   bindAddress: string | null;
   allowedOrigin?: string | null;
   passwordConfigured: boolean;
-  webauthnEnabled: boolean;
   cloudflareAccessAud: string | null;
   remoteApprovalPolicy: RemoteApprovalPolicy;
   requireStepUpForHighRisk: boolean;
@@ -158,7 +158,6 @@ export interface DeviceGrant {
   deviceId: DeviceId;
   label: string;
   scopes: string[];
-  hasWebauthnCredential: boolean;
   createdAt: IsoTimestamp;
   lastSeenAt: IsoTimestamp | null;
   revokedAt: IsoTimestamp | null;

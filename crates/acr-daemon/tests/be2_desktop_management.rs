@@ -587,7 +587,7 @@ async fn desktop_device_revocation_is_recorded() {
     let device_id = "be2-device".to_owned();
     daemon
         .store()
-        .enroll_device(&device_id, "Test device", &["companion:read".into()], None)
+        .enroll_device(&device_id, "Test device", &["companion:read".into()])
         .await
         .unwrap();
     assert_eq!(daemon.list_managed_devices(&LOCAL).await.unwrap().len(), 1);
@@ -1251,7 +1251,7 @@ async fn companion_queue_and_model_recheck_project_and_seat_scopes() {
         let device_id = id.to_owned();
         daemon
             .store()
-            .enroll_device(&device_id, id, &scopes, None)
+            .enroll_device(&device_id, id, &scopes)
             .await
             .unwrap();
         let principal = Principal::RemoteDevice { device_id, scopes };

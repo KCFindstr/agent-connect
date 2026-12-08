@@ -8,9 +8,10 @@ const HUD_OBSTACLE_SELECTOR = "[data-campus-hud-obstacle]";
 const TOP_ROW_SCAN_PX = 200;
 const BAND_PADDING_PX = 8;
 
-export function useHudTopBandPx(): number {
+export function useHudTopBandPx(enabled: boolean): number {
   const [band, setBand] = useState(WORKBENCH_FULLSCREEN_TOP_PX);
   useLayoutEffect(() => {
+    if (!enabled) return;
     const measure = (): void => {
       let bottom = 0;
       for (const element of document.querySelectorAll<HTMLElement>(HUD_OBSTACLE_SELECTOR)) {
@@ -27,6 +28,6 @@ export function useHudTopBandPx(): number {
       window.removeEventListener("resize", measure);
       observer?.disconnect();
     };
-  }, []);
+  }, [enabled]);
   return band;
 }

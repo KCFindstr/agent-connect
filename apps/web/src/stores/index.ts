@@ -46,7 +46,6 @@ export type { SeatSpeech } from "./agentPresenceStore";
 
 export {
   PAIRING_TTL_MS,
-  companionOrigin,
   selectConfirmedRemotePolicy,
   selectConfirmedRequireStepUp,
   useCompanionConfigStore,

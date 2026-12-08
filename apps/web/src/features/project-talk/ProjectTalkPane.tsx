@@ -8,7 +8,7 @@ import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { podThreadKey } from "../../services";
-import { useChatThread, usePod, useSeat } from "../../stores";
+import { useChatThread, usePod, projectCoordinator, useGuildStore } from "../../stores";
 import { GuildBadge, PodShapeGlyph } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { ChatTimeline } from "../shared/ChatTimeline";
@@ -20,7 +20,7 @@ import { PodIdentityHeader } from "./PodIdentityHeader";
 export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactElement {
   const { t } = useI18n();
   const pod = usePod(projectId);
-  const coordinator = useSeat(pod?.coordinatorSeatId ?? null);
+  const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, projectId));
   const feed = useChatThread(pod ? podThreadKey(pod.id) : null);
   const target = useMemo(() => (pod ? { kind: "project_talk" as const, projectId: pod.id } : null), [pod]);
   const richContext = useMemo(() => ({ projectId }), [projectId]);

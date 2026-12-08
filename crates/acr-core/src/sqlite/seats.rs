@@ -91,7 +91,7 @@ pub(crate) async fn list_seats_tx(
 ) -> CoreResult<Vec<SeatInstance>> {
     let rows = sqlx::query(
         "SELECT seat_id, project_id, preset_id, display_name, harness, canonical_model_family, model_slug, effort, seat_role, lifecycle_state, role_monogram, seat_object_id, approval_mode, autonomy_mode, trust_profile, user_paused, user_asleep
-         FROM seat_instances ORDER BY seat_id",
+         FROM seat_instances ORDER BY rowid",
     )
     .fetch_all(&mut *conn)
     .await

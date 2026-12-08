@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path as FsPath;
 use std::sync::Arc;
 
@@ -188,10 +188,43 @@ fn parse_canonical_https_origin(allowed_origin: &str) -> CoreResult<(String, Str
     } else {
         format!("'self' wss://{canonical_authority}")
     };
-    let csp = format!(
+    Ok((canonical_origin, companion_spa_csp(&connect_src)))
+}
+
+fn companion_spa_csp(connect_src: &str) -> String {
+    format!(
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src {connect_src}; frame-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )
+}
+
+/// Plain HTTP is available on a private IPv4 address assigned to this computer.
+pub fn companion_lan_address(origin: &str) -> CoreResult<SocketAddrV4> {
+    let invalid = || CoreError::rejected(
+        RejectionCode::InvalidInput,
+        "Companion HTTP requires a private IPv4 address, such as http://192.168.1.20:41732",
     );
-    Ok((canonical_origin, csp))
+    let authority = origin.strip_prefix("http://").ok_or_else(invalid)?;
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, parse_strict_port(port).ok_or_else(invalid)?),
+        None => (authority, 80),
+    };
+    let ip: Ipv4Addr = host.parse().map_err(|_| invalid())?;
+    if !ip.is_private() {
+        return Err(invalid());
+    }
+    Ok(SocketAddrV4::new(ip, port))
+}
+
+pub fn companion_lan_origin(address: SocketAddrV4) -> String {
+    format!("http://{}", lan_authority(address))
+}
+
+fn lan_authority(address: SocketAddrV4) -> String {
+    if address.port() == 80 {
+        address.ip().to_string()
+    } else {
+        address.to_string()
+    }
 }
 
 /// Builds the strict `Content-Security-Policy` for the standalone Remote Companion SPA document,
@@ -199,6 +232,10 @@ fn parse_canonical_https_origin(allowed_origin: &str) -> CoreResult<(String, Str
 /// `connect-src` to `'self'` plus the exact canonical `wss://<host[:port]>` origin derived from
 /// `allowed_origin` (never wildcard `ws:`/`wss:` or wildcard ports). For IPv6 origins,
 /// `connect-src` uses `'self'` alone because bracketed IPv6 literals are outside CSP host-source grammar.
+pub fn canonical_companion_origin(origin: &str) -> CoreResult<String> {
+    parse_canonical_https_origin(origin).map(|(origin, _)| origin)
+}
+
 pub fn companion_spa_csp_for_origin(allowed_origin: &str) -> CoreResult<String> {
     parse_canonical_https_origin(allowed_origin).map(|(_, csp)| csp)
 }
@@ -660,6 +697,7 @@ struct CompanionState {
     daemon: DaemonHandle,
     auth: Arc<dyn CompanionAuthService>,
     allowed_origin: String,
+    lan_authority: Option<String>,
     spa_csp: HeaderValue,
     ws_registry: Arc<DeviceWsRegistry>,
     ws_conn_permits: Arc<tokio::sync::Semaphore>,
@@ -985,6 +1023,19 @@ async fn companion_ingress_guard_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    if let Some(expected) = state.lan_authority.as_deref() {
+        let authority = req.uri().authority().map(|authority| authority.as_str());
+        let host = req.headers().get(HOST);
+        if (host.is_none() && authority.is_none())
+            || host.is_some_and(|value| value.to_str().ok() != Some(expected))
+            || authority.is_some_and(|value| value != expected)
+        {
+            return map_error_response(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "Use the local Companion address shown in desktop settings",
+            )).into_response();
+        }
+    }
     // Enforce Cloudflare Access JWT across ALL routes INCLUDING static web/assets mounts (P0-06 -> P1).
     if let Err(err) = state.auth.verify_ingress_access(req.headers()).await {
         return map_error_response(err).into_response();
@@ -1577,7 +1628,7 @@ async fn asset_spa_fallback_guard(req: Request, next: Next) -> Response {
 }
 
 /// Builds the dedicated, authenticated Companion v1.0 `axum::Router` (P0-4, G11).
-/// Fails closed if Companion transport is `Disabled` or lacks an explicit `https://` `allowed_origin`.
+/// Direct HTTP pins a private IP. Proxy transports pin their configured HTTPS origin.
 pub fn build_companion_router(
     daemon: DaemonHandle,
     auth: Arc<dyn CompanionAuthService>,
@@ -1593,10 +1644,19 @@ pub fn build_companion_router(
     let raw_allowed_origin = companion.allowed_origin.as_deref().ok_or_else(|| {
         CoreError::rejected(
             RejectionCode::InvalidInput,
-            "Remote Companion requires an exact https://host[:port] allowed_origin",
+            "Remote Companion requires an exact allowed origin",
         )
     })?;
-    let (allowed_origin, spa_csp_raw) = parse_canonical_https_origin(raw_allowed_origin)?;
+    let lan_authority = if companion.transport_mode == CompanionTransportMode::LanHttp {
+        Some(lan_authority(companion_lan_address(raw_allowed_origin)?))
+    } else {
+        None
+    };
+    let (allowed_origin, spa_csp_raw) = if let Some(authority) = &lan_authority {
+        (format!("http://{authority}"), companion_spa_csp(&format!("'self' ws://{authority}")))
+    } else {
+        parse_canonical_https_origin(raw_allowed_origin)?
+    };
     let spa_csp = HeaderValue::from_str(&spa_csp_raw).map_err(|_| {
         CoreError::rejected(
             RejectionCode::InvalidInput,
@@ -1611,6 +1671,7 @@ pub fn build_companion_router(
         daemon,
         auth,
         allowed_origin,
+        lan_authority,
         spa_csp,
         ws_registry,
         ws_conn_permits: Arc::new(tokio::sync::Semaphore::new(MAX_COMPANION_WS_CONNECTIONS)),
@@ -2048,18 +2109,18 @@ pub async fn serve_companion(
     if daemon.config().companion.transport_mode == CompanionTransportMode::Disabled {
         return Ok(None);
     }
-    let bind_raw = daemon
-        .config()
-        .companion
-        .bind_address
-        .as_deref()
-        .unwrap_or("127.0.0.1:41732");
-    let addr: SocketAddr = bind_raw.parse().map_err(|err| {
-        CoreError::rejected(
-            RejectionCode::InvalidInput,
-            format!("invalid Companion bind address `{bind_raw}`: {err}"),
-        )
-    })?;
+    let config = &daemon.config().companion;
+    let addr = if config.transport_mode == CompanionTransportMode::LanHttp {
+        SocketAddr::V4(companion_lan_address(config.allowed_origin.as_deref().unwrap_or_default())?)
+    } else {
+        let bind_raw = config.bind_address.as_deref().unwrap_or("127.0.0.1:41732");
+        bind_raw.parse().map_err(|err| {
+            CoreError::rejected(
+                RejectionCode::InvalidInput,
+                format!("invalid Companion bind address `{bind_raw}`: {err}"),
+            )
+        })?
+    };
     let router = build_companion_router(
         daemon.clone(),
         daemon.companion_auth().clone(),
@@ -2188,7 +2249,10 @@ async fn enroll_device_handler(
         .map_err(map_error_response)?;
 
     let mut resp_headers = HeaderMap::new();
-    let cookie_val = DefaultCompanionAuthService::format_set_cookie_header(&issued);
+    let cookie_val = DefaultCompanionAuthService::format_set_cookie_header(
+        &issued,
+        state.lan_authority.is_none(),
+    );
     if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
         resp_headers.insert(SET_COOKIE, hv);
     }

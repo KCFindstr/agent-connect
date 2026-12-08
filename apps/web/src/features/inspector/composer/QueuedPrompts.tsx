@@ -20,21 +20,25 @@ export function useQueuedPrompts(seatId: SeatId | null): readonly QueuedPrompt[]
   useEffect(() => {
     if (!supported || seatId === null) return undefined;
     let cancelled = false;
-    let seen = false;
+    let revision = 0;
     const put = (prompts: readonly QueuedPrompt[]): void => setState({ key, prompts: [...prompts].sort((a, b) => a.position - b.position) });
     const client = getClient();
+    const load = (): void => {
+      const request = ++revision;
+      void client.listQueuedPrompts(seatId).then((prompts) => {
+        if (!cancelled && request === revision) put(prompts);
+      }).catch(() => undefined);
+    };
     const unsubscribe = client.subscribe((event) => {
+      if (event.kind === "desktop_resynced") {
+        load();
+        return;
+      }
       if (event.kind !== "prompt_queue_updated" || event.seatId !== seatId || event.daemonEpoch !== useGuildStore.getState().confirmedEpoch) return;
-      seen = true;
+      revision += 1;
       put(event.prompts);
     });
-    void Promise.resolve()
-      .then(() => cancelled ? null : client.listQueuedPrompts(seatId))
-      .then((prompts) => {
-        // An event that came first is newer than this answer.
-        if (!cancelled && !seen && prompts !== null) put(prompts);
-      })
-      .catch(() => undefined);
+    load();
     return () => {
       cancelled = true;
       unsubscribe();

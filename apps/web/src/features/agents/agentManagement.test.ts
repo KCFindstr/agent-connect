@@ -101,6 +101,15 @@ export function runAgentManagementTests(): { passed: number } {
   assert(addAgentApprovalModes(null, "manual", "full_control").includes("full_control") && !addAgentApprovalModes(null, "manual", null).includes("full_control"), "and keeps it listed after another pick, but not for other projects");
   passed += 1;
 
+  const silentPod = { ...pod, defaultAutonomyMode: "silent" as const };
+  const inherited = formForPreset(preset, fresh, silentPod);
+  assert(inherited.settings.autonomyMode === "silent", "Add Agent shows the project autonomy");
+  const customized = seatDraftOf({ ...inherited, settings: { ...inherited.settings, effort: "high" } }, preset, silentPod).source;
+  assert(customized.kind === "custom" && customized.settings.autonomyMode === "silent", "editing another field retains the project default");
+  const overridden = seatDraftOf({ ...inherited, settings: preset.settings }, preset, silentPod).source;
+  assert(overridden.kind === "custom", "explicitly choosing the preset mode still overrides the project");
+  passed += 1;
+
   // Trust review
   const entry = (harness: WorkspaceTrustEntry["harness"], kind: string, name: string): WorkspaceTrustEntry =>
     ({ harness, kind, name, relativePath: `${kind}/${name}` }) as WorkspaceTrustEntry;

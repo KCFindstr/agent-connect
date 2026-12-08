@@ -623,7 +623,7 @@ export function ArtifactFullscreenModal({
         {content.kind === "image" ? (
           <ViewerReviewBar
             reviewKey={artifactReviewKey(artifact.artifactId)}
-            preferredProjectId={artifact.projectId}
+            sourceProjectId={artifact.projectId}
             artifactRef={toArtifactDraftRef(artifact)}
             onDelivered={onClose}
             className="rounded-lg"

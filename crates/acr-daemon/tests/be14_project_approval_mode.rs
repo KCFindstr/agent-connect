@@ -70,7 +70,7 @@ async fn remote(daemon: &DaemonHandle, id: &str, scopes: &[&str]) -> Principal {
         .collect::<Vec<_>>();
     daemon
         .store()
-        .enroll_device(&device_id, id, &scopes, None)
+        .enroll_device(&device_id, id, &scopes)
         .await
         .unwrap();
     Principal::RemoteDevice { device_id, scopes }

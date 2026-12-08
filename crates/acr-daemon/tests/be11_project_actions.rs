@@ -408,7 +408,7 @@ async fn scoped_companions_can_read_and_run_but_cannot_edit_quests() {
         if let Principal::RemoteDevice { device_id, scopes } = principal {
             daemon
                 .store()
-                .enroll_device(device_id, device_id, scopes, None)
+                .enroll_device(device_id, device_id, scopes)
                 .await
                 .unwrap();
         }
@@ -583,7 +583,7 @@ async fn seat_scoped_quest_reads_only_include_resolved_granted_steps() {
             .collect();
         daemon
             .store()
-            .enroll_device(&id.into(), id, &scopes, None)
+            .enroll_device(&id.into(), id, &scopes)
             .await
             .unwrap();
         let principal = Principal::RemoteDevice {

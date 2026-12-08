@@ -3,7 +3,7 @@ import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
 import type { DispatchTarget, WhiteboardArtifact } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
-import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, useGuildStore, useUiStore } from "../../stores";
+import { dispatchTargetFor, projectCoordinator, findSeat, findSubagent, liveSeats, useGuildStore, useUiStore } from "../../stores";
 import { pushToast } from "../../ui";
 import { toArtifactDraftRef } from "../inspector/composer/composerModel";
 import { addDraftArtifactMention, draftKey } from "../inspector/composer/drafts";
@@ -17,7 +17,8 @@ export function resolveMentionTarget(artifact: WhiteboardArtifact): DispatchTarg
   const snapshot = useGuildStore.getState().snapshot;
   const active = ui.getActiveConversationTarget();
 
-  if (active?.kind === "project_talk" && active.projectId === artifact.projectId) {
+  const coordinator = projectCoordinator(snapshot, artifact.projectId);
+  if (active?.kind === "project_talk" && active.projectId === artifact.projectId && coordinator) {
     return { kind: "project_talk", projectId: active.projectId };
   }
   if (active?.kind === "seat") {
@@ -32,7 +33,7 @@ export function resolveMentionTarget(artifact: WhiteboardArtifact): DispatchTarg
       return { kind: "seat", seatId: seat.seatId };
     }
   }
-  if (findPod(snapshot, artifact.projectId)) return { kind: "project_talk", projectId: artifact.projectId };
+  if (coordinator) return { kind: "project_talk", projectId: artifact.projectId };
   const seat = liveSeats(snapshot).find((candidate) => candidate.projectId === artifact.projectId);
   return seat ? { kind: "seat", seatId: seat.seatId } : null;
 }

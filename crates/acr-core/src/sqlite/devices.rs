@@ -226,18 +226,16 @@ impl SqliteStore {
         device_id: &DeviceId,
         label: &str,
         scopes: &[String],
-        webauthn_cred: Option<&str>,
     ) -> CoreResult<DeviceGrant> {
         let now = Utc::now();
         let scopes_json = serde_json::to_string(scopes)?;
         sqlx::query(
-            "INSERT INTO device_grants (device_id, label, scopes_json, pub_key_or_webauthn_cred, created_at, created_at_ms, last_seen_at, last_seen_at_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO device_grants (device_id, label, scopes_json, created_at, created_at_ms, last_seen_at, last_seen_at_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(device_id)
         .bind(label)
         .bind(&scopes_json)
-        .bind(webauthn_cred)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(now.to_rfc3339())
@@ -250,7 +248,6 @@ impl SqliteStore {
             device_id: device_id.clone(),
             label: label.to_string(),
             scopes: scopes.to_vec(),
-            has_webauthn_credential: webauthn_cred.is_some(),
             created_at: now,
             last_seen_at: Some(now),
             revoked_at: None,
@@ -259,7 +256,7 @@ impl SqliteStore {
 
     pub async fn get_active_device(&self, device_id: &str) -> CoreResult<Option<DeviceGrant>> {
         let row = sqlx::query(
-            "SELECT device_id, label, scopes_json, pub_key_or_webauthn_cred, created_at, last_seen_at, revoked_at
+            "SELECT device_id, label, scopes_json, created_at, last_seen_at, revoked_at
              FROM device_grants WHERE device_id = ? AND revoked_at IS NULL",
         )
         .bind(device_id)
@@ -272,7 +269,7 @@ impl SqliteStore {
 
     pub async fn list_devices(&self) -> CoreResult<Vec<DeviceGrant>> {
         let rows = sqlx::query(
-            "SELECT device_id, label, scopes_json, pub_key_or_webauthn_cred, created_at, last_seen_at, revoked_at
+            "SELECT device_id, label, scopes_json, created_at, last_seen_at, revoked_at
              FROM device_grants ORDER BY created_at_ms DESC",
         )
         .fetch_all(&self.pool)
@@ -339,7 +336,6 @@ impl SqliteStore {
 
 fn row_to_device(r: sqlx::sqlite::SqliteRow) -> CoreResult<DeviceGrant> {
     let scopes_raw: String = r.get("scopes_json");
-    let cred: Option<String> = r.get("pub_key_or_webauthn_cred");
     let created_raw: String = r.get("created_at");
     let last_raw: Option<String> = r.get("last_seen_at");
     let revoked_raw: Option<String> = r.get("revoked_at");
@@ -347,7 +343,6 @@ fn row_to_device(r: sqlx::sqlite::SqliteRow) -> CoreResult<DeviceGrant> {
         device_id: r.get("device_id"),
         label: r.get("label"),
         scopes: serde_json::from_str(&scopes_raw)?,
-        has_webauthn_credential: cred.is_some(),
         created_at: parse_rfc3339(&created_raw)?,
         last_seen_at: last_raw.as_deref().map(parse_rfc3339).transpose()?,
         revoked_at: revoked_raw.as_deref().map(parse_rfc3339).transpose()?,

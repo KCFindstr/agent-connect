@@ -452,7 +452,6 @@ CREATE TABLE device_grants (
     device_id TEXT PRIMARY KEY NOT NULL,
     label TEXT NOT NULL,
     scopes_json TEXT NOT NULL CHECK (json_valid(scopes_json)),
-    pub_key_or_webauthn_cred TEXT,
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     last_seen_at TEXT,

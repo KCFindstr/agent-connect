@@ -48,6 +48,15 @@ export function liveSeats(snapshot: CampusSnapshot | null): SeatInstance[] {
   return (snapshot?.seats ?? []).filter((seat) => seat.lifecycleState !== "retired");
 }
 
+/** Projects fall back to the earliest active lead. Snapshots list seats in creation order. */
+export function projectCoordinator(snapshot: CampusSnapshot | null, projectId: ProjectId): SeatInstance | null {
+  const project = findPod(snapshot, projectId);
+  if (!project) return null;
+  const seats = seatsInPod(snapshot, projectId);
+  return seats.find((seat) => seat.seatId === project.coordinatorSeatId) ??
+    seats.find((seat) => seat.seatRole === "lead") ?? null;
+}
+
 export function seatsInPod(snapshot: CampusSnapshot | null, projectId: ProjectId): SeatInstance[] {
   return liveSeats(snapshot).filter((seat) => seat.projectId === projectId);
 }
@@ -255,7 +264,7 @@ export function originSeatForTarget(snapshot: CampusSnapshot | null, target: Dis
     case "seat":
       return target.seatId;
     case "project_talk":
-      return findPod(snapshot, target.projectId)?.coordinatorSeatId ?? null;
+      return projectCoordinator(snapshot, target.projectId)?.seatId ?? null;
     case "subagent_direct":
     case "subagent_steer_via_lead":
       return target.parentSeatId;

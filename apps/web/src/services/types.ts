@@ -334,6 +334,8 @@ export type DaemonClientEvent =
   | { kind: "scope_reset"; credentialChanged?: boolean; transientDisconnect?: boolean }
   /** The daemon signalled a change; the store should re-fetch the snapshot. */
   | { kind: "snapshot_stale" }
+  /** Live updates were skipped. Open views should reread their own data. */
+  | { kind: "desktop_resynced" }
   | { kind: "connection"; state: ConnectionState }
   | Extract<DaemonEvent, { kind: "seat_task_list_updated" }>
   | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>

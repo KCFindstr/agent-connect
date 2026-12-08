@@ -67,7 +67,7 @@ Tune every visual and desktop behavior inside **Guildhouse Settings** (`Ctrl/Cmd
 
 Monitor active companions, answer approvals, send prompts, and stop runaway agent chains from your phone when away from your desk.
 
-- **Off by default** (fail-closed): only enabled when you choose **Local network (HTTPS)**, **Tailscale (HTTPS)**, or a **Cloudflare named tunnel** behind Cloudflare Access.
+- **Off by default.** Enable Companion for HTTP access on your local network. You can also use your own HTTPS proxy or tunnel.
 - Protected by an **Argon2id passphrase**, time-limited **QR + 6-digit device pairing**, granular **remote approval policies** (`Read & stop only`, `Low & medium risk only`, or `Allow all`), and instant per-device revocation.
 
 ---

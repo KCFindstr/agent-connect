@@ -3,7 +3,7 @@
  *
  * Trust boundary (P0-04):
  *   · The backend origin is never taken from a URL parameter or from storage. Production Companion
- *     is pinned to this page's own origin, and only when that origin is `https:`.
+ *     is pinned to this page's HTTPS origin or its private IPv4 HTTP origin.
  *   · Every request is same-origin, refuses redirects (`redirect: "error"`), and re-asserts the final
  *     response origin, so a 3xx can never move credentials or approval data elsewhere.
  *   · The per-session `X-ACR-CSRF` token lives in module memory only: never `sessionStorage` or
@@ -101,20 +101,24 @@ function signalCredentialChange(): void {
 
 // ── Origin pinning ──────────────────────────────────────────────────────────
 
-/**
- * The only origin production Companion may talk to: this page's own origin, and only over HTTPS.
- * Loopback dev HTTP servers (`http://127.0.0.1:*`) are never treated as a production Companion.
- */
+export function isPrivateLanHost(hostname: string): boolean {
+  const parts = hostname.split(".");
+  if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return false;
+  const [a, b = 0] = parts.map(Number);
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+/** The page's own HTTPS or private IPv4 HTTP origin. Loopback dev HTTP stays separate. */
 export function pinnedCompanionOrigin(): string | null {
   if (typeof window === "undefined") return null;
-  const { protocol, origin } = window.location;
-  if (protocol !== "https:" || !origin || origin === "null") return null;
-  return origin;
+  const { protocol, hostname, origin } = window.location;
+  if (!origin || origin === "null") return null;
+  return protocol === "https:" || (protocol === "http:" && isPrivateLanHost(hostname)) ? origin : null;
 }
 
 function requirePinnedOrigin(): string {
   const origin = pinnedCompanionOrigin();
-  if (!origin) throw new DaemonClientError("FORBIDDEN", "Remote Companion requires this page to be served over HTTPS");
+  if (!origin) throw new DaemonClientError("FORBIDDEN", "Open Remote Companion using its LAN or HTTPS address");
   return origin;
 }
 
@@ -189,8 +193,8 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
   } catch {
     throw new DaemonClientError("FORBIDDEN", "Companion request path is malformed");
   }
-  if (targetUrl.protocol !== "https:" || targetUrl.origin !== origin) {
-    throw new DaemonClientError("FORBIDDEN", "Companion request must stay on the pinned HTTPS origin");
+  if (targetUrl.origin !== origin) {
+    throw new DaemonClientError("FORBIDDEN", "Companion request must stay on the pinned origin");
   }
   const needsCsrf = options.needsCsrf ?? options.method !== "GET";
   const headers: Record<string, string> = { Accept: options.attachmentResponse ? "*/*" : "application/json" };
@@ -269,7 +273,7 @@ export async function companionRequest<T>(options: CompanionRequestOptions<T>): 
   return { status: response.status, body: parsed };
 }
 
-/** `GET /api/v1/health` on the pinned HTTPS origin with a short timeout; anything else is `false`. */
+/** `GET /api/v1/health` on the pinned origin with a short timeout. */
 export async function probeCompanion(): Promise<boolean> {
   if (!pinnedCompanionOrigin()) return false;
   const controller = new AbortController();

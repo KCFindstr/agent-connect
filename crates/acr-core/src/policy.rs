@@ -252,6 +252,7 @@ impl RemoteApprovalPolicy {
 pub enum CompanionTransportMode {
     #[default]
     Disabled,
+    LanHttp,
     LanHttps,
     TailscaleHttps,
     CloudflareNamedTunnel,
@@ -265,7 +266,6 @@ pub struct CompanionAuthConfig {
     pub bind_address: Option<String>,
     pub allowed_origin: Option<String>,
     pub password_configured: bool,
-    pub webauthn_enabled: bool,
     pub cloudflare_access_aud: Option<String>,
     pub remote_approval_policy: RemoteApprovalPolicy,
     pub require_step_up_for_high_risk: bool,
@@ -278,7 +278,6 @@ pub struct DeviceGrant {
     pub device_id: DeviceId,
     pub label: String,
     pub scopes: Vec<String>,
-    pub has_webauthn_credential: bool,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,

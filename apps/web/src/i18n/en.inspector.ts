@@ -290,7 +290,6 @@ export const enInspector = {
   "approvals.digest": "Action digest",
   "approvals.payloadTruncated": "Payload truncated ({size}). Review the full request before approving.",
   "approvals.acknowledgeFull": "I reviewed the full payload",
-  "approvals.stepUpRequired": "High-risk action: confirm with your passkey",
   "approvals.inline.title": "{count} waiting on you",
   "approvals.viewFull": "View full command",
   "approvals.collapse": "Collapse",
@@ -511,6 +510,8 @@ export const enInspector = {
   "review.comment.cancel": "Cancel",
   "review.comment.delete": "Delete comment",
   "review.comment.lineSingle": "Line {line}",
+  "review.comment.oldLine": "Old L{line}",
+  "review.comment.newLine": "New L{line}",
   "review.comment.lineRange": "Lines {start} to {end}",
   "review.comment.selectionQuote": "Selected text: “{text}”",
   "review.comment.editAria": "Edit comment",
@@ -540,4 +541,6 @@ export const enInspector = {
   "review.image.commentPlaceholder": "Comment on this region",
   "review.image.cropFallback": "Image comments and coordinates will be sent as text.",
   "review.composer.prompt": "Please review these comments.",
+  "review.composer.limit": "This review is too large to send. Remove some comments, regions, or artifact references and try again.",
+  "review.composer.projectMismatch": "Remove references to artifacts from another project before sending.",
 } as const satisfies Readonly<Record<string, string>>;

@@ -1,6 +1,6 @@
-/** Paired Companion devices (`DeviceGrant`): last seen, WebAuthn passkey badge, scopes, 1-click revoke. */
+/** Paired Companion devices with last seen, scopes, and revocation. */
 import type { DeviceGrant } from "@acr/shared-types";
-import { Fingerprint, Smartphone, Unplug } from "lucide-react";
+import { Smartphone, Unplug } from "lucide-react";
 import type { ReactElement } from "react";
 import { useState } from "react";
 
@@ -33,11 +33,6 @@ function DeviceRow({ device }: { device: DeviceGrant }): ReactElement {
           <span className={cx("pcr-display truncate text-[13.5px] text-ink", revoked && "line-through")}>
             <IsolatedLabel text={device.label} />
           </span>
-          {device.hasWebauthnCredential ? (
-            <GuildBadge size="sm" tone="mint" icon={<Fingerprint size={11} strokeWidth={2.6} />}>
-              {t("settings.companion.devices.passkey")}
-            </GuildBadge>
-          ) : null}
           {revoked ? <GuildBadge size="sm" tone="rose" variant="solid">{t("companion.revoked")}</GuildBadge> : null}
         </p>
         <p className="text-[11.5px] text-ink-muted">

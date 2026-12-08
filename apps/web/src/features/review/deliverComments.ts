@@ -1,9 +1,11 @@
+import { MAX_ARTIFACT_MENTIONS } from "@acr/shared-types";
 import type { CampusSnapshot, DispatchTarget, ProjectId, SeatId } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
 import { useGuildStore } from "../../stores/guildStore";
-import { dispatchTargetFor, findSubagent, liveSeats } from "../../stores/selectors";
+import { dispatchTargetFor, findSubagent, liveSeats, projectCoordinator } from "../../stores/selectors";
 import { useUiStore } from "../../stores/uiStore";
+import { pushToast } from "../../ui";
 import type { ArtifactDraftRef } from "../inspector/composer/drafts";
 import { addDraftArtifactMention, addDraftImageAnnotations, addDraftLineComments, draftKey, readDraft } from "../inspector/composer/drafts";
 import type { ActiveConversationTarget } from "../workbench/workbenchTypes";
@@ -23,9 +25,9 @@ export interface CommentRecipient {
 export function buildCommentRecipients(
   snapshot: CampusSnapshot | null,
   activeTarget: ActiveConversationTarget | null,
-  preferredProjectId?: ProjectId | null,
+  sourceProjectId?: ProjectId | null,
 ): CommentRecipient[] {
-  const pods = (snapshot?.projects ?? []).filter((pod) => pod.orphanedAt === null);
+  const pods = (snapshot?.projects ?? []).filter((pod) => pod.orphanedAt === null && (sourceProjectId == null || pod.id === sourceProjectId));
   const byProject = new Map(pods.map((pod) => [pod.id, pod.name]));
   const agents = liveSeats(snapshot).flatMap<CommentRecipient>((seat) => {
     const project = byProject.get(seat.projectId);
@@ -40,7 +42,7 @@ export function buildCommentRecipients(
       projectId: seat.projectId,
     }];
   });
-  const talks = pods.map<CommentRecipient>((pod) => ({
+  const talks = pods.filter((pod) => projectCoordinator(snapshot, pod.id)).map<CommentRecipient>((pod) => ({
     id: `project_talk:${pod.id}`,
     group: "projectTalk",
     title: pod.name,
@@ -49,9 +51,7 @@ export function buildCommentRecipients(
     projectId: pod.id,
   }));
 
-  const preferredFirst = (a: CommentRecipient, b: CommentRecipient): number =>
-    Number(b.projectId === preferredProjectId) - Number(a.projectId === preferredProjectId);
-  const recipients = [...agents.sort(preferredFirst), ...talks.sort(preferredFirst)];
+  const recipients = [...agents, ...talks];
   const current = activeTarget?.kind === "seat"
     ? agents.find((agent) => agent.seatId === activeTarget.seatId)
     : talks.find((talk) => talk.projectId === activeTarget?.projectId);
@@ -75,17 +75,17 @@ export function buildCommentRecipients(
 export function deliverReviewToRecipient(
   reviewKey: string,
   recipient: CommentRecipient,
-  options: { artifactRef?: ArtifactDraftRef; focusComposer?: boolean } = {},
-): { commentsDelivered: number; regionsDelivered: number } {
+  options: { artifactRef?: ArtifactDraftRef; sourceProjectId?: ProjectId | null; focusComposer?: boolean } = {},
+): { commentsDelivered: number; regionsDelivered: number } | null {
   const { comments, regions } = readViewerReview(reviewKey);
   if (comments.length === 0 && regions.length === 0 && !options.artifactRef) {
     return { commentsDelivered: 0, regionsDelivered: 0 };
   }
 
   const { target, title, projectId } = recipient;
+  const source = options.artifactRef?.projectId ?? options.sourceProjectId;
+  if (source != null && source !== projectId) return null;
   const draft = draftKey("panel", target);
-  addDraftLineComments(draft, comments);
-  addDraftImageAnnotations(draft, regions);
   const refs = new Map<string, ArtifactDraftRef>();
   for (const { artifactId, title } of regions) refs.set(artifactId, { artifactId, title });
   for (const comment of comments) {
@@ -93,16 +93,29 @@ export function deliverReviewToRecipient(
     const { artifactId, title, relPath } = comment;
     refs.set(artifactId, { artifactId, title, ...(relPath === undefined ? {} : { sourceRelPath: relPath }) });
   }
-  for (const { artifactId } of readDraft(draft).artifactMentions) refs.delete(artifactId);
+  const existing = readDraft(draft).artifactMentions;
+  for (const { artifactId } of existing) refs.delete(artifactId);
   const explicit = options.artifactRef;
   if (explicit) refs.delete(explicit.artifactId);
-  const boards = Object.values(useGuildStore.getState().whiteboardsByProject);
-  for (const ref of explicit ? [explicit, ...refs.values()] : refs.values()) {
-    const sourceProjectId = ref.projectId ?? boards.find((board) =>
-      board.artifacts.some((artifact) => artifact.artifactId === ref.artifactId),
-    )?.projectId;
-    addDraftArtifactMention(draft, { ...ref, ...(sourceProjectId ? { projectId: sourceProjectId } : {}) });
+  const draftRefs = explicit ? [explicit, ...refs.values()] : [...refs.values()];
+  if (new Set([...existing, ...draftRefs].map((ref) => ref.artifactId)).size > MAX_ARTIFACT_MENTIONS) {
+    pushToast({ tone: "warning", title: translateCurrent("composer.artifacts.limit", { count: MAX_ARTIFACT_MENTIONS }) });
+    return null;
   }
+  const boards = Object.values(useGuildStore.getState().whiteboardsByProject);
+  const scopedRefs = draftRefs.map((ref) => ({
+    ...ref,
+    projectId: ref.projectId ?? boards.find((board) =>
+      board.artifacts.some((artifact) => artifact.artifactId === ref.artifactId),
+    )?.projectId ?? projectId,
+  }));
+  if (scopedRefs.some((ref) => ref.projectId !== projectId)) {
+    pushToast({ tone: "warning", title: translateCurrent("review.composer.projectMismatch") });
+    return null;
+  }
+  for (const ref of scopedRefs) addDraftArtifactMention(draft, ref);
+  addDraftLineComments(draft, comments);
+  addDraftImageAnnotations(draft, regions);
   clearViewerReview(reviewKey);
 
   const ui = useUiStore.getState();

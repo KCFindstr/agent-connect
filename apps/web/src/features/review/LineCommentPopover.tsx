@@ -162,11 +162,13 @@ export function LineCommentPopover({
     setPlace(placeFloating(anchor, { width, height: panel.offsetHeight }, view));
   }, [anchor, width, view, selectedText]);
 
+  const positioned = place !== null;
   useEffect(() => {
+    if (!positioned) return;
     const textarea = textareaRef.current;
     textarea?.focus({ preventScroll: true });
     textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
-  }, []);
+  }, [positioned]);
 
   useEffect(() => {
     // Capture phase: dismiss before anything else can react to the same press or key.

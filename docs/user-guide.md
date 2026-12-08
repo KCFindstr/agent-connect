@@ -251,17 +251,12 @@ Remote Companion is **disabled by default** so your Guildhouse is only reachable
 
 ### Setting Up Remote Companion
 
-1. Open **Settings -> Remote Companion**.
-2. Choose a **Transport**:
-   - **Local network (HTTPS):** Phones on the same Wi-Fi connect over local HTTPS.
-   - **Tailscale (HTTPS):** Private Tailnet HTTPS reachable from your own devices anywhere.
-   - **Cloudflare named tunnel:** Connect through your own Cloudflare Access protected named tunnel. Unauthenticated quick tunnels (`trycloudflare.com`) are refused in code.
-3. Set a strong **Passphrase** (hashed with **Argon2id** by the daemon; plaintext is never stored).
-4. Choose a **Remote approval policy**:
-   - **Low & medium risk only** *(Recommended)*: High-risk commands remain desktop-only.
-   - **Read & stop only**: Monitor progress, deny approvals, and stop turns remotely; all approvals happen at the desktop.
-   - **Allow all**: Permit approving all risk tiers from paired phones.
-5. Click **Pair a device**, scan the QR code on your phone, and enter the time-limited **6-digit pairing code** and passphrase.
+1. Connect your phone and computer to the same trusted Wi-Fi or local network. Direct HTTP is unencrypted.
+2. In **Settings → Remote Companion**, choose **Enable Companion**, then quit Agent Connect from the tray and reopen it. The desktop detects its private IPv4 address and shows the address your phone can open. If your firewall prompts, allow access on your private network.
+3. Set a passphrase, then choose **Pair a device**. Scan the QR code and enter the six-digit code and passphrase on your phone.
+4. Choose which approvals the phone may answer. The default allows low- and medium-risk approvals. **Read & stop only** keeps approvals on the desktop.
+
+Use **Custom address** if you need to specify a different private IPv4 interface or use your own HTTPS proxy or tunnel. Enter the proxy’s HTTPS address and forward HTTP and WebSocket traffic to `http://127.0.0.1:41732` on the computer running Agent Connect.
 
 ### Security Protections
 

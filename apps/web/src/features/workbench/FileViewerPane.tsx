@@ -62,7 +62,7 @@ function CommentableFileText({
   const { t } = useI18n();
   const reviewKey = fileReviewKey(projectId, seatId, relPath);
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const target = useMemo<LineCommentTarget>(() => ({ targetKind: "file", relPath, title: pathBasename(relPath) }), [relPath]);
+  const target = useMemo<LineCommentTarget>(() => ({ targetKind: "file", relPath, seatId, title: pathBasename(relPath) }), [relPath, seatId]);
   const review = useViewerLineComments({ reviewKey, target, containerRef });
   return (
     <>
@@ -85,7 +85,7 @@ function CommentableFileText({
         onGutterPointerDown={review.onGutterPointerDown}
         onGutterPointerEnter={review.onGutterPointerEnter}
       />
-      <ViewerReviewBar reviewKey={reviewKey} preferredProjectId={projectId} />
+      <ViewerReviewBar reviewKey={reviewKey} sourceProjectId={projectId} />
       {review.layer}
     </>
   );

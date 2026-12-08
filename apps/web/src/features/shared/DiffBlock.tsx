@@ -8,6 +8,7 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactElement, Re
 import { memo, useCallback, useMemo, useRef } from "react";
 
 import { cx, useLatestRef } from "../../ui";
+import type { DraftLineComment, DiffSide } from "../inspector/composer/drafts";
 import type { LineCommentTarget } from "../review/useViewerLineComments";
 import { useViewerLineComments } from "../review/useViewerLineComments";
 import { ViewerReviewBar } from "../review/ViewerReviewBar";
@@ -87,6 +88,7 @@ function DiffGutter({
       className="rc-diff-gutter"
       aria-hidden="true"
       data-side={side}
+      data-review-line={target ?? undefined}
       data-interactive={target !== null ? "true" : undefined}
       onPointerDown={target !== null ? (event) => onPointerDown(target, event) : undefined}
       onPointerEnter={target !== null ? () => onPointerEnter(target) : undefined}
@@ -97,17 +99,18 @@ function DiffGutter({
 }
 
 const DiffRow = memo(function DiffRow({ line, commentable, selected, commented, onGutterPointerDown, onGutterPointerEnter }: DiffRowProps): ReactElement {
-  const target = commentable ? line.commentLine : null;
+  const oldTarget = commentable && line.oldLine !== null ? viewerLine(line.index, "old") : null;
+  const newTarget = commentable && line.newLine !== null ? viewerLine(line.index, "new") : null;
   return (
     <span
       className={cx("rc-diff-row", rowClass(line))}
       data-kind={line.kind}
-      data-line={target ?? undefined}
+      data-line={newTarget ?? oldTarget ?? undefined}
       data-selected={selected ? "true" : undefined}
       data-commented={commented ? "true" : undefined}
     >
-      <DiffGutter side="old" text={line.oldLine} target={target} onPointerDown={onGutterPointerDown} onPointerEnter={onGutterPointerEnter} />
-      <DiffGutter side="new" text={line.newLine} target={target} onPointerDown={onGutterPointerDown} onPointerEnter={onGutterPointerEnter} />
+      <DiffGutter side="old" text={line.oldLine} target={oldTarget} onPointerDown={onGutterPointerDown} onPointerEnter={onGutterPointerEnter} />
+      <DiffGutter side="new" text={line.newLine} target={newTarget} onPointerDown={onGutterPointerDown} onPointerEnter={onGutterPointerEnter} />
       <span className="rc-diff-code" data-line-text="">
         {line.text ? <BidiSafeText text={line.text} /> : " "}
       </span>
@@ -150,14 +153,19 @@ function DiffRows({ lines, className, preRef, selectedRange, commentedLines, onG
       )}
     >
       {lines.map((line) => {
-        const number = commentable ? line.commentLine : null;
+        const row = [line.oldLine !== null ? viewerLine(line.index, "old") : null,
+          line.newLine !== null ? viewerLine(line.index, "new") : null];
+        const selected = selectedRange != null && row.some((n) =>
+          n !== null && n >= selectedRange.startLine && n <= selectedRange.endLine &&
+          (selectedRange.startLine % 2 !== selectedRange.endLine % 2 || n % 2 === selectedRange.startLine % 2));
+        const commented = row.some((n) => n !== null && (commentedLines?.has(n) ?? false));
         return (
           <DiffRow
             key={line.index}
             line={line}
             commentable={commentable}
-            selected={number !== null && selectedRange != null && number >= selectedRange.startLine && number <= selectedRange.endLine}
-            commented={number !== null && (commentedLines?.has(number) ?? false)}
+            selected={selected}
+            commented={commented}
             onGutterPointerDown={handleDown}
             onGutterPointerEnter={handleEnter}
           />
@@ -167,11 +175,46 @@ function DiffRows({ lines, className, preRef, selectedRange, commentedLines, onG
   );
 }
 
+// Each visible diff row has a separate slot for each side, ordered top to bottom.
+function viewerLine(index: number, side: DiffSide): number {
+  return index * 2 + (side === "old" ? 1 : 2);
+}
+
+type CommentRange = Pick<DraftLineComment, "startLine" | "endLine" | "diffSides">;
+
+function diffRanges(lines: readonly DiffHunkLine[]) {
+  const position = (viewer: number) => {
+    const row = lines[Math.floor((viewer - 1) / 2)];
+    return viewer % 2
+      ? { side: "old" as const, line: row?.oldLine }
+      : { side: "new" as const, line: row?.newLine };
+  };
+  return {
+    toCommentRange(range: CommentRange): CommentRange {
+      const start = position(range.startLine);
+      const end = position(range.endLine);
+      if (start.line == null || end.line == null) return range;
+      return { startLine: start.line, endLine: end.line, diffSides: { start: start.side, end: end.side } };
+    },
+    toViewerRange(comment: CommentRange): CommentRange | null {
+      const sides = comment.diffSides;
+      if (!sides) return null;
+      const locate = (line: number, side: DiffSide) =>
+        lines.findIndex((row) => (side === "old" ? row.oldLine : row.newLine) === line);
+      const start = locate(comment.startLine, sides.start);
+      const end = locate(comment.endLine, sides.end);
+      return start < 0 || end < 0 ? null
+        : { startLine: viewerLine(start, sides.start), endLine: viewerLine(end, sides.end), diffSides: sides };
+    },
+  };
+}
+
 function ReviewableDiff({ lines, className, reviewTarget }: { lines: readonly DiffHunkLine[]; className?: string; reviewTarget: DiffReviewTarget }): ReactElement {
   const preRef = useRef<HTMLPreElement | null>(null);
   const { reviewKey, title, relPath, projectId } = reviewTarget;
   const target = useMemo<LineCommentTarget>(() => ({ targetKind: "diff", title, ...(relPath === undefined ? {} : { relPath }) }), [title, relPath]);
-  const review = useViewerLineComments({ reviewKey, target, containerRef: preRef });
+  const ranges = useMemo(() => diffRanges(lines), [lines]);
+  const review = useViewerLineComments({ reviewKey, target, containerRef: preRef, ...ranges });
   return (
     <div className={cx("min-w-0", className)}>
       <DiffRows
@@ -182,7 +225,7 @@ function ReviewableDiff({ lines, className, reviewTarget }: { lines: readonly Di
         onGutterPointerDown={review.onGutterPointerDown}
         onGutterPointerEnter={review.onGutterPointerEnter}
       />
-      <ViewerReviewBar reviewKey={reviewKey} preferredProjectId={projectId} className="mt-1.5 rounded-lg" />
+      <ViewerReviewBar reviewKey={reviewKey} sourceProjectId={projectId} className="mt-1.5 rounded-lg" />
       {review.layer}
     </div>
   );

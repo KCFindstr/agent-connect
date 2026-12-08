@@ -194,7 +194,7 @@ export function DraftContextStrip({ draftKey, context, projectId }: DraftContext
     if (comment.targetKind === "artifact" && comment.artifactId !== undefined) {
       ui.openWorkbenchTab({ kind: "artifact", artifactId: comment.artifactId, title: comment.title, ...focus, ...base }, { preview: false });
     } else if (comment.relPath !== undefined) {
-      ui.openWorkbenchTab({ kind: "file", relPath: comment.relPath, title: comment.title, ...focus, ...base }, { preview: false });
+      ui.openWorkbenchTab({ kind: "file", relPath: comment.relPath, seatId: comment.seatId, title: comment.title, ...focus, ...base }, { preview: false });
     }
   };
   const openRegionTarget = (region: DraftImageAnnotation): void => {

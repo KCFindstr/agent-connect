@@ -1,4 +1,5 @@
 mod artifact_protocol;
+mod companion_setup;
 mod folder_picker;
 mod ipc_commands;
 mod path_completion;
@@ -32,7 +33,13 @@ pub fn run() {
             // Bootstrap SQLite, OS-hardened Local IPC listener, and supervised dispatch worker
             // strictly inside `.setup()` AFTER `tauri-plugin-single-instance` has verified this
             // process is the primary instance (so duplicate launches never touch SQLite/IPC).
-            let daemon_config = DaemonConfig::default();
+            let mut daemon_config = DaemonConfig::default();
+            let web_dir = if cfg!(feature = "custom-protocol") {
+                app.path().resource_dir()?.join("companion-web")
+            } else {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/dist")
+            };
+            let mut companion = companion_setup::CompanionSetup::load(&mut daemon_config, web_dir);
             let window_state_path = window_settings::window_state_path(&daemon_config.data_dir);
             app.manage(window_settings::WindowStateManager::load(window_state_path));
 
@@ -40,9 +47,7 @@ pub fn run() {
                 let daemon = DaemonHandle::bootstrap(daemon_config).await?;
                 let ipc_task = daemon.start_local_ipc_server()?;
                 daemon.track_background_task(ipc_task).await;
-                if let Some(comp_task) = daemon.start_companion_server().await? {
-                    daemon.track_background_task(comp_task).await;
-                }
+                companion.start(&daemon).await;
                 daemon.start_dispatch_worker().await;
                 Ok::<DaemonHandle, acr_core::error::CoreError>(daemon)
             })
@@ -50,6 +55,7 @@ pub fn run() {
 
             let daemon_for_events = daemon.clone();
             app.manage(daemon);
+            app.manage(companion);
 
             tray::setup_tray(app.handle())?;
             if let Some(window) = app.get_webview_window("main") {
@@ -66,8 +72,21 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let mut events_rx = daemon_for_events.subscribe_events();
             tauri::async_runtime::spawn(async move {
-                while let Ok(event) = events_rx.recv().await {
-                    let _ = app_handle.emit_to("main", "acr://event", &event);
+                use tokio::sync::broadcast::error::RecvError;
+                loop {
+                    match events_rx.recv().await {
+                        Ok(event) => {
+                            let _ = app_handle.emit_to("main", "acr://event", &event);
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            let _ = app_handle.emit_to(
+                                "main",
+                                "acr://event",
+                                serde_json::json!({ "kind": "desktop_resync" }),
+                            );
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
                 }
             });
             Ok(())
@@ -175,6 +194,8 @@ pub fn run() {
             window_settings::open_external_url,
             ipc_commands::get_settings,
             ipc_commands::update_settings,
+            companion_setup::get_companion_setup,
+            companion_setup::save_companion_setup,
             ipc_commands::set_companion_passphrase,
             ipc_commands::create_pairing_challenge,
             ipc_commands::interrupt_turn,
