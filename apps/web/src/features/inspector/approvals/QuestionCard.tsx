@@ -40,6 +40,7 @@ import {
 import { GuildBadge, GuildButton, cx, useLatestRef } from "../../../ui";
 import { IsolatedLabel } from "../../shared/bidiSafe";
 import { BLOCK_MESSAGE, policyBlockOf, remoteAllowBlock } from "./approvalGate";
+import { useApprovalPayloadLoader } from "./useApprovalPayloadLoader";
 
 /** The answer choice, and the stop choices in preference order (the first the request allows is used). */
 const ANSWER_CHOICE: ApprovalChoice = "allow_once";
@@ -361,7 +362,7 @@ export interface QuestionCardProps {
   questions: readonly InteractiveQuestion[];
   seatName: string;
   highlighted: boolean;
-  /** Remote (Companion / Pocket preview) surfaces obey `remotePolicy` and need the fetched view + challenge. */
+  /** Remote (Companion / Pocket preview) surfaces obey `remotePolicy` and need the fetched view. */
   remote: boolean;
   remotePolicy: RemoteApprovalPolicy | null;
   requireStepUpForHighRisk?: boolean | null;
@@ -381,11 +382,9 @@ export function QuestionCard({
 }: QuestionCardProps): ReactElement {
   const { t } = useI18n();
   const decideApproval = useGuildStore((state) => state.decideApproval);
-  const fetchApprovalPayload = useGuildStore((state) => state.fetchApprovalPayload);
   // Reactive binding-keyed draft store is the single source of truth so confirmed clears reach every mounted card (R9 P2 #3).
   const { selected, freeform, freeformEnabled } = useQuestionDraft(approval);
   const [busy, setBusy] = useState<ApprovalChoice | null>(null);
-  const [loading, setLoading] = useState(false);
   const submittingRef = useRef(false);
 
   const allowed = authoritativeAllowedChoices(approval, view);
@@ -394,7 +393,7 @@ export function QuestionCard({
     remotePolicy,
     requireStepUpForHighRisk,
     riskClass: view?.riskClass ?? approval.riskClass,
-    hasBoundChallenge: Boolean(view?.remoteChallengeToken),
+    hasFullView: Boolean(view),
   });
   const policyBlock = policyBlockOf(remoteBlock);
   const needsView = remoteBlock === "remote_view_required";
@@ -507,14 +506,11 @@ export function QuestionCard({
     }
   };
 
-  const load = async (): Promise<void> => {
-    setLoading(true);
-    await fetchApprovalPayload(approval.approvalId);
-    setLoading(false);
-  };
+  const { cardRef, failed, load, loading } = useApprovalPayloadLoader(approval.approvalId, needsView, remote);
 
   return (
     <article
+      ref={cardRef}
       aria-label={approval.title}
       className={cx("flex flex-col gap-3 rounded-2xl border-2 bg-parchment-elevated p-3 shadow-sm", highlighted ? "border-rose" : "border-sky/70")}
     >
@@ -528,7 +524,7 @@ export function QuestionCard({
       </header>
       {needsView ? (
         <GuildButton size="sm" variant="sky" leadingIcon={<FileDown />} loading={loading} onClick={() => void load()}>
-          {t("approvals.loadPayload")}
+          {t(failed ? "common.retry" : "approvals.loadPayload")}
         </GuildButton>
       ) : null}
       {policyBlock !== null ? (

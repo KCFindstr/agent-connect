@@ -16,7 +16,7 @@ import type { CompanionHttpContract, EnrollDeviceRequest, RejectionCode } from "
 
 import { DaemonClientError, isCoreRejection, toDaemonClientError } from "./errors";
 import type { Guard } from "./wireGuards";
-import { isCompanionHealth, isCompanionSnapshot, isEnrollResponse } from "./wireGuards";
+import { isCompanionHealth, isEnrollResponse } from "./wireGuards";
 
 /** Header verified by `CompanionAuthService::verify_mutation_origin_and_csrf` (`x-acr-csrf`). */
 export const COMPANION_CSRF_HEADER = "X-ACR-CSRF";
@@ -59,7 +59,7 @@ function notifyUnauthorized(): void {
   }
 }
 
-/** Forget the in-memory session material (manual lock, revocation, `401`) and retire active transports. */
+/** Forget the in-memory session material (sign-out, revocation, `401`) and retire active transports. */
 export function clearCompanionSession(): void {
   csrfToken = null;
   credGen += 1;
@@ -288,18 +288,33 @@ export async function probeCompanion(): Promise<boolean> {
   }
 }
 
-/**
- * Server-side session check: `true` only when the daemon accepts this browser's HttpOnly session
- * cookie *and* this page still holds the CSRF write key issued with it.
- */
+function installWriteKey(token: string): void {
+  if (token === csrfToken) return;
+  csrfToken = token;
+  credGen += 1;
+  signalCredentialChange();
+}
+
 export async function verifyCompanionSession(): Promise<boolean> {
-  if (!hasCompanionWriteKey()) return false;
+  const generation = credGen;
   try {
-    await companionRequest({ method: "GET", path: "/api/v1/snapshot", validate: isCompanionSnapshot, needsCsrf: false });
-    return hasCompanionWriteKey();
+    const { body } = await companionRequest({ method: "POST", path: "/api/v1/auth/session", validate: isEnrollResponse, needsCsrf: false });
+    if (credGen !== generation) return hasCompanionWriteKey();
+    installWriteKey(body.csrfToken);
+    return true;
   } catch {
     return false;
   }
+}
+
+export async function signOutCompanionSession(): Promise<void> {
+  const generation = credGen;
+  try {
+    await companionRequest({ method: "POST", path: "/api/v1/auth/logout", validate: (value): value is undefined => value === undefined });
+  } catch (error) {
+    if (toDaemonClientError(error).code !== "UNAUTHORIZED") throw error;
+  }
+  if (generation === credGen) clearCompanionSession();
 }
 
 type EnrollRoute = CompanionHttpContract["POST /api/v1/auth/enroll"];
@@ -314,8 +329,6 @@ export async function enrollCompanionDevice(request: EnrollDeviceRequest): Promi
     validate: isEnrollResponse,
     needsCsrf: false,
   });
-  csrfToken = response.csrfToken;
-  credGen += 1;
-  signalCredentialChange();
+  installWriteKey(response.csrfToken);
   return response;
 }

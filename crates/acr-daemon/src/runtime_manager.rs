@@ -1094,6 +1094,9 @@ impl RuntimeManager {
                 .mark_operation_indeterminate_recovery(&op_id.to_string())
                 .await;
         }
+        if let Ok(Some(entry)) = self.store.chat_user_entry(op_id).await {
+            broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
+        }
     }
 
     /// Puts a prompt back until its folder is free, and tells the screens.

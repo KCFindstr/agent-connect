@@ -665,6 +665,7 @@ export interface TauriIpcContract {
     args: Record<string, never>;
     result: UpdateCheckResult;
   };
+  restart_for_companion: { args: Record<string, never>; result: void };
   get_companion_setup: {
     args: Record<string, never>;
     result: CompanionSetupView;
@@ -730,6 +731,8 @@ export interface CompanionHttpContract {
   "GET /api/v1/health": {
     response: CompanionHealthResponse;
   };
+  "POST /api/v1/auth/session": { response: EnrollDeviceResponse };
+  "POST /api/v1/auth/logout": { response: void };
   "POST /api/v1/auth/enroll": {
     request: EnrollDeviceRequest;
     response: EnrollDeviceResponse;

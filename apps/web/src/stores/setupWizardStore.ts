@@ -1,6 +1,8 @@
 /** First-run setup: which step is open. The daemon remembers the last step, so setup resumes after a restart. */
-import type { ProjectId, SetupStatePatch } from "@acr/shared-types";
+import type { OperationAdmissionAck, ProjectId, SeatId, SetupStatePatch } from "@acr/shared-types";
 import { create } from "zustand";
+
+import { isProjectAnchorKind } from "../services";
 
 import { getClient, reportError, settle } from "./guild/support";
 import { useGuildStore } from "./guildStore";
@@ -13,6 +15,13 @@ export function isSetupStep(value: unknown): value is SetupStep {
   return typeof value === "string" && (SETUP_STEPS as readonly string[]).includes(value);
 }
 
+interface SetupTestRun {
+  projectId: ProjectId;
+  seatId: SeatId;
+  clientRequestId: string;
+  admission?: OperationAdmissionAck | null;
+}
+
 interface SetupWizardState {
   open: boolean;
   step: SetupStep;
@@ -20,6 +29,7 @@ interface SetupWizardState {
   projectId: ProjectId | null;
   /** Closed for a moment so the person can lay a new project's carpet in Build Mode. */
   awaitingProject: readonly ProjectId[] | null;
+  testRun: SetupTestRun | null;
   /** Opens at the remembered step, or at `step`. */
   start: (step?: SetupStep) => Promise<void>;
   goTo: (step: SetupStep) => void;
@@ -44,6 +54,7 @@ export const useSetupWizard = create<SetupWizardState>()((set, get) => ({
   step: "welcome",
   projectId: null,
   awaitingProject: null,
+  testRun: null,
 
   start: async (step) => {
     const saved = step === undefined && useGuildStore.getState().capabilities.setupState ? await settle(getClient().getSetupState(), null) : null;
@@ -65,7 +76,7 @@ export const useSetupWizard = create<SetupWizardState>()((set, get) => ({
   close: () => set({ open: false, awaitingProject: null }),
 
   finish: async () => {
-    set({ open: false, awaitingProject: null });
+    set({ open: false, awaitingProject: null, testRun: null });
     await remember({ completedAt: new Date().toISOString(), lastStep: null }).catch(reportError);
   },
 }));
@@ -89,8 +100,14 @@ useGuildStore.subscribe((state, previous) => {
   if (awaitingProject === null || state.pendingFoundedPod !== null) return;
   if (state.snapshot === previous.snapshot && state.pendingFoundedPod === previous.pendingFoundedPod) return;
   // A project whose carpet could not be laid may be taken back again: wait for one that stands in the room.
-  const added = openProjectIds().find((id) => !awaitingProject.includes(id) && state.snapshot?.objects.some((object) => object.projectId === id));
+  const added = openProjectIds().find((id) => !awaitingProject.includes(id) && state.snapshot?.objects.some((object) => object.projectId === id && isProjectAnchorKind(object.kind)));
   if (added === undefined) return;
-  useUiStore.getState().setBuildMode(false);
   useSetupWizard.setState({ open: true, step: "project", projectId: added, awaitingProject: null });
+  useUiStore.getState().setBuildMode(false);
+});
+
+useUiStore.subscribe((state, previous) => {
+  if (previous.buildModeEnabled && !state.buildModeEnabled && useSetupWizard.getState().awaitingProject !== null) {
+    useSetupWizard.setState({ open: true, step: "project", awaitingProject: null });
+  }
 });

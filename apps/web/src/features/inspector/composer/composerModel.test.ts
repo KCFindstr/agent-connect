@@ -14,6 +14,8 @@ import {
   attributedContextBlockBytes,
   buildOperationAdmissionRequest,
   preparePromptSubmission,
+  firstReviewBatch,
+  reviewContextFits,
   detectToken,
   filterArtifacts,
   insertArtifactChipReference,
@@ -229,6 +231,14 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
     "caps per-block UTF-8 bytes including sourceKind and sourceLabel",
   );
   assert(totalBytes <= MAX_ATTRIBUTED_TOTAL_BYTES, "caps total attributedContext UTF-8 bytes including headers");
+
+  const repeatedReview = { artifactMentions: [], lineComments: Array.from({ length: MAX_ATTRIBUTED_BLOCKS + 2 }, (_, idx) => ({
+    id: String(idx), targetKind: "file" as const, title: "review.txt", startLine: idx + 1, endLine: idx + 1, body: "Check this",
+  })), imageAnnotations: [] };
+  const firstBatch = firstReviewBatch(repeatedReview);
+  assert(!reviewContextFits(repeatedReview) && firstBatch?.count === MAX_ATTRIBUTED_BLOCKS, "overflow offers a counted batch");
+  assert(firstBatch !== null && firstBatch.lineComments.at(-1)?.id === String(MAX_ATTRIBUTED_BLOCKS - 1) && reviewContextFits(firstBatch), "only the first fitting comments are included");
+  assert(firstReviewBatch({ ...repeatedReview, lineComments: hugeComments }) === null, "a single oversized item is never silently truncated");
 
   // Combined artifactMentions + attributedContext reservation.
   const manySmallComments: DraftLineComment[] = Array.from({ length: MAX_ATTRIBUTED_BLOCKS }, (_, idx) => ({

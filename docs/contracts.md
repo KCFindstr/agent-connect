@@ -198,8 +198,10 @@ Fail-closed by default: the router refuses to start when `transportMode == "disa
 | `/api/v1/history/search` | `GET` | Literal case-insensitive history search within granted scope |
 | `/api/v1/usage/query`, `/api/v1/quota/history` | `GET` | Scoped usage aggregation and unrestricted quota history |
 | `/api/v1/operations` | `POST` | Idempotent prompt/operation admission (`202 Accepted`) |
-| `/api/v1/approvals/{approval_id}/payload` | `GET` | Canonical approval view + single-use `remoteChallengeToken` |
-| `/api/v1/approvals/{approval_id}/decide` | `POST` | Enforces `RemoteApprovalPolicy` + single-use challenge (`204 No Content`) |
+| `/api/v1/auth/session` | `POST` | Resume a valid Companion browser session |
+| `/api/v1/auth/logout` | `POST` | End the Companion session and revoke the device pairing |
+| `/api/v1/approvals/{approval_id}/payload` | `GET` | Canonical approval view |
+| `/api/v1/approvals/{approval_id}/decide` | `POST` | Enforces `RemoteApprovalPolicy`, request identity and connection fencing (`204 No Content`) |
 | `/api/v1/seats/{seat_id}/approval-mode`, `/model`, `/prompt-queue` | `GET` / `POST` | Downgrade-only approval mode, model selection, and prompt queue inspection/edits |
 | `/api/v1/projects/{project_id}`, `/approval-mode`, `/actions` | `GET` / `POST` | Metadata (no `repoPath`), downgrade-only project mode, and quest runs |
 | `/api/v1/causal-chains`, `/causal-chains/{root_id}/stop`, `/stop-all` | `GET` / `POST` | Inspect and stop active agent wake chains |
@@ -213,6 +215,6 @@ Fail-closed by default: the router refuses to start when `transportMode == "disa
 Single authoritative database (`<data-dir>/guild.sqlite`) initialized from the squashed v1 schema (`SCHEMA_VERSION = 1`) with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and an exclusive sibling `.lock` file (`std::fs::File::try_lock()`) held by active writers:
 
 - **Topology & Projects:** `projects`, `town_tiles`, `town_objects` (4-direction axial rotation `0..=3` for `SE, SW, NW, NE`), `seats`, `seat_presets`, `seat_personas`, `persona_deliveries`, `managed_worktrees`, `workspace_waits`, `project_actions`, `project_action_runs`, `build_undo_log`.
-- **Operations, Chat & Approvals:** `daemon_runs`, `harness_sessions`, `causal_roots`, `operations`, `approvals`, `approval_decisions`, `remote_approval_challenges`, `chat_entries`, `messages`, `tool_calls`, `prompt_attachments`, `turn_changes`, `activity_log`.
+- **Operations, Chat & Approvals:** `daemon_runs`, `harness_sessions`, `causal_roots`, `operations`, `approvals`, `approval_decisions`, `chat_entries`, `messages`, `tool_calls`, `prompt_attachments`, `turn_changes`, `activity_log`.
 - **Whiteboard & Inbox:** `whiteboard_posts`, `whiteboard_cursors`, `whiteboard_tasks`, `whiteboard_artifacts` (immutable `BEFORE UPDATE` abort trigger + SHA-256 hex check), `agent_inbox`, `project_wake_buckets`.
 - **Four Separated Ledgers:** `account_quotas`, `quota_history`, `usage_samples` (deduplicated incremental deltas plus `__watermark__` baselines), `session_context_metrics` (fenced by `(daemon_epoch, conn_gen)`), and append-only `reward_events` (`BEFORE UPDATE` / `BEFORE DELETE` abort triggers).

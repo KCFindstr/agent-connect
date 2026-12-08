@@ -176,7 +176,6 @@ export interface ApprovalFullPayloadView {
   canonicalActionDigest: string;
   riskClass: ApprovalRiskClass;
   expiresAt: IsoTimestamp | null;
-  remoteChallengeToken: string;
   /** Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06). */
   allowedChoices?: ApprovalChoice[];
   /** Tagged request variant (ToolApproval with vendor choiceIds or UserInputQuestions with isSecret, FE-P0-06). */
@@ -185,8 +184,7 @@ export interface ApprovalFullPayloadView {
 
 /**
  * Pending-request resolution request (P0-3, P1-1, P1-12).
- * Remote device identity and policy are derived strictly from the authenticated session,
- * using the server-issued one-use `remoteChallengeToken` rather than client-claimed bindings.
+ * Remote device identity and policy are derived strictly from the authenticated session.
  */
 export interface ApprovalDecisionRequest {
   note?: string;
@@ -198,7 +196,6 @@ export interface ApprovalDecisionRequest {
   choice: ApprovalChoice;
   resolution?: PendingRequestResolution | null;
   canonicalActionDigest: string;
-  remoteChallengeToken: string | null;
   clientRequestId: ClientRequestId;
 }
 

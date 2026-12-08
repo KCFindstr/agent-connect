@@ -7,45 +7,67 @@ import { useState } from "react";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry } from "../../services";
-import { seatThreadKey } from "../../services";
+import { newClientRequestId, seatThreadKey } from "../../services";
 import { findRuntime, healthFor, useGuildStore, useHarnessHealth, useUiStore } from "../../stores";
 import { useSetupWizard } from "../../stores/setupWizardStore";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTextField, cx } from "../../ui";
 import { LaunchRejectionNote, MANAGED_HARNESSES, isUsable } from "../harness";
+import { useQueuedPrompts } from "../inspector/composer/QueuedPrompts";
 import { MarkdownLite } from "../shared/MarkdownLite";
 import { StepFrame, StepNote } from "./StepFrame";
 import type { AgentStepProps } from "./agentSteps";
-import type { TestRun } from "./setupModel";
+import type { TestPhase } from "./setupModel";
 import { podSeats, testProgress } from "./setupModel";
 
 const NO_THREAD: readonly ChatEntry[] = Object.freeze([]);
+const TEST_PHASE_LABEL = {
+  sending: "setup.test.sending",
+  queued: "setup.test.queued",
+  working: "setup.test.working",
+  approval: "setup.test.approval",
+  answered: "setup.test.ok",
+  failed: "setup.test.failed",
+} as const satisfies Record<TestPhase, string>;
+
+function useTestProgress(projectId: ProjectPod["id"] | undefined) {
+  const run = useSetupWizard((state) => state.testRun?.projectId === projectId ? state.testRun : null);
+  const thread = useGuildStore((state) => run ? state.chatByThread[seatThreadKey(run.seatId)] ?? NO_THREAD : NO_THREAD);
+  const runtime = useGuildStore((state) => run ? findRuntime(state.snapshot, run.seatId) : null);
+  const operation = run && runtime?.activeOperation?.clientRequestId === run.clientRequestId ? runtime.activeOperation : null;
+  const pending = operation !== null && (runtime?.pendingApprovals.length ?? 0) > 0;
+  const queue = useQueuedPrompts(run?.seatId ?? null);
+  const queued = queue.some(({ operationId }) => operationId === run?.admission?.operationId);
+  const accepted = run?.admission === undefined ? null : run.admission?.accepted ?? false;
+  return { run, progress: run ? testProgress(run.clientRequestId, accepted, thread, pending, queued, operation?.harnessTurnId) : null };
+}
 
 export function TestStep({ pod }: AgentStepProps): ReactElement {
   const { t } = useI18n();
   const ime = useImeGuard();
   const snapshot = useGuildStore((state) => state.snapshot);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
+  const demo = useGuildStore((state) => state.transportMode === "demo");
   const health = useHarnessHealth((state) => state.health);
   const clearRejection = useHarnessHealth((state) => state.clearRejection);
   const seats = podSeats(snapshot, pod.id);
   const firstReady = seats.find((seat) => isUsable(healthFor(health, seat.harness))) ?? seats[0];
-  const [chosen, setChosen] = useState<SeatId | null>(null);
+  const { run, progress: testStatus } = useTestProgress(pod.id);
+  const [chosen, setChosen] = useState<SeatId | null>(run?.seatId ?? null);
   const [prompt, setPrompt] = useState(() => t("setup.test.prompt"));
-  const [run, setRun] = useState<(TestRun & { seatId: SeatId }) | null>(null);
   const seat = seats.find(({ seatId }) => seatId === chosen) ?? firstReady ?? null;
-  const thread = useGuildStore((state) => (seat ? (state.chatByThread[seatThreadKey(seat.seatId)] ?? NO_THREAD) : NO_THREAD));
-  const rejected = useHarnessHealth((state) => (seat ? state.rejections[seat.seatId] !== undefined : false));
-  const pending = seat ? (findRuntime(snapshot, seat.seatId)?.pendingApprovals.length ?? 0) > 0 : false;
-  const progress = run !== null && seat !== null && run.seatId === seat.seatId ? testProgress(run, thread, rejected, pending) : null;
-  const busy = progress !== null && (progress.phase === "sending" || progress.phase === "working" || progress.phase === "approval");
+  const progress = run?.seatId === seat?.seatId ? testStatus : null;
+  const busy = progress !== null && progress.phase !== "answered" && progress.phase !== "failed";
 
   const send = async (): Promise<void> => {
     if (seat === null || busy || prompt.trim() === "") return;
     clearRejection(seat.seatId);
-    const started = { seatId: seat.seatId, sentAt: Date.now(), accepted: null, before: new Set(thread.map(({ id }) => id)) };
-    setRun(started);
-    const accepted = await submitPrompt({ kind: "seat", seatId: seat.seatId }, prompt);
-    setRun((current) => (current !== null && current.sentAt === started.sentAt ? { ...current, accepted } : current));
+    const clientRequestId = newClientRequestId();
+    const started = { projectId: pod.id, seatId: seat.seatId, clientRequestId };
+    useSetupWizard.setState({ testRun: started });
+    const admission = await submitPrompt({ kind: "seat", seatId: seat.seatId }, prompt, { clientRequestId }).catch(() => null);
+    useSetupWizard.setState((state) =>
+      state.testRun?.clientRequestId === clientRequestId ? { testRun: { ...started, admission } } : state,
+    );
   };
 
   if (pod.repoPath === null || seat === null) {
@@ -57,7 +79,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
   }
 
   return (
-    <StepFrame heading={t("setup.test.heading")} body={t("setup.test.body")}>
+    <StepFrame heading={t("setup.test.heading")} body={t(demo ? "setup.test.demoBody" : "setup.test.body")}>
       <div role="radiogroup" aria-label={t("setup.test.who")} className="flex min-w-0 flex-wrap gap-2">
         {seats.map((candidate) => {
           const selected = candidate.seatId === seat.seatId;
@@ -92,7 +114,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <p className="pcr-display flex items-center gap-1.5 text-[14px] leading-tight text-ink">
               {progress.phase === "answered" ? <CircleCheck size={17} aria-hidden="true" className="flex-none text-mint-deep" /> : busy ? <LoaderCircle size={17} aria-hidden="true" className="pcr-spin flex-none text-sky-deep" /> : null}
-              {t(progress.phase === "answered" ? "setup.test.ok" : progress.phase === "failed" ? "setup.test.failed" : progress.phase === "approval" ? "setup.test.approval" : progress.phase === "sending" ? "setup.test.sending" : "setup.test.working")}
+              {t(TEST_PHASE_LABEL[progress.phase])}
             </p>
             {progress.text ? <MarkdownLite text={progress.text} className="text-[14px] leading-relaxed text-ink" /> : null}
             <LaunchRejectionNote seat={seat} action={false} />
@@ -134,9 +156,11 @@ export function FinishStep({ pod }: { pod: ProjectPod | null }): ReactElement {
   const seats = podSeats(snapshot, pod?.id ?? null);
   const usable = MANAGED_HARNESSES.filter((harness) => isUsable(healthFor(health, harness)));
   const asleep = (seat: SeatInstance): boolean => health !== null && seat.harness !== "byok" && !isUsable(healthFor(health, seat.harness));
-  const complete = usable.length > 0 && pod !== null && pod.repoPath !== null && seats.length > 0 && !seats.some(asleep);
+  const { progress } = useTestProgress(pod?.id);
+  const passed = progress?.phase === "answered";
+  const configured = usable.length > 0 && pod !== null && pod.repoPath !== null && seats.length > 0 && !seats.some(asleep);
   return (
-    <StepFrame heading={t(complete ? "setup.finish.heading" : "setup.finish.headingPartial")} body={t("setup.finish.again")}>
+    <StepFrame heading={t(!configured ? "setup.finish.headingPartial" : passed ? "setup.finish.heading" : "setup.finish.summary")} body={t("setup.finish.again")}>
       <dl className="flex min-w-0 flex-col gap-3 rounded-2xl bg-vellum/55 p-4">
         <SummaryRow done={usable.length > 0} label={t("setup.finish.clis")}>
           {usable.length === 0 ? "0" : usable.map((harness) => t(`settings.harness.name.${harness}`)).join(", ")}
@@ -163,6 +187,9 @@ export function FinishStep({ pod }: { pod: ProjectPod | null }): ReactElement {
               ))}
             </span>
           )}
+        </SummaryRow>
+        <SummaryRow done={passed} label={t("setup.finish.test")}>
+          {t(passed ? "setup.finish.testPassed" : progress === null ? "setup.finish.testSkipped" : TEST_PHASE_LABEL[progress.phase])}
         </SummaryRow>
       </dl>
     </StepFrame>

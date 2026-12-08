@@ -1680,6 +1680,8 @@ pub fn build_companion_router(
     let mut router = Router::new()
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/auth/enroll", post(enroll_device_handler))
+        .route("/api/v1/auth/session", post(resume_companion_session))
+        .route("/api/v1/auth/logout", post(sign_out_companion))
         .route("/api/v1/snapshot", get(snapshot_handler))
         .route("/api/v1/activity", get(get_activity_handler))
         .route("/api/v1/activity/page", get(get_activity_page_handler))
@@ -2106,6 +2108,13 @@ pub fn build_dev_http_router(daemon: DaemonHandle, bind_addr: SocketAddr) -> Cor
 pub async fn serve_companion(
     daemon: DaemonHandle,
 ) -> CoreResult<Option<tokio::task::JoinHandle<()>>> {
+    serve_companion_on(daemon, None).await
+}
+
+pub async fn serve_companion_on(
+    daemon: DaemonHandle,
+    reserved_listener: Option<std::net::TcpListener>,
+) -> CoreResult<Option<tokio::task::JoinHandle<()>>> {
     if daemon.config().companion.transport_mode == CompanionTransportMode::Disabled {
         return Ok(None);
     }
@@ -2126,9 +2135,17 @@ pub async fn serve_companion(
         daemon.companion_auth().clone(),
         daemon.ws_registry().clone(),
     )?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| CoreError::Storage(format!("failed binding Companion HTTP on {addr}: {e}")))?;
+    let listener = match reserved_listener {
+        Some(listener) => {
+            if listener.local_addr().map_err(|err| CoreError::Storage(err.to_string()))? != addr {
+                return Err(CoreError::Storage("Reserved Companion listener does not match the configured address".into()));
+            }
+            listener.set_nonblocking(true).map_err(|err| CoreError::Storage(err.to_string()))?;
+            tokio::net::TcpListener::from_std(listener)
+        }
+        None => tokio::net::TcpListener::bind(addr).await,
+    }
+    .map_err(|e| CoreError::Storage(format!("failed binding Companion HTTP on {addr}: {e}")))?;
     let mut shutdown_rx = daemon.subscribe_shutdown();
     tracing::info!(
         %addr,
@@ -2221,16 +2238,7 @@ async fn enroll_device_handler(
         .verify_ingress_access(&headers)
         .await
         .map_err(map_error_response)?;
-    let origin = headers
-        .get(ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if origin != state.allowed_origin {
-        return Err(map_error_response(CoreError::rejected(
-            RejectionCode::Forbidden,
-            "Origin mismatch on device enrollment",
-        )));
-    }
+    require_session_origin(&state, &headers)?;
     // Use server-controlled enrollment backoff key so attackers cannot randomize challenge_id
     // to evade rate limiting (P1-12).
     let client_key = "enroll:global";
@@ -2267,6 +2275,53 @@ async fn enroll_device_handler(
             expires_at: issued.expires_at,
         }),
     ))
+}
+
+fn require_session_origin(state: &CompanionState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<CoreRejection>)> {
+    if headers.get(ORIGIN).and_then(|v| v.to_str().ok()) != Some(state.allowed_origin.as_str()) {
+        return Err(map_error_response(CoreError::rejected(
+            RejectionCode::Forbidden,
+            "Origin mismatch for the Companion address",
+        )));
+    }
+    Ok(())
+}
+
+async fn resume_companion_session(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<(HeaderMap, Json<EnrollDeviceResponse>), (StatusCode, Json<CoreRejection>)> {
+    require_session_origin(&state, &headers)?;
+    state.auth.authenticate_device(&headers).await.map_err(map_error_response)?;
+    let session = state.daemon.companion_auth().extract_valid_session(&headers).map_err(map_error_response)?;
+    let mut response = HeaderMap::new();
+    response.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((response, Json(EnrollDeviceResponse {
+        device_id: session.device_id,
+        csrf_token: session.csrf_token,
+        expires_at: session.expires_at,
+    })))
+}
+
+async fn sign_out_companion(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, HeaderMap), (StatusCode, Json<CoreRejection>)> {
+    let principal = state.auth.authenticate_device(&headers).await.map_err(map_error_response)?;
+    state.auth.verify_mutation_origin_and_csrf(&headers, &state.allowed_origin).await.map_err(map_error_response)?;
+    let Principal::RemoteDevice { device_id, .. } = principal else {
+        return Err(map_error_response(CoreError::rejected(RejectionCode::Forbidden, "Companion device required")));
+    };
+    state.daemon.revoke_companion_device(&device_id).await.map_err(map_error_response)?;
+    let cookie = if state.lan_authority.is_some() {
+        "acr_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    } else {
+        "acr_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0"
+    };
+    let mut response = HeaderMap::new();
+    response.insert(SET_COOKIE, HeaderValue::from_static(cookie));
+    response.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((StatusCode::NO_CONTENT, response))
 }
 
 #[derive(Deserialize, Default)]
@@ -3193,7 +3248,7 @@ async fn approval_full_payload_handler(
         .await
         .map_err(map_error_response)?;
     require_scope(&principal, "companion:read").map_err(map_error_response)?;
-    // Verify resource scope BEFORE minting any remote_approval_challenges row (P0-07).
+    // Verify resource scope before returning the full request.
     let target_seat_id = state
         .daemon
         .store()
@@ -3207,10 +3262,9 @@ async fn approval_full_payload_handler(
         .await
         .map_err(map_error_response)?;
     require_seat_scope(&principal, &seat.seat_id, &seat.project_id).map_err(map_error_response)?;
-    let session_id = state.daemon.companion_auth().extract_session_id(&headers);
     let view = state
         .daemon
-        .read_approval_full_payload_for_session(&principal, &approval_id, session_id.as_deref())
+        .read_approval_full_payload(&principal, &approval_id)
         .await
         .map_err(map_error_response)?;
     let mut resp_headers = HeaderMap::new();
@@ -3256,10 +3310,9 @@ async fn decide_approval_handler(
         .map_err(map_error_response)?;
     require_seat_scope(&principal, &seat.seat_id, &seat.project_id).map_err(map_error_response)?;
 
-    let session_id = state.daemon.companion_auth().extract_session_id(&headers);
     let outcome = state
         .daemon
-        .decide_approval_with_session(&principal, body, session_id.as_deref())
+        .decide_approval(&principal, body)
         .await
         .map_err(map_error_response)?;
     if outcome.delivered {

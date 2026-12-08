@@ -100,7 +100,7 @@ export const isApprovalFullPayloadView: Guard<ApprovalFullPayloadView> = (v): v 
   isRecord(v) && isNeStr(v.approvalId) && isNeStr(v.seatId) && isStr(v.connectionId) &&
   isCount(v.daemonEpoch) && isCount(v.connGen) && isStr(v.title) && isStr(v.canonicalPayload) &&
   isCount(v.payloadByteLen) && isNeStr(v.canonicalActionDigest) && isRiskClass(v.riskClass) &&
-  (v.expiresAt === null || isTime(v.expiresAt)) && isNeStr(v.remoteChallengeToken) &&
+  (v.expiresAt === null || isTime(v.expiresAt)) &&
   (v.allowedChoices === undefined || arrayOf(isApprovalChoice)(v.allowedChoices)) &&
   (v.payload === undefined || isPendingRequestPayload(v.payload));
 

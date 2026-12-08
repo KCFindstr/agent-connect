@@ -4,7 +4,7 @@
  * artifact or file opens it as a Guild Workbench tab. A comment or region chip also expands an inline panel
  * where each queued item can be edited or deleted before sending.
  */
-import type { ArtifactId, ProjectId } from "@acr/shared-types";
+import type { ArtifactId, ProjectId, SeatId } from "@acr/shared-types";
 import { ChevronDown, FileCode2, FileImage, MessageSquareText, X } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
@@ -27,6 +27,7 @@ type DraftContext = Pick<Draft, "artifactMentions" | "lineComments" | "imageAnno
 interface ChipOpen {
   artifactId?: ArtifactId;
   relPath?: string;
+  seatId?: SeatId;
 }
 
 interface ChipProps {
@@ -53,7 +54,7 @@ function Chip({ name, icon, badge, open, projectId, onRemove, expanded, onToggle
     if (open.artifactId !== undefined) {
       ui.openWorkbenchTab({ kind: "artifact", artifactId: open.artifactId, title: name, ...base }, { preview: false });
     } else if (open.relPath !== undefined) {
-      ui.openWorkbenchTab({ kind: "file", relPath: open.relPath, title: name, ...base }, { preview: false });
+      ui.openWorkbenchTab({ kind: "file", relPath: open.relPath, ...(open.seatId ? { seatId: open.seatId } : {}), title: name, ...base }, { preview: false });
     }
   };
 
@@ -132,7 +133,7 @@ interface CommentGroup {
 function groupLineComments(comments: readonly DraftLineComment[]): CommentGroup[] {
   const groups = new Map<string, CommentGroup>();
   for (const comment of comments) {
-    const key = `${comment.targetKind}:${comment.artifactId ?? comment.relPath ?? comment.title}`;
+    const key = `${comment.targetKind}:${comment.seatId ?? ""}:${comment.artifactId ?? comment.relPath ?? comment.title}`;
     const existing = groups.get(key);
     if (existing) {
       existing.comments.push(comment);
@@ -141,8 +142,8 @@ function groupLineComments(comments: readonly DraftLineComment[]): CommentGroup[
     const open: ChipOpen | null =
       comment.targetKind === "artifact" && comment.artifactId !== undefined
         ? { artifactId: comment.artifactId }
-        : comment.relPath !== undefined
-          ? { relPath: comment.relPath }
+        : comment.targetKind === "file" && comment.relPath !== undefined
+          ? { relPath: comment.relPath, ...(comment.seatId ? { seatId: comment.seatId } : {}) }
           : null;
     groups.set(key, { key, title: comment.title, open, comments: [comment], regions: [] });
   }

@@ -376,10 +376,10 @@ impl std::fmt::Debug for IssuedCompanionSession {
 }
 
 #[derive(Clone)]
-struct StoredSession {
-    device_id: DeviceId,
-    csrf_token: String,
-    expires_at: DateTime<Utc>,
+pub(crate) struct StoredSession {
+    pub(crate) device_id: DeviceId,
+    pub(crate) csrf_token: String,
+    pub(crate) expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -568,21 +568,6 @@ impl DefaultCompanionAuthService {
         })
     }
 
-    /// Extracts the verified browser session ID from the signed `acr_session` cookie (P0-04).
-    pub fn extract_session_id(&self, headers: &HeaderMap) -> Option<String> {
-        let cookie_header = headers.get(COOKIE)?.to_str().ok()?;
-        let raw_cookie = cookie_header
-            .split(';')
-            .map(str::trim)
-            .find_map(|pair| pair.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")))?;
-        let (session_id, sig) = raw_cookie.split_once('.')?;
-        let expected_sig = self.sign_session_id(session_id).ok()?;
-        if expected_sig.as_bytes().ct_eq(sig.as_bytes()).unwrap_u8() != 1 {
-            return None;
-        }
-        Some(session_id.to_string())
-    }
-
     /// Creates a short-lived single-use QR / 6-digit pairing challenge on desktop with default
     /// desktop-authorized scopes (`companion:read`, `companion:write`, §10.1).
     pub fn create_pairing_challenge(&self, ttl_seconds: i64) -> CoreResult<PairingChallenge> {
@@ -636,7 +621,7 @@ impl DefaultCompanionAuthService {
         }
         .ok_or_else(|| {
             CoreError::rejected(
-                RejectionCode::Unauthorized,
+                RejectionCode::Conflict,
                 "pairing challenge invalid or already consumed",
             )
         })?;
@@ -650,7 +635,7 @@ impl DefaultCompanionAuthService {
                 != 1
         {
             return Err(CoreError::rejected(
-                RejectionCode::Unauthorized,
+                RejectionCode::Conflict,
                 "pairing challenge expired or code mismatch",
             ));
         }
@@ -806,7 +791,7 @@ impl DefaultCompanionAuthService {
         Ok(URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
     }
 
-    fn extract_valid_session(&self, headers: &HeaderMap) -> CoreResult<StoredSession> {
+    pub(crate) fn extract_valid_session(&self, headers: &HeaderMap) -> CoreResult<StoredSession> {
         let raw_cookie = headers
             .get(COOKIE)
             .and_then(|v| v.to_str().ok())

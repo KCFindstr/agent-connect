@@ -20,6 +20,7 @@
     "dev:web": "pnpm --filter @acr/web dev",
     "build:web": "pnpm --filter @acr/web build",
     "build:sidecar": "node tools/desktop/prepare-sidecar.mjs",
+    "package:desktop": "pnpm build:sidecar && cd apps/desktop/src-tauri && cargo tauri build --config tauri.bundle.conf.json",
     "test:web": "pnpm --filter @acr/web test",
     "typecheck": "pnpm -r typecheck"
   }

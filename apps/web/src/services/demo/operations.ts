@@ -88,7 +88,7 @@ export function startDemoOperation(ctx: SandboxContext, request: OperationAdmiss
   mentions.forEach((mentioned) => wakeSeatIfSleeping(ctx, mentioned.seatId));
   const target = request.target;
   if (target.kind === "project_talk") {
-    ctx.scheduler.run(scriptProjectTalkReply(seat, text), seat.seatId, threadKey);
+    ctx.scheduler.run(scriptProjectTalkReply(seat, text), seat.seatId, threadKey, operationId);
   } else {
     const child = target.kind === "seat" ? null : findChild(ctx, target.parentSeatId, target.childId);
     ctx.scheduler.run(
@@ -101,6 +101,7 @@ export function startDemoOperation(ctx: SandboxContext, request: OperationAdmiss
       }),
       seat.seatId,
       threadKey,
+      operationId,
     );
   }
   ctx.scheduler.after(5200, () => recordUsage(ctx, seat, target.kind === "seat" || target.kind === "project_talk" ? null : target.childId), seat.seatId);
@@ -164,10 +165,10 @@ function describeResolution(questions: readonly InteractiveQuestion[], resolutio
 }
 
 /**
- * Mirrors the daemon's decision checks: digest binding, the request's `allowedChoices`, and bound single-use challenge verification for remote decisions presenting a server challenge, plus the
+ * Mirrors the daemon's decision checks: digest binding, the request's `allowedChoices`, and, on the Companion preview,
  * guild's `remoteApprovalPolicy`, so `read_and_stop_only` can never carry an Allow or an answer.
  */
-function assertDecisionAllowed(ctx: SandboxContext, approval: ApprovalRecord, request: ApprovalDecisionRequest): void {
+function assertDecisionAllowed(ctx: SandboxContext, approval: ApprovalRecord, request: ApprovalDecisionRequest, remote: boolean): void {
   if (request.seatId !== approval.seatId || (request.connectionId ?? "") !== (approval.connectionId ?? "")) {
     throw new DaemonClientError("INVALID_INPUT", "Request seat or connection does not match the pending approval");
   }
@@ -181,17 +182,7 @@ function assertDecisionAllowed(ctx: SandboxContext, approval: ApprovalRecord, re
     throw new DaemonClientError("INVALID_INPUT", `Choice \`${request.choice}\` is not offered for this request`);
   }
   const allowing = request.choice === "allow_once" || request.choice === "allow_always";
-  if (request.remoteChallengeToken !== null) {
-    const bound = ctx.world.issuedChallenges.get(request.remoteChallengeToken);
-    if (
-      !bound ||
-      bound.approvalId !== approval.approvalId ||
-      bound.canonicalActionDigest !== approval.canonicalActionDigest ||
-      bound.daemonEpoch !== approval.daemonEpoch ||
-      bound.connGen !== approval.connGen
-    ) {
-      throw new DaemonClientError("INVALID_INPUT", "Remote challenge token is invalid, expired, or does not match this request");
-    }
+  if (remote) {
     if (allowing) {
       const block = remoteApproveBlock(ctx.world.settings.remoteApprovalPolicy, approval.riskClass, false);
       if (block === "step_up_required") {
@@ -201,15 +192,13 @@ function assertDecisionAllowed(ctx: SandboxContext, approval: ApprovalRecord, re
         throw new DaemonClientError("POLICY_DENIED", "The remote approval policy keeps this decision on the desktop");
       }
     }
-    // Consume the single-use challenge ONLY after fences, token binding, and policy all pass (P2 #2).
-    ctx.world.issuedChallenges.delete(request.remoteChallengeToken);
   }
 }
 
-export function decideDemoApproval(ctx: SandboxContext, request: ApprovalDecisionRequest): void {
+export function decideDemoApproval(ctx: SandboxContext, request: ApprovalDecisionRequest, remote: boolean): void {
   const approval = findApproval(ctx.world.snapshot, request.approvalId);
   if (!approval) throw new DaemonClientError("ALREADY_DECIDED", "This request was already resolved");
-  assertDecisionAllowed(ctx, approval, request);
+  assertDecisionAllowed(ctx, approval, request, remote);
   ctx.world.snapshot = removeApproval(ctx.world.snapshot, approval.approvalId);
   ctx.scheduler.emitSnapshot();
   const seat = requireSeat(ctx, approval.seatId);

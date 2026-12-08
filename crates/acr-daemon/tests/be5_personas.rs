@@ -1165,7 +1165,6 @@ async fn world_question_survives_its_turn_and_only_a_person_can_answer() {
             contains_secret: false,
         }),
         canonical_action_digest: approval.canonical_action_digest,
-        remote_challenge_token: None,
         client_request_id: "human-question-answer".into(),
     };
     assert_eq!(

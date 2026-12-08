@@ -2,6 +2,8 @@ import { Globe } from "lucide-react";
 import { useEffect, useState, type ReactElement } from "react";
 
 import { useI18n } from "../../../i18n";
+import { tauriInvoke } from "../../../services/tauriBridge";
+import { reportError } from "../../../stores/guild/support";
 import { useCompanionConfigStore } from "../../../stores";
 import { GuildBadge, GuildButton, GuildTextField } from "../../../ui";
 import { SettingsSection } from "../SettingsSection";
@@ -11,6 +13,7 @@ export function TransportModeCard(): ReactElement | null {
   const { t } = useI18n();
   const mode = useCompanionAdminMode();
   const { setup, setupBusy, loadSetup, saveSetup } = useCompanionConfigStore();
+  const [restarting, setRestarting] = useState(false);
   const [origin, setOrigin] = useState(setup.savedOrigin ?? "");
   useEffect(() => { void loadSetup(); }, [loadSetup, mode]);
   useEffect(() => setOrigin(setup.savedOrigin ?? ""), [setup.savedOrigin]);
@@ -20,6 +23,15 @@ export function TransportModeCard(): ReactElement | null {
   const pending = setup.restartNeeded;
   const value = origin.trim();
   const dirty = value !== (setup.savedOrigin ?? "");
+  const restart = async (): Promise<void> => {
+    setRestarting(true);
+    try {
+      await tauriInvoke("restart_for_companion", {});
+    } catch (error) {
+      setRestarting(false);
+      reportError(error);
+    }
+  };
   return (
     <SettingsSection
       title={t("settings.companion.setup.title")}
@@ -34,7 +46,7 @@ export function TransportModeCard(): ReactElement | null {
         <GuildButton
           variant={setup.enabled ? "ghost" : "gold"}
           loading={setupBusy}
-          onClick={() => void saveSetup(!setup.enabled, setup.enabled ? null : (value || null))}
+          onClick={() => void saveSetup(!setup.enabled, setup.enabled ? null : setup.savedOrigin)}
         >
           {t(setup.enabled
             ? (mode === "demo" ? "settings.companion.setup.disableDemo" : "settings.companion.setup.disable")
@@ -65,9 +77,14 @@ export function TransportModeCard(): ReactElement | null {
         </details>
       ) : null}
       {setup.startupError ? <p role="alert" className="text-[12.5px] text-rose-deep">{setup.startupError}</p> : null}
-      {pending ? <p role="status" className="text-[12.5px] text-ink-soft">
-        {t(setup.enabled ? "settings.companion.setup.restart" : "settings.companion.setup.restartOff")}
-      </p> : null}
+      {pending && mode === "daemon" ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="status" className="text-[12.5px] text-ink-soft">{t("settings.companion.setup.restart")}</p>
+          <GuildButton size="sm" variant="sky" loading={restarting} disabled={setupBusy} onClick={() => void restart()}>
+            {t("settings.companion.setup.restartNow")}
+          </GuildButton>
+        </div>
+      ) : null}
     </SettingsSection>
   );
 }

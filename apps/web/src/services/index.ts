@@ -13,6 +13,7 @@ export {
   pinnedCompanionOrigin,
   probeCompanion,
   verifyCompanionSession,
+  signOutCompanionSession,
 } from "./companionBridge";
 export { nextResourceGen } from "./resourceGen";
 export { createCompanionClient } from "./companionClient";

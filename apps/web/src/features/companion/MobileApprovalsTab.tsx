@@ -1,7 +1,6 @@
 /**
  * Mobile approval queue. Every request goes through `ApprovalRequestCard`, which routes by tagged
- * variant (questions never render as tool approvals) and never fabricates choices. The full-command
- * gate applies on every surface; on Companion, Allow also needs the fetched view + challenge, and the
+ * variant (questions never render as tool approvals) and never fabricates choices. Companion loads the full request when its card becomes visible, and the
  * `RemoteApprovalPolicy` may keep Approve desktop-only. The sandbox previews the remote rules.
  */
 import type { SeatId } from "@acr/shared-types";

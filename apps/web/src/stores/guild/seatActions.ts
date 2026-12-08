@@ -213,8 +213,8 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
             reportError(new DaemonClientError(code, translateCurrent(REMOTE_APPROVE_BLOCK_MESSAGE[block])));
             return null;
           }
-          // Remote Allow needs the freshly fetched, action-bound view and its one-use server challenge.
-          if (!view?.remoteChallengeToken) {
+          // Remote Allow needs the fetched, action-bound view.
+          if (!view) {
             reportError(new DaemonClientError("INVALID_INPUT", translateCurrent("approvals.needsFullView")));
             return null;
           }
@@ -235,18 +235,15 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
             decision.resolution ??
             (isQuestion ? null : { kind: "approval", choiceId: decision.choiceId ?? null, choice: decision.choice }),
           canonicalActionDigest: approval.canonicalActionDigest,
-          // The challenge marks a remote decision: the desktop never presents one.
-          remoteChallengeToken: remote ? (view?.remoteChallengeToken ?? null) : null,
           clientRequestId,
           ...(decision.note && decision.choice === "reject_once" ? { note: decision.note } : {}),
         };
         if (!isScopeOriginActive(get, origin)) return null;
         const current = get().snapshot;
         if (current) set({ snapshot: removeApproval(current, approval.approvalId) });
-        // The challenge token is single-use whatever happens next.
-        dropView(approval.approvalId);
         try {
-          const outcome = await origin.client.decideApproval(request);
+          const outcome = await origin.client.decideApproval(request, remote);
+          if (isScopeOriginActive(get, origin)) dropView(approval.approvalId);
           retryIds.delete(retryKey);
           // Clear the submitted binding's draft on confirmed daemon acceptance BEFORE the transport-scope guard
           // (guarded by credential generation so a replacement session's drafts can never be touched, R10 P2 #2).

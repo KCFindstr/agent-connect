@@ -78,17 +78,22 @@ export class DemoScheduler {
   }
 
   /** Schedule steps with cumulative delays; all timers are owned by `seatId` for interrupts. */
-  run(steps: readonly TurnStep[], seatId: SeatId, threadKey: ChatThreadKey): void {
+  run(steps: readonly TurnStep[], seatId: SeatId, threadKey: ChatThreadKey, turnId?: string): void {
     let elapsed = 0;
     for (const step of steps) {
       elapsed += step.delayMs;
-      this.after(elapsed, () => this.applyStep(step, seatId, threadKey), seatId);
+      this.after(elapsed, () => this.applyStep(step, seatId, threadKey, turnId), seatId);
     }
   }
 
-  private applyStep(step: TurnStep, defaultSeatId: SeatId, defaultThread: ChatThreadKey): void {
+  private applyStep(step: TurnStep, defaultSeatId: SeatId, defaultThread: ChatThreadKey, turnId?: string): void {
     const seatId = step.seatId ?? defaultSeatId;
-    for (const entry of step.entries ?? []) this.upsertChat(step.threadKey ?? defaultThread, entry);
+    for (const entry of step.entries ?? []) {
+      const reply = turnId && entry.kind === "message" && entry.author === "agent" && seatId === defaultSeatId
+        ? { ...entry, turnId, turnStatus: step.chime === "complete" ? "completed" as const : "streaming" as const }
+        : entry;
+      this.upsertChat(step.threadKey ?? defaultThread, reply);
+    }
     if (step.hint !== undefined) this.setHint(seatId, step.hint);
     if (step.animation) this.setAnimation(seatId, step.animation);
     if (step.mention) this.emitter.emit({ kind: "agent_message", mode: "mention", inboxId: randomId("inbox"), ...step.mention });

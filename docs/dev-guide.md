@@ -117,17 +117,10 @@ cargo test -p acr-desktop       # Includes `command_permissions` Tauri ACL parit
 ### Local Desktop Installer Build
 
 ```bash
-# 1. Build frontend assets (`apps/web/dist`)
-pnpm build:web
-
-# 2. Build and copy the release `acr` sidecar into `apps/desktop/src-tauri/binaries/`
-pnpm build:sidecar
-
-# 3. Package platform installers via Tauri CLI
-cargo tauri build --config apps/desktop/src-tauri/tauri.bundle.conf.json
+pnpm package:desktop
 ```
 
-`tools/desktop/prepare-sidecar.mjs` compiles `acr` in `--release --locked` mode for the target triple (`TAURI_ENV_TARGET_TRIPLE` or host) and places `acr-<target-triple>[.exe]` where `tauri.bundle.conf.json` picks it up as an `externalBin`.
+`tools/desktop/prepare-sidecar.mjs` compiles `acr` in `--release --locked` mode for the target triple (`TAURI_ENV_TARGET_TRIPLE` or host) and places `acr-<target-triple>[.exe]` where `tauri.bundle.conf.json` picks it up as an `externalBin`. The bundle overlay also includes the Companion web assets.
 
 ### Automated Release Pipeline (`.github/workflows/release.yml`)
 
@@ -179,7 +172,7 @@ Every PR touching IPC, drivers, previews, updates, or Remote Companion must pres
    - Inline/fullscreen HTML artifact previews (`apps/web/src/features/shared/artifactPreview.tsx`, rendered via unified `ArtifactCard` / `ArtifactList`) must use `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={...} />` with injected defense-in-depth `<meta http-equiv="Content-Security-Policy">` and must **never** include `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms`, blocking all access to Tauri IPC and parent DOM.
    - Secondary `preview-*` WebViews carry zero Tauri capabilities, lock navigation to a daemon-registered origin, deny popups, and run incognito.
 3. **External Link & Update URL Validation:** External links (`open_external_url`) and update URLs (`updater.rs` + `services/updater.ts`) must pass strict credential-free `https://` validation (and exact `https://github.com/KCFindstr/agent-connect/releases/{tag,download}/...` validation for update actions).
-4. **Fail-Closed Defaults & Approval Integrity:** New repositories start untrusted (`manual` approval mode); Remote Companion starts `disabled`; long approval commands keep the scroll-to-end gate (`FullCommandGate.tsx`) and bidi control stripping (`bidiSafe.tsx`).
+4. **Fail-Closed Defaults & Approval Integrity:** New repositories start untrusted (`manual` approval mode); Remote Companion starts `disabled`; approval commands reveal bidi controls (`bidiSafe.tsx`).
 5. **Process & Path Containment:** Spawn native binaries directly without shell wrappers (reject Windows `.cmd`/`.bat`/`.ps1` shims), isolate child process trees with Win32 Job Objects / POSIX process groups, keep Git hooks/fsmonitor disabled during workspace inspection, and reject symlink/reparse traversal when reading artifacts or serving asset packs.
 6. **Secret Hygiene:** Wrap tokens/passphrases in `RedactedSecret`, hash Companion passphrases with Argon2id, and never leak host paths, persona text, or secret user answers into logs or Remote Companion payloads.
 

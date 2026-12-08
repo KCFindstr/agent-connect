@@ -152,7 +152,6 @@ Click **Review folder** (in Setup, Project Showcase, or **Settings -> Harnesses 
 | **Full Control** *(per-seat explicit opt-in)* | All tool calls without prompting | Interactive user questions still reach you |
 
 - **Project Default Approval Mode:** Set a project-wide default mode in the Project Showcase to apply across active seats and new companions in that project.
-- **Inline Safety Gate:** Long or multi-line shell commands inside approval cards require scrolling to the end of the full command before **Approve** activates, preventing hidden trailing commands.
 - **Interactive Questions:** Multi-question cards support single-select, multi-select, freeform input, and masked secret fields (secret answers are never written to chat history or logs).
 
 ---
@@ -252,7 +251,7 @@ Remote Companion is **disabled by default** so your Guildhouse is only reachable
 ### Setting Up Remote Companion
 
 1. Connect your phone and computer to the same trusted Wi-Fi or local network. Direct HTTP is unencrypted.
-2. In **Settings → Remote Companion**, choose **Enable Companion**, then quit Agent Connect from the tray and reopen it. The desktop detects its private IPv4 address and shows the address your phone can open. If your firewall prompts, allow access on your private network.
+2. In **Settings → Remote Companion**, choose **Enable Companion**, then choose **Restart now**. The desktop detects its private IPv4 address, selects an available port, and shows the address your phone can open. If your firewall prompts, allow access on your private network.
 3. Set a passphrase, then choose **Pair a device**. Scan the QR code and enter the six-digit code and passphrase on your phone.
 4. Choose which approvals the phone may answer. The default allows low- and medium-risk approvals. **Read & stop only** keeps approvals on the desktop.
 
@@ -262,6 +261,7 @@ Use **Custom address** if you need to specify a different private IPv4 interface
 
 - Paired phones never receive local host filesystem paths, persona text, or raw tool outputs.
 - Remote devices cannot raise a seat or project's approval mode (only downgrade or stop).
+- A paired browser resumes its current session on refresh. Signing out ends the pairing and requires a new code.
 - Revoke any paired device immediately from **Settings -> Remote Companion -> Paired devices**; active WebSocket connections close instantaneously.
 
 ---

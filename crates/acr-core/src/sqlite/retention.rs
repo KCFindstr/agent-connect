@@ -116,7 +116,6 @@ impl SqliteStore {
             ("project_founding_requests", "NULL"),
             ("project_wake_buckets", "NULL"),
             ("quota_history", "observed_at"),
-            ("remote_approval_challenges", "NULL"),
             ("reward_events", "created_at"),
             ("seat_creation_requests", "NULL"),
             ("tool_calls", "started_at"),

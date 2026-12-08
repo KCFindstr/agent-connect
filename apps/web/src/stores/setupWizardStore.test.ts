@@ -15,7 +15,7 @@ function assert(condition: boolean, message: string): void {
 
 const pod = (id: string, patch: Partial<ProjectPod> = {}): ProjectPod => ({ id, orphanedAt: null, repoPath: null, ...patch }) as ProjectPod;
 const withProjects = (...projects: ProjectPod[]): CampusSnapshot => ({ projects, objects: [] }) as unknown as CampusSnapshot;
-const withCarpet = (id: string, ...projects: ProjectPod[]): CampusSnapshot => ({ projects, objects: [{ id: "carpet", projectId: id }] }) as unknown as CampusSnapshot;
+const withCarpet = (id: string, ...projects: ProjectPod[]): CampusSnapshot => ({ projects, objects: [{ id: "carpet", kind: "rug_pod", projectId: id }] }) as unknown as CampusSnapshot;
 
 export async function runSetupWizardTests(): Promise<{ passed: number }> {
   let passed = 0;
@@ -85,6 +85,15 @@ export async function runSetupWizardTests(): Promise<{ passed: number }> {
     wizard().close();
     useGuildStore.setState({ snapshot: withCarpet("p4", pod("p1"), pod("p4")) });
     assert(!wizard().open, "a closed wizard does not come back");
+    passed += 1;
+
+    await wizard().start("project");
+    const selected = wizard().projectId;
+    wizard().leaveForProject();
+    useUiStore.getState().setBuildMode(true);
+    useUiStore.getState().setBuildMode(false);
+    assert(wizard().open && wizard().step === "project" && wizard().projectId === selected && wizard().awaitingProject === null, "leaving Build Mode without placing a carpet returns to setup");
+    wizard().close();
     passed += 1;
 
     // Opening by itself: only in the app, once, and never over a working installation

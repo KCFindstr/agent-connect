@@ -2,7 +2,7 @@ import type { WhiteboardTaskStatus } from "@acr/shared-types";
 
 import { planRoomExpansion, ROOM_EXPAND_CHUNK_LIMIT } from "../features/build-mode/roomExpand";
 import { approvalAllowBlock, type ApprovalGateInput } from "../features/inspector/approvals/approvalGate";
-import { reviewIdentityKey, utf8ByteLength } from "../features/inspector/approvals/remotePolicy";
+import { utf8ByteLength } from "../features/inspector/approvals/remotePolicy";
 import { shouldAcceptSuggestion, shouldSendOnKeyDown } from "../features/inspector/composer/composerKeyPolicy";
 import { buildLocalPathSuggestions } from "../features/shared/localPathSuggestions";
 import { transitionsFor } from "../features/whiteboard/whiteboardMeta";
@@ -227,31 +227,19 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
     passed += 1;
   }
 
-  // 7. Only remote commands require acknowledgement and it belongs to the exact command.
+  // Long and multi-line commands follow the same approval policy as short ones.
   {
-    for (const [payload, renderedOverflow] of [
-      ["echo narrow", true],
-      ["echo ".repeat(120), false],
-      ["echo \u202Ehidden", false],
-      ["echo unmeasured", null],
-    ] as const) {
+    for (const payload of ["echo narrow", "echo ".repeat(120), "echo \u202Ehidden", "first\nsecond\nthird\nfourth"]) {
       const declaredByteLength = utf8ByteLength(payload);
-      const reviewKey = reviewIdentityKey("approval|digest|1|2", declaredByteLength, payload);
       const remote: ApprovalGateInput = {
-        payload, declaredByteLength, reviewKey, renderedOverflow,
-        remote: true, remotePolicy: "low_and_medium_only", riskClass: "low", hasBoundChallenge: true, acknowledgement: null,
+        payload, declaredByteLength,
+        remote: true, remotePolicy: "low_and_medium_only", riskClass: "low", hasFullView: true,
       };
-      const desktop = { ...remote, remote: false, hasBoundChallenge: false };
-      assert(approvalAllowBlock(desktop) === null, "desktop allows without acknowledgement");
-      assert(approvalAllowBlock({ ...desktop, declaredByteLength: declaredByteLength + 1 }) === "byte_length_mismatch", "desktop still verifies byte length");
-      assert(approvalAllowBlock(remote) === "review_required", "remote review requires acknowledgement");
-      const approved = { ...remote, acknowledgement: { key: reviewKey, payload } };
-      assert(approvalAllowBlock(approved) === null, "the exact acknowledged command allows submission");
-      assert(approvalAllowBlock({ ...approved, reviewKey: reviewIdentityKey("approval|digest|1|3", declaredByteLength, payload) }) === "review_required", "the next connection must review again");
-      assert(approvalAllowBlock({ ...approved, acknowledgement: { key: reviewKey, payload: payload.slice(1) } }) === "review_required", "the exact text must also match");
-      assert(approvalAllowBlock({ ...approved, declaredByteLength: declaredByteLength + 1 }) === "byte_length_mismatch", "acknowledgement cannot bypass byte length checks");
-      assert(approvalAllowBlock({ ...approved, hasBoundChallenge: false }) === "remote_view_required", "acknowledgement cannot bypass the challenge");
-      assert(approvalAllowBlock({ ...approved, remotePolicy: "read_and_stop_only" }) === "read_and_stop_only", "acknowledgement cannot bypass policy");
+      const desktop = { ...remote, remote: false, hasFullView: false };
+      assert(approvalAllowBlock(desktop) === null && approvalAllowBlock(remote) === null, "long commands can be approved");
+      assert(approvalAllowBlock({ ...remote, declaredByteLength: declaredByteLength + 1 }) === "byte_length_mismatch", "the canonical payload byte count must match");
+      assert(approvalAllowBlock({ ...remote, hasFullView: false }) === "remote_view_required", "remote approval needs the full request");
+      assert(approvalAllowBlock({ ...remote, remotePolicy: "read_and_stop_only" }) === "read_and_stop_only", "remote policy still applies");
     }
     passed += 1;
   }

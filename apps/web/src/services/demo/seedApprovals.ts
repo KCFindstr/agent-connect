@@ -162,7 +162,7 @@ export function seedQuestionApproval(locale: Locale = "en"): ApprovalRecord {
 }
 
 /** Authorized full-payload view (what `GET /api/v1/approvals/:id/payload` returns). */
-export function toFullPayloadView(approval: ApprovalRecord, challengeToken: string): ApprovalFullPayloadView {
+export function toFullPayloadView(approval: ApprovalRecord): ApprovalFullPayloadView {
   return {
     approvalId: approval.approvalId,
     seatId: approval.seatId,
@@ -177,6 +177,5 @@ export function toFullPayloadView(approval: ApprovalRecord, challengeToken: stri
     allowedChoices: [...approval.allowedChoices],
     ...(approval.requestPayload ? { payload: approval.requestPayload } : {}),
     expiresAt: approval.expiresAt,
-    remoteChallengeToken: challengeToken,
   };
 }

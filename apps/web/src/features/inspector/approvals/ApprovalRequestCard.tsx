@@ -1,7 +1,7 @@
 /**
  * Routes one pending request to the right card by its tagged variant (P0-06):
  *   · `user_input_questions` → `QuestionCard` (never rendered as a tool approval), under the same
- *     remote policy, challenge, and allowed-choice rules as tool approvals;
+ *     remote policy and allowed-choice rules as tool approvals;
  *   · `tool_approval`, or a full desktop record → `ToolApprovalCard` with the vendor's real choices;
  *   · a Companion summary whose variant is still unknown → `ToolApprovalCard` in its explicit
  *     "load the full request" state, which never offers fabricated choices.

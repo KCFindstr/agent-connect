@@ -31,29 +31,37 @@ export function repositoryNote(inspection: RepositoryInspection): { key: Transla
   return inspection.dirty === false ? [head, { key: "setup.project.clean", tone: "ok" }] : [head];
 }
 
-export type TestPhase = "sending" | "working" | "approval" | "answered" | "failed";
+export type TestPhase = "sending" | "queued" | "working" | "approval" | "answered" | "failed";
 
 export interface TestProgress {
   phase: TestPhase;
-  /** Her answer so far. */
   text: string;
 }
 
-export interface TestRun {
-  sentAt: number;
-  accepted: boolean | null;
-  /** Entries that were in the chat before the prompt went out. */
-  before: ReadonlySet<string>;
-}
-
-/** Follows one test prompt through the chat. */
-export function testProgress(run: TestRun, thread: readonly ChatEntry[], rejected: boolean, pendingApproval: boolean): TestProgress {
-  const replies = thread.flatMap((entry) => (entry.kind === "message" && entry.author === "agent" && !run.before.has(entry.id) ? [entry] : []));
-  const last = replies[replies.length - 1];
-  const text = last?.text ?? "";
-  if (rejected || run.accepted === false) return { phase: "failed", text };
-  if (last && (last.turnStatus === "failed" || last.turnStatus === "interrupted" || last.turnStatus === "indeterminate")) return { phase: "failed", text };
-  if (last && text.trim() !== "" && last.turnStatus !== "streaming") return { phase: "answered", text };
+/** Follow the user message for this request, then only replies from its turn. */
+export function testProgress(
+  clientRequestId: string,
+  accepted: boolean | null,
+  thread: readonly ChatEntry[],
+  pendingApproval: boolean,
+  queued = false,
+  activeTurnId?: string | null,
+): TestProgress {
+  const prompt = thread.find((entry) =>
+    entry.kind === "message" && entry.author === "human" && entry.clientRequestId === clientRequestId,
+  );
+  const reply = [...thread].reverse().find((entry) =>
+    entry.kind === "message" && entry.author === "agent" && entry.turnId !== undefined &&
+    (entry.turnId === prompt?.turnId || entry.turnId === activeTurnId) && !entry.rewoundAt,
+  );
+  const text = reply?.kind === "message" ? reply.text : "";
+  const status = reply?.turnStatus ?? prompt?.turnStatus;
+  const failed = (value: ChatEntry["turnStatus"]): boolean => value === "failed" || value === "interrupted" || value === "indeterminate";
+  if (accepted === false || (prompt?.kind === "message" && (prompt.delivery === "failed" || prompt.delivery === "unknown")) ||
+      failed(prompt?.turnStatus) || failed(status)) return { phase: "failed", text };
+  if (reply && text.trim() !== "" && status !== "streaming") return { phase: "answered", text };
+  if (status === "completed") return { phase: "failed", text };
   if (pendingApproval) return { phase: "approval", text };
-  return { phase: run.accepted === null ? "sending" : "working", text };
+  if (queued || (prompt?.kind === "message" && prompt.delivery === "queued")) return { phase: "queued", text };
+  return { phase: accepted === null ? "sending" : "working", text };
 }

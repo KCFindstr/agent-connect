@@ -34,7 +34,13 @@ export function createChatProjection() {
     shouldPublish(entry: ChatWireEntry): boolean {
       if (!shouldShow(entry)) return false;
       const previous = live.get(entry.id);
-      if (previous && comparableTime(previous.updatedAt) >= comparableTime(entry.updatedAt)) return false;
+      if (previous) {
+        const oldTime = comparableTime(previous.updatedAt);
+        const newTime = comparableTime(entry.updatedAt);
+        const settledUserEntry = previous.kind === "user" && entry.kind === "user" &&
+          previous.turnStatus === "streaming" && entry.turnStatus !== "streaming";
+        if (oldTime > newTime || (oldTime === newTime && !settledUserEntry)) return false;
+      }
       live.delete(entry.id);
       live.set(entry.id, entry);
       if (live.size > MAX_LOCAL_REQUESTS) {

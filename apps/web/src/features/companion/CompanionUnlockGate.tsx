@@ -1,18 +1,7 @@
-/**
- * Pocket Companion lock screen.
- *
- * Live Companion (P0-05, P1-01): the ONLY ways in are daemon-verified: device enrollment
- * (passphrase + daemon-issued challenge + 6-digit code → `POST /api/v1/auth/enroll`) or a server
- * session check while this tab still holds its in-memory write key. Success rehydrates the store at
- * once; any later `401` / revocation returns here. There is no browser-side passphrase or passkey
- * shortcut.
- *
- * Preview (manual lock on the desktop app or the Demo Sandbox): an unmistakably badged rehearsal:
- * nothing is verified and nothing is granted.
- */
-import { KeyRound, LockKeyholeOpen, RefreshCw, Smartphone, X } from "lucide-react";
+/** Pair or resume a Companion session. Desktop and Demo use the same screen as a preview. */
+import { KeyRound, LockKeyholeOpen, Smartphone, X } from "lucide-react";
 import type { ReactElement } from "react";
-import { useId, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useImeGuard, useRegisterFocusScope } from "../../hooks";
@@ -22,7 +11,7 @@ import { useCompanionConfigStore, useGuildStore, useUiStore } from "../../stores
 import { GuildAssetIcon, GuildBadge, GuildButton, GuildPanel, GuildTextField } from "../../ui";
 import { LanguageMenu } from "../hud/LanguageMenu";
 import { useNow } from "../shared/useNow";
-import { canResumeSession, challengeFromLocation, enrollThisDevice, resumeServerSession } from "./unlockFlow";
+import { challengeFromLocation, clearPairingLink, enrollThisDevice, resumeServerSession } from "./unlockFlow";
 
 const MAX_ATTEMPTS = 5;
 const COOLDOWN_MS = 30_000;
@@ -49,7 +38,7 @@ export function CompanionUnlockGate(): ReactElement {
   const [failures, setFailures] = useState(0);
   const [cooldownUntil, setCooldownUntil] = useState(0);
   const coolingDown = cooldownUntil > now;
-  const resumable = live && canResumeSession();
+  const [resuming, setResuming] = useState(live && challengeId === null);
 
   const fail = (message: string): void => {
     setError(message);
@@ -63,7 +52,7 @@ export function CompanionUnlockGate(): ReactElement {
     }
   };
 
-  const succeed = async (): Promise<void> => {
+  const succeed = useCallback(async (): Promise<void> => {
     setPassphrase("");
     setCode("");
     setError(null);
@@ -72,7 +61,20 @@ export function CompanionUnlockGate(): ReactElement {
     const rehydrated = live ? rehydrate() : Promise.resolve();
     setCompanionUnlocked(true);
     await rehydrated;
-  };
+  }, [live, rehydrate, setCompanionUnlocked]);
+
+  useEffect(() => {
+    if (!live || challengeId !== null || !resuming) return;
+    let active = true;
+    void resumeServerSession().then(async (resumed) => {
+      if (!active) return;
+      setResuming(false);
+      if (resumed) await succeed();
+    }).catch(() => {
+      if (active) setResuming(false);
+    });
+    return () => { active = false; };
+  }, [live, challengeId, resuming, succeed]);
 
   const enroll = async (): Promise<void> => {
     if (busy || coolingDown || !passphrase) return;
@@ -92,18 +94,12 @@ export function CompanionUnlockGate(): ReactElement {
       if (pairing && code === pairing.sixDigitCode) await succeed();
       else fail(t("unlock.codeMismatch"));
     } catch (caught) {
-      fail(toDaemonClientError(caught).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const resume = async (): Promise<void> => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      if (await resumeServerSession()) await succeed();
-      else fail(t("unlock.sessionExpired"));
+      const rejection = toDaemonClientError(caught);
+      if (live && rejection.code === "CONFLICT") {
+        clearPairingLink();
+        setError(t("unlock.newCode"));
+        setCode("");
+      } else fail(rejection.message);
     } finally {
       setBusy(false);
     }
@@ -128,11 +124,6 @@ export function CompanionUnlockGate(): ReactElement {
             <p className="text-[12px] text-ink-soft">{t("unlock.previewNote")}</p>
           </div>
         )}
-        {resumable ? (
-          <GuildButton variant="mint" block leadingIcon={<RefreshCw />} loading={busy} onClick={() => void resume()}>
-            {t("unlock.resume")}
-          </GuildButton>
-        ) : null}
         {showEnrollment ? <form className="flex flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void enroll())}>
           <p className="flex items-center gap-1.5 text-[12.5px] font-bold text-ink-soft">
             <Smartphone size={14} aria-hidden="true" />
@@ -165,7 +156,7 @@ export function CompanionUnlockGate(): ReactElement {
             {t("unlock.enroll")}
           </GuildButton>
         </form> : (
-          <p className="text-[12.5px] text-ink-soft" role={error ? "alert" : undefined}>{error ?? t("unlock.scanFirst")}</p>
+          <p className="text-[12.5px] text-ink-soft" role={error ? "alert" : "status"}>{error ?? t(resuming ? "unlock.resuming" : "unlock.scanFirst")}</p>
         )}
         {live ? null : (
           <GuildButton size="sm" variant="ghost" leadingIcon={<X />} onClick={() => setCompanionLockPreview(false)} className="self-center">

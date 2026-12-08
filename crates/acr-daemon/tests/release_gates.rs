@@ -324,7 +324,6 @@ async fn g2_stale_approval_fencing() {
                 choice: ApprovalChoice::AllowOnce,
                 resolution: None,
                 canonical_action_digest: approval.canonical_action_digest.clone(),
-                remote_challenge_token: None,
                 client_request_id: "dec-1".into(),
             },
         )
@@ -355,7 +354,6 @@ async fn g2_stale_approval_fencing() {
                 choice: ApprovalChoice::AllowOnce,
                 resolution: None,
                 canonical_action_digest: approval.canonical_action_digest,
-                remote_challenge_token: None,
                 client_request_id: "dec-2".into(),
             },
         )
@@ -530,7 +528,6 @@ async fn g4_concurrent_approvals_and_cas_race() {
             choice: ApprovalChoice::AllowOnce,
             resolution: None,
             canonical_action_digest: a2.canonical_action_digest.clone(),
-            remote_challenge_token: None,
             client_request_id: "race-1".into(),
         },
     );
@@ -546,7 +543,6 @@ async fn g4_concurrent_approvals_and_cas_race() {
             choice: ApprovalChoice::RejectOnce,
             resolution: None,
             canonical_action_digest: a2.canonical_action_digest.clone(),
-            remote_challenge_token: None,
             client_request_id: "race-2".into(),
         },
     );
@@ -572,7 +568,6 @@ async fn g4_concurrent_approvals_and_cas_race() {
                 choice: ApprovalChoice::AllowOnce,
                 resolution: None,
                 canonical_action_digest: a1.canonical_action_digest,
-                remote_challenge_token: None,
                 client_request_id: "race-3".into(),
             },
         )
@@ -1676,7 +1671,7 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
         .await
         .unwrap();
 
-    // Fetch full payload for Low-risk approval -> mints single-use challenge token with no-store.
+    // Fetch full payload for Low-risk approval -> returns canonical payload with no-store.
     let payload_resp = router
         .clone()
         .oneshot(
@@ -1701,7 +1696,7 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
         .await
         .unwrap();
     let p_json: Value = serde_json::from_slice(&p_bytes).unwrap();
-    let challenge_tok = p_json["remoteChallengeToken"].as_str().unwrap().to_string();
+    assert_eq!(p_json["canonicalActionDigest"], low_app.canonical_action_digest);
 
     // Separate checks: wrong Origin WITH valid CSRF -> 403, AND valid Origin WITHOUT CSRF -> 403 (P1-19).
     let dec_low_body = json!({
@@ -1712,7 +1707,6 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
         "connGen": 1,
         "choice": "allow_once",
         "canonicalActionDigest": low_app.canonical_action_digest,
-        "remoteChallengeToken": challenge_tok,
         "clientRequestId": "g11-dec-1"
     });
     let wrong_origin = router
@@ -1759,7 +1753,6 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
         "connGen": 1,
         "choice": "allow_once",
         "canonicalActionDigest": high_app.canonical_action_digest,
-        "remoteChallengeToken": "unused",
         "clientRequestId": "g11-dec-high"
     });
     let high_resp = router
@@ -1780,7 +1773,7 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
         .unwrap();
     assert_eq!(high_resp.status(), StatusCode::FORBIDDEN);
 
-    // Low-risk approval with valid CSRF + single-use challenge token -> 204 No Content!
+    // Low-risk approval with valid CSRF is accepted.
     let low_ok = router
         .clone()
         .oneshot(
@@ -1809,7 +1802,6 @@ async fn g11_remote_companion_auth_csrf_revocation_and_approval_replay() {
         "connGen": 1,
         "choice": "allow_once",
         "canonicalActionDigest": low_app.canonical_action_digest,
-        "remoteChallengeToken": challenge_tok,
         "clientRequestId": "g11-dec-replay-different-id"
     });
     let replay_resp = router
@@ -2100,7 +2092,6 @@ async fn p0_04_approval_delivery_state_is_honest_and_idempotent() {
                     contains_secret: false,
                 }),
                 canonical_action_digest: app.canonical_action_digest.clone(),
-                remote_challenge_token: None,
                 client_request_id: "p0-04-bad".into(),
             },
         )
@@ -2117,7 +2108,6 @@ async fn p0_04_approval_delivery_state_is_honest_and_idempotent() {
         choice: ApprovalChoice::AllowOnce,
         resolution: None,
         canonical_action_digest: app.canonical_action_digest.clone(),
-        remote_challenge_token: None,
         client_request_id: "p0-04-ok-1".into(),
     };
     daemon
@@ -2136,7 +2126,6 @@ async fn p0_04_approval_delivery_state_is_honest_and_idempotent() {
         .get_approval_full_payload(&Principal::Desktop, "app-p0-04")
         .await
         .unwrap();
-    assert!(stored.remote_challenge_token.is_empty());
     assert_eq!(stored.canonical_action_digest, app.canonical_action_digest);
     let remote = Principal::RemoteDevice {
         device_id: "decided-payload-device".into(),
@@ -2482,7 +2471,6 @@ async fn r3_p0_04_approval_retry_mutation_rejected_and_snapshot_hydrated() {
             choice: ApprovalChoice::AllowOnce,
         }),
         canonical_action_digest: app.canonical_action_digest.clone(),
-        remote_challenge_token: None,
         client_request_id: "r3-04-idem".into(),
     };
     let out1 = daemon
@@ -2564,7 +2552,6 @@ async fn r3_p0_04_approval_retry_mutation_rejected_and_snapshot_hydrated() {
                     contains_secret: false,
                 }),
                 canonical_action_digest: q_app.canonical_action_digest.clone(),
-                remote_challenge_token: None,
                 client_request_id: "r3-secret-bad".into(),
             },
         )
@@ -2581,7 +2568,7 @@ async fn r3_p0_04_approval_retry_mutation_rejected_and_snapshot_hydrated() {
 
 /// R3 P0-07 Regression: Enrolling client CANNOT drop mandatory desktop `project:` / `seat:`
 /// restrictions by requesting only action scopes; seat-only grants are denied global admin
-/// routes, unrelated whiteboards, and unauthorized approval challenge minting.
+/// routes, unrelated whiteboards, and unauthorized approval payload reads.
 #[tokio::test]
 async fn r3_p0_07_enrollment_preserves_mandatory_resource_scopes() {
     let origin = "https://r3-scoped.example.test";
@@ -2716,7 +2703,7 @@ async fn r3_p0_07_enrollment_preserves_mandatory_resource_scopes() {
     }
 
     // Requesting approval full payload for ANOTHER seat (`seat-gpt-lead`) MUST return 403
-    // WITHOUT minting any row in `remote_approval_challenges`!
+    //.
     daemon
         .store()
         .record_harness_session(
@@ -2759,16 +2746,6 @@ async fn r3_p0_07_enrollment_preserves_mandatory_resource_scopes() {
         .await
         .unwrap();
     assert_eq!(bad_payload.status(), StatusCode::FORBIDDEN);
-    let minted_challenges: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM remote_approval_challenges WHERE approval_id = 'app-r3-other-seat'",
-    )
-    .fetch_one(daemon.db_pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        minted_challenges, 0,
-        "unauthorized scope must never mint a remote approval challenge"
-    );
 }
 
 /// R3 P0-06 -> P1 Regression: Rejects `< 2048`-bit RSA keys and duplicate `kid` entries in JWKS.
@@ -3249,7 +3226,7 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
     // Full payload view ALSO carries full `payload` and `allowed_choices` (FE-P0-06).
     let full = daemon
         .store()
-        .read_approval_full_payload_for_session(&Principal::Desktop, "appr-r4-tool", None)
+        .read_approval_full_payload(&Principal::Desktop, "appr-r4-tool")
         .await
         .unwrap();
     assert_eq!(
@@ -3281,16 +3258,14 @@ async fn r4_p0_04_user_input_deny_blocked_external_resolution_and_fe_p0_06_paylo
             contains_secret: false,
         }),
         canonical_action_digest: question_approval.canonical_action_digest.clone(),
-        remote_challenge_token: None,
         client_request_id: "r4-bad-user-input-cancel".into(),
     };
     let rej = daemon
         .store()
-        .decide_pending_approval_with_session(
+        .decide_pending_approval(
             &Principal::Desktop,
             &bad_req,
             RemoteApprovalPolicy::ReadAndStopOnly,
-            None,
         )
         .await
         .expect_err("UserInput resolution paired with Cancel MUST be rejected (P0-04)");
@@ -11730,11 +11705,39 @@ async fn local_companion_serves_http_and_authenticates_the_private_origin() {
     let cookie = enrolled.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(cookie.contains("HttpOnly; SameSite=Strict"));
     assert!(!cookie.contains("Secure"));
-    let snapshot = router.oneshot(Request::get("/api/v1/snapshot")
+    let snapshot = router.clone().oneshot(Request::get("/api/v1/snapshot")
         .header(header::HOST, authority)
         .header(header::COOKIE, cookie.split(';').next().unwrap())
         .body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(snapshot.status(), StatusCode::OK);
+    let cookie_pair = cookie.split(';').next().unwrap();
+    let request = |path: &str, origin: &str| Request::post(path)
+        .header(header::HOST, authority)
+        .header(header::ORIGIN, origin)
+        .header(header::COOKIE, cookie_pair);
+    let wrong_origin = router.clone().oneshot(request("/api/v1/auth/session", "http://192.168.1.21:41732")
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
+    let resumed = router.clone().oneshot(request("/api/v1/auth/session", &origin)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(resumed.status(), StatusCode::OK);
+    assert_eq!(resumed.headers()[header::CACHE_CONTROL], "no-store");
+    let body = axum::body::to_bytes(resumed.into_body(), 8192).await.unwrap();
+    let session: Value = serde_json::from_slice(&body).unwrap();
+    let csrf = session["csrfToken"].as_str().unwrap();
+    let device_id = session["deviceId"].as_str().unwrap();
+    let no_csrf = router.clone().oneshot(request("/api/v1/auth/logout", &origin)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+    let signed_out = router.clone().oneshot(request("/api/v1/auth/logout", &origin)
+        .header("x-acr-csrf", csrf).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(signed_out.status(), StatusCode::NO_CONTENT);
+    assert!(signed_out.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+    let replay = router.oneshot(Request::get("/api/v1/snapshot")
+        .header(header::HOST, authority).header(header::COOKIE, cookie_pair)
+        .body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert!(daemon.store().get_active_device(device_id).await.unwrap().is_none());
     daemon.graceful_shutdown().await.unwrap();
     drop(daemon);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -12345,33 +12348,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
         .await
         .unwrap();
 
-    // Mint server-issued challenge tokens via authorized full payload views.
-    let fetch_challenge = |approval_id: String| {
-        let router = router.clone();
-        let cookie = format!("acr_session={}", sess_starter.session_cookie_value);
-        async move {
-            let resp = router
-                .oneshot(
-                    Request::builder()
-                        .method(Method::GET)
-                        .uri(format!("/api/v1/approvals/{approval_id}/payload"))
-                        .header(header::COOKIE, cookie)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-                .await
-                .unwrap();
-            let view: Value = serde_json::from_slice(&bytes).unwrap();
-            view["remoteChallengeToken"].as_str().unwrap().to_string()
-        }
-    };
-    let high_token = fetch_challenge("app-stepup-high".into()).await;
-    let med_token = fetch_challenge("app-stepup-med".into()).await;
-
     // 10a. Remote high-risk Allow under AllowAll + requireStepUpForHighRisk=true MUST fail closed (403 Forbidden).
     let high_allow_resp = router
         .clone()
@@ -12397,7 +12373,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
                         choice: ApprovalChoice::AllowOnce,
                         resolution: None,
                         canonical_action_digest: high_app.canonical_action_digest.clone(),
-                        remote_challenge_token: Some(high_token.clone()),
                         client_request_id: "req-stepup-high-allow-1".into(),
                     })
                     .unwrap(),
@@ -12416,19 +12391,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
         .unwrap();
     let high_allow_err: Value = serde_json::from_slice(&high_allow_body).unwrap();
     assert_eq!(high_allow_err.get("code"), Some(&json!("FORBIDDEN")));
-
-    // Challenge token MUST NOT have been consumed by the rejected step-up attempt!
-    let consumed_at: Option<i64> = sqlx::query_scalar(
-        "SELECT consumed_at_ms FROM remote_approval_challenges WHERE challenge_token = ?",
-    )
-    .bind(&high_token)
-    .fetch_one(daemon.store().pool())
-    .await
-    .unwrap();
-    assert!(
-        consumed_at.is_none(),
-        "rejected high-risk step-up attempt MUST NOT consume the single-use challenge token"
-    );
 
     // 10b. Remote medium-risk Allow STILL succeeds under AllowAll + requireStepUpForHighRisk=true.
     let med_allow_resp = router
@@ -12455,7 +12417,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
                         choice: ApprovalChoice::AllowOnce,
                         resolution: None,
                         canonical_action_digest: med_app.canonical_action_digest.clone(),
-                        remote_challenge_token: Some(med_token),
                         client_request_id: "req-stepup-med-allow-1".into(),
                     })
                     .unwrap(),
@@ -12491,7 +12452,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
                         choice: ApprovalChoice::RejectOnce,
                         resolution: None,
                         canonical_action_digest: high_deny_app.canonical_action_digest.clone(),
-                        remote_challenge_token: None,
                         client_request_id: "req-stepup-high-deny-1".into(),
                     })
                     .unwrap(),
@@ -12503,7 +12463,7 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
     assert_eq!(high_deny_resp.status(), StatusCode::ACCEPTED);
 
     // 10c-ii. R4 P2 #1: Under `LowAndMediumOnly` + `requireStepUpForHighRisk: true`, high-risk
-    //         step-up precedence STILL returns 403 FORBIDDEN (NOT POLICY_DENIED) without burning token!
+    //         step-up precedence STILL returns 403 FORBIDDEN (NOT POLICY_DENIED).
     let mut low_med_settings = daemon.get_settings().await.unwrap();
     low_med_settings.remote_approval_policy = RemoteApprovalPolicy::LowAndMediumOnly;
     daemon.update_settings(&low_med_settings).await.unwrap();
@@ -12531,7 +12491,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
                         choice: ApprovalChoice::AllowOnce,
                         resolution: None,
                         canonical_action_digest: high_app.canonical_action_digest.clone(),
-                        remote_challenge_token: Some(high_token.clone()),
                         client_request_id: "req-stepup-high-overlap-1".into(),
                     })
                     .unwrap(),
@@ -12550,16 +12509,8 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
         Some(&json!("FORBIDDEN")),
         "requireStepUpForHighRisk MUST take precedence over low_and_medium_only"
     );
-    let consumed_after_overlap: Option<i64> = sqlx::query_scalar(
-        "SELECT consumed_at_ms FROM remote_approval_challenges WHERE challenge_token = ?",
-    )
-    .bind(&high_token)
-    .fetch_one(daemon.store().pool())
-    .await
-    .unwrap();
-    assert!(consumed_after_overlap.is_none());
 
-    // 10d. Desktop high-risk Allow STILL succeeds on the unconsumed pending approval!
+    // 10d. Desktop high-risk Allow STILL succeeds on the pending approval!
     daemon
         .decide_approval(
             &Principal::Desktop,
@@ -12573,7 +12524,6 @@ async fn companion_project_summary_ignores_caps_and_keeps_scoped_rug_bounds() {
                 choice: ApprovalChoice::AllowOnce,
                 resolution: None,
                 canonical_action_digest: high_app.canonical_action_digest.clone(),
-                remote_challenge_token: None,
                 client_request_id: "req-stepup-desktop-allow-1".into(),
             },
         )
@@ -15968,7 +15918,6 @@ async fn activity_records_turn_lifecycle_and_deduplicates_approval_decisions() {
         choice: acr_core::runtime::ApprovalChoice::AllowOnce,
         resolution: None,
         canonical_action_digest: app.canonical_action_digest.clone(),
-        remote_challenge_token: None,
         client_request_id: "act-app-retry-1".into(),
     };
     daemon

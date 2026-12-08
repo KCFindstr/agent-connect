@@ -364,14 +364,9 @@ export function buildOperationAdmissionRequest(
   return preparePromptSubmission(params).request;
 }
 
-export function preparePromptSubmission(params: BuildOperationAdmissionRequestParams): {
-  request: OperationAdmissionRequest;
-  contextFits: boolean;
-} {
-  const attachmentIds = [...new Set((params.attachmentIds ?? []).filter((id) => id.length > 0))];
-  const mentions: FileMention[] = [...new Set((params.fileMentions ?? []).filter((path) => path.length > 0))].map(
-    (path) => ({ path }),
-  );
+type ReviewContext = Pick<BuildOperationAdmissionRequestParams, "artifactMentions" | "lineComments" | "imageAnnotations">;
+
+function prepareAttributedContext(params: ReviewContext & Pick<BuildOperationAdmissionRequestParams, "extraAttributedContext">) {
   const uniqueArtifactRefs: ArtifactDraftRef[] = [];
   const seenArtifactIds = new Set<string>();
   for (const ref of params.artifactMentions ?? []) {
@@ -398,6 +393,40 @@ export function preparePromptSubmission(params: BuildOperationAdmissionRequestPa
     return capped?.content === block.content && capped.sourceLabel === block.sourceLabel;
   });
 
+  return { artifactMentions, attributedContext, contextFits };
+}
+
+export function reviewContextFits(review: ReviewContext): boolean {
+  return prepareAttributedContext(review).contextFits;
+}
+
+export function firstReviewBatch(review: Required<ReviewContext>) {
+  const { artifactMentions, lineComments, imageAnnotations } = review;
+  const items = [...lineComments, ...imageAnnotations];
+  const referenced = new Set(items.map(({ artifactId }) => artifactId));
+  const standalone = new Set(artifactMentions.filter(({ artifactId }) => !referenced.has(artifactId)).map(({ artifactId }) => artifactId));
+  for (let count = Math.min(items.length, MAX_ATTRIBUTED_BLOCKS); count > 0; count -= 1) {
+    const included = new Set(items.slice(0, count).map(({ artifactId }) => artifactId));
+    const batch = {
+      count,
+      artifactMentions: artifactMentions.filter(({ artifactId }) => included.has(artifactId) || standalone.has(artifactId)),
+      lineComments: lineComments.slice(0, count),
+      imageAnnotations: imageAnnotations.slice(0, Math.max(0, count - lineComments.length)),
+    };
+    if (reviewContextFits(batch)) return batch;
+  }
+  return null;
+}
+
+export function preparePromptSubmission(params: BuildOperationAdmissionRequestParams): {
+  request: OperationAdmissionRequest;
+  contextFits: boolean;
+} {
+  const attachmentIds = [...new Set((params.attachmentIds ?? []).filter((id) => id.length > 0))];
+  const mentions: FileMention[] = [...new Set((params.fileMentions ?? []).filter((path) => path.length > 0))].map(
+    (path) => ({ path }),
+  );
+  const { artifactMentions, attributedContext, contextFits } = prepareAttributedContext(params);
   const request: OperationAdmissionRequest = {
     clientRequestId: params.clientRequestId,
     target: params.target,

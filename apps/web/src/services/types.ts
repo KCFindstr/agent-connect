@@ -390,7 +390,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   invokeCommand(request: CommandInvokeRequest): Promise<CommandInvokeResponse>;
   admitOperation(request: OperationAdmissionRequest): Promise<OperationAdmissionAck>;
   getApprovalPayload(approvalId: string): Promise<ApprovalFullPayloadView>;
-  decideApproval(request: ApprovalDecisionRequest): Promise<ApprovalDeliveryOutcome>;
+  decideApproval(request: ApprovalDecisionRequest, previewRemote?: boolean): Promise<ApprovalDeliveryOutcome>;
   setProjectApprovalMode(projectId: ProjectId, mode: ApprovalMode | null): Promise<ProjectApprovalModeOutcome>;
   setSeatApprovalMode(seatId: SeatId, approvalMode: ApprovalMode): Promise<ApprovalModeOutcome>;
   setSeatAutonomyMode(seatId: SeatId, autonomyMode: AutonomyMode): Promise<void>;
@@ -489,7 +489,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   undoBuildEdit(expectedUndoId?: BuildUndoEntry["undoId"]): Promise<BuildUndoEntry | null>;
   /** Found a Project Pod (sandbox only until the daemon exposes pod creation). */
   createProjectPod(draft: ProjectPodDraft, clientRequestId?: string): Promise<ProjectPod>;
-  abandonProjectPod?(projectId: ProjectId): Promise<void>;
+  abandonProjectPod(projectId: ProjectId): Promise<void>;
   /** Seat a companion at a station or move it across pods (sandbox only for now). */
   relocateSeat(request: SeatRelocationRequest): Promise<SeatInstance>;
   showDesktopNotification(request: TauriArgs<"show_desktop_notification">): Promise<TauriResult<"show_desktop_notification">>;

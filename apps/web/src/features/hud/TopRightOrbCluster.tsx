@@ -15,6 +15,7 @@ import {
   EyeOff,
   FolderKanban,
   Hammer,
+  LogOut,
   Map as MapIcon,
   Search,
   Settings,
@@ -31,6 +32,7 @@ import { useGuildStore, useUiStore, useUpdateStore } from "../../stores";
 import { GuildButton, GuildTooltip } from "../../ui";
 import { HudOrbButton } from "./HudOrbButton";
 import { LanguageMenu } from "./LanguageMenu";
+import { useCompanionSignOut } from "../companion/useCompanionSignOut";
 
 export interface TopRightOrbClusterProps {
   /** Optional Activity Drawer open state (wired by coordinator). */
@@ -90,6 +92,8 @@ export function TopRightOrbCluster({
   onToggleActivity,
 }: TopRightOrbClusterProps = {}): ReactElement {
   const { t } = useI18n();
+  const liveCompanion = useGuildStore((state) => state.transportMode === "companion");
+  const { ask, dialog } = useCompanionSignOut();
   const projectShowcaseOpen = useUiStore((state) => state.projectShowcaseOpen);
   const buildModeEnabled = useUiStore((state) => state.buildModeEnabled);
   const minimapOpen = useUiStore((state) => state.minimapOpen);
@@ -159,10 +163,10 @@ export function TopRightOrbCluster({
       ) : null}
       <div role="group" aria-label={t("hud.rail.system")} className="pcr-hud-rail-group pointer-events-auto">
         <HudOrbButton
-          label={activeDevices > 0 ? t("hud.companion.on", { count: activeDevices }) : t("hud.companion.off")}
-          icon={Smartphone}
-          statusDot={activeDevices > 0}
-          onClick={() => ui().setSettingsOpen(true, "companion")}
+          label={liveCompanion ? t("pocket.signOut") : activeDevices > 0 ? t("hud.companion.on", { count: activeDevices }) : t("hud.companion.off")}
+          icon={liveCompanion ? LogOut : Smartphone}
+          statusDot={!liveCompanion && activeDevices > 0}
+          onClick={liveCompanion ? ask : () => ui().setSettingsOpen(true, "companion")}
         />
         {canSearch ? <HudOrbButton label={`${t("search.title")} (Ctrl+Shift+F)`} icon={Search} aria-keyshortcuts="Control+Shift+F Meta+Shift+F" onClick={() => ui().setSearchOpen(true)} /> : null}
         <HudOrbButton label={`${t("hud.openPalette")} (Ctrl+K)`} icon={Command} aria-keyshortcuts="Control+K Meta+K" onClick={() => ui().setPaletteOpen(true)} />
@@ -173,6 +177,7 @@ export function TopRightOrbCluster({
           onClick={() => ui().setSettingsOpen(true)}
         />
         <LanguageMenu />
+        {liveCompanion ? dialog : null}
       </div>
     </div>
   );

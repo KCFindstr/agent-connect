@@ -1,9 +1,9 @@
 /**
- * Desktop-only actions on a workspace path: copy its absolute path, open it in the user's editor, or
+ * Desktop-only actions on a workspace path: copy its absolute path, open it with the system default app, or
  * reveal it in the OS file manager. Every surface gates on `capabilities.workspacePathActions` so the
  * Remote Companion and Demo Sandbox simply omit them.
  */
-import editorExtensions from "../../../../../packages/shared-types/src/editorExtensions.json";
+import { workspaceOpenFormats } from "@acr/shared-types";
 import type { ProjectId, SeatId, WorkspacePathMode } from "@acr/shared-types";
 import { ClipboardCopy, FolderOpen, SquareArrowOutUpRight, type LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
@@ -28,10 +28,10 @@ export const WORKSPACE_PATH_ACTIONS: readonly { id: WorkspacePathActionId; icon:
 ];
 
 export function workspacePathActions(relPath: string) {
-  const filename = relPath.split(/[\\/]/).at(-1) ?? "";
+  const filename = (relPath.split(/[\\/]/).at(-1) ?? "").toLowerCase();
   const dot = filename.lastIndexOf(".");
-  const editable = dot > 0 && editorExtensions.includes(filename.slice(dot + 1).toLowerCase());
-  return WORKSPACE_PATH_ACTIONS.filter(({ id }) => id !== "openInEditor" || editable);
+  const canOpen = workspaceOpenFormats.filenames.includes(filename) || (dot > 0 && workspaceOpenFormats.extensions.includes(filename.slice(dot + 1)));
+  return WORKSPACE_PATH_ACTIONS.filter(({ id }) => id !== "openInEditor" || canOpen);
 }
 
 const OPEN_MODE: Readonly<Record<Exclude<WorkspacePathActionId, "copyFullPath">, WorkspacePathMode>> = {

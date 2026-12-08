@@ -102,6 +102,7 @@
     "allow-update-settings",
     "allow-get-companion-setup",
     "allow-save-companion-setup",
+    "allow-restart-for-companion",
     "allow-set-companion-passphrase",
     "allow-create-pairing-challenge",
     "allow-interrupt-turn",

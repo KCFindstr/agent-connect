@@ -3,7 +3,7 @@
  *
  * Snapshot ordering (P1-15): transports already coalesce and generation-fence their own refreshes;
  * the store additionally drops any snapshot from an older `daemonEpoch` and, on an epoch change,
- * forgets epoch-bound approval views (their challenge tokens and digests belong to the old daemon).
+ * forgets approval views from the previous daemon epoch.
  */
 import type { CampusSnapshot, CommandCatalog, GuildSettings, ProjectId, SeatId } from "@acr/shared-types";
 

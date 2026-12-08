@@ -681,23 +681,24 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, userPaused: stopped }));
   };
 
-  const publishPrompt = (request: OperationAdmissionRequest, operationId: string, attachments: PromptAttachment[], turnId = operationId): void => {
+  const publishPrompt = (request: OperationAdmissionRequest, operationId: string, attachments: PromptAttachment[], turnId = operationId, failed = false): void => {
     if (request.input.kind !== "literal_prompt") return;
     scheduler.upsertChat(threadKeyForTarget(request.target), {
-      ...humanMessage(request.input.text, "delivered"), id: operationId, turnId, clientRequestId: request.clientRequestId, attachments,
+      ...humanMessage(request.input.text, failed ? "failed" : "delivered"), id: operationId, turnId, clientRequestId: request.clientRequestId, attachments,
     });
   };
 
   const startPrompt = (seatId: SeatId, request: OperationAdmissionRequest, operationId: string, mentionText?: string): void => {
     const seat = requireManagedDemoSeat(world, seatId);
+    const attachments = draftFiles.resolve(request.attachmentIds ?? []);
     const provider = health.find((entry) => entry.harness === seat.harness);
     if (provider?.models.length && seat.modelSlug && !provider.models.some((entry) => entry.id === seat.modelSlug)) {
       emitter.emit({ kind: "harness_launch_rejected", daemonEpoch: world.snapshot.daemonEpoch, seatId,
         rejection: { code: "model_not_available", message: "The CLI rejected model " + seat.modelSlug + "." } });
+      publishPrompt(request, operationId, attachments, operationId, true);
       settleOperation(operationId, false);
       return;
     }
-    const attachments = draftFiles.resolve(request.attachmentIds ?? []);
     publishPrompt(request, operationId, attachments);
     startDemoOperation(ctx, request, operationId, mentionText);
     const excerpt = request.input.kind === "literal_prompt" ? request.input.text.trim().slice(0, 72) : null;
@@ -850,6 +851,13 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
 
   const stopDemoTurn = (seatId: SeatId, operationId: string): void => {
     scheduler.cancelSeat(seatId);
+    for (const [threadKey, entries] of Object.entries(world.chat)) {
+      const prompt = entries.find((entry) => entry.id === operationId);
+      if (prompt?.kind === "message" && prompt.author === "human") {
+        scheduler.upsertChat(threadKey, { ...prompt, turnStatus: "interrupted" });
+        break;
+      }
+    }
     settleOperation(operationId, false);
     scheduler.setHint(seatId, null);
     world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({
@@ -936,22 +944,15 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         const approval = findApproval(world.snapshot, approvalId);
         if (!approval) {
           const decided = history.decidedApproval(approvalId);
-          if (decided) return toFullPayloadView(decided, "");
+          if (decided) return toFullPayloadView(decided);
           throw new DaemonClientError("ALREADY_DECIDED", "This request was already resolved");
         }
-        const token = randomId(`chal-${approval.approvalId}`);
-        world.issuedChallenges.set(token, {
-          approvalId: approval.approvalId,
-          canonicalActionDigest: approval.canonicalActionDigest,
-          daemonEpoch: approval.daemonEpoch,
-          connGen: approval.connGen,
-        });
-        return toFullPayloadView(approval, token);
+        return toFullPayloadView(approval);
       }),
-    decideApproval: (request) =>
+    decideApproval: (request, previewRemote = false) =>
       respond(() => {
         const pending = findApproval(world.snapshot, request.approvalId);
-        decideDemoApproval(ctx, request);
+        decideDemoApproval(ctx, request, previewRemote);
         if (pending) history.noteApproval(pending, request.choice);
         const seat = world.snapshot.seats.find((candidate) => candidate.seatId === (pending?.seatId ?? request.seatId));
         const choiceLabel = translateCurrent(`approvals.choice.${request.choice}`);
@@ -1042,6 +1043,7 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       if (!queued) return { outcome: "already_started" } as const;
       prompts.delete(operationId);
       cancelled.add(operationId);
+      publishPrompt(queued.request, operationId, queued.record.attachments, operationId, true);
       settleOperation(operationId, false);
       publishQueue(queued.record.seatId);
       return { outcome: "cancelled" } as const;

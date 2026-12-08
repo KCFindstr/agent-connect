@@ -8,7 +8,6 @@ import { canEditSeatModel } from "../agents/SeatModelButton";
 import { launchRejectionText, useHarnessHealth } from "../../stores";
 import { SETUP_STEPS, isSetupStep } from "../../stores/setupWizardStore";
 import { defaultModelLabel, effortHints, healthAdvice, isUsable, modelHints, quotaWindowLabel } from "../harness/harnessModel";
-import type { TestRun } from "./setupModel";
 import { neighbourStep, repositoryNote, testProgress } from "./setupModel";
 
 function assert(condition: boolean, message: string): void {
@@ -32,8 +31,8 @@ const health = (over: Partial<HarnessHealth>): HarnessHealth => ({
   ...over,
 });
 
-const reply = (id: string, text: string, turnStatus?: "streaming" | "completed" | "failed"): ChatEntry =>
-  ({ kind: "message", id, createdAt: "2026-12-03T00:00:00Z", author: "agent", authorLabel: "", seatId: "s", text, turnStatus }) as ChatEntry;
+const reply = (turnId: string, text: string, turnStatus?: "streaming" | "completed" | "failed"): ChatEntry =>
+  ({ kind: "message", id: turnId, turnId, createdAt: "2026-12-03T00:00:00Z", author: "agent", authorLabel: "", seatId: "s", text, turnStatus }) as ChatEntry;
 
 export function runSetupTests(): { passed: number } {
   let passed = 0;
@@ -83,17 +82,21 @@ export function runSetupTests(): { passed: number } {
   passed += 1;
 
   // Test prompt
-  const run: TestRun = { sentAt: 0, accepted: null, before: new Set(["old"]) };
-  const sent: TestRun = { ...run, accepted: true };
-  const thread = [reply("old", "before", "completed")];
-  assert(testProgress(run, thread, false, false).phase === "sending", "nothing back yet");
-  assert(testProgress(sent, thread, false, false).phase === "working", "an older answer is not this answer");
-  assert(testProgress(sent, [...thread, reply("new", "I am", "streaming")], false, false).phase === "working", "a streaming answer is still running");
-  const answered = testProgress(sent, [...thread, reply("new", "In repo.", "completed")], false, false);
-  assert(answered.phase === "answered" && answered.text === "In repo.", "the new answer is shown");
-  assert(testProgress(sent, thread, false, true).phase === "approval", "a permission question is reported");
-  assert(testProgress(sent, thread, true, false).phase === "failed" && testProgress({ ...run, accepted: false }, thread, false, false).phase === "failed", "a refused launch or prompt is a failure");
-  assert(testProgress(sent, [...thread, reply("new", "half", "failed")], false, false).phase === "failed", "a failed turn is not an answer");
+  const history = [reply("other-turn", "An unrelated reply arrived while the test was queued.", "completed")];
+  const prompt = { kind: "message", id: "user", createdAt: "2026-12-03T00:00:00Z", author: "human", authorLabel: "", seatId: null, text: "Hello", clientRequestId: "test" } as const;
+  const queued: ChatEntry = { ...prompt, delivery: "queued" };
+  const delivered: ChatEntry = { ...prompt, delivery: "delivered", turnId: "test-turn" };
+  assert(testProgress("test", null, history, false).phase === "sending", "the request is still being sent");
+  assert(testProgress("test", true, [...history, queued], false).phase === "queued", "another turn cannot complete the test");
+  assert(testProgress("test", true, [delivered], false, true).phase === "queued", "a daemon chat entry can arrive while the operation is still in the queue");
+  assert(testProgress("test", true, [...history, delivered, reply("test-turn", "I am", "streaming")], false).phase === "working", "a streaming reply is still running");
+  const streaming = testProgress("test", true, [{ ...prompt, delivery: "delivered", turnId: "op-id" }, reply("native-turn", "I am", "streaming")], false, false, "native-turn");
+  assert(streaming.text === "I am" && streaming.phase === "working", "the active operation links the native stream before chat history settles");
+  const answered = testProgress("test", true, [...history, delivered, reply("test-turn", "In repo.", "completed")], false);
+  assert(answered.phase === "answered" && answered.text === "In repo.", "only the test turn's completed answer is shown");
+  assert(testProgress("test", true, [delivered], true).phase === "approval", "an approval from the test turn is reported");
+  assert(testProgress("test", false, history, false).phase === "failed", "admission failure is reported");
+  assert(testProgress("test", true, [delivered, reply("test-turn", "half", "failed")], false).phase === "failed", "a failed turn is not an answer");
   passed += 1;
 
   // Launch refusals

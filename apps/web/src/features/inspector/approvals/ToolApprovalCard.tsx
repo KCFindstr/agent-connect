@@ -7,8 +7,7 @@
  * in that allowed set (opaque `choiceId`s forwarded verbatim), and membership is re-checked at submit.
  *
  * Allow requires the full canonical payload and matching byte length. Remote Allow additionally
- * requires a bound server challenge, remote policy clearance, and acknowledgement for commands
- * that need full review. Submission rechecks the gate and locks synchronously.
+ * requires the authorized full view and remote policy clearance. Submission rechecks the gate and locks synchronously.
  */
 import type {
   ApprovalChoice,
@@ -20,19 +19,20 @@ import type {
 } from "@acr/shared-types";
 import { FileDown, Monitor, ShieldAlert, TriangleAlert } from "lucide-react";
 import type { ReactElement } from "react";
-import { useCallback, useRef, useState } from "react";
+import { useRef, useState } from "react";
 
 import type { TranslateFn } from "../../../i18n";
 import { useI18n } from "../../../i18n";
 import { authoritativeAllowedChoices, authoritativeRequestPayload, useGuildStore } from "../../../stores";
 import type { GuildButtonVariant, JewelTone } from "../../../ui";
 import { GuildBadge, GuildButton, cx, useLatestRef } from "../../../ui";
-import { IsolatedLabel, countHiddenControls } from "../../shared/bidiSafe";
+import { OakConsole } from "../../shared/OakConsole";
+import { BidiSafeText, IsolatedLabel, countHiddenControls } from "../../shared/bidiSafe";
 import { MarkdownLite } from "../../shared/MarkdownLite";
 import { formatCountdown, useNow } from "../../shared/useNow";
 import { BLOCK_MESSAGE, approvalAllowBlock, policyBlockOf } from "./approvalGate";
-import { consoleOverflows, FullCommandGate } from "./FullCommandGate";
-import { lineCount, reviewBindingKey, reviewIdentityKey, utf8ByteLength } from "./remotePolicy";
+import { useApprovalPayloadLoader } from "./useApprovalPayloadLoader";
+import { isLongPayload, lineCount, utf8ByteLength } from "./remotePolicy";
 
 const RISK_TONE: Readonly<Record<ApprovalRiskClass, JewelTone>> = { low: "mint", medium: "gold", high: "rose" };
 const CHOICE_VARIANT: Readonly<Record<ApprovalChoice, GuildButtonVariant>> = {
@@ -96,7 +96,7 @@ export interface ToolApprovalCardProps {
   approval: ApprovalRecord;
   childName: string | null;
   highlighted: boolean;
-  /** Remote (Companion) surfaces: remote Allow needs the fetched view + challenge and obeys the policy. */
+  /** Remote (Companion) surfaces: remote Allow needs the fetched view and obeys the policy. */
   remote: boolean;
   remotePolicy: RemoteApprovalPolicy | null;
   requireStepUpForHighRisk?: boolean | null;
@@ -115,39 +115,27 @@ export function ToolApprovalCard({
 }: ToolApprovalCardProps): ReactElement {
   const { t } = useI18n();
   const now = useNow(1000);
-  const fetchApprovalPayload = useGuildStore((state) => state.fetchApprovalPayload);
   const decideApproval = useGuildStore((state) => state.decideApproval);
-  const [loading, setLoading] = useState(false);
   const [deciding, setDeciding] = useState<string | null>(null);
   const submittingRef = useRef(false);
-  const consoleRef = useRef<HTMLPreElement>(null);
-  const [acknowledgement, setAcknowledgement] = useState<{ key: string; payload: string } | null>(null);
-  const [overflow, setOverflow] = useState<{ key: string; payload: string; value: boolean | null } | null>(null);
   const [note, setNote] = useState("");
 
   const payload = view?.canonicalPayload ?? (remote ? "" : approval.canonicalPayload);
   const declaredBytes = view?.payloadByteLen ?? approval.payloadByteLen;
-  const reviewKey = reviewIdentityKey(reviewBindingKey(approval), declaredBytes, payload);
   const actualBytes = payload === "" ? null : utf8ByteLength(payload);
   const byteMismatch = actualBytes !== null && actualBytes !== declaredBytes;
   const riskClass = view?.riskClass ?? approval.riskClass;
-  const reportOverflow = useCallback((value: boolean | null) => {
-    setOverflow({ key: reviewKey, payload, value });
-  }, [reviewKey, payload]);
   const gateInput = {
     payload,
     declaredByteLength: declaredBytes,
-    reviewKey,
-    renderedOverflow: overflow?.key === reviewKey && overflow.payload === payload ? overflow.value : null,
-    acknowledgement,
     remote,
     remotePolicy,
     requireStepUpForHighRisk,
     riskClass,
-    hasBoundChallenge: Boolean(view?.remoteChallengeToken),
+    hasFullView: Boolean(view),
   };
   const allowBlock = approvalAllowBlock(gateInput);
-  const gateInputRef = useLatestRef(gateInput);
+  const gateRef = useLatestRef({ approval, payload, allowBlock });
   const allowedRef = useLatestRef(authoritativeAllowedChoices(approval, view));
   // A plan to approve (the CLI's own plan mode): read as text on the desktop, answered with two plain choices.
   const plan = remote ? null : planOf(authoritativeRequestPayload(approval, view));
@@ -161,22 +149,14 @@ export function ToolApprovalCard({
   const cwd = view?.payload?.kind === "tool_approval" ? view.payload.cwd : approval.cwd;
   const hiddenCount = countHiddenControls(payload, "all") + countHiddenControls(approval.title) + countHiddenControls(cwd ?? "", "all");
 
-  const load = async (): Promise<void> => {
-    setLoading(true);
-    await fetchApprovalPayload(approval.approvalId);
-    setLoading(false);
-  };
+  const { cardRef, failed, load, loading } = useApprovalPayloadLoader(approval.approvalId, needsFetch, remote);
 
   const decide = async (option: DecisionOption): Promise<void> => {
     if (submittingRef.current) return;
-    // Read the live console size, including changes the observer hasn't reported yet.
     if (!allowedRef.current.includes(option.normalizedChoice)) return;
-    const latest = gateInputRef.current;
-    if (latest.reviewKey !== reviewKey || latest.payload !== payload) return;
-    if (isAllow(option.normalizedChoice) && approvalAllowBlock({
-      ...latest,
-      renderedOverflow: latest.remote ? consoleOverflows(consoleRef.current) : null,
-    }) !== null) return;
+    const latest = gateRef.current;
+    if (latest.approval !== approval || latest.payload !== payload) return;
+    if (isAllow(option.normalizedChoice) && latest.allowBlock !== null) return;
     submittingRef.current = true;
     setDeciding(option.key);
     try {
@@ -195,6 +175,7 @@ export function ToolApprovalCard({
 
   return (
     <article
+      ref={cardRef}
       aria-label={approval.title}
       className={cx("flex flex-col gap-2.5 rounded-2xl border-2 bg-parchment-elevated p-3 shadow-sm", highlighted ? "border-rose" : "border-gold/70")}
     >
@@ -232,7 +213,7 @@ export function ToolApprovalCard({
       ) : null}
       {needsFetch ? (
         <GuildButton size="sm" variant="sky" leadingIcon={<FileDown />} loading={loading} onClick={() => void load()}>
-          {t("approvals.loadPayload")}
+          {t(failed ? "common.retry" : "approvals.loadPayload")}
         </GuildButton>
       ) : null}
       {plan !== null ? (
@@ -251,18 +232,9 @@ export function ToolApprovalCard({
           />
         </>
       ) : payload === "" ? null : (
-        <FullCommandGate
-          key={remote ? `remote:${reviewKey}` : `desktop:${reviewKey}`}
-          payload={payload}
-          byteLength={declaredBytes}
-          review={remote ? {
-            consoleRef,
-            overflow: gateInput.renderedOverflow,
-            acknowledged: acknowledgement?.key === reviewKey && acknowledgement.payload === payload,
-            onOverflowChange: reportOverflow,
-            onAcknowledge: () => setAcknowledgement({ key: reviewKey, payload }),
-          } : undefined}
-        />
+        <OakConsole wrap maxHeightClassName="max-h-56" label={isLongPayload(payload) ? t("approvals.fullCommand", { size: declaredBytes }) : undefined}>
+          <BidiSafeText text={payload} reveal="all" />
+        </OakConsole>
       )}
       {cwd ? (
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px]">

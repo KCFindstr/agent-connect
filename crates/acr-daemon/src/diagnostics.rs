@@ -312,7 +312,6 @@ mod tests {
         assert_eq!(count("build_undo_log"), 0);
         assert_eq!(count("managed_worktrees"), 0);
         assert_eq!(count("persona_deliveries"), 0);
-        assert_eq!(count("remote_approval_challenges"), 0);
         assert!(daemon
             .store()
             .list_usage_samples(10)

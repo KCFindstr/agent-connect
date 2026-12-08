@@ -170,6 +170,16 @@ export function ComposerBar({
       ) : null}
       {seatId === null ? null : <QueuedPrompts prompts={queued} running={composer.running} options={composer.promptOptions} />}
       <DraftContextStrip draftKey={composer.draftKey} context={composer.draftContext} projectId={composer.projectId} />
+      {composer.reviewLimit && !composer.wouldInvokeCommand ? (
+        <div className="flex flex-wrap items-center gap-2 px-0.5">
+          <p className="text-xs text-ink-soft">{t("review.composer.batchLimit")}</p>
+          {composer.firstBatchCount > 0 ? (
+            <GuildButton size="xs" variant="sky" disabled={composer.busy} onClick={composer.submitFirstBatch}>
+              {t("review.composer.firstBatch", { count: composer.firstBatchCount })}
+            </GuildButton>
+          ) : null}
+        </div>
+      ) : null}
       <DraftFiles files={attachments.files} options={composer.promptOptions} onRemove={attachments.remove} />
       <div className="flex items-end gap-2">
         {compact && attachments.supported ? (

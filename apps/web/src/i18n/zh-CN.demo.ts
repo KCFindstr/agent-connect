@@ -68,7 +68,7 @@ export const zhCNDemo = {
   "demo.chat.gemini.xchg1": "左上角徽章需要放远程随行图标吗，还是只留在右上角工具栏？",
   "demo.chat.gemini.xchg2": "只留在右上角工具栏即可，左上角徽章保持简洁。",
   "demo.chat.claude.1": "请设计远程随行审批流程，确保手机端绝不会误批准被截断的命令。",
-  "demo.chat.claude.2": "我的方案如下：\n\n1. 摘要列表绝不携带命令原文。\n2. `GET /approvals/:id/payload` 返回**完整请求负载**及一次性 `remoteChallengeToken`。\n3. 手机端在展开**查看完整命令**前锁定 *批准* 按钮。\n\n我已派出侦察队员梳理全部路由。",
+  "demo.chat.claude.2": "我的方案如下：\n\n1. 摘要列表绝不携带命令原文。\n2. `GET /approvals/:id/payload` 返回**完整请求负载**。\n3. 手机端加载完整请求并遵循远程审批策略。\n\n我已派出侦察队员梳理全部路由。",
   "demo.chat.claude.tool1Title": "搜索远程随行路由",
   "demo.chat.claude.sys1": "Claude 提出了 3 个问题，请在「审批」页中回复。",
   "demo.chat.gpt.1": "GPT，合并 Phase C 之前，请跑一遍完整验证流程。",

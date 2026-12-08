@@ -177,8 +177,7 @@ function checkHistoryAndDemo(): number {
   check(decided, "decided demo history");
   const record = demo.decidedApproval(decided.approvalId);
   check(record, "decided approval payload retained");
-  check(!isApprovalFullPayloadView(toFullPayloadView(record, "")), "empty remote challenge is rejected on Companion");
-  check(isApprovalFullPayloadView(toFullPayloadView(record, "challenge-tok")), "non-empty remote challenge validates on Companion");
+  check(isApprovalFullPayloadView(toFullPayloadView(record)), "canonical full view validates on Companion");
   check(isActivityPage(demo.listActivityPage({ text: "%" })), "activity page validates");
   check(demo.listActivityPage({ text: "%" }).items.length === 0, "literal percent does not match everything");
 

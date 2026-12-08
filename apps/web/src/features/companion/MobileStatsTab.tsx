@@ -1,8 +1,8 @@
 /**
  * Pocket stats: one summary card per ledger (never summed across ledgers), quick appearance controls,
- * the Companion lock, and shortcuts into the full Treasury and Settings.
+ * Companion session controls, and shortcuts into the full Treasury and Settings.
  */
-import { LockKeyhole, Settings, Trophy } from "lucide-react";
+import { LockKeyhole, LogOut, Settings, Trophy } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useMemo } from "react";
 
@@ -26,7 +26,7 @@ function LedgerCard({ title, tab, children }: { title: string; tab: StatsTab; ch
   );
 }
 
-export function MobileStatsTab(): ReactElement {
+export function MobileStatsTab({ live, onSessionAction }: { live: boolean; onSessionAction: () => void }): ReactElement {
   const { t, locale } = useI18n();
   const { compact } = useFormatters();
   const reducedMotion = useReducedMotion();
@@ -111,8 +111,8 @@ export function MobileStatsTab(): ReactElement {
         />
       </GuildPanel>
       <div className="grid grid-cols-2 gap-2">
-        <GuildButton variant="wood" leadingIcon={<LockKeyhole />} onClick={() => ui().setCompanionLockPreview(true)}>
-          {t("pocket.lockNow")}
+        <GuildButton variant="wood" leadingIcon={live ? <LogOut /> : <LockKeyhole />} onClick={onSessionAction}>
+          {t(live ? "pocket.signOut" : "settings.companion.lockPreview")}
         </GuildButton>
         <GuildButton variant="ghost" leadingIcon={<Settings />} onClick={() => ui().setSettingsOpen(true)}>
           {t("hud.openSettings")}

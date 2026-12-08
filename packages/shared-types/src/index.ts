@@ -21,3 +21,5 @@ export * from "./inspection";
 export * from "./projectActions";
 
 export * from "./review";
+
+export { default as workspaceOpenFormats } from "./workspaceOpenFormats.json";

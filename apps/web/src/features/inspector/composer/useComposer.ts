@@ -43,6 +43,8 @@ import {
   filterArtifacts,
   filterCommands,
   filterMentions,
+  firstReviewBatch,
+  reviewContextFits,
   insertArtifactChipReference,
   matchCommandInvocation,
   replaceRange,
@@ -165,6 +167,9 @@ export interface ComposerController {
   /** Nothing typed, attached, or added as review context. */
   empty: boolean;
   canSend: boolean;
+  reviewLimit: boolean;
+  firstBatchCount: number;
+  submitFirstBatch: () => void;
   /** Send would invoke a `/` command (the plain-text escape must stay visible). */
   wouldInvokeCommand: boolean;
   acceptCommand: (entry: CommandEntry) => void;
@@ -416,9 +421,11 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
 
   const ready = attachments.files.every(({ state, kind }) => state === "ready" && handover(options, kind) !== "none");
   const empty = value.trim() === "" && attachments.files.length === 0 && !hasReviewContext(draftState);
-  const canSend = ready && !empty;
+  const reviewLimit = useMemo(() => !reviewContextFits(draftState), [draftState]);
+  const firstBatchCount = useMemo(() => reviewLimit ? firstReviewBatch(draftState)?.count ?? 0 : 0, [draftState, reviewLimit]);
+  const canSend = ready && !empty && (!reviewLimit || invocation !== null);
   const send = useCallback(
-    async (asPlainText: boolean): Promise<void> => {
+    async (asPlainText: boolean, firstBatch = false): Promise<void> => {
       const current = readDraft(draft);
       const written = current.text;
       const text = written.trim();
@@ -430,6 +437,12 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         setAmbiguous(match.entries);
         setDismissed(false);
         setActiveIndex(0);
+        return;
+      }
+      const batch = firstBatch ? firstReviewBatch(current) : null;
+      if ((!match && !reviewContextFits(batch ?? current)) || (firstBatch && !batch)) {
+        releaseDraftSendLock(draft);
+        pushToast({ tone: "warning", title: t("review.composer.limit") });
         return;
       }
       const selection = selected;
@@ -446,8 +459,10 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           const sentMentionPaths = keptMentions(text, picked);
           const mentions = sentMentionPaths.map((path) => ({ path }));
           // Snapshot draft context for this submission so items added while in flight survive on success.
-          const { artifactMentions, lineComments, imageAnnotations } = current;
-          const artifactIds = artifactMentions.map(({ artifactId }) => artifactId);
+          const { artifactMentions, lineComments, imageAnnotations } = batch ?? current;
+          const remaining = batch ? [...current.lineComments.slice(lineComments.length), ...current.imageAnnotations.slice(imageAnnotations.length)] : [];
+          const retainedArtifacts = new Set(remaining.map(({ artifactId }) => artifactId));
+          const artifactIds = artifactMentions.map(({ artifactId }) => artifactId).filter((id) => !retainedArtifacts.has(id));
           const lineCommentIds = lineComments.map(({ id }) => id);
           const imageAnnotationIds = imageAnnotations.map(({ id }) => id);
           let origin: ScopeOrigin | null = null;
@@ -465,13 +480,14 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
             }
             const allFiles = [...sentFiles, ...generated];
             const promptText = text || (hasReviewContext(current) ? t("review.composer.prompt") : "");
-            ok = await submitPrompt(target, promptText, {
+            const admission = await submitPrompt(target, promptText, {
               ...(allFiles.length === 0 ? {} : { attachmentIds: allFiles.map(({ attachmentId }) => attachmentId) }),
               ...(mentions.length === 0 ? {} : { mentions }),
               ...(artifactMentions.length === 0 ? {} : { artifactMentions }),
               ...(lineComments.length === 0 ? {} : { lineComments }),
               ...(imageAnnotations.length === 0 ? {} : { imageAnnotations }),
             }, allFiles);
+            ok = admission?.accepted === true;
             if (ok && imageAnnotations.length > 0 && generated.length === 0) {
               pushToast({ tone: "info", title: t("review.image.annotate"), message: t("review.image.cropFallback") });
             }
@@ -594,6 +610,9 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     promptOptions: options,
     empty,
     canSend,
+    reviewLimit,
+    firstBatchCount: ready ? firstBatchCount : 0,
+    submitFirstBatch: () => void send(true, true),
     wouldInvokeCommand: invocation !== null,
     acceptCommand,
     acceptMention,

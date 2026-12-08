@@ -1145,35 +1145,13 @@ impl DaemonHandle {
         principal: &Principal,
         approval_id: &str,
     ) -> CoreResult<ApprovalFullPayloadView> {
-        self.read_approval_full_payload_for_session(principal, approval_id, None)
-            .await
-    }
-
-    pub async fn read_approval_full_payload_for_session(
-        &self,
-        principal: &Principal,
-        approval_id: &str,
-        browser_session_id: Option<&str>,
-    ) -> CoreResult<ApprovalFullPayloadView> {
-        self.store
-            .read_approval_full_payload_for_session(principal, approval_id, browser_session_id)
-            .await
+        self.store.read_approval_full_payload(principal, approval_id).await
     }
 
     pub async fn decide_approval(
         &self,
         principal: &Principal,
         request: ApprovalDecisionRequest,
-    ) -> CoreResult<ApprovalDecisionOutcome> {
-        self.decide_approval_with_session(principal, request, None)
-            .await
-    }
-
-    pub async fn decide_approval_with_session(
-        &self,
-        principal: &Principal,
-        request: ApprovalDecisionRequest,
-        browser_session_id: Option<&str>,
     ) -> CoreResult<ApprovalDecisionOutcome> {
         // Load live RemoteApprovalPolicy from persisted GuildSettings (P1-11) and enforce
         // host `require_step_up_for_high_risk` fail-closed inside the decision tx (R3 P1 #3).
@@ -1187,7 +1165,6 @@ impl DaemonHandle {
                 &request,
                 policy,
                 require_step_up_for_high_risk,
-                browser_session_id,
             )
             .await?;
         if newly_decided {
@@ -1656,39 +1633,37 @@ impl DaemonHandle {
             .await?;
         let mut command = match mode {
             WorkspacePathMode::Editor => {
-                let extension = std::path::Path::new(&path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(str::to_ascii_lowercase);
-                let supported: Vec<&str> = serde_json::from_str(include_str!(
-                    "../../../packages/shared-types/src/editorExtensions.json"
+                #[derive(Deserialize)]
+                struct OpenFormats<'a> {
+                    #[serde(borrow)]
+                    extensions: Vec<&'a str>,
+                    #[serde(borrow)]
+                    filenames: Vec<&'a str>,
+                }
+                let path = std::path::Path::new(&path);
+                let filename = path.file_name().and_then(|name| name.to_str()).map(str::to_ascii_lowercase);
+                let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+                let supported: OpenFormats<'_> = serde_json::from_str(include_str!(
+                    "../../../packages/shared-types/src/workspaceOpenFormats.json"
                 ))?;
-                if !extension.as_deref().is_some_and(|ext| supported.contains(&ext)) {
+                let can_open = filename.as_deref().is_some_and(|name| supported.filenames.contains(&name))
+                    || extension.as_deref().is_some_and(|ext| supported.extensions.contains(&ext));
+                if !can_open {
                     return Err(CoreError::rejected(
                         RejectionCode::InvalidInput,
-                        "This file format cannot be opened in a text editor",
+                        "This file format cannot be opened with its default app",
                     ));
                 }
                 #[cfg(windows)]
-                let command = std::process::Command::new("notepad.exe");
-                #[cfg(target_os = "macos")]
                 let command = {
-                    let mut command = std::process::Command::new("/usr/bin/open");
-                    command.arg("-t");
+                    let mut command = std::process::Command::new("rundll32.exe");
+                    command.arg("url.dll,FileProtocolHandler");
                     command
                 };
+                #[cfg(target_os = "macos")]
+                let command = std::process::Command::new("/usr/bin/open");
                 #[cfg(all(not(windows), not(target_os = "macos")))]
-                {
-                    for editor in ["gedit", "kate", "mousepad", "xed", "pluma", "code"] {
-                        match std::process::Command::new(editor).arg(&path).spawn() {
-                            Ok(_) => return Ok(()),
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                            Err(err) => return Err(CoreError::Storage(format!("could not start editor: {err}"))),
-                        }
-                    }
-                    return Err(CoreError::NotFound("No supported graphical text editor was found".into()));
-                }
-                #[cfg(any(windows, target_os = "macos"))]
+                let command = std::process::Command::new("xdg-open");
                 command
             }
             WorkspacePathMode::Reveal => {

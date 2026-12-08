@@ -48,18 +48,18 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
   return {
     submitPrompt: async (target, text, extras = {}, attachments = []) => {
       const trimmed = text.trim();
-      if (!trimmed && (extras.attachmentIds?.length ?? 0) === 0) return false;
+      if (!trimmed && (extras.attachmentIds?.length ?? 0) === 0) return null;
       const { snapshot } = get();
       const origin = captureScopeOrigin(get);
       const originCredGen = getCompanionCredGen();
       if (origin.epoch === null || snapshot === null) {
         reportError(new DaemonClientError("CONFLICT", "Cannot send prompt until an active daemon epoch is confirmed"));
-        return false;
+        return null;
       }
       const threadKey = threadKeyForTarget(target);
       const originSeat = originSeatForTarget(snapshot, target);
       const agent = findSeat(snapshot, originSeat)?.displayName;
-      const clientRequestId = newClientRequestId();
+      const clientRequestId = extras.clientRequestId ?? newClientRequestId();
       const { request, contextFits } = preparePromptSubmission({
         clientRequestId,
         target,
@@ -72,7 +72,7 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       });
       if (!contextFits) {
         pushToast({ tone: "warning", title: translateCurrent("review.composer.limit") });
-        return false;
+        return null;
       }
       const optimistic = { ...humanMessage(trimmed, "sending"), clientRequestId, ...(attachments.length > 0 ? { attachments } : {}) };
       upsert(threadKey, optimistic);
@@ -95,19 +95,19 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         // The composer's draft context (artifact chips, line comments, image regions) becomes mentions + attributed context.
         const ack = await origin.client.admitOperation(request);
         // Reconcile within the exact scope OR for a surviving entry across a same-credential reset (R10 P2 #4).
-        if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return false;
+        if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return null;
         upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : ack.delivery === "queued" ? "queued" : "delivered" });
-        return ack.accepted;
+        return ack;
       } catch (error) {
         if (isScopeOriginActive(get, origin)) {
           upsert(threadKey, { ...optimistic, delivery: "failed" });
           reportError(error, agent);
-          return false;
+          return null;
         }
         if (canReconcileSurvivingEntry()) {
           upsert(threadKey, { ...optimistic, delivery: "unknown" });
         }
-        return false;
+        return null;
       }
     },
 

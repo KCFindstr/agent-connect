@@ -1,12 +1,12 @@
 //! Desktop configuration for direct LAN access or a user-managed HTTPS proxy.
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use acr_core::error::{CoreError, CoreRejection, CoreResult};
 use acr_core::policy::CompanionTransportMode;
 use acr_daemon::companion::{
-    canonical_companion_origin, companion_lan_address, companion_lan_origin,
+    canonical_companion_origin, companion_lan_address, companion_lan_origin, serve_companion_on,
 };
 use acr_daemon::state::write_atomic_owner_file;
 use acr_daemon::{DaemonConfig, DaemonHandle};
@@ -26,6 +26,7 @@ pub struct CompanionSetup {
     path: PathBuf,
     saved: Mutex<ListenerConfig>,
     loaded: ListenerConfig,
+    listener: Option<TcpListener>,
     active_origin: Option<String>,
     startup_error: Option<String>,
 }
@@ -48,15 +49,22 @@ impl CompanionSetup {
             Ok(setting) => (setting, None),
             Err(error) => (ListenerConfig::default(), Some(error.to_string())),
         };
-        if loaded.enabled {
-            if let Err(error) = loaded.configure(config, web_dir) {
-                startup_error = Some(error.to_string());
+        let listener = if loaded.enabled {
+            match loaded.configure(config, web_dir) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    startup_error = Some(error.to_string());
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
         Self {
             path,
             saved: Mutex::new(loaded.clone()),
             loaded,
+            listener,
             active_origin: None,
             startup_error,
         }
@@ -75,7 +83,7 @@ impl CompanionSetup {
             self.startup_error = Some("Companion web files are missing. Reinstall the app or build the web frontend for development.".into());
             return;
         }
-        match daemon.start_companion_server().await {
+        match serve_companion_on(daemon.clone(), self.listener.take()).await {
             Ok(Some(task)) => {
                 daemon.track_background_task(task).await;
                 self.active_origin = Some(origin);
@@ -113,24 +121,31 @@ impl ListenerConfig {
         self.enabled != loaded.enabled || (self.enabled && self.origin != loaded.origin)
     }
 
-    fn configure(&self, config: &mut DaemonConfig, web_dir: PathBuf) -> CoreResult<()> {
-        let (mode, origin, bind) = match self.origin.as_deref() {
+    fn configure(&self, config: &mut DaemonConfig, web_dir: PathBuf) -> CoreResult<Option<TcpListener>> {
+        let (mode, origin, bind, listener) = match self.origin.as_deref() {
             Some(origin) if origin.starts_with("https://") => (
                 CompanionTransportMode::LanHttps,
                 canonical_companion_origin(origin)?,
                 PROXY_BIND.to_owned(),
+                None,
             ),
             origin => {
-                let address = match origin {
+                let requested = match origin {
                     Some(origin) => companion_lan_address(origin)?,
                     None => detect_lan_address().ok_or_else(|| CoreError::Storage(
                         "No private IPv4 address was detected. Connect to your local network and restart Agent Connect, or enter this computer's LAN address under Custom address.".into(),
                     ))?,
                 };
+                let explicit = origin.is_some_and(|value| value[7..].contains(':'));
+                let listener = reserve_lan_listener(*requested.ip(), explicit.then_some(requested.port()))?;
+                let SocketAddr::V4(address) = listener.local_addr().map_err(|err| CoreError::Storage(err.to_string()))? else {
+                    return Err(CoreError::Storage("Companion requires an IPv4 listener".into()));
+                };
                 (
                     CompanionTransportMode::LanHttp,
                     companion_lan_origin(address),
                     address.to_string(),
+                    Some(listener),
                 )
             }
         };
@@ -138,21 +153,33 @@ impl ListenerConfig {
         config.companion.allowed_origin = Some(origin);
         config.companion.bind_address = Some(bind);
         config.static_web_dir = Some(web_dir);
-        Ok(())
+        Ok(listener)
     }
+}
+
+fn reserve_lan_listener(ip: Ipv4Addr, port: Option<u16>) -> CoreResult<TcpListener> {
+    let mut result = TcpListener::bind((ip, port.unwrap_or(PORT)));
+    if port.is_none() && result.as_ref().is_err_and(|err|
+        matches!(err.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied)
+    ) {
+        result = TcpListener::bind((ip, 0));
+    }
+    result.map_err(|err| CoreError::Storage(format!("Could not start Companion on {ip}: {err}")))
 }
 
 fn detect_lan_address() -> Option<SocketAddrV4> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // Ask the OS for its default IPv4 route. A connected UDP socket sends nothing here.
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    let SocketAddr::V4(local) = socket.local_addr().ok()? else {
-        return None;
-    };
-    local
-        .ip()
-        .is_private()
-        .then(|| SocketAddrV4::new(*local.ip(), PORT))
+    // Connecting UDP probes asks the OS for a route without sending traffic.
+    [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 168, 1, 1),
+     Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(172, 16, 0, 1)]
+        .into_iter()
+        .find_map(|destination| {
+            socket.connect((destination, 9)).ok()?;
+            match socket.local_addr().ok()? {
+                SocketAddr::V4(local) if local.ip().is_private() => Some(local),
+                _ => None,
+            }
+        })
 }
 
 fn setup_lock_error() -> CoreError {
@@ -196,11 +223,20 @@ pub async fn save_companion_setup(
                 .map(str::trim)
                 .filter(|origin| !origin.is_empty())
                 .map(|origin| {
-                    let origin = origin.strip_suffix('/').unwrap_or(origin);
-                    if origin.starts_with("http://") {
-                        companion_lan_address(origin).map(companion_lan_origin)
+                    let origin = origin.trim_end_matches('/');
+                    let normalized = origin.split_once("://").map_or_else(
+                        || origin.to_owned(),
+                        |(scheme, authority)| format!("{}://{authority}", scheme.to_ascii_lowercase()),
+                    );
+                    if let Some(authority) = normalized.strip_prefix("http://") {
+                        let address = companion_lan_address(&normalized)?;
+                        Ok(if authority.contains(':') {
+                            format!("http://{address}")
+                        } else {
+                            format!("http://{}", address.ip())
+                        })
                     } else {
-                        canonical_companion_origin(origin)
+                        canonical_companion_origin(&normalized)
                     }
                 })
                 .transpose()?
@@ -217,9 +253,28 @@ pub async fn save_companion_setup(
     save().map_err(|error| error.to_wire_rejection())
 }
 
+#[tauri::command]
+pub async fn restart_for_companion(app: tauri::AppHandle, daemon: State<'_, DaemonHandle>) -> Result<(), CoreRejection> {
+    daemon.graceful_shutdown().await.map_err(|err| err.to_wire_rejection())?;
+    app.request_restart();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_lan_port_falls_back_when_the_preferred_port_is_taken() {
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT));
+        if let Err(err) = &occupied {
+            assert!(matches!(err.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied));
+        }
+        let listener = reserve_lan_listener(Ipv4Addr::LOCALHOST, None).unwrap();
+        let active_port = listener.local_addr().unwrap().port();
+        assert_ne!(active_port, PORT);
+        assert!(reserve_lan_listener(Ipv4Addr::LOCALHOST, Some(active_port)).is_err());
+    }
 
     #[tokio::test]
     async fn saved_origin_starts_listener_and_drives_pairing() {

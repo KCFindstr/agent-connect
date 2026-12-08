@@ -2,7 +2,7 @@
 import type { BuildEditRequest, CampusSnapshot, TownObject } from "@acr/shared-types";
 
 import type { BuildPlacementPreview } from "../../campus/types";
-import { DaemonClientError } from "../../services";
+import { DaemonClientError, isProjectAnchorKind } from "../../services";
 import { createDemoWorld } from "../../services/demo/world";
 import { createDemoSandboxClient } from "../../services/demoSandbox";
 import type { BuildUndoEntry, DaemonClient } from "../../services/types";
@@ -214,6 +214,31 @@ export async function runShownEditTests(): Promise<{ passed: number }> {
     await settleBuild();
     assert(objectIn(shown(), plantId)?.gx === gx + 2 && errors() === 0, "The daemon ends where the room showed");
 
+    // Founding rolls the new project back if the carpet is refused.
+    const draft = { name: "Placement failure test", repoPath: null, accentColor: "#38bdf8", shapeGlyph: "circle" };
+    const carpet = preview({ assetId: "rug_pod", stationKind: "rug_pod" });
+    const founding = store().foundProjectPod(draft, carpet, "placement-test");
+    const placement = await nextGate();
+    assert(placement.edit?.kind === "place_object", "The new project reaches the placement write");
+    const projectId = placement.edit.object.projectId;
+    assert((await client.getCampusSnapshot()).projects.some((project) => project.id === projectId), "The project was saved before placement");
+    placement.refuse();
+    assert((await founding)?.placed === false, "The placement failure rolls back founding");
+    assert(!(await client.getCampusSnapshot()).projects.some((project) => project.id === projectId), "The daemon removes the unfinished project");
+    assert(store().pendingFoundedPod === null && !shown()?.projects.some((project) => project.id === projectId), "The campus and draft no longer contain the project");
+    assert(errors() === 1, "A placement failure shows one error");
+    useToastStore.getState().clearToasts();
+
+    // If the placement reached the daemon but the reply was lost, retry finds that carpet.
+    const anchored = start.projects.find((project) => start.objects.some((item) =>
+      item.projectId === project.id && isProjectAnchorKind(item.kind),
+    ));
+    assert(anchored, "The demo has an anchored project");
+    useGuildStore.setState({ pendingFoundedPod: { draftId: "lost-reply", pod: anchored } });
+    const beforeRetry = sent;
+    const retried = await store().foundProjectPod(draft, carpet, "lost-reply");
+    assert(retried?.placed && retried.pod.id === anchored.id && sent === beforeRetry, "Retry uses the saved placement without issuing a second edit");
+
     // A connection change drops what was shown for the old one, with no error for the old answer.
     assert(await store().placeOrMoveObject(preview({ gx: gx + 4, movingObjectId: plantId })), "A move shows before the change");
     const oldGate = await nextGate();
@@ -236,5 +261,5 @@ export async function runShownEditTests(): Promise<{ passed: number }> {
     useGuildStore.setState(initialState);
     useToastStore.getState().clearToasts();
   }
-  return { passed: 7 };
+  return { passed: 9 };
 }

@@ -27,14 +27,6 @@ import { seedWhiteboards } from "./seedWhiteboard";
 /** Seeded project fields the sandbox re-localizes on a locale switch until the user edits them. */
 export type SeedLocalizedProjectField = "name";
 
-/** Single-use remote approval challenge bound to one approval action in the Demo sandbox (P2 #3). */
-export interface DemoChallengeBinding {
-  approvalId: string;
-  canonicalActionDigest: string;
-  daemonEpoch: number;
-  connGen: number;
-}
-
 export interface DemoWorld {
   snapshot: CampusSnapshot;
   chat: ChatThreads;
@@ -48,8 +40,6 @@ export interface DemoWorld {
   undoStack: BuildUndoEntry[];
   /** Prior `orphanedAt` timestamps per `undoId` so Demo undo restores exact project orphan state (P2 #4). */
   undoOrphanedSnapshots: Map<string, Readonly<Record<ProjectId, string | null>>>;
-  /** Bound single-use remote challenge tokens issued by `getApprovalPayload` (P2 #3). */
-  issuedChallenges: Map<string, DemoChallengeBinding>;
   /** Seeded project fields the user has edited: user-owned from then on, never re-localized again. */
   userOwnedProjectFields: Map<ProjectId, Set<SeedLocalizedProjectField>>;
 }
@@ -121,7 +111,6 @@ export function createDemoWorld(locale: Locale = useLocaleStore.getState().local
     devices: seedDevices(locale),
     undoStack: [],
     undoOrphanedSnapshots: new Map(),
-    issuedChallenges: new Map(),
     userOwnedProjectFields: new Map(),
   };
   syncProjectWorkspaces(world);

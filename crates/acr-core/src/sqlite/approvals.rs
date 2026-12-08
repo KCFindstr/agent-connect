@@ -325,34 +325,18 @@ impl SqliteStore {
         row.map(row_to_approval).transpose()
     }
 
-    /// Authorized full-action read issuing a single-use server-bound remote challenge token (P1-12).
+    /// Reads the canonical full request for an authorized desktop or Companion user.
     pub async fn read_approval_full_payload(
         &self,
         principal: &Principal,
         approval_id: &str,
     ) -> CoreResult<ApprovalFullPayloadView> {
-        self.read_approval_full_payload_for_session(principal, approval_id, None)
-            .await
-    }
-
-    /// Authorized full-action read binding the remote challenge token to the authenticated
-    /// Companion browser session when provided (P0-04, P0-07).
-    pub async fn read_approval_full_payload_for_session(
-        &self,
-        principal: &Principal,
-        approval_id: &str,
-        browser_session_id: Option<&str>,
-    ) -> CoreResult<ApprovalFullPayloadView> {
-        let device_id = match principal {
-            Principal::RemoteDevice { device_id, .. } => device_id.clone(),
-            Principal::Desktop => "desktop".to_string(),
-            _ => {
-                return Err(CoreError::rejected(
-                    RejectionCode::Forbidden,
-                    "only Desktop or authenticated Companion devices may read full approval payloads",
-                ));
-            }
-        };
+        if !matches!(principal, Principal::Desktop | Principal::RemoteDevice { .. }) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "only Desktop or authenticated Companion devices may read full approval payloads",
+            ));
+        }
 
         let mut tx = self
             .pool
@@ -382,8 +366,7 @@ impl SqliteStore {
             .try_get("seat_id")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
-        // Verify live non-revoked remote grant & seat/project scope INSIDE the same transaction
-        // BEFORE minting any `remote_approval_challenges` row (P0-07).
+        // Verify the live remote grant and seat scope before returning the payload.
         super::devices::verify_remote_grant_and_scope_tx(
             &mut tx,
             principal,
@@ -405,11 +388,6 @@ impl SqliteStore {
             ));
         }
 
-        let challenge_token = if pending {
-            Uuid::new_v4().to_string()
-        } else {
-            String::new()
-        };
         let canonical_action_digest: String = row
             .try_get("canonical_action_digest")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -446,23 +424,6 @@ impl SqliteStore {
                 }
             });
 
-        if matches!(principal, Principal::RemoteDevice { .. }) {
-            sqlx::query(
-                "INSERT INTO remote_approval_challenges (challenge_token, approval_id, approver_device_id, canonical_action_digest, payload_byte_len, expires_at_ms, session_id)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&challenge_token)
-            .bind(approval_id)
-            .bind(&device_id)
-            .bind(&canonical_action_digest)
-            .bind(payload_byte_len)
-            .bind(expires_at_ms.unwrap_or(i64::MAX))
-            .bind(browser_session_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        }
-
         let exp_raw: Option<String> = row
             .try_get("expires_at")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -488,7 +449,6 @@ impl SqliteStore {
             canonical_action_digest,
             risk_class,
             expires_at: exp_raw.as_deref().map(parse_rfc3339).transpose()?,
-            remote_challenge_token: challenge_token,
             allowed_choices,
             payload,
         };
@@ -498,57 +458,15 @@ impl SqliteStore {
         Ok(view)
     }
 
-    /// Atomic `Pending -> Decided` CAS checking full fence, expiry, canonical digest,
-    /// `RemoteApprovalPolicy`, and single-use challenge consumption (P0-04, P1-12, G2, G4, G11).
     pub async fn decide_pending_approval(
         &self,
         principal: &Principal,
         request: &ApprovalDecisionRequest,
         remote_policy: RemoteApprovalPolicy,
     ) -> CoreResult<ApprovalRecord> {
-        self.decide_pending_approval_with_session(principal, request, remote_policy, None)
+        self.decide_pending_approval_with_status(principal, request, remote_policy, false)
             .await
-    }
-
-    /// Atomic `Pending -> Decided` CAS with browser-session challenge verification and complete
-    /// secret-safe SHA-256 resolution-digest idempotency binding (P0-04, P0-07, P1-14).
-    pub async fn decide_pending_approval_with_session(
-        &self,
-        principal: &Principal,
-        request: &ApprovalDecisionRequest,
-        remote_policy: RemoteApprovalPolicy,
-        browser_session_id: Option<&str>,
-    ) -> CoreResult<ApprovalRecord> {
-        self.decide_pending_approval_with_session_and_step_up(
-            principal,
-            request,
-            remote_policy,
-            false,
-            browser_session_id,
-        )
-        .await
-    }
-
-    /// Atomic `Pending -> Decided` CAS enforcing `remote_policy`, `require_step_up_for_high_risk`
-    /// fail-closed high-risk guard, browser-session challenge verification, and complete
-    /// secret-safe SHA-256 resolution-digest idempotency binding (P0-04, P0-07, P1-14, R3 P1 #3).
-    pub async fn decide_pending_approval_with_session_and_step_up(
-        &self,
-        principal: &Principal,
-        request: &ApprovalDecisionRequest,
-        remote_policy: RemoteApprovalPolicy,
-        require_step_up_for_high_risk: bool,
-        browser_session_id: Option<&str>,
-    ) -> CoreResult<ApprovalRecord> {
-        self.decide_pending_approval_with_status(
-            principal,
-            request,
-            remote_policy,
-            require_step_up_for_high_risk,
-            browser_session_id,
-        )
-        .await
-        .map(|(approval, _)| approval)
+            .map(|(approval, _)| approval)
     }
 
     /// Returns whether this call recorded a new decision or replayed an existing one.
@@ -558,7 +476,6 @@ impl SqliteStore {
         request: &ApprovalDecisionRequest,
         remote_policy: RemoteApprovalPolicy,
         require_step_up_for_high_risk: bool,
-        browser_session_id: Option<&str>,
     ) -> CoreResult<(ApprovalRecord, bool)> {
         if request.daemon_epoch != self.daemon_epoch {
             return Err(CoreError::rejected(
@@ -975,9 +892,7 @@ impl SqliteStore {
             ));
         }
 
-        if let Principal::RemoteDevice { device_id, .. } = principal {
-            // Remote Approve requires a valid single-use server-issued challenge token bound to
-            // payload_byte_len AND the authenticated browser session when present (P0-04).
+        if matches!(principal, Principal::RemoteDevice { .. }) {
             let is_deny_or_cancel = matches!(
                 request.choice,
                 ApprovalChoice::RejectOnce | ApprovalChoice::RejectAlways | ApprovalChoice::Cancel
@@ -990,8 +905,7 @@ impl SqliteStore {
                     ));
                 }
                 // Give high-risk `requireStepUpForHighRisk` precedence over `low_and_medium_only`
-                // so overlapping restrictions consistently return `FORBIDDEN` before consuming
-                // the single-use challenge token (R3 P1 #3, R4 P2 #1).
+                // so overlapping restrictions consistently return `FORBIDDEN`.
                 if require_step_up_for_high_risk && risk_class == ApprovalRiskClass::High {
                     return Err(CoreError::rejected(
                         RejectionCode::Forbidden,
@@ -1002,68 +916,6 @@ impl SqliteStore {
                     return Err(CoreError::rejected(
                         RejectionCode::PolicyDenied,
                         "current RemoteApprovalPolicy requires desktop approval for this risk level",
-                    ));
-                }
-                let token = request.remote_challenge_token.as_deref().ok_or_else(|| {
-                    CoreError::rejected(
-                        RejectionCode::PolicyDenied,
-                        "remote approvals require a server-issued challenge token from full payload view",
-                    )
-                })?;
-                // Require exact non-NULL browser session binding when an HTTP browser session is present (P0-04).
-                let consumed = if let Some(sid) = browser_session_id {
-                    sqlx::query(
-                        "UPDATE remote_approval_challenges
-                         SET consumed_at_ms = ?
-                         WHERE challenge_token = ?
-                           AND approval_id = ?
-                           AND approver_device_id = ?
-                           AND canonical_action_digest = ?
-                           AND payload_byte_len = ?
-                           AND session_id = ?
-                           AND consumed_at_ms IS NULL
-                           AND expires_at_ms >= ?",
-                    )
-                    .bind(now_ms)
-                    .bind(token)
-                    .bind(&request.approval_id)
-                    .bind(device_id)
-                    .bind(&db_digest)
-                    .bind(db_payload_len)
-                    .bind(sid)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?
-                } else {
-                    sqlx::query(
-                        "UPDATE remote_approval_challenges
-                         SET consumed_at_ms = ?
-                         WHERE challenge_token = ?
-                           AND approval_id = ?
-                           AND approver_device_id = ?
-                           AND canonical_action_digest = ?
-                           AND payload_byte_len = ?
-                           AND session_id IS NULL
-                           AND consumed_at_ms IS NULL
-                           AND expires_at_ms >= ?",
-                    )
-                    .bind(now_ms)
-                    .bind(token)
-                    .bind(&request.approval_id)
-                    .bind(device_id)
-                    .bind(&db_digest)
-                    .bind(db_payload_len)
-                    .bind(now_ms)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| CoreError::Storage(e.to_string()))?
-                };
-
-                if consumed.rows_affected() != 1 {
-                    return Err(CoreError::rejected(
-                        RejectionCode::AlreadyDecided,
-                        "remote approval challenge token is invalid, expired, bound to another session, or already consumed",
                     ));
                 }
             }

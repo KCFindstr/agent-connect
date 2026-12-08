@@ -16,6 +16,7 @@ import type {
   DeviceId,
   DispatchTarget,
   ObjectId,
+  OperationAdmissionAck,
   PendingRequestResolution,
   ProjectId,
   ProjectPod,
@@ -71,6 +72,7 @@ export type HydrationState = "idle" | "loading" | "ready" | "error";
  * composer's draft entries; the send path turns them into `artifactMentions` and attributed context blocks.
  */
 export interface PromptSubmitExtras extends Omit<PromptExtras, "artifactMentions"> {
+  clientRequestId?: string;
   artifactMentions?: readonly ArtifactDraftRef[];
   lineComments?: readonly DraftLineComment[];
   imageAnnotations?: readonly DraftImageAnnotation[];
@@ -178,7 +180,7 @@ export interface GuildConnectionActions {
 }
 
 export interface GuildChatActions {
-  submitPrompt: (target: DispatchTarget, text: string, extras?: PromptSubmitExtras, attachments?: PromptAttachment[]) => Promise<boolean>;
+  submitPrompt: (target: DispatchTarget, text: string, extras?: PromptSubmitExtras, attachments?: PromptAttachment[]) => Promise<OperationAdmissionAck | null>;
   /** `catalogRevision` carries the revision the user explicitly picked the command from. */
   invokeSlashCommand: (
     seatId: SeatId,
@@ -223,11 +225,9 @@ export interface GuildSeatActions {
   deleteSeatPreset: (presetId: string) => Promise<boolean>;
 }
 
-export interface FoundProjectPodResult {
-  pod: ProjectPod;
-  /** `false` when the pod was created on the daemon/shelf but placing its initial floor anchor failed. */
-  placed: boolean;
-}
+export type FoundProjectPodResult =
+  | { pod: ProjectPod; placed: true }
+  | { pod: null; placed: false };
 
 export type ProjectTrustReview = { ok: true; inspection: ProjectTrustInspection } | { ok: false; message: string };
 
@@ -291,6 +291,7 @@ export interface GuildBuildActions {
     draft: ProjectPodDraft,
     preview: BuildPlacementPreview,
     draftId?: string | null,
+    clientRequestId?: string,
   ) => Promise<FoundProjectPodResult | null>;
   /**
    * Abandon an incomplete founding: the daemon removes the anchorless pod, so the next placement creates

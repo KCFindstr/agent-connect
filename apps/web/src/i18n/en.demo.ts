@@ -66,7 +66,7 @@ export const enDemo = {
   "demo.chat.gemini.xchg1": "Does the crest need the Companion orb too, or only the top-right cluster?",
   "demo.chat.gemini.xchg2": "Top-right cluster only. Keep the crest minimal.",
   "demo.chat.claude.1": "Design the Companion approval flow so phones can never approve a truncated command.",
-  "demo.chat.claude.2": "Here's the shape I'd propose:\n\n1. Summary rows never carry the payload.\n2. `GET /approvals/:id/payload` returns the **full** canonical payload + a one-use `remoteChallengeToken`.\n3. The phone UI gates *Approve* behind **View Full Command**.\n\nI dispatched Explore Scout to map the routes.",
+  "demo.chat.claude.2": "Here's the shape I'd propose:\n\n1. Summary rows never carry the payload.\n2. `GET /approvals/:id/payload` returns the **full** canonical payload.\n3. The phone loads the request details and applies the remote approval policy.\n\nI dispatched Explore Scout to map the routes.",
   "demo.chat.claude.tool1Title": "Search Companion routes",
   "demo.chat.claude.sys1": "Claude asked 3 questions. Answer them in the Approvals tab.",
   "demo.chat.gpt.1": "GPT, run the whole verification pipeline before we merge Phase C.",

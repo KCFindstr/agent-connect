@@ -44,8 +44,8 @@ const APPROVAL_DIFF = `--- a/crates/acr-daemon/src/companion.rs
 @@ -660,6 +660,9 @@ async fn approval_full_payload_handler(
      let principal = state.auth.authenticate_device(&headers).await?;
      require_scope(&principal, "companion:read")?;
-+    // P1-12: issue a one-use challenge bound to the digest before Approve activates.
-+    let challenge = state.daemon.issue_remote_challenge(&approval_id).await?;
++    // Read the canonical request before rendering the mobile approval.
++    let approval = state.daemon.read_approval_full_payload(&principal, &approval_id).await?;
 +    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
      Ok((resp_headers, Json(view)))`;
 

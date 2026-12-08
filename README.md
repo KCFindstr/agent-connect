@@ -30,7 +30,7 @@ Click any companion to open the resizable **Companion Inspector** drawer, or exp
 
 ![Companion Inspector Split View with Chat, Approvals, and Changes](./docs/images/en-inspector-split.png)
 
-- **Inline Approvals & Safety Gates:** Review exact commands and file edits directly inside the chat timeline (with a scroll-to-end safety gate on long commands) and answer multi-question interactive cards without leaving context.
+- **Inline Approvals:** Review exact commands and file edits directly inside the chat timeline and answer multi-question interactive cards without leaving context.
 - **Per-Turn Diff Review & Rewind:** Inspect file-by-file diffs by turn or uncommitted working tree, and rewind conversations or supported file checkpoints.
 - **Workspace Trust & Approval Modes:** Every repository starts untrusted in `Manual` mode. After reviewing project hooks, MCP servers, and instructions, unlock `Auto Workspace`, `Smart`, or per-seat `Full Control`, or set a project-wide default approval mode.
 

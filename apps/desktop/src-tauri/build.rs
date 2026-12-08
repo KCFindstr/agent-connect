@@ -97,6 +97,7 @@ fn main() {
             "update_settings",
             "get_companion_setup",
             "save_companion_setup",
+            "restart_for_companion",
             "set_companion_passphrase",
             "create_pairing_challenge",
             "interrupt_turn",

@@ -283,34 +283,6 @@ pub struct DeviceGrant {
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
-/// Server-owned single-use challenge record stored by daemon on authorized full-action read (P1-12, P1-14).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteApprovalChallenge {
-    pub challenge_token: String,
-    pub approver_device_id: DeviceId,
-    pub seat_id: SeatId,
-    pub connection_id: ConnectionId,
-    pub daemon_epoch: DaemonEpoch,
-    pub conn_gen: ConnGen,
-    pub approval_id: ApprovalId,
-    pub canonical_action_digest: String,
-    pub payload_byte_len: u32,
-    pub expires_at: DateTime<Utc>,
-}
-
-impl std::fmt::Debug for RemoteApprovalChallenge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteApprovalChallenge")
-            .field("challenge_token", &"[REDACTED]")
-            .field("approver_device_id", &self.approver_device_id)
-            .field("seat_id", &self.seat_id)
-            .field("approval_id", &self.approval_id)
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
-}
-
 /// Authorized full-action view returned to Companion before Approve activates (P1-12, P1-13, P1-14).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -326,8 +298,6 @@ pub struct ApprovalFullPayloadView {
     pub canonical_action_digest: String,
     pub risk_class: ApprovalRiskClass,
     pub expires_at: Option<DateTime<Utc>>,
-    /// Server-issued one-use token consumed atomically by `decide_approval` on remote calls.
-    pub remote_challenge_token: String,
     /// Normalized allowed choices fallback when vendor offers no opaque choiceIds (FE-P0-06).
     #[serde(default)]
     pub allowed_choices: Vec<ApprovalChoice>,
@@ -343,7 +313,6 @@ impl std::fmt::Debug for ApprovalFullPayloadView {
             .field("title", &self.title)
             .field("canonical_payload", &"[REDACTED]")
             .field("payload_byte_len", &self.payload_byte_len)
-            .field("remote_challenge_token", &"[REDACTED]")
             .finish()
     }
 }
@@ -364,8 +333,6 @@ pub struct ApprovalDecisionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub canonical_action_digest: String,
-    /// Server-issued one-use token returned by full-payload read (required for remote approve).
-    pub remote_challenge_token: Option<String>,
     pub client_request_id: ClientRequestId,
 }
 
@@ -379,10 +346,6 @@ impl std::fmt::Debug for ApprovalDecisionRequest {
             .field("conn_gen", &self.conn_gen)
             .field("choice", &self.choice)
             .field("resolution", &self.resolution)
-            .field(
-                "remote_challenge_token",
-                &self.remote_challenge_token.as_ref().map(|_| "[REDACTED]"),
-            )
             .field("client_request_id", &self.client_request_id)
             .finish()
     }

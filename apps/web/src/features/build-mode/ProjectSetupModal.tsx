@@ -12,7 +12,7 @@ import type { BuildPlacementPreview } from "../../campus";
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ProjectPodDraft } from "../../services";
-import { isValidProjectName } from "../../services";
+import { isValidProjectName, randomId } from "../../services";
 import { useGuildStore, useUiStore } from "../../stores";
 import { useTrustReview } from "../../stores/trustReviewStore";
 import { GuildButton, GuildModal, GuildTextField, GuildToggle, PodShapeGlyph } from "../../ui";
@@ -85,6 +85,7 @@ interface ProjectSetupFormProps {
   tryAcquireLock: () => boolean;
   releaseLock: () => void;
   onClose: () => void;
+  onCancel: () => void;
 }
 
 export function projectSetupTrustMatches(
@@ -94,14 +95,13 @@ export function projectSetupTrustMatches(
   return Boolean(pod.repoPath) && (!retryPod || (pod.id === retryPod.id && pod.repoPath === retryPod.repoPath));
 }
 
-function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLock, releaseLock, onClose }: ProjectSetupFormProps): ReactElement {
+function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLock, releaseLock, onClose, onCancel }: ProjectSetupFormProps): ReactElement {
   const { t } = useI18n();
   const projects = useGuildStore((state) => state.snapshot?.projects);
   const pods = projects ?? [];
   const defaultMode = useGuildStore((state) => state.settings?.defaultCollaborationMode ?? "guild_swarm");
   const foundProjectPod = useGuildStore((state) => state.foundProjectPod);
   const openTrustReview = useTrustReview((state) => state.open);
-  const abandonPendingFounding = useGuildStore((state) => state.abandonPendingFounding);
   const pendingFoundedPod = useGuildStore((state) => state.pendingFoundedPod);
   const clearProjectFoundingDraft = useUiStore((state) => state.clearProjectFoundingDraft);
   const canFound = useGuildStore((state) => state.capabilities.podCreation && state.capabilities.buildEdit);
@@ -116,7 +116,7 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
   const [shape, setShape] = useState<string>(() => retryPod?.shapeGlyph ?? (POD_SHAPES.find((kind) => !pods.some((pod) => pod.shapeGlyph === kind)) ?? "circle"));
   const [mode, setMode] = useState<CollaborationMode>(() => retryPod?.collaborationMode ?? defaultMode);
   const [submitting, setSubmitting] = useState(false);
-  const [abandoning, setAbandoning] = useState(false);
+  const requestId = useRef(draftId);
   const [touched, setTouched] = useState(false);
   const [repoTouched, setRepoTouched] = useState(false);
   const ime = useImeGuard();
@@ -139,11 +139,12 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
     setSubmitting(true);
     let reviewPodId: string | null = null;
     try {
-      const result = await foundProjectPod({ ...draft, name }, preview, draftId);
-      if (result?.pod.repoPath) {
+      const result = await foundProjectPod({ ...draft, name }, preview, draftId, requestId.current);
+      if (result?.placed === false) requestId.current = randomId("found");
+      if (result?.placed && result.pod.repoPath) {
         recordRecentRepoPath(result.pod.repoPath, useGuildStore.getState().transportMode === "demo");
       }
-      if (result && trustWorkspace && canTrust) {
+      if (result?.placed && trustWorkspace && canTrust) {
         const pod = retryPod
           ? useGuildStore.getState().snapshot?.projects.find(({ id }) => id === result.pod.id)
           : result.pod;
@@ -163,22 +164,9 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
     }
   };
 
-  const abandonAndClose = async (): Promise<void> => {
-    if (!tryAcquireLock()) return;
-    setAbandoning(true);
-    try {
-      if (!(await abandonPendingFounding())) return;
-      clearProjectFoundingDraft();
-      onClose();
-    } finally {
-      setAbandoning(false);
-      releaseLock();
-    }
-  };
-
   return (
     <form className="flex flex-col gap-4" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void submit())}>
-      <RestoreShelfOption preview={preview} campusReady={campusReady} locked={locked} tryAcquireLock={tryAcquireLock} releaseLock={releaseLock} onClose={onClose} />
+      {retryPod === null ? <RestoreShelfOption preview={preview} campusReady={campusReady} locked={locked} tryAcquireLock={tryAcquireLock} releaseLock={releaseLock} onClose={onClose} /> : null}
       <div className="flex items-center gap-3 rounded-2xl border-2 border-gold/50 bg-vellum/60 px-3 py-2">
         <PodShapeGlyph pod={draft} size={40} />
         <div className="min-w-0">
@@ -186,6 +174,7 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
           <p className="truncate font-mono text-[11.5px] text-ink-muted">{draft.repoPath ?? t("projectSetup.noRepo")}</p>
         </div>
       </div>
+      <fieldset disabled={retryPod !== null || locked} className="contents">
       <GuildTextField data-autofocus autoFocus label={t("projectSetup.name")} placeholder={t("projectSetup.namePlaceholder")} value={name} maxLength={POD_NAME_MAX_LENGTH} onValueChange={setName} onBlur={() => setTouched(true)} error={nameError} />
       <RepoPathInput
         label={t("projectSetup.repo")}
@@ -211,18 +200,14 @@ function ProjectSetupForm({ draftId, preview, campusReady, locked, tryAcquireLoc
         <legend className="pcr-display mb-1 text-[13px] text-ink-soft">{t("collaborationMode.label")}</legend>
         <CollaborationModeOptions value={mode} onChange={setMode} />
       </fieldset>
+      </fieldset>
       {canFound ? null : (
         <p role="note" className="rounded-xl border-2 border-dashed border-rose/60 bg-rose/8 px-2.5 py-1.5 text-[12px] font-bold text-rose-deep">
           {t("projectSetup.unavailable")}
         </p>
       )}
       <div className="flex justify-end gap-2">
-        {retryPod ? (
-          <GuildButton variant="ghost" loading={abandoning} disabled={locked && !abandoning} onClick={() => void abandonAndClose()}>
-            {t("projectSetup.abandon")}
-          </GuildButton>
-        ) : null}
-        <GuildButton variant="ghost" disabled={locked} onClick={onClose}>
+        <GuildButton variant="ghost" disabled={locked} onClick={onCancel}>
           {t("common.cancel")}
         </GuildButton>
         <GuildButton type="submit" variant="gold" leadingIcon={<Sparkles />} loading={submitting} disabled={!canFound || !campusReady || locked || nameError !== null || repoError !== null}>
@@ -255,13 +240,18 @@ export function ProjectSetupModal(): ReactElement {
     setLocked(false);
   };
 
-  const handleClose = (): void => {
-    if (actionLockRef.current) return;
+  const cancel = async (): Promise<void> => {
+    if (!tryAcquireLock()) return;
     closeProjectSetup();
+    releaseLock();
+    const store = useGuildStore.getState();
+    if (store.pendingFoundedPod?.draftId === draftId && !(await store.abandonPendingFounding())) return;
+    const ui = useUiStore.getState();
+    if (ui.projectSetupPreview === null && ui.projectFoundingDraftId === draftId) ui.clearProjectFoundingDraft();
   };
 
   return (
-    <GuildModal open={preview !== null} onClose={handleClose} size="md" title={t("projectSetup.title")} tone="mint">
+    <GuildModal open={preview !== null} onClose={() => void cancel()} size="md" title={t("projectSetup.title")} tone="mint">
       {preview && draftId ? (
         <ProjectSetupForm
           key={draftId}
@@ -272,6 +262,7 @@ export function ProjectSetupModal(): ReactElement {
           tryAcquireLock={tryAcquireLock}
           releaseLock={releaseLock}
           onClose={closeProjectSetup}
+          onCancel={() => void cancel()}
         />
       ) : null}
     </GuildModal>

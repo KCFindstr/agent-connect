@@ -513,17 +513,6 @@ CREATE TABLE approval_decisions (
     UNIQUE (principal_id, client_request_id)
 );
 
-CREATE TABLE remote_approval_challenges (
-    challenge_token TEXT PRIMARY KEY NOT NULL,
-    approval_id TEXT NOT NULL REFERENCES approvals(approval_id) ON DELETE CASCADE,
-    approver_device_id TEXT NOT NULL REFERENCES device_grants(device_id) ON DELETE CASCADE,
-    canonical_action_digest TEXT NOT NULL,
-    payload_byte_len INTEGER NOT NULL CHECK (payload_byte_len >= 0),
-    consumed_at_ms INTEGER,
-    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms >= 0),
-    session_id TEXT
-);
-
 -- =============================================================================
 -- 7. Collaboration, inbox & Guild whiteboards
 -- =============================================================================

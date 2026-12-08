@@ -11,7 +11,7 @@ import { MAX_LAYOUT_TILES } from "../../features/build-mode/layoutTransfer";
 import { MAX_LAYOUT_BATCH_EDITS } from "../../features/build-mode/roomPresets";
 import { translateCurrent } from "../../i18n";
 import type { BuildEditRequest } from "../../services";
-import { DaemonClientError, assertValidProjectName, isProjectAnchorKind, randomId } from "../../services";
+import { DaemonClientError, assertValidProjectName, isProjectAnchorKind, randomId, toDaemonClientError } from "../../services";
 import { pushToast } from "../../ui";
 import { type BuildOverlay, snapshotLayoutSignature } from "./buildOverlay";
 import type { GuildGet, GuildSet, ScopeOrigin } from "./support";
@@ -239,8 +239,11 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
   const applyEditInternal = async (
     edit: BuildEditRequest,
     origin: ScopeOrigin,
-    expectedFloorCells?: ReadonlyMap<string, AllowedFloorTileKind>,
-    shownId?: number,
+    { expectedFloorCells, shownId, onWriteError = reportError }: {
+      expectedFloorCells?: ReadonlyMap<string, AllowedFloorTileKind>;
+      shownId?: number;
+      onWriteError?: (error: unknown) => void;
+    } = {},
   ): Promise<boolean> => {
     if (!get().capabilities.buildEdit) {
       unsupported("build.title");
@@ -258,7 +261,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
         ...sfxPatch(state, shownId === undefined ? sfxFor([edit], state.snapshot) : null),
       }));
     } catch (error) {
-      if (isScopeOriginActive(get, origin)) reportError(error);
+      if (isScopeOriginActive(get, origin)) onWriteError(error);
       return false;
     }
     if (shownId !== undefined && writeQueue.size(scopeKeyFor(origin)) > 1) return true;
@@ -308,7 +311,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
       return;
     }
     if (overlay.takeDropped(id)) return;
-    if (await applyEditInternal(edit, origin, undefined, id)) return;
+    if (await applyEditInternal(edit, origin, { shownId: id })) return;
     if (isScopeOriginActive(get, origin)) await revertShown(id, origin);
     else overlay.discard(id);
   };
@@ -508,7 +511,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
         return;
       }
       const expected = new Map<string, AllowedFloorTileKind>(sendCells.map((cell) => [cell.key, kind]));
-      if (await applyEditInternal(strokeEdit(sendCells), origin, expected, added?.id)) {
+      if (await applyEditInternal(strokeEdit(sendCells), origin, { expectedFloorCells: expected, shownId: added?.id })) {
         result = true;
         return;
       }
@@ -561,6 +564,33 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
       undo.push({ forward: entry.edits, inverse: entry.inverse });
     }
     return { undo, redo };
+  };
+
+  const hasAnchor = (projectId: string): boolean => get().snapshot?.objects.some(
+    (object) => object.projectId === projectId && isProjectAnchorKind(object.kind),
+  ) === true;
+
+  const abandonPendingFounding = async (origin: ScopeOrigin): Promise<"removed" | "placed" | "pending"> => {
+    const pending = get().pendingFoundedPod;
+    if (!pending) return "removed";
+    try {
+      await origin.client.abandonProjectPod(pending.pod.id);
+    } catch (error) {
+      if (!isScopeOriginActive(get, origin)) return "pending";
+      try {
+        await refreshSnapshot(origin);
+      } catch {
+        return "pending";
+      }
+      if (!isScopeOriginActive(get, origin)) return "pending";
+      if (hasAnchor(pending.pod.id)) return "placed";
+      if (get().snapshot?.projects.some((pod) => pod.id === pending.pod.id) !== false) return "pending";
+    }
+    if (!isScopeOriginActive(get, origin)) return "pending";
+    set({ pendingFoundedPod: null });
+    await refreshSnapshot(origin, undefined, (snapshot) => snapshot.projects.some((pod) => pod.id === pending.pod.id))
+      .catch(() => undefined);
+    return "removed";
   };
 
   return {
@@ -623,7 +653,7 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
       };
     },
 
-    foundProjectPod: (draft, preview, draftId) => runBuild<Awaited<ReturnType<GuildBuildActions["foundProjectPod"]>>>(null, async (origin) => {
+    foundProjectPod: (draft, preview, draftId, clientRequestId) => runBuild<Awaited<ReturnType<GuildBuildActions["foundProjectPod"]>>>(null, async (origin) => {
       if (!preview.valid || !isProjectAnchorKind(preview.stationKind)) return null;
       const { capabilities } = get();
       if (!capabilities.podCreation || !capabilities.buildEdit) {
@@ -636,12 +666,25 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
         const retryEntry = get().pendingFoundedPod;
         // Key retries by the stable founding draft ID so repositioning to another tile reuses the created pod (P2 #4).
         let pod = retryEntry && retryEntry.draftId === stableDraftId ? retryEntry.pod : null;
-        if (!pod) {
+        if (pod) {
+          await refreshSnapshot(origin);
+          if (!isScopeOriginActive(get, origin)) return null;
+          if (hasAnchor(pod.id)) {
+            set({ pendingFoundedPod: null });
+            void get().refreshWhiteboard(pod.id);
+            return { pod, placed: true };
+          }
+          if (get().snapshot?.projects.some((project) => project.id === pod?.id) === false) {
+            set({ pendingFoundedPod: null });
+            return { pod: null, placed: false };
+          }
+        } else {
           assertValidProjectName(draft.name);
-          pod = await origin.client.createProjectPod(draft, stableDraftId);
+          pod = await origin.client.createProjectPod(draft, clientRequestId ?? stableDraftId);
           if (!isScopeOriginActive(get, origin)) return null;
           set({ pendingFoundedPod: { draftId: stableDraftId, pod } });
         }
+        let placementError: unknown;
         const placed = await applyEditInternal({
           kind: "place_object",
           object: {
@@ -657,18 +700,18 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
               label: translateCurrent(preview.stationKind === "rug_pod" ? "projectSetup.carpetLabel" : "projectSetup.deskLabel", { name: pod.name }),
             },
           },
-        }, origin);
+        }, origin, { onWriteError: (error) => { placementError = error; } });
         if (!isScopeOriginActive(get, origin)) return null;
         if (!placed) {
-          // The pod exists but has no anchor: retain `pendingFoundedPod` so retrying (even at a new tile) reuses it.
-          await refreshSnapshot(origin).catch(() => undefined);
+          const rollback = await abandonPendingFounding(origin);
           if (!isScopeOriginActive(get, origin)) return null;
-          pushToast({
-            tone: "warning",
-            title: translateCurrent("projectSetup.deskFailed", { name: pod.name }),
-            message: translateCurrent("projectSetup.deskFailedHint"),
-          });
-          return { pod, placed: false };
+          if (rollback !== "placed") {
+            const title = translateCurrent(rollback === "removed" ? "projectSetup.placementFailed" : "projectSetup.placementPending");
+            pushToast({ tone: "danger", title,
+              ...(placementError === undefined ? {} : { message: toDaemonClientError(placementError).message }),
+            });
+            return rollback === "removed" ? { pod: null, placed: false } : null;
+          }
         }
         set({ pendingFoundedPod: null });
         void get().refreshWhiteboard(pod.id);
@@ -681,27 +724,11 @@ export function createBuildActions(set: GuildSet, get: GuildGet, overlay: BuildO
     }),
 
     abandonPendingFounding: () => runBuild(false, async (origin) => {
-      const pending = get().pendingFoundedPod;
-      if (!pending) return true;
-      try {
-        await origin.client.abandonProjectPod?.(pending.pod.id);
-      } catch (error) {
-        if (!isScopeOriginActive(get, origin)) return false;
-        await refreshSnapshot(origin).catch(() => undefined);
-        if (!isScopeOriginActive(get, origin)) return false;
-        const { snapshot } = get();
-        const unfinished =
-          snapshot?.projects.some((pod) => pod.id === pending.pod.id) === true &&
-          !snapshot.objects.some((object) => object.projectId === pending.pod.id);
-        if (unfinished) {
-          reportError(error);
-          return false;
-        }
-      }
+      const outcome = await abandonPendingFounding(origin);
       if (!isScopeOriginActive(get, origin)) return false;
-      if (get().pendingFoundedPod?.pod.id === pending.pod.id) set({ pendingFoundedPod: null });
-      await refreshSnapshot(origin).catch(() => undefined);
-      return true;
+      if (outcome === "placed") set({ pendingFoundedPod: null });
+      if (outcome === "pending") pushToast({ tone: "warning", title: translateCurrent("projectSetup.placementPending") });
+      return outcome !== "pending";
     }),
 
     rotateObject: async (objectId) => {
