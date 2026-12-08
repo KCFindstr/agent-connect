@@ -36,6 +36,51 @@ async fn boot() -> DaemonHandle {
     DaemonHandle::bootstrap(test_config()).await.unwrap()
 }
 
+#[tokio::test]
+async fn driver_preflight_refusal_reaches_chat_and_setup() {
+    use acr_core::sqlite::chat::ChatTurnStatus;
+    use acr_daemon::DaemonEvent;
+    use acr_drivers::SchemaCompatibility;
+
+    let daemon = boot().await;
+    let driver = FakeDriver::new(HarnessKind::ClaudeCode).with_compatibility(
+        SchemaCompatibility::Refused {
+            cli_version: Some("2.1.330".into()),
+            reason: "test preflight refusal".into(),
+        },
+    );
+    daemon.runtime().register_driver(Arc::new(driver)).await.unwrap();
+    let mut events = daemon.subscribe_events();
+    daemon.start_dispatch_worker().await;
+    let id = prompt(&daemon, "preflight-refusal").await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_rejection = false;
+        loop {
+            match events.recv().await.unwrap() {
+                DaemonEvent::HarnessLaunchRejected { seat_id, rejection, .. } => {
+                    assert_eq!(seat_id, SEAT);
+                    assert_eq!(rejection.code, RejectionCode::PolicyDenied);
+                    saw_rejection = true;
+                }
+                DaemonEvent::ChatUpsert { entries, .. }
+                    if entries.iter().any(|entry| entry.id == id && entry.turn_status == ChatTurnStatus::Failed) =>
+                {
+                    assert!(saw_rejection);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("terminal chat update after launch refusal");
+    let operation = daemon.store().get_operation(&id).await.unwrap();
+    assert_eq!(operation.state, OperationState::Failed);
+    assert!(operation.connection_id.is_none());
+    daemon.graceful_shutdown().await.unwrap();
+}
+
 fn code<T: std::fmt::Debug>(result: Result<T, CoreError>) -> RejectionCode {
     result.unwrap_err().to_wire_rejection().code
 }

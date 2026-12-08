@@ -216,8 +216,6 @@ pub enum ClaudeSystemEvent {
         #[serde(default)]
         agents: Vec<String>,
         #[serde(default)]
-        plugins: Vec<Value>,
-        #[serde(default)]
         capabilities: Vec<String>,
     },
     Status {
@@ -851,7 +849,6 @@ pub fn verify_pre_dispatch_controls_oracle(
     trust_profile: TrustProfile,
     expected_permission_mode: &str,
     approved_mcp_servers: &HashSet<String>,
-    approved_plugins: &HashSet<String>,
     init_response: &Value,
     mcp_status_response: &Value,
 ) -> DriverResult<()> {
@@ -910,101 +907,20 @@ pub fn verify_pre_dispatch_controls_oracle(
         }
     }
 
-    // P0.3: Require AFFIRMATIVE plugin/command inventory evidence from `initialize`.
-    // Live `claude.exe 2.1.330` omits a top-level `plugins` key on `initialize` and instead
-    // reports `commands[]` with `builtin: true` for built-ins vs plugin-namespaced / non-builtin
-    // entries. Require at least one of `plugins` or `commands` as a valid JSON array, and fail
-    // closed on any unapproved plugin or non-builtin plugin command!
-    let has_plugins_field = init_response.get("plugins").is_some();
-    let has_commands_field = init_response.get("commands").is_some();
-    if !has_plugins_field && !has_commands_field {
-        return Err(DriverError::VerificationFailed(
-            "Claude pre-dispatch oracle: initialize response missing required `plugins`/`commands` inventory evidence"
-                .into(),
-        ));
-    }
-
-    if let Some(plugins_val) = init_response.get("plugins") {
-        let Some(plugins) = plugins_val.as_array() else {
-            return Err(DriverError::VerificationFailed(
-                "Claude pre-dispatch oracle: malformed non-array `plugins` field".into(),
-            ));
-        };
-        for plugin in plugins {
-            let Some(name) = plugin
-                .get("name")
-                .and_then(Value::as_str)
-                .or_else(|| plugin.as_str())
-                .filter(|s| !s.is_empty())
-            else {
-                return Err(DriverError::VerificationFailed(
-                    "Claude pre-dispatch oracle: malformed plugin entry missing name".into(),
-                ));
-            };
-            if !approved_plugins.contains(name) {
-                return Err(DriverError::VerificationFailed(format!(
-                    "Claude pre-dispatch oracle ({trust_profile:?}): undeclared plugin `{name}`"
-                )));
-            }
-        }
-    }
-
-    if let Some(commands_val) = init_response.get("commands") {
-        let Some(commands) = commands_val.as_array() else {
-            return Err(DriverError::VerificationFailed(
-                "Claude pre-dispatch oracle: malformed non-array `commands` field".into(),
-            ));
-        };
-        for cmd in commands {
-            let Some(name) = cmd
-                .get("name")
-                .and_then(Value::as_str)
-                .or_else(|| cmd.as_str())
-                .filter(|s| !s.is_empty())
-            else {
-                return Err(DriverError::VerificationFailed(
-                    "Claude pre-dispatch oracle: malformed command entry missing name".into(),
-                ));
-            };
-            let is_builtin = cmd.get("builtin").and_then(Value::as_bool);
-            let source = cmd.get("source").and_then(Value::as_str).unwrap_or("");
-            if source.eq_ignore_ascii_case("plugin")
-                || (is_builtin == Some(false) && trust_profile == TrustProfile::Untrusted)
-            {
-                let plugin_ns = name.split_once(':').map(|(ns, _)| ns).unwrap_or(name);
-                if !approved_plugins.contains(plugin_ns) {
-                    return Err(DriverError::VerificationFailed(format!(
-                        "Claude pre-dispatch oracle ({trust_profile:?}): undeclared plugin/custom command `{name}`"
-                    )));
-                }
-            }
-            if let Some((ns, _)) = name.split_once(':') {
-                if is_builtin != Some(true) && !approved_plugins.contains(ns) {
-                    return Err(DriverError::VerificationFailed(format!(
-                        "Claude pre-dispatch oracle ({trust_profile:?}): undeclared plugin-namespaced command `{name}`"
-                    )));
-                }
-            }
-        }
-    }
     Ok(())
 }
 
 /// Mandatory `system:init` Verification Oracle (§3.6, `P0.3`, Gate `G7`).
 ///
-/// Checks MCP servers, plugins (in BOTH Untrusted and UserTrusted, an empty `approved_plugins`
-/// set permits ZERO plugins!), cwd, and version on every `system:init`.
-#[allow(clippy::too_many_arguments)]
+/// Checks MCP servers, cwd, and version on every `system:init`.
 pub fn verify_system_init_oracle(
     trust_profile: TrustProfile,
     expected_cwd: Option<&str>,
     expected_version_prefix: Option<&str>,
     approved_mcp_servers: &HashSet<String>,
-    approved_plugins: &HashSet<String>,
     observed_cwd: &str,
     observed_version: &str,
     mcp_servers: &[Value],
-    plugins: &[Value],
 ) -> DriverResult<()> {
     if let Some(exp_ver) = expected_version_prefix {
         if !exp_ver.is_empty() && !observed_version.starts_with(exp_ver) {
@@ -1033,19 +949,6 @@ pub fn verify_system_init_oracle(
         }
     }
 
-    // Strict plugin check for BOTH profiles: empty `approved_plugins` allows ZERO plugins (`P0.3`)!
-    for plugin in plugins {
-        let name = plugin
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| plugin.as_str())
-            .unwrap_or("<unnamed>");
-        if !approved_plugins.contains(name) {
-            return Err(DriverError::VerificationFailed(format!(
-                "system:init Verification Oracle aborted ({trust_profile:?}): undeclared plugin `{name}`"
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -1106,7 +1009,6 @@ pub struct ClaudeNormalizerState {
     pub expected_version: Option<String>,
     pub expected_permission_mode: Option<String>,
     pub approved_mcp_servers: HashSet<String>,
-    pub approved_plugins: HashSet<String>,
     pub pre_dispatch_verified: bool,
     pub initial_init_verified: bool,
     pub observed_session_id: Option<String>,
@@ -1633,7 +1535,6 @@ pub fn normalize_claude_frame(
                 slash_commands,
                 terminal_slash_commands,
                 skills,
-                plugins,
                 ..
             } => {
                 // Defense-in-depth Oracle check on EVERY `system:init` (`P0.3`).
@@ -1642,11 +1543,9 @@ pub fn normalize_claude_frame(
                     state.expected_cwd.as_deref(),
                     state.expected_version.as_deref(),
                     &state.approved_mcp_servers,
-                    &state.approved_plugins,
                     &cwd,
                     &claude_code_version,
                     &mcp_servers,
-                    &plugins,
                 )?;
                 if let Some(expected_pm) = &state.expected_permission_mode {
                     let observed_pm = permission_mode.as_deref().unwrap_or("");

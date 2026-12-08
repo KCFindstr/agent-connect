@@ -31,7 +31,7 @@ export function repositoryNote(inspection: RepositoryInspection): { key: Transla
   return inspection.dirty === false ? [head, { key: "setup.project.clean", tone: "ok" }] : [head];
 }
 
-export type TestPhase = "sending" | "queued" | "working" | "approval" | "answered" | "failed";
+export type TestPhase = "sending" | "queued" | "working" | "approval" | "answered" | "failed" | "interrupted" | "unconfirmed";
 
 export interface TestProgress {
   phase: TestPhase;
@@ -56,9 +56,10 @@ export function testProgress(
   );
   const text = reply?.kind === "message" ? reply.text : "";
   const status = reply?.turnStatus ?? prompt?.turnStatus;
-  const failed = (value: ChatEntry["turnStatus"]): boolean => value === "failed" || value === "interrupted" || value === "indeterminate";
-  if (accepted === false || (prompt?.kind === "message" && (prompt.delivery === "failed" || prompt.delivery === "unknown")) ||
-      failed(prompt?.turnStatus) || failed(status)) return { phase: "failed", text };
+  const delivery = prompt?.kind === "message" ? prompt.delivery : undefined;
+  if (accepted === false || delivery === "failed" || prompt?.turnStatus === "failed" || status === "failed") return { phase: "failed", text };
+  if (delivery === "unknown" || prompt?.turnStatus === "indeterminate" || status === "indeterminate") return { phase: "unconfirmed", text };
+  if (prompt?.turnStatus === "interrupted" || status === "interrupted") return { phase: "interrupted", text };
   if (reply && text.trim() !== "" && status !== "streaming") return { phase: "answered", text };
   if (status === "completed") return { phase: "failed", text };
   if (pendingApproval) return { phase: "approval", text };

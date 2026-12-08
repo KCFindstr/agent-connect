@@ -97,7 +97,7 @@
 - **乱序控制协议**：通过 stdio 发送 `control_request`（`initialize`、`get_usage`、`mcp_status`、`set_permission_mode`、`set_model`、`interrupt`、`rewind_files`），并按 `request_id` 严格匹配乱序返回的 `control_response`，附带宿主侧超时保护。
 - **工作区信任与首轮校验预言机**：
   - 未信任席位以隔离配置（`--setting-sources user` 或空源）、仅含 `acr_world` 的属主权限 MCP 配置与 `manual` 模式启动，并检查祖先目录中是否存在未受信任的 `.claude/`、`.claude.json` 或 `.mcp.json`（跳过操作系统用户主目录本身）。
-  - 已信任席位在启动前校验受监控项目配置文件哈希，并在第 1 轮 `system:init` 帧核验实际加载的 `mcp_servers`、`plugins`、`skills` 与 `cwd`，发现异常配置立即终止进程。
+  - 已信任席位在启动前校验项目配置文件哈希。驱动在 `system:init` 帧中检查工作目录、版本、权限模式和 MCP 连接。插件列表由 Claude Code 管理。
 - **消息关联、子代理与回滚**：每条外发用户消息均分配新 UUID；提前到达的子代理帧（`parent_tool_use_id`）会先缓存直至 `system:task_started` 抵达；支持后台子代理在父轮次结束后触发的 `system:task_notification` 自主唤醒；将进程累计 `result.total_cost_usd` 换算为每轮次增量；支持 `--resume-session-at` 会话撤回与 `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` 原生文件检查点回滚。
 
 ### 3.3 Antigravity 与通用 ACP 驱动（`GenericAcpDriver`）

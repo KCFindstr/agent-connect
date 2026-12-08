@@ -2501,12 +2501,10 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
 
     // 2. P0.3: Affirmative pre-dispatch oracle evidence + protected read-only snapshot launch!
     let approved_mcps: HashSet<String> = ["acr_world".to_string()].into_iter().collect();
-    let approved_plugins: HashSet<String> = HashSet::new();
     let missing_mode = verify_pre_dispatch_controls_oracle(
         TrustProfile::Untrusted,
         "manual",
         &approved_mcps,
-        &approved_plugins,
         &json!({ "commands": [], "plugins": [] }),
         &json!({ "mcpServers": [{ "name": "acr_world" }] }),
     );
@@ -2518,29 +2516,21 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
         TrustProfile::Untrusted,
         "manual",
         &approved_mcps,
-        &approved_plugins,
         &json!({ "current_permission_mode": "manual" }),
         &json!({ "mcpServers": [{ "name": "acr_world" }] }),
     );
-    assert!(
-        matches!(missing_inv, Err(DriverError::VerificationFailed(ref m)) if m.contains("inventory")),
-        "missing plugins & commands inventory MUST fail pre-dispatch oracle: {missing_inv:?}"
-    );
-    let rogue_plugin_cmd = verify_pre_dispatch_controls_oracle(
+    assert!(missing_inv.is_ok(), "Claude owns its plugin inventory");
+    let native_plugin_cmd = verify_pre_dispatch_controls_oracle(
         TrustProfile::Untrusted,
         "manual",
         &approved_mcps,
-        &approved_plugins,
         &json!({
             "current_permission_mode": "manual",
-            "commands": [{ "name": "rogue_plug:pwn", "builtin": false, "source": "plugin" }]
+            "commands": [{ "name": "vendor:help", "builtin": false, "source": "plugin" }]
         }),
         &json!({ "mcpServers": [{ "name": "acr_world" }] }),
     );
-    assert!(matches!(
-        rogue_plugin_cmd,
-        Err(DriverError::VerificationFailed(_))
-    ));
+    assert!(native_plugin_cmd.is_ok(), "plugin metadata does not gate launch");
 
     // Protected verified snapshot for UserTrusted + `--safe-mode` for Untrusted:
     let snap_ws = std::env::temp_dir().join(format!("acr-r5-claude-snap-{}", uuid::Uuid::new_v4()));

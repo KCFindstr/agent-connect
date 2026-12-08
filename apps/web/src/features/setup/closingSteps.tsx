@@ -27,6 +27,8 @@ const TEST_PHASE_LABEL = {
   approval: "setup.test.approval",
   answered: "setup.test.ok",
   failed: "setup.test.failed",
+  interrupted: "setup.test.interrupted",
+  unconfirmed: "setup.test.unconfirmed",
 } as const satisfies Record<TestPhase, string>;
 
 function useTestProgress(projectId: ProjectPod["id"] | undefined) {
@@ -56,7 +58,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
   const [prompt, setPrompt] = useState(() => t("setup.test.prompt"));
   const seat = seats.find(({ seatId }) => seatId === chosen) ?? firstReady ?? null;
   const progress = run?.seatId === seat?.seatId ? testStatus : null;
-  const busy = progress !== null && progress.phase !== "answered" && progress.phase !== "failed";
+  const busy = progress !== null && (progress.phase === "sending" || progress.phase === "queued" || progress.phase === "working" || progress.phase === "approval");
 
   const send = async (): Promise<void> => {
     if (seat === null || busy || prompt.trim() === "") return;
@@ -109,7 +111,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
         </GuildButton>
       </form>
       {progress === null ? null : (
-        <div aria-live="polite" className={cx("flex min-w-0 items-start gap-3 rounded-2xl border-s-4 bg-vellum/55 p-3", progress.phase === "answered" ? "border-mint" : progress.phase === "failed" ? "border-rose" : "border-sky")}>
+        <div aria-live="polite" className={cx("flex min-w-0 items-start gap-3 rounded-2xl border-s-4 bg-vellum/55 p-3", progress.phase === "answered" ? "border-mint" : busy ? "border-sky" : "border-rose")}>
           <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} size={56} showCrown={false} />
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <p className="pcr-display flex items-center gap-1.5 text-[14px] leading-tight text-ink">
@@ -118,7 +120,7 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
             </p>
             {progress.text ? <MarkdownLite text={progress.text} className="text-[14px] leading-relaxed text-ink" /> : null}
             <LaunchRejectionNote seat={seat} action={false} />
-            {progress.phase === "approval" ? (
+            {progress.phase === "approval" || progress.phase === "unconfirmed" ? (
               <GuildButton
                 size="xs"
                 variant="sky"

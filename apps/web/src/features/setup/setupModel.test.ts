@@ -100,6 +100,8 @@ export function runSetupTests(): { passed: number } {
   assert(testProgress("test", true, [delivered], true).phase === "approval", "an approval from the test turn is reported");
   assert(testProgress("test", false, history, false).phase === "failed", "admission failure is reported");
   assert(testProgress("test", true, [delivered, reply("test-turn", "half", "failed")], false).phase === "failed", "a failed turn is not an answer");
+  assert(testProgress("test", true, [{ ...delivered, turnStatus: "interrupted" }], false).phase === "interrupted", "a stopped test preserves its interrupted status");
+  assert(testProgress("test", true, [{ ...delivered, delivery: "unknown" }], false).phase === "unconfirmed", "a lost connection is not reported as a definite refusal");
   passed += 1;
 
   // Launch refusals

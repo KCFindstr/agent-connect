@@ -117,31 +117,39 @@ export function WhiteboardView({ podId, layout, onSelectPod, onPlaceBoard }: Whi
       </div>
       {seatCount > 1 && !hasBoard ? <MissingBoardTip onPlace={canBuild ? onPlaceBoard : null} /> : null}
       {layout === "tabs" ? (
-        <GuildTabs idBase={idBase} items={paneItems} value={pane} onChange={setPane} variant="ribbon" block dense aria-label={t("whiteboard.panes")} />
+        <GuildTabs idBase={idBase} items={paneItems} value={pane} onChange={setPane} variant="ribbon" block wrap dense aria-label={t("whiteboard.panes")} />
       ) : null}
       <div className={cx("min-h-0 flex-1", layout === "columns" ? "grid grid-cols-3 gap-3" : "flex flex-col")}>
         {paneItems.map((item) => {
-          const columns = layout === "columns";
-          const hidden = !columns && item.id !== pane;
+          const content = <PaneContent pane={item.id} pod={pod} board={board} />;
+          if (layout === "tabs") {
+            return (
+              <div
+                key={item.id}
+                role="tabpanel"
+                id={tabPanelDomId(idBase, item.id)}
+                aria-labelledby={tabDomId(idBase, item.id)}
+                hidden={item.id !== pane}
+                tabIndex={0}
+                className={cx("flex min-h-0 min-w-0 flex-1 flex-col", item.id !== pane && "hidden")}
+              >
+                {content}
+              </div>
+            );
+          }
           return (
             <GuildPanel
               key={item.id}
-              variant={columns ? "vellum" : "parchment"}
-              padding={columns ? "sm" : "none"}
+              variant="vellum"
+              padding="sm"
               flourishes={false}
-              innerBorder={columns}
-              title={columns ? item.label : undefined}
+              title={item.label}
               headerIcon={PANE_ICON[item.id]}
               headingLevel={3}
-              hidden={hidden}
-              role={columns ? undefined : "tabpanel"}
-              id={tabPanelDomId(idBase, item.id)}
-              aria-labelledby={columns ? undefined : tabDomId(idBase, item.id)}
-              tabIndex={columns ? undefined : 0}
-              className={cx("min-h-0 flex-1", !columns && "!border-0 !bg-transparent !shadow-none", hidden && "!hidden")}
+              className="min-h-0"
               bodyClassName="flex min-h-0 flex-1 flex-col"
             >
-              <PaneContent pane={item.id} pod={pod} board={board} />
+              {content}
             </GuildPanel>
           );
         })}

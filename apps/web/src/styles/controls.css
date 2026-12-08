@@ -792,10 +792,16 @@
     gap: 4px;
   }
   .pcr-tabs--wrap .pcr-tab {
+    max-width: 100%;
     min-height: 32px;
     padding: 5px 10px;
     font-size: 12px;
     border-radius: 10px 10px 0 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .pcr-tabs--block.pcr-tabs--wrap .pcr-tab {
+    flex-basis: auto;
   }
   .pcr-tabs--dense {
     gap: 1px;

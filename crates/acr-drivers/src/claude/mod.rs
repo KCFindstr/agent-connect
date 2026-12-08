@@ -3,8 +3,7 @@
 //! Resolves Sol R2/R3 findings:
 //! - `P0.1`: Trusted binary discovery + full SHA-256 + supervised version probe + immutable plan.
 //! - `P0.3`: Enforces pre-dispatch `initialize` + `mcp_status` Trust Oracle BEFORE `spawn_session`
-//!   returns (and BEFORE any prompt can ever be written!), isolates Untrusted cwd, strict plugin
-//!   allowlist in BOTH profiles (empty = ZERO plugins), and rechecks every `system:init`.
+//!   returns, isolates untrusted workspaces, and rechecks the session on every `system:init`.
 //! - `P0.4`: Requires live `PendingClaudeControlRequest` (never fabricates `allow`), enforces
 //!   `NativeRequestId::Str`, validates `choice_id`, preserves multi-select arrays, restores `claimed`
 //!   on write failure.
@@ -464,16 +463,6 @@ impl ClaudeCodeDriver {
             .and_then(|handle| handle.verified_snapshot.as_ref())
             .map(|snapshot| snapshot.accepted_project_mcp_servers.clone())
             .unwrap_or_default();
-        // Strict plugin allowlist: empty by default (ZERO plugins permitted); if `world_skill_dir`
-        // is explicitly mounted via `--plugin-dir`, approve ONLY that directory's basename (`P0.3`, `P1.13`).
-        let mut approved_plugins = HashSet::new();
-        if let Some(ref skill_dir) = request.world_skill_dir {
-            if let Some(name) = Path::new(skill_dir).file_name().and_then(|s| s.to_str()) {
-                if !name.is_empty() {
-                    approved_plugins.insert(name.to_string());
-                }
-            }
-        }
         let normalizer = Arc::new(Mutex::new(ClaudeNormalizerState {
             trust_profile: request.trust_profile,
             expected_cwd: Some(request.canonical_cwd.clone()),
@@ -482,7 +471,6 @@ impl ClaudeCodeDriver {
                 claude_permission_mode_flag(request.approval_mode).to_string(),
             ),
             approved_mcp_servers: approved_mcps.clone(),
-            approved_plugins: approved_plugins.clone(),
             policy_revision,
             model_slug: request.model_slug.clone(),
             ..Default::default()
@@ -992,7 +980,6 @@ impl ClaudeCodeDriver {
                 request.trust_profile,
                 claude_permission_mode_flag(mode),
                 &approved_mcps,
-                &approved_plugins,
                 &init_resp,
                 &mcp_resp,
             )?;

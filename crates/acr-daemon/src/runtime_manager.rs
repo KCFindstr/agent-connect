@@ -1187,7 +1187,7 @@ impl RuntimeManager {
             seat_id: op.seat_id.clone(),
             rejection,
         });
-        self.settle_pre_send_rejection(&op.op_id, &format!("no usable workspace: {err}"), code)
+        self.settle_pre_send_rejection(&op.op_id, &format!("launch refused: {err}"), code)
             .await;
     }
 
@@ -1585,12 +1585,8 @@ impl RuntimeManager {
                 }
                 cleanup_temp_mcp_config(mcp_config_path.as_deref());
                 cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                self.settle_pre_send_rejection(
-                    &op.op_id,
-                    &format!("driver prepare_launch failed: {err}"),
-                    err.to_core_error().to_wire_rejection().code,
-                )
-                .await;
+                tracing::debug!(op_id = %op.op_id, error = %err, "could not prepare harness launch");
+                self.refuse_launch(&op, err.to_core_error()).await;
                 return;
             }
         };

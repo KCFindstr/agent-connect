@@ -52,8 +52,10 @@ export function SettingsModal(): ReactElement {
           value={tab}
           onChange={(next) => setSettingsOpen(true, next)}
           variant="ribbon"
+          wrap
+          dense
+          className="w-full"
           aria-label={t("settings.tabs")}
-          className="pcr-no-scrollbar w-full overflow-x-auto [&_.pcr-tab]:px-2"
         />
       }
       bodyClassName="flex flex-col gap-3"
