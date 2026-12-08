@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./user-guide.zh-CN.md) | [Back to README](../README.md)
 
-This guide covers every desktop workflow in **Agent Connect! Re: Code**, from first-run CLI setup and Git worktrees to approval modes, HTML artifact previews, Build Mode customization, window controls, auto-updates, Remote Companion, and troubleshooting.
+This guide covers every desktop workflow in **Agent Connect! Re: Code**, from first-run CLI setup, 6-tab Project Settings, and Git worktrees to the multi-tab Guild Workbench, interactive diff/image reviews, Live Task Lists, seamless inline HTML artifacts, Build Mode customization, window controls, auto-updates, Remote Companion, and troubleshooting.
 
 ---
 
@@ -13,7 +13,7 @@ This guide covers every desktop workflow in **Agent Connect! Re: Code**, from fi
 3. [Projects, Workspaces & Git Worktrees](#3-projects-workspaces--git-worktrees)
 4. [Managing Companions, Personas & Teamwork](#4-managing-companions-personas--teamwork)
 5. [Workspace Trust & Approval Modes](#5-workspace-trust--approval-modes)
-6. [Companion Inspector, Diffs, Rewind & Artifacts](#6-companion-inspector-diffs-rewind--artifacts)
+6. [Guild Workbench, Rich Output, Diff Reviews & Artifacts](#6-guild-workbench-rich-output-diff-reviews--artifacts)
 7. [Build Mode & Room Customization](#7-build-mode--room-customization)
 8. [Appearance, Window Controls, Audio & Notifications](#8-appearance-window-controls-audio--notifications)
 9. [Automatic Updates & Version Info](#9-automatic-updates--version-info)
@@ -44,7 +44,7 @@ On first launch (or anytime from **Settings -> Harnesses & Trust -> Run setup**)
 3. **Project:** Bind a Project Pod to a local folder (Git repository or plain directory).
 4. **Agents & Personas:** Pick starting models, thinking levels (reasoning effort), and optional character personas.
 5. **Safety:** Keep the repository untrusted in `Manual` mode or review its hooks/MCP servers/instructions to trust it.
-6. **Test Prompt:** Send a read-only hello prompt through the real CLI to confirm everything responds cleanly.
+6. **Test Prompt:** Send a read-only hello prompt through the real CLI to confirm everything responds cleanly. The wizard shows **Queued** while waiting, streams the live reply from the matching test turn, reports pre-send errors for retry, and summarizes the actual result (or **Skipped**) on the finish screen.
 
 ---
 
@@ -56,7 +56,7 @@ On first launch (or anytime from **Settings -> Harnesses & Trust -> Run setup**)
 
 - **Top-left (Guild Crest):** Connection status (`Daemon`, `Companion`, or `Demo`), pending approval badge, language switcher, and quick lighting mood selector.
 - **Top-right (Orb Cluster):** Quick access to **Guild Activity** (`Ctrl/Cmd+J`), **Project Showcase**, **Guild Whiteboard**, **Build Mode** (`Ctrl/Cmd+Shift+B`), **Treasury & Stats**, and **Settings** (`Ctrl/Cmd+,`).
-- **Bottom-center (Party Strip & Quick Prompt):** Live portrait cards for every companion showing active state, context fill, or quota window. Click a companion to inspect them, drag a portrait onto a campus station to reassign them, or press `/` to expand the **Quick Prompt** bar with `@mentions`, Project Talk routing, and starter templates.
+- **Bottom-center (Party Strip & Quick Prompt):** Live portrait cards for every companion showing active state, context fill, or quota window. Click a companion to open them in the **Guild Workbench** (or right-click a character on the campus to jump directly to Conversation, Profile, Subagents, Changes & Artifacts, or Reward), drag a portrait onto a campus station to reassign them, or press `/` to expand the **Quick Prompt** bar with `@mentions`, Project Talk routing, and starter templates.
 - **Bottom-right (Minimap):** Click or drag across the minimap to pan the 3D camera smoothly.
 - **Camera Controls:** Drag or right-drag to pan, scroll or pinch to zoom, use `WASD` or Arrow keys to pan, `+`/`-` to zoom, or hold `Space` while dragging.
 - **Zen Mode (`H`):** Hides all chrome so you can watch the Guildhouse unobstructed. Pending approvals still surface a compact pill; press `H` or `Esc` to restore the HUD.
@@ -70,20 +70,29 @@ On first launch (or anytime from **Settings -> Harnesses & Trust -> Run setup**)
 
 ## 3. Projects, Workspaces & Git Worktrees
 
-A **Project Pod** pairs an area of the Guildhouse (its **Project Carpet** and assigned stations) with a folder on disk.
+A **Project Pod** pairs an area of the Guildhouse (its **Project Carpet** and assigned stations) with a folder on disk. Open **Project Showcase** to manage every project across **6 structured tabs**:
+
+![Project Showcase with 6-Tab Project Settings](./images/en-project-settings.png)
+
+- **Overview:** Project identity (name, accent color, pod glyph), live badges (branch, active worktrees, open quests, waiting approvals, carpet size), quick links to **Project Talk** and **Guild Whiteboard**, and usage metrics.
+- **Workspace & Git:** Bind a repository folder (with native folder picker), toggle automatic worktrees, configure the **worktree base branch** and **branch prefix** (default `acr/`), enable auto-cleanup when removing a seat, and inspect or prune stale worktrees.
+- **Permissions & Guardrails:** Review folder trust status, detected hooks/MCP servers/instructions, project-wide default approval mode, and default **autonomy mode** inherited by new companions.
+- **Collaboration & Automation:** Set the project's **Collaboration Mode**, assign a **Chief of Staff** coordinator for **Project Talk** routing, and edit Markdown **Custom Instructions** shared with companions in this project.
+- **Models & Harnesses:** Inspect and configure per-project harness defaults.
+- **Danger Zone:** **Shelve** (and later **Restore**) inactive projects without losing history, or permanently delete a project.
 
 ### How Workspaces Are Assigned
 
 - **Single active companion on a Git repository:** Works directly in the bound project folder so you see edits immediately in your editor.
-- **Multiple companions on the same Git repository:** The first companion takes the main repository checkout; each additional companion automatically receives an isolated **Git Worktree** under `<data-dir>/worktrees/<repo-hash>/` on its own `acr/<seat>` branch (up to 16 worktrees per project). Your main branch and uncommitted edits are never overwritten by parallel companions.
+- **Multiple companions on the same Git repository:** The first companion takes the main repository checkout; each additional companion automatically receives an isolated **Git Worktree** under `<data-dir>/worktrees/<repo-hash>/` branching from the project's configured base branch and prefix (default `acr/<seat>`, up to 16 worktrees per project). Your main branch and uncommitted edits are never overwritten by parallel companions.
 - **Projects without a repository folder:** Receive an owner-only app folder under `<data-dir>/workspaces/<project-id>` (never the OS temp folder).
-- **Non-Git folders or serialized repositories:** If a folder is not a Git repository, has no initial commit, or uses Git settings that cannot be safely split (such as external filters or custom `core.worktree`), companions automatically take turns in a safe FIFO workspace queue (up to 32 waiting prompts per seat). You can also disable automatic worktrees per project in the **Project Showcase**.
+- **Non-Git folders or serialized repositories:** If a folder is not a Git repository, has no initial commit, or uses Git settings that cannot be safely split (such as external filters or custom `core.worktree`), companions automatically take turns in a safe FIFO workspace queue (up to 32 waiting prompts per seat). You can also disable automatic worktrees per project in **Project Showcase -> Workspace & Git**.
 
 ### Managing & Removing Worktrees
 
-Open a project in the **Project Showcase** to inspect its active worktrees, branch names, dirty status, and unmerged commits:
+Open **Project Showcase -> Workspace & Git** to inspect active worktrees, branch names, dirty status, and unmerged commits:
 
-- Clean, idle worktrees can be removed in one click.
+- Clean, idle worktrees can be removed in one click, or pruned together via **Prune clean worktrees**.
 - Worktrees with uncommitted changes or unmerged commits require explicit confirmation to discard, and the daemon verifies the working tree has not changed since you reviewed it so nothing is lost unexpectedly.
 - A worktree currently locked by a running turn cannot be removed until the turn finishes or is stopped.
 
@@ -123,8 +132,8 @@ Configure each project's **Collaboration Mode** in the Project Showcase:
 
 Additional teamwork tools:
 
-- **Project Talk:** Send one prompt to an entire project pod. The pod's coordinator or `@mentioned` companions pick it up and coordinate on the shared thread.
-- **Guild Whiteboard:** Shared `[Guild]` discussion feed, Kanban **Quests / Tasks** (`Todo`, `In Progress`, `Review`, `Blocked`, `Done`), and **Pinned Artifacts**.
+- **Project Talk:** Send one prompt to an entire project pod. The pod's **Chief of Staff** (or active lead fallback when none is pinned) or `@mentioned` companions pick it up and coordinate on the shared thread, with workspace file links resolving to each responding companion's worktree.
+- **Guild Whiteboard:** Opens as a docked or full-screen 3-column Workbench tab combining the `[Guild]` **Comms Feed** (including live read-only mirrors of Codex plans and Claude `TodoWrite` checklists), Kanban **Quest Checklist** (`To do`, `In progress`, `In review`, `Blocked`, `Done`), and **Pinned Artifacts**.
 - **Project Quests (Quest Bell):** Save reusable multi-step workflows (targeting specific seats, model families, the project lead, or Project Talk) with fillable input parameters and optional "wait for previous step" sequencing.
 - **Agent Chains & Rate Limits:** Control whether agents can wake each other (`agentWakes`), per-project turns-per-minute limits, and wake debounce windows in **Settings -> Agents & Teamwork**. Inspect or immediately halt active chains via **Stop** or **Stop all**.
 - **Project Scope Isolation:** Enabled by default (`Agents stay within their project`), keeping other pods anonymized and blocking cross-project messaging. Toggle off in **Settings -> Agents & Teamwork** if you want agents to see and message peers across projects.
@@ -156,42 +165,51 @@ Click **Review folder** (in Setup, Project Showcase, or **Settings -> Harnesses 
 
 ---
 
-## 6. Companion Inspector, Diffs, Rewind & Artifacts
+## 6. Guild Workbench, Rich Output, Diff Reviews & Artifacts
 
-![Companion Inspector Split View](./images/en-inspector-split.png)
+![Guild Workbench Split View](./images/en-inspector-split.png)
 
-### Resizable Drawer & Full-Window Split View
+### Multi-Tab Workbench, Up to 4 Split Columns & Activity Rail
 
-- Drag the left edge of the **Companion Inspector** drawer to resize it between `360px` and `1100px` (automatically clamped so at least `320px` of the 3D campus remains visible while the camera pans to keep your selected companion centered).
-- Click **Fill the window** in the drawer header to expand into a side-by-side **Split View**: **Chat** stays open on the left while **Profile**, **Subagents**, **Changes & Artifacts**, and **Reward** open on the right.
-- Drag the movable **split divider** (or focus it and use `Left` / `Right` arrow keys) between the chat pane and the right tab pane to adjust the layout balance. Both panes enforce safe minimum widths (`360px` chat / `340px` tabs), and your chosen split width is automatically saved across sessions.
+- **Docked Drawer or Full-Screen:** Click any companion (or press `Ctrl/Cmd+B`) to open the **Guild Workbench** docked beside the 3D Guildhouse, drag its left edge to resize, or click **Expand Full-Screen** on the right-hand **Activity Rail** to fill the window. Active panes, scroll positions, and open tabs are preserved across layout switches.
+- **Up to 4 Resizable Columns:** Right-click any tab to **Duplicate Tab**, **Split Right**, or close other/right tabs, or drag tabs across columns to compare a companion's conversation beside its **Changes & Artifacts**, another companion, **Project Talk**, **Guild Whiteboard**, or a **File / Artifact Viewer**.
+- **Single-Row Seat Header:** Quickly switch a seat tab between **Conversation**, **Profile**, **Subagents**, **Changes & Artifacts**, and **Reward** from its compact icon switcher without losing split layout. You can set which tab opens by default when clicking a character in **Settings -> Appearance & Audio**.
+- **Activity Rail:** The persistent 44px rail along the right edge gives 1-click access to **Chat**, **Project Talk**, **Guild Whiteboard**, **Files & Artifacts**, **Changes**, **Activity**, **Split**, **Expand / Dock**, and **Close Workbench**.
 
-### Chat Composer Features
+### Chat Composer, Live Task Lists & Rich Output
 
-- **Slash Commands & Skills:** Type `/` to browse CLI-reported skills, plugins, and `Plan` mode, with tab/enter completion.
-- **File Mentions (`@`):** Type `@` to fuzzy-search files inside the seat's workspace.
-- **Attachments:** Click the attach button, paste from clipboard, or drag and drop files (up to 25 MiB per file on desktop, 20 files / 100 MiB per prompt). Workspace files dropped in Windows desktop automatically become lightweight `@file` mentions when inside the seat's active workspace.
+- **Live Model & Mode Pickers:** Change a companion's model, reasoning effort, and approval mode right from the composer footer.
+- **Slash Commands, File & Artifact Mentions:** Type `/` for CLI skills, plugins, and `Plan` mode; type `@` to fuzzy-search workspace files; type `#` (or `@` / **@ Mention in chat**) to reference pinned artifacts.
+- **Attachments:** Click the attach button (opens the native system file picker on desktop), paste from clipboard, or drag and drop files (up to 25 MiB per file on desktop, 20 files / 100 MiB per prompt). Workspace files dropped in Windows desktop automatically become lightweight `@file` mentions when inside the seat's active workspace.
 - **Prompt Queue & Steering:** Send additional prompts while a companion is busy to queue them, then edit, cancel, or **Steer** a queued prompt directly into the active turn.
+- **Live CLI Task Lists:** When Claude Code, Codex, or ACP companions stream task or plan updates, an expandable progress bar sits above the composer showing completed, active, and remaining steps.
+- **Directional Peer Exchanges & Rich Markdown:** Peer agent messages render with distinct outgoing (`Message to`) and incoming (`Message from`) direction arrows alongside syntax-highlighted code blocks, clickable workspace file links (opening inside a File Viewer tab), and hunk-numbered diffs.
+- **Seamless Inline HTML Artifacts:** When a companion emits an `html-artifact` fenced block, it renders inline directly in the chat text flow inside a sandboxed iframe (with subtle hover controls to open it in a dedicated Artifact Viewer tab or pin it to the Whiteboard while preserving its seat worktree context).
 
-### Changes, Diff Review & Rewind
+### Interactive Code, Diff & Image Reviews
 
-Open the **Changes & Artifacts** tab to review:
+![Guild Workbench with Live Task List, Peer Exchanges, and Inline Diff Review](./images/en-workbench-review.png)
 
-- **Per-Turn Changes:** File-by-file additions, deletions, and unified diffs for each completed turn.
-- **Uncommitted Working Tree:** Live Git status and diffs for the seat's working folder or worktree.
-- **Rewind / Undo:** On harnesses that support rewind (Claude Code: conversation + native file checkpoints; Codex: conversation rewind), select a rewind point to roll back cleanly.
+Open the **Changes & Artifacts** tab (or any **File / Artifact Viewer** tab) to inspect work and send precise, structured feedback:
 
-### Pinned Artifacts & Sandboxed HTML Preview
+- **Per-Turn & Uncommitted Diffs:** Inspect file-by-file additions, deletions, and hunk-numbered diffs by turn or uncommitted working tree, and rewind conversations or supported file checkpoints (Claude Code: conversation + native file checkpoints; Codex: conversation rewind).
+- **One-Click Peer Diff Review:** Click **Ask for peer review** on any diff card to send that diff straight to another companion in the project for review.
+- **Line, Diff-Side & Text Selection Comments:** Click or drag line gutters on source files and diffs (preserving **Old** vs. **New** diff sides and line numbers), or highlight any text selection to attach a comment via the floating review popover.
+- **Image Region Annotations:** Click and drag boxes on image previews in the Artifact/File Viewer to attach region-specific comments.
+- **Expandable Draft Chips & Batch Send:** Review comments queue into the target companion's composer as expandable per-file draft chips that link back to the originating worktree. If a review exceeds the per-message budget, the composer offers **Send first batch (X)** and keeps unsent comments safely in the draft.
+- **Desktop File Actions:** Supported files and artifacts offer **Open with default app** (PDFs, images, videos, HTML, and common source/config files; executables and script-launching formats are excluded) and **Show in folder**.
 
-![Inline and Fullscreen Artifact Preview](./images/en-artifact-preview.png)
+### Guild Whiteboard & Pinned Artifact Previews
 
-Artifacts pinned to a project's Whiteboard appear in both the **Guild Whiteboard** and the Inspector's **Changes & Artifacts** tab through one unified artifact card component:
+![Guild Whiteboard 3-Column View with Sandboxed HTML Artifact Preview](./images/en-artifact-preview.png)
+
+Artifacts pinned to a project appear in both the **Guild Whiteboard** (3-column full-screen or compact tabbed docked view) and the **Changes & Artifacts** tab through one unified artifact card component:
 
 - **Markdown (`.md`, `.mdx`):** Formatted document reading view.
-- **Code & Plain Text:** Monospace scrollable console view.
-- **Images, Video & Audio:** Native inline media players.
+- **Code & Plain Text:** Syntax-highlighted monospace scrollable view with reviewable line gutters.
+- **Images, Video & Audio:** Native inline media players (with image region commenting in the viewer).
 - **HTML Artifacts (`.html`, `.htm`, `.xhtml`, `text/html`):** Rendered inside a strictly isolated iframe (`sandbox="allow-scripts"`, `referrerPolicy="no-referrer"`, with **no** `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms` privileges, plus a defense-in-depth Content Security Policy blocking network/frame/form access). Switch anytime between **Rendered** and **Source** view using the toolbar above the preview.
-- **Direct One-Click Fullscreen:** Every supported artifact card (all types except audio) includes a direct **Full screen** button right beside **Preview** and **Details**, so you can open wide diagrams, documents, media, or HTML reports fullscreen in one click.
+- **Direct Fullscreen & Viewer Tabs:** Every supported artifact card (all types except audio) includes **Preview**, **Full screen**, **@ Mention in chat**, and **Open in viewer tab** actions.
 
 ### Subagents & Rewards
 
@@ -228,7 +246,7 @@ Open **Settings -> Appearance & Audio** (`Ctrl/Cmd+,`) to customize the desktop 
   - Toggle **Window -> Full screen** in **Settings -> Appearance & Audio** (or press **`F11`** on Windows/Linux, **`Ctrl+Cmd+F`** on macOS) to enter or leave OS native fullscreen mode; exiting fullscreen cleanly restores your prior normal or maximized geometry.
   - Adjust **Interface Scale** (`80%` to `150%`, or `Ctrl/Cmd+=`, `Ctrl/Cmd+-`, `Ctrl/Cmd+0`) to scale text, controls, and the room together.
 - **Graphics & GPU Budget:** Choose **High** (60 FPS, up to 2x DPR, full glass blur), **Balanced** (60 FPS active / 30 FPS idle, 1.5x DPR), or **GPU Saver** (20-30 FPS, 1x DPR, no glass blur for heavy local GPU workloads). Frame pacing automatically throttles when the window is unfocused or hidden.
-- **Campus & HUD:** Toggle idle wandering, speech bubbles, nameplate visibility (`Always` vs `On hover or selection`), hover tip delay, Enter-to-send behavior, and Reduce Motion.
+- **Campus & HUD:** Toggle idle wandering, speech bubbles, nameplate visibility (`Always` vs `On hover or selection`), **Default character click tab** (Conversation, Profile, Subagents, Changes & Artifacts, or Reward), hover tip delay, Enter-to-send behavior, and Reduce Motion.
 - **Audio & Notifications:** Configure per-event harp/bell chimes, optional theme-matched ambient soundscapes (auto-pauses when hidden), background desktop notifications (for approvals, questions, finished/failed turns, CLI limits, long chains, and mentions), and **Keep the PC awake while agents work** (Windows AC power).
 
 ---
@@ -277,7 +295,7 @@ All shortcuts are also listed in **Settings -> Shortcuts**. On macOS, use `Cmd` 
 | Search and run anything (Command Palette) | `Ctrl+K`, `Ctrl+Shift+P`, `Ctrl+P`, or `F1` |
 | Search history | `Ctrl+Shift+F` or `Ctrl+F` |
 | Open Settings | `Ctrl+,` |
-| Show or hide Companion Inspector | `Ctrl+B` |
+| Show or hide Guild Workbench / Inspector | `Ctrl+B` |
 | Open 1st to 9th companion | `Ctrl+1` through `Ctrl+9` |
 | Show or hide Guild Activity | `Ctrl+J` |
 | Show or hide Quick Prompt | ``Ctrl+` `` |

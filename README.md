@@ -24,24 +24,46 @@ Organize repositories as **Project Pods** on customizable carpets, watch compani
 - **Party Strip & Quick Prompt (`/`):** Jump straight to any companion (`Ctrl/Cmd+1-9`), send quick prompts or `@mentions`, and open **Project Talk** for multi-agent discussions.
 - **Zen Mode (`H`):** Hide the HUD for an unobstructed view of your Guildhouse while keeping pending approval alerts visible.
 
-### Companion Inspector, Split Chat & Inline Approvals
+### Multi-Tab Guild Workbench, Split Columns & Inline Approvals
 
-Click any companion to open the resizable **Companion Inspector** drawer, or expand it to fill the window in a side-by-side **Split View** with a movable, persisted divider between the conversation and secondary tabs (**Profile**, **Subagents**, **Changes & Artifacts**, and **Reward**).
+Click any companion (or right-click a character on the campus to jump straight to a pane) to open the **Guild Workbench** docked beside the 3D Guildhouse, or expand it full-screen into up to **4 resizable split columns** with a persistent **Activity Rail**.
 
-![Companion Inspector Split View with Chat, Approvals, and Changes](./docs/images/en-inspector-split.png)
+![Guild Workbench Split View with Chat, Inline Approvals, and Diff Changes](./docs/images/en-inspector-split.png)
 
-- **Inline Approvals:** Review exact commands and file edits directly inside the chat timeline and answer multi-question interactive cards without leaving context.
-- **Per-Turn Diff Review & Rewind:** Inspect file-by-file diffs by turn or uncommitted working tree, and rewind conversations or supported file checkpoints.
-- **Workspace Trust & Approval Modes:** Every repository starts untrusted in `Manual` mode. After reviewing project hooks, MCP servers, and instructions, unlock `Auto Workspace`, `Smart`, or per-seat `Full Control`, or set a project-wide default approval mode.
+- **Multi-Tab Workspace:** Open multiple companions, **Project Talk**, **Guild Whiteboard**, **Activity**, or **File / Artifact Viewers** side by side. Right-click any tab to **Duplicate Tab**, **Split Right**, or drag tabs across columns; configure the default character click tab in **Settings -> Appearance & Audio**.
+- **One-Row Seat Switcher & Live Controls:** Switch between **Conversation**, **Profile**, **Subagents**, **Changes & Artifacts**, and **Reward** from a compact single-row header, and switch models, reasoning effort, or approval modes directly from the composer footer.
+- **Inline Approvals:** Review full commands and file edits directly inside the chat timeline and answer multi-question interactive cards without leaving context.
+- **Per-Turn Diff Review & Rewind:** Inspect file-by-file diffs by turn or uncommitted working tree, trigger **Ask for peer review** in one click, and rewind conversations or supported file checkpoints.
 
-### Rich Artifact Previews & One-Click Fullscreen
+### Rich Output, Live Task Lists & Interactive Code/Diff Reviews
 
-Pin repository files or generated outputs to a project's **Guild Whiteboard** and inspect them inside either the Whiteboard or the Inspector's **Changes & Artifacts** tab.
+Watch each companion's progress clearly and leave surgical review feedback right on diffs, source files, and images before sending comments back to any agent in the project.
 
-![Inline and Fullscreen Artifact Preview](./docs/images/en-artifact-preview.png)
+![Guild Workbench with Live Task List, Peer Exchange Arrows, and Inline Diff Review](./docs/images/en-workbench-review.png)
+
+- **Live CLI Task Lists:** When Claude Code, Codex, or ACP companions emit plans or to-do updates, an expandable progress bar appears right above the composer showing completed, active, and upcoming steps.
+- **Directional Peer Exchanges:** Agent-to-agent messages display clear outgoing (`Message to`) and incoming (`Message from`) direction cards alongside tool executions and hunk-numbered diffs.
+- **Seamless Inline HTML & Rich Markdown:** Agents can embed interactive visualizations via `html-artifact` code blocks that blend directly into the chat flow (with hover controls to open in a tab or pin to the Whiteboard), plus syntax-highlighted code blocks, clickable workspace file links, and `#`/`@` artifact mentions.
+- **Line, Diff & Image Region Reviews:** Click or drag line gutters (preserving Old vs. New diff sides), highlight substrings, or draw regions on images to attach review comments. Comments group into expandable per-file draft chips, support **Send first batch** for oversized reviews, and work alongside desktop **Open with default app** and **Show in folder** actions.
+
+### Guild Whiteboard & Pinned Artifact Previews
+
+Open a project's **Guild Whiteboard** as a docked or full-screen 3-column Workbench tab combining the **Comms Feed** (with live read-only mirrors of agent plans), **Quest Checklist**, and **Pinned Artifacts**.
+
+![Guild Whiteboard 3-Column View with Sandboxed HTML Artifact Preview](./docs/images/en-artifact-preview.png)
 
 - Supports **Markdown**, **code / plain text**, **images**, **video**, **audio**, and **sandboxed HTML** previews (`sandbox="allow-scripts"`, `referrerPolicy="no-referrer"`, defense-in-depth CSP, and a **Rendered / Source** toggle).
-- Every supported artifact card includes a direct **1-click Full screen** button alongside inline preview and details across both the Whiteboard and Inspector.
+- Every artifact card supports inline preview, **1-click Full screen**, **@ Mention in chat**, and opening in a dedicated **Artifact Viewer** tab.
+
+### 6-Tab Project Settings (Project Showcase)
+
+Manage each repository's identity, Git worktrees, trust guardrails, automation instructions, and harnesses from one unified **Project Showcase** dialog.
+
+![Project Showcase with 6-Tab Project Settings](./docs/images/en-project-settings.png)
+
+- **Workspace & Git:** Configure repository binding, worktree base branch, branch prefix, auto-cleanup on removal, and one-click pruning of stale worktrees.
+- **Permissions & Guardrails:** Every repository starts untrusted in `Manual` mode. Review detected project hooks, MCP servers, and instruction files before unlocking `Auto Workspace`, `Smart`, or per-seat `Full Control`, and set a project-wide default autonomy mode inherited by new companions.
+- **Collaboration & Automation:** Author project **Custom Instructions** in Markdown, assign a **Chief of Staff** coordinator for **Project Talk** routing, tune swarm settings, or **Shelve / Restore** inactive projects under **Danger Zone**.
 
 ### Build Mode & Room Customization
 
@@ -57,7 +79,7 @@ Tune every visual and desktop behavior inside **Guildhouse Settings** (`Ctrl/Cmd
 
 ![Guildhouse Settings: Themes, Graphics, and Window Controls](./docs/images/en-settings-appearance.png)
 
-- **Display & Window Controls:** Freely resize the desktop window down to safe minimum bounds (`960x600`, persisted across restarts with multi-monitor clamping), toggle **Native Fullscreen** (`F11` / `Ctrl+Cmd+F` or in **Settings -> Appearance & Audio -> Window**), scale the interface (`80%` to `150%`), and pick High / Balanced / GPU Saver frame pacing.
+- **Display & Window Controls:** Freely resize the desktop window down to safe minimum bounds (`960x600`, persisted across restarts with multi-monitor clamping), toggle **Native Fullscreen** (`F11` / `Ctrl+Cmd+F` or in **Settings -> Appearance & Audio -> Window**), scale the interface (`80%` to `150%`), choose the default character click tab, and pick High / Balanced / GPU Saver frame pacing.
 - **Audio & Background Alerts:** Optional theme-matched ambient soundscapes, per-event chimes, background desktop notifications, and Windows AC Keep-Awake while turns run.
 - **Automatic Update Checks:** On startup (configurable), the desktop app checks GitHub Releases for newer versions and surfaces a clickable **`Update vX.Y.Z`** HUD indicator that opens **Settings -> About**, where you can inspect release notes, check manually, and open validated GitHub Release download links (with `SHA256SUMS.txt` published alongside each release for installer checksum verification).
 
@@ -67,8 +89,8 @@ Tune every visual and desktop behavior inside **Guildhouse Settings** (`Ctrl/Cmd
 
 Monitor active companions, answer approvals, send prompts, and stop runaway agent chains from your phone when away from your desk.
 
-- **Off by default.** Enable Companion for HTTP access on your local network. You can also use your own HTTPS proxy or tunnel.
-- Protected by an **Argon2id passphrase**, time-limited **QR + 6-digit device pairing**, granular **remote approval policies** (`Read & stop only`, `Low & medium risk only`, or `Allow all`), and instant per-device revocation.
+- **Off by default.** Enable Companion for HTTP access on your local network (auto-detects your private LAN IPv4 and picks an available port starting at `41732`, with custom address and user-managed HTTPS proxy/tunnel support, plus a **Restart now** button in Settings).
+- Protected by an **Argon2id passphrase**, time-limited **QR + 6-digit device pairing**, automatic session resume across browser refreshes, granular **remote approval policies** (`Read & stop only`, `Low & medium risk only`, or `Allow all`), and instant **Sign out** / per-device server revocation.
 
 ---
 
@@ -110,7 +132,7 @@ Agent Connect! Re: Code orchestrates the official coding CLIs already installed 
 ### Isolated Workspaces & Git Worktrees
 
 - When a single agent works in a Git repository, it works directly in the repository folder.
-- When additional agents join the same project, the daemon automatically creates dedicated Git worktrees on `acr/<seat>` branches under `<data-dir>/worktrees/` so parallel companions never overwrite each other's uncommitted changes.
+- When additional agents join the same project, the daemon automatically creates dedicated Git worktrees (customizable base branch and prefix in **Project Showcase -> Workspace & Git**, defaulting to `acr/<seat>` under `<data-dir>/worktrees/`) so parallel companions never overwrite each other's uncommitted changes.
 - Non-Git folders (or repositories with unsupported Git configs) automatically serialize turns in a safe queue.
 
 ---
@@ -124,7 +146,7 @@ Press `Ctrl/Cmd+K` anytime to open the **Command Palette**, or view all shortcut
 | **Everywhere** | Command Palette | `Ctrl+K` / `Cmd+K` (or `Ctrl/Cmd+Shift+P`, `F1`) |
 | **Everywhere** | Search History | `Ctrl+Shift+F` / `Cmd+Shift+F` (or `Ctrl/Cmd+F`) |
 | **Everywhere** | Open Settings | `Ctrl+,` / `Cmd+,` |
-| **Everywhere** | Toggle Companion Inspector | `Ctrl+B` / `Cmd+B` |
+| **Everywhere** | Toggle Guild Workbench / Inspector | `Ctrl+B` / `Cmd+B` |
 | **Everywhere** | Open 1st to 9th Companion | `Ctrl+1..9` / `Cmd+1..9` |
 | **Everywhere** | Toggle Guild Activity | `Ctrl+J` / `Cmd+J` |
 | **Everywhere** | Toggle Quick Prompt | ``Ctrl+` `` / ``Cmd+` `` |
