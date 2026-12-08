@@ -94,4 +94,18 @@
   .pcr-tabular {
     font-variant-numeric: tabular-nums;
   }
+
+  /* High-contrast search match highlight & solid accent pills (overridden per theme/mood). */
+  .pcr-search-mark {
+    background: color-mix(in srgb, var(--color-amber-hi) 65%, transparent);
+    color: var(--color-ink);
+  }
+  .pcr-pill-sky {
+    background-color: #0f57a8;
+    color: #ffffff;
+  }
+  .pcr-pill-mint {
+    background-color: #0f643e;
+    color: #ffffff;
+  }
 }

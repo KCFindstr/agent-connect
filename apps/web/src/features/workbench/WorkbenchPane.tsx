@@ -9,7 +9,8 @@ import type { ReactElement } from "react";
 import { createContext, memo, useContext, useEffect, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore, useRuntime, useSeat, useSubagent, useUiStore } from "../../stores";
+import { useGuildStore, useRuntime, useSeat, useSubagent, useUiStore, type InspectorTab } from "../../stores";
+import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
 import { GuildButton } from "../../ui";
 import { ActivityFeed } from "../activity";
 import { ArtifactsTab } from "../inspector/ArtifactsTab";
@@ -23,6 +24,7 @@ import { ArtifactList } from "../shared/ArtifactCard";
 import { WhiteboardView } from "../whiteboard/WhiteboardView";
 import { ArtifactViewerPane } from "./ArtifactViewerPane";
 import { FileViewerPane } from "./FileViewerPane";
+import { ProjectChangesPane } from "./ProjectChangesPane";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 import type { WorkbenchTab } from "./workbenchTypes";
 
@@ -42,21 +44,26 @@ function Unavailable(): ReactElement {
   return <p role="status" className="p-4 text-center text-[13px] text-ink-muted">{t("workbench.pane.unavailable")}</p>;
 }
 
-function SeatScopedPane({ tab }: { tab: WorkbenchTab }): ReactElement {
+function SeatScopedPane({ groupId, tab }: { groupId: string; tab: WorkbenchTab }): ReactElement {
   const seatId = tab.seatId ?? null;
   const seat = useSeat(seatId);
   const runtime = useRuntime(seatId);
   const childId = tab.childId ?? null;
   const child = useSubagent(seatId, childId);
   const selectedChildId = useUiStore((state) => (state.selectedSeatId === seatId ? state.selectedChildId : null));
+  const switchTabKind = useUiStore((state) => state.switchWorkbenchTabKind);
   if (!seat) return <Unavailable />;
+
+  const onSelectTab = (nextTab: InspectorTab): void => {
+    switchTabKind(groupId, tab.id, INSPECTOR_TAB_KIND[nextTab], { clearChild: true });
+  };
 
   const header = (
     <div className="@container flex min-w-0 flex-1 items-center gap-1.5">
       <div className="min-w-0 flex-1 text-[14px] font-extrabold text-ink">
-        <InspectorChromeTitle seat={seat} runtime={runtime} child={child} />
+        <InspectorChromeTitle seat={seat} runtime={runtime} child={child} onSelectTab={onSelectTab} />
       </div>
-      <InspectorQuickJumps seat={seat} runtime={runtime} paneKind={tab.kind} />
+      <InspectorQuickJumps seat={seat} runtime={runtime} paneKind={tab.kind} onSelectTab={onSelectTab} />
       <InspectorQuickActions seat={seat} runtime={runtime} child={child} />
     </div>
   );
@@ -190,21 +197,24 @@ function ActivityPane(): ReactElement {
 }
 
 export interface WorkbenchPaneProps {
+  groupId: string;
   tab: WorkbenchTab;
   /** The hosting column is wide enough for the roomier whiteboard layout. */
   wide: boolean;
 }
 
-export const WorkbenchPane = memo(function WorkbenchPane({ tab, wide }: WorkbenchPaneProps): ReactElement {
+export const WorkbenchPane = memo(function WorkbenchPane({ groupId, tab, wide }: WorkbenchPaneProps): ReactElement {
   switch (tab.kind) {
     case "seat_chat":
     case "seat_profile":
     case "subagents":
     case "changes":
     case "seat_reward":
-      return <SeatScopedPane tab={tab} />;
+      return <SeatScopedPane groupId={groupId} tab={tab} />;
     case "project_talk":
       return tab.projectId ? <ProjectTalkPane projectId={tab.projectId} /> : <Unavailable />;
+    case "project_changes":
+      return tab.projectId ? <ProjectChangesPane projectId={tab.projectId} /> : <Unavailable />;
     case "whiteboard":
       return tab.projectId ? <WhiteboardPane projectId={tab.projectId} wide={wide} /> : <Unavailable />;
     case "artifact":

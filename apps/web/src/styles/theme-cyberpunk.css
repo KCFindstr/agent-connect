@@ -349,6 +349,19 @@
     --tone-wash-h2: #0b2536;
   }
 
+  :root[data-guild-theme="cyberpunk"] .pcr-pill-sky {
+    background-color: var(--cy-cyan);
+    color: var(--cy-void);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-pill-mint {
+    background-color: var(--cy-mint);
+    color: var(--cy-void);
+  }
+  :root[data-guild-theme="cyberpunk"] .pcr-search-mark {
+    background: #5e4a0a;
+    color: #fff4d6;
+  }
+
   :root[data-guild-theme="cyberpunk"] .pcr-text-outline {
     color: var(--tone-on);
     text-shadow: none;

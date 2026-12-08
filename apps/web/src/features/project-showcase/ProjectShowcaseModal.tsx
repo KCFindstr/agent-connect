@@ -244,8 +244,10 @@ export default function ProjectShowcaseModal({ navigator }: ProjectShowcaseModal
               value={tab}
               onChange={setTab}
               variant="ribbon"
+              wrap
+              dense
               aria-label={t("projectSettings.tabs")}
-              className="pcr-no-scrollbar w-full overflow-x-auto [&_.pcr-tab]:px-2"
+              className="w-full"
             />
           ) : null}
         </div>

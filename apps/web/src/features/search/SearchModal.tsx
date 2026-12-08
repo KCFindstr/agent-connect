@@ -32,7 +32,7 @@ function Snippet({ hit, className }: { hit: SearchHit; className?: string }): Re
     <span className={cx("text-[12.5px] leading-snug text-ink-soft", className)}>
       {snippetParts(hit.snippet, hit.ranges).map((part, index) =>
         part.hit ? (
-          <mark key={index} className="rounded-sm bg-amber-hi/60 px-px font-bold text-ink">
+          <mark key={index} className="pcr-search-mark rounded-sm px-px font-bold">
             {part.text}
           </mark>
         ) : (

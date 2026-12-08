@@ -73,7 +73,7 @@ export function WorkbenchColumnGroup({ group, hidden = false, active, multi, wid
         }}
         className={cx("flex min-h-0 min-w-0 flex-1 flex-col", resizing && "pointer-events-none select-none")}
       >
-        {activeTab ? <WorkbenchPane key={activeTab.id} tab={activeTab} wide={widthPx >= WHITEBOARD_COLUMNS_MIN_PX} /> : null}
+        {activeTab ? <WorkbenchPane key={activeTab.id} groupId={group.id} tab={activeTab} wide={widthPx >= WHITEBOARD_COLUMNS_MIN_PX} /> : null}
       </div>
       {multi && active ? <span aria-hidden="true" className="pointer-events-none absolute inset-0 z-10 ring-2 ring-inset ring-gold-deep/70" /> : null}
     </section>

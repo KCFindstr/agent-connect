@@ -8,12 +8,12 @@ import type { ReactElement } from "react";
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { toDaemonClientError } from "../../services";
-import { useChatThread, useGuildStore, useUiStore } from "../../stores";
+import { mentionHandle, toDaemonClientError } from "../../services";
+import { findPod, useChatThread, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
 import type { JewelTone } from "../../ui";
-import { GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx } from "../../ui";
-import { buildPeerReviewRecipients } from "../review/peerDiffReview";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTabs, cx, pushToast } from "../../ui";
+import { buildPeerReviewRecipients, type PeerDiffReviewFile, type PeerDiffReviewInput } from "../review/peerDiffReview";
 import { PeerReviewPickerModal } from "../review/PeerReviewPickerModal";
 import { diffReviewKey } from "../review/reviewDraftStore";
 import type { DiffReviewTarget } from "../shared/DiffBlock";
@@ -67,7 +67,7 @@ function useTurnChanges(seatId: SeatId): { turns: readonly TurnChangeSet[] | nul
 }
 
 /** The folder's uncommitted changes, loaded when shown and on request. */
-function useWorkingTree(projectId: ProjectId, seatId: SeatId, active: boolean): { tree: WorkingTreeChanges | null; loading: boolean; refresh: () => void } {
+export function useWorkingTree(projectId: ProjectId, seatId: SeatId | undefined, active: boolean): { tree: WorkingTreeChanges | null; loading: boolean; refresh: () => void } {
   const [tree, setTree] = useState<WorkingTreeChanges | null>(null);
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
@@ -81,7 +81,7 @@ function useWorkingTree(projectId: ProjectId, seatId: SeatId, active: boolean): 
     let cancelled = false;
     setLoading(true);
     void getClient()
-      .getWorkingTreeChanges({ projectId, seatId })
+      .getWorkingTreeChanges(seatId ? { projectId, seatId } : { projectId })
       .then((next) => {
         if (!cancelled) setTree(next);
       })
@@ -136,7 +136,7 @@ export function FileDiffBody({
 }
 
 /** One file: kind, path and counts; its diff loads the first time it opens, unless it is no longer kept. */
-function FileRow({
+export function FileRow({
   path,
   oldPath,
   kind,
@@ -147,7 +147,6 @@ function FileRow({
   load,
   reviewKey,
   projectId,
-  author,
 }: {
   path: string;
   oldPath: string | null;
@@ -159,14 +158,10 @@ function FileRow({
   load: () => Promise<FileDiff>;
   reviewKey: string;
   projectId: ProjectId;
-  /** The seat whose change this is, so a peer can be asked to review it. */
-  author: SeatInstance;
 }): ReactElement {
   const { t } = useI18n();
   const bodyId = useId();
   const [open, setOpen] = useState(false);
-  const [askingPeer, setAskingPeer] = useState(false);
-  const hasPeers = useGuildStore((state) => open && buildPeerReviewRecipients(state.snapshot, author.seatId, projectId).length > 0);
   const [diff, setDiff] = useState<FileDiff | null>(null);
   const [error, setError] = useState<string | null>(null);
   const toggle = (): void => {
@@ -203,24 +198,8 @@ function FileRow({
       </button>
       {open ? (
         <div id={bodyId} className="pb-1.5 ps-1.5">
-          {diff && !diff.pruned && !binary && hasPeers ? (
-            <div className="flex justify-end pb-1">
-              <GuildButton size="xs" variant="ghost" leadingIcon={<UserRoundSearch />} onClick={() => setAskingPeer(true)}>
-                {t("changes.askPeerReview")}
-              </GuildButton>
-            </div>
-          ) : null}
           <FileDiffBody binary={binary} pruned={pruned} error={error} diff={diff} reviewTarget={{ reviewKey, title: pathBasename(path), relPath: path, projectId }} />
         </div>
-      ) : null}
-      {diff ? (
-        <PeerReviewPickerModal
-          open={askingPeer}
-          onClose={() => setAskingPeer(false)}
-          authorSeatId={author.seatId}
-          projectId={projectId}
-          review={{ authorName: author.displayName, relPath: path, unifiedDiff: diff.diff }}
-        />
       ) : null}
     </li>
   );
@@ -230,35 +209,112 @@ function turnTotals(turn: TurnChangeSet): { additions: number; deletions: number
   return turn.files.reduce((sum, file) => ({ additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions }), { additions: 0, deletions: 0 });
 }
 
-function TurnGroup({ seat, turn, prompt, defaultOpen }: { seat: SeatInstance; turn: TurnChangeSet; prompt: string | null; defaultOpen: boolean }): ReactElement {
+export function TurnGroup({
+  seat,
+  turn,
+  prompt,
+  defaultOpen,
+  showAuthor = false,
+}: {
+  seat: SeatInstance;
+  turn: TurnChangeSet;
+  prompt: string | null;
+  defaultOpen: boolean;
+  showAuthor?: boolean;
+}): ReactElement {
   const { seatId, projectId } = seat;
   const { t } = useI18n();
   const { relative } = useFormatters();
   const bodyId = useId();
   const [open, setOpen] = useState(defaultOpen);
+  const [loadingPeer, setLoadingPeer] = useState(false);
+  const [peerReview, setPeerReview] = useState<PeerDiffReviewInput | null>(null);
+  const hasPeers = useGuildStore((state) => buildPeerReviewRecipients(state.snapshot, seatId, projectId).length > 0);
+  const reviewableFiles = useMemo(() => turn.files.filter((file) => !file.binary && !file.pruned), [turn.files]);
   const totals = turnTotals(turn);
   const calls = getClient();
+
+  const requestRoundReview = async (): Promise<void> => {
+    if (loadingPeer || reviewableFiles.length === 0) return;
+    setLoadingPeer(true);
+    try {
+      const settled = await Promise.allSettled(
+        reviewableFiles.map(async (file) => ({
+          relPath: file.path,
+          diff: await calls.getTurnFileDiff({ seatId, turnId: turn.turnId, path: file.path }),
+        })),
+      );
+      const files: PeerDiffReviewFile[] = [];
+      let prunedCount = 0;
+      for (const result of settled) {
+        if (result.status !== "fulfilled") continue;
+        if (result.value.diff.pruned) {
+          prunedCount += 1;
+          continue;
+        }
+        files.push({ relPath: result.value.relPath, unifiedDiff: result.value.diff.diff });
+      }
+      if (files.length === 0) {
+        pushToast({ tone: "warning", title: t("changes.failed") });
+        return;
+      }
+      const omittedFiles = turn.files.length - reviewableFiles.length + prunedCount;
+      const authorPod = findPod(useGuildStore.getState().snapshot, projectId);
+      setPeerReview({
+        authorName: seat.displayName,
+        authorHandle: mentionHandle(seat, authorPod),
+        authorSeatId: seatId,
+        turnId: turn.turnId,
+        files,
+        roundPrompt: prompt,
+        ...(omittedFiles > 0 ? { omittedFiles } : {}),
+      });
+    } finally {
+      setLoadingPeer(false);
+    }
+  };
+
   return (
     <section className={cx("rounded-xl border-2 bg-parchment-elevated shadow-xs", turn.rewoundAt ? "border-ink-muted/30 opacity-70" : "border-gold/60")}>
-      <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((v) => !v)} className="flex w-full min-w-0 flex-col gap-0.5 px-2.5 py-1.5 text-left">
-        <span className="flex w-full min-w-0 items-center gap-2 text-[12px]">
-          <span className="font-bold text-ink">{relative(turn.endedAt ?? turn.startedAt)}</span>
-          <span className="text-ink-muted">{t(turn.files.length === 1 ? "changes.files.one" : "changes.files", { count: turn.files.length })}</span>
-          <span className="font-mono font-bold tabular-nums">
-            <span className="text-mint-deep">+{totals.additions}</span> <span className="text-rose-deep">−{totals.deletions}</span>
+      <div className="flex items-center gap-2 px-2.5 py-1.5">
+        <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
+          <span className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px]">
+            {showAuthor ? (
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <CharacterPortraitFrame family={seat.canonicalModelFamily} name={seat.displayName} seatRole={seat.seatRole} size={18} showCrown={false} framed={false} className="flex-none" />
+                <span className="max-w-[9rem] truncate font-extrabold text-ink">{seat.displayName}</span>
+              </span>
+            ) : null}
+            <span className="font-bold text-ink">{relative(turn.endedAt ?? turn.startedAt)}</span>
+            <span className="text-ink-muted">{t(turn.files.length === 1 ? "changes.files.one" : "changes.files", { count: turn.files.length })}</span>
+            <span className="font-mono font-bold tabular-nums">
+              <span className="text-mint-deep">+{totals.additions}</span> <span className="text-rose-deep">−{totals.deletions}</span>
+            </span>
+            {turn.rewoundAt ? (
+              <GuildBadge size="sm" tone="neutral">
+                <Undo2 size={11} strokeWidth={2.5} aria-hidden="true" />
+                {t("changes.undone")}
+              </GuildBadge>
+            ) : turn.endedAt === null ? (
+              <GuildBadge size="sm" tone="sky" className="animate-pulse">{t("changes.running")}</GuildBadge>
+            ) : null}
+            <ChevronDown size={14} strokeWidth={3} aria-hidden="true" className={cx("ms-auto flex-none text-gold-deep transition-transform", open && "rotate-180")} />
           </span>
-          {turn.rewoundAt ? (
-            <GuildBadge size="sm" tone="neutral">
-              <Undo2 size={11} strokeWidth={2.5} aria-hidden="true" />
-              {t("changes.undone")}
-            </GuildBadge>
-          ) : turn.endedAt === null ? (
-            <GuildBadge size="sm" tone="sky" className="animate-pulse">{t("changes.running")}</GuildBadge>
-          ) : null}
-          <ChevronDown size={14} strokeWidth={3} aria-hidden="true" className={cx("ms-auto flex-none text-gold-deep transition-transform", open && "rotate-180")} />
-        </span>
-        {prompt ? <span className="line-clamp-1 text-[12px] text-ink-soft">{prompt}</span> : null}
-      </button>
+          {prompt ? <span className="line-clamp-1 text-[12px] text-ink-soft">{prompt}</span> : null}
+        </button>
+        {hasPeers && reviewableFiles.length > 0 ? (
+          <GuildButton
+            size="xs"
+            variant="ghost"
+            leadingIcon={<UserRoundSearch size={12} />}
+            disabled={loadingPeer}
+            onClick={() => void requestRoundReview()}
+            className="flex-none [--btn-h:22px] [--btn-px:8px] [--btn-font:11px] [--cy-cut:4px]"
+          >
+            {t("changes.askPeerReview")}
+          </GuildButton>
+        ) : null}
+      </div>
       {open ? (
         <ul id={bodyId} className="flex flex-col px-1 pb-1.5">
           {turn.files.map((file) => (
@@ -274,10 +330,18 @@ function TurnGroup({ seat, turn, prompt, defaultOpen }: { seat: SeatInstance; tu
               load={() => calls.getTurnFileDiff({ seatId, turnId: turn.turnId, path: file.path })}
               reviewKey={diffReviewKey(seatId, turn.turnId, file.path)}
               projectId={projectId}
-              author={seat}
             />
           ))}
         </ul>
+      ) : null}
+      {peerReview ? (
+        <PeerReviewPickerModal
+          open
+          onClose={() => setPeerReview(null)}
+          authorSeatId={seatId}
+          projectId={projectId}
+          review={peerReview}
+        />
       ) : null}
     </section>
   );
@@ -348,7 +412,6 @@ function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }):
               load={() => calls.getWorkingTreeFileDiff({ projectId: seat.projectId, seatId: seat.seatId, path: file.path })}
               reviewKey={diffReviewKey(seat.seatId, "uncommitted", file.path)}
               projectId={seat.projectId}
-              author={seat}
             />
           ))}
         </ul>

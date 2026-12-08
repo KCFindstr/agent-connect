@@ -692,6 +692,7 @@
   /* ── GuildTabs ──────────────────────────────────────────────── */
   .pcr-tabs {
     display: inline-flex;
+    flex-shrink: 0;
     max-width: 100%;
     gap: 4px;
     padding: 4px;
@@ -796,9 +797,11 @@
     min-height: 32px;
     padding: 5px 10px;
     font-size: 12px;
-    border-radius: 10px 10px 0 0;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+  .pcr-tabs--ribbon.pcr-tabs--wrap .pcr-tab {
+    border-radius: 10px 10px 0 0;
   }
   .pcr-tabs--block.pcr-tabs--wrap .pcr-tab {
     flex-basis: auto;

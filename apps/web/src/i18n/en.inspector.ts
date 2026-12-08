@@ -438,6 +438,12 @@ export const enInspector = {
   "changes.noGit": "This folder isn't a Git repository.",
   "changes.clean": "Nothing uncommitted.",
   "changes.listTruncated": "Only the first files are listed.",
+  "changes.project.mainCheckout": "Main checkout",
+  "changes.project.worktree": "{name} · Worktree",
+  "changes.project.allAgents": "All agents",
+  "changes.project.noAgents": "No agents in this project yet.",
+  "changes.project.unavailable": "Diff review is available in the desktop app.",
+  "changes.project.filterAgents": "Filter by agent",
 
   // ── undo ──────────────────────────────────────────────────
   "undo.action": "Undo from here",

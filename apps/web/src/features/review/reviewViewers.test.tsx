@@ -24,6 +24,15 @@ export function runReviewViewersTests(): { passed: number } {
   const plain = renderToStaticMarkup(<DiffBlock unifiedDiff={DIFF} />);
   assert(plain.includes("rc-diff-gutter") && !plain.includes("data-line="), "read-only diff has gutters but no commentable rows");
   assert(plain.includes("keep"), "diff context text renders");
+  assert(!plain.includes("--- a/x.ts") && !plain.includes("+++ b/x.ts") && !plain.includes("@@ -1,2 +1,2 @@"), "single-file git preamble and bare leading hunk header are omitted");
+  const withContextAndSecondHunk = renderToStaticMarkup(
+    <DiffBlock unifiedDiff={"--- a/x.ts\n+++ b/x.ts\n@@ -10,2 +10,2 @@ function demo()\n-a\n+b\n@@ -40,2 +40,2 @@\n-c\n+d\n"} />,
+  );
+  assert(withContextAndSecondHunk.includes("function demo()") && withContextAndSecondHunk.includes("@@ -40,2 +40,2 @@"), "leading hunk with context and subsequent hunk separators are preserved");
+  const multi = renderToStaticMarkup(<DiffBlock unifiedDiff={`${DIFF}diff --git a/y.ts b/y.ts\n--- a/y.ts\n+++ b/y.ts\n@@ -1 +1 @@\n-a\n+b\n`} />);
+  assert(multi.includes("--- a/x.ts") && multi.includes("diff --git a/y.ts b/y.ts"), "multi-file diffs preserve file headers");
+  const modeOnly = renderToStaticMarkup(<DiffBlock unifiedDiff={"diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"} />);
+  assert(modeOnly.includes("new mode 100755"), "header-only diffs without hunks stay visible");
   const reviewable = renderToStaticMarkup(<DiffBlock unifiedDiff={DIFF} reviewTarget={{ reviewKey: "diff:test", title: "x.ts", relPath: "x.ts" }} />);
   assert(reviewable.includes('data-side="old" data-review-line="9"') && reviewable.includes('data-side="new" data-review-line="12"'), "a deleted line and its replacement have distinct interactive anchors");
   assert(!reviewable.includes('data-line="0"'), "header rows are not commentable");

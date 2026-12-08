@@ -24,7 +24,7 @@ export function OverlaySubagentBadge({ item, onSelectSubagent }: OverlaySubagent
       className={cx(
         "pointer-events-auto relative grid size-6 -translate-x-1/2 -translate-y-full place-items-center rounded-full border-2",
         "font-display text-[10px] font-extrabold shadow-sm transition-transform hover:scale-110",
-        item.selected ? "border-gold-deep bg-gold-hi text-ink" : "border-sky-deep bg-sky text-white",
+        item.selected ? "border-gold-deep bg-gold-hi text-ink" : "pcr-pill-sky border-sky-deep",
       )}
     >
       {monogramOf(item.roleLabel || item.nickname)}

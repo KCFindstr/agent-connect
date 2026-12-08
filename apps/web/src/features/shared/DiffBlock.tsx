@@ -35,15 +35,15 @@ export function diffStats(unifiedDiff: string): DiffStats {
 function rowClass(line: DiffHunkLine): string {
   switch (line.kind) {
     case "header":
-      return line.text.startsWith("+++") || line.text.startsWith("---") ? "text-gold-hi font-bold" : "text-parchment-elevated/85";
+      return line.text.startsWith("+++") || line.text.startsWith("---") ? "rc-diff-row--file" : "rc-diff-row--header";
     case "hunk":
-      return "text-lavender-hi";
+      return "rc-diff-row--hunk";
     case "add":
-      return "bg-mint/20 text-mint-hi";
+      return "rc-diff-row--add";
     case "del":
-      return "bg-rose/20 text-rose-hi";
+      return "rc-diff-row--del";
     case "context":
-      return "text-parchment-elevated/85";
+      return "rc-diff-row--context";
   }
 }
 
@@ -124,6 +124,39 @@ function digitsFor(lines: readonly DiffHunkLine[]): number {
   return Math.max(2, String(max).length);
 }
 
+function isFileBoundaryHeader(line: DiffHunkLine): boolean {
+  return (
+    line.kind === "header" &&
+    (line.text.startsWith("diff --git ") || line.text.startsWith("--- ") || line.text.startsWith("+++ "))
+  );
+}
+
+const BARE_HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@\s*$/;
+
+/**
+ * Omit redundant single-file git preamble (`diff --git`, `index`, `---`, `+++`, mode lines) and
+ * a bare leading `@@ ... @@` hunk header (the line-number gutters already show the starting line;
+ * trailing function context on the leading hunk and separators before subsequent hunks are kept).
+ * Multi-file diffs and header-only diffs (pure rename/mode change with no hunks) stay intact.
+ * Original `line.index` values are preserved so review comment anchoring stays aligned.
+ */
+function visibleDiffLines(lines: readonly DiffHunkLine[]): readonly DiffHunkLine[] {
+  const firstHunk = lines.findIndex((line) => line.kind === "hunk");
+  if (firstHunk < 0) return lines;
+  for (let i = 0; i < firstHunk; i += 1) {
+    if (lines[i]?.kind !== "header") return lines;
+  }
+  for (let i = firstHunk + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line && isFileBoundaryHeader(line)) return lines;
+  }
+  const firstHunkLine = lines[firstHunk];
+  const start = firstHunkLine && BARE_HUNK_HEADER.test(firstHunkLine.text) && firstHunk + 1 < lines.length
+    ? firstHunk + 1
+    : firstHunk;
+  return lines.slice(start);
+}
+
 interface DiffRowsProps {
   lines: readonly DiffHunkLine[];
   className?: string;
@@ -135,7 +168,8 @@ interface DiffRowsProps {
 }
 
 function DiffRows({ lines, className, preRef, selectedRange, commentedLines, onGutterPointerDown, onGutterPointerEnter }: DiffRowsProps): ReactElement {
-  const digits = useMemo(() => digitsFor(lines), [lines]);
+  const displayLines = useMemo(() => visibleDiffLines(lines), [lines]);
+  const digits = useMemo(() => digitsFor(displayLines), [displayLines]);
   const commentable = onGutterPointerDown !== undefined;
   const downRef = useLatestRef(onGutterPointerDown);
   const enterRef = useLatestRef(onGutterPointerEnter);
@@ -152,7 +186,7 @@ function DiffRows({ lines, className, preRef, selectedRange, commentedLines, onG
         className,
       )}
     >
-      {lines.map((line) => {
+      {displayLines.map((line) => {
         const row = [line.oldLine !== null ? viewerLine(line.index, "old") : null,
           line.newLine !== null ? viewerLine(line.index, "new") : null];
         const selected = selectedRange != null && row.some((n) =>

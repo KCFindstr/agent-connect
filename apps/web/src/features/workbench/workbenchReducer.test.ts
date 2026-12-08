@@ -19,6 +19,7 @@ import {
   setDockedWidth,
   setMode,
   splitTabRight,
+  switchTabKind,
   toggleSoloGroup,
 } from "./workbenchReducer";
 import { MAX_WORKBENCH_GROUPS, WORKBENCH_DEFAULT_DOCKED_WIDTH_PX } from "./workbenchTypes";
@@ -84,6 +85,55 @@ export function runWorkbenchReducerTests(): { passed: number } {
     state = closeTab(state, group.id, source.id);
     state = openTab(state, input);
     assert(state.groups[0]?.tabs.length === 2 && state.groups[0]?.activeTabId === copy.id, "closing the original leaves the duplicates and a normal open reuses the active copy");
+
+    // In-place switching works independently across two tabs of the same seat (including two Changes tabs).
+    let seatState = openTab(createInitialWorkbenchState(), { kind: "seat_chat", title: "Ada", seatId: "a", projectId: "p1" }, { preview: true });
+    const gSeat = seatState.groups[0]!;
+    const firstSeatTab = gSeat.tabs[0]!;
+    assert(firstSeatTab.id === "seat:a", "seat-scoped views share one canonical seat tab ID");
+    seatState = switchTabKind(seatState, gSeat.id, firstSeatTab.id, "changes");
+    assert(
+      seatState.groups[0]?.tabs.length === 1 &&
+        seatState.groups[0]?.tabs[0]?.id === "seat:a" &&
+        seatState.groups[0]?.tabs[0]?.kind === "changes" &&
+        seatState.groups[0]?.tabs[0]?.preview === false,
+      "switchTabKind changes the view in place without opening a second tab",
+    );
+    // Splitting a single-tab column mints a unique #dup-N ID so dragging it back never collapses the two copies.
+    seatState = splitTabRight(seatState);
+    const [leftSeatGroup, rightSeatGroup] = seatState.groups;
+    assert(leftSeatGroup && rightSeatGroup, "splitting single-tab seat column creates two columns");
+    const leftSeatTab = leftSeatGroup.tabs[0]!;
+    const rightSeatTab = rightSeatGroup.tabs[0]!;
+    assert(leftSeatTab.id !== rightSeatTab.id && rightSeatTab.duplicateOf === leftSeatTab.id, "single-tab split mints a distinct duplicate ID");
+    seatState = switchTabKind(seatState, leftSeatGroup.id, leftSeatTab.id, "seat_chat");
+    assert(
+      seatState.groups[0]?.tabs[0]?.kind === "seat_chat" && seatState.groups[1]?.tabs[0]?.kind === "changes",
+      "switching one seat copy in place leaves the other copy on Changes",
+    );
+    // Opening Changes without an explicit group focuses the existing Changes copy instead of clobbering Chat.
+    const focusedChanges = openTab(seatState, { kind: "changes", title: "Ada", seatId: "a", projectId: "p1" });
+    assert(
+      focusedChanges.activeGroupId === rightSeatGroup.id && focusedChanges.groups[0]?.tabs[0]?.kind === "seat_chat",
+      "openTab prefers an existing copy already showing the requested kind",
+    );
+    // Both copies can show Changes and remain distinct when moved into the same column.
+    seatState = switchTabKind(seatState, leftSeatGroup.id, leftSeatTab.id, "changes");
+    seatState = moveTabToGroup(seatState, rightSeatGroup.id, rightSeatTab.id, leftSeatGroup.id);
+    assert(seatState.groups.length === 1 && seatState.groups[0]?.tabs.length === 2, "two Changes tabs for the same seat stay distinct in one column");
+
+    // Cross-column explicit groupId open mints a unique ID when the canonical tab already exists in another group.
+    let crossState = openTab(createInitialWorkbenchState(), { kind: "project_changes", title: "Alpha", projectId: "p1" });
+    crossState = openTab(crossState, { kind: "whiteboard", title: "Alpha", projectId: "p1" }, { openBeside: true });
+    const secondGroupId = crossState.groups[1]!.id;
+    crossState = openTab(crossState, { kind: "project_changes", title: "Alpha", projectId: "p1" }, { groupId: secondGroupId });
+    const crossIds = crossState.groups.flatMap((g) => g.tabs.filter((t) => t.kind === "project_changes").map((t) => t.id));
+    assert(crossIds.length === 2 && new Set(crossIds).size === 2, "cross-column explicit open mints a unique duplicate ID");
+    crossState = moveTabToGroup(crossState, secondGroupId, crossIds[1]!, crossState.groups[0]!.id);
+    assert(
+      crossState.groups[0]?.tabs.filter((t) => t.kind === "project_changes").length === 2,
+      "moving cross-column duplicate back preserves both tabs",
+    );
     passed += 1;
   }
 
@@ -130,11 +180,13 @@ export function runWorkbenchReducerTests(): { passed: number } {
     assert(state.groups[0]?.tabs.length === 1 && state.groups[0]?.tabs[0]?.id === "t1", "group 1 retains t1");
     assert(state.groups[1]?.tabs.length === 1 && state.groups[1]?.tabs[0]?.id === "t2", "group 2 receives t2");
 
-    // Single-tab split clones into group 3 and group 4.
+    // Single-tab split clones into group 3 and group 4 with unique IDs across all columns.
     state = splitTabRight(state);
     assert(state.groups.length === 3, "second split creates 3rd group");
     state = splitTabRight(state);
     assert(state.groups.length === MAX_WORKBENCH_GROUPS, "third split reaches MAX_WORKBENCH_GROUPS (4)");
+    const splitIds = state.groups.flatMap((g) => g.tabs.map((t) => t.id));
+    assert(new Set(splitIds).size === splitIds.length, "single-tab splits always produce globally unique tab IDs");
 
     const weightSum = state.groups.reduce((sum, g) => sum + g.weight, 0);
     assert(approx(weightSum, 1), "group weights stay normalized to 1 after splits");
@@ -270,7 +322,7 @@ export function runWorkbenchReducerTests(): { passed: number } {
       "solo mode resolves the soloed group's open chat tab instead of a hidden group's active chat",
     );
 
-    // Seat-scoped fallback when no direct chat tab is open.
+    // Seat-scoped and project_changes fallbacks when no direct chat tab is open.
     const changesOnly = openTab(createInitialWorkbenchState(), {
       id: "changes:ada",
       kind: "changes",
@@ -282,6 +334,16 @@ export function runWorkbenchReducerTests(): { passed: number } {
     assert(
       fallbackTarget?.kind === "seat" && fallbackTarget.seatId === "seat-ada",
       "falls back to seat-scoped tab when no direct chat tab exists",
+    );
+    const projectChangesOnly = openTab(createInitialWorkbenchState(), {
+      kind: "project_changes",
+      title: "Alpha",
+      projectId: "proj-1",
+    });
+    const projectFallback = resolveActiveConversationTarget(projectChangesOnly);
+    assert(
+      projectFallback?.kind === "project_talk" && projectFallback.projectId === "proj-1",
+      "project_changes falls back to project_talk when no direct chat tab exists",
     );
     passed += 1;
   }

@@ -41,7 +41,7 @@ function StepRail({ step, onStep }: { step: SetupStep; onStep: (step: SetupStep)
                   aria-hidden="true"
                   className={cx(
                     "grid h-2 w-full flex-none place-items-center rounded-full text-[12.5px] font-extrabold md:size-7",
-                    active ? "bg-sky text-white" : done ? "bg-mint text-white" : "bg-vellum text-ink-soft",
+                    active ? "pcr-pill-sky" : done ? "pcr-pill-mint" : "bg-vellum text-ink-soft",
                   )}
                 >
                   <span className="hidden md:block">{done ? <Check size={15} strokeWidth={3} /> : index + 1}</span>

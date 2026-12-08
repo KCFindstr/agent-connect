@@ -1,20 +1,52 @@
-import type { CampusSnapshot } from "@acr/shared-types";
+import type { CampusSnapshot, PinGeneratedArtifactRequest, WhiteboardArtifact } from "@acr/shared-types";
+import { buildMentionDirectory, mentionHandle, parseMentions } from "../../services/mentions";
 import { seedProjects, seedSeats } from "../../services/demo/seedCampus";
 import { useUiStore } from "../../stores/uiStore";
 import { draftKey, readDraft, writeDraft } from "../inspector/composer/drafts";
 import { createInitialWorkbenchState } from "../workbench/workbenchReducer";
-import { buildPeerDiffReviewPrompt, buildPeerReviewRecipients, deliverPeerDiffReview } from "./peerDiffReview";
+import {
+  buildPeerDiffArtifactContent,
+  buildPeerDiffReviewPrompt,
+  buildPeerReviewArtifactPrompt,
+  buildPeerReviewRecipients,
+  deliverPeerDiffReview,
+} from "./peerDiffReview";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-export function runPeerDiffReviewTests(): { passed: number } {
+export async function runPeerDiffReviewTests(): Promise<{ passed: number }> {
   const review = { authorName: "Gemini", relPath: "src/main.ts", unifiedDiff: "@@ -1 +1 @@\n-old\n+new" };
   const prompt = buildPeerDiffReviewPrompt(review);
-  assert(prompt.includes("Gemini") && prompt.includes("src/main.ts") && prompt.includes(review.unifiedDiff), "Prompt context is complete");
+  assert(prompt.includes("Gemini") && prompt.includes("src/main.ts") && prompt.includes(review.unifiedDiff), "Inline fallback prompt context is complete");
   const excerpt = buildPeerDiffReviewPrompt({ ...review, unifiedDiff: "```\n0123456789", maxDiffChars: 6 });
   assert(excerpt.includes("````diff") && excerpt.includes("Diff truncated") && !excerpt.includes("6789"), "Excerpt is bounded and fenced");
+
+  const multiRound = {
+    authorName: "Gemini",
+    authorHandle: "Gemini·Core",
+    turnId: "turn-42",
+    roundPrompt: "Update retry configuration and smoke test",
+    files: [
+      { relPath: "src/config.ts", unifiedDiff: "diff --git a/src/config.ts b/src/config.ts\n-attempts: 1\n+attempts: 3" },
+      { relPath: "tests/smoke.test.ts", unifiedDiff: "diff --git a/tests/smoke.test.ts b/tests/smoke.test.ts\n+expect(config.attempts).toBe(3)" },
+    ],
+    omittedFiles: 1,
+  };
+  const roundArtifactText = buildPeerDiffArtifactContent(multiRound).content;
+  const roundPrompt = buildPeerReviewArtifactPrompt(multiRound, "Gemini · 2 files");
+  assert(
+    roundPrompt.includes("@Gemini·Core ") &&
+      roundPrompt.includes("2 files: src/config.ts, tests/smoke.test.ts") &&
+      roundPrompt.includes("attached diff artifact (Gemini · 2 files)") &&
+      roundPrompt.includes("Round prompt: Update retry configuration and smoke test") &&
+      !roundPrompt.includes("diff --git") &&
+      roundArtifactText.includes("attempts: 3") &&
+      roundArtifactText.includes("expect(config.attempts).toBe(3)") &&
+      roundArtifactText.includes("1 binary or pruned file omitted"),
+    "Artifact-backed round prompt uses real @mention handle while full combined diff lives in the artifact",
+  );
 
   const [home, other] = seedProjects();
   const [author] = seedSeats();
@@ -35,19 +67,71 @@ export function runPeerDiffReviewTests(): { passed: number } {
 
   const state = useUiStore.getState();
   const key = draftKey("panel", peer.target);
+  const pinnedCalls: PinGeneratedArtifactRequest[] = [];
+  const fakePin = async (req: PinGeneratedArtifactRequest): Promise<WhiteboardArtifact> => {
+    pinnedCalls.push(req);
+    return {
+      artifactId: `art-diff-${pinnedCalls.length}`,
+      projectId: req.projectId,
+      title: req.title,
+      sha256: "abc123",
+      byteSize: req.content.length,
+      mimeType: req.mimeType ?? "text/plain",
+      provenance: { kind: "generated", producer: "guild", relPath: req.filename },
+      sourceRelPath: req.filename,
+      sourceBranch: "",
+      sourceCommitSha: "",
+      pinnedBySeatId: req.seatId ?? null,
+      createdAt: home.createdAt,
+    };
+  };
+
   try {
     useUiStore.setState({ workbenchHosted: true, workbench: createInitialWorkbenchState() });
-    writeDraft(key, { text: "Existing draft" });
-    deliverPeerDiffReview(peer, review);
+    writeDraft(key, { text: "Existing draft", mentions: [], artifactMentions: [] });
+
+    // Happy path: pins diff artifact, attaches as artifact chip, writes concise prompt without raw diff dump.
+    const authorHandle = mentionHandle(author, home);
+    const { attachedArtifact } = await deliverPeerDiffReview(
+      peer,
+      { ...multiRound, authorHandle, authorSeatId: author.seatId },
+      { pinArtifact: fakePin },
+    );
+    assert(attachedArtifact !== null && pinnedCalls.length === 1, "Pins one generated diff artifact");
+    assert(pinnedCalls[0]?.filename.endsWith(".diff") && pinnedCalls[0]?.content.includes("attempts: 3"), "Artifact carries full combined diff");
     const draft = readDraft(key);
-    assert(draft.text.startsWith("Existing draft") && draft.text.includes(prompt) && draft.mentions.length === 0, "Delivery adds the diff without linking to the recipient’s checkout");
-    deliverPeerDiffReview(peer, { ...review, relPath: "../outside.txt" });
-    assert(!readDraft(key).mentions.includes("../outside.txt"), "Traversal never becomes a file mention");
+    const mentioned = parseMentions(draft.text, buildMentionDirectory(snapshot.seats, snapshot.projects));
+    assert(
+      draft.text.startsWith("Existing draft") &&
+        draft.text.includes(`@${authorHandle} `) &&
+        mentioned.some((seat) => seat.seatId === author.seatId) &&
+        draft.text.includes("attached diff artifact") &&
+        !draft.text.includes("diff --git") &&
+        draft.mentions.length === 0 &&
+        draft.artifactMentions.length === 1 &&
+        draft.artifactMentions[0]?.artifactId === attachedArtifact.artifactId,
+      "Delivery attaches the diff as an artifact chip and references the author via canonical @mention",
+    );
+
+    // Asking again for the same round reuses the cached artifact instead of pinning twice.
+    await deliverPeerDiffReview(peer, { ...multiRound, authorHandle, authorSeatId: author.seatId }, { pinArtifact: fakePin });
+    assert(pinnedCalls.length === 1, "Same round reuses its pinned diff artifact");
+
+    // Fallback when pinning fails: falls back to inline excerpt without linking to the recipient's checkout.
+    writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
+    const fallback = await deliverPeerDiffReview(
+      peer,
+      { ...review, relPath: "../outside.txt" },
+      { pinArtifact: async () => { throw new Error("offline"); } },
+    );
+    assert(fallback.attachedArtifact === null, "Fallback reports no attached artifact");
+    assert(readDraft(key).text.includes(review.unifiedDiff) && readDraft(key).mentions.length === 0, "Fallback uses inline excerpt without file mentions");
+
     const active = useUiStore.getState().getActiveConversationTarget();
     assert(active?.kind === "seat" && active.seatId === peer.seatId, "Delivery activates the peer's conversation");
   } finally {
     useUiStore.setState(state);
-    writeDraft(key, { text: "", mentions: [] });
+    writeDraft(key, { text: "", mentions: [], artifactMentions: [] });
   }
-  return { passed: 3 };
+  return { passed: 4 };
 }

@@ -19,13 +19,20 @@
     --hl-attr: #ffd9a0;
     --hl-function: #a9dcff;
     --hl-variable: #d6c8ff;
-    --rc-gutter: color-mix(in srgb, var(--hl-plain) 46%, transparent);
+    --rc-gutter: color-mix(in srgb, var(--hl-plain) 60%, transparent);
     --rc-focus-line: rgb(255 210 122 / 0.16);
     --rc-focus-rail: #ffd27a;
     --rc-select-line: rgb(169 220 255 / 0.16);
     --rc-select-rail: #a9dcff;
     --rc-comment-dot: #ffb59e;
     --rc-gutter-bg: var(--color-oak-deep);
+    --rc-diff-plain: #fff6e6;
+    --rc-diff-file: #ffe299;
+    --rc-diff-hunk: #e4dcff;
+    --rc-diff-add-bg: #2f5436;
+    --rc-diff-add-fg: #c9fbd9;
+    --rc-diff-del-bg: #612c32;
+    --rc-diff-del-fg: #ffd6e2;
     color: var(--hl-plain);
   }
 
@@ -49,6 +56,13 @@
     --rc-select-line: rgb(78 201 176 / 0.16);
     --rc-select-rail: #4ec9b0;
     --rc-comment-dot: #dcdcaa;
+    --rc-diff-plain: #e6e9f0;
+    --rc-diff-file: #adc6ff;
+    --rc-diff-hunk: #c3b5ff;
+    --rc-diff-add-bg: color-mix(in srgb, var(--color-mint) 22%, var(--color-oak-deep));
+    --rc-diff-add-fg: #8be6b6;
+    --rc-diff-del-bg: color-mix(in srgb, var(--color-rose) 22%, var(--color-oak-deep));
+    --rc-diff-del-fg: #ffadc4;
   }
 
   :root[data-guild-theme="cyberpunk"] .rc-code {
@@ -65,13 +79,43 @@
     --hl-attr: #c9a2ff;
     --hl-function: #38f6ff;
     --hl-variable: #c9a2ff;
-    --rc-gutter: #5f7799;
+    --rc-gutter: #6a84a8;
     --rc-focus-line: rgb(0 240 255 / 0.12);
     --rc-focus-rail: #38f6ff;
     --rc-select-line: rgb(255 77 158 / 0.13);
     --rc-select-rail: #ff4d9e;
     --rc-comment-dot: #ffc933;
     --rc-gutter-bg: var(--cy-terminal);
+    --rc-diff-plain: #e8f4ff;
+    --rc-diff-file: #38f6ff;
+    --rc-diff-hunk: #c9a2ff;
+    --rc-diff-add-bg: color-mix(in srgb, var(--color-mint) 20%, var(--cy-terminal));
+    --rc-diff-add-fg: #6bffc6;
+    --rc-diff-del-bg: color-mix(in srgb, var(--color-rose) 22%, var(--cy-terminal));
+    --rc-diff-del-fg: #ff8dc0;
+  }
+
+  /* High-contrast selection on dark code, diff, and console surfaces across all 9 theme/mood combos. */
+  :root {
+    --rc-sel-bg: #ffe08a;
+    --rc-sel-fg: #2b1a10;
+  }
+  :root[data-guild-theme="modern"] {
+    --rc-sel-bg: #2c5ed6;
+    --rc-sel-fg: #ffffff;
+  }
+  :root[data-guild-theme="cyberpunk"] {
+    --rc-sel-bg: #0a5e78;
+    --rc-sel-fg: #ffffff;
+  }
+  .rc-code::selection,
+  .rc-code ::selection,
+  .bg-oak-deep::selection,
+  .bg-oak-deep ::selection,
+  .bg-oak::selection,
+  .bg-oak ::selection {
+    background: var(--rc-sel-bg);
+    color: var(--rc-sel-fg);
   }
 
   .rc-code .hl-keyword {
@@ -125,7 +169,7 @@
   .rc-line-gutter {
     position: sticky;
     inset-inline-start: 0;
-    z-index: 1;
+    z-index: 2;
     flex: none;
     min-width: calc(var(--rc-digits, 3) * 1ch + 1.6rem);
     padding-inline: 0.75rem 0.85rem;
@@ -209,7 +253,7 @@
   }
   .rc-diff-gutter {
     position: sticky;
-    z-index: 1;
+    z-index: 2;
     flex: none;
     box-sizing: border-box;
     width: calc(var(--rc-diff-digits, 3) * 1ch + 1.1rem);
@@ -228,11 +272,30 @@
     width: calc(var(--rc-diff-digits, 3) * 1ch + 1.45rem);
     padding-inline-end: 0.85rem;
   }
+  .rc-diff-row--context,
+  .rc-diff-row--header {
+    color: var(--rc-diff-plain);
+  }
+  .rc-diff-row--file {
+    color: var(--rc-diff-file);
+    font-weight: 700;
+  }
+  .rc-diff-row--hunk {
+    color: var(--rc-diff-hunk);
+  }
+  .rc-diff-row--add {
+    background: var(--rc-diff-add-bg);
+    color: var(--rc-diff-add-fg);
+  }
+  .rc-diff-row--del {
+    background: var(--rc-diff-del-bg);
+    color: var(--rc-diff-del-fg);
+  }
   .rc-diff-row[data-kind="add"] > .rc-diff-gutter {
-    background: color-mix(in srgb, var(--color-mint) 22%, var(--rc-gutter-bg));
+    background: var(--rc-diff-add-bg);
   }
   .rc-diff-row[data-kind="del"] > .rc-diff-gutter {
-    background: color-mix(in srgb, var(--color-rose) 22%, var(--rc-gutter-bg));
+    background: var(--rc-diff-del-bg);
   }
   .rc-diff-code {
     flex: 1 0 auto;

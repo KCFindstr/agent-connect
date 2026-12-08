@@ -41,7 +41,7 @@
 
   --color-gold-hi: #e2b76b;
   --color-gold: #c99342;
-  --color-gold-deep: #a67228;
+  --color-gold-deep: #744d15;
 
   --color-ink: #4a3528;
   --color-ink-soft: #5c4232;
@@ -53,23 +53,23 @@
 
   --color-sky-hi: #7ec4fa;
   --color-sky: #4da8f0;
-  --color-sky-deep: #2b7cc4;
+  --color-sky-deep: #15538c;
 
   --color-rose-hi: #f89bbe;
   --color-rose: #f06e9c;
-  --color-rose-deep: #c74775;
+  --color-rose-deep: #9c2852;
 
   --color-mint-hi: #74dba9;
   --color-mint: #45c48a;
-  --color-mint-deep: #289664;
+  --color-mint-deep: #125c3b;
 
   --color-amber-hi: #ffd066;
   --color-amber: #f5a623;
-  --color-amber-deep: #c97d0c;
+  --color-amber-deep: #824d00;
 
   --color-lavender-hi: #ae9dfa;
   --color-lavender: #8b74f5;
-  --color-lavender-deep: #6650d4;
+  --color-lavender-deep: #4d38b5;
 
   /* Model-family signature accents (Gemini / Claude / GPT). */
   --color-family-gemini: #8b74f5;

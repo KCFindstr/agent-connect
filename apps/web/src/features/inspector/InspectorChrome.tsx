@@ -7,7 +7,7 @@ import { ArrowLeft, OctagonX } from "lucide-react";
 import type { ReactElement } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore, useUiStore } from "../../stores";
+import { useGuildStore, useUiStore, type InspectorTab } from "../../stores";
 import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
 import { useSeatModelLabel } from "../agents";
@@ -22,7 +22,12 @@ export interface InspectorChromeProps {
   child: SubagentSummary | null;
 }
 
-export function InspectorChromeTitle({ seat, runtime, child }: InspectorChromeProps): ReactElement {
+export function InspectorChromeTitle({
+  seat,
+  runtime,
+  child,
+  onSelectTab,
+}: InspectorChromeProps & { onSelectTab?: (tab: InspectorTab) => void }): ReactElement {
   const { t } = useI18n();
   const openInspector = useUiStore((state) => state.openInspector);
   const fullDetail = useGuildStore((state) => state.capabilities.runtimeDetail === "full");
@@ -44,7 +49,7 @@ export function InspectorChromeTitle({ seat, runtime, child }: InspectorChromePr
         )}
         aria-label={profileLabel}
         title={profileLabel}
-        onClick={() => openInspector(seat.seatId, { childId: null, tab: "profile" })}
+        onClick={() => (onSelectTab ? onSelectTab("profile") : openInspector(seat.seatId, { childId: null, tab: "profile" }))}
       >
         <CharacterPortraitFrame as="span" family={seat.canonicalModelFamily} name={name} seatRole={child ? "worker" : seat.seatRole} size={26} showCrown={false} framed={false} className="flex-none" />
         <span className="min-w-0 truncate leading-tight decoration-gold-deep/60 underline-offset-2 group-hover:underline">{name}</span>
@@ -70,7 +75,15 @@ export function InspectorChromeTitle({ seat, runtime, child }: InspectorChromePr
 const QUICK_JUMP_TABS = ["chat", "profile", "subagents", "artifacts", "reward"] as const;
 
 /** Icon-only section shortcuts (segmented) so the seat header always fits on one row. */
-export function InspectorQuickJumps({ seat, runtime, paneKind }: Pick<InspectorChromeProps, "seat" | "runtime"> & { paneKind?: WorkbenchTabKind }): ReactElement {
+export function InspectorQuickJumps({
+  seat,
+  runtime,
+  paneKind,
+  onSelectTab,
+}: Pick<InspectorChromeProps, "seat" | "runtime"> & {
+  paneKind?: WorkbenchTabKind;
+  onSelectTab?: (tab: InspectorTab) => void;
+}): ReactElement {
   const { t } = useI18n();
   const openInspector = useUiStore((state) => state.openInspector);
   const inspectorTab = useUiStore((state) => state.inspectorTab);
@@ -95,7 +108,7 @@ export function InspectorQuickJumps({ seat, runtime, paneKind }: Pick<InspectorC
             aria-label={name}
             title={name}
             aria-current={active ? "page" : undefined}
-            onClick={() => openInspector(seat.seatId, { childId: null, tab })}
+            onClick={() => (onSelectTab ? onSelectTab(tab) : openInspector(seat.seatId, { childId: null, tab }))}
             className={cx(
               "relative inline-flex size-6.5 flex-none items-center justify-center rounded-md outline-none transition-colors",
               "focus-visible:ring-2 focus-visible:ring-sky/50",
@@ -108,7 +121,7 @@ export function InspectorQuickJumps({ seat, runtime, paneKind }: Pick<InspectorC
             {tab === "subagents" && subagentCount > 0 ? (
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute -end-1 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-sky px-[3px] text-[9px] leading-none font-extrabold text-parchment-elevated ring-1 ring-parchment-elevated"
+                className="pcr-pill-sky pointer-events-none absolute -end-1 -top-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-[3px] text-[9px] leading-none font-extrabold ring-1 ring-parchment-elevated"
               >
                 {subagentCount > 9 ? "9+" : subagentCount}
               </span>

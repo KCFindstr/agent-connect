@@ -20,7 +20,7 @@ export const WORKBENCH_VIEW_META: readonly WorkbenchViewMeta[] = [
   { view: "project_talk", labelKey: "workbench.rail.projectTalk", icon: MessagesSquare, kinds: ["project_talk"] },
   { view: "whiteboard", labelKey: "workbench.rail.whiteboard", icon: ClipboardList, kinds: ["whiteboard"] },
   { view: "artifacts", labelKey: "workbench.rail.artifacts", icon: FileCode2, kinds: ["artifact", "file"] },
-  { view: "changes", labelKey: "workbench.rail.changes", icon: GitCompareArrows, kinds: ["changes"] },
+  { view: "changes", labelKey: "workbench.rail.changes", icon: GitCompareArrows, kinds: ["project_changes"] },
   { view: "activity", labelKey: "workbench.rail.activity", icon: Activity, kinds: ["activity"] },
 ];
 
@@ -28,6 +28,7 @@ export const WORKBENCH_VIEW_META: readonly WorkbenchViewMeta[] = [
 export const WORKBENCH_EXTRA_TAB_VIEWS: readonly WorkbenchViewMeta[] = [
   { view: "profile", labelKey: "inspector.tab.profile", icon: User, kinds: ["seat_profile"] },
   { view: "subagents", labelKey: "inspector.tab.subagents", icon: Users, kinds: ["subagents"] },
+  { view: "seat_changes", labelKey: "inspector.tab.changes", icon: GitCompareArrows, kinds: ["changes"] },
   { view: "reward", labelKey: "inspector.tab.reward", icon: Award, kinds: ["seat_reward"] },
 ];
 
@@ -51,7 +52,7 @@ export function railControlState(input: { mode: WorkbenchMode; groupCount: numbe
 
 /** Whether a view opener has a live target to open right now (shared by the Activity Rail and the `+` menu). */
 export function isWorkbenchViewAvailable(view: WorkbenchView, availability: { hasSeat: boolean; hasPod: boolean }): boolean {
-  if (view === "chat" || view === "changes" || view === "profile" || view === "subagents" || view === "reward") return availability.hasSeat;
+  if (view === "chat" || view === "seat_changes" || view === "profile" || view === "subagents" || view === "reward") return availability.hasSeat;
   if (view === "activity") return true;
   return availability.hasPod;
 }

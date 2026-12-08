@@ -440,6 +440,12 @@ export const zhCNInspector = {
   "changes.noGit": "此文件夹不是 Git 仓库。",
   "changes.clean": "没有未提交的更改。",
   "changes.listTruncated": "仅列出前面的文件。",
+  "changes.project.mainCheckout": "主工作区",
+  "changes.project.worktree": "{name} · Worktree",
+  "changes.project.allAgents": "全部伙伴",
+  "changes.project.noAgents": "此项目还没有伙伴。",
+  "changes.project.unavailable": "差异审阅仅在桌面应用中可用。",
+  "changes.project.filterAgents": "按伙伴筛选",
 
   // ── undo ──────────────────────────────────────────────────
   "undo.action": "从这里撤销",

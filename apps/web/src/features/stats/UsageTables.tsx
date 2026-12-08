@@ -91,9 +91,9 @@ export function UsageSampleTable({ samples, seatsById }: { samples: readonly Usa
   const { compact, relative } = useFormatters();
   return (
     <div className="pcr-scroll max-h-72 overflow-auto">
-      <table className="w-full min-w-[720px] border-collapse">
+      <table className="w-full min-w-[720px] border-separate border-spacing-0">
         <caption className="sr-only">{t("stats.usage.samples")}</caption>
-        <thead className="sticky top-0 border-b-2 border-gold/40 bg-parchment">
+        <thead className="sticky top-0 z-10 bg-parchment [&_th]:border-b-2 [&_th]:border-gold/40 [&_th]:bg-inherit">
           <tr>
             <Th>{t("stats.usage.time")}</Th>
             <Th>{t("stats.usage.seat")}</Th>
@@ -108,7 +108,7 @@ export function UsageSampleTable({ samples, seatsById }: { samples: readonly Usa
         </thead>
         <tbody>
           {samples.map((sample) => (
-            <tr key={sample.id} className="border-b border-gold/20 last:border-b-0">
+            <tr key={sample.id} className="[&_td]:border-b [&_td]:border-gold/20 last:[&_td]:border-b-0">
               <Td>{relative(sample.observedAt)}</Td>
               <Td>
                 {seatsById.get(sample.seatId)?.displayName ?? sample.seatId}

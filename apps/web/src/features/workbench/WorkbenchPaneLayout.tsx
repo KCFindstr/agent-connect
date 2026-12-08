@@ -18,7 +18,13 @@ export function WorkbenchPaneLayout({ header, footer, children, scroll = true, p
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {header ? <div className="flex min-w-0 flex-none items-center gap-2 border-b border-gold/30 bg-vellum/40 px-3 py-1.5">{header}</div> : null}
-      <div className={cx("min-h-0 min-w-0 flex-1", padded && "px-3 py-2.5", scroll ? "pcr-scroll overflow-y-auto" : "flex flex-col overflow-hidden", bodyClassName)}>{children}</div>
+      {scroll ? (
+        <div className={cx("pcr-scroll min-h-0 min-w-0 flex-1 overflow-y-auto", padded && "px-3 py-2.5")}>
+          <div className={cx("min-w-0", bodyClassName)}>{children}</div>
+        </div>
+      ) : (
+        <div className={cx("flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden", padded && "px-3 py-2.5", bodyClassName)}>{children}</div>
+      )}
       {footer ? <div className="flex min-w-0 flex-none border-t-[1.5px] border-gold/60 bg-vellum/65 px-3 py-2">{footer}</div> : null}
     </div>
   );

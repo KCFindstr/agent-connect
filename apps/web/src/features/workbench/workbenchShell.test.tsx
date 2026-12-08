@@ -161,20 +161,37 @@ export function runWorkbenchShellTests(): { passed: number } {
 
       ui.getState().openInspector("seat-b", { tab: "artifacts", turnId: "t1" });
       const review = activeWorkbenchTab(ui.getState().workbench);
-      assert(review?.kind === "changes" && review.preview === false, "reviewing a turn opens a pinned Changes tab");
+      assert(review?.kind === "changes" && review.preview === false, "reviewing a turn switches to a pinned Changes view");
+      assert((ui.getState().workbench.groups[0]?.tabs.length ?? 0) === 1, "switching seat-b to Changes stays in the existing seat tab");
       assert(ui.getState().focusedTurn?.turnId === "t1", "the focused turn still reaches the Changes view");
+
+      // Switching tabs inside a seat tab updates kind in place without creating extra tabs.
+      const gId = ui.getState().workbench.groups[0]!.id;
+      const seatBTabId = review!.id;
+      ui.getState().switchWorkbenchTabKind(gId, seatBTabId, "seat_profile", { clearChild: true });
+      assert(
+        activeWorkbenchTab(ui.getState().workbench)?.id === seatBTabId &&
+          activeWorkbenchTab(ui.getState().workbench)?.kind === "seat_profile" &&
+          (ui.getState().workbench.groups[0]?.tabs.length ?? 0) === 1,
+        "switchWorkbenchTabKind updates the seat tab in place without opening a new tab",
+      );
+      ui.getState().switchWorkbenchTabKind(gId, seatBTabId, "seat_chat", { clearChild: true });
 
       ui.getState().openProjectTalk("proj-1");
       ui.getState().openWhiteboard("proj-1");
+      ui.getState().openWorkbenchTab({ kind: "project_changes", projectId: "proj-1", title: "Proj" }, { preview: false });
       const kinds = ui.getState().workbench.groups.flatMap((group) => group.tabs.map((tab) => tab.id));
-      assert(kinds.includes("project_talk:proj-1") && kinds.includes("whiteboard:proj-1"), "Project Talk and Whiteboard land in workbench tabs");
+      assert(
+        kinds.includes("project_talk:proj-1") && kinds.includes("whiteboard:proj-1") && kinds.includes("project_changes:proj-1"),
+        "Project Talk, Whiteboard, and Project Changes land in distinct workbench tabs",
+      );
       assert(ui.getState().projectTalkPodId === null && ui.getState().whiteboardPodId === null, "no drawer or modal opens for them");
 
       // Focusing another seat tab moves the campus selection with it.
       ui.getState().openWorkbenchTab({ kind: "seat_chat", seatId: "seat-c", title: "Cleo" }, { preview: false });
       assert(ui.getState().selectedSeatId === "seat-c", "opening a seat tab by hand moves the campus selection");
       const group = ui.getState().workbench.groups[0];
-      ui.getState().focusWorkbenchTab(group?.id ?? "", "seat_chat:seat-b");
+      ui.getState().focusWorkbenchTab(group?.id ?? "", "seat:seat-b");
       assert(ui.getState().selectedSeatId === "seat-b", "the focused seat tab is the selected seat");
 
       ui.getState().selectChild("child-1");
@@ -185,7 +202,7 @@ export function runWorkbenchShellTests(): { passed: number } {
       ui.getState().splitWorkbenchTabRight();
       const [leftGroup, rightGroup] = ui.getState().workbench.groups;
       assert(leftGroup !== undefined && rightGroup !== undefined, "split creates two groups");
-      ui.getState().focusWorkbenchTab(leftGroup.id, "seat_chat:seat-c");
+      ui.getState().focusWorkbenchTab(leftGroup.id, "seat:seat-c");
       assert(ui.getState().selectedSeatId === "seat-c" && ui.getState().selectedChildId === null, "focusing a parent seat tab in another column clears selectedChildId");
       ui.getState().setActiveWorkbenchGroup(rightGroup.id);
       const returnedChildTab = activeWorkbenchTab(ui.getState().workbench);
@@ -218,7 +235,7 @@ export function runWorkbenchShellTests(): { passed: number } {
   {
     // A static render reads the store's initial (closed, empty) state, so it shows every control and nothing to split.
     const initial = renderToStaticMarkup(<WorkbenchActivityRail />);
-    for (const label of ["Chat", "Project Talk", "Whiteboard", "Artifacts", "Changes", "Activity", "Split Right", "Expand Full-Screen", "Close Workbench"]) {
+    for (const label of ["Chat", "Project Talk", "Whiteboard", "Artifacts", "Project Changes", "Activity", "Split Right", "Expand Full-Screen", "Close Workbench"]) {
       assert(initial.includes(`aria-label="${label}"`), `rail offers ${label}`);
     }
     assert(/<button[^>]*aria-label="Split Right"[^>]*disabled=""/.test(initial), "Split Right is disabled with nothing to split");
@@ -229,10 +246,21 @@ export function runWorkbenchShellTests(): { passed: number } {
     assert(full.fullscreen && full.toggleLabelKey === "workbench.rail.dockPanel", "full-screen swaps Expand for Dock");
     assert(railControlState({ mode: "docked", groupCount: MAX_WORKBENCH_GROUPS, hasActiveTab: true }).splitDisabled, "Split Right disables at 4 columns");
     assert(railControlState({ mode: "docked", groupCount: 1, hasActiveTab: false }).splitDisabled, "Split Right disables with no active tab");
-    assert(activeRailViews("changes").join() === "changes" && activeRailViews("seat_chat").join() === "chat" && activeRailViews(null).length === 0, "the rail marks the view of the focused tab");
+    assert(
+      activeRailViews("project_changes").join() === "changes" &&
+        activeRailViews("changes").length === 0 &&
+        activeRailViews("seat_chat").join() === "chat" &&
+        activeRailViews(null).length === 0,
+      "the rail marks project_changes (not seat changes) for Project Changes and seat_chat for Chat",
+    );
     assert(activeRailViews("file").join() === "artifacts", "artifact and file tabs light the Artifacts opener");
-    assert(!isWorkbenchViewAvailable("chat", { hasSeat: false, hasPod: true }) && !isWorkbenchViewAvailable("changes", { hasSeat: false, hasPod: true }), "seat views disable with no live seat");
-    assert(WORKBENCH_EXTRA_TAB_VIEWS.map((meta) => meta.view).join() === "profile,subagents,reward", "tab + menu exposes seat profile, subagents, and reward views");
+    assert(!isWorkbenchViewAvailable("chat", { hasSeat: false, hasPod: true }), "chat disables with no live seat");
+    assert(
+      !isWorkbenchViewAvailable("changes", { hasSeat: true, hasPod: false }) &&
+        isWorkbenchViewAvailable("changes", { hasSeat: false, hasPod: true }),
+      "project changes gates on hasPod rather than hasSeat",
+    );
+    assert(WORKBENCH_EXTRA_TAB_VIEWS.map((meta) => meta.view).join() === "profile,subagents,seat_changes,reward", "tab + menu exposes all four non-chat seat views equally");
     assert(WORKBENCH_EXTRA_TAB_VIEWS.every(({ view }) => !isWorkbenchViewAvailable(view, { hasSeat: false, hasPod: true }) && isWorkbenchViewAvailable(view, { hasSeat: true, hasPod: false })), "extra seat views gate on hasSeat");
     assert(!isWorkbenchViewAvailable("project_talk", { hasSeat: true, hasPod: false }) && !isWorkbenchViewAvailable("whiteboard", { hasSeat: true, hasPod: false }) && !isWorkbenchViewAvailable("artifacts", { hasSeat: true, hasPod: false }), "pod views disable with no live pod");
     assert(isWorkbenchViewAvailable("activity", { hasSeat: false, hasPod: false }), "activity view stays available without seats or pods");

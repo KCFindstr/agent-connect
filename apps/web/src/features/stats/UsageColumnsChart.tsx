@@ -129,8 +129,8 @@ export function UsageColumnsChart({ unit, columns, label, tokensOnly = false }: 
         <details className="text-[12.5px] text-ink-soft">
           <summary className="w-fit cursor-pointer rounded font-bold outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40">{t("stats.usage.asTable")}</summary>
           <div className="pcr-scroll mt-1 max-h-56 overflow-auto">
-            <table className="w-full min-w-[18rem] border-collapse">
-              <thead className="sticky top-0 bg-parchment text-[12px] text-ink-muted">
+            <table className="w-full min-w-[18rem] border-separate border-spacing-0">
+              <thead className="sticky top-0 z-10 bg-parchment text-[12px] text-ink-muted [&_th]:border-b [&_th]:border-gold/35 [&_th]:bg-inherit">
                 <tr>
                   <th scope="col" className="px-2 py-1 text-start">{t("stats.usage.time")}</th>
                   <th scope="col" className="px-2 py-1 text-end">{t("stats.usage.column.tokens")}</th>
@@ -140,7 +140,7 @@ export function UsageColumnsChart({ unit, columns, label, tokensOnly = false }: 
               </thead>
               <tbody className="pcr-tabular">
                 {used.map((column) => (
-                  <tr key={column.start} className="border-t border-gold/20">
+                  <tr key={column.start} className="[&_td]:border-t [&_td]:border-gold/20 [&_th]:border-t [&_th]:border-gold/20">
                     <th scope="row" className="px-2 py-1 text-start font-semibold text-ink">{when(column)}</th>
                     <td className="px-2 py-1 text-end">{new Intl.NumberFormat(locale).format(column.tokens)}</td>
                     {tokensOnly ? null : <td className="px-2 py-1 text-end">{column.turns}</td>}

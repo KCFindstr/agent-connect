@@ -69,8 +69,10 @@ export function StatsModal(): ReactElement {
             value={tab}
             onChange={(next) => setStatsOpen(true, next)}
             variant="ribbon"
+            wrap
+            dense
             aria-label={t("stats.ledgers")}
-            className="pcr-no-scrollbar min-w-0 flex-1 overflow-x-auto"
+            className="min-w-0 flex-1"
           />
           <GuildButton size="sm" variant="ghost" leadingIcon={<RefreshCw />} loading={refreshing} onClick={() => void refresh()}>
             {t("stats.refresh")}

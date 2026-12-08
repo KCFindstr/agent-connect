@@ -35,6 +35,7 @@ export const WORKBENCH_TAB_KINDS = [
   "artifact",
   "file",
   "changes",
+  "project_changes",
   "subagents",
   "seat_profile",
   "seat_reward",

@@ -102,7 +102,7 @@ export function WhiteboardView({ podId, layout, onSelectPod, onPlaceBoard }: Whi
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-none flex-wrap items-center gap-2">
         {pods.length > 1 ? (
           <GuildTabs items={podItems} value={pod.id} onChange={onSelectPod} aria-label={t("whiteboard.pods")} className="pcr-no-scrollbar min-w-0 overflow-x-auto" />
         ) : (

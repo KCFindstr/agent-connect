@@ -26,6 +26,7 @@ const AGENT_SCOPED: ReadonlySet<WorkbenchTabKind> = new Set<WorkbenchTabKind>(["
 export const WORKBENCH_KIND_ICON: Readonly<Record<WorkbenchTabKind, LucideIcon>> = {
   seat_chat: MessageSquare,
   changes: GitCompareArrows,
+  project_changes: GitCompareArrows,
   subagents: Users,
   seat_profile: User,
   seat_reward: Award,
@@ -79,6 +80,9 @@ export function useWorkbenchTabMeta(tab: WorkbenchTab): WorkbenchTabMeta {
       break;
     case "project_talk":
       label = podName;
+      break;
+    case "project_changes":
+      label = `${podName} · ${t("changes.title")}`;
       break;
     case "whiteboard":
       label = `${podName} · ${t("workbench.rail.whiteboard")}`;

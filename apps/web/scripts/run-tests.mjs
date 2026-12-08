@@ -113,7 +113,7 @@ try {
     ["/src/services/projectPatch.test.ts", "runProjectPatchTests"],
   ]) {
     const test = await server.ssrLoadModule(path);
-    console.log(`PASS ${path.split("/").at(-1)} (${test[suite]().passed} groups)`);
+    console.log(`PASS ${path.split("/").at(-1)} (${(await test[suite]()).passed} groups)`);
   }
 
   const imageCanvasMod = await server.ssrLoadModule("/src/features/review/imageAnnotationCanvas.test.ts");

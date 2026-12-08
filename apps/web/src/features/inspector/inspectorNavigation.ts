@@ -7,6 +7,6 @@ export const INSPECTOR_NAVIGATION: Readonly<Record<InspectorTab, { label: Transl
   chat: { label: "inspector.tab.chat", icon: MessageSquare },
   profile: { label: "inspector.tab.profile", icon: User },
   subagents: { label: "inspector.tab.subagents", icon: Users },
-  artifacts: { label: "workbench.rail.changes", icon: GitCompareArrows },
+  artifacts: { label: "changes.title", icon: GitCompareArrows },
   reward: { label: "inspector.tab.reward", icon: Award },
 };

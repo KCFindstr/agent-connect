@@ -479,6 +479,19 @@
     --tone-ink: #c4cbde;
   }
 
+  :root[data-guild-theme="modern"] .pcr-pill-sky {
+    background-color: var(--m3-primary);
+    color: var(--m3-on-primary);
+  }
+  :root[data-guild-theme="modern"] .pcr-pill-mint {
+    background-color: var(--m3-sage-container);
+    color: var(--m3-on-sage-container);
+  }
+  :root[data-guild-theme="modern"][data-lighting-mood="lantern-evening"] .pcr-search-mark {
+    background: var(--m3-amber-container);
+    color: var(--m3-on-amber-container);
+  }
+
   /* Razor-sharp type: no cel outline anywhere */
   :root[data-guild-theme="modern"] .pcr-text-outline {
     color: var(--tone-on);

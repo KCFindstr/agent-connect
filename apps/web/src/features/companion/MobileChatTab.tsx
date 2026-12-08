@@ -104,7 +104,7 @@ export function MobileChatTab(): ReactElement {
       {approvalSeatId ? (
         <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
       ) : null}
-      <div className="sticky bottom-0 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
+      <div className="sticky bottom-0 z-20 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
         {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} className="mb-2" /> : null}
         {composer.dispatch ? (
           <ComposerBar key={encodeTarget(target)} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />

@@ -28,23 +28,21 @@ export interface OpenWorkbenchTabOptions {
 export function defaultWorkbenchTabId(tab: OpenWorkbenchTabInput): string {
   switch (tab.kind) {
     case "seat_chat":
-      return tab.childId ? `seat_chat:${tab.seatId ?? "unknown"}:${tab.childId}` : `seat_chat:${tab.seatId ?? "unknown"}`;
+    case "changes":
+    case "subagents":
+    case "seat_profile":
+    case "seat_reward":
+      return tab.childId ? `seat:${tab.seatId ?? "unknown"}:${tab.childId}` : `seat:${tab.seatId ?? "unknown"}`;
     case "project_talk":
       return `project_talk:${tab.projectId ?? "unknown"}`;
+    case "project_changes":
+      return `project_changes:${tab.projectId ?? "unknown"}`;
     case "whiteboard":
       return `whiteboard:${tab.projectId ?? "unknown"}`;
     case "artifact":
       return `artifact:${tab.artifactId ?? tab.relPath ?? "unknown"}`;
     case "file":
       return `file:${tab.projectId ?? ""}:${tab.seatId ?? "_root"}:${tab.relPath ?? "unknown"}`;
-    case "changes":
-      return `changes:${tab.seatId ?? tab.projectId ?? "unknown"}`;
-    case "subagents":
-      return `subagents:${tab.seatId ?? "unknown"}`;
-    case "seat_profile":
-      return tab.childId ? `seat_profile:${tab.seatId ?? "unknown"}:${tab.childId}` : `seat_profile:${tab.seatId ?? "unknown"}`;
-    case "seat_reward":
-      return `seat_reward:${tab.seatId ?? "unknown"}`;
     case "activity":
       return `activity:${tab.projectId ?? "global"}`;
   }
@@ -100,6 +98,19 @@ function buildTab(input: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab 
     ...(input.focusLine !== undefined ? { focusNonce: input.focusNonce ?? 1 } : {}),
     preview,
   };
+}
+
+/**
+ * Build a new tab with a globally unique `id` across all workbench groups.
+ * If another group already holds `tabId`, mint a `#dup-N` ID linked via `duplicateOf` so
+ * dragging the two tabs into the same column never collapses them.
+ */
+function buildUniqueTab(state: WorkbenchState, input: OpenWorkbenchTabInput, tabId: string, preview: boolean): WorkbenchTab {
+  const candidate = buildTab({ ...input, id: tabId }, preview);
+  const exists = state.groups.some((group) => group.tabs.some((tab) => tab.id === candidate.id));
+  if (!exists) return candidate;
+  const cloned = cloneTab(state, candidate);
+  return { ...cloned, preview };
 }
 
 function mergeUpdatedTab(existing: WorkbenchTab, incoming: OpenWorkbenchTabInput, preview: boolean): WorkbenchTab {
@@ -191,10 +202,11 @@ export function openTab(
     if (state.groups.length < MAX_WORKBENCH_GROUPS) {
       const sourceGroup = state.groups[activeGroupIndex];
       const splitWeight = (sourceGroup?.weight ?? 1 / state.groups.length) / 2;
+      const besideTab = buildUniqueTab(state, tabInput, tabId, preview);
       const newGroup: WorkbenchGroup = {
         id: nextGroupId(state.groups),
-        tabs: [buildTab({ ...tabInput, id: tabId }, preview)],
-        activeTabId: tabId,
+        tabs: [besideTab],
+        activeTabId: besideTab.id,
         weight: splitWeight,
       };
       const updatedGroups = state.groups.map((group, idx) =>
@@ -219,13 +231,36 @@ export function openTab(
   const targetGroup = explicitGroup ?? state.groups[activeGroupIndex] ?? state.groups[0];
   if (!targetGroup) return state;
 
-  // Use the canonical tab or a duplicate in the target group before looking elsewhere.
+  // Prefer an existing tab with the same identity and kind before switching another copy in place.
   const matches = (tab: WorkbenchTab): boolean => tab.id === tabId || tab.duplicateOf === tabId;
-  const matchedGroup = targetGroup.tabs.some(matches) ? targetGroup : explicitGroup ? undefined
-    : state.groups.find((g) => g.tabs.some((t) => t.id === tabId)) ?? state.groups.find((g) => g.tabs.some(matches));
-  const matchedTab = matchedGroup?.tabs.find((t) => t.id === tabId)
-    ?? matchedGroup?.tabs.find((t) => t.id === matchedGroup.activeTabId && t.duplicateOf === tabId)
-    ?? matchedGroup?.tabs.find((t) => t.duplicateOf === tabId);
+  const matchesKind = (tab: WorkbenchTab): boolean => matches(tab) && tab.kind === tabInput.kind;
+  const pickFromGroup = (group: WorkbenchGroup | undefined, predicate: (tab: WorkbenchTab) => boolean): WorkbenchTab | undefined =>
+    group?.tabs.find((t) => t.id === tabId && predicate(t))
+    ?? group?.tabs.find((t) => t.id === group.activeTabId && predicate(t))
+    ?? group?.tabs.find(predicate);
+
+  let matchedGroup: WorkbenchGroup | undefined;
+  let matchedTab: WorkbenchTab | undefined;
+  if (targetGroup.tabs.some(matchesKind)) {
+    matchedGroup = targetGroup;
+    matchedTab = pickFromGroup(targetGroup, matchesKind);
+  } else if (!explicitGroup) {
+    matchedGroup =
+      state.groups.find((g) => g.tabs.some((t) => t.id === tabId && matchesKind(t)))
+      ?? state.groups.find((g) => g.tabs.some(matchesKind));
+    matchedTab = pickFromGroup(matchedGroup, matchesKind);
+  }
+  if (!matchedTab) {
+    if (targetGroup.tabs.some(matches)) {
+      matchedGroup = targetGroup;
+      matchedTab = pickFromGroup(targetGroup, matches);
+    } else if (!explicitGroup) {
+      matchedGroup =
+        state.groups.find((g) => g.tabs.some((t) => t.id === tabId))
+        ?? state.groups.find((g) => g.tabs.some(matches));
+      matchedTab = pickFromGroup(matchedGroup, matches);
+    }
+  }
 
   if (matchedGroup && matchedTab) {
     const groups = state.groups.map((group) => {
@@ -246,7 +281,7 @@ export function openTab(
   }
 
   // No existing match: replace an existing preview tab in the target group when opening in preview mode.
-  const newTab = buildTab({ ...tabInput, id: tabId }, preview);
+  const newTab = buildUniqueTab(state, tabInput, tabId, preview);
   const groups = state.groups.map((group) => {
     if (group.id !== targetGroup.id) return group;
     if (preview) {
@@ -283,6 +318,53 @@ function cloneTab(state: WorkbenchState, tab: WorkbenchTab): WorkbenchTab {
   let suffix = 1;
   while (ids.has(`${duplicateOf}#dup-${suffix}`)) suffix += 1;
   return { ...tab, id: `${duplicateOf}#dup-${suffix}`, duplicateOf, preview: false };
+}
+
+/** Switch an existing tab's view kind in place without opening a new tab or changing its ID. */
+export function switchTabKind(
+  state: WorkbenchState,
+  groupId: string,
+  tabId: string,
+  kind: WorkbenchTab["kind"],
+  options: { clearChild?: boolean } = {},
+): WorkbenchState {
+  const group = state.groups.find((g) => g.id === groupId);
+  const target = group?.tabs.find((tab) => tab.id === tabId);
+  if (!group || !target) return state;
+
+  const clearingChild = Boolean(options.clearChild) && target.childId !== undefined;
+  const nextMode: WorkbenchMode = state.mode === "closed" ? "docked" : state.mode;
+  const nextSolo = state.soloGroupId !== null && state.soloGroupId !== groupId ? null : state.soloGroupId;
+  if (
+    target.kind === kind &&
+    !target.preview &&
+    !clearingChild &&
+    state.mode === nextMode &&
+    state.activeGroupId === groupId &&
+    group.activeTabId === tabId &&
+    state.soloGroupId === nextSolo
+  ) {
+    return state;
+  }
+
+  const updated: WorkbenchTab = { ...target, kind, preview: false };
+  if (clearingChild) delete updated.childId;
+
+  return {
+    ...state,
+    mode: nextMode,
+    activeGroupId: groupId,
+    soloGroupId: nextSolo,
+    groups: state.groups.map((g) =>
+      g.id === groupId
+        ? {
+            ...g,
+            tabs: g.tabs.map((tab) => (tab.id === tabId ? updated : tab)),
+            activeTabId: tabId,
+          }
+        : g,
+    ),
+  };
 }
 
 /** Insert a pinned copy after the source and focus it. */
@@ -378,7 +460,7 @@ export function splitTabRight(state: WorkbenchState, groupId?: string, tabId?: s
   if (!sourceTab) return state;
 
   const splitWeight = sourceGroup.weight / 2;
-  const pinnedSplitTab: WorkbenchTab = sourceGroup.tabs.length === 1 && sourceTab.duplicateOf !== undefined
+  const pinnedSplitTab: WorkbenchTab = sourceGroup.tabs.length === 1
     ? cloneTab(state, sourceTab)
     : { ...sourceTab, preview: false };
   const newGroup: WorkbenchGroup = {
@@ -784,7 +866,7 @@ function fallbackConversationTargetOf(tab: WorkbenchTab | undefined): ActiveConv
       ...(tab.projectId !== undefined ? { projectId: tab.projectId } : {}),
     };
   }
-  if (tab.kind === "whiteboard" && tab.projectId) {
+  if ((tab.kind === "whiteboard" || tab.kind === "project_changes") && tab.projectId) {
     return { kind: "project_talk", projectId: tab.projectId };
   }
   return null;

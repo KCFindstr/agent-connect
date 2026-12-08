@@ -135,7 +135,7 @@ export function AppearanceAudioTab(): ReactElement {
                     aria-hidden="true"
                     className={cx(
                       "grid size-7 flex-none place-items-center rounded-full",
-                      selected ? "bg-sky/18 text-sky" : "bg-vellum text-ink-soft",
+                      selected ? "bg-sky/18 text-sky-deep" : "bg-vellum text-ink-soft",
                     )}
                   >
                     <QualityIcon size={15} strokeWidth={2.3} />

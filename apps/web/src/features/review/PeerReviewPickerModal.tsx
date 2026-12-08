@@ -1,15 +1,16 @@
 /**
- * "Ask for peer review" picker: every other live companion in the project. Picking one drafts a review
- * request carrying this file's diff into that companion's composer and focuses it.
+ * "Peer review" picker: every other live companion in the project. Picking one pins this round's
+ * unified diff as a project artifact, attaches it as an artifact chip, and drafts a concise review
+ * request in that companion's composer.
  */
 import type { ProjectId, SeatId } from "@acr/shared-types";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 
 import { useI18n } from "../../i18n";
 import { findSeat } from "../../stores";
 import { useGuildStore } from "../../stores/guildStore";
-import { CharacterPortraitFrame, pushToast } from "../../ui";
+import { CharacterPortraitFrame } from "../../ui";
 import { rankMatches } from "../shared/fuzzy";
 import type { SearchPickerItem } from "../shared/SearchPicker";
 import { SearchPickerModal } from "../shared/SearchPicker";
@@ -31,6 +32,7 @@ type PeerItem = CommentRecipient & SearchPickerItem;
 export function PeerReviewPickerModal({ open, onClose, authorSeatId, projectId, review }: PeerReviewPickerModalProps): ReactElement {
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
+  const busyRef = useRef(false);
   const items = useMemo<PeerItem[]>(() => {
     if (!open) return [];
     return buildPeerReviewRecipients(snapshot, authorSeatId, projectId).map((recipient) => {
@@ -45,9 +47,15 @@ export function PeerReviewPickerModal({ open, onClose, authorSeatId, projectId, 
   }, [open, snapshot, authorSeatId, projectId]);
 
   const pick = (item: PeerItem): void => {
-    deliverPeerDiffReview(item, review);
-    onClose();
-    pushToast({ tone: "success", title: t("changes.peerReviewSent", { name: item.title }) });
+    if (busyRef.current) return;
+    busyRef.current = true;
+    void deliverPeerDiffReview(item, review)
+      .then(() => {
+        onClose();
+      })
+      .finally(() => {
+        busyRef.current = false;
+      });
   };
 
   return (

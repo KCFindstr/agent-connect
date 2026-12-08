@@ -24,6 +24,7 @@ import {
   setDockedWidth,
   setMode,
   splitTabRight,
+  switchTabKind,
   toggleSoloGroup,
   type OpenWorkbenchTabInput,
   type OpenWorkbenchTabOptions,
@@ -220,6 +221,12 @@ export interface UiActions {
   setCompanionUnlocked: (unlocked: boolean) => void;
   setCompanionLockPreview: (locked: boolean) => void;
   openWorkbenchTab: (tab: OpenWorkbenchTabInput, options?: OpenWorkbenchTabOptions) => void;
+  switchWorkbenchTabKind: (
+    groupId: string,
+    tabId: string,
+    kind: WorkbenchTabKind,
+    options?: { clearChild?: boolean; turnId?: string | null; seatId?: SeatId },
+  ) => void;
   duplicateWorkbenchTab: (groupId: string, tabId: string) => void;
   pinWorkbenchTab: (groupId: string, tabId: string) => void;
   focusWorkbenchTab: (groupId: string, tabId: string) => void;
@@ -471,8 +478,8 @@ export const useUiStore = create<UiStore>()((set, get) => {
       const tab = options.tab ?? state.defaultCharacterClickTab;
       if (state.workbenchHosted) {
         const tabChildId = selection.selectedChildId;
-        // A plain campus or pill click previews; reviewing an approval, a turn, or a subagent is deliberate and pins.
-        const preview = (tab === "chat" || tab === "profile") && !options.approvalId && !options.turnId && tabChildId === null;
+        // A plain campus or pill click previews (regardless of default tab); explicit tab, approval, turn, or subagent pins.
+        const preview = options.tab === undefined && !options.approvalId && !options.turnId && tabChildId === null;
         return {
           ...SHELL_ALL_RESET,
           ...selection,
@@ -686,6 +693,21 @@ export const useUiStore = create<UiStore>()((set, get) => {
       return next.mode !== "closed" && state.zenMode
         ? { workbench: next, zenMode: false, zenBeforePalette: false }
         : { workbench: next };
+    }),
+  switchWorkbenchTabKind: (groupId, tabId, kind, options) =>
+    set((state) => {
+      const next = switchTabKind(state.workbench, groupId, tabId, kind, {
+        ...(options?.clearChild !== undefined ? { clearChild: options.clearChild } : {}),
+      });
+      const turnSeatId = options?.seatId ?? state.selectedSeatId;
+      const focusedTurn = options?.turnId && turnSeatId ? { seatId: turnSeatId, turnId: options.turnId } : null;
+      if (next === state.workbench && focusedTurn === null) return {};
+      return {
+        workbench: next,
+        focusedApprovalId: null,
+        focusedTurn,
+        ...(next.mode !== "closed" && state.zenMode ? { zenMode: false, zenBeforePalette: false } : {}),
+      };
     }),
   pinWorkbenchTab: (groupId, tabId) =>
     set((state) => {

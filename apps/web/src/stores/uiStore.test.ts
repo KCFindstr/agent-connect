@@ -50,9 +50,11 @@ export function runUiStoreTests(): { passed: number } {
     openInspector("seat-a");
     assertEqual(useUiStore.getState().workbench.mode, "docked");
     assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.kind, "seat_reward");
+    assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.preview, true);
     useUiStore.getState().setWorkbenchMode("fullscreen");
     openInspector("seat-a", { tab: "artifacts", childId: null });
     assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.kind, "changes");
+    assertEqual(activeWorkbenchTab(useUiStore.getState().workbench)?.preview, false);
     assertEqual(useUiStore.getState().workbench.mode, "fullscreen");
     openInspector("seat-a", { tab: "chat", childId: "child-a", approvalId: "approval-a" });
     const chat = activeWorkbenchTab(useUiStore.getState().workbench);
