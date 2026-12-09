@@ -69,6 +69,8 @@ use self::wire::{
 pub const CODEX_PINNED_VERSION: &str = "0.167.0-alpha.3.2";
 pub const CODEX_SCHEMA_HASH: &str = "codex-app-server-v2-0.167";
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Asked on every turn so reasoning streams readable summaries ("**Planning the fix**").
+const CODEX_REASONING_SUMMARY: &str = "auto";
 
 /// Native `codex app-server` driver implementing `AgentDriver`.
 pub struct CodexDriver {
@@ -1976,6 +1978,7 @@ impl DriverSession for CodexSession {
                             cwd: Some(self.canonical_cwd.clone()),
                             model: (!model.is_empty()).then_some(model),
                             effort: self.effort.clone(),
+                            summary: Some(CODEX_REASONING_SUMMARY),
                             approval_policy: Some(approval_policy),
                             approvals_reviewer: reviewer.map(String::from),
                             sandbox_policy: Some(sandbox_policy),

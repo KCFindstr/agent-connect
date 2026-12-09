@@ -280,6 +280,9 @@ pub struct TurnStartParams {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Reasoning summaries. Every Codex model defaults to `none`, which leaves reasoning items empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<AskForApproval>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2645,6 +2648,25 @@ pub(crate) fn codex_auth_error(error: Option<&Value>) -> bool {
 #[cfg(test)]
 mod thinking_tests {
     use super::*;
+
+    #[test]
+    fn turn_start_asks_for_reasoning_summaries() {
+        let params = TurnStartParams {
+            thread_id: "thread".into(),
+            input: Vec::new(),
+            client_user_message_id: None,
+            cwd: None,
+            model: None,
+            effort: None,
+            summary: Some("auto"),
+            approval_policy: None,
+            approvals_reviewer: None,
+            sandbox_policy: None,
+            collaboration_mode: None,
+        };
+        // Codex models default to no summaries, which leaves reasoning items empty.
+        assert_eq!(serde_json::to_value(params).unwrap()["summary"], "auto");
+    }
 
     fn fence() -> SessionFence {
         SessionFence {
