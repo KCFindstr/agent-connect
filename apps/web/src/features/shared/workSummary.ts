@@ -245,7 +245,7 @@ export function liveBubble(all: readonly ChatEntry[], t: Translate): SeatActivit
     .map((entry) => thinkingHeading(entry.text))
     .filter((text): text is string => text !== null)
     .at(-1);
-  if (heading) return { text: heading, toolLabel: t("chat.live.thinking") };
+  if (heading) return { text: heading, thinking: true };
   return { text: liveStatusText(status, t) };
 }
 

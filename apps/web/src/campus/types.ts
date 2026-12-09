@@ -542,6 +542,8 @@ export interface SeatActivityHint {
   previewLines?: readonly string[];
   /** Set when the character herself says this; `accent` is her own colour. */
   speech?: { accent: string | null };
+  /** The text is the summary of what the agent is thinking about. */
+  thinking?: boolean;
 }
 
 export interface CampusSceneState {
@@ -784,6 +786,8 @@ export interface BubbleOverlayItem extends SeatOverlayItemBase {
   previewLines: readonly string[];
   /** The character's own words (`null` for activity text). */
   speech: { accent: string | null } | null;
+  /** The text summarizes what the agent is thinking about. */
+  thinking: boolean;
 }
 
 export interface ApprovalSealOverlayItem extends SeatOverlayItemBase {

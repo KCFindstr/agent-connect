@@ -24,7 +24,7 @@ function sameHints(a: Hints, b: Hints): boolean {
     const left = a[key];
     const right = Object.hasOwn(b, key) ? b[key] : undefined;
     return left === right || (!!left && !!right && left.text === right.text && left.toolLabel === right.toolLabel
-      && left.speech === right.speech && left.previewLines === right.previewLines);
+      && left.thinking === right.thinking && left.speech === right.speech && left.previewLines === right.previewLines);
   });
 }
 

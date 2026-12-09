@@ -113,7 +113,7 @@ export function runWorkSummaryTests(): { passed: number } {
   const toolBubble = liveBubble(bubbleTurn, t);
   expect(toolBubble?.toolLabel === "Read" && toolBubble.text === "a.txt", "running tool wins");
   const thoughtBubble = liveBubble([...bubbleTurn.slice(0, 2), thinking("Checking which file has an o.", 4)], t);
-  expect(thoughtBubble?.toolLabel === "Thinking" && thoughtBubble.text === "Checking which file has an o.", "otherwise the latest thinking summary");
+  expect(thoughtBubble?.thinking === true && thoughtBubble.toolLabel === undefined && thoughtBubble.text === "Checking which file has an o.", "otherwise the latest thinking summary");
   const afterTools = liveBubble(bubbleTurn.slice(0, 2), t);
   expect(afterTools?.text === "Listing the text files", "the summary stays while no tool runs");
   expect(liveBubble([thinking("", 1), status("Finding *.txt", 1)], t)?.text === "Finding *.txt", "hidden thinking falls back to the native summary");

@@ -222,6 +222,7 @@ export function buildOverlayItems(
         objectId: station?.id ?? null,
         previewLines: hint?.previewLines ?? [],
         speech: hint?.speech ?? null,
+        thinking: !hint?.speech && hint?.thinking === true,
       });
     }
 
