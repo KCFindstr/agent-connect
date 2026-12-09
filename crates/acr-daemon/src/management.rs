@@ -1,17 +1,21 @@
 use std::path::PathBuf;
 
-use acr_core::domain::{ApprovalMode, AutonomyMode, ProjectPod, SeatInstance};
+use acr_core::domain::{
+    ApprovalMode, AutonomyMode, ProjectPod, SeatInstance, SeatLifecycleState,
+};
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::ids::DaemonEpoch;
 use acr_core::management::{
-    CreateSeatPresetDraft, CreateSeatRequest, ProjectTrustInspection, RestoreSeatRequest,
-    SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest,
+    CreateSeatPresetDraft, CreateSeatRequest, ForkSeatRequest, ProjectTrustInspection,
+    RestoreSeatRequest, SeatDraft, SeatPreset, SeatPresetDraft, SeatRelocationRequest,
+    SeatSettingsDraft, SeatSource, UpdateSeatRequest,
 };
 use acr_core::persona::{SeatPersona, SeatPersonaRecord};
 use acr_core::policy::{
     ApprovalModeAppliesFrom, DeviceGrant, Principal, ProjectApprovalModeAppliesFrom,
     ProjectApprovalModeOutcome, ProjectSeatApprovalModeOutcome,
 };
+use acr_core::sqlite::seats::PendingSeatFork;
 
 use crate::events::DaemonEvent;
 use crate::state::DaemonHandle;
@@ -118,6 +122,86 @@ impl DaemonHandle {
         self.management_updated("seat_created");
         self.project_actions_updated(&seat.project_id);
         Ok(seat)
+    }
+
+    pub async fn fork_seat(
+        &self,
+        principal: &Principal,
+        request: ForkSeatRequest,
+    ) -> CoreResult<SeatInstance> {
+        self.require_desktop(principal, Some(request.expected_daemon_epoch))?;
+        let _guard = self.desktop_management_lock.lock().await;
+        let source = self.store().get_seat(&request.source_seat_id).await?;
+        if source.lifecycle_state == SeatLifecycleState::Retired {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                "cannot fork a retired seat",
+            ));
+        }
+        let display_name = request
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{} (Fork)", source.display_name));
+        let create_req = CreateSeatRequest {
+            expected_daemon_epoch: request.expected_daemon_epoch,
+            client_request_id: request.client_request_id,
+            draft: SeatDraft {
+                project_id: source.project_id.clone(),
+                display_name,
+                seat_object_id: request.seat_object_id,
+                seat_role: source.seat_role,
+                source: SeatSource::Custom {
+                    settings: SeatSettingsDraft {
+                        harness: source.harness,
+                        family: source.canonical_model_family.clone(),
+                        model_id: source.model_slug.clone(),
+                        effort: source.effort.clone(),
+                        approval_mode: Some(source.approval_mode),
+                        autonomy_mode: Some(source.autonomy_mode),
+                    },
+                },
+            },
+        };
+        let smart = self.runtime().smart_approval_resolver().await;
+        let new_seat = self
+            .store()
+            .create_managed_seat_with_smart(&create_req, smart)
+            .await?;
+        if let Ok(Some(record)) = self.store().seat_persona(&source.seat_id).await {
+            if let Some(persona) = record.persona {
+                let _ = self
+                    .store()
+                    .set_seat_persona(&new_seat.seat_id, 0, Some(&persona))
+                    .await;
+            }
+        }
+        let _ = self
+            .store()
+            .copy_seat_chat_history(&source.seat_id, &new_seat.seat_id, &source.project_id)
+            .await;
+        if let Ok(Some((source_session, canonical_cwd, trust_profile))) =
+            self.store().load_latest_resume_tuple(&source.seat_id).await
+        {
+            self.store()
+                .record_pending_seat_fork(
+                    &new_seat.seat_id,
+                    &PendingSeatFork {
+                        source_session,
+                        canonical_cwd,
+                        trust_profile,
+                        fork_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                )
+                .await?;
+        }
+        self.runtime().reflect_managed_seat(&new_seat).await;
+        self.ensure_seat_command_catalog(&new_seat).await;
+        self.management_updated("seat_created");
+        self.project_actions_updated(&new_seat.project_id);
+        Ok(new_seat)
     }
 
     pub async fn update_seat(
@@ -660,4 +744,226 @@ async fn inspect_project(project: &ProjectPod) -> CoreResult<WorkspaceReview> {
         .map_err(|_| {
             CoreError::rejected(RejectionCode::ServiceUnavailable, "workspace review failed")
         })?
+}
+
+#[cfg(test)]
+mod fork_seat_tests {
+    use super::*;
+    use acr_core::domain::{HarnessKind, TrustProfile};
+    use acr_core::sqlite::chat::{ChatContent, ChatEntry, ChatTurnStatus};
+    use chrono::Utc;
+
+    #[tokio::test]
+    async fn fork_seat_copies_history_records_pending_fork_and_enforces_fences() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let epoch = daemon.daemon_epoch();
+        let source_seat_id = "seat-claude-lead".to_owned();
+        let source = daemon.store().get_seat(&source_seat_id).await.unwrap();
+
+        daemon
+            .store()
+            .set_seat_persona(
+                &source_seat_id,
+                0,
+                Some(&SeatPersona {
+                    persona_id: "arch-1".into(),
+                    strength: acr_core::persona::PersonaStrength::Normal,
+                    name: acr_core::persona::LocalizedText {
+                        en: "Architect".into(),
+                        zh: String::new(),
+                    },
+                    self_name: acr_core::persona::LocalizedText::default(),
+                    user_title: acr_core::persona::LocalizedText::default(),
+                    voice: acr_core::persona::LocalizedText {
+                        en: "Focus on clean APIs".into(),
+                        zh: String::new(),
+                    },
+                    examples: acr_core::persona::PersonaExamples::default(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let mut entries = vec![
+            ChatEntry {
+                id: "entry-user-1".into(),
+                seq: 0,
+                seat_id: source_seat_id.clone(),
+                project_id: source.project_id.clone(),
+                thread_key: source_seat_id.clone(),
+                turn_id: "turn-1".into(),
+                created_at: now,
+                updated_at: now,
+                rewound_at: None,
+                turn_status: ChatTurnStatus::Completed,
+                truncated: false,
+                attachments: Vec::new(),
+                content: ChatContent::User {
+                    text: "Hello world".into(),
+                    client_request_id: Some("client-req-1".into()),
+                    delivery: None,
+                },
+            },
+            ChatEntry {
+                id: "entry-asst-1".into(),
+                seq: 0,
+                seat_id: source_seat_id.clone(),
+                project_id: source.project_id.clone(),
+                thread_key: source_seat_id.clone(),
+                turn_id: "turn-1".into(),
+                created_at: now,
+                updated_at: now,
+                rewound_at: None,
+                turn_status: ChatTurnStatus::Streaming,
+                truncated: false,
+                attachments: Vec::new(),
+                content: ChatContent::Assistant {
+                    text: "Working on it".into(),
+                    author_label: "Claude".into(),
+                },
+            },
+        ];
+        daemon
+            .store()
+            .write_chat_batch("op-source-1", &mut entries)
+            .await
+            .unwrap();
+
+        daemon
+            .store()
+            .record_harness_session(
+                &"conn-source-1".into(),
+                &source_seat_id,
+                HarnessKind::ClaudeCode,
+                "2.1.340",
+                "claude-stream-json-v2.1.340",
+                None,
+                "/tmp/project",
+                TrustProfile::Untrusted,
+                None,
+                1,
+            )
+            .await
+            .unwrap();
+        daemon
+            .store()
+            .bind_harness_session_id(&"conn-source-1".into(), "native-sess-source-1")
+            .await
+            .unwrap();
+
+        let remote_err = daemon
+            .fork_seat(
+                &Principal::RemoteDevice {
+                    device_id: "dev-1".into(),
+                    scopes: Vec::new(),
+                },
+                ForkSeatRequest {
+                    expected_daemon_epoch: epoch,
+                    client_request_id: "fork-remote-1".into(),
+                    source_seat_id: source_seat_id.clone(),
+                    display_name: None,
+                    seat_object_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(remote_err.to_wire_rejection().code, RejectionCode::Forbidden);
+
+        let stale_err = daemon
+            .fork_seat(
+                &Principal::Desktop,
+                ForkSeatRequest {
+                    expected_daemon_epoch: epoch + 99,
+                    client_request_id: "fork-stale-1".into(),
+                    source_seat_id: source_seat_id.clone(),
+                    display_name: None,
+                    seat_object_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale_err.to_wire_rejection().code, RejectionCode::Conflict);
+
+        let forked = daemon
+            .fork_seat(
+                &Principal::Desktop,
+                ForkSeatRequest {
+                    expected_daemon_epoch: epoch,
+                    client_request_id: "fork-ok-1".into(),
+                    source_seat_id: source_seat_id.clone(),
+                    display_name: None,
+                    seat_object_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_ne!(forked.seat_id, source_seat_id);
+        assert_eq!(forked.display_name, format!("{} (Fork)", source.display_name));
+        assert_eq!(forked.project_id, source.project_id);
+        assert_eq!(forked.harness, source.harness);
+
+        let forked_persona = daemon
+            .store()
+            .seat_persona(&forked.seat_id)
+            .await
+            .unwrap()
+            .expect("copied persona");
+        assert_eq!(
+            forked_persona.persona.unwrap().voice.en,
+            "Focus on clean APIs"
+        );
+
+        let pending = daemon
+            .store()
+            .load_pending_seat_fork(&forked.seat_id)
+            .await
+            .unwrap()
+            .expect("pending seat fork recorded");
+        assert_eq!(pending.source_session, "native-sess-source-1");
+        assert_eq!(pending.canonical_cwd, "/tmp/project");
+        assert_eq!(pending.trust_profile, TrustProfile::Untrusted);
+        assert!(uuid::Uuid::parse_str(&pending.fork_id).is_ok());
+
+        let page = daemon
+            .store()
+            .chat_history(
+                &Principal::Desktop,
+                acr_core::sqlite::chat::ChatHistoryRequest {
+                    expected_daemon_epoch: epoch,
+                    thread_key: Some(forked.seat_id.clone()),
+                    before_seq: None,
+                    limit: Some(20),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.threads.len(), 1);
+        let copied_entries = &page.threads[0].entries;
+        assert_eq!(copied_entries.len(), 2);
+        assert_ne!(copied_entries[0].id, "entry-user-1");
+        assert_ne!(copied_entries[1].id, "entry-asst-1");
+        assert_eq!(copied_entries[1].turn_status, ChatTurnStatus::Completed);
+        if let ChatContent::User {
+            text,
+            client_request_id,
+            ..
+        } = &copied_entries[0].content
+        {
+            assert_eq!(text, "Hello world");
+            assert!(client_request_id.is_none());
+        } else {
+            panic!("expected copied user entry");
+        }
+
+        daemon.store().clear_pending_seat_fork(&forked.seat_id).await.unwrap();
+        assert!(daemon
+            .store()
+            .load_pending_seat_fork(&forked.seat_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

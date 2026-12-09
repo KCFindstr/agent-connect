@@ -6080,6 +6080,7 @@ async fn sol_review_polish_r5_watermark_codex_prebind_pe_and_git_tests() {
             trust_profile: TrustProfile::UserTrusted,
             resume_binding: Some(ResumeBinding {
                 claude_fork: None,
+                fork_session: false,
                 harness_session_id: "thr-r5-root".into(),
                 canonical_cwd: dir.to_string_lossy().to_string(),
                 trust_profile: acr_core::domain::TrustProfile::Untrusted,

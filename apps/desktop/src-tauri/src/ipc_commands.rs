@@ -30,8 +30,8 @@ use tauri::State;
 use acr_core::domain::{AutonomyMode, SeatInstance};
 use acr_core::ids::DaemonEpoch;
 use acr_core::management::{
-    CreateSeatPresetDraft, CreateSeatRequest, ProjectTrustInspection, RestoreSeatRequest,
-    SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest,
+    CreateSeatPresetDraft, CreateSeatRequest, ForkSeatRequest, ProjectTrustInspection,
+    RestoreSeatRequest, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest,
 };
 use acr_core::policy::{DeviceGrant, PromptQueueOutcome, QueuedPrompt, UpdateQueuedPrompt};
 use acr_daemon::file_mentions::{ProjectFiles, SearchProjectFiles};
@@ -606,6 +606,28 @@ pub async fn get_working_tree_file_diff(
 }
 
 #[tauri::command]
+pub async fn list_git_branches(
+    daemon: State<'_, DaemonHandle>,
+    query: WorkingTreeQuery,
+) -> Result<Vec<GitBranchInfo>, CoreRejection> {
+    daemon
+        .list_git_branches(&Principal::Desktop, &query)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn run_git_action(
+    daemon: State<'_, DaemonHandle>,
+    request: GitActionRequest,
+) -> Result<GitActionResult, CoreRejection> {
+    daemon
+        .run_git_action(&Principal::Desktop, request)
+        .await
+        .map_err(|error| error.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn search_project_files(
     daemon: State<'_, DaemonHandle>,
     request: SearchProjectFiles,
@@ -648,6 +670,17 @@ pub async fn create_seat(
 ) -> Result<SeatInstance, CoreRejection> {
     daemon
         .create_seat(&Principal::Desktop, request)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn fork_seat(
+    daemon: State<'_, DaemonHandle>,
+    request: ForkSeatRequest,
+) -> Result<SeatInstance, CoreRejection> {
+    daemon
+        .fork_seat(&Principal::Desktop, request)
         .await
         .map_err(|e| e.to_wire_rejection())
 }

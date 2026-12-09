@@ -193,3 +193,15 @@ pub struct RestoreSeatRequest {
     pub seat_id: SeatId,
     pub seat_object_id: Option<ObjectId>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkSeatRequest {
+    pub expected_daemon_epoch: DaemonEpoch,
+    pub client_request_id: String,
+    pub source_seat_id: SeatId,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub seat_object_id: Option<ObjectId>,
+}

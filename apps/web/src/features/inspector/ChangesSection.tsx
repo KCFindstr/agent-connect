@@ -3,8 +3,8 @@
  * changes now (git). Each file opens its diff on demand.
  */
 import type { FileDiff, ProjectId, SeatId, SeatInstance, TurnChangeSet, WorkingTreeChanges, WorkingTreeFile } from "@acr/shared-types";
-import { ChevronDown, RefreshCw, Undo2, UserRoundSearch } from "lucide-react";
-import type { ReactElement } from "react";
+import { ChevronDown, Undo2, UserRoundSearch } from "lucide-react";
+import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
@@ -16,6 +16,7 @@ import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTa
 import { buildPeerReviewRecipients, type PeerDiffReviewFile, type PeerDiffReviewInput } from "../review/peerDiffReview";
 import { PeerReviewPickerModal } from "../review/PeerReviewPickerModal";
 import { diffReviewKey } from "../review/reviewDraftStore";
+import { GitCommitBox, GitFileActionButtons, GitWorkingTreeHeader, useGitActionRunner } from "./GitActionsBar";
 import type { DiffReviewTarget } from "../shared/DiffBlock";
 import { DiffBlock } from "../shared/DiffBlock";
 import { useFormatters } from "../shared/format";
@@ -150,6 +151,7 @@ export function FileRow({
   refreshKey,
   reviewKey,
   projectId,
+  actions,
 }: {
   path: string;
   oldPath: string | null;
@@ -163,6 +165,7 @@ export function FileRow({
   refreshKey?: number;
   reviewKey: string;
   projectId: ProjectId;
+  actions?: ReactNode;
 }): ReactElement {
   const { t } = useI18n();
   const bodyId = useId();
@@ -202,26 +205,29 @@ export function FileRow({
   };
   return (
     <li className="min-w-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={bodyId}
-        onClick={toggle}
-        className="flex w-full min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-left hover:bg-gold/10 focus-visible:bg-gold/10"
-      >
-        <GuildBadge size="sm" tone={KIND_TONE[kind]} title={t(`changes.kind.${kind}`)} className="w-5 flex-none justify-center px-0">
-          {t(`changes.kindShort.${kind}`)}
-        </GuildBadge>
-        <FilePath path={path} oldPath={oldPath} />
-        {binary ? (
-          <span className="flex-none text-[11.5px] text-ink-muted">{t("changes.binary")}</span>
-        ) : (
-          <span className="flex-none font-mono text-[11.5px] font-bold tabular-nums">
-            <span className="text-mint-deep">+{additions}</span> <span className="text-rose-deep">−{deletions}</span>
-          </span>
-        )}
-        <ChevronDown size={13} strokeWidth={3} aria-hidden="true" className={cx("flex-none text-gold-deep transition-transform", open && "rotate-180")} />
-      </button>
+      <div className="flex w-full min-w-0 items-center gap-1 rounded-lg px-1.5 py-1 hover:bg-gold/10 focus-within:bg-gold/10">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={bodyId}
+          onClick={toggle}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none"
+        >
+          <GuildBadge size="sm" tone={KIND_TONE[kind]} title={t(`changes.kind.${kind}`)} className="w-5 flex-none justify-center px-0">
+            {t(`changes.kindShort.${kind}`)}
+          </GuildBadge>
+          <FilePath path={path} oldPath={oldPath} />
+          {binary ? (
+            <span className="flex-none text-[11.5px] text-ink-muted">{t("changes.binary")}</span>
+          ) : (
+            <span className="flex-none font-mono text-[11.5px] font-bold tabular-nums">
+              <span className="text-mint-deep">+{additions}</span> <span className="text-rose-deep">−{deletions}</span>
+            </span>
+          )}
+          <ChevronDown size={13} strokeWidth={3} aria-hidden="true" className={cx("flex-none text-gold-deep transition-transform", open && "rotate-180")} />
+        </button>
+        {actions}
+      </div>
       {open ? (
         <div id={bodyId} className="pb-1.5 ps-1.5">
           <FileDiffBody binary={binary} pruned={pruned} error={error} diff={diff} reviewTarget={{ reviewKey, title: pathBasename(path), relPath: path, projectId }} />
@@ -420,15 +426,11 @@ function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }):
   const { t } = useI18n();
   const { tree, loading, revision, refresh } = useWorkingTree(seat.projectId, seat.seatId, active);
   const calls = getClient();
+  const target = useMemo(() => ({ projectId: seat.projectId, seatId: seat.seatId }), [seat.projectId, seat.seatId]);
+  const { busy, run } = useGitActionRunner(target, refresh);
   return (
     <div className="flex flex-col gap-1.5">
-      <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-soft">
-        {tree?.branch ? <code className="min-w-0 truncate font-mono font-bold text-ink">{tree.branch}</code> : null}
-        {tree ? <span>{t(tree.files.length === 1 ? "changes.files.one" : "changes.files", { count: tree.files.length })}</span> : null}
-        <GuildButton size="xs" variant="ghost" iconOnly aria-label={t("changes.refresh")} title={t("changes.refresh")} disabled={loading} onClick={refresh} className="ms-auto">
-          <RefreshCw className={cx(loading && "animate-spin")} />
-        </GuildButton>
-      </div>
+      <GitWorkingTreeHeader target={target} tree={tree} loading={loading} busy={busy} onRefresh={refresh} onRunAction={run} />
       {tree === null ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{loading ? t("common.loading") : t("changes.failed")}</p>
       ) : !tree.git ? (
@@ -436,23 +438,27 @@ function Uncommitted({ seat, active }: { seat: SeatInstance; active: boolean }):
       ) : tree.files.length === 0 ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{t("changes.clean")}</p>
       ) : (
-        <ul className="flex flex-col rounded-xl border-2 border-gold/60 bg-parchment-elevated px-1 py-1 shadow-xs">
-          {tree.files.map((file) => (
-            <FileRow
-              key={file.path}
-              path={file.path}
-              oldPath={file.oldPath}
-              kind={file.status}
-              additions={file.additions}
-              deletions={file.deletions}
-              binary={file.binary}
-              refreshKey={revision}
-              load={() => calls.getWorkingTreeFileDiff({ projectId: seat.projectId, seatId: seat.seatId, path: file.path })}
-              reviewKey={diffReviewKey(seat.seatId, "uncommitted", file.path)}
-              projectId={seat.projectId}
-            />
-          ))}
-        </ul>
+        <>
+          <ul className="flex flex-col rounded-xl border-2 border-gold/60 bg-parchment-elevated px-1 py-1 shadow-xs">
+            {tree.files.map((file) => (
+              <FileRow
+                key={file.path}
+                path={file.path}
+                oldPath={file.oldPath}
+                kind={file.status}
+                additions={file.additions}
+                deletions={file.deletions}
+                binary={file.binary}
+                refreshKey={revision}
+                load={() => calls.getWorkingTreeFileDiff({ projectId: seat.projectId, seatId: seat.seatId, path: file.path })}
+                reviewKey={diffReviewKey(seat.seatId, "uncommitted", file.path)}
+                projectId={seat.projectId}
+                actions={<GitFileActionButtons file={file} busy={busy} onRunAction={run} />}
+              />
+            ))}
+          </ul>
+          <GitCommitBox tree={tree} busy={busy} onRunAction={run} />
+        </>
       )}
       {tree?.truncated ? <p className="text-[11.5px] text-ink-muted">{t("changes.listTruncated")}</p> : null}
     </div>

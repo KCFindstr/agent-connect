@@ -82,6 +82,8 @@ export interface WorkingTreeFile {
   additions: number;
   deletions: number;
   binary: boolean;
+  staged?: boolean;
+  unstaged?: boolean;
 }
 
 export interface WorkingTreeChanges {
@@ -89,4 +91,30 @@ export interface WorkingTreeChanges {
   branch: string | null;
   files: WorkingTreeFile[];
   truncated: boolean;
+}
+
+export interface GitBranchInfo {
+  name: string;
+  isCurrent: boolean;
+}
+
+export type GitAction =
+  | { kind: "stage_files"; paths: string[] }
+  | { kind: "unstage_files"; paths: string[] }
+  | { kind: "stage_all" }
+  | { kind: "unstage_all" }
+  | { kind: "discard_files"; paths: string[] }
+  | { kind: "commit"; message: string }
+  | { kind: "checkout_branch"; name: string; create?: boolean };
+
+export interface GitActionRequest extends WorkingTreeQuery {
+  action: GitAction;
+  expectedDaemonEpoch: DaemonEpoch;
+}
+
+export interface GitActionResult {
+  ok: boolean;
+  message: string;
+  commitSha: string | null;
+  branch: string | null;
 }

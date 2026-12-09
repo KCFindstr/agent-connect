@@ -5,10 +5,11 @@ import type { ReactElement } from "react";
 import { useRef, useState } from "react";
 
 import { useI18n } from "../../../i18n";
-import { healthFor, useHarnessHealth } from "../../../stores";
+import { healthFor, liveSessionContextFor, useGuildStore, useHarnessHealth, useRuntime } from "../../../stores";
 import { APPROVAL_MODE_VISUALS, GuildButton, GuildPopover, ShapeGlyph, cx, toneClass } from "../../../ui";
 import { SeatModelButton } from "../../agents";
 import { approvalEffectText } from "../../shared/approvalModes";
+import { useFormatters } from "../../shared/format";
 import { ApprovalModeSwitcher } from "../SeatModeControls";
 
 function ModeButton({ seat }: { seat: SeatInstance }): ReactElement {
@@ -41,12 +42,92 @@ function ModeButton({ seat }: { seat: SeatInstance }): ReactElement {
   );
 }
 
+const RING_RADIUS = 4.5;
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+
+function ContextFillPill({ seat, onPrefillCompact }: { seat: SeatInstance; onPrefillCompact: (() => void) | null }): ReactElement | null {
+  const { t } = useI18n();
+  const { compact } = useFormatters();
+  const runtime = useRuntime(seat.seatId);
+  const meter = useGuildStore((s) => liveSessionContextFor(s.ledgers, seat.seatId, runtime));
+  const catalog = useGuildStore((s) => s.commandCatalogsBySeat[seat.seatId] ?? null);
+  if (!meter || meter.contextWindowLimit <= 0) return null;
+
+  const rawRatio = meter.fillRatio > 0 ? meter.fillRatio : meter.contextTokensUsed / meter.contextWindowLimit;
+  const percent = Math.min(100, Math.max(0, Math.round(rawRatio * 100)));
+  const canCompact = Boolean(
+    onPrefillCompact &&
+      catalog?.entries.some(
+        (entry) =>
+          entry.execClass !== "pty_only" &&
+          entry.execClass !== "blocked" &&
+          entry.nativeSpelling.toLowerCase() === "/compact",
+      ),
+  );
+  const tooltip = t(canCompact ? "composer.contextFill.tooltip" : "composer.contextFill.tooltipNoCompact", {
+    used: compact(meter.contextTokensUsed),
+    limit: compact(meter.contextWindowLimit),
+    percent,
+  });
+  const toneClasses =
+    percent >= 88
+      ? "border-rose/60 bg-rose/10 text-rose-deep"
+      : percent >= 70
+        ? "border-amber/60 bg-amber/10 text-amber-deep"
+        : "border-gold/45 bg-parchment-elevated/70 text-ink-muted";
+  const dashOffset = RING_CIRCUMFERENCE * (1 - percent / 100);
+  const content = (
+    <>
+      <svg width={12} height={12} viewBox="0 0 12 12" aria-hidden="true" className="size-3 flex-none -rotate-90">
+        <circle cx={6} cy={6} r={RING_RADIUS} fill="none" stroke="currentColor" strokeOpacity={0.22} strokeWidth={2} />
+        <circle
+          cx={6}
+          cy={6}
+          r={RING_RADIUS}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={2}
+          strokeLinecap="round"
+          strokeDasharray={RING_CIRCUMFERENCE}
+          strokeDashoffset={dashOffset}
+        />
+      </svg>
+      <span className="tabular-nums">{t("composer.contextFill.label", { percent })}</span>
+    </>
+  );
+  const sharedClass = cx(
+    "ms-auto inline-flex h-6 flex-none items-center gap-1 rounded-full border px-2 text-[11px] font-bold leading-none transition-colors",
+    toneClasses,
+  );
+
+  if (canCompact && onPrefillCompact) {
+    return (
+      <button
+        type="button"
+        title={tooltip}
+        aria-label={tooltip}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onPrefillCompact}
+        className={cx(sharedClass, "cursor-pointer hover:border-gold-deep hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky")}
+      >
+        {content}
+      </button>
+    );
+  }
+  return (
+    <span title={tooltip} aria-label={tooltip} className={sharedClass}>
+      {content}
+    </span>
+  );
+}
+
 export interface ComposerToolbarProps {
   seat: SeatInstance | null;
   onPickFiles: (() => void) | null;
+  onPrefillCompact?: (() => void) | null;
 }
 
-export function ComposerToolbar({ seat, onPickFiles }: ComposerToolbarProps): ReactElement | null {
+export function ComposerToolbar({ seat, onPickFiles, onPrefillCompact = null }: ComposerToolbarProps): ReactElement | null {
   const { t } = useI18n();
   if (seat === null && onPickFiles === null) return null;
   return (
@@ -60,6 +141,7 @@ export function ComposerToolbar({ seat, onPickFiles }: ComposerToolbarProps): Re
         <>
           <SeatModelButton seat={seat} prefer="above" className="shrink" />
           <ModeButton seat={seat} />
+          <ContextFillPill seat={seat} onPrefillCompact={onPrefillCompact} />
         </>
       ) : null}
     </div>

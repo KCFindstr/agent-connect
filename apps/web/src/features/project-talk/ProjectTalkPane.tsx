@@ -5,13 +5,15 @@
 import type { ProjectId } from "@acr/shared-types";
 import { PauseCircle, Play } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
+import type { ChatMessageEntry } from "../../services";
 import { podThreadKey } from "../../services";
 import { useChatThread, usePod, projectCoordinator, useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
+import { draftKey, restoreDraftText } from "../inspector/composer/drafts";
 import { ChatTimeline } from "../shared/ChatTimeline";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
 import { CollaborationModeSwitcher } from "./CollaborationModeSwitcher";
@@ -23,9 +25,31 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
   const pod = usePod(projectId);
   const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, projectId));
   const setSeatAwake = useGuildStore((state) => state.setSeatAwake);
-  const feed = useChatThread(pod ? podThreadKey(pod.id) : null);
+  const threadKey = pod ? podThreadKey(pod.id) : null;
+  const feed = useChatThread(threadKey);
+  const hasOlder = useGuildStore((state) => (threadKey ? (state.chatCursorByThread[threadKey] ?? null) !== null : false));
+  const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
+  const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
+  const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const target = useMemo(() => (pod ? { kind: "project_talk" as const, projectId: pod.id } : null), [pod]);
   const richContext = useMemo(() => ({ projectId }), [projectId]);
+  const handleLoadOlder = useCallback(() => {
+    if (threadKey) void loadOlderChatHistory(threadKey);
+  }, [loadOlderChatHistory, threadKey]);
+  const handleRetryMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      if (!target || !entry.text.trim()) return;
+      void submitPrompt(target, entry.text);
+    },
+    [submitPrompt, target],
+  );
+  const handleEditResendMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      if (!target || !entry.text.trim()) return;
+      restoreDraftText(draftKey("panel", target), entry.text);
+    },
+    [target],
+  );
 
   if (!pod || !target) return <p className="p-4 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;
   const coordinatorPaused = coordinator ? (coordinator.userPaused || coordinator.userAsleep === true) : false;
@@ -63,7 +87,15 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
       <IntegratorQueueCard pod={pod} />
       <section className="flex min-h-0 flex-1 flex-col gap-2">
         <h3 className="pcr-display text-[13px] text-ink-soft">{t("projectTalk.feed")}</h3>
-        <ChatTimeline entries={feed} richContext={richContext} />
+        <ChatTimeline
+          entries={feed}
+          richContext={richContext}
+          hasOlder={hasOlder}
+          loadingOlder={loadingOlder}
+          onLoadOlder={handleLoadOlder}
+          onRetryMessage={handleRetryMessage}
+          onEditResendMessage={handleEditResendMessage}
+        />
       </section>
     </WorkbenchPaneLayout>
   );

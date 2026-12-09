@@ -2,6 +2,7 @@
 import type { CommandInvokeResponse } from "@acr/shared-types";
 
 import { rejectionMessage } from "../../services/errors";
+import { chatEntryKey } from "../../services/chatHistory";
 import { translateCurrent } from "../../i18n";
 import type { ChatTone } from "../../services";
 import {
@@ -172,6 +173,46 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         });
       } catch (error) {
         if (!options?.silent && isScopeOriginActive(get, origin)) reportError(error);
+      }
+    },
+
+    loadOlderChatHistory: async (threadKey) => {
+      const current = get();
+      const cursor = current.chatCursorByThread[threadKey];
+      if (cursor === undefined || cursor === null || current.loadingOlderByThread[threadKey]) return;
+      const origin = captureScopeOrigin(get);
+      set((state) => ({
+        loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: true },
+      }));
+      try {
+        const page = await origin.client.getChatHistoryPage({ threadKey, beforeSeq: cursor, limit: 32 });
+        if (!isScopeOriginActive(get, origin)) return;
+        const older = page.threads[threadKey] ?? [];
+        const nextCursor = page.cursors[threadKey] ?? null;
+        set((state) => {
+          const existing = state.chatByThread[threadKey] ?? [];
+          const seen = new Set(existing.map(chatEntryKey));
+          const uniqueOlder = older.filter((entry) => {
+            const k = chatEntryKey(entry);
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          return {
+            chatByThread:
+              uniqueOlder.length > 0
+                ? { ...state.chatByThread, [threadKey]: [...uniqueOlder, ...existing] }
+                : state.chatByThread,
+            chatCursorByThread: { ...state.chatCursorByThread, [threadKey]: nextCursor },
+            loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: false },
+          };
+        });
+      } catch (error) {
+        if (!isScopeOriginActive(get, origin)) return;
+        set((state) => ({
+          loadingOlderByThread: { ...state.loadingOlderByThread, [threadKey]: false },
+        }));
+        reportError(error);
       }
     },
 

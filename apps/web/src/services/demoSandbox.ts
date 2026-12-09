@@ -69,7 +69,7 @@ import { podThreadKey, seatThreadKey, threadKeyForTarget } from "./threadKeys";
 import type { DaemonClient, TransportCapabilities } from "./types";
 import { detectExternalHtmlUrls, isArtifactMentionList } from "./wireGuards";
 
-const LATENCY_MS = 120;
+const LATENCY_MS = typeof window === "undefined" ? 0 : 120;
 const PAIRING_TTL_SECS = 300;
 const MIN_PASSPHRASE_LENGTH = 12;
 
@@ -1090,6 +1090,8 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     getTurnFileDiff: (query) => respond(() => review.getTurnFileDiff(query)),
     getWorkingTreeChanges: (query) => respond(() => review.getWorkingTreeChanges(query)),
     getWorkingTreeFileDiff: (query) => respond(() => review.getWorkingTreeFileDiff(query)),
+    listGitBranches: (query) => respond(() => review.listGitBranches(query)),
+    runGitAction: (request) => respond(() => review.runGitAction(request)),
     searchProjectFiles: ({ projectId, seatId, query, limit = 50 }) => respond(() => {
       if (!world.snapshot.projects.some((project) => project.id === projectId) ||
           (seatId !== undefined && requireSeat(ctx, seatId).projectId !== projectId)) {
@@ -1120,6 +1122,39 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     }),
     createSeat: (draft, requestId) => respond(() => {
       const seat = management.createSeat(draft, requestId);
+      actions.targetsChanged(seat.projectId);
+      world.snapshot = patchSeat(world.snapshot, seat.seatId, { smartApproval: seat.smartApproval });
+      scheduler.emitSnapshot();
+      return seat;
+    }),
+    forkSeat: (request) => respond(() => {
+      const source = requireManagedDemoSeat(world, request.sourceSeatId);
+      const displayName = request.displayName?.trim() || `${source.displayName} (Fork)`;
+      const harness = source.harness === "byok" ? "codex" : source.harness;
+      const seat = management.createSeat(
+        {
+          projectId: source.projectId,
+          displayName,
+          seatObjectId: request.seatObjectId ?? null,
+          seatRole: source.seatRole,
+          source: {
+            kind: "custom",
+            settings: {
+              harness,
+              family: source.canonicalModelFamily,
+              modelId: source.modelSlug,
+              effort: source.effort ?? null,
+              approvalMode: source.approvalMode,
+              autonomyMode: source.autonomyMode,
+            },
+          },
+        },
+        request.clientRequestId,
+      );
+      const sourceHistory = world.chat[source.seatId] ?? [];
+      world.chat[seat.seatId] = sourceHistory
+        .filter((entry) => entry.kind !== "status")
+        .map((entry, idx) => ({ ...entry, id: `${seat.seatId}:fork:${idx}:${entry.id}` }));
       actions.targetsChanged(seat.projectId);
       world.snapshot = patchSeat(world.snapshot, seat.seatId, { smartApproval: seat.smartApproval });
       scheduler.emitSnapshot();
@@ -1707,6 +1742,26 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         };
       }),
     getChatThreads: () => respond(() => world.chat),
+    getChatHistoryPage: (query) =>
+      respond(() => {
+        if (query?.threadKey) {
+          const all = world.chat[query.threadKey] ?? [];
+          const limit = query.limit ?? 32;
+          const end = query.beforeSeq !== undefined ? Math.max(0, Math.min(all.length, query.beforeSeq - 1)) : all.length;
+          const start = Math.max(0, end - limit);
+          return {
+            threads: { [query.threadKey]: all.slice(start, end) },
+            cursors: { [query.threadKey]: start > 0 ? start + 1 : null },
+          };
+        }
+        const threads: Record<string, typeof world.chat[string]> = {};
+        const cursors: Record<string, number | null> = {};
+        for (const [key, list] of Object.entries(world.chat)) {
+          threads[key] = list;
+          cursors[key] = null;
+        }
+        return { threads, cursors };
+      }),
     openPreviewWebview: () => respond(() => undefined),
     closePreviewWebview: () => respond(() => undefined),
     subscribe: (listener) => {

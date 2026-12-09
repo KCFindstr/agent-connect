@@ -57,6 +57,18 @@ export function createChatProjection() {
         }),
       ]));
     },
+    projectWithCursors(page: ChatHistoryPage): { threads: ChatThreads; cursors: Record<string, number | null> } {
+      const threads: ChatThreads = {};
+      const cursors: Record<string, number | null> = {};
+      for (const { threadKey, entries, nextCursor } of page.threads) {
+        threads[threadKey] = entries.filter(shouldShow).map((entry) => {
+          const known = live.get(entry.id);
+          return chatEntryForUi(known && comparableTime(known.updatedAt) > comparableTime(entry.updatedAt) ? known : entry);
+        });
+        cursors[threadKey] = nextCursor;
+      }
+      return { threads, cursors };
+    },
   };
 }
 

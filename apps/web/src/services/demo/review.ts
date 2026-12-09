@@ -1,4 +1,4 @@
-import type { FileDiff, RewindPoint, RewindRequest, RewindResult, RewindSupport, SeatId, TurnChangeSet, TurnChangesQuery, TurnFileChange, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
+import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, RewindSupport, SeatId, TurnChangeSet, TurnChangesQuery, TurnFileChange, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFile, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 
 import { DaemonClientError } from "../errors";
 import type { ClientEventEmitter } from "../emitter";
@@ -24,10 +24,32 @@ export const demoRewindSupport = (harness: string): RewindSupport => ({
 
 export function createDemoReview(world: ReturnType<typeof createDemoWorld>, history: ReturnType<typeof createDemoHistory>, events: Pick<ClientEventEmitter, "emit">, busy: (seatId: SeatId) => boolean) {
   const rewound = new Map<string, string>();
+  const gitStateByRepo = new Map<string, { branch: string; branches: string[]; files: WorkingTreeFile[] }>();
   const seat = (seatId: SeatId) => {
     const item = world.snapshot.seats.find((candidate) => candidate.seatId === seatId);
     if (!item) throw new DaemonClientError("NOT_FOUND", "Unknown seat");
     return item;
+  };
+  const ensureRepoState = (projectId: string) => {
+    let state = gitStateByRepo.get(projectId);
+    if (!state) {
+      state = {
+        branch: "main",
+        branches: ["main", "feat/review-polish"],
+        files: patches.map(({ file }, index) => ({
+          path: file.path,
+          oldPath: file.oldPath,
+          status: file.kind === "added" ? "untracked" : file.kind,
+          additions: file.additions,
+          deletions: file.deletions,
+          binary: file.binary,
+          staged: index === 0,
+          unstaged: index !== 0,
+        })),
+      };
+      gitStateByRepo.set(projectId, state);
+    }
+    return state;
   };
   const changes = (seatId: SeatId): TurnChangeSet[] => {
     seat(seatId);
@@ -58,12 +80,12 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
       throw new DaemonClientError("NOT_FOUND", "Unknown project workspace");
     }
     if (!project.repoPath) return { git: false, branch: null, files: [], truncated: false };
+    const state = ensureRepoState(projectId);
     return {
-      git: true, branch: "main", truncated: false,
-      files: patches.map(({ file }) => ({
-        path: file.path, oldPath: file.oldPath, status: file.kind === "added" ? "untracked" : file.kind,
-        additions: file.additions, deletions: file.deletions, binary: file.binary,
-      })),
+      git: true,
+      branch: state.branch,
+      truncated: false,
+      files: state.files.map((file) => ({ ...file })),
     };
   };
   const fileDiff = (path: string): FileDiff => {
@@ -112,6 +134,50 @@ export function createDemoReview(world: ReturnType<typeof createDemoWorld>, hist
         throw new DaemonClientError("NOT_FOUND", "No change for that workspace file");
       }
       return fileDiff(query.path);
+    },
+    listGitBranches(query: WorkingTreeQuery): GitBranchInfo[] {
+      const tree = workingTree(query);
+      if (!tree.git) return [];
+      const state = ensureRepoState(query.projectId);
+      return state.branches.map((name) => ({ name, isCurrent: name === state.branch }));
+    },
+    runGitAction(request: Omit<GitActionRequest, "expectedDaemonEpoch">): GitActionResult {
+      const tree = workingTree(request);
+      if (!tree.git) throw new DaemonClientError("INVALID_INPUT", "Not a git repository");
+      const state = ensureRepoState(request.projectId);
+      const { action } = request;
+      switch (action.kind) {
+        case "stage_files":
+          for (const file of state.files) if (action.paths.includes(file.path)) { file.staged = true; file.unstaged = false; if (file.status === "untracked") file.status = "added"; }
+          return { ok: true, message: "Staged files", commitSha: null, branch: state.branch };
+        case "unstage_files":
+          for (const file of state.files) if (action.paths.includes(file.path)) { file.staged = false; file.unstaged = true; }
+          return { ok: true, message: "Unstaged files", commitSha: null, branch: state.branch };
+        case "stage_all":
+          for (const file of state.files) { file.staged = true; file.unstaged = false; if (file.status === "untracked") file.status = "added"; }
+          return { ok: true, message: "Staged all changes", commitSha: null, branch: state.branch };
+        case "unstage_all":
+          for (const file of state.files) { file.staged = false; file.unstaged = true; }
+          return { ok: true, message: "Unstaged all changes", commitSha: null, branch: state.branch };
+        case "discard_files":
+          state.files = state.files.filter((file) => !action.paths.includes(file.path));
+          return { ok: true, message: "Discarded changes", commitSha: null, branch: state.branch };
+        case "commit": {
+          const msg = action.message.trim();
+          if (!msg) throw new DaemonClientError("INVALID_INPUT", "Commit message cannot be empty");
+          if (!state.files.some((file) => file.staged)) throw new DaemonClientError("INVALID_INPUT", "No staged changes to commit");
+          state.files = state.files.filter((file) => !file.staged);
+          return { ok: true, message: "Committed changes", commitSha: "a1b2c3d", branch: state.branch };
+        }
+        case "checkout_branch": {
+          const name = action.name.trim();
+          if (!name) throw new DaemonClientError("INVALID_INPUT", "Invalid branch name");
+          if (action.create && !state.branches.includes(name)) state.branches.push(name);
+          if (!state.branches.includes(name)) throw new DaemonClientError("NOT_FOUND", `Branch ${name} not found`);
+          state.branch = name;
+          return { ok: true, message: `Switched to ${name}`, commitSha: null, branch: name };
+        }
+      }
     },
   };
 }

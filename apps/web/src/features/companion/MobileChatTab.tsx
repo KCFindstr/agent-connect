@@ -7,13 +7,15 @@
  */
 import type { DispatchTarget } from "@acr/shared-types";
 import type { ReactElement } from "react";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
+import type { ChatMessageEntry } from "../../services";
 import { dispatchTargetFor, findPod, findSeat, findSubagent, liveSeats, projectCoordinator, useChatThread, useGuildStore, useRuntime, useSeatApprovals } from "../../stores";
 import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
+import { draftKey, restoreDraftText } from "../inspector/composer/drafts";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
 import { BackgroundTasksBar } from "../inspector/BackgroundTasksBar";
 import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
@@ -62,7 +64,12 @@ export function MobileChatTab(): ReactElement {
 
   const fallback = options[0] ? parseTarget(options[0].value) : null;
   const target = chosen && options.some((option) => option.value === encodeTarget(chosen)) ? chosen : fallback;
-  const entries = useChatThread(target ? chatTargetKey(target) : null);
+  const threadKey = target ? chatTargetKey(target) : null;
+  const entries = useChatThread(threadKey);
+  const hasOlder = useGuildStore((state) => (threadKey ? (state.chatCursorByThread[threadKey] ?? null) !== null : false));
+  const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
+  const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
+  const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const approvalSeatId = target && target.kind !== "pod" ? target.seatId : null;
   const approvals = useSeatApprovals(approvalSeatId, target?.kind === "child" ? target.childId : null);
   const seatRuntime = useRuntime(target?.kind === "seat" ? target.seatId : null);
@@ -91,6 +98,25 @@ export function MobileChatTab(): ReactElement {
     return { dispatch, placeholder, commandSeatId: child ? null : target.seatId };
   }, [target, snapshot, t]);
 
+  const handleLoadOlder = useCallback(() => {
+    if (threadKey) void loadOlderChatHistory(threadKey);
+  }, [loadOlderChatHistory, threadKey]);
+  const dispatchTarget = composer?.dispatch ?? null;
+  const handleRetryMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      if (!dispatchTarget || !entry.text.trim()) return;
+      void submitPrompt(dispatchTarget, entry.text);
+    },
+    [dispatchTarget, submitPrompt],
+  );
+  const handleEditResendMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      if (!dispatchTarget || !entry.text.trim()) return;
+      restoreDraftText(draftKey("panel", dispatchTarget), entry.text);
+    },
+    [dispatchTarget],
+  );
+
   if (!target || !composer) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("chat.empty")}</p>;
   const richContext = target.kind === "pod" ? { projectId: target.projectId } : { projectId: findSeat(snapshot, target.seatId)?.projectId, seatId: target.seatId };
 
@@ -103,7 +129,17 @@ export function MobileChatTab(): ReactElement {
         options={options}
         onChange={(value) => setChatTarget(parseTarget(value))}
       />
-      <ChatTimeline entries={entries} nearBottomRef={nearBottomRef} richContext={richContext} className="flex-1" />
+      <ChatTimeline
+        entries={entries}
+        nearBottomRef={nearBottomRef}
+        richContext={richContext}
+        hasOlder={hasOlder}
+        loadingOlder={loadingOlder}
+        onLoadOlder={handleLoadOlder}
+        onRetryMessage={dispatchTarget ? handleRetryMessage : undefined}
+        onEditResendMessage={dispatchTarget ? handleEditResendMessage : undefined}
+        className="flex-1"
+      />
       {approvalSeatId ? (
         <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
       ) : null}

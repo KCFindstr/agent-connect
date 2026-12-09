@@ -368,9 +368,19 @@ export function createTauriClient(): DaemonClient {
     return result;
   };
 
-  const readChatHistory = async (expectedDaemonEpoch: number) => {
+  const readChatHistory = async (
+    expectedDaemonEpoch: number,
+    options?: { threadKey?: string; beforeSeq?: number; limit?: number },
+  ) => {
     const generation = tauriScopeGen;
-    const page = await tauriInvoke("get_chat_history", { request: { expectedDaemonEpoch } });
+    const page = await tauriInvoke("get_chat_history", {
+      request: {
+        expectedDaemonEpoch,
+        ...(options?.threadKey !== undefined ? { threadKey: options.threadKey } : {}),
+        ...(options?.beforeSeq !== undefined ? { beforeSeq: options.beforeSeq } : {}),
+        ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      },
+    });
     if (disposed || generation !== tauriScopeGen || expectedDaemonEpoch !== page.daemonEpoch) {
       throw new DaemonClientError("CONFLICT", "Chat history was superseded by a newer daemon session");
     }
@@ -456,6 +466,11 @@ export function createTauriClient(): DaemonClient {
     getTurnFileDiff: (query) => invokeFenced("get_turn_file_diff", { query }),
     getWorkingTreeChanges: (query) => invokeFenced("get_working_tree_changes", { query }),
     getWorkingTreeFileDiff: (query) => invokeFenced("get_working_tree_file_diff", { query }),
+    listGitBranches: (query) => invokeFenced("list_git_branches", { query }),
+    runGitAction: async (request) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("run_git_action", { request: { ...request, expectedDaemonEpoch } }, expectedDaemonEpoch);
+    },
     searchProjectFiles: (request) => invokeFenced("search_project_files", { request }),
     setSeatAwake: async (seatId, awake) => {
       const expectedDaemonEpoch = await epoch();
@@ -468,6 +483,10 @@ export function createTauriClient(): DaemonClient {
     createSeat: async (draft, clientRequestId) => {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("create_seat", { request: { draft, clientRequestId, expectedDaemonEpoch } }, expectedDaemonEpoch);
+    },
+    forkSeat: async (request) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("fork_seat", { request: { ...request, expectedDaemonEpoch } }, expectedDaemonEpoch);
     },
     updateSeat: async (seatId, patch) => {
       const expectedDaemonEpoch = await epoch();
@@ -790,6 +809,10 @@ export function createTauriClient(): DaemonClient {
     getChatThreads: async () => {
       const expectedDaemonEpoch = lastTauriEpoch ?? (await refresher.fetchNow()).daemonEpoch;
       return chat.project(await readChatHistory(expectedDaemonEpoch));
+    },
+    getChatHistoryPage: async (query) => {
+      const expectedDaemonEpoch = lastTauriEpoch ?? (await refresher.fetchNow()).daemonEpoch;
+      return chat.projectWithCursors(await readChatHistory(expectedDaemonEpoch, query));
     },
     openPreviewWebview: (payload) => tauriInvoke("open_preview_webview", payload),
     closePreviewWebview: (previewId) => tauriInvoke("close_preview_webview", { previewId }),

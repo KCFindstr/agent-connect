@@ -2007,6 +2007,7 @@ async fn r3_regressions_codex_fixture_replay_reconnect_fencing_subtree_and_downg
     req2.conn_gen = 2;
     req2.resume_binding = Some(acr_drivers::ResumeBinding {
         claude_fork: None,
+        fork_session: false,
         harness_session_id: "thread-root-crash".into(),
         canonical_cwd: req2.canonical_cwd.clone(),
         trust_profile: acr_core::domain::TrustProfile::Untrusted,
@@ -3218,6 +3219,7 @@ async fn agy_applies_saved_model_to_new_and_resumed_sessions() {
             request.effort = Some("high".into());
             request.resume_binding = resume.then(|| acr_drivers::ResumeBinding {
                 claude_fork: None,
+                fork_session: false,
                 harness_session_id: "same-session".into(),
                 canonical_cwd: request.canonical_cwd.clone(),
                 trust_profile: acr_core::domain::TrustProfile::Untrusted,

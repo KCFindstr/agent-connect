@@ -146,6 +146,8 @@ pub struct AcpSessionCapabilities {
     #[serde(default)]
     pub load: Option<Value>,
     #[serde(default)]
+    pub fork: Option<Value>,
+    #[serde(default)]
     pub close: Option<Value>,
     #[serde(default)]
     pub list: Option<Value>,
@@ -216,6 +218,11 @@ impl AcpAgentCapabilities {
             s.and_then(|v| v.load.as_ref()),
         )?;
         check_nested_cap_conflict(
+            "fork",
+            c.and_then(|v| v.fork.as_ref()),
+            s.and_then(|v| v.fork.as_ref()),
+        )?;
+        check_nested_cap_conflict(
             "close",
             c.and_then(|v| v.close.as_ref()),
             s.and_then(|v| v.close.as_ref()),
@@ -245,6 +252,9 @@ impl AcpAgentCapabilities {
             load: c
                 .and_then(|v| v.load.clone())
                 .or_else(|| s.and_then(|v| v.load.clone())),
+            fork: c
+                .and_then(|v| v.fork.clone())
+                .or_else(|| s.and_then(|v| v.fork.clone())),
             close: c
                 .and_then(|v| v.close.clone())
                 .or_else(|| s.and_then(|v| v.close.clone())),
@@ -298,6 +308,11 @@ impl AcpInitializeResult {
     pub fn supports_load(&self) -> bool {
         let merged = self.agent_capabilities.merged_session_capabilities();
         self.agent_capabilities.load_session() || capability_flag_enabled(merged.load.as_ref())
+    }
+
+    pub fn supports_fork(&self) -> bool {
+        let merged = self.agent_capabilities.merged_session_capabilities();
+        capability_flag_enabled(merged.fork.as_ref())
     }
 
     pub fn supports_close(&self) -> bool {

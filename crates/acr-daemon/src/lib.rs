@@ -14,6 +14,7 @@ pub mod diagnostics;
 pub mod doctor;
 pub mod events;
 pub mod file_mentions;
+pub mod git_actions;
 pub mod harness_health;
 mod history;
 pub mod ipc;

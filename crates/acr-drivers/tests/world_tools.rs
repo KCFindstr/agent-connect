@@ -669,6 +669,7 @@ fn claude_resume_keeps_the_session_id_and_applies_new_model_and_effort_flags() {
     launch.effort = Some("high".into());
     launch.resume_binding = Some(acr_drivers::ResumeBinding {
         claude_fork: None,
+        fork_session: false,
         harness_session_id: "77770000-0000-4000-8000-000000000001".into(),
         canonical_cwd: launch.canonical_cwd.clone(),
         trust_profile: launch.trust_profile,

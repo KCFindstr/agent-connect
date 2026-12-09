@@ -133,6 +133,10 @@ export interface GuildDataState {
   snapshot: CampusSnapshot | null;
   /** Keyed by `seatId`, `child:<seatId>:<childId>`, or `pod:<projectId>`. */
   chatByThread: ChatThreads;
+  /** Oldest loaded sequence cursor per thread (`null` = all history loaded). */
+  chatCursorByThread: Record<string, number | null>;
+  /** Threads currently fetching an older page of chat history. */
+  loadingOlderByThread: Record<string, boolean>;
   whiteboardsByProject: Record<ProjectId, WhiteboardSnapshot>;
   /** Four strictly separated ledgers + the Ledger-4a reward tail. */
   ledgers: GuildLedgers | null;
@@ -191,6 +195,7 @@ export interface GuildChatActions {
   /** Typed argument completion (empty when the transport has none). */
   completeCommand: (seatId: SeatId, commandId: string, argText: string, cursor: number) => Promise<CompletionCandidate[]>;
   refreshCommandCatalog: (seatId: SeatId, options?: { silent?: boolean }) => Promise<void>;
+  loadOlderChatHistory: (threadKey: string) => Promise<void>;
   setMentionTarget: (seatId: SeatId | null, origin?: MentionOrigin | null) => void;
   consumePaperAirplanes: () => PaperAirplaneRequest[];
   consumeCelebrations: () => SeatId[];
@@ -209,6 +214,8 @@ export interface GuildSeatActions {
   relocateSeat: (request: SeatRelocationRequest) => Promise<boolean>;
   /** Pass the same `clientRequestId` on a retry so the daemon never creates the agent twice. */
   createSeat: (draft: SeatDraft, clientRequestId: string) => Promise<SeatInstance | null>;
+  /** Fork an agent into a new agent & seat (with copied chat history + native CLI fork when supported). */
+  forkSeat: (sourceSeatId: SeatId, displayName?: string, seatObjectId?: ObjectId | null) => Promise<SeatInstance | null>;
   updateSeat: (seatId: SeatId, patch: UpdateSeatPatch) => Promise<SeatInstance | null>;
   /** Stops the agent and frees its desk; its chat history stays. */
   retireSeat: (seatId: SeatId) => Promise<boolean>;

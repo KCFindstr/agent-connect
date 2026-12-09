@@ -9,13 +9,14 @@ import type { ReactElement, ReactNode } from "react";
 import { useCallback, useEffect, useMemo } from "react";
 
 import { useI18n } from "../../i18n";
-import type { ChatEntry } from "../../services";
+import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { childThreadKey, seatThreadKey } from "../../services";
 import { dispatchTargetFor, useChatThread, useGuildStore, useRuntime, useSeatApprovals, useUiStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { ComposerBar } from "./ComposerBar";
+import { draftKey, restoreDraftText } from "./composer/drafts";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
 import { BackgroundTasksBar } from "./BackgroundTasksBar";
 import { LiveTaskListBar } from "./LiveTaskListBar";
@@ -28,8 +29,14 @@ export interface QuestChatProps {
 
 export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   const childId = child ? child.childId : null;
+  const threadKey = childId ? childThreadKey(seat.seatId, childId) : seatThreadKey(seat.seatId);
   const { nearBottomRef, attachRef } = useScrollerNearBottom();
-  const entries = useChatThread(childId ? childThreadKey(seat.seatId, childId) : seatThreadKey(seat.seatId));
+  const entries = useChatThread(threadKey);
+  const hasOlder = useGuildStore((state) => (state.chatCursorByThread[threadKey] ?? null) !== null);
+  const loadingOlder = useGuildStore((state) => state.loadingOlderByThread[threadKey] === true);
+  const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
+  const submitPrompt = useGuildStore((state) => state.submitPrompt);
+  const target = useMemo(() => dispatchTargetFor(seat.seatId, child), [seat.seatId, child]);
   const approvals = useSeatApprovals(seat.seatId, childId);
   const requested = useUiStore((state) => state.focusedApprovalId);
   const focusNonce = useUiStore((state) => state.focusedApprovalNonce);
@@ -46,6 +53,23 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   const openInspector = useUiStore((state) => state.openInspector);
   const { support, points } = useRewindPoints(childId ? null : seat.seatId);
   const richContext = useMemo(() => ({ projectId: seat.projectId, seatId: seat.seatId }), [seat.projectId, seat.seatId]);
+  const handleLoadOlder = useCallback(() => {
+    void loadOlderChatHistory(threadKey);
+  }, [loadOlderChatHistory, threadKey]);
+  const handleRetryMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      if (!target || !entry.text.trim()) return;
+      void submitPrompt(target, entry.text);
+    },
+    [submitPrompt, target],
+  );
+  const handleEditResendMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      if (!target || !entry.text.trim()) return;
+      restoreDraftText(draftKey("panel", target), entry.text);
+    },
+    [target],
+  );
   // The lead's own thread only: undo beside a prompt the CLI can go back to, review beside its changes.
   const renderActions = useCallback(
     (entry: ChatEntry): ReactNode => {
@@ -66,7 +90,18 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
 
   return (
     <div ref={attachRef} className="flex flex-col gap-2">
-      <ChatTimeline entries={entries} holdScroll={focused !== null} nearBottomRef={nearBottomRef} renderActions={renderActions} richContext={richContext} />
+      <ChatTimeline
+        entries={entries}
+        holdScroll={focused !== null}
+        nearBottomRef={nearBottomRef}
+        renderActions={renderActions}
+        richContext={richContext}
+        hasOlder={hasOlder}
+        loadingOlder={loadingOlder}
+        onLoadOlder={handleLoadOlder}
+        onRetryMessage={target ? handleRetryMessage : undefined}
+        onEditResendMessage={target ? handleEditResendMessage : undefined}
+      />
       <InlineApprovalsSection
         seatId={seat.seatId}
         approvals={approvals}

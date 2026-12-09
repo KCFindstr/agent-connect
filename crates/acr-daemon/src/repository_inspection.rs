@@ -944,6 +944,8 @@ fn parse_review_status(bytes: &[u8]) -> Vec<acr_core::review::WorkingTreeFile> {
             _ if code.contains(&b'A') => Added,
             _ => Modified,
         };
+        let staged = code[0] != b' ' && code[0] != b'?';
+        let unstaged = code[1] != b' ' || code == b"??";
         rows.push(WorkingTreeFile {
             path: path.into(),
             old_path: old_path.map(str::to_owned),
@@ -951,6 +953,8 @@ fn parse_review_status(bytes: &[u8]) -> Vec<acr_core::review::WorkingTreeFile> {
             additions: 0,
             deletions: 0,
             binary: false,
+            staged,
+            unstaged,
         });
     }
     rows
@@ -1023,11 +1027,10 @@ mod tests {
         let changes = git.changes().await.unwrap();
         assert!(changes.git);
         assert_eq!(changes.files.len(), 1);
-        assert_eq!(
-            changes.files[0].status,
-            acr_core::review::WorkingTreeStatus::Untracked
-        );
+        assert_eq!(changes.files[0].status, acr_core::review::WorkingTreeStatus::Untracked);
         assert_eq!(changes.files[0].additions, 2);
+        assert!(!changes.files[0].staged);
+        assert!(changes.files[0].unstaged);
         assert!(git
             .file_diff("untracked.txt")
             .await
@@ -1162,5 +1165,37 @@ mod tests {
             run_git_bounded(status, 1).await.unwrap(),
             GitOutput::TooLong
         ));
+    }
+
+    #[test]
+    fn parse_review_status_tracks_staged_and_unstaged_flags() {
+        let raw = b"?? untracked.txt\0M  staged.txt\0 M unstaged.txt\0MM both.txt\0A  added.txt\0R  renamed.txt\0original.txt\0";
+        let files = parse_review_status(raw);
+        assert_eq!(files.len(), 6);
+
+        assert_eq!(files[0].path, "untracked.txt");
+        assert!(!files[0].staged);
+        assert!(files[0].unstaged);
+
+        assert_eq!(files[1].path, "staged.txt");
+        assert!(files[1].staged);
+        assert!(!files[1].unstaged);
+
+        assert_eq!(files[2].path, "unstaged.txt");
+        assert!(!files[2].staged);
+        assert!(files[2].unstaged);
+
+        assert_eq!(files[3].path, "both.txt");
+        assert!(files[3].staged);
+        assert!(files[3].unstaged);
+
+        assert_eq!(files[4].path, "added.txt");
+        assert!(files[4].staged);
+        assert!(!files[4].unstaged);
+
+        assert_eq!(files[5].path, "renamed.txt");
+        assert_eq!(files[5].old_path.as_deref(), Some("original.txt"));
+        assert!(files[5].staged);
+        assert!(!files[5].unstaged);
     }
 }

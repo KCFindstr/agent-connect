@@ -4,16 +4,17 @@
  * in the project (separate from each agent's own Changes tab).
  */
 import type { ProjectId, SeatId, SeatInstance, TurnChangeSet } from "@acr/shared-types";
-import { GitBranch, RefreshCw } from "lucide-react";
+import { GitBranch } from "lucide-react";
 import type { ReactElement } from "react";
 import { useEffect, useId, useMemo, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { findRuntime, seatsInPod, useGuildStore, useUiStore } from "../../stores";
 import { getClient } from "../../stores/guild/support";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTabPanel, GuildTabs, PodShapeGlyph, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildTabPanel, GuildTabs, PodShapeGlyph, cx } from "../../ui";
 import type { GuildTabItem } from "../../ui";
 import { FileRow, TurnGroup, useWorkingTree } from "../inspector/ChangesSection";
+import { GitCommitBox, GitFileActionButtons, GitWorkingTreeHeader, useGitActionRunner } from "../inspector/GitActionsBar";
 import { diffReviewKey, projectDiffReviewKey } from "../review/reviewDraftStore";
 import { WorkbenchPaneLayout } from "./WorkbenchPaneLayout";
 
@@ -100,47 +101,39 @@ function WorkingTreeCard({
   const { t } = useI18n();
   const { tree, loading, revision, refresh } = useWorkingTree(projectId, seat?.seatId, active);
   const calls = getClient();
+  const target = useMemo(() => (seat ? { projectId, seatId: seat.seatId } : { projectId }), [projectId, seat]);
+  const { busy, run } = useGitActionRunner(target, refresh);
+
+  const leading = (
+    <span className="flex min-w-0 items-center gap-1.5">
+      {seat ? (
+        <CharacterPortraitFrame
+          family={seat.canonicalModelFamily}
+          name={seat.displayName}
+          seatRole={seat.seatRole}
+          size={20}
+          showCrown={false}
+          framed={false}
+          className="flex-none"
+        />
+      ) : (
+        <GitBranch size={15} strokeWidth={2.3} aria-hidden="true" className="flex-none text-oak" />
+      )}
+      <span className="pcr-display min-w-0 truncate text-[12.5px] text-ink">{label}</span>
+    </span>
+  );
 
   return (
     <section className="flex flex-col gap-1.5 rounded-2xl border-2 border-gold/55 bg-vellum/40 p-2.5">
-      <div className="flex min-w-0 items-center gap-2 text-[12px] text-ink-soft">
-        {seat ? (
-          <CharacterPortraitFrame
-            family={seat.canonicalModelFamily}
-            name={seat.displayName}
-            seatRole={seat.seatRole}
-            size={20}
-            showCrown={false}
-            framed={false}
-            className="flex-none"
-          />
-        ) : (
-          <GitBranch size={15} strokeWidth={2.3} aria-hidden="true" className="flex-none text-oak" />
-        )}
-        <span className="pcr-display min-w-0 truncate text-[12.5px] text-ink">{label}</span>
-        {tree?.branch ? (
-          <GuildBadge size="sm" tone="neutral" variant="outline" className="max-w-[10rem]">
-            <code className="min-w-0 truncate font-mono text-[11px]">{tree.branch}</code>
-          </GuildBadge>
-        ) : null}
-        {tree ? (
-          <span className="flex-none text-[11.5px] text-ink-muted">
-            {t(tree.files.length === 1 ? "changes.files.one" : "changes.files", { count: tree.files.length })}
-          </span>
-        ) : null}
-        <GuildButton
-          size="xs"
-          variant="ghost"
-          iconOnly
-          aria-label={t("changes.refresh")}
-          title={t("changes.refresh")}
-          disabled={loading}
-          onClick={refresh}
-          className="ms-auto"
-        >
-          <RefreshCw className={cx(loading && "animate-spin")} />
-        </GuildButton>
-      </div>
+      <GitWorkingTreeHeader
+        target={target}
+        tree={tree}
+        loading={loading}
+        busy={busy}
+        onRefresh={refresh}
+        onRunAction={run}
+        leading={leading}
+      />
       {tree === null ? (
         <p className="py-4 text-center text-[12.5px] text-ink-muted">{loading ? t("common.loading") : t("changes.failed")}</p>
       ) : !tree.git ? (
@@ -148,27 +141,31 @@ function WorkingTreeCard({
       ) : tree.files.length === 0 ? (
         <p className="py-4 text-center text-[12.5px] text-ink-muted">{t("changes.clean")}</p>
       ) : (
-        <ul className="flex flex-col rounded-xl border-2 border-gold/60 bg-parchment-elevated px-1 py-1 shadow-xs">
-          {tree.files.map((file) => (
-            <FileRow
-              key={file.path}
-              path={file.path}
-              oldPath={file.oldPath}
-              kind={file.status}
-              additions={file.additions}
-              deletions={file.deletions}
-              binary={file.binary}
-              refreshKey={revision}
-              load={() =>
-                calls.getWorkingTreeFileDiff(
-                  seat ? { projectId, seatId: seat.seatId, path: file.path } : { projectId, path: file.path },
-                )
-              }
-              reviewKey={seat ? diffReviewKey(seat.seatId, "uncommitted", file.path) : projectDiffReviewKey(projectId, file.path)}
-              projectId={projectId}
-            />
-          ))}
-        </ul>
+        <>
+          <ul className="flex flex-col rounded-xl border-2 border-gold/60 bg-parchment-elevated px-1 py-1 shadow-xs">
+            {tree.files.map((file) => (
+              <FileRow
+                key={file.path}
+                path={file.path}
+                oldPath={file.oldPath}
+                kind={file.status}
+                additions={file.additions}
+                deletions={file.deletions}
+                binary={file.binary}
+                refreshKey={revision}
+                load={() =>
+                  calls.getWorkingTreeFileDiff(
+                    seat ? { projectId, seatId: seat.seatId, path: file.path } : { projectId, path: file.path },
+                  )
+                }
+                reviewKey={seat ? diffReviewKey(seat.seatId, "uncommitted", file.path) : projectDiffReviewKey(projectId, file.path)}
+                projectId={projectId}
+                actions={<GitFileActionButtons file={file} busy={busy} onRunAction={run} />}
+              />
+            ))}
+          </ul>
+          <GitCommitBox tree={tree} busy={busy} onRunAction={run} />
+        </>
       )}
       {tree?.truncated ? <p className="text-[11.5px] text-ink-muted">{t("changes.listTruncated")}</p> : null}
     </section>

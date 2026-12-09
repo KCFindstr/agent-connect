@@ -960,11 +960,8 @@ impl GenericAcpDriver {
         //    - NEVER pre-bind `bound_session_id` before provider resume succeeds!
         //    - Verify returned `sessionId` matches requested resume sessionId if echoed.
         //    - On `session/load`, fail closed if replay never settles quiet within the 2s bound!
-        let (session_id, mut config_options, mut actual_model, mut mode_state) = if let Some(
-            resume,
-        ) =
-            &request.resume_binding
-        {
+        let mut forked_session: Option<(String, Vec<Value>, Option<String>, Value)> = None;
+        if let Some(resume) = &request.resume_binding {
             if resume.canonical_cwd != request.canonical_cwd
                 || resume.trust_profile != request.trust_profile
             {
@@ -981,7 +978,85 @@ impl GenericAcpDriver {
                     resume.canonical_cwd, request.canonical_cwd
                 )));
             }
-            if init.supports_resume() {
+            if resume.fork_session {
+                if init.supports_fork() {
+                    let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
+                    let res = call_rpc_with_timeout(
+                        &writer,
+                        &pending_rpcs,
+                        rid.clone(),
+                        &AcpRequest {
+                            jsonrpc: "2.0",
+                            id: rid,
+                            method: "session/fork",
+                            params: json!({
+                                "sessionId": resume.harness_session_id,
+                                "cwd": request.canonical_cwd,
+                                "mcpServers": mcp_servers,
+                            }),
+                        },
+                        ACP_RPC_TIMEOUT,
+                        false,
+                        "session/fork",
+                    )
+                    .await;
+                    match res {
+                        Ok(resp_val) => {
+                            if let Some(new_sid) = resp_val
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let new_sid = new_sid.to_string();
+                                normalizer.lock().await.bound_session_id = Some(new_sid.clone());
+                                forked_session = Some((
+                                    new_sid,
+                                    resp_val
+                                        .get("configOptions")
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    acp_reported_model(&resp_val),
+                                    resp_val.get("modes").cloned().unwrap_or_default(),
+                                ));
+                            } else {
+                                tracing::warn!(
+                                    source_session = %resume.harness_session_id,
+                                    "ACP session/fork response missing sessionId; falling back to session/new"
+                                );
+                            }
+                        }
+                        Err(err)
+                            if matches!(
+                                err,
+                                DriverError::Protocol(_) | DriverError::Unsupported(_)
+                            ) =>
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                source_session = %resume.harness_session_id,
+                                "ACP session/fork failed; falling back to session/new"
+                            );
+                        }
+                        Err(err) => {
+                            abort_bootstrap(
+                                &writer,
+                                &pending_rpcs,
+                                process_handles,
+                                reader_task,
+                                writer_task,
+                            )
+                            .await;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    tracing::warn!(
+                        source_session = %resume.harness_session_id,
+                        "ACP agent does not advertise sessionCapabilities.fork; falling back to session/new"
+                    );
+                }
+            } else if init.supports_resume() {
                 let rid = AcpRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
                 let res = call_rpc_with_timeout(
                     &writer,
@@ -1032,7 +1107,7 @@ impl GenericAcpDriver {
                     }
                 }
                 normalizer.lock().await.bound_session_id = Some(resume.harness_session_id.clone());
-                (
+                forked_session = Some((
                     resume.harness_session_id.clone(),
                     resp_val
                         .get("configOptions")
@@ -1041,7 +1116,7 @@ impl GenericAcpDriver {
                         .unwrap_or_default(),
                     acp_reported_model(&resp_val),
                     resp_val.get("modes").cloned().unwrap_or_default(),
-                )
+                ));
             } else if init.supports_load() {
                 {
                     let mut norm = normalizer.lock().await;
@@ -1131,7 +1206,7 @@ impl GenericAcpDriver {
                             .into(),
                     ));
                 }
-                (
+                forked_session = Some((
                     resume.harness_session_id.clone(),
                     resp_val
                         .get("configOptions")
@@ -1140,7 +1215,7 @@ impl GenericAcpDriver {
                         .unwrap_or_default(),
                     acp_reported_model(&resp_val),
                     resp_val.get("modes").cloned().unwrap_or_default(),
-                )
+                ));
             } else {
                 abort_bootstrap(
                     &writer,
@@ -1154,7 +1229,11 @@ impl GenericAcpDriver {
                     "ACP agent advertises neither session/resume nor session/load for requested resume_binding".into(),
                 ));
             }
-        } else {
+        }
+        let (session_id, mut config_options, mut actual_model, mut mode_state) =
+            if let Some(resumed) = forked_session {
+                resumed
+            } else {
             let mut new_params = json!({
                 "cwd": request.canonical_cwd,
                 "mcpServers": mcp_servers,
@@ -3555,4 +3634,190 @@ fn resource_link_uris_keep_unc_authority() {
         attachment_uri(std::path::Path::new(r"\\?\C:\files\a b")),
         "file:///C:/files/a%20b"
     );
+}
+
+#[cfg(test)]
+mod acp_fork_tests {
+    use super::*;
+    use crate::protocol::ResumeBinding;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn acp_initialize_result_supports_fork() {
+        let with_fork: AcpInitializeResult = serde_json::from_value(json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": {
+                    "resume": {},
+                    "fork": {}
+                }
+            }
+        }))
+        .unwrap();
+        assert!(with_fork.supports_fork());
+
+        let without_fork: AcpInitializeResult = serde_json::from_value(json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": {
+                    "resume": {}
+                }
+            }
+        }))
+        .unwrap();
+        assert!(!without_fork.supports_fork());
+    }
+
+    async fn run_acp_fork_bootstrap(
+        advertises_fork: bool,
+        fail_fork_rpc: bool,
+    ) -> (SessionFence, Vec<String>, Option<String>) {
+        let (client_out, server_in) = tokio::io::duplex(65536);
+        let (server_out, client_in) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_out).lines();
+            let mut writer = server_in;
+            let mut seen_methods = Vec::new();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                seen_methods.push(method.to_string());
+                let Some(id) = frame.get("id").cloned() else {
+                    continue;
+                };
+                let reply = match method {
+                    "initialize" => {
+                        let caps = if advertises_fork {
+                            json!({ "sessionCapabilities": { "resume": {}, "fork": {} } })
+                        } else {
+                            json!({ "sessionCapabilities": { "resume": {} } })
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": { "name": "Antigravity ACP Server", "version": "1.5.26" },
+                                "agentCapabilities": caps
+                            }
+                        })
+                    }
+                    "session/fork" => {
+                        assert_eq!(
+                            frame.pointer("/params/sessionId").and_then(Value::as_str),
+                            Some("acp-src-1")
+                        );
+                        if fail_fork_rpc {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "Method not found" }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "acp-forked-2",
+                                    "configOptions": [],
+                                    "modes": {}
+                                }
+                            })
+                        }
+                    }
+                    "session/new" => {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "acp-new-3",
+                                "configOptions": [],
+                                "modes": {}
+                            }
+                        })
+                    }
+                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                writer.flush().await.unwrap();
+            }
+            seen_methods
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-acp-fork".into(),
+            seat_id: "seat-acp-fork".into(),
+            harness: HarnessKind::Acp,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/acp-fork".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: Some(ResumeBinding {
+                claude_fork: None,
+                harness_session_id: "acp-src-1".into(),
+                canonical_cwd: "/tmp/acp-fork".into(),
+                trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+                fork_session: true,
+            }),
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44200,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = GenericAcpDriver::new(AcpVendor::Antigravity)
+            .spawn_with_duplex(req, "1.5.26".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn acp fork duplex");
+        let fence = session.fence().clone();
+        let mut bound_sid = None;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), channels.control.recv()).await
+        {
+            if let DriverEvent::SessionBound {
+                harness_session_id, ..
+            } = ev.event
+            {
+                bound_sid = Some(harness_session_id);
+                break;
+            }
+        }
+        drop(session);
+        let seen = server.await.unwrap();
+        (fence, seen, bound_sid)
+    }
+
+    #[tokio::test]
+    async fn acp_session_fork_binds_new_session_id() {
+        let (fence, seen, bound_sid) = run_acp_fork_bootstrap(true, false).await;
+        assert!(seen.iter().any(|m| m == "session/fork"));
+        assert!(!seen.iter().any(|m| m == "session/resume"));
+        assert!(!seen.iter().any(|m| m == "session/new"));
+        assert_eq!(fence.harness_session_id.as_deref(), Some("acp-forked-2"));
+        assert_eq!(bound_sid.as_deref(), Some("acp-forked-2"));
+    }
+
+    #[tokio::test]
+    async fn acp_session_fork_falls_back_to_session_new_on_rpc_error_or_unsupported() {
+        let (fence_err, seen_err, bound_err) = run_acp_fork_bootstrap(true, true).await;
+        assert!(seen_err.iter().any(|m| m == "session/fork"));
+        assert!(seen_err.iter().any(|m| m == "session/new"));
+        assert_eq!(fence_err.harness_session_id.as_deref(), Some("acp-new-3"));
+        assert_eq!(bound_err.as_deref(), Some("acp-new-3"));
+
+        let (fence_unsup, seen_unsup, bound_unsup) = run_acp_fork_bootstrap(false, false).await;
+        assert!(!seen_unsup.iter().any(|m| m == "session/fork"));
+        assert!(seen_unsup.iter().any(|m| m == "session/new"));
+        assert_eq!(fence_unsup.harness_session_id.as_deref(), Some("acp-new-3"));
+        assert_eq!(bound_unsup.as_deref(), Some("acp-new-3"));
+    }
 }

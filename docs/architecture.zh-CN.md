@@ -158,3 +158,8 @@
 - **统一产物预览与可移动分栏布局**：
   - `ArtifactCard` / `ArtifactList`（`apps/web/src/features/shared/ArtifactCard.tsx`）统一了公会白板（`PinnedArtifactsPane.tsx`）与伙伴详情（`ArtifactsTab.tsx`）的产物展示，结合后端 MIME 推断与嗅探（`crates/acr-core/src/artifact_fs.rs`），支持 Markdown、代码/文本、图片/视频/音频、严格沙盒隔离的 HTML 预览（`sandbox="allow-scripts"`、`referrerPolicy="no-referrer"`、纵深 `<meta>` CSP、「渲染预览 / 源代码」切换）以及卡片级一键全屏查看。
   - `PanelResizeHandle`（`apps/web/src/ui/primitives/PanelResizeHandle.tsx`）在 `GuildDrawer`（经 `drawerBounds.ts` 限制保留 `320px` 画布宽度）与铺满窗口的 `InspectorDrawer` 分栏视图（经 `splitLayout.ts` 约束边界并持久化至 `uiStore.inspectorSplitWidthPx`）中复用同一拖动分隔手柄。
+
+### 已知底层能力边界
+
+- **ACP / Antigravity（`agy`）单轮回退检查点**：Claude Code（`--resume-session-at` 与文件检查点）与 Codex（`thread/rollback`）均支持原生单轮回退。当前 ACP 协议尚未提供单轮对话回滚或文件检查点恢复接口，因此 ACP 伙伴暂不显示「撤销此轮」，待上游协议补充检查点能力（或引入可选 Git 快照）后再支持。
+- **仅限 PTY 的交互式终端命令**：`crates/acr-core/src/command_registry.rs` 中标记为 `PtyOnly` 的斜杠命令（如 `/login`、`/config`、`/doctor`、`/terminal-setup`、`/ide`）依赖完整伪终端（ConPTY/PTY 与终端模拟器）。结构化无头协议（`stream-json`、`app-server`、`acp --stdio`）本身不会返回可拦截的交互式命令，因此对话输入框暂不执行此类命令，建议改用系统终端或应用内置设置页（如内置 CLI 登录流程）。

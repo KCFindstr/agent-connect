@@ -1049,7 +1049,74 @@ impl CodexDriver {
                 effective_mode = ApprovalMode::AutoWorkspace;
             }
             let (approval_policy, sandbox, reviewer) = map_approval_mode(effective_mode);
-            let thread_resp = if let Some(resume) = &request.resume_binding {
+            let mut should_start_fresh = request.resume_binding.is_none();
+            let mut forked_resp = None;
+            if let Some(resume) = &request.resume_binding {
+                if resume.fork_session {
+                    let fid = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
+                    let fork_res = call_rpc_with_timeout(
+                        &writer,
+                        &pending_rpcs,
+                        fid.clone(),
+                        &CodexOutboundRequest {
+                            id: fid,
+                            method: "thread/fork",
+                            params: Some(ThreadIdOnlyParams {
+                                thread_id: resume.harness_session_id.clone(),
+                            }),
+                        },
+                        RPC_TIMEOUT,
+                        false,
+                        "thread/fork",
+                    )
+                    .await;
+                    match fork_res {
+                        Ok(resp) => forked_resp = Some(resp),
+                        Err(err) if is_codex_fork_fallback_error(&err) => {
+                            tracing::warn!(
+                                error = %err,
+                                source_thread = %resume.harness_session_id,
+                                "codex thread/fork unsupported or unavailable; falling back to thread/start"
+                            );
+                            should_start_fresh = true;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+
+            let thread_resp = if let Some(resp) = forked_resp {
+                resp
+            } else if should_start_fresh {
+                let sid = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
+                call_rpc_with_timeout(
+                    &writer,
+                    &pending_rpcs,
+                    sid.clone(),
+                    &CodexOutboundRequest {
+                        id: sid,
+                        method: "thread/start",
+                        params: Some(ThreadStartParams {
+                            cwd: Some(request.canonical_cwd.clone()),
+                            model: (!request.model_slug.is_empty())
+                                .then(|| request.model_slug.clone()),
+                            approval_policy: Some(approval_policy),
+                            approvals_reviewer: reviewer.map(String::from),
+                            sandbox: Some(sandbox.to_string()),
+                            developer_instructions: world_instructions,
+                            config: thread_config,
+                        }),
+                    },
+                    RPC_TIMEOUT,
+                    false,
+                    "thread/start",
+                )
+                .await?
+            } else {
+                let resume = request
+                    .resume_binding
+                    .as_ref()
+                    .expect("resume_binding present when not starting fresh");
                 let rid = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
                 call_rpc_with_timeout(
                     &writer,
@@ -1073,31 +1140,6 @@ impl CodexDriver {
                     RPC_TIMEOUT,
                     false,
                     "thread/resume",
-                )
-                .await?
-            } else {
-                let sid = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-                call_rpc_with_timeout(
-                    &writer,
-                    &pending_rpcs,
-                    sid.clone(),
-                    &CodexOutboundRequest {
-                        id: sid,
-                        method: "thread/start",
-                        params: Some(ThreadStartParams {
-                            cwd: Some(request.canonical_cwd.clone()),
-                            model: (!request.model_slug.is_empty())
-                                .then(|| request.model_slug.clone()),
-                            approval_policy: Some(approval_policy),
-                            approvals_reviewer: reviewer.map(String::from),
-                            sandbox: Some(sandbox.to_string()),
-                            developer_instructions: world_instructions,
-                            config: thread_config,
-                        }),
-                    },
-                    RPC_TIMEOUT,
-                    false,
-                    "thread/start",
                 )
                 .await?
             };
@@ -1127,9 +1169,10 @@ impl CodexDriver {
             let thread_id = thread_resp
                 .get("thread")
                 .and_then(|t| t.get("id"))
+                .or_else(|| thread_resp.get("threadId"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    DriverError::Protocol("codex thread/start response missing thread.id".into())
+                    DriverError::Protocol("codex thread response missing thread.id".into())
                 })?
                 .to_string();
             if let Some(model) = crate::health::model_field(
@@ -4479,5 +4522,133 @@ mod codex_skills_tests {
         let parsed = codex_skills(&resp, &req);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0.command_id, "skill:unity-cli");
+    }
+}
+
+fn is_codex_fork_fallback_error(err: &DriverError) -> bool {
+    match err {
+        DriverError::Unsupported(_) => true,
+        DriverError::Protocol(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("codex rpc error -32601")
+                || lower.contains("codex rpc error -32602")
+                || lower.contains("codex rpc error -320")
+                || lower.contains("not found")
+                || lower.contains("unsupported")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod fork_bootstrap_tests {
+    use super::*;
+    use crate::protocol::ResumeBinding;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn run_codex_fork_bootstrap(fail_fork: bool) -> (SessionFence, Vec<String>, Option<String>) {
+        let (client_out, server_in) = tokio::io::duplex(65536);
+        let (server_out, client_in) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut reader = BufReader::new(server_out).lines();
+            let mut writer = server_in;
+            let mut seen_methods = Vec::new();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let Some(method) = frame.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                seen_methods.push(method.to_string());
+                let Some(id) = frame.get("id").cloned() else {
+                    continue;
+                };
+                let reply = match method {
+                    "initialize" => json!({"id": id, "result": {"userAgent": "codex/test"}}),
+                    "thread/fork" => {
+                        assert_eq!(frame.pointer("/params/threadId").and_then(Value::as_str), Some("source-thread-1"));
+                        if fail_fork {
+                            json!({"id": id, "error": {"code": -32601, "message": "Method not found"}})
+                        } else {
+                            json!({"id": id, "result": {"thread": {"id": "forked-thread-2"}}})
+                        }
+                    }
+                    "thread/start" => {
+                        json!({"id": id, "result": {"thread": {"id": "fresh-thread-3"}}})
+                    }
+                    "skills/list" => json!({"id": id, "result": {"data": []}}),
+                    _ => json!({"id": id, "result": {}}),
+                };
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                writer.flush().await.unwrap();
+            }
+            seen_methods
+        });
+
+        let req = DriverLaunchRequest {
+            connection_id: "conn-codex-fork".into(),
+            seat_id: "seat-codex-fork".into(),
+            harness: HarnessKind::Codex,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: "/tmp/codex-fork".into(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            resume_binding: Some(ResumeBinding {
+                claude_fork: None,
+                harness_session_id: "source-thread-1".into(),
+                canonical_cwd: "/tmp/codex-fork".into(),
+                trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+                fork_session: true,
+            }),
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44100,
+            env_allowlist: BTreeMap::new(),
+        };
+        let (session, mut channels) = CodexDriver::new()
+            .spawn_with_duplex(req, "0.119.0".into(), 1, client_out, client_in, None)
+            .await
+            .expect("spawn codex fork duplex");
+        let fence = session.fence().clone();
+        let mut bound_sid = None;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), channels.control.recv()).await
+        {
+            if let DriverEvent::SessionBound {
+                harness_session_id, ..
+            } = ev.event
+            {
+                bound_sid = Some(harness_session_id);
+                break;
+            }
+        }
+        drop(session);
+        let seen = server.await.unwrap();
+        (fence, seen, bound_sid)
+    }
+
+    #[tokio::test]
+    async fn fork_session_calls_thread_fork_and_binds_new_thread_id() {
+        let (fence, seen, bound_sid) = run_codex_fork_bootstrap(false).await;
+        assert!(seen.iter().any(|m| m == "thread/fork"));
+        assert!(!seen.iter().any(|m| m == "thread/resume"));
+        assert_eq!(fence.harness_session_id.as_deref(), Some("forked-thread-2"));
+        assert_eq!(bound_sid.as_deref(), Some("forked-thread-2"));
+    }
+
+    #[tokio::test]
+    async fn fork_session_falls_back_to_thread_start_when_unsupported() {
+        let (fence, seen, bound_sid) = run_codex_fork_bootstrap(true).await;
+        assert!(seen.iter().any(|m| m == "thread/fork"));
+        assert!(seen.iter().any(|m| m == "thread/start"));
+        assert_eq!(fence.harness_session_id.as_deref(), Some("fresh-thread-3"));
+        assert_eq!(bound_sid.as_deref(), Some("fresh-thread-3"));
     }
 }

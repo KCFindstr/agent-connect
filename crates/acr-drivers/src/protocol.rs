@@ -233,11 +233,13 @@ pub struct ResumeBinding {
     pub harness_session_id: String,
     pub canonical_cwd: String,
     pub trust_profile: TrustProfile,
+    #[serde(default)]
+    pub fork_session: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeFork {
-    pub resume_at: String,
+    pub resume_at: Option<String>,
     pub session_id: String,
 }
 

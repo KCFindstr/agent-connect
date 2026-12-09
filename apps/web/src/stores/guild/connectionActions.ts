@@ -145,6 +145,8 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
   const credentialBoundaryReset = () => ({
     ...scopedCacheReset(),
     chatByThread: {},
+    chatCursorByThread: {},
+    loadingOlderByThread: {},
     activityHints: {},
     localRewardEvents: [],
   });
@@ -649,8 +651,10 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       get().confirmedEpoch === originEpoch;
     startedSecondaryKey = key;
     const ledgerDispatchGen = nextResourceGen();
-    const [chat, settings, ledgers, rewardEvents, companionDevices] = await Promise.all([
-      settle(client.getChatThreads(), {}),
+    const [chatPage, settings, ledgers, rewardEvents, companionDevices] = await Promise.all([
+      typeof client.getChatHistoryPage === "function"
+        ? settle(client.getChatHistoryPage(), { threads: {}, cursors: {} })
+        : settle(client.getChatThreads(), {}).then((threads) => ({ threads, cursors: {} as Record<string, number | null> })),
       settle(client.getSettings(), null),
       settle(client.getFourLedgers(), null),
       settle(client.listRewardEvents(), []),
@@ -721,7 +725,8 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
             ? { ...state.ledgers, rewardEvents: mergeRewardEvents(state.ledgers.rewardEvents, mergedRewards) }
             : null;
       return {
-        chatByThread: mergeThreads(chat, state.chatByThread),
+        chatByThread: mergeThreads(chatPage.threads, state.chatByThread),
+        chatCursorByThread: { ...state.chatCursorByThread, ...chatPage.cursors },
         settings,
         confirmedSettings: settings,
         // On Companion, authoritative remote policy comes ONLY from accepted snapshots; never overwritten by `/settings` (P1 #2).

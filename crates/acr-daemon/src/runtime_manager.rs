@@ -1738,6 +1738,7 @@ impl RuntimeManager {
                                 harness_session_id: sid,
                                 canonical_cwd: prev_cwd,
                                 trust_profile: prev_profile,
+                                fork_session: false,
                             };
                             self.resume_bindings
                                 .write()
@@ -1751,6 +1752,36 @@ impl RuntimeManager {
             }
         };
 
+        if prior_resume.is_none() {
+            match self.store.load_pending_seat_fork(&seat.seat_id).await {
+                Ok(Some(fork)) => {
+                    if fork.canonical_cwd == cwd && fork.trust_profile == trust_profile {
+                        prior_resume = Some(ResumeBinding {
+                            claude_fork: (seat.harness == HarnessKind::ClaudeCode).then(|| {
+                                acr_drivers::protocol::ClaudeFork {
+                                    resume_at: None,
+                                    session_id: fork.fork_id,
+                                }
+                            }),
+                            harness_session_id: fork.source_session,
+                            canonical_cwd: fork.canonical_cwd,
+                            trust_profile: fork.trust_profile,
+                            fork_session: true,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.settle_pre_send_failure(
+                        &op.op_id,
+                        &format!("Could not read pending seat fork: {error}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
         if seat.harness == HarnessKind::ClaudeCode {
             match self.store.pending_claude_rewind(&seat.seat_id).await {
                 Ok(Some(rewind)) => {
@@ -1761,7 +1792,7 @@ impl RuntimeManager {
                         prior_resume = match (prior_resume, rewind.resume_at) {
                             (Some(mut binding), Some(resume_at)) => {
                                 binding.claude_fork = Some(acr_drivers::protocol::ClaudeFork {
-                                    resume_at,
+                                    resume_at: Some(resume_at),
                                     session_id: rewind.fork_id,
                                 });
                                 Some(binding)
@@ -2126,10 +2157,14 @@ impl RuntimeManager {
             snapshot.rewind = Some(rewind_support(seat.harness));
         }
         if let Some(ref native_sid) = fence.harness_session_id {
-            let _ = self
+            if self
                 .store
                 .bind_harness_session_id(&fence.connection_id, native_sid)
-                .await;
+                .await
+                .is_ok()
+            {
+                let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+            }
         }
 
         // Register live session so concurrent approval decisions and turn interrupts route
@@ -2508,10 +2543,14 @@ impl RuntimeManager {
                         canonical_cwd,
                         ..
                     } => {
-                        let _ = self
+                        if self
                             .store
                             .bind_harness_session_id(&fence.connection_id, &harness_session_id)
-                            .await;
+                            .await
+                            .is_ok()
+                        {
+                            let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+                        }
                         conversation = Some(harness_session_id.clone());
                         if let Some(handle) =
                             self.live_sessions.write().await.get_mut(&seat.seat_id)
@@ -2528,6 +2567,7 @@ impl RuntimeManager {
                                 harness_session_id,
                                 canonical_cwd,
                                 trust_profile,
+                                fork_session: false,
                             },
                         );
                     }
@@ -3229,6 +3269,9 @@ impl RuntimeManager {
                         .await;
                 }
             }
+            if conversation.is_some() {
+                let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
+            }
             if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
                 broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
             }
@@ -3279,6 +3322,9 @@ impl RuntimeManager {
                     .finish_claude_rewind(&seat.seat_id, session_id)
                     .await;
             }
+        }
+        if conversation.is_some() {
+            let _ = self.store.clear_pending_seat_fork(&seat.seat_id).await;
         }
         if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
             broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
@@ -3496,14 +3542,18 @@ impl RuntimeManager {
                 if tokio::time::Instant::now() >= deadline {
                     return;
                 }
-                let _ = self
+                if self
                     .store
                     .bind_harness_session_id_before_deadline(
                         &fence.connection_id,
                         &harness_session_id,
                         Some(deadline),
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    let _ = self.store.clear_pending_seat_fork(&seat_id).await;
+                }
                 if tokio::time::Instant::now() >= deadline {
                     return;
                 }
@@ -3514,6 +3564,7 @@ impl RuntimeManager {
                         harness_session_id,
                         canonical_cwd,
                         trust_profile,
+                        fork_session: false,
                     },
                 );
             }
@@ -4271,6 +4322,24 @@ impl RuntimeManager {
                         harness_session_id: session_id,
                         canonical_cwd: prior_cwd,
                         trust_profile: prior_profile,
+                        fork_session: false,
+                    });
+                }
+            } else if let Some(fork) = self.store.load_pending_seat_fork(&seat.seat_id).await? {
+                if Some(fork.canonical_cwd.as_str()) == cwd.as_deref()
+                    && fork.trust_profile == trust_profile
+                {
+                    resume = Some(ResumeBinding {
+                        claude_fork: (seat.harness == HarnessKind::ClaudeCode).then(|| {
+                            acr_drivers::protocol::ClaudeFork {
+                                resume_at: None,
+                                session_id: fork.fork_id,
+                            }
+                        }),
+                        harness_session_id: fork.source_session,
+                        canonical_cwd: fork.canonical_cwd,
+                        trust_profile: fork.trust_profile,
+                        fork_session: true,
                     });
                 }
             }
@@ -5873,6 +5942,7 @@ impl RuntimeManager {
                     harness_session_id: session_id.clone(),
                     canonical_cwd: prior_cwd.clone(),
                     trust_profile: trust,
+                    fork_session: false,
                 }),
                 mcp_config_path: None,
                 world_skill_dir: None,

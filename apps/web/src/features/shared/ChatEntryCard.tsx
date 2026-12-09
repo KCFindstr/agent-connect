@@ -1,7 +1,7 @@
 /** One chat timeline entry: messages, thinking, collapsible tool calls & diffs, inter-agent cards, command results. */
-import { ArrowDownLeft, ArrowUpRight, ListChecks, Terminal, Wrench } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, Check, Copy, ListChecks, Pencil, RotateCcw, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -34,9 +34,74 @@ import { countWork, describeWork, formatElapsed, liveStatus, liveStatusText } fr
 const TOOL_TONE: Readonly<Record<ToolCallStatus, JewelTone>> = { running: "sky", succeeded: "mint", failed: "rose" };
 const RESULT_TONE: Readonly<Record<ChatTone, JewelTone>> = { info: "sky", success: "mint", warning: "gold", danger: "rose" };
 
-function MessageView({ entry, actions, richContext }: { entry: ChatMessageEntry; actions?: ReactNode; richContext?: MarkdownRichContext }): ReactElement {
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to legacy textarea copy when clipboard API is unavailable.
+  }
+  if (typeof document === "undefined" || !document.body) return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.opacity = "0";
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
+}
+
+const MESSAGE_ACTION_BTN_CLASS =
+  "inline-flex cursor-pointer items-center gap-1 rounded-md border border-gold/40 bg-parchment-elevated/90 px-1.5 py-0.5 text-[10px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink";
+
+function MessageView({
+  entry,
+  actions,
+  richContext,
+  onRetryMessage,
+  onEditResendMessage,
+}: {
+  entry: ChatMessageEntry;
+  actions?: ReactNode;
+  richContext?: MarkdownRichContext;
+  onRetryMessage?: (entry: ChatMessageEntry) => void;
+  onEditResendMessage?: (entry: ChatMessageEntry) => void;
+}): ReactElement {
   const { t } = useI18n();
   const { relative } = useFormatters();
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    const ok = await copyTextToClipboard(entry.text);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1500);
+  }, [entry.text]);
+
   if (entry.author === "system") {
     return (
       <div className="mx-auto max-w-[92%] rounded-full bg-vellum px-2.5 py-0.5 text-center text-ink-soft">
@@ -46,14 +111,77 @@ function MessageView({ entry, actions, richContext }: { entry: ChatMessageEntry;
   }
   const human = entry.author === "human";
   const attachments = entry.attachments ?? [];
+  const canCopy = entry.text.trim().length > 0;
+  const canRetry =
+    human &&
+    Boolean(onRetryMessage) &&
+    (entry.delivery === "failed" ||
+      entry.delivery === "canceled" ||
+      entry.delivery === "unknown" ||
+      entry.turnStatus === "failed" ||
+      entry.turnStatus === "interrupted");
+  const canEditResend = human && Boolean(onEditResendMessage) && entry.text.trim().length > 0 && entry.delivery !== "sending";
+  const hasToolbar = canCopy || canRetry || canEditResend;
+
+  const hoverToolbar = hasToolbar ? (
+    <span
+      className={cx(
+        "inline-flex items-center gap-1 transition-opacity",
+        copied ? "opacity-100" : "opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100",
+      )}
+    >
+      {canCopy ? (
+        <button
+          type="button"
+          onClick={() => void handleCopy()}
+          aria-label={copied ? t("chat.message.copied") : t("chat.message.copy")}
+          title={copied ? t("chat.message.copied") : t("chat.message.copy")}
+          className={cx(
+            "inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-bold transition-colors",
+            copied
+              ? "border-mint/60 bg-mint/15 text-mint-deep"
+              : "border-gold/40 bg-parchment-elevated/90 text-ink-soft hover:border-gold hover:bg-vellum hover:text-ink",
+          )}
+        >
+          {copied ? <Check size={11} strokeWidth={2.5} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
+          {copied ? <span>{t("chat.message.copied")}</span> : null}
+        </button>
+      ) : null}
+      {canRetry && onRetryMessage ? (
+        <button
+          type="button"
+          onClick={() => onRetryMessage(entry)}
+          aria-label={t("chat.message.retry")}
+          title={t("chat.message.retry")}
+          className={MESSAGE_ACTION_BTN_CLASS}
+        >
+          <RotateCcw size={11} aria-hidden="true" />
+        </button>
+      ) : null}
+      {canEditResend && onEditResendMessage ? (
+        <button
+          type="button"
+          onClick={() => onEditResendMessage(entry)}
+          aria-label={t("chat.message.editResend")}
+          title={t("chat.message.editResend")}
+          className={MESSAGE_ACTION_BTN_CLASS}
+        >
+          <Pencil size={11} aria-hidden="true" />
+        </button>
+      ) : null}
+    </span>
+  ) : null;
+
   return (
-    <div className={cx("flex max-w-[92%] flex-col gap-1", human ? "self-end items-end" : "self-start")}>
-      <span className="flex items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted">
+    <div className={cx("group/msg flex max-w-[92%] flex-col gap-1", human ? "self-end items-end" : "self-start")}>
+      <div className={cx("flex flex-wrap items-center gap-1 px-1 text-[10.5px] leading-none font-bold text-ink-muted", human && "justify-end")}>
+        {human ? hoverToolbar : null}
         {actions}
         <span>
           {human ? t("chat.guildMaster") : entry.authorLabel} · {relative(entry.createdAt)}
         </span>
-      </span>
+        {!human ? hoverToolbar : null}
+      </div>
       {entry.text.trim() === "" && attachments.length > 0 ? null : (
         <div
           className={cx(
@@ -308,9 +436,19 @@ export interface ChatEntryCardProps {
   endedAt?: string | null;
   /** This is the running tail of a streaming turn. */
   live?: boolean;
+  onRetryMessage?: (entry: ChatMessageEntry) => void;
+  onEditResendMessage?: (entry: ChatMessageEntry) => void;
 }
 
-export function ChatEntryCard({ entry, actions, richContext, endedAt = null, live = false }: ChatEntryCardProps): ReactElement {
+export function ChatEntryCard({
+  entry,
+  actions,
+  richContext,
+  endedAt = null,
+  live = false,
+  onRetryMessage,
+  onEditResendMessage,
+}: ChatEntryCardProps): ReactElement {
   if (richContext && "seatId" in entry && entry.seatId) {
     richContext = { ...richContext, seatId: entry.seatId };
   }
@@ -322,7 +460,15 @@ export function ChatEntryCard({ entry, actions, richContext, endedAt = null, liv
     case "status":
       return <></>;
     case "message":
-      return <MessageView entry={entry} actions={actions} richContext={richContext} />;
+      return (
+        <MessageView
+          entry={entry}
+          actions={actions}
+          richContext={richContext}
+          onRetryMessage={onRetryMessage}
+          onEditResendMessage={onEditResendMessage}
+        />
+      );
     case "tool_call":
       return <ToolCallView entry={entry} />;
     case "diff":

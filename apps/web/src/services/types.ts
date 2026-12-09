@@ -1,7 +1,7 @@
-import type { FileDiff, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
+import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "@acr/shared-types";
 import type { CausalChain, ChainQuery, DaemonEvent, InboxKind, InboxState, StoppedChains } from "@acr/shared-types";
 import type { AccountQuotaRecord, ActivityPageQuery, AppDiagnostics, ApprovalHistoryQuery, ApprovalHistoryRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, SeatBriefing, TranscriptQuery, TurnQuery, TurnRow, TurnStats, TurnTranscript, UsageQuery, UsageRow } from "@acr/shared-types";
-import type { ApprovalModeOutcome, CreateSeatPresetDraft, ProjectTrustInspection, SeatDraft, SeatPreset, SeatPresetDraft, UpdateSeatPatch } from "@acr/shared-types";
+import type { ApprovalModeOutcome, CreateSeatPresetDraft, ForkSeatRequest, ProjectTrustInspection, SeatDraft, SeatPreset, SeatPresetDraft, UpdateSeatPatch } from "@acr/shared-types";
 import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RestoreSeatRequest, RunProjectAction, SaveProjectAction } from "@acr/shared-types";
 import type { SeatRelocationRequest } from "@acr/shared-types";
 export type { SeatRelocationRequest, SeatRelocationStrategy } from "@acr/shared-types";
@@ -439,10 +439,13 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   getTurnFileDiff(query: TurnFileDiffQuery): Promise<FileDiff>;
   getWorkingTreeChanges(query: WorkingTreeQuery): Promise<WorkingTreeChanges>;
   getWorkingTreeFileDiff(query: WorkingTreeFileQuery): Promise<FileDiff>;
+  listGitBranches(query: WorkingTreeQuery): Promise<GitBranchInfo[]>;
+  runGitAction(request: Omit<GitActionRequest, "expectedDaemonEpoch">): Promise<GitActionResult>;
   searchProjectFiles(request: SearchProjectFilesRequest): Promise<SearchProjectFilesResult>;
   setSeatAwake(seatId: SeatId, awake: boolean): Promise<void>;
   stopSeatBackgroundTasks(seatId: SeatId): Promise<void>;
   createSeat(draft: SeatDraft, clientRequestId: string): Promise<SeatInstance>;
+  forkSeat(request: Omit<ForkSeatRequest, "expectedDaemonEpoch">): Promise<SeatInstance>;
   updateSeat(seatId: SeatId, patch: UpdateSeatPatch): Promise<SeatInstance>;
   retireSeat(seatId: SeatId): Promise<SeatInstance>;
   listRetiredSeats(projectId: ProjectId): Promise<SeatInstance[]>;
@@ -546,6 +549,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   createPairingChallenge(payload: CreatePairingChallengePayload): Promise<CreatePairingChallengeResponse>;
   /** Seeded chat history (demo); real transports stream chat once the event bus lands. */
   getChatThreads(): Promise<ChatThreads>;
+  getChatHistoryPage(query?: { threadKey?: string; beforeSeq?: number; limit?: number }): Promise<{ threads: ChatThreads; cursors: Record<string, number | null> }>;
   openPreviewWebview(payload: OpenPreviewWebviewPayload): Promise<void>;
   closePreviewWebview(previewId: string): Promise<void>;
   subscribe(listener: DaemonClientListener): () => void;

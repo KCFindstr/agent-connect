@@ -86,6 +86,15 @@ pub enum SeatWorkspaceLookup {
     NoBinding,
 }
 
+/// Durable one-shot native fork instruction consumed on the target seat's first launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSeatFork {
+    pub source_session: String,
+    pub canonical_cwd: String,
+    pub trust_profile: TrustProfile,
+    pub fork_id: String,
+}
+
 pub(crate) async fn list_seats_tx(
     conn: &mut sqlx::SqliteConnection,
 ) -> CoreResult<Vec<SeatInstance>> {
@@ -1153,6 +1162,67 @@ impl SqliteStore {
                 "harness session closed or replaced",
             ));
         }
+        Ok(())
+    }
+
+    pub async fn record_pending_seat_fork(
+        &self,
+        seat_id: &str,
+        fork: &PendingSeatFork,
+    ) -> CoreResult<()> {
+        sqlx::query(
+            "INSERT INTO pending_seat_forks (seat_id, source_session, canonical_cwd, trust_profile, fork_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(seat_id) DO UPDATE SET
+                source_session = excluded.source_session,
+                canonical_cwd = excluded.canonical_cwd,
+                trust_profile = excluded.trust_profile,
+                fork_id = excluded.fork_id,
+                created_at = excluded.created_at",
+        )
+        .bind(seat_id)
+        .bind(&fork.source_session)
+        .bind(&fork.canonical_cwd)
+        .bind(enum_str(&fork.trust_profile)?)
+        .bind(&fork.fork_id)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(seat_storage_error)?;
+        Ok(())
+    }
+
+    pub async fn load_pending_seat_fork(
+        &self,
+        seat_id: &str,
+    ) -> CoreResult<Option<PendingSeatFork>> {
+        let row = sqlx::query(
+            "SELECT source_session, canonical_cwd, trust_profile, fork_id
+             FROM pending_seat_forks
+             WHERE seat_id = ?",
+        )
+        .bind(seat_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(seat_storage_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let profile_raw: String = row.try_get("trust_profile").map_err(seat_storage_error)?;
+        Ok(Some(PendingSeatFork {
+            source_session: row.try_get("source_session").map_err(seat_storage_error)?,
+            canonical_cwd: row.try_get("canonical_cwd").map_err(seat_storage_error)?,
+            trust_profile: parse_enum(&profile_raw)?,
+            fork_id: row.try_get("fork_id").map_err(seat_storage_error)?,
+        }))
+    }
+
+    pub async fn clear_pending_seat_fork(&self, seat_id: &str) -> CoreResult<()> {
+        sqlx::query("DELETE FROM pending_seat_forks WHERE seat_id = ?")
+            .bind(seat_id)
+            .execute(&self.pool)
+            .await
+            .map_err(seat_storage_error)?;
         Ok(())
     }
 }

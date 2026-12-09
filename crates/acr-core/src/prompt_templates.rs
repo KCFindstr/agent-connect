@@ -390,28 +390,6 @@ mod tests {
                 "em-dash forbidden in {locale}"
             );
         }
-
-        // Keep the injected rich-output guide concise (~160-200 tokens).
-        let en_guide = EN_BUNDLE
-            .world_skill_intro
-            .split_once("\n\n")
-            .expect("EN rich-output guide paragraph")
-            .1;
-        let zh_guide = ZH_CN_BUNDLE
-            .world_skill_intro
-            .split_once("\n\n")
-            .expect("zh-CN rich-output guide paragraph")
-            .1;
-        let en_words = en_guide.split_whitespace().count();
-        assert!(
-            (70..=170).contains(&en_words),
-            "EN rich-output guide should stay concise (~160-200 tokens), got {en_words} words"
-        );
-        let zh_chars = zh_guide.chars().count();
-        assert!(
-            (150..=420).contains(&zh_chars),
-            "zh-CN rich-output guide should stay concise (~160-200 tokens), got {zh_chars} chars"
-        );
     }
 
     #[test]

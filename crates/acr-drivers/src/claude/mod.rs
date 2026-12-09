@@ -362,7 +362,7 @@ impl ClaudeCodeDriver {
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with_launch_profile<R, W>(
         &self,
-        request: DriverLaunchRequest,
+        mut request: DriverLaunchRequest,
         verified_cli_version: String,
         policy_revision: i64,
         stdout: R,
@@ -374,6 +374,14 @@ impl ClaudeCodeDriver {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        if let Some(resume) = &mut request.resume_binding {
+            if resume.fork_session && resume.claude_fork.is_none() {
+                resume.claude_fork = Some(crate::protocol::ClaudeFork {
+                    resume_at: None,
+                    session_id: Uuid::new_v4().to_string(),
+                });
+            }
+        }
         const MAX_PRE_BIND_EVENTS: usize = 256;
         const MAX_STAGED_ACK_CONTROL: usize = 128;
         const MAX_STAGED_ACK_DELTAS: usize = 128;
@@ -1010,7 +1018,12 @@ impl ClaudeCodeDriver {
         let verified_session_id = request
             .resume_binding
             .as_ref()
-            .map(|r| r.harness_session_id.clone())
+            .map(|r| {
+                r.claude_fork.as_ref().map_or_else(
+                    || r.harness_session_id.clone(),
+                    |fork| fork.session_id.clone(),
+                )
+            })
             .or_else(|| {
                 init_resp
                     .get("session_id")
@@ -1348,12 +1361,19 @@ fn build_claude_launch_args_for_profile(
         args.push("--resume".to_string());
         args.push(resume.harness_session_id.clone());
         if let Some(fork) = &resume.claude_fork {
+            if let Some(resume_at) = &fork.resume_at {
+                args.extend(["--resume-session-at".into(), resume_at.clone()]);
+            }
             args.extend([
-                "--resume-session-at".into(),
-                fork.resume_at.clone(),
                 "--fork-session".into(),
                 "--session-id".into(),
                 fork.session_id.clone(),
+            ]);
+        } else if resume.fork_session {
+            args.extend([
+                "--fork-session".into(),
+                "--session-id".into(),
+                Uuid::new_v4().to_string(),
             ]);
         }
     }
@@ -1452,8 +1472,16 @@ impl AgentDriver for ClaudeCodeDriver {
 
     async fn prepare_launch(
         &self,
-        request: DriverLaunchRequest,
+        mut request: DriverLaunchRequest,
     ) -> DriverResult<VerifiedLaunchPlan> {
+        if let Some(resume) = &mut request.resume_binding {
+            if resume.fork_session && resume.claude_fork.is_none() {
+                resume.claude_fork = Some(crate::protocol::ClaudeFork {
+                    resume_at: None,
+                    session_id: Uuid::new_v4().to_string(),
+                });
+            }
+        }
         let resolved = self.resolve_executable()?;
         let (cli_version, schema_hash) = self
             .probe()
@@ -2674,6 +2702,7 @@ mod project_settings_tests {
                 harness_session_id: "fixture".into(),
                 canonical_cwd: "fixture workspace".into(),
                 trust_profile: TrustProfile::UserTrusted,
+                fork_session: false,
             }),
             mcp_config_path: None,
             world_skill_dir: None,
@@ -2723,6 +2752,49 @@ mod project_settings_tests {
         assert!(untrusted
             .windows(2)
             .any(|pair| pair == ["--mcp-config", "owner-only-mcp.json"]));
+    }
+
+    #[test]
+    fn full_session_fork_args_omit_resume_session_at() {
+        let mut req = request();
+        req.resume_binding = Some(ResumeBinding {
+            claude_fork: Some(crate::protocol::ClaudeFork {
+                resume_at: None,
+                session_id: "forked-uuid-1".into(),
+            }),
+            harness_session_id: "source-sid".into(),
+            canonical_cwd: "fixture workspace".into(),
+            trust_profile: TrustProfile::UserTrusted,
+            fork_session: true,
+        });
+        let args = build_claude_launch_args(&req);
+        assert!(args.windows(2).any(|p| p == ["--resume", "source-sid"]));
+        assert!(args.iter().any(|a| a == "--fork-session"));
+        assert!(args
+            .windows(2)
+            .any(|p| p == ["--session-id", "forked-uuid-1"]));
+        assert!(!args.iter().any(|a| a == "--resume-session-at"));
+
+        let mut auto_req = request();
+        auto_req.resume_binding = Some(ResumeBinding {
+            claude_fork: None,
+            harness_session_id: "source-sid".into(),
+            canonical_cwd: "fixture workspace".into(),
+            trust_profile: TrustProfile::UserTrusted,
+            fork_session: true,
+        });
+        let auto_args = build_claude_launch_args(&auto_req);
+        assert!(auto_args
+            .windows(2)
+            .any(|p| p == ["--resume", "source-sid"]));
+        assert!(auto_args.iter().any(|a| a == "--fork-session"));
+        let sid = auto_args
+            .windows(2)
+            .find(|p| p[0] == "--session-id")
+            .map(|p| p[1].as_str())
+            .expect("auto-generated --session-id");
+        assert!(Uuid::parse_str(sid).is_ok());
+        assert!(!auto_args.iter().any(|a| a == "--resume-session-at"));
     }
 
     #[test]

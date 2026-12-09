@@ -103,6 +103,30 @@ impl DaemonHandle {
         let git = ReviewGit::open(folder).await?.ok_or_else(file_not_found)?;
         git.file_diff(&query.path).await
     }
+
+    pub async fn list_git_branches(
+        &self,
+        principal: &Principal,
+        query: &WorkingTreeQuery,
+    ) -> CoreResult<Vec<GitBranchInfo>> {
+        self.require_desktop(principal, None)?;
+        let folder = self
+            .mention_folder(&query.project_id, query.seat_id.as_deref())
+            .await?;
+        crate::git_actions::list_git_branches(folder).await
+    }
+
+    pub async fn run_git_action(
+        &self,
+        principal: &Principal,
+        request: GitActionRequest,
+    ) -> CoreResult<GitActionResult> {
+        self.require_desktop(principal, Some(request.expected_daemon_epoch))?;
+        let folder = self
+            .mention_folder(&request.tree.project_id, request.tree.seat_id.as_deref())
+            .await?;
+        crate::git_actions::run_git_action(folder, request.action).await
+    }
 }
 
 pub(crate) fn file_not_found() -> CoreError {
@@ -222,5 +246,47 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn git_actions_and_branches_enforce_desktop_only_and_epoch() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+        let query = WorkingTreeQuery {
+            project_id: "missing-project".into(),
+            seat_id: None,
+        };
+        let agent = Principal::SeatMcp {
+            seat_id: "seat".into(),
+            connection_id: "fixture".into(),
+        };
+        assert_eq!(
+            daemon
+                .list_git_branches(&agent, &query)
+                .await
+                .unwrap_err()
+                .to_wire_rejection()
+                .code,
+            RejectionCode::Forbidden
+        );
+        let stale_req = GitActionRequest {
+            tree: query,
+            action: GitAction::StageAll,
+            expected_daemon_epoch: daemon.daemon_epoch() + 1,
+        };
+        assert_eq!(
+            daemon
+                .run_git_action(&agent, stale_req.clone())
+                .await
+                .unwrap_err()
+                .to_wire_rejection()
+                .code,
+            RejectionCode::Forbidden
+        );
+        assert!(daemon
+            .run_git_action(&Principal::Desktop, stale_req)
+            .await
+            .is_err());
     }
 }

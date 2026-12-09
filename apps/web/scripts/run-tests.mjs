@@ -13,10 +13,6 @@ const server = await createServer({
 });
 
 try {
-  const portraitMod = await server.ssrLoadModule("/src/ui/primitives/CharacterPortraitFrame.test.tsx");
-  const portraitRes = portraitMod.runCharacterPortraitFrameTests();
-  console.log(`PASS CharacterPortraitFrame.test.tsx (${portraitRes.passed} groups)`);
-
   const themeMod = await server.ssrLoadModule("/src/ui/lib/theme.test.ts");
   const themeRes = themeMod.runThemeTests();
   console.log(`PASS theme.test.ts (${themeRes.passed} groups)`);
@@ -95,8 +91,17 @@ try {
   const draftsMod = await server.ssrLoadModule("/src/features/inspector/composer/drafts.test.ts");
   console.log(`PASS drafts.test.ts (${draftsMod.runDraftsTests().passed} groups)`);
 
+  const promptHistoryMod = await server.ssrLoadModule("/src/features/inspector/composer/promptHistory.test.ts");
+  console.log(`PASS promptHistory.test.ts (${promptHistoryMod.runPromptHistoryTests()} groups)`);
+
+  const largePasteMod = await server.ssrLoadModule("/src/features/inspector/composer/largePaste.test.ts");
+  console.log(`PASS largePaste.test.ts (${largePasteMod.runLargePasteTests()} groups)`);
+
   const diffHunkMod = await server.ssrLoadModule("/src/features/shared/diffHunkModel.test.ts");
   console.log(`PASS diffHunkModel.test.ts (${diffHunkMod.runDiffHunkModelTests().passed} groups)`);
+
+  const exportConvMod = await server.ssrLoadModule("/src/features/shared/exportConversation.test.ts");
+  console.log(`PASS exportConversation.test.ts (${exportConvMod.runExportConversationTests()} groups)`);
 
   const workSummaryMod = await server.ssrLoadModule("/src/features/shared/workSummary.test.ts");
   console.log(`PASS workSummary.test.ts (${workSummaryMod.runWorkSummaryTests().passed} groups)`);

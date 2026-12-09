@@ -65,6 +65,16 @@ import {
   tryAcquireDraftSendLock,
   writeDraft,
 } from "./drafts";
+import { createPastedTextFile, shouldConvertPasteToFile } from "./largePaste";
+import {
+  clearStashedDraft,
+  getPromptHistory,
+  getStashedDraft,
+  popStashedDraft,
+  recordPromptHistory,
+  stashDraft,
+  subscribeStashedDraft,
+} from "./promptHistory";
 import { useAttachments } from "./useAttachments";
 import { useProjectFiles } from "./useProjectFiles";
 
@@ -182,6 +192,9 @@ export interface ComposerController {
   previewMention: (seatId: SeatId | null) => void;
   /** Replace the whole draft (starter templates) and park the caret at its end; ignored mid-IME composition. */
   prefill: (text: string) => void;
+  stashedDraft: string | null;
+  restoreStashedDraft: () => void;
+  discardStashedDraft: () => void;
   submit: () => void;
   sendPlain: () => void;
   inputProps: CompositionHandlers & {
@@ -200,11 +213,22 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const ime = useImeGuard();
   const draft = draftKey(surface, target);
+  const threadKey = draft;
   useEffect(() => subscribeComposerFocus(draft, () => textareaRef.current?.focus()), [draft]);
   // Shared draft state and send lock keep split composers on the same conversation in sync.
   const draftState = useSyncExternalStore(subscribeDrafts, () => readDraft(draft));
   const value = draftState.text;
   const busy = useSyncExternalStore(subscribeDrafts, () => isDraftSending(draft));
+  const stashedDraft = useSyncExternalStore(subscribeStashedDraft, () => getStashedDraft(threadKey));
+  const historyIndexRef = useRef<number | null>(null);
+  const draftBeforeHistoryRef = useRef<string>("");
+  const resetHistoryBrowse = useCallback((): void => {
+    historyIndexRef.current = null;
+    draftBeforeHistoryRef.current = "";
+  }, []);
+  useEffect(() => {
+    resetHistoryBrowse();
+  }, [threadKey, resetHistoryBrowse]);
   const [caret, setCaret] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
@@ -342,11 +366,11 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   }, [spotlightSeatId, originSeatId, setMentionTarget]);
   useEffect(() => () => setMentionTarget(null), [setMentionTarget]);
 
-  const applyValue = useCallback((next: string, nextCaret: number): void => {
+  const applyValue = useCallback((next: string, nextCaret: number, dismissSuggestions = false): void => {
     writeDraft(draft, { text: next });
     setCaret(nextCaret);
     setActiveIndex(0);
-    setDismissed(false);
+    setDismissed(dismissSuggestions);
     requestAnimationFrame(() => {
       const element = textareaRef.current;
       if (!element) return;
@@ -359,21 +383,23 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     (entry: CommandEntry): void => {
       const args = argumentSpan(value)?.argText ?? "";
       const next = `${entry.nativeSpelling} ${args}`;
+      resetHistoryBrowse();
       setSelected({ commandId: entry.commandId, catalogRevision: catalog?.catalogRevision ?? 0, spelling: entry.nativeSpelling });
       setAmbiguous(null);
       applyValue(next, next.length);
     },
-    [value, catalog, applyValue],
+    [value, catalog, applyValue, resetHistoryBrowse],
   );
 
   const acceptMention = useCallback(
     (entry: MentionDirectoryEntry): void => {
       if (token.kind !== "mention") return;
       const next = replaceRange(value, token.start, token.end, `@${entry.handle} `);
+      resetHistoryBrowse();
       setHoverSeatId(null);
       applyValue(next.value, next.caret);
     },
-    [token, value, applyValue],
+    [token, value, applyValue, resetHistoryBrowse],
   );
 
   // The draft as last rendered, for mentions that arrive after a file dialog or a drop.
@@ -389,10 +415,11 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       const { value: text, caret: at } = latest.current;
       const next = withMentions(text, from ?? at, to ?? from ?? at, paths);
       // Written at once: the panel may have closed while the file dialog was open.
+      resetHistoryBrowse();
       writeDraft(draft, { text: next.value, mentions: [...readDraft(draft).mentions, ...paths] });
       applyValue(next.value, next.caret);
     },
-    [applyValue, draft],
+    [applyValue, draft, resetHistoryBrowse],
   );
   useEffect(() => {
     mentionsRef.current = (paths) => insertMentions(paths);
@@ -419,11 +446,12 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         });
         return;
       }
+      resetHistoryBrowse();
       addDraftArtifactMention(draft, toArtifactDraftRef(artifact));
       setHoverSeatId(null);
       applyValue(result.value, result.caret);
     },
-    [token, value, draft, applyValue, t],
+    [token, value, draft, applyValue, t, resetHistoryBrowse],
   );
 
   const acceptCompletion = useCallback(
@@ -433,21 +461,40 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       const start = current.offset + Math.max(0, Math.min(candidate.replaceStart, current.argText.length));
       const end = current.offset + Math.max(0, Math.min(candidate.replaceEnd, current.argText.length));
       const next = replaceRange(value, start, Math.max(start, end), candidate.value);
+      resetHistoryBrowse();
       setCompletions([]);
       applyValue(next.value, next.caret);
     },
-    [value, applyValue],
+    [value, applyValue, resetHistoryBrowse],
   );
 
   const prefill = useCallback(
     (text: string): void => {
       if (ime.composingRef.current) return;
+      resetHistoryBrowse();
       setSelected(null);
       setAmbiguous(null);
       applyValue(text, text.length);
     },
-    [ime.composingRef, applyValue],
+    [ime.composingRef, applyValue, resetHistoryBrowse],
   );
+
+  const restoreStashedDraft = useCallback((): void => {
+    const popped = popStashedDraft(threadKey);
+    if (popped === null) return;
+    const current = readDraft(draft).text;
+    if (current.trim().length > 0) {
+      stashDraft(threadKey, current);
+    }
+    resetHistoryBrowse();
+    setSelected(null);
+    setAmbiguous(null);
+    applyValue(popped, popped.length);
+  }, [threadKey, draft, resetHistoryBrowse, applyValue]);
+
+  const discardStashedDraft = useCallback((): void => {
+    clearStashedDraft(threadKey);
+  }, [threadKey]);
 
   const ready = attachments.files.every(({ state, kind }) => state === "ready" && handover(options, kind) !== "none");
   const empty = value.trim() === "" && attachments.files.length === 0 && !hasReviewContext(draftState);
@@ -476,6 +523,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         return;
       }
       const selection = selected;
+      resetHistoryBrowse();
       applyValue("", 0);
       setSelected(null);
       let ok = false;
@@ -542,13 +590,27 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
           setSelected((current) => current ?? selection);
         }
       }
-      if (ok) onSubmitted?.();
+      if (ok) {
+        recordPromptHistory(threadKey, written);
+        onSubmitted?.();
+      }
     },
-    [ready, invocation, selected, applyValue, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, options, projectId, talks, t],
+    [ready, invocation, selected, applyValue, resetHistoryBrowse, commandSeatId, invokeSlashCommand, submitPrompt, target, onSubmitted, attachments, picked, draft, threadKey, options, projectId, talks, t],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (ime.isComposing(event)) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      if (value.trim().length > 0) {
+        stashDraft(threadKey, value);
+        resetHistoryBrowse();
+        setSelected(null);
+        setAmbiguous(null);
+        applyValue("", 0);
+      }
+      return;
+    }
     if (suggestions && itemCount > 0) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
@@ -607,6 +669,56 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
         }
       }
     }
+    if (
+      !(suggestions && itemCount > 0) &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      const selectionStart = event.currentTarget.selectionStart ?? 0;
+      const selectionEnd = event.currentTarget.selectionEnd ?? selectionStart;
+      if (event.key === "ArrowUp") {
+        const onFirstLine = selectionStart === selectionEnd && !value.slice(0, selectionStart).includes("\n");
+        if (value.length === 0 || onFirstLine) {
+          const history = getPromptHistory(threadKey);
+          if (history.length > 0) {
+            event.preventDefault();
+            if (historyIndexRef.current === null) {
+              draftBeforeHistoryRef.current = value;
+              const nextIndex = history.length - 1;
+              historyIndexRef.current = nextIndex;
+              const nextText = history[nextIndex]!;
+              applyValue(nextText, nextText.length, true);
+            } else if (historyIndexRef.current > 0) {
+              const nextIndex = historyIndexRef.current - 1;
+              historyIndexRef.current = nextIndex;
+              const nextText = history[nextIndex]!;
+              applyValue(nextText, nextText.length, true);
+            }
+            return;
+          }
+        }
+      } else {
+        const currentIndex = historyIndexRef.current;
+        if (currentIndex !== null && selectionStart === selectionEnd && !value.slice(selectionEnd).includes("\n")) {
+          event.preventDefault();
+          const history = getPromptHistory(threadKey);
+          if (currentIndex + 1 < history.length) {
+            const nextIndex = currentIndex + 1;
+            historyIndexRef.current = nextIndex;
+            const nextText = history[nextIndex]!;
+            applyValue(nextText, nextText.length, true);
+          } else {
+            const restored = draftBeforeHistoryRef.current;
+            resetHistoryBrowse();
+            applyValue(restored, restored.length, true);
+          }
+          return;
+        }
+      }
+    }
     if (event.key === "Escape") {
       if (suggestions) {
         event.preventDefault();
@@ -651,6 +763,9 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
     acceptCompletion,
     previewMention: setHoverSeatId,
     prefill,
+    stashedDraft,
+    restoreStashedDraft,
+    discardStashedDraft,
     submit: () => void send(false),
     sendPlain: () => void send(true),
     inputProps: {
@@ -658,6 +773,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       value,
       onChange: (event) => {
         const nextValue = event.target.value;
+        resetHistoryBrowse();
         writeDraft(draft, { text: nextValue });
         setCaret(event.target.selectionStart);
         setActiveIndex(0);
@@ -668,9 +784,19 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
       onKeyDown,
       onPaste: (event) => {
         const files = [...event.clipboardData.files];
-        if (!attachments.supported || files.length === 0) return;
-        event.preventDefault();
-        attachments.add(files);
+        if (files.length > 0) {
+          if (!attachments.supported) return;
+          event.preventDefault();
+          attachments.add(files);
+          return;
+        }
+        const plain = event.clipboardData.getData("text/plain");
+        if (plain && attachments.supported && shouldConvertPasteToFile(plain)) {
+          event.preventDefault();
+          const existingNames = attachments.files.map((item) => item.name);
+          const file = createPastedTextFile(plain, existingNames);
+          attachments.add([file]);
+        }
       },
       onSelect: (event) => setCaret(event.currentTarget.selectionStart),
       onFocus: () => setFocused(true),

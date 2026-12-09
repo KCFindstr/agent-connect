@@ -1,9 +1,9 @@
-import type { FileDiff, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "./review";
+import type { FileDiff, GitActionRequest, GitActionResult, GitBranchInfo, RewindPoint, RewindRequest, RewindResult, TurnChangeSet, TurnChangesQuery, TurnFileDiffQuery, WorkingTreeChanges, WorkingTreeFileQuery, WorkingTreeQuery } from "./review";
 import type { SearchQuery, SearchPage, ChatHistoryAroundQuery, ChatHistoryAroundWireResult } from "./history";
 import type { ActivityPageQuery, ApprovalHistoryQuery, ApprovalHistoryWireRow, HistoryPage, ProviderUsage, ProviderUsageQuery, QuotaHistoryQuery, TurnQuery, TurnRow, TurnStats, UsageQuery, UsageRow } from "./history";
 import type { AppDiagnostics, SeatBriefing, TranscriptQuery, TurnTranscript } from "./inspection";
 import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RunProjectAction, SaveProjectAction } from "./projectActions";
-import type { RestoreSeatRequest, CreateSeatPresetDraft, CreateSeatRequest, ProjectTrustInspection, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest } from "./management";
+import type { RestoreSeatRequest, CreateSeatPresetDraft, CreateSeatRequest, ForkSeatRequest, ProjectTrustInspection, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest } from "./management";
 import type {
   CompanionHarnessHealth,
   HarnessHealth,
@@ -501,10 +501,13 @@ export interface TauriIpcContract {
   get_turn_file_diff: { args: { query: TurnFileDiffQuery }; result: FileDiff };
   get_working_tree_changes: { args: { query: WorkingTreeQuery }; result: WorkingTreeChanges };
   get_working_tree_file_diff: { args: { query: WorkingTreeFileQuery }; result: FileDiff };
+  list_git_branches: { args: { query: WorkingTreeQuery }; result: GitBranchInfo[] };
+  run_git_action: { args: { request: GitActionRequest }; result: GitActionResult };
   search_project_files: { args: { request: SearchProjectFilesRequest }; result: SearchProjectFilesResult };
   set_seat_awake: { args: { seatId: SeatId; awake: boolean; expectedDaemonEpoch: DaemonEpoch }; result: void };
   stop_seat_background_tasks: { args: { seatId: SeatId; expectedDaemonEpoch: DaemonEpoch }; result: void };
   create_seat: { args: { request: CreateSeatRequest }; result: SeatInstance };
+  fork_seat: { args: { request: ForkSeatRequest }; result: SeatInstance };
   update_seat: { args: { request: UpdateSeatRequest }; result: SeatInstance };
   list_project_actions: { args: { projectId: ProjectId }; result: ProjectAction[] };
   save_project_action: { args: { action: SaveProjectAction; expectedDaemonEpoch: DaemonEpoch }; result: ProjectAction };

@@ -679,11 +679,16 @@ export function createCompanionClient(): DaemonClient {
     };
   }
 
-  const readChatHistory = async (expectedDaemonEpoch: number) => {
+  const readChatHistory = async (
+    expectedDaemonEpoch: number,
+    options?: { threadKey?: string; beforeSeq?: number; limit?: number },
+  ) => {
     const generation = scopeGen;
-    const page = await send("GET /api/v1/chat/history", {
-      query: new URLSearchParams({ expectedDaemonEpoch: String(expectedDaemonEpoch) }),
-    }, isChatHistory);
+    const query = new URLSearchParams({ expectedDaemonEpoch: String(expectedDaemonEpoch) });
+    if (options?.threadKey !== undefined) query.set("threadKey", options.threadKey);
+    if (options?.beforeSeq !== undefined) query.set("beforeSeq", String(options.beforeSeq));
+    if (options?.limit !== undefined) query.set("limit", String(options.limit));
+    const page = await send("GET /api/v1/chat/history", { query }, isChatHistory);
     if (disposed || unauthorized || generation !== scopeGen || expectedDaemonEpoch !== page.daemonEpoch) {
       throw new DaemonClientError("CONFLICT", "Chat history was superseded by a newer session or epoch");
     }
@@ -840,6 +845,8 @@ export function createCompanionClient(): DaemonClient {
     getTurnFileDiff: () => unsupported(TRANSPORT, "File change review"),
     getWorkingTreeChanges: () => unsupported(TRANSPORT, "File change review"),
     getWorkingTreeFileDiff: () => unsupported(TRANSPORT, "File change review"),
+    listGitBranches: () => unsupported(TRANSPORT, "Git branch actions"),
+    runGitAction: () => unsupported(TRANSPORT, "Git actions"),
     searchProjectFiles: () => unsupported(TRANSPORT, "Project file search"),
     setSeatAwake: () => unsupported(TRANSPORT, "Seat sleep / wake"),
     stopSeatBackgroundTasks: () => unsupported(TRANSPORT, "Stop background tasks"),
@@ -859,6 +866,7 @@ export function createCompanionClient(): DaemonClient {
     setPodCollaborationMode: (projectId, collaborationMode) => updateProject({ projectId, collaborationMode }).then(() => undefined),
     updateProject,
     createSeat: () => unsupported(TRANSPORT, "Seat creation"),
+    forkSeat: () => unsupported(TRANSPORT, "Seat forking"),
     updateSeat: () => unsupported(TRANSPORT, "Seat configuration"),
     retireSeat: () => unsupported(TRANSPORT, "Seat retirement"),
     probeHarnesses: async () => {
@@ -1012,6 +1020,10 @@ export function createCompanionClient(): DaemonClient {
     getChatThreads: async () => {
       const expectedDaemonEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
       return chat.project(await readChatHistory(expectedDaemonEpoch));
+    },
+    getChatHistoryPage: async (query) => {
+      const expectedDaemonEpoch = lastSnapshotEpoch ?? (await fetchGuardedSnapshot()).daemonEpoch;
+      return chat.projectWithCursors(await readChatHistory(expectedDaemonEpoch, query));
     },
     openPreviewWebview: () => unsupported(TRANSPORT, "Preview webviews"),
     closePreviewWebview: () => unsupported(TRANSPORT, "Preview webviews"),

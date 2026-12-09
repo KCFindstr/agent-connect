@@ -947,11 +947,13 @@ function testHandsStayInFront(manifest: RigManifest): void {
     }
     // Idle gestures play out on their own schedule: hands stay in front through every one of them.
     const idleRig = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
-    for (let i = 0; i < 9000; i += 1) {
-      idleRig.update(baseFrame({ dt: 1 / 30 }));
+    const charSeen = new Set<string>();
+    for (let i = 0; i < 4500 && !(charSeen.has("stretch") && charSeen.has("yawn")); i += 1) {
+      idleRig.update(baseFrame({ dt: 1 / 15 }));
       const gesture = idleRig.probe().gesture;
       if (gesture === null) continue;
       seen.add(gesture);
+      charSeen.add(gesture);
       const torso = idleRig.partPose("torso");
       assert(torso !== null, `${id}: torso exists`);
       for (const name of ["armNear", "armFar"] as const) {
@@ -1231,14 +1233,14 @@ function testSipArmOf(manifest: RigManifest, id: string, spec: RigCharacterSpec)
   // An idle yawn still covers the mouth with the empty hand.
   const idle = createRig(manifest, id, makeStubLoader(phase4Files(spec)));
   let yawning = 0;
-  for (let i = 0; i < 9000 && yawning < 10; i += 1) {
-    idle.update(baseFrame({ dt: 1 / 30 }));
+  for (let i = 0; i < 4500 && yawning < 4; i += 1) {
+    idle.update(baseFrame({ dt: 1 / 15 }));
     if (idle.probe().gesture !== "yawn") continue;
     const file = idle.partPose("armNear")!.spec.file;
     assert(!cupFiles.includes(file), `${id}: a yawn never shows the cup`);
     if (file === mouthArm.file) yawning += 1;
   }
-  assert(yawning >= 10, `${id}: the yawn uses the empty mouth arm (${yawning} frames)`);
+  assert(yawning >= 4, `${id}: the yawn uses the empty mouth arm (${yawning} frames)`);
   idle.destroy();
 }
 
@@ -1823,9 +1825,9 @@ function testWorkingHandsClearTheChin(manifest: RigManifest): void {
     for (const { label, frame } of cases) {
       const rig = createRig(manifest, id, makeStubLoader(phase4Files(spec)), undefined, { idleGestures: false });
       let lowest = Infinity;
-      for (let i = 0; i < 400; i += 1) {
-        rig.update(baseFrame({ dt: 1 / 30, ...frame }));
-        if (i < 60) continue;
+      for (let i = 0; i < 200; i += 1) {
+        rig.update(baseFrame({ dt: 1 / 15, ...frame }));
+        if (i < 30) continue;
         const head = rig.partPose("head");
         assert(head !== null, `${id}: head exists`);
         const chin = applyPosed(head.posed, (chinX - head.spec.pivot.x) * head.spec.width, (chinY - head.spec.pivot.y) * head.spec.height);

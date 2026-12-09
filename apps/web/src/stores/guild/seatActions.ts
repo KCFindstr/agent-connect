@@ -421,6 +421,34 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       }
       return seat;
     },
+    forkSeat: async (sourceSeatId, displayName, seatObjectId = null) => {
+      const clientRequestId = newClientRequestId();
+      const seat = await manageSeats((client) =>
+        client.forkSeat({
+          clientRequestId,
+          sourceSeatId,
+          displayName: displayName?.trim() || null,
+          seatObjectId,
+        }),
+      );
+      if (seat) {
+        try {
+          const page = await getClient().getChatHistoryPage({ threadKey: seat.seatId, limit: 64 });
+          const entries = page.threads[seat.seatId];
+          if (entries) {
+            set((state) => ({
+              chatByThread: { ...state.chatByThread, [seat.seatId]: entries },
+              chatCursorByThread: { ...state.chatCursorByThread, [seat.seatId]: page.cursors[seat.seatId] ?? null },
+            }));
+          }
+        } catch {
+          // Best-effort initial fetch of copied chat history; live hydration will reconcile.
+        }
+        void get().refreshCommandCatalog(seat.seatId, { silent: true });
+        playSound("complete");
+      }
+      return seat;
+    },
     updateSeat: (seatId, patch) => manageSeats((client) => client.updateSeat(seatId, patch)),
     retireSeat: async (seatId) => (await manageSeats((client) => client.retireSeat(seatId))) !== null,
     listRetiredSeats: async (projectId) =>

@@ -25,6 +25,8 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   connectionState: "reconnecting",
   snapshot: null,
   chatByThread: {},
+  chatCursorByThread: {},
+  loadingOlderByThread: {},
   whiteboardsByProject: {},
   ledgers: null,
   localRewardEvents: [],

@@ -1,10 +1,11 @@
 /** Scrolling chat timeline that keeps the newest entry in view (unless something else owns the scroll). */
+import { ArrowDown, Loader2 } from "lucide-react";
 import type { ReactElement, ReactNode, RefCallback, RefObject } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
-import type { ChatEntry } from "../../services";
+import type { ChatEntry, ChatMessageEntry } from "../../services";
 import { chatEntryKey } from "../../services/chatHistory";
 import { cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
@@ -23,6 +24,11 @@ export interface ChatTimelineProps {
   /** Project / seat the thread belongs to (live chips, workspace path links). */
   richContext?: MarkdownRichContext;
   className?: string;
+  hasOlder?: boolean;
+  loadingOlder?: boolean;
+  onLoadOlder?: () => void;
+  onRetryMessage?: (entry: ChatMessageEntry) => void;
+  onEditResendMessage?: (entry: ChatMessageEntry) => void;
 }
 
 export function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
@@ -36,6 +42,9 @@ export function findScrollContainer(node: HTMLElement | null): HTMLElement | nul
 }
 
 const NEAR_BOTTOM_PX = 88;
+const AWAY_FROM_BOTTOM_PX = 120;
+const TOP_LOAD_THRESHOLD_PX = 80;
+const TOP_LOAD_MIN_OVERFLOW_PX = 40;
 
 /**
  * Callback-ref hook tracking whether the nearest scroll container above the mounted thread node was
@@ -64,23 +73,223 @@ export function useScrollerNearBottom(): { nearBottomRef: RefObject<boolean>; at
   return { nearBottomRef, attachRef };
 }
 
-export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBottomRef: sharedNearBottom, renderActions, richContext, className }: ChatTimelineProps): ReactElement {
+export function ChatTimeline({
+  entries,
+  emptyLabel,
+  holdScroll = false,
+  nearBottomRef: sharedNearBottom,
+  renderActions,
+  richContext,
+  className,
+  hasOlder = false,
+  loadingOlder = false,
+  onLoadOlder,
+  onRetryMessage,
+  onEditResendMessage,
+}: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
   const logRef = useRef<HTMLDivElement | null>(null);
+  const [logNode, setLogNode] = useState<HTMLDivElement | null>(null);
   const { nearBottomRef: localNearBottom, attachRef } = useScrollerNearBottom();
   const nearBottomRef = sharedNearBottom ?? localNearBottom;
-  const setLogNode = useCallback<RefCallback<HTMLDivElement>>(
+  const setLogRef = useCallback<RefCallback<HTMLDivElement>>(
     (node) => {
       logRef.current = node;
+      setLogNode(node);
       attachRef(node);
     },
     [attachRef],
   );
   const items = useMemo(() => timelineItems(entries, chatEntryKey), [entries]);
   const lastScrolledIdRef = useRef<string | null>(null);
+  const first = entries[0];
+  const firstId = first ? chatEntryKey(first) : null;
   const last = entries.at(-1);
   const lastId = last ? chatEntryKey(last) : null;
+  const visibleTailId = useMemo(() => {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (entry && entry.kind !== "status") return chatEntryKey(entry);
+    }
+    return null;
+  }, [entries]);
+
+  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
+  const [unreadWhileAway, setUnreadWhileAway] = useState(0);
+  const isAwayFromBottomRef = useRef(false);
+  isAwayFromBottomRef.current = isAwayFromBottom;
+
+  const hasOlderRef = useRef(hasOlder);
+  hasOlderRef.current = hasOlder;
+  const loadingOlderRef = useRef(loadingOlder);
+  loadingOlderRef.current = loadingOlder;
+  const onLoadOlderRef = useRef(onLoadOlder);
+  onLoadOlderRef.current = onLoadOlder;
+  const firstIdRef = useRef(firstId);
+  firstIdRef.current = firstId;
+
+  const initialPinDoneRef = useRef(false);
+  const prevScrollTopRef = useRef(0);
+  const autoLoadFirstIdRef = useRef<string | null>(null);
+  const jumpingToBottomRef = useRef(false);
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSeenTailIdRef = useRef<string | null>(null);
+  const prevTimelineRef = useRef<{
+    firstId: string | null;
+    lastId: string | null;
+    length: number;
+    scrollHeight: number;
+    scrollTop: number;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (jumpTimerRef.current !== null) {
+        clearTimeout(jumpTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const scroller = findScrollContainer(logNode);
+    if (!scroller) return undefined;
+    prevScrollTopRef.current = scroller.scrollTop;
+
+    const updateScrollState = (fromScrollEvent: boolean): void => {
+      const currentTop = scroller.scrollTop;
+      const distanceFromBottom = scroller.scrollHeight - currentTop - scroller.clientHeight;
+      const away = distanceFromBottom > AWAY_FROM_BOTTOM_PX;
+      if (!away) {
+        jumpingToBottomRef.current = false;
+        if (jumpTimerRef.current !== null) {
+          clearTimeout(jumpTimerRef.current);
+          jumpTimerRef.current = null;
+        }
+        setIsAwayFromBottom(false);
+        setUnreadWhileAway(0);
+      } else if (jumpingToBottomRef.current) {
+        if (fromScrollEvent && currentTop < prevScrollTopRef.current) {
+          jumpingToBottomRef.current = false;
+          setIsAwayFromBottom(true);
+        }
+      } else {
+        setIsAwayFromBottom(true);
+      }
+
+      if (!fromScrollEvent) return;
+
+      if (prevTimelineRef.current) {
+        prevTimelineRef.current.scrollTop = currentTop;
+        prevTimelineRef.current.scrollHeight = scroller.scrollHeight;
+      }
+
+      const scrolledUp = currentTop < prevScrollTopRef.current;
+      if (scrolledUp) {
+        initialPinDoneRef.current = true;
+      }
+      prevScrollTopRef.current = currentTop;
+
+      const currentFirstId = firstIdRef.current;
+      if (
+        initialPinDoneRef.current &&
+        scrolledUp &&
+        hasOlderRef.current &&
+        !loadingOlderRef.current &&
+        onLoadOlderRef.current &&
+        currentFirstId !== null &&
+        autoLoadFirstIdRef.current !== currentFirstId &&
+        currentTop <= TOP_LOAD_THRESHOLD_PX &&
+        scroller.scrollHeight > scroller.clientHeight + TOP_LOAD_MIN_OVERFLOW_PX
+      ) {
+        autoLoadFirstIdRef.current = currentFirstId;
+        onLoadOlderRef.current();
+      }
+    };
+
+    const handleScroll = (): void => updateScrollState(true);
+    updateScrollState(false);
+    scroller.addEventListener("scroll", handleScroll, { passive: true });
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => updateScrollState(false));
+      observer.observe(scroller);
+      if (logNode) observer.observe(logNode);
+    }
+    return () => {
+      scroller.removeEventListener("scroll", handleScroll);
+      observer?.disconnect();
+    };
+  }, [logNode]);
+
+  // Preserve viewport position when older entries are prepended above the current scroll offset.
+  useLayoutEffect(() => {
+    const scroller = findScrollContainer(logRef.current);
+    if (!scroller) return;
+    const prev = prevTimelineRef.current;
+    const isPrepend =
+      prev !== null &&
+      firstId !== null &&
+      prev.firstId !== null &&
+      firstId !== prev.firstId &&
+      entries.length > prev.length &&
+      (prev.lastId === lastId || entries.some((entry) => chatEntryKey(entry) === prev.firstId));
+
+    if (isPrepend) {
+      const delta = scroller.scrollHeight - prev.scrollHeight;
+      if (delta > 0) {
+        const nextTop = prev.scrollTop + delta;
+        scroller.scrollTop = nextTop;
+        prevScrollTopRef.current = nextTop;
+      }
+    }
+
+    prevTimelineRef.current = {
+      firstId,
+      lastId,
+      length: entries.length,
+      scrollHeight: scroller.scrollHeight,
+      scrollTop: scroller.scrollTop,
+    };
+  }, [entries, firstId, lastId, loadingOlder, hasOlder]);
+
+  // Track unread tail arrivals while the user is scrolled away from the bottom.
+  useEffect(() => {
+    const prevTail = lastSeenTailIdRef.current;
+    if (prevTail === null) {
+      lastSeenTailIdRef.current = visibleTailId;
+      return;
+    }
+    if (visibleTailId === null) {
+      lastSeenTailIdRef.current = null;
+      setUnreadWhileAway(0);
+      autoLoadFirstIdRef.current = null;
+      return;
+    }
+    if (prevTail === visibleTailId) return;
+
+    let prevIndex = -1;
+    let visibleAfter = 0;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (!entry || entry.kind === "status") continue;
+      if (chatEntryKey(entry) === prevTail) {
+        prevIndex = i;
+        break;
+      }
+      visibleAfter += 1;
+    }
+
+    lastSeenTailIdRef.current = visibleTailId;
+    if (prevIndex === -1) {
+      setUnreadWhileAway(0);
+      autoLoadFirstIdRef.current = null;
+      return;
+    }
+    if (visibleAfter > 0 && isAwayFromBottomRef.current) {
+      setUnreadWhileAway((count) => count + visibleAfter);
+    }
+  }, [entries, visibleTailId]);
 
   useEffect(() => {
     if (!lastId || holdScroll) return;
@@ -94,28 +303,105 @@ export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBott
     }
     lastScrolledIdRef.current = lastId;
     scroller.scrollTo({ top: scroller.scrollHeight, behavior: isInitial || reducedMotion ? "auto" : "smooth" });
+    if (isInitial) {
+      prevScrollTopRef.current = scroller.scrollTop;
+      initialPinDoneRef.current = true;
+      setIsAwayFromBottom(false);
+      setUnreadWhileAway(0);
+    }
   }, [lastId, holdScroll, reducedMotion, nearBottomRef]);
 
+  const handleJumpToBottom = useCallback(() => {
+    const scroller = findScrollContainer(logRef.current);
+    setUnreadWhileAway(0);
+    setIsAwayFromBottom(false);
+    nearBottomRef.current = true;
+    if (!scroller) return;
+    jumpingToBottomRef.current = !reducedMotion;
+    if (jumpTimerRef.current !== null) {
+      clearTimeout(jumpTimerRef.current);
+      jumpTimerRef.current = null;
+    }
+    if (jumpingToBottomRef.current) {
+      jumpTimerRef.current = setTimeout(() => {
+        jumpingToBottomRef.current = false;
+        jumpTimerRef.current = null;
+      }, 1000);
+    }
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion ? "auto" : "smooth" });
+  }, [nearBottomRef, reducedMotion]);
+
   return (
-    <div ref={setLogNode} role="log" aria-live="polite" aria-label={t("chat.timeline")} className={cx("flex flex-col gap-2", className)}>
-      {entries.length === 0 ? (
-        <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
-      ) : (
-        items.map((item) =>
-          item.kind === "work" ? (
-            <WorkGroupCard key={item.key} entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
-          ) : (
-            <ChatEntryCard
-              key={chatEntryKey(item.entry)}
-              entry={item.entry}
-              actions={renderActions?.(item.entry)}
-              richContext={richContext}
-              endedAt={item.endedAt}
-              live={item.live}
-            />
-          ),
-        )
-      )}
+    <div className="relative">
+      <div ref={setLogRef} role="log" aria-live="polite" aria-label={t("chat.timeline")} className={cx("flex flex-col gap-2", className)}>
+        {(hasOlder && onLoadOlder) || loadingOlder ? (
+          <div className="flex justify-center py-1">
+            {loadingOlder ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-gold/35 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-muted">
+                <Loader2 size={12} aria-hidden="true" className="animate-spin text-oak" />
+                <span>{t("chat.timeline.loadingOlder")}</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={onLoadOlder}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink"
+              >
+                <span>{t("chat.timeline.loadOlder")}</span>
+              </button>
+            )}
+          </div>
+        ) : null}
+        {entries.length === 0 ? (
+          <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
+        ) : (
+          items.map((item) =>
+            item.kind === "work" ? (
+              <WorkGroupCard key={item.key} entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
+            ) : (
+              <ChatEntryCard
+                key={chatEntryKey(item.entry)}
+                entry={item.entry}
+                actions={renderActions?.(item.entry)}
+                richContext={richContext}
+                endedAt={item.endedAt}
+                live={item.live}
+                onRetryMessage={onRetryMessage}
+                onEditResendMessage={onEditResendMessage}
+              />
+            ),
+          )
+        )}
+      </div>
+      {isAwayFromBottom ? (
+        <div className="pointer-events-none sticky bottom-2.5 z-20 h-0 overflow-visible">
+          <button
+            type="button"
+            onClick={handleJumpToBottom}
+            aria-label={
+              unreadWhileAway > 0
+                ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
+                : t("chat.timeline.jumpToBottom")
+            }
+            title={
+              unreadWhileAway > 0
+                ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
+                : t("chat.timeline.jumpToBottom")
+            }
+            className="pointer-events-auto absolute bottom-0 left-1/2 inline-flex size-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border border-gold/55 bg-parchment-elevated/90 text-oak shadow-sm backdrop-blur-xs transition-colors hover:border-gold hover:bg-vellum hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+          >
+            <ArrowDown size={15} strokeWidth={2.4} aria-hidden="true" />
+            {unreadWhileAway > 0 ? (
+              <span
+                aria-hidden="true"
+                className="pcr-pill-sky pointer-events-none absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9.5px] leading-none font-extrabold ring-1 ring-parchment-elevated"
+              >
+                {unreadWhileAway > 9 ? "9+" : unreadWhileAway}
+              </span>
+            ) : null}
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

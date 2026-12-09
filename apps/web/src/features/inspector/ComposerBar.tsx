@@ -7,7 +7,7 @@
  * a running turn.
  */
 import type { DispatchTarget, QuickPromptTemplate, SeatId } from "@acr/shared-types";
-import { AtSign, ListPlus, Paperclip, SendHorizontal, Sparkles, Square, Type } from "lucide-react";
+import { ArchiveRestore, AtSign, ListPlus, Paperclip, SendHorizontal, Sparkles, Square, Type, X } from "lucide-react";
 import type { DragEvent, ReactElement, ReactNode } from "react";
 import { useId, useState } from "react";
 
@@ -24,6 +24,13 @@ import { MentionSuggestions } from "./composer/MentionSuggestions";
 import { QueuedPrompts, useQueuedPrompts } from "./composer/QueuedPrompts";
 import { useAutosizeTextarea } from "./composer/useAutosizeTextarea";
 import { useComposer } from "./composer/useComposer";
+
+const STASH_PREVIEW_MAX_CHARS = 36;
+
+function formatStashPreview(text: string): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  return collapsed.length > STASH_PREVIEW_MAX_CHARS ? `${collapsed.slice(0, STASH_PREVIEW_MAX_CHARS)}...` : collapsed;
+}
 
 export interface ComposerBarProps {
   target: DispatchTarget;
@@ -181,6 +188,35 @@ export function ComposerBar({
         </div>
       ) : null}
       <DraftFiles files={attachments.files} options={composer.promptOptions} onRemove={attachments.remove} />
+      {composer.stashedDraft !== null ? (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 px-0.5">
+          <div className="inline-flex h-7 min-w-0 max-w-full items-center rounded-full border-[1.5px] border-gold/60 bg-parchment-elevated ps-2 pe-0.5 text-[12px] font-bold text-ink-soft">
+            <button
+              type="button"
+              title={composer.stashedDraft}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={composer.restoreStashedDraft}
+              className="flex min-w-0 items-center gap-1.5 rounded-full outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-sky"
+            >
+              <ArchiveRestore size={13} aria-hidden="true" className="flex-none text-gold-deep" />
+              <span className="flex-none">{t("composer.stash.restore")}</span>
+              <span className="min-w-0 truncate font-normal text-ink-muted">
+                {formatStashPreview(composer.stashedDraft)}
+              </span>
+            </button>
+            <button
+              type="button"
+              title={t("composer.stash.discard")}
+              aria-label={t("composer.stash.discard")}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={composer.discardStashedDraft}
+              className="ms-1 grid size-5 flex-none place-items-center rounded-full text-ink-muted hover:bg-rose/20 hover:text-rose-deep focus-visible:outline-2 focus-visible:outline-sky"
+            >
+              <X size={12} strokeWidth={2.6} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      ) : null}
       <div className="flex items-end gap-2">
         {compact && attachments.supported ? (
           <GuildButton size="sm" variant="ghost" iconOnly aria-label={t("composer.files.add")} title={t("composer.files.add")} onClick={attachments.pick}>
@@ -223,7 +259,13 @@ export function ComposerBar({
           {t("composer.files.drop")}
         </p>
       ) : null}
-      {compact ? null : <ComposerToolbar seat={seat} onPickFiles={attachments.supported ? attachments.pick : null} />}
+      {compact ? null : (
+        <ComposerToolbar
+          seat={seat}
+          onPickFiles={attachments.supported ? attachments.pick : null}
+          onPrefillCompact={seat ? () => composer.prefill("/compact") : null}
+        />
+      )}
       {composer.wouldInvokeCommand && suggestions?.kind !== "command" ? (
         // The plain-text escape stays reachable for the whole draft, arguments included (P1-07).
         <div className="flex flex-wrap items-center gap-1.5 px-1 leading-none">

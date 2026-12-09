@@ -446,6 +446,60 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn copy_seat_chat_history(
+        &self,
+        source_seat_id: &str,
+        target_seat_id: &str,
+        project_id: &str,
+    ) -> CoreResult<usize> {
+        if source_seat_id == target_seat_id {
+            return Ok(0);
+        }
+        let chat_select = &*CHAT_SELECT;
+        let query = format!(
+            "{chat_select}
+             WHERE c.seat_id = ? AND c.thread_key = ?
+             ORDER BY c.seq ASC"
+        );
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
+        let rows = sqlx::query(&query)
+            .bind(source_seat_id)
+            .bind(source_seat_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage)?;
+        let mut copied = 0usize;
+        for row in &rows {
+            let mut entry = decode_entry(row)?;
+            if matches!(entry.content, ChatContent::Status { .. }) {
+                continue;
+            }
+            let new_id = uuid::Uuid::new_v4().to_string();
+            entry.id = new_id.clone();
+            entry.seq = 0;
+            entry.seat_id = target_seat_id.to_owned();
+            entry.project_id = project_id.to_owned();
+            entry.thread_key = target_seat_id.to_owned();
+            entry.rewound_at = None;
+            if entry.turn_status == ChatTurnStatus::Streaming {
+                entry.turn_status = ChatTurnStatus::Completed;
+            }
+            if let ChatContent::User {
+                client_request_id,
+                delivery,
+                ..
+            } = &mut entry.content
+            {
+                *client_request_id = None;
+                *delivery = None;
+            }
+            write_chat_entry(&mut tx, &new_id, self.daemon_epoch, &entry).await?;
+            copied += 1;
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(copied)
+    }
+
     pub(super) async fn recover_chat(pool: &SqlitePool, epoch: DaemonEpoch) -> CoreResult<()> {
         sqlx::query(
             "UPDATE chat_entries SET status = 'indeterminate', truncated = 1, updated_at = ?

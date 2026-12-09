@@ -48,6 +48,14 @@ export interface CreateSeatRequest {
   draft: SeatDraft;
 }
 
+export interface ForkSeatRequest {
+  expectedDaemonEpoch: DaemonEpoch;
+  clientRequestId: string;
+  sourceSeatId: SeatId;
+  displayName?: string | null;
+  seatObjectId?: ObjectId | null;
+}
+
 export interface UpdateSeatPatch {
   displayName?: string;
   modelId?: string;

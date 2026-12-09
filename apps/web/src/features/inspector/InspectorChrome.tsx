@@ -3,14 +3,17 @@
  * `capabilities` exactly like the Profile tab (`useSeatControls`).
  */
 import type { SeatInstance, SeatRuntimeSnapshot, SubagentSummary } from "@acr/shared-types";
-import { ArrowLeft, OctagonX } from "lucide-react";
-import type { ReactElement } from "react";
+import { ArrowLeft, Copy, Download, GitFork, MoreHorizontal, OctagonX } from "lucide-react";
+import type { FormEvent, ReactElement } from "react";
+import { useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
-import { useGuildStore, useUiStore, type InspectorTab } from "../../stores";
+import { childThreadKey, seatThreadKey } from "../../services";
+import { findPod, useChatThread, useGuildStore, useUiStore, type InspectorTab } from "../../stores";
 import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, cx } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, GuildPopover, cx, pushToast } from "../../ui";
 import { useSeatModelLabel } from "../agents";
+import { buildExportFilename, downloadMarkdownFile, formatConversationMarkdown } from "../shared/exportConversation";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
 import type { WorkbenchTabKind } from "../workbench/workbenchTypes";
 import { INSPECTOR_NAVIGATION } from "./inspectorNavigation";
@@ -136,9 +139,77 @@ export function InspectorQuickJumps({
 export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeProps): ReactElement {
   const { t } = useI18n();
   const selectChild = useUiStore((state) => state.selectChild);
+  const openInspector = useUiStore((state) => state.openInspector);
   const controls = useSeatControls(seat, runtime);
+  const canFork = useGuildStore((state) => state.capabilities.seatLifecycle) && !child;
+  const forkSeat = useGuildStore((state) => state.forkSeat);
+  const pod = useGuildStore((state) => findPod(state.snapshot, seat.projectId));
+  const threadKey = child ? childThreadKey(seat.seatId, child.childId) : seatThreadKey(seat.seatId);
+  const entries = useChatThread(threadKey);
+  const moreAnchorRef = useRef<HTMLButtonElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [forkOpen, setForkOpen] = useState(false);
+  const [forkName, setForkName] = useState("");
+  const [forking, setForking] = useState(false);
+
   const unsupported = t("inspector.controls.unsupported");
   const backLabel = t("inspector.backToLead", { name: seat.displayName });
+  const exportTitle = child ? `${seat.displayName} / ${child.nickname}` : seat.displayName;
+  const exportSubtitle = pod ? `${pod.name} · ${t(`harness.${seat.harness}`)}` : t(`harness.${seat.harness}`);
+
+  const buildMarkdown = (): string | null => {
+    const visible = entries.filter((entry) => entry.kind !== "status");
+    if (visible.length === 0) {
+      pushToast({ tone: "info", title: t("chat.menu.emptyExport") });
+      return null;
+    }
+    return formatConversationMarkdown({
+      title: exportTitle,
+      subtitle: exportSubtitle,
+      entries: visible,
+    });
+  };
+
+  const handleExportMarkdown = (): void => {
+    setMenuOpen(false);
+    const md = buildMarkdown();
+    if (!md) return;
+    downloadMarkdownFile(buildExportFilename(exportTitle), md);
+    pushToast({ tone: "success", title: t("chat.menu.exported") });
+  };
+
+  const handleCopyMarkdown = (): void => {
+    setMenuOpen(false);
+    const md = buildMarkdown();
+    if (!md) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(md).then(() => {
+        pushToast({ tone: "success", title: t("chat.menu.copied") });
+      });
+    }
+  };
+
+  const openForkModal = (): void => {
+    setMenuOpen(false);
+    setForkName(t("chat.fork.namePlaceholder", { name: seat.displayName }));
+    setForkOpen(true);
+  };
+
+  const handleConfirmFork = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (forking) return;
+    setForking(true);
+    try {
+      const created = await forkSeat(seat.seatId, forkName.trim() || undefined);
+      if (created) {
+        setForkOpen(false);
+        pushToast({ tone: "success", title: t("chat.fork.success", { name: created.displayName }) });
+        openInspector(created.seatId, { childId: null, tab: "chat" });
+      }
+    } finally {
+      setForking(false);
+    }
+  };
 
   return (
     <div role="group" aria-label={t("inspector.controls")} className="flex flex-none items-center gap-1">
@@ -147,6 +218,19 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
           <ArrowLeft />
         </GuildButton>
       ) : null}
+      <GuildButton
+        ref={moreAnchorRef}
+        size="xs"
+        variant="ghost"
+        iconOnly
+        aria-label={t("chat.menu.more")}
+        title={t("chat.menu.more")}
+        aria-expanded={menuOpen}
+        aria-haspopup="menu"
+        onClick={() => setMenuOpen((v) => !v)}
+      >
+        <MoreHorizontal />
+      </GuildButton>
       <GuildButton
         size="xs"
         variant="rose"
@@ -158,6 +242,82 @@ export function InspectorQuickActions({ seat, runtime, child }: InspectorChromeP
       >
         <OctagonX />
       </GuildButton>
+      <GuildPopover
+        open={menuOpen}
+        onClose={() => setMenuOpen(false)}
+        anchorRef={moreAnchorRef}
+        label={t("chat.menu.more")}
+        className="w-56"
+      >
+        <div role="menu" className="flex flex-col gap-0.5 p-1.5">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={handleExportMarkdown}
+            className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-semibold text-ink transition-colors hover:bg-vellum focus-visible:bg-vellum focus-visible:outline-none"
+          >
+            <Download size={14} aria-hidden="true" className="flex-none text-oak" />
+            <span>{t("chat.menu.exportMarkdown")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={handleCopyMarkdown}
+            className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-semibold text-ink transition-colors hover:bg-vellum focus-visible:bg-vellum focus-visible:outline-none"
+          >
+            <Copy size={14} aria-hidden="true" className="flex-none text-oak" />
+            <span>{t("chat.menu.copyMarkdown")}</span>
+          </button>
+          {canFork ? (
+            <>
+              <div className="my-1 border-t border-gold/40" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={openForkModal}
+                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-semibold text-ink transition-colors hover:bg-vellum focus-visible:bg-vellum focus-visible:outline-none"
+              >
+                <GitFork size={14} aria-hidden="true" className="flex-none text-sky-deep" />
+                <span>{t("chat.menu.forkAgent")}</span>
+              </button>
+            </>
+          ) : null}
+        </div>
+      </GuildPopover>
+      <GuildModal
+        open={forkOpen}
+        onClose={() => { if (!forking) setForkOpen(false); }}
+        size="sm"
+        tone="sky"
+        title={t("chat.fork.title")}
+        footer={
+          <div className="flex justify-end gap-2">
+            <GuildButton size="sm" variant="ghost" disabled={forking} onClick={() => setForkOpen(false)}>
+              {t("chat.fork.cancel")}
+            </GuildButton>
+            <GuildButton size="sm" variant="gold" disabled={forking} onClick={(e) => void handleConfirmFork(e)}>
+              {forking ? t("chat.fork.forking") : t("chat.fork.confirm")}
+            </GuildButton>
+          </div>
+        }
+      >
+        <form onSubmit={(e) => void handleConfirmFork(e)} className="flex flex-col gap-3">
+          <p className="text-[13px] leading-relaxed text-ink-soft">
+            {t("chat.fork.description", { name: seat.displayName, project: pod?.name ?? seat.projectId })}
+          </p>
+          <label className="flex flex-col gap-1">
+            <span className="text-[12px] font-bold text-ink">{t("chat.fork.nameLabel")}</span>
+            <input
+              type="text"
+              value={forkName}
+              disabled={forking}
+              onChange={(e) => setForkName(e.target.value)}
+              placeholder={t("chat.fork.namePlaceholder", { name: seat.displayName })}
+              className="rounded-xl border-2 border-gold/60 bg-parchment px-3 py-1.5 text-[13px] text-ink placeholder:text-ink-muted focus:border-sky focus:outline-none"
+            />
+          </label>
+        </form>
+      </GuildModal>
     </div>
   );
 }

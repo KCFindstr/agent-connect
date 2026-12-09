@@ -131,7 +131,7 @@ impl FileDiff {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkingTreeQuery {
     pub project_id: String,
@@ -166,6 +166,10 @@ pub struct WorkingTreeFile {
     pub additions: u64,
     pub deletions: u64,
     pub binary: bool,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub unstaged: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -174,4 +178,53 @@ pub struct WorkingTreeChanges {
     pub branch: Option<String>,
     pub files: Vec<WorkingTreeFile>,
     pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GitAction {
+    StageFiles {
+        paths: Vec<String>,
+    },
+    UnstageFiles {
+        paths: Vec<String>,
+    },
+    StageAll,
+    UnstageAll,
+    DiscardFiles {
+        paths: Vec<String>,
+    },
+    Commit {
+        message: String,
+    },
+    CheckoutBranch {
+        name: String,
+        #[serde(default)]
+        create: bool,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActionRequest {
+    #[serde(flatten)]
+    pub tree: WorkingTreeQuery,
+    pub action: GitAction,
+    pub expected_daemon_epoch: crate::ids::DaemonEpoch,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActionResult {
+    pub ok: bool,
+    pub message: String,
+    pub commit_sha: Option<String>,
+    pub branch: Option<String>,
 }
