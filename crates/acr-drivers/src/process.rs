@@ -80,6 +80,13 @@ const OVERRIDE_ENV_ALLOWLIST: &[&str] = &[
     "CODEX_HOME",
 ];
 
+/// Turns off Antigravity's (`agy`) background auto-updater in every CLI child the app launches.
+/// At most once per 15 minutes, the first `agy` run spawns a detached updater that relaunches
+/// `agy` in a brand-new console, which flashes a terminal window on Windows no matter how the
+/// parent was hidden. `agy` only honors the literal value `true`. The user's own `agy` runs
+/// outside the app keep updating as usual; other CLIs ignore the variable.
+pub const AGY_DISABLE_AUTO_UPDATE_ENV: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+
 /// Builds a strictly positive-allowlisted child environment (`P0.7`, Gate `G8`).
 /// Deduplicates keys case-insensitively on Windows so `CreateProcessW` never receives duplicate
 /// `PATH`/`Path` or `SYSTEMROOT`/`SystemRoot` entries, and strips any entry containing embedded NULs.
@@ -104,6 +111,8 @@ pub fn build_sanitized_env(
     }
     env.insert("PORT_BASE".to_string(), port_base.to_string());
     env.insert("PYTHONUTF8".to_string(), "1".to_string());
+    let (agy_key, agy_value) = AGY_DISABLE_AUTO_UPDATE_ENV;
+    env.insert(agy_key.to_string(), agy_value.to_string());
 
     for (key, secret) in overrides {
         if key.is_empty()
@@ -1705,6 +1714,10 @@ mod tests {
         assert!(!env.contains_key("OPENAI_API_KEY"));
         assert_eq!(env.get("PORT_BASE").map(String::as_str), Some("4300"));
         assert_eq!(env.get("NO_COLOR").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+            Some("true")
+        );
     }
 
     #[test]

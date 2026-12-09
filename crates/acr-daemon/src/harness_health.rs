@@ -505,9 +505,12 @@ impl DaemonHandle {
             });
         }
 
+        let (agy_update_key, agy_update_value) =
+            acr_drivers::process::AGY_DISABLE_AUTO_UPDATE_ENV;
         let mut command = Command::new(&binary.canonical_path);
         command
             .args(spec.args)
+            .env(agy_update_key, agy_update_value)
             .stdin(if spec.accepts_code_input {
                 std::process::Stdio::piped()
             } else {
