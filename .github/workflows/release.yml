@@ -8,6 +8,7 @@ name: Release
 # Triggers:
 #   1. Pushing a version tag matching `v*` (e.g. `git tag v0.2.0 && git push origin v0.2.0`).
 #   2. Manual dispatch from the GitHub Actions UI (`workflow_dispatch`).
+#      Select build_only on the default branch to warm dependency caches for release tags.
 #
 # Before tagging a new release, bump the version in:
 #   - Cargo.toml ([workspace.package].version)
@@ -35,6 +36,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      build_only:
+        description: "Build installers and upload workflow artifacts without publishing a release"
+        type: boolean
+        default: false
       tag:
         description: "Release tag (e.g. v0.1.0). Leave empty to use v<version> from tauri.conf.json."
         required: false
@@ -52,11 +57,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  contents: read
 
 jobs:
   prepare:
@@ -80,6 +81,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          BUILD_ONLY: ${{ inputs.build_only }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_DRAFT: ${{ inputs.draft }}
@@ -97,7 +99,7 @@ jobs:
               PRERELEASE="false"
             fi
           else
-            if [ -n "$INPUT_TAG" ]; then
+            if [ "$BUILD_ONLY" != "true" ] && [ -n "$INPUT_TAG" ]; then
               TAG_NAME="$INPUT_TAG"
             else
               TAG_NAME="v${TAURI_VERSION}"
@@ -147,9 +149,11 @@ jobs:
             }
           '
 
-          # If the Git tag already exists on origin, require that it points to this exact commit
-          # so manual workflow_dispatch can never publish binaries from a different commit under it.
-          REMOTE_TAG_LINES="$(git ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")"
+          # A build-only run can rehearse an unreleased commit at the current release version.
+          REMOTE_TAG_LINES=""
+          if [ "$BUILD_ONLY" != "true" ]; then
+            REMOTE_TAG_LINES="$(git ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}")"
+          fi
           if [ -n "$REMOTE_TAG_LINES" ]; then
             PEELED_SHA="$(printf '%s\n' "$REMOTE_TAG_LINES" | awk '/\^\{\}$/ {print $1}' | head -n 1)"
             DIRECT_SHA="$(printf '%s\n' "$REMOTE_TAG_LINES" | awk '!/\^\{\}$/ {print $1}' | head -n 1)"
@@ -250,10 +254,6 @@ jobs:
         shell: bash
         run: pnpm install --frozen-lockfile
 
-      - name: Build web frontend
-        shell: bash
-        run: pnpm --filter @acr/web build
-
       - name: Build and place acr CLI sidecar
         shell: bash
         run: node tools/desktop/prepare-sidecar.mjs "$TAURI_ENV_TARGET_TRIPLE"
@@ -329,9 +329,13 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.build_only }}
     needs:
       - prepare
       - build
+    concurrency:
+      group: release-publish-${{ needs.prepare.outputs.tag_name }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -367,7 +371,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           IS_DRAFT: ${{ needs.prepare.outputs.draft }}
-          TARGET_SHA: ${{ github.sha }}
+          TARGET_SHA: ${{ needs.prepare.outputs.commit_full }}
         run: |
           set -euo pipefail
 
