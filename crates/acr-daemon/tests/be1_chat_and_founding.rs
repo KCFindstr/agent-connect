@@ -378,6 +378,79 @@ async fn prior_epoch_streaming_reply_becomes_indeterminate_without_losing_sequen
 }
 
 #[tokio::test]
+async fn thinking_activity_status_and_tool_categories_survive_a_reload() {
+    let config = test_config();
+    std::fs::create_dir_all(&config.data_dir).unwrap();
+    let store = SqliteStore::open(&config.database_path, false)
+        .await
+        .unwrap();
+    store.seed_starter_campus_if_empty().await.unwrap();
+    let now = chrono::Utc::now();
+    let entry = |id: &str, content: ChatContent| acr_core::sqlite::chat::ChatEntry {
+        rewound_at: None,
+        attachments: Vec::new(),
+        id: id.into(),
+        seq: 0,
+        seat_id: SEAT.into(),
+        project_id: PROJECT.into(),
+        thread_key: SEAT.into(),
+        turn_id: "turn".into(),
+        created_at: now,
+        updated_at: now,
+        turn_status: ChatTurnStatus::Completed,
+        truncated: false,
+        content,
+    };
+    let mut entries = [
+        entry(
+            "thought",
+            ChatContent::Thinking {
+                text: "**Checking files**".into(),
+            },
+        ),
+        entry(
+            "compaction",
+            ChatContent::Activity {
+                activity: acr_core::sqlite::chat::ChatActivityKind::Retrying,
+                attempt: Some(2),
+                max_attempts: Some(10),
+            },
+        ),
+        entry(
+            "summary",
+            ChatContent::Status {
+                text: "Finding *.txt".into(),
+            },
+        ),
+        entry(
+            "read",
+            ChatContent::ToolCall {
+                tool_name: "File a.txt".into(),
+                input: "{}".into(),
+                output: None,
+                succeeded: Some(true),
+                category: Some("read".into()),
+            },
+        ),
+    ];
+    store
+        .write_chat_batch("operation", &mut entries)
+        .await
+        .unwrap();
+    let page = store
+        .chat_history(&Principal::Desktop, history_request(store.daemon_epoch()))
+        .await
+        .unwrap();
+    let saved: Vec<_> = page.threads[0]
+        .entries
+        .iter()
+        .map(|entry| &entry.content)
+        .collect();
+    let expected: Vec<_> = entries.iter().map(|entry| &entry.content).collect();
+    assert_eq!(saved, expected);
+}
+
+#[tokio::test]
 async fn create_and_abandon_project_pod_validate_and_preserve_two_step_founding() {
     let config = test_config();
     let repo = config.data_dir.join("repository");

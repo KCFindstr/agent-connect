@@ -2226,6 +2226,9 @@ impl RuntimeManager {
                 if matches!(
                     envelope.event,
                     DriverEvent::AssistantSnapshot { .. }
+                        | DriverEvent::Thinking { .. }
+                        | DriverEvent::TurnActivity { .. }
+                        | DriverEvent::TaskSummary { .. }
                         | DriverEvent::ToolStarted { .. }
                         | DriverEvent::ToolCompleted { .. }
                         | DriverEvent::DiffUpdated { .. }

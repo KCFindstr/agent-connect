@@ -33,6 +33,7 @@ import type {
   BuildUndoEntry,
   CampusSnapshot,
   CollaborationMode,
+  ChatActivityKind,
   ChatTurnStatus,
   ChatHistoryAroundQuery,
   SearchQuery,
@@ -278,6 +279,8 @@ export interface ChatToolCallEntry extends ChatEntryBase {
   input: string;
   output: string | null;
   status: ToolCallStatus;
+  /** The CLI's own tool category when it reports one (ACP kind: read, edit, execute...). */
+  category?: string;
 }
 
 export interface ChatDiffEntry extends ChatEntryBase {
@@ -304,10 +307,37 @@ export interface ChatCommandResultEntry extends ChatEntryBase {
   tone: ChatTone;
 }
 
+/** Model reasoning; empty text when the CLI hides it but reports that it is thinking. */
+export interface ChatThinkingEntry extends ChatEntryBase {
+  kind: "thinking";
+  seatId: SeatId;
+  text: string;
+  updatedAt: IsoTimestamp;
+}
+
+/** A native turn phase: context compaction or an API retry. */
+export interface ChatActivityEntry extends ChatEntryBase {
+  kind: "activity";
+  seatId: SeatId;
+  activity: ChatActivityKind;
+  attempt: number | null;
+  maxAttempts: number | null;
+}
+
+/** The CLI's own one-line summary of the running turn. Drives the live status; never a row. */
+export interface ChatStatusEntry extends ChatEntryBase {
+  kind: "status";
+  seatId: SeatId;
+  text: string;
+}
+
 export type ChatEntry =
   | ChatMessageEntry
   | ChatToolCallEntry
   | ChatDiffEntry
+  | ChatThinkingEntry
+  | ChatActivityEntry
+  | ChatStatusEntry
   | (ChatEntryBase & { kind: "plan"; seatId: SeatId; turnId: string; text: string })
   | ChatAgentExchangeEntry
   | ChatCommandResultEntry;

@@ -65,6 +65,8 @@ use self::wire::{
 pub const CLAUDE_PINNED_VERSION: &str = "2.1.340";
 pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.340";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
+/// Flag settings that ask Claude Code to stream readable thinking summaries.
+const CLAUDE_THINKING_SETTINGS: &str = r#"{"showThinkingSummaries":true}"#;
 
 /// Optional OS process ownership held by a live `ClaudeSession` (`None` in duplex replay tests).
 pub struct ClaudeProcessHandle {
@@ -1312,8 +1314,14 @@ fn build_claude_launch_args_for_profile(
         args.push("--setting-sources".to_string());
         args.push("user".to_string());
     }
+    // Claude streams thinking text only when summaries are on; the room shows it collapsed.
+    let settings_file = snapshot.and_then(|snap| snap.settings_path.as_ref());
+    if settings_file.is_none() {
+        args.push("--settings".to_string());
+        args.push(CLAUDE_THINKING_SETTINGS.to_string());
+    }
     if let Some(snap) = snapshot {
-        if let Some(settings_path) = &snap.settings_path {
+        if let Some(settings_path) = settings_file {
             args.push("--settings".to_string());
             args.push(settings_path.to_string_lossy().into_owned());
         }
@@ -1555,6 +1563,9 @@ fn claude_event_turn_id(ev: &DriverEvent) -> Option<&str> {
         | DriverEvent::TurnTerminal { turn_id, .. }
         | DriverEvent::AssistantDelta { turn_id, .. }
         | DriverEvent::AssistantSnapshot { turn_id, .. }
+        | DriverEvent::Thinking { turn_id, .. }
+        | DriverEvent::TurnActivity { turn_id, .. }
+        | DriverEvent::TaskSummary { turn_id, .. }
         | DriverEvent::ToolStarted { turn_id, .. }
         | DriverEvent::ToolCompleted { turn_id, .. }
         | DriverEvent::DiffUpdated { turn_id, .. }
@@ -2694,6 +2705,10 @@ mod project_settings_tests {
         assert!(trusted
             .windows(2)
             .any(|pair| pair == ["--permission-mode", "acceptEdits"]));
+        assert!(trusted.windows(2).any(|pair| pair[0] == "--settings"
+            && serde_json::from_str::<serde_json::Value>(&pair[1]).unwrap()
+                ["showThinkingSummaries"]
+                == true));
 
         request.trust_profile = TrustProfile::Untrusted;
         let untrusted = build_claude_launch_args(&request);

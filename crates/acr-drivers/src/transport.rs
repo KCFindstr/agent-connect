@@ -1011,6 +1011,21 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
             .saturating_add(child_id.as_ref().map_or(0, String::len))
             .saturating_add(item_id.as_ref().map_or(0, String::len))
             .saturating_add(text_delta.len()),
+        DriverEvent::Thinking {
+            turn_id,
+            child_id,
+            item_id,
+            text,
+            ..
+        } => turn_id
+            .len()
+            .saturating_add(child_id.as_ref().map_or(0, String::len))
+            .saturating_add(item_id.as_ref().map_or(0, String::len))
+            .saturating_add(text.len()),
+        DriverEvent::TurnActivity { turn_id, .. } => turn_id.len().saturating_add(32),
+        DriverEvent::TaskSummary { turn_id, text } => turn_id
+            .len()
+            .saturating_add(text.as_ref().map_or(0, String::len)),
         DriverEvent::AssistantSnapshot {
             turn_id,
             item_id,
@@ -1026,11 +1041,13 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
             tool_call_id,
             tool_name,
             input,
+            category,
         } => turn_id
             .len()
             .saturating_add(child_id.as_ref().map_or(0, String::len))
             .saturating_add(tool_call_id.len())
             .saturating_add(tool_name.len())
+            .saturating_add(category.as_ref().map_or(0, String::len))
             .saturating_add(serde_json::to_string(input).map_or(256, |s| s.len())),
         DriverEvent::ToolCompleted {
             turn_id,

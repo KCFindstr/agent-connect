@@ -80,11 +80,17 @@ export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
     case "tool_call":
       return {
         ...base, kind: "tool_call", seatId, toolName: entry.toolName, title: entry.toolName,
-        input: entry.input, output: entry.output,
+        input: entry.input, output: entry.output, ...(entry.category ? { category: entry.category } : {}),
         status: entry.succeeded === true ? "succeeded" : entry.succeeded === false || turnStatus !== "streaming" ? "failed" : "running",
       };
     case "plan":
       return { ...base, kind: "plan", seatId, text: entry.text };
+    case "thinking":
+      return { ...base, kind: "thinking", seatId, text: entry.text, updatedAt: entry.updatedAt };
+    case "activity":
+      return { ...base, kind: "activity", seatId, activity: entry.activity, attempt: entry.attempt ?? null, maxAttempts: entry.maxAttempts ?? null };
+    case "status":
+      return { ...base, kind: "status", seatId, text: entry.text };
     case "diff":
       return { ...base, kind: "diff", seatId, filePath: "", unifiedDiff: entry.summary };
   }

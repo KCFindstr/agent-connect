@@ -4456,6 +4456,7 @@ mod chat_scope_tests {
                 input: "local input".into(),
                 output: Some("local output".into()),
                 succeeded: Some(true),
+                category: None,
             },
         };
         let event = |entry: ChatEntry| DaemonEvent::ChatUpsert {

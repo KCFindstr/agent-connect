@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::protocol::{
-    ApprovalRequestPayload, DriverError, DriverEvent, DriverResult, EventOrigin, FencedDriverEvent,
-    SubagentEvent, TurnOutcome, UserInputRequestPayload,
+    append_bounded_text, ApprovalRequestPayload, DriverError, DriverEvent, DriverResult,
+    EventOrigin, FencedDriverEvent, SubagentEvent, TurnActivity, TurnOutcome,
+    UserInputRequestPayload, MAX_ASSISTANT_TEXT_BYTES,
 };
 
 const MAX_ITEM_SUMMARIES: usize = 512;
@@ -1587,6 +1588,60 @@ fn normalize_notification(
                 ));
             }
         }
+        "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta"
+        | "item/reasoning/summaryPartAdded" => {
+            let thread_scope = scope_for_thread(state, params["threadId"].as_str());
+            let child_id = match &thread_scope {
+                ThreadScope::Child { child_id, .. } => Some(child_id.clone()),
+                ThreadScope::Lead => None,
+            };
+            // A new summary part starts a new paragraph of the same reasoning item.
+            let text = if method == "item/reasoning/summaryPartAdded" {
+                if params["summaryIndex"].as_u64().unwrap_or_default() > 0 {
+                    "\n\n"
+                } else {
+                    ""
+                }
+            } else {
+                params["delta"].as_str().unwrap_or_default()
+            };
+            if !text.is_empty() {
+                out.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::Thinking {
+                            turn_id: params["turnId"].as_str().unwrap_or_default().to_owned(),
+                            child_id,
+                            item_id: params["itemId"].as_str().map(str::to_owned),
+                            text: text.to_owned(),
+                            snapshot: false,
+                        },
+                    },
+                ));
+            }
+        }
+        "thread/compacted" => {
+            if let Some(turn_id) = params["turnId"].as_str() {
+                out.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: scope_for_thread(state, params["threadId"].as_str()),
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::TurnActivity {
+                            turn_id: turn_id.to_owned(),
+                            activity: TurnActivity::Compacted,
+                        },
+                    },
+                ));
+            }
+        }
         "item/started" => {
             normalize_item_started(fence, state, params, emitted_at, &mut out);
         }
@@ -2020,6 +2075,48 @@ fn normalize_item_started(
         ThreadScope::Lead => None,
     };
 
+    let mut push = |event| {
+        out.push((
+            false,
+            FencedDriverEvent {
+                fence: fence.clone(),
+                thread_scope: thread_scope.clone(),
+                origin: EventOrigin::LiveTurn,
+                emitted_at,
+                event,
+            },
+        ));
+    };
+    match item_type {
+        "reasoning" => {
+            return push(DriverEvent::Thinking {
+                turn_id,
+                child_id,
+                item_id: Some(item_id),
+                text: String::new(),
+                snapshot: false,
+            });
+        }
+        "contextCompaction" => {
+            return push(DriverEvent::TurnActivity {
+                turn_id,
+                activity: TurnActivity::Compacting,
+            });
+        }
+        "webSearch" => {
+            let query = item["query"].as_str().unwrap_or_default();
+            state.insert_item_summary(item_id.clone(), query.to_owned());
+            return push(DriverEvent::ToolStarted {
+                turn_id,
+                child_id,
+                tool_call_id: item_id,
+                tool_name: "webSearch".to_string(),
+                input: json!({ "query": redact_sensitive_text(query) }),
+                category: None,
+            });
+        }
+        _ => {}
+    }
     match item_type {
         "commandExecution" => {
             let cmd = item
@@ -2027,6 +2124,15 @@ fn normalize_item_started(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            // Codex parses each command into read / listFiles / search / unknown actions.
+            let actions: Vec<&str> = item["commandActions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|action| action["type"].as_str())
+                .filter(|kind| matches!(*kind, "read" | "listFiles" | "search" | "unknown"))
+                .take(16)
+                .collect();
             state.insert_item_summary(item_id.clone(), cmd.clone());
             out.push((
                 false,
@@ -2040,7 +2146,12 @@ fn normalize_item_started(
                         child_id,
                         tool_call_id: item_id,
                         tool_name: "commandExecution".to_string(),
-                        input: json!({ "command": redact_sensitive_text(&cmd) }),
+                        input: if actions.is_empty() {
+                            json!({ "command": redact_sensitive_text(&cmd) })
+                        } else {
+                            json!({ "command": redact_sensitive_text(&cmd), "actions": actions })
+                        },
+                        category: None,
                     },
                 },
             ));
@@ -2074,6 +2185,7 @@ fn normalize_item_started(
                         tool_call_id: item_id,
                         tool_name: "fileChange".to_string(),
                         input: json!({ "paths": paths }),
+                        category: None,
                     },
                 },
             ));
@@ -2098,6 +2210,7 @@ fn normalize_item_started(
                         tool_call_id: item_id,
                         tool_name: format!("{server}.{tool}"),
                         input: args,
+                        category: None,
                     },
                 },
             ));
@@ -2191,6 +2304,64 @@ fn normalize_item_completed(
     };
 
     match item_type {
+        "reasoning" => {
+            // Prefer the readable summary; open-weight models only stream raw content.
+            let field_parts = |field: &str| -> Vec<&str> {
+                item[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|part| !part.trim().is_empty())
+                    .collect()
+            };
+            let mut parts = field_parts("summary");
+            if parts.is_empty() {
+                parts = field_parts("content");
+            }
+            let mut text = String::new();
+            for (index, part) in parts.into_iter().enumerate() {
+                if index > 0 {
+                    append_bounded_text(&mut text, "\n\n", MAX_ASSISTANT_TEXT_BYTES);
+                }
+                if append_bounded_text(&mut text, part, MAX_ASSISTANT_TEXT_BYTES) {
+                    break;
+                }
+            }
+            if !text.is_empty() {
+                out.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::Thinking {
+                            turn_id,
+                            child_id,
+                            item_id: Some(item_id),
+                            text,
+                            snapshot: true,
+                        },
+                    },
+                ));
+            }
+        }
+        "contextCompaction" => {
+            out.push((
+                false,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope,
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::TurnActivity {
+                        turn_id,
+                        activity: TurnActivity::Compacted,
+                    },
+                },
+            ));
+        }
         "agentMessage" => {
             if let Some(content) = item.get("text").and_then(Value::as_str) {
                 let (text, truncated) = collect_assistant_text(std::iter::once(content));
@@ -2211,7 +2382,7 @@ fn normalize_item_completed(
                 ));
             }
         }
-        "commandExecution" | "fileChange" | "mcpToolCall" => {
+        "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
             let status = item
                 .get("status")
                 .and_then(Value::as_str)
@@ -2469,4 +2640,132 @@ pub(crate) fn codex_auth_error(error: Option<&Value>) -> bool {
         .and_then(|error| error.get("codexErrorInfo"))
         .and_then(Value::as_str)
         == Some("unauthorized")
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+
+    fn fence() -> SessionFence {
+        SessionFence {
+            seat_id: "seat".into(),
+            connection_id: "conn".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("root".into()),
+        }
+    }
+
+    fn run(state: &mut CodexNormalizerState, method: &str, params: Value) -> Vec<DriverEvent> {
+        let frame = CodexInboundFrame {
+            id: None,
+            method: Some(method.into()),
+            params: Some(params),
+            result: None,
+            error: None,
+            emitted_at_ms: None,
+        };
+        normalize_codex_frame(&fence(), state, &frame)
+            .into_iter()
+            .map(|(_, event)| event.event)
+            .collect()
+    }
+
+    fn state() -> CodexNormalizerState {
+        CodexNormalizerState {
+            root_thread_id: Some("root".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reasoning_items_stream_summaries_and_snapshot_on_completion() {
+        let mut state = state();
+        let started = run(
+            &mut state,
+            "item/started",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"reasoning","id":"r1","summary":[],"content":[]}}),
+        );
+        assert!(
+            matches!(&started[..], [DriverEvent::Thinking { item_id: Some(id), text, snapshot: false, .. }]
+            if id == "r1" && text.is_empty())
+        );
+        let delta = run(
+            &mut state,
+            "item/reasoning/summaryTextDelta",
+            json!({"threadId":"root","turnId":"turn","itemId":"r1","delta":"**Planning**","summaryIndex":0}),
+        );
+        assert!(
+            matches!(&delta[..], [DriverEvent::Thinking { turn_id, text, .. }] if turn_id == "turn" && text == "**Planning**")
+        );
+        let first_part = run(
+            &mut state,
+            "item/reasoning/summaryPartAdded",
+            json!({"threadId":"root","turnId":"turn","itemId":"r1","summaryIndex":0}),
+        );
+        assert!(first_part.is_empty());
+        let next_part = run(
+            &mut state,
+            "item/reasoning/summaryPartAdded",
+            json!({"threadId":"root","turnId":"turn","itemId":"r1","summaryIndex":1}),
+        );
+        assert!(matches!(&next_part[..], [DriverEvent::Thinking { text, .. }] if text == "\n\n"));
+        let done = run(
+            &mut state,
+            "item/completed",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"reasoning","id":"r1","summary":["**Planning**","Then edit"],"content":[]}}),
+        );
+        assert!(
+            matches!(&done[..], [DriverEvent::Thinking { item_id: Some(id), text, snapshot: true, .. }]
+            if id == "r1" && text == "**Planning**\n\nThen edit")
+        );
+    }
+
+    #[test]
+    fn compaction_web_search_and_command_actions_are_reported() {
+        let mut state = state();
+        let compacting = run(
+            &mut state,
+            "item/started",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"contextCompaction","id":"c1"}}),
+        );
+        assert!(matches!(
+            &compacting[..],
+            [DriverEvent::TurnActivity {
+                activity: TurnActivity::Compacting,
+                ..
+            }]
+        ));
+        let compacted = run(
+            &mut state,
+            "thread/compacted",
+            json!({"threadId":"root","turnId":"turn"}),
+        );
+        assert!(matches!(
+            &compacted[..],
+            [DriverEvent::TurnActivity {
+                activity: TurnActivity::Compacted,
+                ..
+            }]
+        ));
+        let search = run(
+            &mut state,
+            "item/started",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"webSearch","id":"w1","query":"rust serde"}}),
+        );
+        assert!(
+            matches!(&search[..], [DriverEvent::ToolStarted { tool_name, input, .. }]
+            if tool_name == "webSearch" && input["query"] == "rust serde")
+        );
+        let command = run(
+            &mut state,
+            "item/started",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"commandExecution","id":"x1","command":"rg foo",
+                "commandActions":[{"type":"search","command":"rg foo","query":"foo","path":null}]}}),
+        );
+        assert!(
+            matches!(&command[..], [DriverEvent::ToolStarted { input, .. }]
+            if input["actions"] == json!(["search"]) && input["command"] == "rg foo")
+        );
+    }
 }

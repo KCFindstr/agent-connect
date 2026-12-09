@@ -101,6 +101,9 @@ pub enum ChatContent {
         input: String,
         output: Option<String>,
         succeeded: Option<bool>,
+        /// The harness's own tool category (ACP `kind`), kept in the entry's `author_label` column.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
     },
     Diff {
         summary: String,
@@ -108,6 +111,30 @@ pub enum ChatContent {
     Plan {
         text: String,
     },
+    /// Model reasoning, shown collapsed.
+    Thinking {
+        text: String,
+    },
+    /// A native turn phase such as context compaction or an API retry.
+    Activity {
+        activity: ChatActivityKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_attempts: Option<u32>,
+    },
+    /// The harness's own live summary of the running turn. Drives the live status line only.
+    Status {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatActivityKind {
+    Compacting,
+    Compacted,
+    Retrying,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +217,7 @@ pub(super) async fn write_chat_entry(
     .bind(operation_id).bind(&entry.turn_id).bind(epoch).bind(enum_str(&entry.turn_status)?)
     .bind(entry.truncated).bind(match &entry.content {
         ChatContent::Assistant { author_label, .. } => author_label.as_str(),
+        ChatContent::ToolCall { category, .. } => category.as_deref().unwrap_or(""),
         _ => "",
     }).bind(entry.created_at.to_rfc3339()).bind(entry.updated_at.to_rfc3339())
     .fetch_one(&mut *conn).await.map_err(storage)?;
@@ -206,11 +234,22 @@ pub(super) async fn write_chat_entry(
         ChatContent::Diff { summary } => {
             write_message(conn, epoch, seq, entry, "diff", summary).await?;
         }
+        ChatContent::Thinking { text } => {
+            write_message(conn, epoch, seq, entry, "thinking", text).await?;
+        }
+        ChatContent::Status { text } => {
+            write_message(conn, epoch, seq, entry, "status", text).await?;
+        }
+        ChatContent::Activity { .. } => {
+            let body = serde_json::to_string(&entry.content)?;
+            write_message(conn, epoch, seq, entry, "activity", &body).await?;
+        }
         ChatContent::ToolCall {
             tool_name,
             input,
             output,
             succeeded,
+            ..
         } => {
             let status = match succeeded {
                 Some(true) => "succeeded",
@@ -319,6 +358,18 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
         Some("diff") => ChatContent::Diff {
             summary: row.try_get("content_md").map_err(storage)?,
         },
+        Some("thinking") => ChatContent::Thinking {
+            text: row.try_get("content_md").map_err(storage)?,
+        },
+        Some("status") => ChatContent::Status {
+            text: row.try_get("content_md").map_err(storage)?,
+        },
+        Some("activity") => {
+            serde_json::from_str::<ChatContent>(row.try_get("content_md").map_err(storage)?)
+                .ok()
+                .filter(|content| matches!(content, ChatContent::Activity { .. }))
+                .ok_or_else(|| CoreError::Storage("invalid chat activity".into()))?
+        }
         None => ChatContent::ToolCall {
             tool_name: row.try_get("tool_name").map_err(storage)?,
             input: serde_json::from_str(row.try_get("input_json").map_err(storage)?)?,
@@ -328,6 +379,8 @@ fn decode_entry(row: &SqliteRow) -> CoreResult<ChatEntry> {
                 "failed" => Some(false),
                 _ => None,
             },
+            category: Some(row.try_get::<String, _>("author_label").map_err(storage)?)
+                .filter(|category| !category.is_empty()),
         },
         Some(_) => return Err(CoreError::Storage("invalid chat message role".into())),
     };
@@ -562,6 +615,8 @@ impl SqliteStore {
                     output,
                 },
                 ChatContent::Plan { text } => TranscriptItem::AgentMessage { text },
+                ChatContent::Thinking { text } => TranscriptItem::ReasoningSummary { text },
+                ChatContent::Activity { .. } | ChatContent::Status { .. } => continue,
                 ChatContent::Diff { summary } => TranscriptItem::FileChange {
                     path: None,
                     summary: None,

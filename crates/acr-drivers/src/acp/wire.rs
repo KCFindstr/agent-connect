@@ -1669,7 +1669,10 @@ pub fn normalize_acp_frame(
                         }
                     }
                 }
-                let tool_name = title.clone().or(kind).unwrap_or_else(|| "tool".to_string());
+                let tool_name = title
+                    .clone()
+                    .or_else(|| kind.clone())
+                    .unwrap_or_else(|| "tool".to_string());
                 let lower = tool_name.to_ascii_lowercase();
                 if lower.contains("invoke_subagent") || lower.contains("subagent") {
                     out.events.push((
@@ -1721,6 +1724,7 @@ pub fn normalize_acp_frame(
                                 tool_call_id,
                                 tool_name,
                                 input: redacted_input,
+                                category: kind.clone(),
                             },
                         },
                     ));
@@ -1920,8 +1924,35 @@ pub fn normalize_acp_frame(
                     ));
                 }
             }
-            AcpSessionUpdate::AgentThoughtChunk { .. }
-            | AcpSessionUpdate::Plan { .. }
+            AcpSessionUpdate::AgentThoughtChunk { content } => {
+                // Thought chunks carry no item id: the daemon starts a new block after other output.
+                if let Some(text) = content.get("text").and_then(Value::as_str) {
+                    let turn_id = if let Some(tid) = &state.active_turn_id {
+                        tid.clone()
+                    } else if origin == EventOrigin::AutonomousWake {
+                        state.ensure_detached_wake_id(&update_params.session_id)
+                    } else {
+                        format!("acp-replay-{}", update_params.session_id)
+                    };
+                    out.events.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::Thinking {
+                                turn_id,
+                                child_id: None,
+                                item_id: None,
+                                text: text.to_string(),
+                                snapshot: false,
+                            },
+                        },
+                    ));
+                }
+            }
+            AcpSessionUpdate::Plan { .. }
             | AcpSessionUpdate::CurrentModeUpdate { .. }
             | AcpSessionUpdate::Unknown => {}
         }
@@ -2185,6 +2216,66 @@ mod antigravity_wire_tests {
             is_antigravity: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn thought_chunks_stream_as_thinking_for_the_active_turn() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let frame = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": "Checking the parser" }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &frame);
+        assert!(matches!(
+            &out.events[..],
+            [(false, FencedDriverEvent {
+                event: DriverEvent::Thinking { turn_id, item_id: None, text, snapshot: false, .. },
+                ..
+            })] if turn_id == "turn-1" && text == "Checking the parser"
+        ));
+    }
+
+    #[test]
+    fn tool_calls_carry_the_native_acp_kind() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        // Recorded from agy 1.x: the title is display text, the kind is the category.
+        let frame = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-read",
+                    "title": "File a.txt",
+                    "kind": "read",
+                    "status": "in_progress"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &frame);
+        assert!(matches!(
+            &out.events[..],
+            [(false, FencedDriverEvent {
+                event: DriverEvent::ToolStarted { tool_name, category: Some(category), .. },
+                ..
+            })] if tool_name == "File a.txt" && category == "read"
+        ));
     }
 
     #[test]

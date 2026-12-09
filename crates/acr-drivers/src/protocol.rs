@@ -763,6 +763,28 @@ pub enum DriverEvent {
         text: String,
         truncated: bool,
     },
+    /// Model reasoning streamed by the CLI. A snapshot replaces the item's text, otherwise the text
+    /// is appended. Empty text only marks that thinking started (hidden or redacted reasoning).
+    Thinking {
+        turn_id: String,
+        child_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+        text: String,
+        #[serde(default)]
+        snapshot: bool,
+    },
+    /// Native turn phases worth showing in the timeline (context compaction, API retries).
+    TurnActivity {
+        turn_id: String,
+        activity: TurnActivity,
+    },
+    /// The harness's own one-line summary of what the turn is doing now (Claude `task_summary`).
+    /// `None` clears it.
+    TaskSummary {
+        turn_id: String,
+        text: Option<String>,
+    },
     ToolStarted {
         turn_id: String,
         child_id: Option<String>,
@@ -770,6 +792,9 @@ pub enum DriverEvent {
         tool_name: String,
         /// Redacted JSON input (secret keys/tokens scrubbed before emission, `P0.7`).
         input: serde_json::Value,
+        /// The harness's own tool category when it reports one (ACP `kind`: read, edit, execute...).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
     },
     ToolCompleted {
         turn_id: String,
@@ -851,6 +876,19 @@ pub enum DriverEvent {
         reason: String,
         recoverable: bool,
     },
+}
+
+/// A native turn phase reported by the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum TurnActivity {
+    Compacting,
+    Compacted,
+    Retrying { attempt: u32, max_attempts: u32 },
 }
 
 /// Maximum retained assistant text in a normalized completion frame or one chat message.

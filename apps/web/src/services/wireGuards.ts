@@ -280,8 +280,12 @@ export const isChatEntry: Guard<ChatWireEntry> = (v): v is ChatWireEntry =>
   isStr(v.turnStatus) && isBool(v.truncated) && (
     (v.kind === "user" && isStr(v.text)) ||
     (v.kind === "assistant" && isStr(v.text) && isStr(v.authorLabel)) ||
-    (v.kind === "tool_call" && isStr(v.toolName) && isStr(v.input)) ||
+    (v.kind === "tool_call" && isStr(v.toolName) && isStr(v.input) && (v.category === undefined || isStr(v.category))) ||
     (v.kind === "plan" && isStr(v.text)) ||
+    (v.kind === "thinking" && isStr(v.text)) ||
+    (v.kind === "status" && isStr(v.text)) ||
+    (v.kind === "activity" && (v.activity === "compacting" || v.activity === "compacted" || v.activity === "retrying") &&
+      (v.attempt === undefined || isCount(v.attempt)) && (v.maxAttempts === undefined || isCount(v.maxAttempts))) ||
     (v.kind === "diff" && isStr(v.summary))
   );
 

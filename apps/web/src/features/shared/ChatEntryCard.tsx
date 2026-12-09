@@ -1,4 +1,4 @@
-/** One chat timeline entry: messages, collapsible tool calls & diffs, inter-agent cards, command results. */
+/** One chat timeline entry: messages, thinking, collapsible tool calls & diffs, inter-agent cards, command results. */
 import { ArrowDownLeft, ArrowUpRight, ListChecks, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 import { useLayoutEffect, useRef, useState } from "react";
@@ -27,6 +27,9 @@ import { MarkdownLite } from "./MarkdownLite";
 import { OakConsole } from "./OakConsole";
 import { pathBasename } from "./richMedia";
 import { SentFiles } from "./SentFiles";
+import { ActivityView, LiveElapsed, LiveLabel, ThinkingView } from "./WorkViews";
+import type { WorkEntry } from "./workSummary";
+import { countWork, describeWork, formatElapsed, liveStatus, liveStatusText } from "./workSummary";
 
 const TOOL_TONE: Readonly<Record<ToolCallStatus, JewelTone>> = { running: "sky", succeeded: "mint", failed: "rose" };
 const RESULT_TONE: Readonly<Record<ChatTone, JewelTone>> = { info: "sky", success: "mint", warning: "gold", danger: "rose" };
@@ -246,18 +249,76 @@ function CommandResultView({ entry }: { entry: ChatCommandResultEntry }): ReactE
   );
 }
 
+/**
+ * One collapsed row for a stretch of tool calls (and the thinking between them). Closed, it reads
+ * like "Read 3 files, ran 2 commands"; while the turn runs it shows what is happening now.
+ */
+export function WorkGroupCard({ entries, endedAt, live, summary = null, richContext }: { entries: readonly WorkEntry[]; endedAt: string | null; live: boolean; summary?: string | null; richContext?: MarkdownRichContext }): ReactElement {
+  const { t } = useI18n();
+  const counts = countWork(entries);
+  const status = live ? liveStatus(entries, summary) : null;
+  const failed = entries.filter((entry) => entry.kind === "tool_call" && entry.status === "failed").length;
+  const first = entries[0];
+  const tookMs = first && endedAt ? Date.parse(endedAt) - Date.parse(first.createdAt) : NaN;
+  return (
+    <Collapsible
+      header={
+        <>
+          <Wrench size={13} aria-hidden="true" className={cx("flex-none text-oak", live && "animate-pulse")} />
+          <LiveLabel live={live} className="flex-1 text-[12px] font-bold text-ink">
+            {status ? liveStatusText(status, t) : describeWork(counts, false, t)}
+          </LiveLabel>
+          {failed > 0 ? (
+            <GuildBadge size="sm" tone="rose" className="flex-none">
+              {t("chat.work.failed", { count: failed })}
+            </GuildBadge>
+          ) : null}
+          {live && first ? (
+            <LiveElapsed since={first.createdAt} />
+          ) : Number.isFinite(tookMs) && tookMs >= 1000 ? (
+            <span className="flex-none font-mono text-[11px] tabular-nums text-ink-muted">{formatElapsed(tookMs)}</span>
+          ) : null}
+        </>
+      }
+    >
+      {entries.map((entry, index) => {
+        const next = entries[index + 1];
+        return (
+          <ChatEntryCard
+            key={entry.id}
+            entry={entry}
+            richContext={richContext}
+            endedAt={next ? next.createdAt : endedAt}
+            live={live && index === entries.length - 1}
+          />
+        );
+      })}
+    </Collapsible>
+  );
+}
+
 export interface ChatEntryCardProps {
   entry: ChatEntry;
   actions?: ReactNode;
   /** Project / seat the thread belongs to (live chips, workspace path links). */
   richContext?: MarkdownRichContext;
+  /** When the next entry of the same turn began (how long thinking took). */
+  endedAt?: string | null;
+  /** This is the running tail of a streaming turn. */
+  live?: boolean;
 }
 
-export function ChatEntryCard({ entry, actions, richContext }: ChatEntryCardProps): ReactElement {
+export function ChatEntryCard({ entry, actions, richContext, endedAt = null, live = false }: ChatEntryCardProps): ReactElement {
   if (richContext && "seatId" in entry && entry.seatId) {
     richContext = { ...richContext, seatId: entry.seatId };
   }
   switch (entry.kind) {
+    case "thinking":
+      return <ThinkingView entry={entry} endedAt={endedAt} live={live} richContext={richContext} />;
+    case "activity":
+      return <ActivityView entry={entry} live={live} />;
+    case "status":
+      return <></>;
     case "message":
       return <MessageView entry={entry} actions={actions} richContext={richContext} />;
     case "tool_call":

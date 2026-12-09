@@ -271,9 +271,34 @@
   }
 }
 
+/* A highlight sweeping across live status text ("Thinking", "Running 2 commands"). */
+@keyframes pcr-text-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: 0% 0;
+  }
+}
+
 @layer components {
   .pcr-spin {
     animation: pcr-spin 0.9s linear infinite;
+  }
+  .pcr-text-shimmer {
+    background-image: linear-gradient(
+      90deg,
+      currentColor 0%,
+      currentColor 40%,
+      color-mix(in oklab, currentColor 35%, transparent) 50%,
+      currentColor 60%,
+      currentColor 100%
+    );
+    background-size: 250% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: pcr-text-shimmer 1.8s linear infinite;
   }
   .pcr-float {
     animation: pcr-float 3.6s ease-in-out infinite;

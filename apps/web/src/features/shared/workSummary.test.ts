@@ -1,0 +1,103 @@
+import { translate } from "../../i18n/translate";
+import type { TranslationKey, TranslationParams } from "../../i18n";
+import type { ChatEntry, ChatToolCallEntry } from "../../services";
+import { chatEntryForUi } from "../../services/chatHistory";
+import { describeWork, liveStatus, liveStatusText, thinkingHeading, timelineItems, toolCategory } from "./workSummary";
+
+const t = (key: TranslationKey, params?: TranslationParams): string => translate("en", key, params);
+const zh = (key: TranslationKey, params?: TranslationParams): string => translate("zh-CN", key, params);
+
+function at(second: number): string {
+  return new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+}
+
+let nextId = 0;
+const base = (turnId: string, second: number, turnStatus: "streaming" | "completed" = "streaming") => ({
+  id: `e${(nextId += 1)}`, createdAt: at(second), turnId, turnStatus, seatId: "seat",
+});
+const tool = (toolName: string, second: number, status: ChatToolCallEntry["status"] = "succeeded", input = "{}", turnId = "t1"): ChatEntry => ({
+  ...base(turnId, second), kind: "tool_call", toolName, title: toolName, input, output: null, status,
+});
+const thinking = (text: string, second: number, turnId = "t1"): ChatEntry => ({
+  ...base(turnId, second), kind: "thinking", text, updatedAt: at(second),
+});
+const status = (text: string, second: number, turnId = "t1"): ChatEntry => ({
+  ...base(turnId, second), kind: "status", text,
+});
+const reply = (text: string, second: number, turnId = "t1"): ChatEntry => ({
+  ...base(turnId, second), kind: "message", author: "agent", authorLabel: "Claude", text,
+});
+
+function expect(condition: boolean, message: string): void {
+  if (!condition) throw new Error("workSummary: " + message);
+}
+
+export function runWorkSummaryTests(): { passed: number } {
+  // Tool names from every harness land in the same few categories.
+  const cases: [string, string, string][] = [
+    ["Read", "{}", "read"], ["Grep", "{}", "search"], ["Edit", "{}", "edit"], ["Bash", "{}", "command"],
+    ["WebSearch", "{}", "web"], ["Task", "{}", "agent"], ["TodoWrite", "{}", "plan"], ["fileChange", "{}", "edit"],
+    ["commandExecution", "{\"command\":\"cat a\",\"actions\":[\"read\"]}", "read"],
+    ["commandExecution", "{\"command\":\"rg a\",\"actions\":[\"search\",\"listFiles\"]}", "search"],
+    ["commandExecution", "{\"command\":\"cargo test\",\"actions\":[\"unknown\"]}", "command"],
+    ["webSearch", "{}", "web"], ["mcp__github__search", "{}", "search"], ["github.create_issue", "{}", "tool"],
+    ["Read file C:/repo/a.ts", "{}", "read"], ["Run command ls", "{}", "command"], ["mcp__acr_world__world_speak", "{}", "tool"],
+  ];
+  for (const [toolName, input, expected] of cases) {
+    expect(toolCategory({ toolName, input }) === expected, `${toolName} should be ${expected}`);
+  }
+  // ACP's own kind wins over the title ("File a.txt" is how agy titles a read).
+  expect(toolCategory({ toolName: "File a.txt", input: "{}", category: "read" }) === "read", "ACP read kind");
+  expect(toolCategory({ toolName: "Run tests", input: "{}", category: "execute" }) === "command", "ACP execute kind");
+  expect(toolCategory({ toolName: "update_steps", input: "{}", category: "other" }) === "plan", "ACP other kind falls back to the name");
+
+  // Summaries read like the CLIs' own status lines, with the active kind of work first.
+  const counts = { read: 3, command: 2, edit: 1 };
+  expect(describeWork(counts, false, t) === "Read 3 files, edited 1 file, ran 2 commands", "done summary");
+  expect(describeWork(counts, true, t, "command") === "Running 2 commands, reading 3 files, editing 1 file", "live summary leads with the active work");
+  expect(describeWork({ search: 1 }, true, zh) === "正在搜索 1 个模式", "zh-CN live summary");
+  expect(thinkingHeading("**Inspecting the parser**\n\nIt reads...\n\n**Planning the fix**\nThen") === "Planning the fix", "latest bold heading");
+  expect(thinkingHeading("plain words") === null, "no heading");
+
+  // The live status follows the tail of a running turn.
+  expect(liveStatus([thinking("**Reading code**", 1)])?.kind === "thinking", "thinking tail");
+  expect(liveStatusText(liveStatus([thinking("**Reading code**", 1)])!, t) === "Thinking: Reading code", "thinking heading in status");
+  const running = [reply("Let me look", 1), tool("Read", 2), tool("Read", 3), tool("Bash", 4, "running")];
+  expect(liveStatusText(liveStatus(running)!, t) === "Running 1 command, reading 2 files", "work since the last reply");
+  expect(liveStatus([...running, reply("Done", 5)])?.kind === "writing", "reply tail");
+  const settled = [{ ...tool("Read", 1), turnStatus: "completed" as const }];
+  expect(liveStatus(settled) === null, "settled turn has no status");
+  const compacting = chatEntryForUi({
+    id: "c", seq: 1, seatId: "seat", projectId: "p", threadKey: "seat", turnId: "t1", createdAt: at(1), updatedAt: at(1),
+    turnStatus: "streaming", truncated: false, kind: "activity", activity: "compacting",
+  });
+  expect(liveStatusText(liveStatus([compacting])!, t) === "Compacting context", "compaction status");
+
+  // The CLI's own summary (Claude's task summary) wins while it is set; compaction still shows.
+  const summarized = [status("Finding *.txt", 1), tool("Glob", 2), tool("Read", 3, "running")];
+  expect(liveStatusText(liveStatus(summarized)!, t) === "Finding *.txt", "native summary wins");
+  expect(liveStatus([status("Finding *.txt", 1), compacting])?.kind === "compacting", "compaction beats the summary");
+  expect(liveStatus([status("", 1), tool("Read", 2, "running")])?.kind === "working", "a cleared summary falls back");
+  expect(liveStatus([status("Old turn", 1, "t0"), tool("Read", 2, "running")])?.kind === "working", "summary of another turn is ignored");
+  const summaryItems = timelineItems([...summarized, thinking("hmm", 4)], (entry) => entry.id);
+  expect(summaryItems.length === 1 && summaryItems[0]?.kind === "work" && summaryItems[0].summary === "Finding *.txt"
+    && summaryItems[0].entries.length === 3, "summary is not a row and rides on the live group");
+
+  // Consecutive work in one turn collapses into one row; lone entries and other turns stay apart.
+  const entries = [
+    reply("start", 0), thinking("hmm", 1), tool("Read", 2), thinking("more", 3), tool("Edit", 4),
+    reply("middle", 5), tool("Bash", 6), reply("end", 7),
+    thinking("next turn", 8, "t2"), tool("Read", 9, "running", "{}", "t2"),
+  ];
+  const items = timelineItems(entries, (entry) => entry.id);
+  expect(items.map((item) => item.kind).join(",") === "entry,work,entry,entry,entry,work", "grouping shape");
+  const first = items[1];
+  expect(first?.kind === "work" && first.entries.length === 4 && first.endedAt === at(5) && !first.live, "first group ends at the next reply");
+  const lone = items[3];
+  expect(lone?.kind === "entry" && lone.entry.kind === "tool_call" && lone.endedAt === at(7), "single tool stays a plain row");
+  const tail = items[5];
+  expect(tail?.kind === "work" && tail.live && tail.endedAt === null, "running tail is live");
+  const thinkingOnly = timelineItems([thinking("a", 1), reply("b", 3)], (entry) => entry.id);
+  expect(thinkingOnly[0]?.kind === "entry" && thinkingOnly[0].endedAt === at(3), "lone thinking keeps its own row and end time");
+  return { passed: 5 };
+}

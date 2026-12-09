@@ -1,14 +1,15 @@
 /** Scrolling chat timeline that keeps the newest entry in view (unless something else owns the scroll). */
 import type { ReactElement, ReactNode, RefCallback, RefObject } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry } from "../../services";
 import { chatEntryKey } from "../../services/chatHistory";
 import { cx } from "../../ui";
-import { ChatEntryCard } from "./ChatEntryCard";
+import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
+import { timelineItems } from "./workSummary";
 
 export interface ChatTimelineProps {
   entries: readonly ChatEntry[];
@@ -76,6 +77,7 @@ export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBott
     },
     [attachRef],
   );
+  const items = useMemo(() => timelineItems(entries, chatEntryKey), [entries]);
   const lastScrolledIdRef = useRef<string | null>(null);
   const last = entries.at(-1);
   const lastId = last ? chatEntryKey(last) : null;
@@ -99,7 +101,20 @@ export function ChatTimeline({ entries, emptyLabel, holdScroll = false, nearBott
       {entries.length === 0 ? (
         <p className="py-6 text-center text-[12.5px] text-ink-muted">{emptyLabel ?? t("chat.empty")}</p>
       ) : (
-        entries.map((entry) => <ChatEntryCard key={chatEntryKey(entry)} entry={entry} actions={renderActions?.(entry)} richContext={richContext} />)
+        items.map((item) =>
+          item.kind === "work" ? (
+            <WorkGroupCard key={item.key} entries={item.entries} endedAt={item.endedAt} live={item.live} summary={item.summary} richContext={richContext} />
+          ) : (
+            <ChatEntryCard
+              key={chatEntryKey(item.entry)}
+              entry={item.entry}
+              actions={renderActions?.(item.entry)}
+              richContext={richContext}
+              endedAt={item.endedAt}
+              live={item.live}
+            />
+          ),
+        )
       )}
     </div>
   );

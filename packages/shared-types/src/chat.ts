@@ -24,10 +24,17 @@ export type ChatUserDelivery = "sending" | "queued" | "delivered" | "canceled" |
 export type ChatWireEntry = ChatWireEntryBase & (
   | { kind: "user"; text: string; clientRequestId: string | null; delivery?: ChatUserDelivery }
   | { kind: "assistant"; text: string; authorLabel: string }
-  | { kind: "tool_call"; toolName: string; input: string; output: string | null; succeeded: boolean | null }
+  | { kind: "tool_call"; toolName: string; input: string; output: string | null; succeeded: boolean | null; category?: string }
   | { kind: "diff"; summary: string }
   | { kind: "plan"; text: string }
+  | { kind: "thinking"; text: string }
+  | { kind: "activity"; activity: ChatActivityKind; attempt?: number; maxAttempts?: number }
+  /** The CLI's own live summary of the running turn; never shown as a row. */
+  | { kind: "status"; text: string }
 );
+
+/** Native turn phases: context compaction and API retries. */
+export type ChatActivityKind = "compacting" | "compacted" | "retrying";
 
 export interface ChatHistoryRequest {
   expectedDaemonEpoch: DaemonEpoch;

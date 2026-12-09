@@ -466,6 +466,7 @@ impl DriverSession for FakeSession {
                         self.delta_tx.send(envelope(lead.clone(), DriverEvent::ToolStarted {
                             turn_id: turn_id.clone(), child_id: None, tool_call_id: "tool-1".into(), tool_name: "Check".into(),
                             input: serde_json::json!({ "password": "hidden-password", "target": "workspace" }),
+                            category: None,
                         }));
                         self.delta_tx.send(envelope(
                             child.clone(),

@@ -98,6 +98,9 @@ try {
   const diffHunkMod = await server.ssrLoadModule("/src/features/shared/diffHunkModel.test.ts");
   console.log(`PASS diffHunkModel.test.ts (${diffHunkMod.runDiffHunkModelTests().passed} groups)`);
 
+  const workSummaryMod = await server.ssrLoadModule("/src/features/shared/workSummary.test.ts");
+  console.log(`PASS workSummary.test.ts (${workSummaryMod.runWorkSummaryTests().passed} groups)`);
+
   const reviewDraftMod = await server.ssrLoadModule("/src/features/review/reviewDraftStore.test.ts");
   console.log(`PASS reviewDraftStore.test.ts (${reviewDraftMod.runReviewDraftStoreTests().passed} groups)`);
 

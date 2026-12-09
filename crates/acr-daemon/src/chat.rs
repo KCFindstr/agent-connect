@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
 
 use acr_core::domain::SeatInstance;
-use acr_core::redaction::redact_json_map;
+use acr_core::redaction::{redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{OperationKind, OperationRecord, SessionFence, ThreadScope};
 use acr_core::sqlite::chat::{
-    bounded_chat_text, ChatContent, ChatEntry, ChatTurnStatus, CHAT_IDENTIFIER_BYTES,
-    CHAT_TEXT_BYTES,
+    bounded_chat_text, ChatActivityKind, ChatContent, ChatEntry, ChatTurnStatus,
+    CHAT_IDENTIFIER_BYTES, CHAT_TEXT_BYTES,
 };
 use acr_core::sqlite::SqliteStore;
 use acr_drivers::protocol::{
-    append_bounded_text, DriverEvent, EventOrigin, FencedDriverEvent, TurnOutcome,
+    append_bounded_text, DriverEvent, EventOrigin, FencedDriverEvent, TurnActivity, TurnOutcome,
 };
 use chrono::Utc;
 use tokio::sync::{broadcast, mpsc};
@@ -29,6 +29,12 @@ enum EntryKey {
     Tool(String),
     Diff,
     Plan,
+    /// One block of reasoning. Blocks without a native id continue only the turn's latest entry.
+    Thinking(Option<String>),
+    Compaction,
+    Retry,
+    /// The harness's own live summary; one per turn, updated in place.
+    Status,
 }
 
 struct TextPart {
@@ -292,6 +298,9 @@ impl ChatCapture {
         let turn_id = match &envelope.event {
             DriverEvent::AssistantDelta { turn_id, .. }
             | DriverEvent::AssistantSnapshot { turn_id, .. }
+            | DriverEvent::Thinking { turn_id, .. }
+            | DriverEvent::TurnActivity { turn_id, .. }
+            | DriverEvent::TaskSummary { turn_id, .. }
             | DriverEvent::ToolStarted { turn_id, .. }
             | DriverEvent::ToolCompleted { turn_id, .. }
             | DriverEvent::DiffUpdated { turn_id, .. }
@@ -358,13 +367,32 @@ impl ChatCapture {
             }
             DriverEvent::DiffUpdated { .. } | DriverEvent::FileEdited { .. } => EntryKey::Diff,
             DriverEvent::PlanUpdated { .. } => EntryKey::Plan,
+            DriverEvent::Thinking { item_id, .. } => {
+                EntryKey::Thinking(item_id.clone().filter(|id| valid_id(id)))
+            }
+            DriverEvent::TurnActivity {
+                activity: TurnActivity::Retrying { .. },
+                ..
+            } => EntryKey::Retry,
+            DriverEvent::TurnActivity { .. } => EntryKey::Compaction,
+            DriverEvent::TaskSummary { .. } => EntryKey::Status,
             _ => EntryKey::Assistant,
         };
-        let index = match self.entries.iter().position(|captured| {
-            captured.key == key
-                && captured.entry.thread_key == thread_key
-                && captured.entry.turn_id == turn_id
-        }) {
+        let starts_compaction = matches!(
+            envelope.event,
+            DriverEvent::TurnActivity {
+                activity: TurnActivity::Compacting,
+                ..
+            }
+        );
+        let existing = find_entry(
+            &self.entries,
+            &key,
+            &thread_key,
+            &turn_id,
+            starts_compaction,
+        );
+        let index = match existing {
             Some(index) => index,
             None if self.entries.len() < MAX_ENTRIES => {
                 let content = match key {
@@ -386,11 +414,23 @@ impl ChatCapture {
                     EntryKey::Plan => ChatContent::Plan {
                         text: String::new(),
                     },
+                    EntryKey::Thinking(_) => ChatContent::Thinking {
+                        text: String::new(),
+                    },
+                    EntryKey::Compaction | EntryKey::Retry => ChatContent::Activity {
+                        activity: ChatActivityKind::Compacting,
+                        attempt: None,
+                        max_attempts: None,
+                    },
+                    EntryKey::Status => ChatContent::Status {
+                        text: String::new(),
+                    },
                     EntryKey::Tool(_) => ChatContent::ToolCall {
                         tool_name: "Tool".into(),
                         input: String::new(),
                         output: None,
                         succeeded: None,
+                        category: None,
                     },
                 };
                 self.entries.push(CapturedEntry {
@@ -456,14 +496,24 @@ impl ChatCapture {
             }
             (
                 DriverEvent::ToolStarted {
-                    tool_name, input, ..
+                    tool_name,
+                    input,
+                    category,
+                    ..
                 },
                 ChatContent::ToolCall {
                     tool_name: name,
                     input: saved,
+                    category: saved_category,
                     ..
                 },
             ) => {
+                *saved_category = category.filter(|category| {
+                    category.len() <= 32
+                        && category
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
                 let (tool_name, name_truncated) =
                     bounded_chat_text(&tool_name, CHAT_IDENTIFIER_BYTES);
                 *name = tool_name;
@@ -492,6 +542,45 @@ impl ChatCapture {
                     *output = Some(summary);
                     captured.entry.truncated |= trimmed;
                 }
+            }
+            (
+                DriverEvent::Thinking {
+                    item_id,
+                    text,
+                    snapshot,
+                    ..
+                },
+                ChatContent::Thinking { .. },
+            ) => {
+                captured
+                    .assistant
+                    .apply(item_id.filter(|id| valid_id(id)), &text, snapshot, false);
+            }
+            (
+                DriverEvent::TurnActivity { activity, .. },
+                ChatContent::Activity {
+                    activity: kind,
+                    attempt: saved_attempt,
+                    max_attempts: saved_max,
+                },
+            ) => {
+                (*kind, *saved_attempt, *saved_max) = match activity {
+                    TurnActivity::Compacting => (ChatActivityKind::Compacting, None, None),
+                    TurnActivity::Compacted => (ChatActivityKind::Compacted, None, None),
+                    TurnActivity::Retrying {
+                        attempt,
+                        max_attempts,
+                    } => (
+                        ChatActivityKind::Retrying,
+                        Some(attempt),
+                        Some(max_attempts),
+                    ),
+                };
+            }
+            (DriverEvent::TaskSummary { text, .. }, ChatContent::Status { text: saved }) => {
+                let line = text.unwrap_or_default();
+                let line = line.lines().next().unwrap_or_default().trim();
+                *saved = bounded_chat_text(&redact_sensitive_text(line), 256).0;
             }
             (DriverEvent::PlanUpdated { text, .. }, ChatContent::Plan { text: saved }) => {
                 let (text, truncated) = bounded_chat_text(&text, 64 * 1024);
@@ -629,6 +718,37 @@ impl ChatCapture {
     }
 }
 
+/// The entry an event updates. Thinking without a native id continues only the turn's latest
+/// entry, and a starting compaction reuses a row only while it is still compacting.
+fn find_entry(
+    entries: &[CapturedEntry],
+    key: &EntryKey,
+    thread_key: &str,
+    turn_id: &str,
+    starts_compaction: bool,
+) -> Option<usize> {
+    let same_turn = |captured: &CapturedEntry| {
+        captured.entry.thread_key == thread_key && captured.entry.turn_id == turn_id
+    };
+    if *key == EntryKey::Thinking(None) {
+        return entries
+            .iter()
+            .rposition(same_turn)
+            .filter(|index| entries[*index].key == *key);
+    }
+    let index = entries
+        .iter()
+        .rposition(|captured| captured.key == *key && same_turn(captured))?;
+    let finished = !matches!(
+        entries[index].entry.content,
+        ChatContent::Activity {
+            activity: ChatActivityKind::Compacting,
+            ..
+        }
+    );
+    (!(starts_compaction && *key == EntryKey::Compaction && finished)).then_some(index)
+}
+
 fn same_thread(a: &ThreadScope, b: &ThreadScope) -> bool {
     match (a, b) {
         (ThreadScope::Lead, ThreadScope::Lead) => true,
@@ -654,7 +774,9 @@ fn snapshot_entries(entries: &mut [CapturedEntry], loss: bool, all: bool) -> Vec
         .map(|captured| {
             captured.dirty = false;
             let mut entry = captured.entry.clone();
-            if let ChatContent::Assistant { text, .. } = &mut entry.content {
+            if let ChatContent::Assistant { text, .. } | ChatContent::Thinking { text } =
+                &mut entry.content
+            {
                 let (rendered, truncated) = captured.assistant.render(
                     loss || entry.turn_status == ChatTurnStatus::Indeterminate,
                     entry.turn_status == ChatTurnStatus::Streaming,
@@ -672,6 +794,89 @@ fn snapshot_entries(entries: &mut [CapturedEntry], loss: bool, all: bool) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn captured(key: EntryKey, turn_id: &str, content: ChatContent) -> CapturedEntry {
+        CapturedEntry {
+            key,
+            assistant: AssistantText::default(),
+            dirty: false,
+            entry: ChatEntry {
+                id: Uuid::new_v4().to_string(),
+                seq: 0,
+                seat_id: "seat".into(),
+                project_id: "project".into(),
+                thread_key: "seat".into(),
+                turn_id: turn_id.into(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                rewound_at: None,
+                turn_status: ChatTurnStatus::Streaming,
+                truncated: false,
+                attachments: Vec::new(),
+                content,
+            },
+        }
+    }
+
+    #[test]
+    fn thinking_blocks_split_around_other_output_and_compactions_get_rows() {
+        let thinking = || ChatContent::Thinking {
+            text: String::new(),
+        };
+        let mut entries = vec![captured(EntryKey::Thinking(None), "turn", thinking())];
+        let find = |entries: &[CapturedEntry], key: EntryKey, compacting| {
+            find_entry(entries, &key, "seat", "turn", compacting)
+        };
+        // Anonymous thought chunks continue the block while nothing else came after it.
+        assert_eq!(find(&entries, EntryKey::Thinking(None), false), Some(0));
+        entries.push(captured(
+            EntryKey::Tool("tool".into()),
+            "turn",
+            ChatContent::ToolCall {
+                tool_name: "Read".into(),
+                input: String::new(),
+                output: None,
+                succeeded: None,
+                category: None,
+            },
+        ));
+        assert_eq!(find(&entries, EntryKey::Thinking(None), false), None);
+        // Native ids always find their own block.
+        entries.push(captured(
+            EntryKey::Thinking(Some("r1".into())),
+            "turn",
+            thinking(),
+        ));
+        assert_eq!(
+            find(&entries, EntryKey::Thinking(Some("r1".into())), false),
+            Some(2)
+        );
+        assert_eq!(
+            find(&entries, EntryKey::Thinking(Some("r2".into())), false),
+            None
+        );
+        assert_eq!(
+            find_entry(&entries, &EntryKey::Thinking(None), "seat", "other", false),
+            None
+        );
+
+        let activity = |activity| ChatContent::Activity {
+            activity,
+            attempt: None,
+            max_attempts: None,
+        };
+        entries.push(captured(
+            EntryKey::Compaction,
+            "turn",
+            activity(ChatActivityKind::Compacting),
+        ));
+        assert_eq!(find(&entries, EntryKey::Compaction, true), Some(3));
+        assert_eq!(find(&entries, EntryKey::Compaction, false), Some(3));
+        entries[3].entry.content = activity(ChatActivityKind::Compacted);
+        // A repeated "compacted" report updates the same row; a new compaction gets a new one.
+        assert_eq!(find(&entries, EntryKey::Compaction, false), Some(3));
+        assert_eq!(find(&entries, EntryKey::Compaction, true), None);
+    }
 
     #[test]
     fn assistant_items_reconcile_and_utf8_bounds_mark_loss() {

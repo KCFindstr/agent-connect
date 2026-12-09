@@ -13,6 +13,7 @@ import { ApprovalModeChip, CharacterPortraitFrame, GuildBadge, GuildButton, PodS
 import { AgentEditSection, useSeatModelLabel } from "../agents";
 import { LaunchRejectionNote } from "../harness";
 import { PersonaSection } from "../persona";
+import { SeatLiveStatus } from "../shared/SeatLiveStatus";
 import { RuntimeDiagnostics } from "./RuntimeDiagnostics";
 import { SeatBriefingButton } from "./SeatBriefingModal";
 import { SeatModeControls } from "./SeatModeControls";
@@ -71,6 +72,7 @@ function IdentityCard({ seat, runtime, child }: ProfileTabProps): ReactElement {
             {runtime?.activeOperation?.summary ? (
               <p className="text-[12.5px] leading-snug text-ink-soft">{t("inspector.workingOn", { summary: runtime.activeOperation.summary })}</p>
             ) : null}
+            <SeatLiveStatus seatId={seat.seatId} projectId={seat.projectId} />
           </>
         )}
       </div>

@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use crate::discovery::sha256_hex;
 use crate::protocol::{
     ApprovalRequestPayload, DriverError, DriverEvent, DriverResult, EventOrigin, FencedDriverEvent,
-    SubagentEvent, TurnOutcome, UserInputRequestPayload,
+    SubagentEvent, TurnActivity, TurnOutcome, UserInputRequestPayload,
 };
 
 const MAX_ORPHAN_KEYS: usize = 16;
@@ -219,11 +219,13 @@ pub enum ClaudeSystemEvent {
         #[serde(default)]
         capabilities: Vec<String>,
     },
+    /// Also `compacting` while Claude summarizes context, then `null` with a `compact_result`.
     Status {
         status: Option<String>,
         session_id: Option<String>,
         #[serde(default)]
         user_message_uuids: Vec<String>,
+        compact_result: Option<String>,
     },
     TaskStarted {
         task_id: String,
@@ -262,6 +264,8 @@ pub enum ClaudeSystemEvent {
         compact_metadata: Option<Value>,
         session_id: Option<String>,
     },
+    /// Claude's own one-line summary of the running task; `null` once the turn ends.
+    TaskSummary { detail: Option<String> },
     #[serde(other)]
     Other,
 }
@@ -680,6 +684,9 @@ fn prepare_claude_snapshot(
         }
     }
     if has_settings {
+        merged_settings
+            .entry("showThinkingSummaries")
+            .or_insert(Value::Bool(true));
         let sp = snap_dir.join("settings.json");
         write_readonly_snapshot_json(&sp, &Value::Object(merged_settings))?;
         snap.settings_path = Some(sp);
@@ -1237,6 +1244,11 @@ impl ClaudeNormalizerState {
     }
 }
 
+/// Thinking shares its API message with the reply text, so it gets its own item key.
+fn thinking_item_id(message_id: &str) -> String {
+    format!("{message_id}:thinking")
+}
+
 /// Normalizes a single inbound `ClaudeInboundFrame` into `(is_control, FencedDriverEvent)`.
 pub fn normalize_claude_frame(
     fence: &SessionFence,
@@ -1599,8 +1611,14 @@ pub fn normalize_claude_frame(
             ClaudeSystemEvent::Status {
                 status,
                 user_message_uuids,
+                compact_result,
                 ..
             } => {
+                let activity = match (status.as_deref(), compact_result.as_deref()) {
+                    (Some("compacting"), _) => Some(TurnActivity::Compacting),
+                    (None, Some("success")) => Some(TurnActivity::Compacted),
+                    _ => None,
+                };
                 // Correlate echoed human prompt/steer UUIDs (`P1.8`), WITHOUT clearing an active
                 // autonomous wake before the human turn is actually running!
                 let status_started = matches!(status.as_deref(), Some("running" | "started"));
@@ -1616,6 +1634,21 @@ pub fn normalize_claude_frame(
                             state.active_autonomous_wake_id = None;
                         }
                     }
+                }
+                if let Some(activity) = activity {
+                    out.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::TurnActivity {
+                                turn_id: state.current_turn_id(),
+                                activity,
+                            },
+                        },
+                    ));
                 }
             }
             ClaudeSystemEvent::TaskStarted {
@@ -1734,11 +1767,44 @@ pub fn normalize_claude_frame(
                     },
                 ));
             }
+            ClaudeSystemEvent::TaskSummary { detail } => {
+                out.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: state.current_origin(),
+                        emitted_at: now,
+                        event: DriverEvent::TaskSummary {
+                            turn_id: state.current_turn_id(),
+                            text: detail.filter(|text| !text.trim().is_empty()),
+                        },
+                    },
+                ));
+            }
             ClaudeSystemEvent::ApiRetry {
+                attempt,
+                max_retries,
                 error_status,
                 error,
                 ..
             } => {
+                out.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: state.current_origin(),
+                        emitted_at: now,
+                        event: DriverEvent::TurnActivity {
+                            turn_id: state.current_turn_id(),
+                            activity: TurnActivity::Retrying {
+                                attempt,
+                                max_attempts: max_retries,
+                            },
+                        },
+                    },
+                ));
                 if error_status == Some(401) || error.as_deref() == Some("authentication_failed") {
                     out.push((
                         true,
@@ -1862,6 +1928,58 @@ pub fn normalize_claude_frame(
                     }
                 }
             }
+            // Thinking streams only with `showThinkingSummaries`; otherwise the block start still
+            // tells the room that the model is thinking.
+            let thinking = match event["type"].as_str() {
+                Some("content_block_start")
+                    if matches!(
+                        event["content_block"]["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    ) =>
+                {
+                    Some(
+                        event["content_block"]["thinking"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    )
+                }
+                Some("content_block_delta") if event["delta"]["type"] == "thinking_delta" => event
+                    ["delta"]["thinking"]
+                    .as_str()
+                    .filter(|text| !text.is_empty()),
+                _ => None,
+            };
+            if let Some(text) = thinking {
+                let child_id = parent_tool_use_id
+                    .as_ref()
+                    .and_then(|ptui| state.known_subagents.get(ptui).cloned());
+                let thread_scope = match &child_id {
+                    Some(cid) => ThreadScope::Child {
+                        child_id: cid.clone(),
+                        native_thread_id: None,
+                    },
+                    None => ThreadScope::Lead,
+                };
+                out.push((
+                    false,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope,
+                        origin: state.current_origin(),
+                        emitted_at: now,
+                        event: DriverEvent::Thinking {
+                            turn_id: state.current_turn_id(),
+                            child_id,
+                            item_id: state
+                                .stream_item_ids
+                                .get(&parent_tool_use_id)
+                                .map(|id| thinking_item_id(id)),
+                            text: text.to_owned(),
+                            snapshot: false,
+                        },
+                    },
+                ));
+            }
             if let Some(delta_text) = event
                 .get("delta")
                 .and_then(|d| d.get("text"))
@@ -1979,6 +2097,32 @@ pub fn normalize_claude_frame(
                     }
                 }
                 let stream_id = state.stream_item_ids.remove(&parent_tool_use_id);
+                let thinking_id = message["id"].as_str().or(stream_id.as_deref());
+                for thought in blocks
+                    .iter()
+                    .filter(|block| block["type"] == "thinking")
+                    .filter_map(|block| block["thinking"].as_str())
+                    .filter(|text| !text.is_empty())
+                {
+                    let mut bounded = String::new();
+                    append_bounded_text(&mut bounded, thought, MAX_ASSISTANT_TEXT_BYTES);
+                    out.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: thread_scope.clone(),
+                            origin,
+                            emitted_at: now,
+                            event: DriverEvent::Thinking {
+                                turn_id: turn_id.clone(),
+                                child_id: child_id.clone(),
+                                item_id: thinking_id.map(thinking_item_id),
+                                text: bounded,
+                                snapshot: true,
+                            },
+                        },
+                    ));
+                }
                 if !text.is_empty() {
                     if child_id.is_none() {
                         state.lead_assistant_text_seen = true;
@@ -2078,6 +2222,7 @@ pub fn normalize_claude_frame(
                                     tool_call_id,
                                     tool_name,
                                     input,
+                                    category: None,
                                 },
                             },
                         ));
@@ -3193,4 +3338,157 @@ fn claude_file_edits(tool: &str, input: &Value, result: &Value) -> Vec<ClaudeEdi
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fence() -> SessionFence {
+        SessionFence {
+            seat_id: "seat".into(),
+            connection_id: "conn".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("root".into()),
+        }
+    }
+
+    fn run(state: &mut ClaudeNormalizerState, frame: Value) -> Vec<DriverEvent> {
+        normalize_claude_frame(&fence(), state, serde_json::from_value(frame).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event.event)
+            .collect()
+    }
+
+    fn stream(event: Value) -> Value {
+        json!({"type":"stream_event","session_id":"root","uuid":"u","parent_tool_use_id":null,"event":event})
+    }
+
+    #[test]
+    fn thinking_blocks_stream_then_snapshot_under_their_own_item() {
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("root".into()),
+            active_human_turn_uuid: Some("turn".into()),
+            ..Default::default()
+        };
+        run(
+            &mut state,
+            stream(json!({"type":"message_start","message":{"id":"msg"}})),
+        );
+        let started = run(
+            &mut state,
+            stream(
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            ),
+        );
+        assert!(
+            matches!(&started[..], [DriverEvent::Thinking { turn_id, item_id: Some(id), text, snapshot: false, .. }]
+            if turn_id == "turn" && id == "msg:thinking" && text.is_empty())
+        );
+        let delta = run(
+            &mut state,
+            stream(
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Counting primes"}}),
+            ),
+        );
+        assert!(
+            matches!(&delta[..], [DriverEvent::Thinking { text, snapshot: false, .. }] if text == "Counting primes")
+        );
+        // Hidden thinking streams empty deltas; they add nothing.
+        let hidden = run(
+            &mut state,
+            stream(
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}),
+            ),
+        );
+        assert!(hidden.is_empty());
+        let snapshot = run(
+            &mut state,
+            json!({"type":"assistant","session_id":"root","uuid":"frame","message":{"id":"msg","content":[
+                {"type":"thinking","thinking":"Counting primes between 100 and 150","signature":"sig"}
+            ]}}),
+        );
+        assert!(
+            matches!(&snapshot[..], [DriverEvent::Thinking { item_id: Some(id), text, snapshot: true, .. }]
+            if id == "msg:thinking" && text == "Counting primes between 100 and 150")
+        );
+    }
+
+    #[test]
+    fn compaction_status_and_api_retries_become_turn_activity() {
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("root".into()),
+            active_human_turn_uuid: Some("turn".into()),
+            ..Default::default()
+        };
+        let compacting = run(
+            &mut state,
+            json!({"type":"system","subtype":"status","status":"compacting","session_id":"root"}),
+        );
+        assert!(matches!(
+            &compacting[..],
+            [DriverEvent::TurnActivity {
+                activity: TurnActivity::Compacting,
+                ..
+            }]
+        ));
+        let done = run(
+            &mut state,
+            json!({"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"root"}),
+        );
+        assert!(matches!(
+            &done[..],
+            [DriverEvent::TurnActivity {
+                activity: TurnActivity::Compacted,
+                ..
+            }]
+        ));
+        let requesting = run(
+            &mut state,
+            json!({"type":"system","subtype":"status","status":"requesting","session_id":"root"}),
+        );
+        assert!(requesting.is_empty());
+        let retry = run(
+            &mut state,
+            json!({"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded"}),
+        );
+        assert!(matches!(
+            &retry[..],
+            [DriverEvent::TurnActivity {
+                activity: TurnActivity::Retrying {
+                    attempt: 2,
+                    max_attempts: 10
+                },
+                ..
+            }]
+        ));
+    }
+    #[test]
+    fn native_task_summary_sets_and_clears_the_live_line() {
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("root".into()),
+            active_human_turn_uuid: Some("turn".into()),
+            ..Default::default()
+        };
+        // Recorded from Claude Code 2.1.340 stream-json.
+        let set = run(
+            &mut state,
+            json!({"type":"system","subtype":"task_summary","detail":"Finding *.txt","session_id":"root"}),
+        );
+        assert!(
+            matches!(&set[..], [DriverEvent::TaskSummary { turn_id, text: Some(text) }]
+            if turn_id == "turn" && text == "Finding *.txt")
+        );
+        let cleared = run(
+            &mut state,
+            json!({"type":"system","subtype":"task_summary","detail":null,"session_id":"root"}),
+        );
+        assert!(matches!(
+            &cleared[..],
+            [DriverEvent::TaskSummary { text: None, .. }]
+        ));
+    }
 }

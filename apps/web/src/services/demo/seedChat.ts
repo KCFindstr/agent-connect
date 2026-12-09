@@ -78,14 +78,26 @@ export function seedChatThreads(locale: Locale = "en"): ChatThreads {
       seeded("seed-chat-gemini-4", diffEntry(SEAT_GEMINI, "apps/web/src/features/hud/TopLeftGuildCrest.tsx", HUD_DIFF, isoAgo(12 * MINUTE_MS))),
       seeded("seed-chat-gemini-5", exchangeEntry("to", SEAT_GEMINI, SEAT_CLAUDE, "Claude", "ask", t("demo.chat.gemini.xchg1"), isoAgo(11 * MINUTE_MS))),
       seeded("seed-chat-gemini-6", exchangeEntry("from", SEAT_CLAUDE, SEAT_GEMINI, "Claude", "notify", t("demo.chat.gemini.xchg2"), isoAgo(10 * MINUTE_MS))),
-      seeded(
-        "seed-chat-gemini-7",
-        toolCallEntry(SEAT_GEMINI, "shell", "pnpm --filter @acr/web typecheck", "pnpm --filter @acr/web typecheck", null, "running", isoAgo(1 * MINUTE_MS)),
-      ),
+      {
+        kind: "thinking", id: "seed-chat-gemini-thinking", seatId: SEAT_GEMINI, turnId: "demo-gemini-check", turnStatus: "streaming",
+        text: t("demo.chat.gemini.thinking"), createdAt: isoAgo(1.2 * MINUTE_MS), updatedAt: isoAgo(1.1 * MINUTE_MS),
+      },
+      {
+        ...seeded(
+          "seed-chat-gemini-7",
+          toolCallEntry(SEAT_GEMINI, "shell", "pnpm --filter @acr/web typecheck", "pnpm --filter @acr/web typecheck", null, "running", isoAgo(1 * MINUTE_MS)),
+        ),
+        turnId: "demo-gemini-check",
+        turnStatus: "streaming",
+      },
     ],
     [seatThreadKey(SEAT_CLAUDE)]: [
       seeded("seed-chat-claude-1", humanMessage(t("demo.chat.claude.1"), "delivered", isoAgo(9 * MINUTE_MS))),
       seeded("seed-chat-claude-2", agentMessage(SEAT_CLAUDE, "Claude", t("demo.chat.claude.2"), isoAgo(8 * MINUTE_MS))),
+      {
+        kind: "thinking", id: "seed-chat-claude-thinking", seatId: SEAT_CLAUDE,
+        text: t("demo.chat.claude.thinking"), createdAt: isoAgo(7.6 * MINUTE_MS), updatedAt: isoAgo(7.1 * MINUTE_MS),
+      },
       seeded(
         "seed-chat-claude-3",
         toolCallEntry(
@@ -96,6 +108,18 @@ export function seedChatThreads(locale: Locale = "en"): ChatThreads {
           'companion.rs:238  .route("/api/v1/approvals/{approval_id}/payload", …)\ncompanion.rs:242  .route("/api/v1/approvals/{approval_id}/decide", …)',
           "succeeded",
           isoAgo(7 * MINUTE_MS),
+        ),
+      ),
+      seeded(
+        "seed-chat-claude-read",
+        toolCallEntry(
+          SEAT_CLAUDE,
+          "Read",
+          t("demo.chat.claude.tool2Title"),
+          "crates/acr-daemon/src/companion.rs",
+          null,
+          "succeeded",
+          isoAgo(6.7 * MINUTE_MS),
         ),
       ),
       seeded("seed-chat-claude-4", diffEntry(SEAT_CLAUDE, "crates/acr-daemon/src/companion.rs", APPROVAL_DIFF, isoAgo(6 * MINUTE_MS))),
