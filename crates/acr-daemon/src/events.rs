@@ -81,6 +81,10 @@ pub enum DaemonEvent {
         seat_id: SeatId,
         task_list: Option<acr_core::runtime::LiveTaskList>,
     },
+    SeatBackgroundTasksUpdated {
+        seat_id: SeatId,
+        tasks: Vec<acr_core::runtime::BackgroundTaskSummary>,
+    },
     SeatRuntimeUpdated {
         seat_id: SeatId,
         derived_animation: DerivedAnimationState,

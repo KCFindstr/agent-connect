@@ -311,6 +311,15 @@ impl SqliteStore {
                 "wakeDebounceSeconds must be from 0 to 120",
             ));
         }
+        if settings
+            .stay_awake_minutes
+            .is_some_and(|minutes| minutes > crate::settings::MAX_STAY_AWAKE_MINUTES)
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "stayAwakeMinutes must be from 0 to 1440",
+            ));
+        }
         if settings.activity_retention == 0 {
             return Err(CoreError::rejected(
                 RejectionCode::InvalidInput,

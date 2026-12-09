@@ -253,6 +253,7 @@ export type ChatTone = "info" | "success" | "warning" | "danger";
 interface ChatEntryBase {
   id: string;
   createdAt: IsoTimestamp;
+  updatedAt?: IsoTimestamp;
   /** The turn this entry belongs to, when the history carried it. */
   turnId?: string;
   turnStatus?: ChatTurnStatus;
@@ -370,6 +371,7 @@ export type DaemonClientEvent =
   | { kind: "desktop_resynced" }
   | { kind: "connection"; state: ConnectionState }
   | Extract<DaemonEvent, { kind: "seat_task_list_updated" }>
+  | Extract<DaemonEvent, { kind: "seat_background_tasks_updated" }>
   | Extract<DaemonEvent, { kind: "command_catalog_updated" | "turn_changes_updated" | "seat_rewound" }>
   | { kind: "chat_upsert"; threadKey: ChatThreadKey; entry: ChatEntry }
   | { kind: "whiteboard"; snapshot: WhiteboardSnapshot; dispatchGen?: number }
@@ -439,6 +441,7 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   getWorkingTreeFileDiff(query: WorkingTreeFileQuery): Promise<FileDiff>;
   searchProjectFiles(request: SearchProjectFilesRequest): Promise<SearchProjectFilesResult>;
   setSeatAwake(seatId: SeatId, awake: boolean): Promise<void>;
+  stopSeatBackgroundTasks(seatId: SeatId): Promise<void>;
   createSeat(draft: SeatDraft, clientRequestId: string): Promise<SeatInstance>;
   updateSeat(seatId: SeatId, patch: UpdateSeatPatch): Promise<SeatInstance>;
   retireSeat(seatId: SeatId): Promise<SeatInstance>;

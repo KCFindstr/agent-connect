@@ -9,7 +9,7 @@ import type {
   AttributedContextBlock, CancelQueuedPromptResult,
   CausalChain, ChatHistoryAroundWireResult, ChatHistoryPage, ChatWireEntry, CollaborationMode, CommandCatalog,
   CommandInvokeResponse, CompanionCampusSnapshot, CompanionHarnessHealth, CompanionHealthResponse,
-  CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
+  CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
   SearchHit, SearchPage, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
@@ -111,6 +111,13 @@ export const isLiveTaskList: Guard<LiveTaskList> = (v): v is LiveTaskList =>
   Array.isArray(v.items) && v.items.length <= 50 &&
   v.items.every((item) => isRecord(item) && isNeStr(item.content) && isTaskStatus(item.status));
 
+const isBackgroundTaskKind = oneOf<BackgroundTaskKind>(["timer", "schedule", "command", "agent", "task"]);
+const isBackgroundTaskStatus = oneOf<BackgroundTaskStatus>(["running", "waiting", "completed", "failed", "stopped"]);
+export const isBackgroundTaskSummary: Guard<BackgroundTaskSummary> = (v): v is BackgroundTaskSummary =>
+  isRecord(v) && isNeStr(v.taskId) && isBackgroundTaskKind(v.kind) && isNeStr(v.title) &&
+  (v.detail === undefined || isStr(v.detail)) && (v.schedule === undefined || isStr(v.schedule)) &&
+  isBackgroundTaskStatus(v.status) && isTime(v.startedAt) && isTime(v.updatedAt);
+
 export const isCompanionProjectSummary: Guard<CompanionProjectSummary> = (v): v is CompanionProjectSummary =>
   isRecord(v) && isNeStr(v.id) && isStr(v.name) && isStr(v.accentColor) && isStr(v.shapeGlyph) &&
   isCollaborationMode(v.collaborationMode) && isBool(v.trusted) &&
@@ -127,6 +134,7 @@ export const isCompanionProjectSummary: Guard<CompanionProjectSummary> = (v): v 
 const isCompanionSeat = (v: unknown): boolean =>
   isRecord(v) && isNeStr(v.seatId) && isNeStr(v.projectId) && isStr(v.displayName) &&
   (v.activeTaskList == null || isLiveTaskList(v.activeTaskList)) &&
+  (v.backgroundTasks === undefined || arrayOf(isBackgroundTaskSummary)(v.backgroundTasks)) &&
   (!isRecord(v.workspace) || v.workspace.displayPath === undefined);
 
 const isPendingSummary = (v: unknown): boolean =>
@@ -259,7 +267,8 @@ export const isGuildSettings: Guard<GuildSettings> = (v): v is GuildSettings =>
   isRecord(v) && isStr(v.locale) && isBool(v.reduceMotion) && isBool(v.creativeUnlockAll) &&
   isStr(v.defaultApprovalMode) && isStr(v.defaultCollaborationMode) && isPos(v.activityRetention) &&
   isCount(v.usageRetentionDays) && isRemotePolicy(v.remoteApprovalPolicy) && isModelDefaults(v.defaultModels) &&
-  (v.preferredUserName === undefined || isStr(v.preferredUserName));
+  (v.preferredUserName === undefined || isStr(v.preferredUserName)) &&
+  (v.stayAwakeMinutes === undefined || v.stayAwakeMinutes === null || (isCount(v.stayAwakeMinutes) && v.stayAwakeMinutes <= 1440));
 
 export const isDeviceGrantList: Guard<DeviceGrant[]> = arrayOf(
   (v): v is DeviceGrant =>
@@ -336,6 +345,7 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
   switch (v.kind) {
     case "campus_updated": return isCount(v.daemonEpoch) && isStr(v.reason);
     case "seat_task_list_updated": return isNeStr(v.seatId) && (v.taskList === null || isLiveTaskList(v.taskList));
+    case "seat_background_tasks_updated": return isNeStr(v.seatId) && arrayOf(isBackgroundTaskSummary)(v.tasks);
     case "seat_runtime_updated": return isNeStr(v.seatId) && isStr(v.derivedAnimation);
     case "approval_requested": return isNeStr(v.approvalId) && isNeStr(v.seatId) && isStr(v.title);
     case "approval_resolved": return isNeStr(v.approvalId) && isNeStr(v.seatId);

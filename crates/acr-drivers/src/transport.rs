@@ -1090,6 +1090,34 @@ pub fn estimate_fenced_event_bytes(ev: &FencedDriverEvent) -> usize {
                     .map(|item| item.content.len() + 16)
                     .sum::<usize>()
         }
+        DriverEvent::BackgroundTaskStarted {
+            task_id,
+            title,
+            detail,
+            schedule,
+            ..
+        } => task_id
+            .len()
+            .saturating_add(title.len())
+            .saturating_add(detail.as_ref().map_or(0, String::len))
+            .saturating_add(schedule.as_ref().map_or(0, String::len))
+            .saturating_add(32),
+        DriverEvent::BackgroundTaskUpdated {
+            task_id,
+            title,
+            detail,
+            ..
+        } => task_id
+            .len()
+            .saturating_add(title.as_ref().map_or(0, String::len))
+            .saturating_add(detail.as_ref().map_or(0, String::len))
+            .saturating_add(24),
+        DriverEvent::BackgroundTaskEnded {
+            task_id, detail, ..
+        } => task_id
+            .len()
+            .saturating_add(detail.as_ref().map_or(0, String::len))
+            .saturating_add(16),
         DriverEvent::DiffUpdated {
             turn_id,
             unified_diff,

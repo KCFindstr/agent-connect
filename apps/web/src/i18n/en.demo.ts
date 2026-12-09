@@ -186,4 +186,6 @@ export const enDemo = {
   "demo.taskList.inspect": "Inspect the current workspace changes",
   "demo.taskList.update": "Update the preview panel",
   "demo.taskList.verify": "Run the targeted checks",
+  "demo.backgroundTasks.ciCheck": "Check CI build status and report failures",
+  "demo.backgroundTasks.devWatch": "Watch web tests on file save",
 } as const satisfies Readonly<Record<string, string>>;

@@ -85,6 +85,7 @@ import type {
   DerivedAnimationState,
   PendingRequestPayload,
   SeatRuntimeSnapshot,
+  BackgroundTaskSummary,
   LiveTaskList,
   PruneWorktreesResult,
   WorkspacePathMode,
@@ -165,6 +166,7 @@ export interface CompanionProjectSummary {
 export interface CompanionSeatSummary extends SeatInstance {
   activeTurnId?: string | null;
   activeTaskList?: LiveTaskList | null;
+  backgroundTasks?: BackgroundTaskSummary[];
   promptOptions?: PromptOptions | null;
   modelChange?: ModelChange;
   workspace?: { kind: WorkspaceKind; branch: string | null; queuePosition: number | null } | null;
@@ -280,6 +282,7 @@ export type DaemonEvent =
   | { kind: "activity_logged"; entry: ActivityWireEntry; daemonEpoch?: DaemonEpoch }
   | { kind: "campus_updated"; daemonEpoch: DaemonEpoch; reason: string }
   | { kind: "seat_task_list_updated"; seatId: SeatId; taskList: LiveTaskList | null }
+  | { kind: "seat_background_tasks_updated"; seatId: SeatId; tasks: BackgroundTaskSummary[] }
   | {
       kind: "seat_runtime_updated";
       seatId: SeatId;
@@ -355,6 +358,8 @@ export interface GuildSettings {
   defaultModels: ModelDefaults;
   /** Optional global name/title agents use to address the user across default personas. */
   preferredUserName?: string;
+  /** Minutes a character stays visually awake after finishing work (0 = right away, null = always). */
+  stayAwakeMinutes?: number | null;
 }
 
 export interface CampusLayoutExport {
@@ -498,6 +503,7 @@ export interface TauriIpcContract {
   get_working_tree_file_diff: { args: { query: WorkingTreeFileQuery }; result: FileDiff };
   search_project_files: { args: { request: SearchProjectFilesRequest }; result: SearchProjectFilesResult };
   set_seat_awake: { args: { seatId: SeatId; awake: boolean; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  stop_seat_background_tasks: { args: { seatId: SeatId; expectedDaemonEpoch: DaemonEpoch }; result: void };
   create_seat: { args: { request: CreateSeatRequest }; result: SeatInstance };
   update_seat: { args: { request: UpdateSeatRequest }; result: SeatInstance };
   list_project_actions: { args: { projectId: ProjectId }; result: ProjectAction[] };

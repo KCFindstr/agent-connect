@@ -61,8 +61,8 @@ export function createChatProjection() {
 }
 
 export function chatEntryForUi(entry: ChatWireEntry): ChatEntry {
-  const { id, createdAt, seatId, turnId, turnStatus, truncated } = entry;
-  const base = { id, createdAt, turnId, turnStatus, truncated,
+  const { id, createdAt, updatedAt, seatId, turnId, turnStatus, truncated } = entry;
+  const base = { id, createdAt, updatedAt, turnId, turnStatus, truncated,
     ...(entry.rewoundAt === undefined ? {} : { rewoundAt: entry.rewoundAt }),
     ...(entry.attachments === undefined ? {} : { attachments: entry.attachments }) };
   switch (entry.kind) {

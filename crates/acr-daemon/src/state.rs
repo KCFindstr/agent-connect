@@ -859,6 +859,7 @@ impl DaemonHandle {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
             if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
                 s.active_task_list = runtime.active_task_list;
+                s.background_tasks = runtime.background_tasks;
                 s.prompt_options = runtime.prompt_options;
                 s.model_change = runtime.model_change;
             }
@@ -946,6 +947,7 @@ impl DaemonHandle {
             s.active_turn_id = active_turns.get(&s.seat.seat_id).cloned();
             if let Some(runtime) = self.runtime.get_snapshot(&s.seat.seat_id).await {
                 s.active_task_list = runtime.active_task_list;
+                s.background_tasks = runtime.background_tasks;
                 s.prompt_options = runtime.prompt_options;
                 s.model_change = runtime.model_change;
             }
@@ -2349,6 +2351,9 @@ impl DaemonHandle {
     pub async fn update_settings(&self, settings: &GuildSettings) -> CoreResult<()> {
         let previous = self.store.load_guild_settings().await?;
         self.store.save_guild_settings(settings).await?;
+        self.runtime
+            .apply_stay_awake_setting(settings.stay_awake_minutes)
+            .await;
         self.runtime.notify_dispatch();
         if settings.activity_retention < previous.activity_retention
             || (settings.usage_retention_days != 0

@@ -202,6 +202,7 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
     promptOptions: seat.promptOptions ?? null,
     modelChange: seat.modelChange ?? "next_turn",
     activeTaskList: seat.activeTaskList ?? null,
+    backgroundTasks: seat.backgroundTasks ?? [],
     activeOperation,
     pendingApprovals: pending,
     writerLease: null,

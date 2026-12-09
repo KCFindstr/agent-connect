@@ -188,14 +188,62 @@ impl ChatCapture {
         op: &OperationRecord,
         cwd: &str,
     ) -> Self {
+        let lead_thread = if op.kind == OperationKind::ProjectTalk {
+            format!("pod:{}", seat.project_id)
+        } else {
+            seat.seat_id.clone()
+        };
+        Self::new_inner(
+            store,
+            events,
+            fence,
+            seat,
+            op.op_id.clone(),
+            lead_thread,
+            op.target_thread.clone(),
+            cwd,
+        )
+    }
+
+    pub(crate) fn new_wake(
+        store: SqliteStore,
+        events: broadcast::Sender<DaemonEvent>,
+        fence: SessionFence,
+        seat: &SeatInstance,
+        wake_id: String,
+        cwd: &str,
+    ) -> Self {
+        Self::new_inner(
+            store,
+            events,
+            fence,
+            seat,
+            wake_id,
+            seat.seat_id.clone(),
+            ThreadScope::Lead,
+            cwd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        store: SqliteStore,
+        events: broadcast::Sender<DaemonEvent>,
+        fence: SessionFence,
+        seat: &SeatInstance,
+        operation_id: String,
+        lead_thread: String,
+        target: ThreadScope,
+        cwd: &str,
+    ) -> Self {
         let review_store = store.clone();
         let review_events = events.clone();
         let (writer, mut batches) = mpsc::channel::<Vec<ChatEntry>>(1);
-        let operation_id = op.op_id.clone();
+        let op_id_for_writer = operation_id.clone();
         let epoch = fence.daemon_epoch;
         let write_task = tokio::spawn(async move {
             while let Some(mut batch) = batches.recv().await {
-                match store.write_chat_batch(&operation_id, &mut batch).await {
+                match store.write_chat_batch(&op_id_for_writer, &mut batch).await {
                     Ok(()) => {
                         let mut threads: BTreeMap<String, Vec<ChatEntry>> = BTreeMap::new();
                         for entry in batch {
@@ -213,22 +261,17 @@ impl ChatCapture {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, %operation_id, "chat batch persistence failed")
+                        tracing::warn!(%error, operation_id = %op_id_for_writer, "chat batch persistence failed")
                     }
                 }
             }
         });
-        let lead_thread = if op.kind == OperationKind::ProjectTalk {
-            format!("pod:{}", seat.project_id)
-        } else {
-            seat.seat_id.clone()
-        };
         Self {
             fence,
             project_id: seat.project_id.clone(),
             lead_thread,
             author_label: bounded_chat_text(&seat.display_name, CHAT_IDENTIFIER_BYTES).0,
-            target: op.target_thread.clone(),
+            target,
             entries: Vec::new(),
             child_names: HashMap::new(),
             early: Vec::new(),
@@ -240,7 +283,7 @@ impl ChatCapture {
             review_store,
             review_events,
             cwd: cwd.into(),
-            operation_id: op.op_id.clone(),
+            operation_id,
         }
     }
 

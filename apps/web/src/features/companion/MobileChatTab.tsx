@@ -15,6 +15,7 @@ import type { GuildSelectOption } from "../../ui";
 import { GuildSelect } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
+import { BackgroundTasksBar } from "../inspector/BackgroundTasksBar";
 import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import type { PocketChatTarget } from "./pocketStore";
@@ -64,7 +65,9 @@ export function MobileChatTab(): ReactElement {
   const entries = useChatThread(target ? chatTargetKey(target) : null);
   const approvalSeatId = target && target.kind !== "pod" ? target.seatId : null;
   const approvals = useSeatApprovals(approvalSeatId, target?.kind === "child" ? target.childId : null);
-  const taskList = useRuntime(target?.kind === "seat" ? target.seatId : null)?.activeTaskList ?? null;
+  const seatRuntime = useRuntime(target?.kind === "seat" ? target.seatId : null);
+  const taskList = seatRuntime?.activeTaskList ?? null;
+  const backgroundTasks = seatRuntime?.backgroundTasks ?? [];
 
   const composer = useMemo((): { dispatch: DispatchTarget | null; placeholder: string; commandSeatId: string | null } | null => {
     if (!target) return null;
@@ -105,6 +108,7 @@ export function MobileChatTab(): ReactElement {
         <InlineApprovalsSection seatId={approvalSeatId} approvals={approvals} focusedApprovalId={null} nearBottomRef={nearBottomRef} surface="pocket" />
       ) : null}
       <div className="sticky bottom-0 z-20 -mx-3 border-t-2 border-gold/40 bg-parchment/95 px-3 pt-2 pb-1 backdrop-blur">
+        {target.kind === "seat" && backgroundTasks.length > 0 ? <BackgroundTasksBar seatId={target.seatId} tasks={backgroundTasks} className="mb-2" /> : null}
         {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} className="mb-2" /> : null}
         {composer.dispatch ? (
           <ComposerBar key={encodeTarget(target)} target={composer.dispatch} commandSeatId={composer.commandSeatId} placeholder={composer.placeholder} compact />

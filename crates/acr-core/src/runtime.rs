@@ -506,6 +506,50 @@ pub struct LiveTaskList {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Kind of native CLI background job (timer, recurring schedule, shell/monitor, or background agent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskKind {
+    Timer,
+    Schedule,
+    Command,
+    Agent,
+    Task,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskStatus {
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl BackgroundTaskStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
+    }
+}
+
+/// Live summary of an active CLI-native background task, timer, or scheduled job on a Seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTaskSummary {
+    pub task_id: String,
+    pub kind: BackgroundTaskKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Cron expression or timer duration label (e.g. `"*/5 * * * *"` or `"30s"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    pub status: BackgroundTaskStatus,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Complete 5-axis runtime snapshot for one Seat sent to Desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -523,6 +567,8 @@ pub struct SeatRuntimeSnapshot {
     pub model_change: ModelChange,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_task_list: Option<LiveTaskList>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<BackgroundTaskSummary>,
     pub active_operation: Option<OperationRecord>,
     pub pending_approvals: Vec<ApprovalRecord>,
     pub writer_lease: Option<WorkspaceWriterLease>,
@@ -542,6 +588,22 @@ impl SeatRuntimeSnapshot {
         active_operation: Option<&OperationRecord>,
         pending_approvals: &[ApprovalRecord],
     ) -> DerivedAnimationState {
+        Self::compute_derived_animation_with_stay_awake(
+            transport,
+            active_operation,
+            pending_approvals,
+            false,
+        )
+    }
+
+    /// Derives the 4-state campus animation label, keeping stopped seats visually `ReadyHot`
+    /// while inside the user's post-turn stay-awake window.
+    pub fn compute_derived_animation_with_stay_awake(
+        transport: TransportState,
+        active_operation: Option<&OperationRecord>,
+        pending_approvals: &[ApprovalRecord],
+        stay_awake_active: bool,
+    ) -> DerivedAnimationState {
         if pending_approvals
             .iter()
             .any(|a| a.decision_state == ApprovalDecisionState::Pending)
@@ -555,6 +617,7 @@ impl SeatRuntimeSnapshot {
         }
         match transport {
             TransportState::Connected | TransportState::Starting => DerivedAnimationState::ReadyHot,
+            TransportState::Stopped if stay_awake_active => DerivedAnimationState::ReadyHot,
             TransportState::Stopped
             | TransportState::Draining
             | TransportState::Backoff

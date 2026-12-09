@@ -599,6 +599,7 @@ async fn event_permitted_for_scope_live(
         DaemonEvent::PromptQueueUpdated { seat_id, .. }
         | DaemonEvent::SeatRuntimeUpdated { seat_id, .. }
         | DaemonEvent::SeatTaskListUpdated { seat_id, .. }
+        | DaemonEvent::SeatBackgroundTasksUpdated { seat_id, .. }
         | DaemonEvent::SeatSpeechBubble { seat_id, .. }
         | DaemonEvent::SeatEmote { seat_id, .. }
         | DaemonEvent::SeatMoveRequested { seat_id, .. }

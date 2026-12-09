@@ -197,7 +197,7 @@ export function liveStatusText(status: LiveStatus, t: Translate): string {
 
 /** What `seatId`'s running turn is doing now, from its own thread or (Project Talk) the pod thread. */
 export function seatLiveStatus(own: readonly ChatEntry[], pod: readonly ChatEntry[], seatId: SeatId): LiveStatus | null {
-  return liveStatus(own) ?? liveStatus(pod.filter((entry) => !("seatId" in entry) || entry.seatId === seatId));
+  return liveStatus(own) ?? liveStatus(pod.filter((entry) => "seatId" in entry && entry.seatId === seatId));
 }
 
 /** The overhead bubble for a live status: what the agent is thinking about, or doing. */
@@ -240,6 +240,9 @@ export function liveBubble(all: readonly ChatEntry[], t: Translate): SeatActivit
     const target = toolTarget(tool.input);
     return target ? { text: target, toolLabel: tool.toolName } : { text: tool.toolName };
   }
+  if (status.kind === "writing" || status.kind === "native") {
+    return { text: liveStatusText(status, t) };
+  }
   const heading = turn
     .filter((entry): entry is ChatThinkingEntry => entry.kind === "thinking")
     .map((entry) => thinkingHeading(entry.text))
@@ -251,7 +254,7 @@ export function liveBubble(all: readonly ChatEntry[], t: Translate): SeatActivit
 
 /** `liveBubble` for one seat, from its own thread or (Project Talk) its entries in the pod thread. */
 export function seatLiveBubble(own: readonly ChatEntry[], pod: readonly ChatEntry[], seatId: SeatId, t: Translate): SeatActivityHint | null {
-  return liveBubble(own, t) ?? liveBubble(pod.filter((entry) => !("seatId" in entry) || entry.seatId === seatId), t);
+  return liveBubble(own, t) ?? liveBubble(pod.filter((entry) => "seatId" in entry && entry.seatId === seatId), t);
 }
 
 /**

@@ -1011,6 +1011,8 @@ pub struct ClaudeNormalizerState {
     pub pending_task_creates: HashSet<String>,
     pub last_settled_turn: Option<(String, TurnOutcome)>,
     pub known_subagents: HashMap<String, String>, // tool_use_id -> task_id
+    pub background_tasks: HashSet<String>,
+    pub pending_bg_tools: HashMap<String, (String, Value)>,
     pub orphan_child_frames: HashMap<String, Vec<ClaudeInboundFrame>>,
     pub retained_orphan_bytes: usize,
     pub pending_control_requests: HashMap<NativeRequestId, PendingClaudeControlRequest>,
@@ -1656,53 +1658,94 @@ pub fn normalize_claude_frame(
                 tool_use_id,
                 description,
                 subagent_type,
+                is_backgrounded,
                 spawn_depth,
-                ..
+                task_type,
+                prompt,
             } => {
-                let key = tool_use_id.clone().unwrap_or_else(|| task_id.clone());
-                state.known_subagents.insert(key.clone(), task_id.clone());
-                // Honestly advertise `SteerViaLead` (`ParentRelayOnly`) until a native teammate
-                // mailbox/attach transport is wired (`P1.6`).
-                out.push((
-                    true,
-                    FencedDriverEvent {
-                        fence: fence.clone(),
-                        thread_scope: ThreadScope::Child {
-                            child_id: task_id.clone(),
-                            native_thread_id: None,
-                        },
-                        origin: state.current_origin(),
-                        emitted_at: now,
-                        event: DriverEvent::Subagent {
-                            event: SubagentEvent::Spawned {
-                                child_id: task_id.clone(),
-                                parent_child_id: None,
-                                nickname: description.unwrap_or_else(|| "Claude Subagent".into()),
-                                role_label: subagent_type.unwrap_or_else(|| "local_agent".into()),
-                                native_thread_id: None,
-                                address_handle: ChildAddressHandle::ParentRelayOnly {
-                                    tool_use_id: key.clone(),
-                                },
-                                interaction_tier: SubagentInteractionTier::SteerViaLead,
-                                supported_actions: vec![
-                                    SubagentAction::ApproveOrAnswer,
-                                    SubagentAction::Cancel,
-                                    SubagentAction::SteerViaLead,
-                                ],
-                                depth: spawn_depth.unwrap_or(1).min(u8::MAX as u32) as u8,
+                let bg_kind = claude_background_task_kind(task_type.as_deref(), is_backgrounded);
+                let is_non_agent_bg = matches!(
+                    bg_kind,
+                    Some(
+                        acr_core::runtime::BackgroundTaskKind::Command
+                            | acr_core::runtime::BackgroundTaskKind::Timer
+                            | acr_core::runtime::BackgroundTaskKind::Schedule
+                    )
+                );
+                if let Some(kind) = bg_kind {
+                    if state.background_tasks.len() < 64 {
+                        state.background_tasks.insert(task_id.clone());
+                    }
+                    let raw_title = description
+                        .as_deref()
+                        .or(prompt.as_deref())
+                        .or(subagent_type.as_deref())
+                        .unwrap_or("Background task");
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::BackgroundTaskStarted {
+                                task_id: task_id.clone(),
+                                task_kind: kind,
+                                title: clean_bg_label(raw_title, 120),
+                                detail: task_type.as_deref().map(|s| clean_bg_label(s, 64)),
+                                schedule: None,
                             },
                         },
-                    },
-                ));
+                    ));
+                }
+                if !is_non_agent_bg {
+                    let key = tool_use_id.clone().unwrap_or_else(|| task_id.clone());
+                    state.known_subagents.insert(key.clone(), task_id.clone());
+                    // Honestly advertise `SteerViaLead` (`ParentRelayOnly`) until a native teammate
+                    // mailbox/attach transport is wired (`P1.6`).
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Child {
+                                child_id: task_id.clone(),
+                                native_thread_id: None,
+                            },
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::Subagent {
+                                event: SubagentEvent::Spawned {
+                                    child_id: task_id.clone(),
+                                    parent_child_id: None,
+                                    nickname: description
+                                        .unwrap_or_else(|| "Claude Subagent".into()),
+                                    role_label: subagent_type
+                                        .unwrap_or_else(|| "local_agent".into()),
+                                    native_thread_id: None,
+                                    address_handle: ChildAddressHandle::ParentRelayOnly {
+                                        tool_use_id: key.clone(),
+                                    },
+                                    interaction_tier: SubagentInteractionTier::SteerViaLead,
+                                    supported_actions: vec![
+                                        SubagentAction::ApproveOrAnswer,
+                                        SubagentAction::Cancel,
+                                        SubagentAction::SteerViaLead,
+                                    ],
+                                    depth: spawn_depth.unwrap_or(1).min(u8::MAX as u32) as u8,
+                                },
+                            },
+                        },
+                    ));
 
-                if let Some(buffered) = state.orphan_child_frames.remove(&key) {
-                    let removed_bytes: usize =
-                        buffered.iter().map(estimate_claude_frame_bytes).sum();
-                    state.retained_orphan_bytes =
-                        state.retained_orphan_bytes.saturating_sub(removed_bytes);
-                    for buffered_frame in buffered {
-                        let flushed = normalize_claude_frame(fence, state, buffered_frame)?;
-                        out.extend(flushed);
+                    if let Some(buffered) = state.orphan_child_frames.remove(&key) {
+                        let removed_bytes: usize =
+                            buffered.iter().map(estimate_claude_frame_bytes).sum();
+                        state.retained_orphan_bytes =
+                            state.retained_orphan_bytes.saturating_sub(removed_bytes);
+                        for buffered_frame in buffered {
+                            let flushed = normalize_claude_frame(fence, state, buffered_frame)?;
+                            out.extend(flushed);
+                        }
                     }
                 }
             }
@@ -1712,25 +1755,46 @@ pub fn normalize_claude_frame(
                 last_tool_name,
                 ..
             } => {
-                out.push((
-                    false,
-                    FencedDriverEvent {
-                        fence: fence.clone(),
-                        thread_scope: ThreadScope::Child {
-                            child_id: task_id.clone(),
-                            native_thread_id: None,
-                        },
-                        origin: state.current_origin(),
-                        emitted_at: now,
-                        event: DriverEvent::Subagent {
-                            event: SubagentEvent::Updated {
-                                child_id: task_id,
-                                status_label: description.unwrap_or_else(|| "running".into()),
-                                active_tool: last_tool_name,
+                if state.background_tasks.contains(&task_id) {
+                    out.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::BackgroundTaskUpdated {
+                                task_id: task_id.clone(),
+                                title: description.as_deref().map(|s| clean_bg_label(s, 120)),
+                                detail: last_tool_name.as_deref().map(|s| clean_bg_label(s, 120)),
+                                status: acr_core::runtime::BackgroundTaskStatus::Running,
                             },
                         },
-                    },
-                ));
+                    ));
+                }
+                if state.known_subagents.values().any(|id| id == &task_id)
+                    || !state.background_tasks.contains(&task_id)
+                {
+                    out.push((
+                        false,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Child {
+                                child_id: task_id.clone(),
+                                native_thread_id: None,
+                            },
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::Subagent {
+                                event: SubagentEvent::Updated {
+                                    child_id: task_id,
+                                    status_label: description.unwrap_or_else(|| "running".into()),
+                                    active_tool: last_tool_name,
+                                },
+                            },
+                        },
+                    ));
+                }
             }
             ClaudeSystemEvent::TaskNotification {
                 task_id,
@@ -1739,8 +1803,28 @@ pub fn normalize_claude_frame(
                 summary,
                 ..
             } => {
+                let was_bg = state.background_tasks.remove(&task_id);
+                if was_bg {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Lead,
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::BackgroundTaskEnded {
+                                task_id: task_id.clone(),
+                                status: map_bg_terminal_status(&status),
+                                detail: summary.as_deref().map(|s| clean_bg_label(s, 160)),
+                            },
+                        },
+                    ));
+                }
+                let was_subagent = tool_use_id
+                    .as_ref()
+                    .and_then(|tuid| state.known_subagents.remove(tuid))
+                    .is_some();
                 if let Some(tuid) = tool_use_id {
-                    state.known_subagents.remove(&tuid);
                     if let Some(removed) = state.orphan_child_frames.remove(&tuid) {
                         let removed_bytes: usize =
                             removed.iter().map(estimate_claude_frame_bytes).sum();
@@ -1748,24 +1832,26 @@ pub fn normalize_claude_frame(
                             state.retained_orphan_bytes.saturating_sub(removed_bytes);
                     }
                 }
-                out.push((
-                    true,
-                    FencedDriverEvent {
-                        fence: fence.clone(),
-                        thread_scope: ThreadScope::Child {
-                            child_id: task_id.clone(),
-                            native_thread_id: None,
-                        },
-                        origin: state.current_origin(),
-                        emitted_at: now,
-                        event: DriverEvent::Subagent {
-                            event: SubagentEvent::Completed {
-                                child_id: task_id,
-                                summary: summary.or(Some(status)),
+                if was_subagent || !was_bg {
+                    out.push((
+                        true,
+                        FencedDriverEvent {
+                            fence: fence.clone(),
+                            thread_scope: ThreadScope::Child {
+                                child_id: task_id.clone(),
+                                native_thread_id: None,
+                            },
+                            origin: state.current_origin(),
+                            emitted_at: now,
+                            event: DriverEvent::Subagent {
+                                event: SubagentEvent::Completed {
+                                    child_id: task_id,
+                                    summary: summary.or(Some(status)),
+                                },
                             },
                         },
-                    },
-                ));
+                    ));
+                }
             }
             ClaudeSystemEvent::TaskSummary { detail } => {
                 out.push((
@@ -2192,6 +2278,20 @@ pub fn normalize_claude_frame(
                         }
                         if matches!(
                             tool_name.as_str(),
+                            "CronCreate" | "CronDelete" | "ScheduleWakeup" | "TaskStop" | "KillShell"
+                        ) && child_id.is_none()
+                        {
+                            if let Some(input) = block.get("input") {
+                                if state.pending_bg_tools.len() < 32 {
+                                    state.pending_bg_tools.insert(
+                                        tool_call_id.clone(),
+                                        (tool_name.clone(), input.clone()),
+                                    );
+                                }
+                            }
+                        }
+                        if matches!(
+                            tool_name.as_str(),
                             "Edit" | "MultiEdit" | "Write" | "NotebookEdit"
                         ) {
                             if let Some(input) = block.get("input").filter(|input| {
@@ -2565,6 +2665,28 @@ pub fn normalize_claude_frame(
                             } else if let Some(task_id) = task_id {
                                 state.tasks[index].0 = task_id.to_owned();
                             }
+                        }
+                    }
+                    if let Some((tool, input)) =
+                        state.pending_bg_tools.remove(id).filter(|_| succeeded)
+                    {
+                        if let Some(ev) = claude_bg_tool_result_event(
+                            &mut state.background_tasks,
+                            id,
+                            &tool,
+                            &input,
+                            tool_use_result.as_ref().unwrap_or(block),
+                        ) {
+                            out.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Lead,
+                                    origin: state.current_origin(),
+                                    emitted_at: now,
+                                    event: ev,
+                                },
+                            ));
                         }
                     }
                     if let Some((tool, input)) =
@@ -3336,6 +3458,126 @@ fn claude_file_edits(tool: &str, input: &Value, result: &Value) -> Vec<ClaudeEdi
         .collect()
 }
 
+fn clean_bg_label(raw: &str, max_chars: usize) -> String {
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = redact_sensitive_text(&single);
+    let mut out = String::new();
+    for ch in clean.chars().take(max_chars) {
+        out.push(ch);
+    }
+    if clean.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn claude_background_task_kind(
+    task_type: Option<&str>,
+    is_backgrounded: bool,
+) -> Option<acr_core::runtime::BackgroundTaskKind> {
+    use acr_core::runtime::BackgroundTaskKind;
+    match task_type.map(|t| t.to_ascii_lowercase()).as_deref() {
+        Some("cron" | "schedule" | "scheduled") => Some(BackgroundTaskKind::Schedule),
+        Some("timer" | "wakeup") => Some(BackgroundTaskKind::Timer),
+        Some("local_bash" | "bash" | "shell" | "monitor" | "background_command") => {
+            Some(BackgroundTaskKind::Command)
+        }
+        _ if is_backgrounded => Some(BackgroundTaskKind::Agent),
+        _ => None,
+    }
+}
+
+fn map_bg_terminal_status(status: &str) -> acr_core::runtime::BackgroundTaskStatus {
+    use acr_core::runtime::BackgroundTaskStatus;
+    match status.to_ascii_lowercase().as_str() {
+        "failed" | "error" => BackgroundTaskStatus::Failed,
+        "stopped" | "cancelled" | "canceled" | "killed" => BackgroundTaskStatus::Stopped,
+        _ => BackgroundTaskStatus::Completed,
+    }
+}
+
+fn claude_bg_tool_result_event(
+    active: &mut HashSet<String>,
+    tool_use_id: &str,
+    tool: &str,
+    input: &Value,
+    result: &Value,
+) -> Option<DriverEvent> {
+    use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
+    match tool {
+        "CronCreate" => {
+            let job_id = result["id"]
+                .as_str()
+                .or_else(|| result["job_id"].as_str())
+                .or_else(|| result["jobId"].as_str())
+                .unwrap_or(tool_use_id)
+                .to_owned();
+            let recurring = input["recurring"].as_bool().unwrap_or(true);
+            let schedule = input["cron"].as_str().map(|s| clean_bg_label(s, 64));
+            let title = input["prompt"]
+                .as_str()
+                .map(|s| clean_bg_label(s, 120))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Scheduled task".into());
+            if active.len() < 64 {
+                active.insert(job_id.clone());
+            }
+            Some(DriverEvent::BackgroundTaskStarted {
+                task_id: job_id,
+                task_kind: if recurring {
+                    BackgroundTaskKind::Schedule
+                } else {
+                    BackgroundTaskKind::Timer
+                },
+                title,
+                detail: None,
+                schedule,
+            })
+        }
+        "ScheduleWakeup" => {
+            let job_id = result["id"]
+                .as_str()
+                .or_else(|| result["task_id"].as_str())
+                .unwrap_or(tool_use_id)
+                .to_owned();
+            let schedule = input["delaySeconds"]
+                .as_u64()
+                .map(|secs| format!("{secs}s"));
+            let title = input["reason"]
+                .as_str()
+                .or_else(|| input["prompt"].as_str())
+                .map(|s| clean_bg_label(s, 120))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Wakeup timer".into());
+            if active.len() < 64 {
+                active.insert(job_id.clone());
+            }
+            Some(DriverEvent::BackgroundTaskStarted {
+                task_id: job_id,
+                task_kind: BackgroundTaskKind::Timer,
+                title,
+                detail: None,
+                schedule,
+            })
+        }
+        "CronDelete" | "TaskStop" | "KillShell" => {
+            let target_id = input["id"]
+                .as_str()
+                .or_else(|| input["task_id"].as_str())
+                .or_else(|| input["taskId"].as_str())
+                .or_else(|| input["shell_id"].as_str())?
+                .to_owned();
+            active.remove(&target_id);
+            Some(DriverEvent::BackgroundTaskEnded {
+                task_id: target_id,
+                status: BackgroundTaskStatus::Stopped,
+                detail: None,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod thinking_tests {
     use super::*;
@@ -3486,5 +3728,131 @@ mod thinking_tests {
             &cleared[..],
             [DriverEvent::TaskSummary { text: None, .. }]
         ));
+    }
+
+    #[test]
+    fn background_shell_and_cron_tools_emit_background_task_events() {
+        let mut state = ClaudeNormalizerState {
+            observed_session_id: Some("root".into()),
+            active_human_turn_uuid: Some("turn".into()),
+            ..Default::default()
+        };
+        let started = run(
+            &mut state,
+            json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "bg-1",
+                "task_type": "local_bash",
+                "is_backgrounded": true,
+                "description": "cargo watch -x test"
+            }),
+        );
+        assert!(matches!(
+            &started[..],
+            [DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: acr_core::runtime::BackgroundTaskKind::Command,
+                title,
+                ..
+            }] if task_id == "bg-1" && title == "cargo watch -x test"
+        ));
+        let ended = run(
+            &mut state,
+            json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "bg-1",
+                "status": "completed",
+                "summary": "exited 0"
+            }),
+        );
+        assert!(matches!(
+            &ended[..],
+            [DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Completed,
+                ..
+            }] if task_id == "bg-1"
+        ));
+
+        // CronCreate tool call + result emits Schedule background task; CronDelete ends it.
+        run(
+            &mut state,
+            json!({
+                "type": "assistant",
+                "session_id": "root",
+                "uuid": "a1",
+                "message": {
+                    "id": "m1",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tu-cron",
+                        "name": "CronCreate",
+                        "input": { "cron": "*/5 * * * *", "prompt": "Check CI status", "recurring": true }
+                    }]
+                }
+            }),
+        );
+        let cron_started = run(
+            &mut state,
+            json!({
+                "type": "user",
+                "session_id": "root",
+                "uuid": "u1",
+                "tool_use_result": { "id": "cron-42" },
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": "tu-cron", "content": "created" }]
+                }
+            }),
+        );
+        assert!(cron_started.iter().any(|ev| matches!(
+            ev,
+            DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: acr_core::runtime::BackgroundTaskKind::Schedule,
+                schedule: Some(sched),
+                ..
+            } if task_id == "cron-42" && sched == "*/5 * * * *"
+        )));
+
+        run(
+            &mut state,
+            json!({
+                "type": "assistant",
+                "session_id": "root",
+                "uuid": "a2",
+                "message": {
+                    "id": "m2",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tu-del",
+                        "name": "CronDelete",
+                        "input": { "id": "cron-42" }
+                    }]
+                }
+            }),
+        );
+        let cron_ended = run(
+            &mut state,
+            json!({
+                "type": "user",
+                "session_id": "root",
+                "uuid": "u2",
+                "message": {
+                    "role": "user",
+                    "content": [{ "type": "tool_result", "tool_use_id": "tu-del", "content": "deleted" }]
+                }
+            }),
+        );
+        assert!(cron_ended.iter().any(|ev| matches!(
+            ev,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Stopped,
+                ..
+            } if task_id == "cron-42"
+        )));
     }
 }

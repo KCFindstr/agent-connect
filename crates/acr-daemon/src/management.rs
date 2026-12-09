@@ -81,9 +81,23 @@ impl DaemonHandle {
             .store()
             .set_managed_seat_availability(seat_id, awake.then_some(false), Some(!awake))
             .await?;
+        self.runtime()
+            .set_seat_awake_state(&seat.seat_id, awake, seat.user_paused)
+            .await;
         self.runtime().refresh_prompt_queue(&seat.seat_id).await;
         self.runtime().notify_dispatch();
         self.management_updated("seat_awake_changed");
+        Ok(())
+    }
+
+    pub async fn stop_seat_background_tasks(
+        &self,
+        principal: &Principal,
+        seat_id: &str,
+        epoch: DaemonEpoch,
+    ) -> CoreResult<()> {
+        self.require_desktop(principal, Some(epoch))?;
+        self.runtime().stop_pinned_session(seat_id).await;
         Ok(())
     }
 

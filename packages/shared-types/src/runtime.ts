@@ -231,6 +231,21 @@ export interface LiveTaskList {
   updatedAt: IsoTimestamp;
 }
 
+export type BackgroundTaskKind = "timer" | "schedule" | "command" | "agent" | "task";
+
+export type BackgroundTaskStatus = "running" | "waiting" | "completed" | "failed" | "stopped";
+
+export interface BackgroundTaskSummary {
+  taskId: string;
+  kind: BackgroundTaskKind;
+  title: string;
+  detail?: string;
+  schedule?: string;
+  status: BackgroundTaskStatus;
+  startedAt: IsoTimestamp;
+  updatedAt: IsoTimestamp;
+}
+
 export interface PruneWorktreesResult {
   removedCount: number;
   skippedDirtyCount: number;
@@ -249,6 +264,7 @@ export interface SeatRuntimeSnapshot {
   fence: SessionFence;
   userPaused: boolean;
   activeTaskList?: LiveTaskList | null;
+  backgroundTasks?: BackgroundTaskSummary[];
   activeOperation: OperationRecord | null;
   pendingApprovals: ApprovalRecord[];
   writerLease: WorkspaceWriterLease | null;

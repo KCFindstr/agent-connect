@@ -1190,6 +1190,27 @@ pub(crate) fn acp_prompt_usage(
 const MAX_PENDING_ACP_PERMISSIONS: usize = 256;
 const MAX_SEEN_ACP_PERMISSION_IDS: usize = 1024;
 
+#[derive(Debug, Clone)]
+pub struct PendingAcpBgTool {
+    pub tool_kind: AcpBgToolKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum AcpBgToolKind {
+    Schedule {
+        kind: acr_core::runtime::BackgroundTaskKind,
+        title: String,
+        schedule: Option<String>,
+    },
+    Command {
+        title: String,
+        is_daemon: bool,
+    },
+    Kill {
+        task_id: String,
+    },
+}
+
 /// Stateful per-session ACP normalizer shared between live `GenericAcpDriver` and M0 fixtures.
 #[derive(Debug, Default)]
 pub struct AcpNormalizerState {
@@ -1198,6 +1219,8 @@ pub struct AcpNormalizerState {
     pub review_plan_active: bool,
     pub pending_file_diffs: HashMap<String, Value>,
     pub pending_file_edits: HashMap<String, PendingAcpFileEdit>,
+    pub pending_bg_tools: HashMap<String, PendingAcpBgTool>,
+    pub active_bg_tasks: HashMap<String, acr_core::runtime::BackgroundTaskKind>,
     pub suppressed_tool_call_ids: std::collections::HashSet<String>,
     pub is_antigravity: bool,
     pub trusted_commands: bool,
@@ -1672,6 +1695,29 @@ pub fn normalize_acp_frame(
                     .or_else(|| kind.clone())
                     .unwrap_or_else(|| "tool".to_string());
                 let lower = tool_name.to_ascii_lowercase();
+                if let Some(bg_tool) = detect_acp_bg_tool(&lower, raw_input.as_ref()) {
+                    if status.as_deref() == Some("completed") {
+                        if let Some(ev) = finish_acp_bg_tool(
+                            &mut state.active_bg_tasks,
+                            &tool_call_id,
+                            bg_tool,
+                            None,
+                        ) {
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Lead,
+                                    origin,
+                                    emitted_at: now,
+                                    event: ev,
+                                },
+                            ));
+                        }
+                    } else if state.pending_bg_tools.len() < 32 {
+                        state.pending_bg_tools.insert(tool_call_id.clone(), bg_tool);
+                    }
+                }
                 if lower.contains("invoke_subagent") || lower.contains("subagent") {
                     out.events.push((
                         true,
@@ -1756,7 +1802,27 @@ pub fn normalize_acp_frame(
                         };
                         let pending_diff = state.pending_file_diffs.remove(&tool_call_id);
                         let pending_edit = state.pending_file_edits.remove(&tool_call_id);
+                        let pending_bg = state.pending_bg_tools.remove(&tool_call_id);
                         if st == "completed" {
+                            if let Some(bg_tool) = pending_bg {
+                                if let Some(ev) = finish_acp_bg_tool(
+                                    &mut state.active_bg_tasks,
+                                    &tool_call_id,
+                                    bg_tool,
+                                    raw_output.as_ref(),
+                                ) {
+                                    out.events.push((
+                                        true,
+                                        FencedDriverEvent {
+                                            fence: fence.clone(),
+                                            thread_scope: ThreadScope::Lead,
+                                            origin,
+                                            emitted_at: now,
+                                            event: ev,
+                                        },
+                                    ));
+                                }
+                            }
                             let emitted = acp_file_edits(
                                 fence,
                                 &turn_id,
@@ -1884,6 +1950,33 @@ pub fn normalize_acp_frame(
                     && state.pending_permissions.is_empty()
                 {
                     if let Some(wake_id) = state.active_detached_wake_id.take() {
+                        // If a lone one-shot timer drove this detached wake, mark it completed.
+                        let one_shot_timers: Vec<String> = state
+                            .active_bg_tasks
+                            .iter()
+                            .filter(|(_, kind)| {
+                                **kind == acr_core::runtime::BackgroundTaskKind::Timer
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        if one_shot_timers.len() == 1 && state.active_bg_tasks.len() == 1 {
+                            let tid = one_shot_timers[0].clone();
+                            state.active_bg_tasks.remove(&tid);
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Lead,
+                                    origin: EventOrigin::AutonomousWake,
+                                    emitted_at: now,
+                                    event: DriverEvent::BackgroundTaskEnded {
+                                        task_id: tid,
+                                        status: acr_core::runtime::BackgroundTaskStatus::Completed,
+                                        detail: None,
+                                    },
+                                },
+                            ));
+                        }
                         out.events.push((
                             true,
                             FencedDriverEvent {
@@ -2601,6 +2694,261 @@ mod antigravity_wire_tests {
             strip_windows_uri_leading_slash("/etc/passwd"),
             "/etc/passwd"
         );
+    }
+
+    #[test]
+    fn acp_schedule_and_daemon_commands_emit_background_task_events() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let call = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-sched",
+                    "title": "schedule",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "CronExpression": "*/5 * * * *",
+                        "Prompt": "Check deployment health"
+                    }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        normalize_acp_frame(&fence, &mut state, &call);
+        let done = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-sched",
+                    "status": "completed",
+                    "rawOutput": { "taskId": "sched-7" }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &done);
+        assert!(out.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: acr_core::runtime::BackgroundTaskKind::Schedule,
+                schedule: Some(s),
+                ..
+            } if task_id == "sched-7" && s == "*/5 * * * *"
+        )));
+
+        let kill = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-kill",
+                    "title": "manage_task",
+                    "kind": "other",
+                    "status": "completed",
+                    "rawInput": { "Action": "kill", "TaskId": "sched-7" }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let killed = normalize_acp_frame(&fence, &mut state, &kill);
+        assert!(killed.events.iter().any(|(_, ev)| matches!(
+            &ev.event,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Stopped,
+                ..
+            } if task_id == "sched-7"
+        )));
+    }
+}
+
+fn clean_acp_bg_label(raw: &str, max_chars: usize) -> String {
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = redact_sensitive_text(&single);
+    let mut out = String::new();
+    for ch in clean.chars().take(max_chars) {
+        out.push(ch);
+    }
+    if clean.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn detect_acp_bg_tool(lower_name: &str, raw_input: Option<&Value>) -> Option<PendingAcpBgTool> {
+    use acr_core::runtime::BackgroundTaskKind;
+    let input = raw_input?;
+    let cron = input
+        .get("CronExpression")
+        .or_else(|| input.get("cronExpression"))
+        .or_else(|| input.get("cron"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let duration = input
+        .get("DurationSeconds")
+        .or_else(|| input.get("durationSeconds"))
+        .and_then(Value::as_u64);
+    if lower_name.contains("schedule") || cron.is_some() || duration.is_some() {
+        let prompt = input
+            .get("Prompt")
+            .or_else(|| input.get("prompt"))
+            .and_then(Value::as_str)
+            .unwrap_or("Scheduled task");
+        let kind = if cron.is_some() {
+            BackgroundTaskKind::Schedule
+        } else {
+            BackgroundTaskKind::Timer
+        };
+        let schedule = cron
+            .map(|c| clean_acp_bg_label(c, 64))
+            .or_else(|| duration.map(|d| format!("{d}s")));
+        return Some(PendingAcpBgTool {
+            tool_kind: AcpBgToolKind::Schedule {
+                kind,
+                title: clean_acp_bg_label(prompt, 120),
+                schedule,
+            },
+        });
+    }
+    if lower_name.contains("manage_task")
+        || input
+            .get("Action")
+            .or_else(|| input.get("action"))
+            .and_then(Value::as_str)
+            == Some("kill")
+    {
+        if input
+            .get("Action")
+            .or_else(|| input.get("action"))
+            .and_then(Value::as_str)
+            == Some("kill")
+        {
+            if let Some(task_id) = input
+                .get("TaskId")
+                .or_else(|| input.get("taskId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(PendingAcpBgTool {
+                    tool_kind: AcpBgToolKind::Kill {
+                        task_id: task_id.to_owned(),
+                    },
+                });
+            }
+        }
+    }
+    let is_daemon = input
+        .get("IsDaemon")
+        .or_else(|| input.get("isDaemon"))
+        .or_else(|| input.get("background"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_daemon || input.get("CommandLine").is_some() {
+        let title = input
+            .get("toolSummary")
+            .or_else(|| input.get("CommandLine"))
+            .or_else(|| input.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or("Background command");
+        return Some(PendingAcpBgTool {
+            tool_kind: AcpBgToolKind::Command {
+                title: clean_acp_bg_label(title, 120),
+                is_daemon,
+            },
+        });
+    }
+    None
+}
+
+fn extract_acp_bg_task_id(raw_output: Option<&Value>, fallback: &str) -> String {
+    if let Some(out) = raw_output {
+        for key in ["taskId", "task_id", "scheduleId", "jobId", "id"] {
+            if let Some(id) = out.get(key).and_then(Value::as_str) {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() && trimmed.len() <= 128 {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+    }
+    fallback.to_owned()
+}
+
+fn finish_acp_bg_tool(
+    active: &mut HashMap<String, acr_core::runtime::BackgroundTaskKind>,
+    tool_call_id: &str,
+    pending: PendingAcpBgTool,
+    raw_output: Option<&Value>,
+) -> Option<DriverEvent> {
+    use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
+    match pending.tool_kind {
+        AcpBgToolKind::Schedule {
+            kind,
+            title,
+            schedule,
+        } => {
+            let task_id = extract_acp_bg_task_id(raw_output, tool_call_id);
+            if active.len() < 64 {
+                active.insert(task_id.clone(), kind);
+            }
+            Some(DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: kind,
+                title,
+                detail: None,
+                schedule,
+            })
+        }
+        AcpBgToolKind::Command { title, is_daemon } => {
+            let output_indicates_bg = raw_output.is_some_and(|v| {
+                v.get("background").and_then(Value::as_bool) == Some(true)
+                    || v.get("taskId").is_some()
+                    || v.as_str().is_some_and(|s| {
+                        let low = s.to_ascii_lowercase();
+                        low.contains("running in the background")
+                            || low.contains("background task")
+                    })
+            });
+            if !is_daemon && !output_indicates_bg {
+                return None;
+            }
+            let task_id = extract_acp_bg_task_id(raw_output, tool_call_id);
+            if active.len() < 64 {
+                active.insert(task_id.clone(), BackgroundTaskKind::Command);
+            }
+            Some(DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: BackgroundTaskKind::Command,
+                title,
+                detail: None,
+                schedule: None,
+            })
+        }
+        AcpBgToolKind::Kill { task_id } => {
+            active.remove(&task_id);
+            Some(DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: BackgroundTaskStatus::Stopped,
+                detail: None,
+            })
+        }
     }
 }
 

@@ -74,7 +74,7 @@ export function TargetSuggestions<T extends TargetSuggestion>({
         {items.map((item, index) => {
           const { seat, pod, key, label } = item;
           const runtime = seat ? findRuntime(snapshot, seat.seatId) : null;
-          const asleep = runtime?.transport !== "connected" || runtime.derivedAnimation === "idle_sleeping";
+          const asleep = !runtime || runtime.derivedAnimation === "idle_sleeping";
           return (
             <li
               key={key}

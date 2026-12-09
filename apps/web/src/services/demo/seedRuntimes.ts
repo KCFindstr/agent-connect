@@ -124,6 +124,26 @@ export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
           { content: translate(locale, "demo.taskList.verify"), status: "pending" },
         ],
       },
+      backgroundTasks: [
+        {
+          taskId: "demo-bg-sched-1",
+          kind: "schedule",
+          title: translate(locale, "demo.backgroundTasks.ciCheck"),
+          schedule: "*/5 * * * *",
+          status: "waiting",
+          startedAt: isoAgo(8 * MINUTE_MS),
+          updatedAt: nowIso(),
+        },
+        {
+          taskId: "demo-bg-cmd-1",
+          kind: "command",
+          title: translate(locale, "demo.backgroundTasks.devWatch"),
+          detail: "pnpm --filter @acr/web test",
+          status: "running",
+          startedAt: isoAgo(3 * MINUTE_MS),
+          updatedAt: nowIso(),
+        },
+      ],
       activeOperation: operation(SEAT_GEMINI, "op-gemini-18", translate(locale, "demo.op.gemini"), "turn-gemini-18"),
       writerLease: {
         worktreePath: `${DEMO_REPO_PATH}/.worktrees/gemini`,

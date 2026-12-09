@@ -188,4 +188,6 @@ export const zhCNDemo = {
   "demo.taskList.inspect": "检查工作区中的变更",
   "demo.taskList.update": "更新预览面板",
   "demo.taskList.verify": "运行针对性检查",
+  "demo.backgroundTasks.ciCheck": "检查 CI 构建状态并汇报失败项",
+  "demo.backgroundTasks.devWatch": "监听文件保存并运行前端测试",
 } as const satisfies Readonly<Record<keyof typeof enDemo, string>>;

@@ -404,6 +404,15 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
           })) };
         });
         return;
+      case "seat_background_tasks_updated":
+        set((state) => {
+          if (!state.snapshot?.runtimes.some((runtime) => runtime.seatId === event.seatId)) return state;
+          return { snapshot: patchRuntime(state.snapshot, event.seatId, (runtime) => ({
+            ...runtime,
+            backgroundTasks: event.tasks,
+          })) };
+        });
+        return;
       case "snapshot_stale":
         void settle(get().hydration === "ready" ? refetchSnapshot() : Promise.resolve(), undefined);
         return;

@@ -60,6 +60,7 @@ export const DEMO_SETTINGS: GuildSettings = {
   usageRetentionDays: 0,
   defaultModels: {},
   preferredUserName: "",
+  stayAwakeMinutes: 15,
 };
 
 /** Seeded branches for the starter pods; freshly founded pods start on `main`. */
@@ -169,6 +170,10 @@ export function relocalizeDemoWorld(world: DemoWorld, locale: Locale): ChatEntry
           runtime.activeTaskList && seeded.activeTaskList?.turnId === runtime.activeTaskList.turnId
             ? { ...runtime.activeTaskList, items: seeded.activeTaskList.items }
             : runtime.activeTaskList,
+        backgroundTasks: runtime.backgroundTasks?.map((task) => {
+          const localized = seeded.backgroundTasks?.find((candidate) => candidate.taskId === task.taskId);
+          return localized ? { ...task, title: localized.title } : task;
+        }),
         activeOperation:
           runtime.activeOperation && seeded.activeOperation && runtime.activeOperation.opId === seeded.activeOperation.opId
             ? { ...runtime.activeOperation, summary: seeded.activeOperation.summary }

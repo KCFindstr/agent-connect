@@ -2041,6 +2041,7 @@ impl AcpSession {
                 norm.review_plan_active = false;
                 norm.pending_file_diffs.clear();
                 norm.pending_file_edits.clear();
+                norm.pending_bg_tools.clear();
                 norm.suppressed_tool_call_ids.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
                 norm.revoke_all_pending_permissions();

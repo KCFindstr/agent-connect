@@ -842,6 +842,7 @@ export function createCompanionClient(): DaemonClient {
     getWorkingTreeFileDiff: () => unsupported(TRANSPORT, "File change review"),
     searchProjectFiles: () => unsupported(TRANSPORT, "Project file search"),
     setSeatAwake: () => unsupported(TRANSPORT, "Seat sleep / wake"),
+    stopSeatBackgroundTasks: () => unsupported(TRANSPORT, "Stop background tasks"),
     interruptTurn: ({ seatId, threadScope, expectedTurnId, clientRequestId }) =>
       send(
         "POST /api/v1/seats/:seatId/interrupt",

@@ -17,6 +17,7 @@ import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
 import { ComposerBar } from "./ComposerBar";
 import { InlineApprovalsSection } from "./InlineApprovalsSection";
+import { BackgroundTasksBar } from "./BackgroundTasksBar";
 import { LiveTaskListBar } from "./LiveTaskListBar";
 import { UndoTurnButton, useRewindPoints } from "./UndoTurn";
 
@@ -85,7 +86,9 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
 export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
   const { t } = useI18n();
   const target = useMemo(() => dispatchTargetFor(seat.seatId, child), [seat.seatId, child]);
-  const taskList = useRuntime(child ? null : seat.seatId)?.activeTaskList ?? null;
+  const runtime = useRuntime(child ? null : seat.seatId);
+  const taskList = runtime?.activeTaskList ?? null;
+  const backgroundTasks = runtime?.backgroundTasks ?? [];
   if (!target) {
     return (
       <p role="note" className="w-full rounded-xl border-2 border-dashed border-lavender/60 px-2.5 py-1.5 text-[12px] text-ink-soft">
@@ -109,6 +112,7 @@ export function QuestComposer({ seat, child }: QuestChatProps): ReactElement {
   return (
     <div className="flex w-full min-w-0 flex-col gap-2">
       {child ? null : <LaunchRejectionNote seat={seat} />}
+      {!child && backgroundTasks.length > 0 ? <BackgroundTasksBar seatId={seat.seatId} tasks={backgroundTasks} /> : null}
       {taskList && taskList.items.length > 0 ? <LiveTaskListBar key={taskList.turnId} taskList={taskList} /> : null}
       <ComposerBar
         key={child?.childId ?? seat.seatId}

@@ -2,7 +2,7 @@ import { translate } from "../../i18n/translate";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { ChatEntry, ChatToolCallEntry } from "../../services";
 import { chatEntryForUi } from "../../services/chatHistory";
-import { describeWork, liveBubble, liveStatus, liveStatusText, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
+import { describeWork, liveBubble, liveStatus, liveStatusText, seatLiveBubble, seatLiveStatus, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
 
 const t = (key: TranslationKey, params?: TranslationParams): string => translate("en", key, params);
 const zh = (key: TranslationKey, params?: TranslationParams): string => translate("zh-CN", key, params);
@@ -117,6 +117,16 @@ export function runWorkSummaryTests(): { passed: number } {
   const afterTools = liveBubble(bubbleTurn.slice(0, 2), t);
   expect(afterTools?.text === "Listing the text files", "the summary stays while no tool runs");
   expect(liveBubble([thinking("", 1), status("Finding *.txt", 1)], t)?.text === "Finding *.txt", "hidden thinking falls back to the native summary");
+  const nativeOverThinking = liveBubble([thinking("**Listing the text files**", 1), status("Finding *.txt", 2), tool("Glob", 3, "succeeded")], t);
+  expect(nativeOverThinking?.text === "Finding *.txt" && !nativeOverThinking.thinking, "native summary beats an older thinking heading");
+  const writingAfterThinking = liveBubble([thinking("**Listing the text files**", 1), tool("Glob", 2, "succeeded"), reply("Here are the files", 3)], t);
+  expect(writingAfterThinking?.text === "Writing a reply" && !writingAfterThinking.thinking, "writing a reply clears the old thinking bubble");
+  const podExchange: ChatEntry = {
+    id: "ex1", createdAt: at(4), kind: "agent_exchange", direction: "from",
+    fromSeatId: "other", toSeatId: "seat", peerLabel: "GPT", mode: "notify", text: "hi",
+  };
+  expect(seatLiveStatus([], [tool("Read", 2, "running"), podExchange], "seat")?.kind === "working", "pod exchange without seatId does not hide seat live status");
+  expect(seatLiveBubble([], [tool("Read", 2, "running", '{"file_path":"a.txt"}'), podExchange], "seat", t)?.toolLabel === "Read", "pod exchange does not hide seat bubble");
   expect(liveBubble([{ ...tool("Read", 1), turnStatus: "completed" as const }], t) === null, "no bubble once the turn ends");
   return { passed: 6 };
 }

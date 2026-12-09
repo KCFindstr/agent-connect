@@ -202,6 +202,7 @@ export interface GuildSeatActions {
   setSeatApprovalMode: (seatId: SeatId, mode: ApprovalMode) => Promise<void>;
   setSeatAutonomyMode: (seatId: SeatId, mode: AutonomyMode) => Promise<void>;
   setSeatAwake: (seatId: SeatId, awake: boolean) => Promise<void>;
+  stopSeatBackgroundTasks: (seatId: SeatId) => Promise<void>;
   interruptSeat: (seatId: SeatId) => Promise<void>;
   awardReward: (seatId: SeatId, input: RewardInput) => Promise<RewardEvent | null>;
   /** Two-Layer Drag Guard outcome: re-seat in-pod, summary-fork move, or summon a new seat. */

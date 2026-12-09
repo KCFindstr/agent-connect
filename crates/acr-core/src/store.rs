@@ -132,6 +132,8 @@ pub struct CompanionSeatSummary {
     pub active_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_task_list: Option<crate::runtime::LiveTaskList>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<crate::runtime::BackgroundTaskSummary>,
     #[serde(default)]
     pub prompt_options: Option<crate::runtime::PromptOptions>,
     #[serde(default)]

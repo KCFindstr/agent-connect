@@ -25,6 +25,13 @@ fn default_wake_debounce_seconds() -> u32 {
     5
 }
 
+pub const DEFAULT_STAY_AWAKE_MINUTES: u32 = 15;
+pub const MAX_STAY_AWAKE_MINUTES: u32 = 1440;
+
+fn default_stay_awake_minutes() -> Option<u32> {
+    Some(DEFAULT_STAY_AWAKE_MINUTES)
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -72,6 +79,10 @@ pub struct GuildSettings {
     /// Optional global name/title agents use to address the user across default personas.
     #[serde(default)]
     pub preferred_user_name: String,
+    /// Minutes a character stays visually awake after finishing work (`Some(0)` = sleep right away,
+    /// `None` = always awake unless manually put to sleep).
+    #[serde(default = "default_stay_awake_minutes")]
+    pub stay_awake_minutes: Option<u32>,
 }
 
 impl Default for GuildSettings {
@@ -92,6 +103,7 @@ impl Default for GuildSettings {
             usage_retention_days: 0,
             default_models: Default::default(),
             preferred_user_name: String::new(),
+            stay_awake_minutes: Some(DEFAULT_STAY_AWAKE_MINUTES),
         }
     }
 }

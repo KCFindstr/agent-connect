@@ -45,6 +45,7 @@ fn main() {
             "chat_history_around",
             "set_seat_autonomy_mode",
             "set_seat_awake",
+            "stop_seat_background_tasks",
             "create_seat",
             "update_seat",
             "retire_seat",

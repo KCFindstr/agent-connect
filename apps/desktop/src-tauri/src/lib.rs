@@ -144,6 +144,7 @@ pub fn run() {
             ipc_commands::get_working_tree_file_diff,
             ipc_commands::search_project_files,
             ipc_commands::set_seat_awake,
+            ipc_commands::stop_seat_background_tasks,
             ipc_commands::create_seat,
             ipc_commands::update_seat,
             ipc_commands::retire_seat,

@@ -54,7 +54,9 @@ export function AppearanceAudioTab(): ReactElement {
   const interfaceScale = useUiStore((state) => state.interfaceScale);
   const setInterfaceScale = useUiStore((state) => state.setInterfaceScale);
   const canScale = useGuildStore((state) => state.capabilities.interfaceScale);
+  const settings = useGuildStore((state) => state.settings);
   const updateSettings = useGuildStore((state) => state.updateSettings);
+  const stayAwakeValue = settings?.stayAwakeMinutes === null ? "always" : String(settings?.stayAwakeMinutes ?? 15);
   const [chimes, setChimes] = useState(getChimeConfig);
   const [ambient, setAmbient] = useState(getAmbientConfig);
   const qualityRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -168,6 +170,25 @@ export function AppearanceAudioTab(): ReactElement {
             options={INSPECTOR_TABS.map((tab) => ({ value: tab, label: t(INSPECTOR_NAVIGATION[tab].label) }))}
             onChange={setDefaultCharacterClickTab}
             className="min-w-0"
+          />
+          <GuildSelect
+            label={t("settings.stayAwakeAfterWork")}
+            description={t("settings.stayAwakeAfterWork.description")}
+            value={stayAwakeValue}
+            disabled={!settings}
+            options={[
+              { value: "0", label: t("settings.stayAwakeAfterWork.immediate") },
+              { value: "5", label: t("settings.stayAwakeAfterWork.minutes", { count: 5 }) },
+              { value: "15", label: t("settings.stayAwakeAfterWork.minutes", { count: 15 }) },
+              { value: "30", label: t("settings.stayAwakeAfterWork.minutes", { count: 30 }) },
+              { value: "60", label: t("settings.stayAwakeAfterWork.hour") },
+              { value: "always", label: t("settings.stayAwakeAfterWork.always") },
+            ]}
+            onChange={(value) => {
+              const next = value === "always" ? null : Number.parseInt(value, 10);
+              void updateSettings({ stayAwakeMinutes: next });
+            }}
+            className="min-w-0 sm:col-span-2"
           />
         </div>
       </SettingsSection>

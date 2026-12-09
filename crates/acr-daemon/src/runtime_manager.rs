@@ -45,6 +45,7 @@ use crate::ipc::LocalIpcAuthStore;
 use crate::workspaces::WorkspaceChoice;
 
 mod inbox;
+mod pinned;
 
 struct LiveSessionHandle {
     session: Arc<dyn DriverSession>,
@@ -120,6 +121,14 @@ pub struct RuntimeManager {
     queue_publication: Mutex<()>,
     startup_drain_limit: std::sync::Mutex<std::time::Duration>,
     worktrees: Arc<crate::worktree::WorktreeManager>,
+    /// Visual stay-awake timestamps per seat (recorded when a turn finishes or the user wakes a seat).
+    last_awake_at: RwLock<HashMap<SeatId, chrono::DateTime<Utc>>>,
+    /// Cached `GuildSettings.stay_awake_minutes` (`None` = always stay awake, `Some(0)` = sleep immediately).
+    stay_awake_minutes: RwLock<Option<u32>>,
+    /// Tracks `seat.user_asleep` so stay-awake never overrides an explicit Sleep click.
+    seat_user_asleep: RwLock<HashMap<SeatId, bool>>,
+    /// Live CLI sessions kept parked between turns while timers, schedules, or background tasks run.
+    pinned_sessions: Mutex<HashMap<SeatId, pinned::PinnedSessionHandle>>,
 }
 
 fn quota_holds(state: &AuthState) -> bool {
@@ -164,6 +173,10 @@ impl RuntimeManager {
             queue_publication: Mutex::new(()),
             startup_drain_limit: std::sync::Mutex::new(STARTUP_DRAIN_LIMIT),
             worktrees,
+            last_awake_at: RwLock::new(HashMap::new()),
+            stay_awake_minutes: RwLock::new(Some(acr_core::settings::DEFAULT_STAY_AWAKE_MINUTES)),
+            seat_user_asleep: RwLock::new(HashMap::new()),
+            pinned_sessions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -413,8 +426,19 @@ impl RuntimeManager {
         let mut seats = self.seats.write().await;
         if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
             seats.remove(&seat.seat_id);
+            drop(seats);
+            self.last_awake_at.write().await.remove(&seat.seat_id);
+            self.seat_user_asleep.write().await.remove(&seat.seat_id);
             return;
         }
+        self.seat_user_asleep
+            .write()
+            .await
+            .insert(seat.seat_id.clone(), seat.user_asleep);
+        let now = Utc::now();
+        let stay_awake = self
+            .is_stay_awake_active(&seat.seat_id, seat.user_paused, seat.user_asleep, now)
+            .await;
         let snapshot = seats
             .entry(seat.seat_id.clone())
             .or_insert_with(|| SeatRuntimeSnapshot {
@@ -433,21 +457,151 @@ impl RuntimeManager {
                 rewind: None,
                 model_change: acr_core::runtime::ModelChange::NextTurn,
                 active_task_list: None,
+                background_tasks: Vec::new(),
                 active_operation: None,
                 pending_approvals: Vec::new(),
                 writer_lease: None,
                 auth_state: auth.unwrap_or_default(),
                 subagents: Vec::new(),
-                derived_animation: DerivedAnimationState::IdleSleeping,
-                updated_at: Utc::now(),
+                derived_animation: SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+                    TransportState::Stopped,
+                    None,
+                    &[],
+                    stay_awake,
+                ),
+                updated_at: now,
                 workspace: None,
             });
         snapshot.user_paused = seat.user_paused;
-        snapshot.updated_at = Utc::now();
+        snapshot.derived_animation =
+            SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+                snapshot.transport,
+                snapshot.active_operation.as_ref(),
+                &snapshot.pending_approvals,
+                stay_awake,
+            );
+        snapshot.updated_at = now;
         let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
             seat_id: seat.seat_id.clone(),
             derived_animation: snapshot.derived_animation,
         });
+    }
+
+    async fn is_stay_awake_active(
+        &self,
+        seat_id: &str,
+        user_paused: bool,
+        user_asleep: bool,
+        now: chrono::DateTime<Utc>,
+    ) -> bool {
+        if user_paused || user_asleep {
+            return false;
+        }
+        match *self.stay_awake_minutes.read().await {
+            None => true,
+            Some(0) => false,
+            Some(minutes) => self.last_awake_at.read().await.get(seat_id).is_some_and(|at| {
+                now.signed_duration_since(*at) < chrono::Duration::minutes(i64::from(minutes))
+            }),
+        }
+    }
+
+    pub async fn set_seat_awake_state(&self, seat_id: &str, awake: bool, user_paused: bool) {
+        let now = Utc::now();
+        self.seat_user_asleep
+            .write()
+            .await
+            .insert(seat_id.to_owned(), !awake);
+        if awake {
+            self.last_awake_at
+                .write()
+                .await
+                .insert(seat_id.to_owned(), now);
+        } else {
+            self.last_awake_at.write().await.remove(seat_id);
+            self.stop_pinned_session(seat_id).await;
+        }
+        let stay_awake = self
+            .is_stay_awake_active(seat_id, user_paused, !awake, now)
+            .await;
+        let changed = {
+            let mut map = self.seats.write().await;
+            map.get_mut(seat_id).and_then(|entry| {
+                entry.user_paused = user_paused;
+                let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+                    entry.transport,
+                    entry.active_operation.as_ref(),
+                    &entry.pending_approvals,
+                    stay_awake,
+                );
+                if entry.derived_animation != derived {
+                    entry.derived_animation = derived;
+                    entry.updated_at = now;
+                    Some(derived)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(derived_animation) = changed {
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id: seat_id.to_owned(),
+                derived_animation,
+            });
+        }
+    }
+
+    pub async fn apply_stay_awake_setting(&self, minutes: Option<u32>) {
+        *self.stay_awake_minutes.write().await = minutes;
+        self.sweep_stay_awake_windows().await;
+    }
+
+    pub async fn sweep_stay_awake_windows(&self) {
+        let now = Utc::now();
+        let minutes = *self.stay_awake_minutes.read().await;
+        let awake_map = self.last_awake_at.read().await;
+        let asleep_map = self.seat_user_asleep.read().await;
+        let mut updates = Vec::new();
+        {
+            let mut map = self.seats.write().await;
+            for (seat_id, entry) in map.iter_mut() {
+                if entry.transport != TransportState::Stopped {
+                    continue;
+                }
+                let user_asleep = asleep_map.get(seat_id).copied().unwrap_or(false);
+                let stay_awake = if entry.user_paused || user_asleep {
+                    false
+                } else {
+                    match minutes {
+                        None => true,
+                        Some(0) => false,
+                        Some(mins) => awake_map.get(seat_id).is_some_and(|at| {
+                            now.signed_duration_since(*at)
+                                < chrono::Duration::minutes(i64::from(mins))
+                        }),
+                    }
+                };
+                let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
+                    entry.transport,
+                    entry.active_operation.as_ref(),
+                    &entry.pending_approvals,
+                    stay_awake,
+                );
+                if entry.derived_animation != derived {
+                    entry.derived_animation = derived;
+                    entry.updated_at = now;
+                    updates.push((seat_id.clone(), derived));
+                }
+            }
+        }
+        drop(asleep_map);
+        drop(awake_map);
+        for (seat_id, derived_animation) in updates {
+            let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
+                seat_id,
+                derived_animation,
+            });
+        }
     }
 
     async fn retirement_signal(&self, seat_id: &str) -> Arc<Notify> {
@@ -471,6 +625,7 @@ impl RuntimeManager {
         self.reflect_managed_seat(&paused).await;
         let signal = self.retirement_signal(seat_id).await;
         signal.notify_one();
+        self.stop_pinned_session(seat_id).await;
         let lock = self.seat_supervisor_lock(seat_id).await;
         let _guard = lock.lock_owned().await;
         self.retirement_signals.lock().await.remove(seat_id);
@@ -1036,6 +1191,7 @@ impl RuntimeManager {
                                 tracing::error!(error = %join_err, "turn task failed during shutdown drain");
                             }
                         }
+                        manager.shutdown_all_pinned_sessions().await;
                         return;
                     }
                     let quota_held = manager.quota_held_seats().await;
@@ -1062,6 +1218,7 @@ impl RuntimeManager {
                     }
                 }
 
+                manager.sweep_stay_awake_windows().await;
                 let next_inbox = match manager.sweep_inbox().await {
                     Ok(next) => next,
                     Err(error) => {
@@ -1080,6 +1237,7 @@ impl RuntimeManager {
                                 tracing::error!(error = %join_err, "turn task failed during shutdown drain");
                             }
                         }
+                        manager.shutdown_all_pinned_sessions().await;
                         break;
                     }
                     _ = manager.dispatch_notify.notified() => {}
@@ -1372,39 +1530,148 @@ impl RuntimeManager {
             }
         };
 
-        // Every workspace is leased before a child process starts, so two seats can never write to
-        // one folder at the same time (P0-03, P0-09).
-        let workspace = match crate::workspaces::choose_workspace(
-            &self.store,
-            &self.worktrees,
-            &seat,
-            &project,
-        )
-        .await
-        {
-            Ok(WorkspaceChoice::Ready(workspace)) => workspace,
-            Ok(WorkspaceChoice::Wait(path)) => {
-                self.wait_for_workspace(&op, &path).await;
-                return;
-            }
-            Err(err) => {
-                self.refuse_launch(&op, err).await;
-                return;
-            }
-        };
-        let cwd = workspace.path.clone();
-        let active_worktree = Some(cwd.clone());
-        if !intent.mentions.is_empty() {
-            if let Err(err) =
-                crate::file_mentions::validate_paths(std::path::Path::new(&cwd), &intent.mentions)
-            {
-                self.refuse_launch(&op, err).await;
-                return;
-            }
-        }
-
         let trust_profile = launch_trust(seat.trust_profile, project.repo_trust_hash.as_deref());
-        if matches!(&intent.input, PromptInputEnvelope::RegistryCommand { request } if acr_core::command_registry::skill_name(&request.command_id).is_some())
+        // Load persisted GuildSettings.locale for localized World Skill, Project-Talk & relay prompts (#11).
+        let locale = self
+            .store
+            .load_guild_settings()
+            .await
+            .map(|s| s.locale)
+            .unwrap_or_else(|_| DEFAULT_LOCALE.to_string());
+        let persona = self
+            .store
+            .seat_persona(&seat.seat_id)
+            .await
+            .unwrap_or_default();
+        let persona_section = persona
+            .as_ref()
+            .and_then(|record| record.persona.as_ref())
+            .and_then(|persona| {
+                acr_core::persona::render_section(persona, seat.autonomy_mode, &locale)
+            });
+
+        // If this seat already has a live pinned session (holding timers/schedules/background
+        // tasks), reuse it when config still matches so running background jobs stay alive.
+        let reused_pinned = if let Some(pinned) = self.take_pinned_session(&seat.seat_id).await {
+            let compatible = pinned.trust_profile == trust_profile
+                && pinned.seat.harness == seat.harness
+                && pinned.seat.model_slug == seat.model_slug
+                && pinned.seat.effort == seat.effort
+                && pinned.seat.approval_mode == seat.approval_mode;
+            if compatible {
+                Some(pinned)
+            } else {
+                self.teardown_pinned_resources(pinned).await;
+                None
+            }
+        } else {
+            None
+        };
+
+        let (
+            session,
+            mut channels,
+            fence,
+            cwd,
+            leased_worktree,
+            mcp_config_path,
+            world_skill_dir,
+            current_briefing,
+            isolate_project_config,
+            pre_spawn_marker,
+            active_worktree,
+            resumed_session,
+        ) = if let Some(pinned) = reused_pinned {
+            if !intent.mentions.is_empty() {
+                if let Err(err) = crate::file_mentions::validate_paths(
+                    std::path::Path::new(&pinned.cwd),
+                    &intent.mentions,
+                ) {
+                    self.park_pinned_session(pinned, shutdown_rx.resubscribe())
+                        .await;
+                    self.refuse_launch(&op, err).await;
+                    return;
+                }
+            }
+            if matches!(&intent.input, PromptInputEnvelope::RegistryCommand { request } if acr_core::command_registry::skill_name(&request.command_id).is_some())
+            {
+                let scoped = if let Some(catalogs) = self.command_catalogs.read().await.clone() {
+                    catalogs
+                        .read()
+                        .await
+                        .get(&seat.seat_id)
+                        .is_some_and(|catalog| catalog.native_trust == Some(trust_profile))
+                } else {
+                    false
+                };
+                if !scoped {
+                    self.park_pinned_session(pinned, shutdown_rx.resubscribe())
+                        .await;
+                    self.settle_pre_send_rejection(
+                        &op.op_id,
+                        "Skill trust changed before dispatch",
+                        RejectionCode::WorkspaceUntrusted,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let _ = self
+                .store
+                .note_turn_options(&op.op_id, &seat.model_slug, seat.effort.as_deref())
+                .await;
+            let resumed = pinned
+                .conversation
+                .clone()
+                .or_else(|| pinned.fence.harness_session_id.clone());
+            (
+                pinned.session,
+                pinned.channels,
+                pinned.fence,
+                pinned.cwd,
+                pinned.leased_worktree,
+                pinned.mcp_config_path,
+                pinned.world_skill_dir,
+                pinned.briefing,
+                pinned.isolate_project_config,
+                pinned.pre_spawn_marker,
+                pinned.active_worktree,
+                resumed,
+            )
+        } else {
+            // Every workspace is leased before a child process starts, so two seats can never write to
+            // one folder at the same time (P0-03, P0-09).
+            let workspace = match crate::workspaces::choose_workspace(
+                &self.store,
+                &self.worktrees,
+                &seat,
+                &project,
+            )
+            .await
+            {
+                Ok(WorkspaceChoice::Ready(workspace)) => workspace,
+                Ok(WorkspaceChoice::Wait(path)) => {
+                    self.wait_for_workspace(&op, &path).await;
+                    return;
+                }
+                Err(err) => {
+                    self.refuse_launch(&op, err).await;
+                    return;
+                }
+            };
+            let cwd = workspace.path.clone();
+            let active_worktree = Some(cwd.clone());
+            if !intent.mentions.is_empty() {
+                if let Err(err) = crate::file_mentions::validate_paths(
+                    std::path::Path::new(&cwd),
+                    &intent.mentions,
+                ) {
+                    self.refuse_launch(&op, err).await;
+                    return;
+                }
+            }
+
+            if matches!(&intent.input, PromptInputEnvelope::RegistryCommand { request } if acr_core::command_registry::skill_name(&request.command_id).is_some())
         {
             let scoped = if let Some(catalogs) = self.command_catalogs.read().await.clone() {
                 catalogs
@@ -1515,30 +1782,11 @@ impl RuntimeManager {
             }
         }
 
-        // Load persisted GuildSettings.locale for localized World Skill, Project-Talk & relay prompts (#11).
-        let locale = self
-            .store
-            .load_guild_settings()
-            .await
-            .map(|s| s.locale)
-            .unwrap_or_else(|_| DEFAULT_LOCALE.to_string());
-
         // Issue a real per-session seat MCP bootstrap nonce + owner-only config file (P0-08)
         // and localized out-of-repo World Skill directory (`world_prompt.txt`).
         let mcp_config_path = self
             .provision_seat_mcp_config(&seat.seat_id, &connection_id, daemon_epoch, conn_gen)
             .await;
-        let persona = self
-            .store
-            .seat_persona(&seat.seat_id)
-            .await
-            .unwrap_or_default();
-        let persona_section = persona
-            .as_ref()
-            .and_then(|record| record.persona.as_ref())
-            .and_then(|persona| {
-                acr_core::persona::render_section(persona, seat.autonomy_mode, &locale)
-            });
         let launch_prompt = crate::briefing::world_prompt(
             &locale,
             project.collaboration_mode,
@@ -1899,6 +2147,21 @@ impl RuntimeManager {
         if channels.world_tools_available {
             current_briefing.tools = launch_tools;
         }
+        (
+            session,
+            channels,
+            fence,
+            cwd,
+            leased_worktree,
+            mcp_config_path,
+            world_skill_dir,
+            current_briefing,
+            isolate_project_config,
+            pre_spawn_marker,
+            active_worktree,
+            resumed_session,
+        )
+        };
         let live_turn_id = Arc::new(RwLock::new(None));
         let policy_stop = Arc::new(Notify::new());
         self.live_sessions.write().await.insert(
@@ -1908,7 +2171,7 @@ impl RuntimeManager {
                 fence: fence.clone(),
                 active_turn_id: Arc::clone(&live_turn_id),
                 steer_inflight: Arc::new(Mutex::new(())),
-                briefing: current_briefing,
+                briefing: current_briefing.clone(),
                 isolate_project_config,
                 policy_stop: Arc::clone(&policy_stop),
             },
@@ -2702,6 +2965,54 @@ impl RuntimeManager {
                         final_target_state = Some(target);
                         break;
                     }
+                    DriverEvent::BackgroundTaskStarted {
+                        task_id,
+                        task_kind,
+                        title,
+                        detail,
+                        schedule,
+                    } => {
+                        self.apply_background_task_started(
+                            &seat.seat_id,
+                            task_id,
+                            task_kind,
+                            title,
+                            detail,
+                            schedule,
+                            envelope.emitted_at,
+                        )
+                        .await;
+                    }
+                    DriverEvent::BackgroundTaskUpdated {
+                        task_id,
+                        title,
+                        detail,
+                        status,
+                    } => {
+                        self.apply_background_task_updated(
+                            &seat.seat_id,
+                            &task_id,
+                            title,
+                            detail,
+                            status,
+                            envelope.emitted_at,
+                        )
+                        .await;
+                    }
+                    DriverEvent::BackgroundTaskEnded {
+                        task_id,
+                        status,
+                        detail,
+                    } => {
+                        self.apply_background_task_ended(
+                            &seat.seat_id,
+                            &task_id,
+                            status,
+                            detail,
+                            envelope.emitted_at,
+                        )
+                        .await;
+                    }
                     DriverEvent::Subagent { event } => {
                         if let SubagentEvent::Spawned {
                             child_id, nickname, ..
@@ -2857,6 +3168,97 @@ impl RuntimeManager {
             self.clear_live_task_list(&seat.seat_id, active_turn_id.as_deref())
                 .await;
         }
+        let keep_pinned = target == Some(OperationState::Completed)
+            && self.has_active_background_tasks(&seat.seat_id).await
+            && !seat.user_paused
+            && !seat.user_asleep
+            && shutdown_rx.try_recv().is_err();
+        if keep_pinned {
+            if current_state == OperationState::Dispatching {
+                if self
+                    .store
+                    .transition_operation(
+                        &op.op_id,
+                        Some(OperationState::Dispatching),
+                        OperationState::Accepted,
+                        Some(&fence.connection_id),
+                        Some(fence.conn_gen),
+                        fence.harness_session_id.as_deref(),
+                        active_turn_id.as_deref(),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    current_state = OperationState::Accepted;
+                }
+            }
+            if self
+                .store
+                .transition_operation(
+                    &op.op_id,
+                    Some(current_state),
+                    OperationState::Completed,
+                    Some(&fence.connection_id),
+                    Some(fence.conn_gen),
+                    fence.harness_session_id.as_deref(),
+                    active_turn_id.as_deref(),
+                )
+                .await
+                .is_ok()
+            {
+                record_and_broadcast_activity(
+                    &self.store,
+                    &self.events_tx,
+                    ActivityKind::TurnCompleted,
+                    None,
+                    Some(&seat.seat_id),
+                    "Turn finished",
+                    Some("completed".to_owned()),
+                )
+                .await;
+            }
+            let _ = self.store.mark_operation_process_ended(&op.op_id).await;
+            if let Some(binding) = self.resume_bindings.read().await.get(&seat.seat_id) {
+                crate::file_mentions::invalidate(std::path::Path::new(&binding.canonical_cwd));
+            }
+            if seat.harness == HarnessKind::ClaudeCode && active_turn_id.is_some() {
+                if let Some(session_id) = conversation.as_deref() {
+                    let _ = self
+                        .store
+                        .finish_claude_rewind(&seat.seat_id, session_id)
+                        .await;
+                }
+            }
+            if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
+                broadcast_entry(&self.events_tx, fence.daemon_epoch, entry);
+            }
+            self.last_awake_at
+                .write()
+                .await
+                .insert(seat.seat_id.clone(), Utc::now());
+            self.park_pinned_session(
+                pinned::PinnedSessionResources {
+                    seat,
+                    session,
+                    fence,
+                    channels,
+                    cwd,
+                    trust_profile,
+                    leased_worktree,
+                    mcp_config_path,
+                    world_skill_dir,
+                    briefing: current_briefing,
+                    isolate_project_config,
+                    pre_spawn_marker,
+                    active_worktree,
+                    conversation,
+                },
+                shutdown_rx,
+            )
+            .await;
+            return;
+        }
+        self.clear_background_tasks(&seat.seat_id).await;
         self.teardown_and_finalize(
             &seat.seat_id,
             &op.op_id,
@@ -3522,6 +3924,12 @@ impl RuntimeManager {
         cleanup_temp_mcp_config(mcp_config_path);
         cleanup_temp_world_skill_dir(world_skill_dir);
 
+        // Record turn completion time so the character stays visually awake for `stay_awake_minutes`.
+        self.last_awake_at
+            .write()
+            .await
+            .insert(seat_id.clone(), Utc::now());
+
         self.update_seat_axes_with_fence(
             seat_id,
             TransportState::Stopped,
@@ -4092,14 +4500,23 @@ impl RuntimeManager {
         let pending = self.store.list_pending_approvals(None).await?;
         let indeterminate = self.store.list_indeterminate_operations().await?;
         let recovery_notice = self.crash_recovery_notice(None).await;
+        let stay_awake_minutes = self
+            .store
+            .load_guild_settings()
+            .await
+            .map(|settings| settings.stay_awake_minutes)
+            .unwrap_or(Some(acr_core::settings::DEFAULT_STAY_AWAKE_MINUTES));
+        *self.stay_awake_minutes.write().await = stay_awake_minutes;
         let epoch = self.store.daemon_epoch();
         let now = Utc::now();
 
+        let mut asleep_map = self.seat_user_asleep.write().await;
         let mut map = self.seats.write().await;
         for seat in seats {
             if seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Retired {
                 continue;
             }
+            asleep_map.insert(seat.seat_id.clone(), seat.user_asleep);
             let seat_approvals: Vec<ApprovalRecord> = pending
                 .iter()
                 .filter(|a| a.seat_id == seat.seat_id)
@@ -4115,10 +4532,13 @@ impl RuntimeManager {
                     }
                     op
                 });
-            let derived = SeatRuntimeSnapshot::compute_derived_animation(
+            let stay_awake =
+                !seat.user_paused && !seat.user_asleep && stay_awake_minutes.is_none();
+            let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
                 TransportState::Stopped,
                 active_op.as_ref(),
                 &seat_approvals,
+                stay_awake,
             );
             map.insert(
                 seat.seat_id.clone(),
@@ -4138,6 +4558,7 @@ impl RuntimeManager {
                     rewind: None,
                     model_change: acr_core::runtime::ModelChange::NextTurn,
                     active_task_list: None,
+                    background_tasks: Vec::new(),
                     active_operation: active_op,
                     pending_approvals: seat_approvals,
                     writer_lease: None,
@@ -4379,12 +4800,30 @@ impl RuntimeManager {
         writer_lease: Option<WorkspaceWriterLease>,
         subagents: Vec<SubagentSummary>,
     ) {
+        let now = Utc::now();
+        let existing_paused = self
+            .seats
+            .read()
+            .await
+            .get(seat_id)
+            .is_some_and(|s| s.user_paused);
+        let user_asleep = self
+            .seat_user_asleep
+            .read()
+            .await
+            .get(seat_id)
+            .copied()
+            .unwrap_or(false);
+        let stay_awake = self
+            .is_stay_awake_active(seat_id, existing_paused, user_asleep, now)
+            .await;
         let mut map = self.seats.write().await;
         let epoch = self.store.daemon_epoch();
-        let derived = SeatRuntimeSnapshot::compute_derived_animation(
+        let derived = SeatRuntimeSnapshot::compute_derived_animation_with_stay_awake(
             transport,
             active_operation.as_ref(),
             &pending_approvals,
+            stay_awake,
         );
         let default_fence = live_fence.clone().unwrap_or_else(|| SessionFence {
             connection_id: format!("idle-{seat_id}"),
@@ -4405,6 +4844,7 @@ impl RuntimeManager {
                 rewind: None,
                 model_change: acr_core::runtime::ModelChange::NextTurn,
                 active_task_list: None,
+                background_tasks: Vec::new(),
                 active_operation: None,
                 pending_approvals: Vec::new(),
                 writer_lease: None,
@@ -4708,6 +5148,99 @@ mod health_tests {
                 }
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn stay_awake_window_keeps_stopped_seat_ready_until_expiry_or_manual_sleep() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat_id = "seat-gpt-lead";
+        let runtime = daemon.runtime();
+
+        // Starts sleeping before any turn has run under the default 15-minute window.
+        assert_eq!(
+            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            DerivedAnimationState::IdleSleeping
+        );
+
+        // Manually waking or finishing a turn marks the seat awake for the configured window.
+        runtime.set_seat_awake_state(seat_id, true, false).await;
+        assert_eq!(
+            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            DerivedAnimationState::ReadyHot
+        );
+
+        // Setting stay-awake window to 0 puts idle stopped seats to sleep immediately.
+        runtime.apply_stay_awake_setting(Some(0)).await;
+        assert_eq!(
+            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            DerivedAnimationState::IdleSleeping
+        );
+
+        // Setting stay-awake window to None ("always awake") wakes non-asleep seats.
+        runtime.apply_stay_awake_setting(None).await;
+        assert_eq!(
+            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            DerivedAnimationState::ReadyHot
+        );
+
+        // Explicit manual Sleep always overrides even "always awake".
+        runtime.set_seat_awake_state(seat_id, false, false).await;
+        assert_eq!(
+            runtime.get_snapshot(seat_id).await.unwrap().derived_animation,
+            DerivedAnimationState::IdleSleeping
+        );
+    }
+
+    #[tokio::test]
+    async fn background_tasks_track_lifecycle_and_broadcast_updates() {
+        use acr_core::runtime::{BackgroundTaskKind, BackgroundTaskStatus};
+
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = crate::DaemonHandle::bootstrap(config).await.unwrap();
+        let seat_id = "seat-gpt-lead";
+        let runtime = daemon.runtime();
+        let mut events = daemon.subscribe_events();
+        let now = Utc::now();
+
+        runtime
+            .apply_background_task_started(
+                seat_id,
+                "sched-1".into(),
+                BackgroundTaskKind::Schedule,
+                "Check CI status".into(),
+                None,
+                Some("*/5 * * * *".into()),
+                now,
+            )
+            .await;
+        assert!(runtime.has_active_background_tasks(seat_id).await);
+        let snap = runtime.get_snapshot(seat_id).await.unwrap();
+        assert_eq!(snap.background_tasks.len(), 1);
+        assert_eq!(snap.background_tasks[0].status, BackgroundTaskStatus::Waiting);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(
+            ev,
+            DaemonEvent::SeatBackgroundTasksUpdated { tasks, .. } if tasks.len() == 1
+        )));
+
+        runtime
+            .apply_background_task_ended(
+                seat_id,
+                "sched-1",
+                BackgroundTaskStatus::Stopped,
+                None,
+                Utc::now(),
+            )
+            .await;
+        assert!(!runtime.has_active_background_tasks(seat_id).await);
+        assert!(runtime
+            .get_snapshot(seat_id)
+            .await
+            .unwrap()
+            .background_tasks
+            .is_empty());
     }
 
     async fn claimed_prompt() -> (crate::DaemonHandle, OperationRecord) {

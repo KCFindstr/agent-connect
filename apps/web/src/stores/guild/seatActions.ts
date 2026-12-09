@@ -306,6 +306,15 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
       await optimisticSeat(seatId, { userAsleep: !awake }, (client) => client.setSeatAwake(seatId, awake));
     },
 
+    stopSeatBackgroundTasks: async (seatId) => {
+      if (!capable("seatLifecycle", translateCurrent("chat.backgroundTasks.stopAll"))) return;
+      try {
+        await getClient().stopSeatBackgroundTasks(seatId);
+      } catch (err) {
+        reportError(err, translateCurrent("chat.backgroundTasks.stopAll"));
+      }
+    },
+
     interruptSeat: async (seatId) => {
       if (!capable("interruptTurn", translateCurrent("inspector.interrupt"))) return;
       const expectedTurnId = findRuntime(get().snapshot, seatId)?.activeOperation?.harnessTurnId ?? null;

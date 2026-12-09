@@ -3432,6 +3432,7 @@ impl SqliteStore {
                 seat,
                 active_turn_id: None,
                 active_task_list: None,
+                background_tasks: Vec::new(),
                 prompt_options: None,
                 model_change: Default::default(),
             })

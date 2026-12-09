@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-stop-seat-background-tasks"
+description = "Enables the stop_seat_background_tasks command without any pre-configured scope."
+commands.allow = ["stop_seat_background_tasks"]
+
+[[permission]]
+identifier = "deny-stop-seat-background-tasks"
+description = "Denies the stop_seat_background_tasks command without any pre-configured scope."
+commands.deny = ["stop_seat_background_tasks"]

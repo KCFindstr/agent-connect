@@ -446,7 +446,13 @@ async fn thinking_activity_status_and_tool_categories_survive_a_reload() {
         .iter()
         .map(|entry| &entry.content)
         .collect();
-    let expected: Vec<_> = entries.iter().map(|entry| &entry.content).collect();
+    // Live-only `Status` rows are broadcast with a valid seq (>= 1) but never persisted to history.
+    assert!(entries[2].seq >= 1);
+    let expected: Vec<_> = entries
+        .iter()
+        .filter(|entry| !matches!(entry.content, ChatContent::Status { .. }))
+        .map(|entry| &entry.content)
+        .collect();
     assert_eq!(saved, expected);
 }
 

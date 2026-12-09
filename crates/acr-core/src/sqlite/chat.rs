@@ -237,8 +237,8 @@ pub(super) async fn write_chat_entry(
         ChatContent::Thinking { text } => {
             write_message(conn, epoch, seq, entry, "thinking", text).await?;
         }
-        ChatContent::Status { text } => {
-            write_message(conn, epoch, seq, entry, "status", text).await?;
+        ChatContent::Status { .. } => {
+            // Live-only status summaries are broadcast over events and never stored in SQLite.
         }
         ChatContent::Activity { .. } => {
             let body = serde_json::to_string(&entry.content)?;
@@ -423,8 +423,23 @@ impl SqliteStore {
         operation_id: &str,
         entries: &mut [ChatEntry],
     ) -> CoreResult<()> {
+        let mut has_persistent = false;
+        for entry in entries.iter_mut() {
+            if matches!(entry.content, ChatContent::Status { .. }) {
+                // Live-only status rows drive the running turn indicator and never persist.
+                entry.seq = entry.seq.max(1);
+            } else {
+                has_persistent = true;
+            }
+        }
+        if !has_persistent {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await.map_err(storage)?;
         for entry in entries {
+            if matches!(entry.content, ChatContent::Status { .. }) {
+                continue;
+            }
             entry.seq = write_chat_entry(&mut tx, operation_id, self.daemon_epoch, entry).await?;
         }
         tx.commit().await.map_err(storage)?;

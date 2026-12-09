@@ -557,6 +557,7 @@ pub struct CodexNormalizerState {
     pub seen_request_ids: std::collections::VecDeque<NativeRequestId>,
     /// Per-bucket exhaustion state enabling multi-bucket recovery to `AuthState::Ok` (`P1.14`).
     pub bucket_exhausted: HashMap<String, bool>,
+    pub active_bg_tasks: HashSet<String>,
     pub usage_frame_seq: u64,
 }
 
@@ -2106,6 +2107,34 @@ fn normalize_item_started(
                 activity: TurnActivity::Compacting,
             });
         }
+        "backgroundShell" | "backgroundCommand" | "backgroundTask" | "timer" | "schedule"
+        | "cronJob" => {
+            use acr_core::runtime::BackgroundTaskKind;
+            let kind = match item_type {
+                "timer" => BackgroundTaskKind::Timer,
+                "schedule" | "cronJob" => BackgroundTaskKind::Schedule,
+                _ => BackgroundTaskKind::Command,
+            };
+            let title = item["command"]
+                .as_str()
+                .or_else(|| item["title"].as_str())
+                .or_else(|| item["prompt"].as_str())
+                .unwrap_or("Background task");
+            let schedule = item["cron"]
+                .as_str()
+                .map(|s| redact_sensitive_text(s))
+                .or_else(|| item["delaySeconds"].as_u64().map(|d| format!("{d}s")));
+            if state.active_bg_tasks.len() < 64 {
+                state.active_bg_tasks.insert(item_id.clone());
+            }
+            return push(DriverEvent::BackgroundTaskStarted {
+                task_id: item_id,
+                task_kind: kind,
+                title: redact_sensitive_text(title).chars().take(120).collect(),
+                detail: None,
+                schedule,
+            });
+        }
         "webSearch" => {
             let query = item["query"].as_str().unwrap_or_default();
             state.insert_item_summary(item_id.clone(), query.to_owned());
@@ -2127,6 +2156,30 @@ fn normalize_item_started(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let is_background = item["isBackground"].as_bool() == Some(true)
+                || item["background"].as_bool() == Some(true);
+            if is_background && state.active_bg_tasks.len() < 64 {
+                state.active_bg_tasks.insert(item_id.clone());
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: thread_scope.clone(),
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::BackgroundTaskStarted {
+                            task_id: item_id.clone(),
+                            task_kind: acr_core::runtime::BackgroundTaskKind::Command,
+                            title: redact_sensitive_text(&cmd)
+                                .chars()
+                                .take(120)
+                                .collect(),
+                            detail: None,
+                            schedule: None,
+                        },
+                    },
+                ));
+            }
             // Codex parses each command into read / listFiles / search / unknown actions.
             let actions: Vec<&str> = item["commandActions"]
                 .as_array()
@@ -2385,7 +2438,55 @@ fn normalize_item_completed(
                 ));
             }
         }
+        "backgroundShell" | "backgroundCommand" | "backgroundTask" | "timer" | "schedule"
+        | "cronJob" => {
+            state.active_bg_tasks.remove(&item_id);
+            let status = match item.get("status").and_then(Value::as_str) {
+                Some("failed" | "error") => acr_core::runtime::BackgroundTaskStatus::Failed,
+                Some("stopped" | "cancelled" | "canceled") => {
+                    acr_core::runtime::BackgroundTaskStatus::Stopped
+                }
+                _ => acr_core::runtime::BackgroundTaskStatus::Completed,
+            };
+            out.push((
+                true,
+                FencedDriverEvent {
+                    fence: fence.clone(),
+                    thread_scope: ThreadScope::Lead,
+                    origin: EventOrigin::LiveTurn,
+                    emitted_at,
+                    event: DriverEvent::BackgroundTaskEnded {
+                        task_id: item_id,
+                        status,
+                        detail: None,
+                    },
+                },
+            ));
+        }
         "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
+            if item_type == "commandExecution" && state.active_bg_tasks.remove(&item_id) {
+                let bg_status = match item.get("status").and_then(Value::as_str) {
+                    Some("failed" | "error") => acr_core::runtime::BackgroundTaskStatus::Failed,
+                    Some("stopped" | "cancelled" | "canceled") => {
+                        acr_core::runtime::BackgroundTaskStatus::Stopped
+                    }
+                    _ => acr_core::runtime::BackgroundTaskStatus::Completed,
+                };
+                out.push((
+                    true,
+                    FencedDriverEvent {
+                        fence: fence.clone(),
+                        thread_scope: ThreadScope::Lead,
+                        origin: EventOrigin::LiveTurn,
+                        emitted_at,
+                        event: DriverEvent::BackgroundTaskEnded {
+                            task_id: item_id.clone(),
+                            status: bg_status,
+                            detail: None,
+                        },
+                    },
+                ));
+            }
             let status = item
                 .get("status")
                 .and_then(Value::as_str)
@@ -2789,5 +2890,31 @@ mod thinking_tests {
             matches!(&command[..], [DriverEvent::ToolStarted { input, .. }]
             if input["actions"] == json!(["search"]) && input["command"] == "rg foo")
         );
+        let bg_started = run(
+            &mut state,
+            "item/started",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"commandExecution","id":"bg-cmd","command":"npm run dev","isBackground":true}}),
+        );
+        assert!(bg_started.iter().any(|ev| matches!(
+            ev,
+            DriverEvent::BackgroundTaskStarted {
+                task_id,
+                task_kind: acr_core::runtime::BackgroundTaskKind::Command,
+                ..
+            } if task_id == "bg-cmd"
+        )));
+        let bg_ended = run(
+            &mut state,
+            "item/completed",
+            json!({"threadId":"root","turnId":"turn","item":{"type":"commandExecution","id":"bg-cmd","status":"completed"}}),
+        );
+        assert!(bg_ended.iter().any(|ev| matches!(
+            ev,
+            DriverEvent::BackgroundTaskEnded {
+                task_id,
+                status: acr_core::runtime::BackgroundTaskStatus::Completed,
+                ..
+            } if task_id == "bg-cmd"
+        )));
     }
 }

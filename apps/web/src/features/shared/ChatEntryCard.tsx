@@ -259,7 +259,9 @@ export function WorkGroupCard({ entries, endedAt, live, summary = null, richCont
   const status = live ? liveStatus(entries, summary) : null;
   const failed = entries.filter((entry) => entry.kind === "tool_call" && entry.status === "failed").length;
   const first = entries[0];
-  const tookMs = first && endedAt ? Date.parse(endedAt) - Date.parse(first.createdAt) : NaN;
+  const last = entries.at(-1);
+  const finishAt = endedAt ?? (last?.updatedAt ?? null);
+  const tookMs = first && finishAt ? Date.parse(finishAt) - Date.parse(first.createdAt) : NaN;
   return (
     <Collapsible
       header={

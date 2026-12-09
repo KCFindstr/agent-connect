@@ -33,9 +33,36 @@ export function runLiveTaskListTests(): { passed: number } {
     if (useGuildStore.getState().snapshot?.runtimes.find((item) => item.seatId === runtime.seatId)?.activeTaskList !== null) {
       throw new Error("Turn termination must clear the task list");
     }
+    const bgUpdate = {
+      kind: "seat_background_tasks_updated",
+      seatId: runtime.seatId,
+      tasks: [
+        {
+          taskId: "bg-timer-1",
+          kind: "timer",
+          title: "Check deployment health",
+          schedule: "60s",
+          status: "waiting",
+          startedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    };
+    if (!isDaemonEvent(bgUpdate)) throw new Error("Background tasks update failed the wire guard");
+    dispatchDaemonEvent(bgUpdate, emitter, sinks);
+    const updatedBg = useGuildStore.getState().snapshot?.runtimes.find((item) => item.seatId === runtime.seatId)?.backgroundTasks;
+    if (updatedBg?.length !== 1 || updatedBg[0]?.taskId !== "bg-timer-1") {
+      throw new Error("Background tasks event should update the matching runtime");
+    }
+    const bgClear = { kind: "seat_background_tasks_updated", seatId: runtime.seatId, tasks: [] };
+    if (!isDaemonEvent(bgClear)) throw new Error("Background tasks clear failed the wire guard");
+    dispatchDaemonEvent(bgClear, emitter, sinks);
+    if ((useGuildStore.getState().snapshot?.runtimes.find((item) => item.seatId === runtime.seatId)?.backgroundTasks?.length ?? -1) !== 0) {
+      throw new Error("Clearing background tasks must empty the runtime list");
+    }
   } finally {
     unsubscribe();
     useGuildStore.setState(previous);
   }
-  return { passed: 1 };
+  return { passed: 2 };
 }

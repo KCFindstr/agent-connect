@@ -842,6 +842,32 @@ pub enum DriverEvent {
     Subagent {
         event: SubagentEvent,
     },
+    /// Native CLI background task, timer, or recurring schedule started.
+    BackgroundTaskStarted {
+        task_id: String,
+        task_kind: acr_core::runtime::BackgroundTaskKind,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<String>,
+    },
+    /// Native CLI background task status or progress changed.
+    BackgroundTaskUpdated {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        status: acr_core::runtime::BackgroundTaskStatus,
+    },
+    /// Native CLI background task, timer, or schedule ended or was cancelled.
+    BackgroundTaskEnded {
+        task_id: String,
+        status: acr_core::runtime::BackgroundTaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     TurnModelReported {
         turn_id: String,
         actual_model: String,

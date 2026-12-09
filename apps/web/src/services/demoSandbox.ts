@@ -1108,8 +1108,15 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
       if (awake) {
         setStopped(seatId, false);
         wakeSeatIfSleeping(ctx, seatId);
+      } else {
+        world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, backgroundTasks: [] }));
       }
       scheduler.emitSnapshot();
+    }),
+    stopSeatBackgroundTasks: (seatId) => respond(() => {
+      requireManagedDemoSeat(world, seatId);
+      world.snapshot = patchRuntime(world.snapshot, seatId, (runtime) => ({ ...runtime, backgroundTasks: [] }));
+      emitter.emit({ kind: "seat_background_tasks_updated", seatId, tasks: [] });
     }),
     createSeat: (draft, requestId) => respond(() => {
       const seat = management.createSeat(draft, requestId);

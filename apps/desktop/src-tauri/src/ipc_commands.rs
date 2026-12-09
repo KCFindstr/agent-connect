@@ -630,6 +630,18 @@ pub async fn set_seat_awake(
 }
 
 #[tauri::command]
+pub async fn stop_seat_background_tasks(
+    daemon: State<'_, DaemonHandle>,
+    seat_id: SeatId,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    daemon
+        .stop_seat_background_tasks(&Principal::Desktop, &seat_id, expected_daemon_epoch)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn create_seat(
     daemon: State<'_, DaemonHandle>,
     request: CreateSeatRequest,
