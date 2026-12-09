@@ -29,15 +29,14 @@ export function PodIdentityHeader({ pod }: { pod: ProjectPod }): ReactElement {
           </p>
         </div>
         <GuildButton
-          size="xs"
+          size="sm"
           variant="ghost"
-          iconOnly
-          aria-label={t("projectTalk.openSettings")}
+          leadingIcon={<Settings size={15} />}
           title={t("projectTalk.openSettings")}
           onClick={() => useUiStore.getState().openProjectShowcase(pod.id)}
           className="flex-none"
         >
-          <Settings size={15} />
+          {t("projectTalk.openSettings")}
         </GuildButton>
       </div>
       <dl className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-1 text-[12.5px]">

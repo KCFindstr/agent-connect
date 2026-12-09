@@ -351,7 +351,7 @@ export type DaemonClientEvent =
   | { kind: "agent_speech"; seatId: SeatId; text: string | null; emotion: string | null }
   | { kind: "agent_emote"; seatId: SeatId; emote: string }
   | { kind: "agent_move"; seatId: SeatId; target: string }
-  | { kind: "agent_message"; fromSeatId: SeatId; toSeatId: SeatId; mode: InboxKind; preview: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
+  | { kind: "agent_message"; fromSeatId: SeatId; toSeatId: SeatId; mode: InboxKind; preview: string; text?: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
   | Extract<DaemonEvent, { kind: "causal_chain_updated" | "causal_chain_long" | "turn_policy_interrupted" | "seat_notice" }>
   | { kind: "chime"; chime: "approval" | "complete" | "mention" };
 

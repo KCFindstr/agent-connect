@@ -15,7 +15,9 @@ import {
   personasForFamily,
   pickText,
   usePersonaStore,
+  withResolvedUserTitle,
 } from "../../persona";
+import { useGuildStore } from "../../stores";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, cx, pushToast } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { PersonaEditor } from "./PersonaEditor";
@@ -41,6 +43,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
   const assign = usePersonaStore((state) => state.assign);
   const saveCustom = usePersonaStore((state) => state.saveCustom);
   const removeCustom = usePersonaStore((state) => state.removeCustom);
+  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName ?? "");
   const [selectedId, setSelectedId] = useState(current.id);
   const [draft, setDraft] = useState<Persona | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -49,6 +52,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
 
   const personas = personasForFamily(current.family, customs);
   const selected = personas.find((p) => p.id === selectedId) ?? current;
+  const resolvedSelected = withResolvedUserTitle(selected, preferredUserName);
 
   useEffect(() => {
     if (!open) return;
@@ -108,7 +112,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
     </div>
   ) : (
     <div className="flex flex-wrap justify-end gap-2">
-      <GuildButton size="sm" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => copyToClipboard(JSON.stringify(selected, null, 2))}>
+      <GuildButton size="sm" variant="ghost" leadingIcon={<ClipboardCopy />} onClick={() => copyToClipboard(JSON.stringify(resolvedSelected, null, 2))}>
         {t("persona.studio.export")}
       </GuildButton>
       {selected.builtIn ? (
@@ -116,7 +120,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
           size="sm"
           variant="sky"
           leadingIcon={<Copy />}
-          onClick={() => setDraft(duplicatePersona(selected, newCustomId(), { en: "(copy)", zh: "（副本）" }))}
+          onClick={() => setDraft(duplicatePersona(selected, newCustomId(), { en: "(copy)", zh: "（副本）" }, preferredUserName))}
         >
           {t("persona.studio.duplicate")}
         </GuildButton>
@@ -199,7 +203,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
                   <dt className="text-ink-muted">{t("persona.field.selfName")}</dt>
                   <dd className="text-ink">{pickText(selected.selfName, locale) || t("common.empty")}</dd>
                   <dt className="text-ink-muted">{t("persona.field.userTitle")}</dt>
-                  <dd className="text-ink">{pickText(selected.userTitle, locale) || t("common.empty")}</dd>
+                  <dd className="text-ink">{pickText(resolvedSelected.userTitle, locale) || t("common.empty")}</dd>
                 </dl>
               </div>
             </header>
@@ -210,7 +214,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
                   <div key={kind} className="contents">
                     <dt className="pt-1.5 text-[12.5px] text-ink-muted">{t(`persona.line.${kind}`)}</dt>
                     <dd className="rounded-xl border-s-4 bg-vellum/60 px-3 py-1.5 text-[13.5px] leading-snug text-ink" style={{ borderInlineStartColor: selected.accent }}>
-                      {pickText(selected.lines[kind], locale) || <span className="text-ink-muted">{t("persona.line.silent")}</span>}
+                      {pickText(resolvedSelected.lines[kind], locale) || <span className="text-ink-muted">{t("persona.line.silent")}</span>}
                     </dd>
                   </div>
                 ))}
@@ -218,7 +222,7 @@ export function PersonaStudioModal({ open, onClose, seat, current }: PersonaStud
             </section>
             <section className="flex flex-col gap-1.5">
               <h4 className="pcr-display text-[14px] text-ink-soft">{t("persona.field.voice")}</h4>
-              <p className="max-w-[72ch] text-[13.5px] leading-relaxed text-ink">{pickText(selected.voice, locale) || t("common.empty")}</p>
+              <p className="max-w-[72ch] text-[13.5px] leading-relaxed text-ink">{pickText(resolvedSelected.voice, locale) || t("common.empty")}</p>
             </section>
             {selected.builtIn ? (
               <p className="text-[12px] text-ink-muted">{t("persona.studio.readOnly")}</p>

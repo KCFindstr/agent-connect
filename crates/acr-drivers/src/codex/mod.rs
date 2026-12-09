@@ -1159,7 +1159,7 @@ impl CodexDriver {
                 && effective_mode != ApprovalMode::FullControl
                 && thread_resp.pointer("/sandbox/type").and_then(Value::as_str) == Some("readOnly");
             let skill_request = CodexRequestId::Int(next_id.fetch_add(1, Ordering::Relaxed));
-            let skills = call_rpc_with_timeout(
+            let skills = match call_rpc_with_timeout(
                 &writer,
                 &pending_rpcs,
                 skill_request.clone(),
@@ -1168,13 +1168,20 @@ impl CodexDriver {
                     method: "skills/list",
                     params: Some(json!({"cwds": [&request.canonical_cwd]})),
                 },
-                Duration::from_millis(700),
+                // The real app-server answers in about 1 s; a slow one only costs native skills,
+                // so keep the launch wait short rather than holding every first prompt.
+                Duration::from_secs(2),
                 false,
                 "skills/list",
             )
             .await
-            .ok()
-            .map_or_else(Vec::new, |value| codex_skills(&value, &request));
+            {
+                Ok(value) => codex_skills(&value, &request),
+                Err(err) => {
+                    tracing::warn!(error = %err, "codex skills/list failed; continuing without native skills");
+                    Vec::new()
+                }
+            };
             Ok((
                 thread_id,
                 skills,
@@ -4360,22 +4367,38 @@ mod attachment_frame_tests {
     }
 }
 
+fn paths_match_cwd(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm_a = acr_core::artifact_fs::normalize_windows_verbatim_prefix(a).ok();
+    let norm_b = acr_core::artifact_fs::normalize_windows_verbatim_prefix(b).ok();
+    match (norm_a, norm_b) {
+        (Some(lhs), Some(rhs)) => {
+            #[cfg(windows)]
+            {
+                lhs.to_string_lossy()
+                    .eq_ignore_ascii_case(&rhs.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                lhs == rhs
+            }
+        }
+        _ => false,
+    }
+}
+
 fn codex_skills(response: &Value, request: &DriverLaunchRequest) -> Vec<(CommandEntry, String)> {
     use acr_core::command_registry::skill_command;
     let cwd = std::path::Path::new(&request.canonical_cwd);
-    let Some(group) = response["data"]
-        .as_array()
+    let data = response["data"].as_array();
+    let Some(group) = data
         .into_iter()
         .flatten()
         .find(|row| {
-            row["cwd"].as_str().is_some_and(|value| {
-                acr_core::artifact_fs::normalize_windows_verbatim_prefix(std::path::Path::new(
-                    value,
-                ))
-                .ok()
-                    == acr_core::artifact_fs::normalize_windows_verbatim_prefix(cwd).ok()
-            })
+            row["cwd"]
+                .as_str()
+                .is_some_and(|value| paths_match_cwd(std::path::Path::new(value), cwd))
         })
+        .or_else(|| data.filter(|rows| rows.len() == 1).and_then(|rows| rows.first()))
     else {
         return Vec::new();
     };
@@ -4408,4 +4431,48 @@ fn codex_skills(response: &Value, request: &DriverLaunchRequest) -> Vec<(Command
                 .then(|| (skill, path.to_owned()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod codex_skills_tests {
+    use super::*;
+
+    #[test]
+    fn codex_skills_matches_case_and_falls_back_to_single_group() {
+        let cwd = std::env::temp_dir();
+        let skill_path = cwd.join("SKILL.md");
+        let resp = json!({
+            "data": [{
+                "cwd": cwd.to_string_lossy().to_uppercase(),
+                "skills": [{
+                    "name": "unity-cli",
+                    "description": "Control Unity Editor",
+                    "path": skill_path.to_string_lossy(),
+                    "enabled": true
+                }]
+            }]
+        });
+        let req = DriverLaunchRequest {
+            connection_id: "conn-1".into(),
+            seat_id: "seat-codex".into(),
+            harness: HarnessKind::Codex,
+            daemon_epoch: 1,
+            conn_gen: 1,
+            canonical_cwd: cwd.to_string_lossy().to_lowercase(),
+            model_slug: String::new(),
+            effort: None,
+            approval_mode: ApprovalMode::Manual,
+            autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+            collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+            trust_profile: acr_core::domain::TrustProfile::UserTrusted,
+            mcp_config_path: None,
+            world_skill_dir: None,
+            port_base: 44000,
+            env_allowlist: BTreeMap::new(),
+            resume_binding: None,
+        };
+        let parsed = codex_skills(&resp, &req);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0.command_id, "skill:unity-cli");
+    }
 }

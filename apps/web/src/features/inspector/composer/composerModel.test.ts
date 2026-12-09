@@ -18,6 +18,7 @@ import {
   reviewContextFits,
   detectToken,
   filterArtifacts,
+  filterCommands,
   insertArtifactChipReference,
   toArtifactDraftRef,
 } from "./composerModel";
@@ -418,6 +419,45 @@ export async function runComposerModelTests(): Promise<{ passed: number }> {
   } finally {
     demo.dispose();
   }
+  passed += 1;
+
+  // 5. filterCommands: prioritizes native CLI commands before long skill lists on empty query,
+  // allows scrolling >8 commands, and ranks exact/prefix matches first.
+  const manyEntries = [
+    ...Array.from({ length: 12 }, (_, idx) => ({
+      commandId: `skill:alpha-${idx}`,
+      displayName: `/alpha-${idx}`,
+      nativeSpelling: `/alpha-${idx}`,
+      description: `Skill ${idx}`,
+      source: "skill" as const,
+      execClass: "passthrough" as const,
+      availability: "available" as const,
+      argHint: null,
+      argSchema: { kind: "none" as const },
+      hasShellPreExec: false,
+      unverified: false,
+      schedulingPolicy: "queue_on_turn_slot" as const,
+    })),
+    {
+      commandId: "claude:compact",
+      displayName: "/compact",
+      nativeSpelling: "/compact",
+      description: "Compact conversation history",
+      source: "claude" as const,
+      execClass: "passthrough" as const,
+      availability: "available" as const,
+      argHint: null,
+      argSchema: { kind: "none" as const },
+      hasShellPreExec: false,
+      unverified: false,
+      schedulingPolicy: "queue_on_turn_slot" as const,
+    },
+  ];
+  const emptyCommandList = filterCommands(manyEntries, "");
+  assert(emptyCommandList.length === 13, `expected all 13 commands visible in scrollable popover, got ${emptyCommandList.length}`);
+  assert(emptyCommandList[0]?.commandId === "claude:compact", "native CLI commands rank ahead of skills on bare `/`");
+  const compactMatch = filterCommands(manyEntries, "comp");
+  assert(compactMatch.length === 1 && compactMatch[0]?.commandId === "claude:compact", "prefix query matches /compact");
   passed += 1;
 
   return { passed };

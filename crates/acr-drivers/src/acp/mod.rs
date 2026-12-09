@@ -2503,18 +2503,34 @@ impl DriverSession for AcpSession {
                     .await?;
                 }
                 key if acr_core::command_registry::skill_name(key).is_some() => {
-                    if !self.normalizer.lock().await.native_commands.contains(key) {
-                        return Err(DriverError::Unsupported(
-                            "Skill is absent from the current ACP catalog".into(),
-                        ));
+                    // ACP servers (e.g. `agy acp --stdio`) may emit the initial
+                    // `available_commands_update` notification a few hundred milliseconds after
+                    // `session/new` returns. Wait briefly if no commands have arrived yet.
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let norm = self.normalizer.lock().await;
+                        if norm.native_commands.contains(key) {
+                            break;
+                        }
+                        let still_empty = norm.native_commands.is_empty();
+                        drop(norm);
+                        if !still_empty || tokio::time::Instant::now() >= deadline {
+                            return Err(DriverError::Unsupported(
+                                "Skill is absent from the current ACP catalog".into(),
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                     let name = acr_core::command_registry::skill_name(key).unwrap_or_default();
+                    let clean_args = acr_core::redaction::strip_bidi_overrides(args.trim());
+                    let prompt_text = if clean_args.is_empty() {
+                        format!("/{name}")
+                    } else {
+                        format!("/{name} {clean_args}")
+                    };
                     self.dispatch_lead_prompt(
                         client_request_id,
-                        format!(
-                            "/{name} {}",
-                            acr_core::redaction::strip_bidi_overrides(&args)
-                        ),
+                        prompt_text,
                         mentions,
                         files,
                         false,

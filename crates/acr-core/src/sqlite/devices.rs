@@ -318,8 +318,22 @@ impl SqliteStore {
             ));
         }
         super::management::validate_model_defaults(&settings.default_models)?;
+        let cleaned_name: String = crate::redaction::strip_bidi_overrides(&settings.preferred_user_name)
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if cleaned_name.chars().count() > 24 {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "preferredUserName must be at most 24 characters",
+            ));
+        }
+        let mut normalized = settings.clone();
+        normalized.preferred_user_name = cleaned_name;
         let now = Utc::now();
-        let raw = serde_json::to_string(settings)?;
+        let raw = serde_json::to_string(&normalized)?;
         sqlx::query(
             "INSERT INTO daemon_meta (key, value, updated_at, updated_at_ms) VALUES ('guild_settings', ?, ?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_at_ms = excluded.updated_at_ms",

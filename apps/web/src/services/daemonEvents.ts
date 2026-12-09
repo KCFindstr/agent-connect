@@ -66,7 +66,7 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
       return;
     case "agent_message_sent":
       emitter.emit({ kind: "agent_message", fromSeatId: event.fromSeatId ?? "human", toSeatId: event.toSeatId, mode: event.mode, preview: event.preview,
-        inboxId: event.inboxId, inboxState: event.inboxState, rootId: event.rootId });
+        text: event.text, inboxId: event.inboxId, inboxState: event.inboxState, rootId: event.rootId });
       return;
     case "whiteboard_updated":
       sinks.refreshWhiteboard(event.projectId);

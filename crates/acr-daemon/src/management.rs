@@ -100,6 +100,7 @@ impl DaemonHandle {
             .create_managed_seat_with_smart(&request, smart)
             .await?;
         self.runtime().reflect_managed_seat(&seat).await;
+        self.ensure_seat_command_catalog(&seat).await;
         self.management_updated("seat_created");
         self.project_actions_updated(&seat.project_id);
         Ok(seat)
@@ -304,6 +305,7 @@ impl DaemonHandle {
         let _guard = self.desktop_management_lock.lock().await;
         let seat = self.store().restore_managed_seat(request).await?;
         self.runtime().reflect_managed_seat(&seat).await;
+        self.ensure_seat_command_catalog(&seat).await;
         self.management_updated("seat_restored");
         self.project_actions_updated(&seat.project_id);
         Ok(seat)
@@ -329,6 +331,7 @@ impl DaemonHandle {
             None
         };
         self.runtime().reflect_managed_seat(&seat).await;
+        self.ensure_seat_command_catalog(&seat).await;
         if let Some(promoted) = promoted {
             self.runtime().reflect_managed_seat(&promoted).await;
         }

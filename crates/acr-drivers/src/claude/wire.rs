@@ -2830,7 +2830,11 @@ pub fn build_claude_command_catalog(
     let mut seen = HashSet::new();
     for cmd in slash_commands.iter().chain(terminal_slash_commands) {
         let clean = cmd.trim_start_matches('/');
-        if clean.is_empty() || !seen.insert(clean) {
+        if clean.is_empty()
+            || clean == "clear"
+            || clean.starts_with("__")
+            || !seen.insert(clean)
+        {
             continue;
         }
         let exec_class = if term_set.contains(clean)
@@ -2843,11 +2847,17 @@ pub fn build_claude_command_catalog(
         } else {
             CommandExecClass::Passthrough
         };
+        let description = match clean {
+            "compact" => Some("Compact conversation history to free up context".to_string()),
+            "model" => Some("Switch the active Claude model".to_string()),
+            "stop" => Some("Interrupt the current Claude turn".to_string()),
+            _ => None,
+        };
         entries.push(CommandEntry {
             command_id: format!("claude:{clean}"),
             display_name: format!("/{clean}"),
             native_spelling: format!("/{clean}"),
-            description: None,
+            description,
             source: CommandSource::Claude,
             exec_class,
             availability: CommandAvailability::Available,

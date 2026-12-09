@@ -258,7 +258,8 @@ const isModelDefaults = (v: unknown): boolean =>
 export const isGuildSettings: Guard<GuildSettings> = (v): v is GuildSettings =>
   isRecord(v) && isStr(v.locale) && isBool(v.reduceMotion) && isBool(v.creativeUnlockAll) &&
   isStr(v.defaultApprovalMode) && isStr(v.defaultCollaborationMode) && isPos(v.activityRetention) &&
-  isCount(v.usageRetentionDays) && isRemotePolicy(v.remoteApprovalPolicy) && isModelDefaults(v.defaultModels);
+  isCount(v.usageRetentionDays) && isRemotePolicy(v.remoteApprovalPolicy) && isModelDefaults(v.defaultModels) &&
+  (v.preferredUserName === undefined || isStr(v.preferredUserName));
 
 export const isDeviceGrantList: Guard<DeviceGrant[]> = arrayOf(
   (v): v is DeviceGrant =>
@@ -349,7 +350,7 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
     case "seat_speech_bubble": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isStr(v.text);
     case "seat_emote": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isNeStr(v.emote);
     case "seat_move_requested": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isNeStr(v.target);
-    case "agent_message_sent": return isPos(v.daemonEpoch) && isOptStr(v.fromSeatId) && isNeStr(v.toSeatId) && isStr(v.mode) && isStr(v.preview);
+    case "agent_message_sent": return isPos(v.daemonEpoch) && isOptStr(v.fromSeatId) && isNeStr(v.toSeatId) && isStr(v.mode) && isStr(v.preview) && (v.text === undefined || isStr(v.text));
     case "seat_notice": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isNeStr(v.projectId) && seatNoticeCode(v.code) !== null && isRecord(v.details);
     case "turn_policy_interrupted": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isNeStr(v.connectionId) &&
       (v.reason === "workspace_untrusted" || v.reason === "APPROVAL_MODE_DOWNGRADED");

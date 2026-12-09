@@ -12,6 +12,7 @@ export {
   personasForFamily,
   pickText,
   resolvePersona,
+  withResolvedUserTitle,
 } from "./personaModel";
 export { usePersonaStore } from "./personaStore";
 export { usePersonaSync } from "./usePersonaSync";

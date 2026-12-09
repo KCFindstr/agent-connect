@@ -406,7 +406,10 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
 
     createSeat: async (draft, clientRequestId) => {
       const seat = await manageSeats((client) => client.createSeat(draft, clientRequestId));
-      if (seat) playSound("complete");
+      if (seat) {
+        void get().refreshCommandCatalog(seat.seatId, { silent: true });
+        playSound("complete");
+      }
       return seat;
     },
     updateSeat: (seatId, patch) => manageSeats((client) => client.updateSeat(seatId, patch)),
@@ -416,7 +419,10 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
     restoreSeat: async (request) => {
       if (!get().capabilities.seatRestore) return null;
       const seat = await manageSeats((client) => client.restoreSeat(request));
-      if (seat) playSound("complete");
+      if (seat) {
+        void get().refreshCommandCatalog(seat.seatId, { silent: true });
+        playSound("complete");
+      }
       return seat;
     },
     setSeatPersona: async (seatId, expectedRevision, persona) => {

@@ -6,14 +6,14 @@
 import type { CampusSnapshot, CompanionSeatPersona, SeatId, SeatPersona } from "@acr/shared-types";
 
 import { PORTRAIT_FAMILIES, resolvePortraitFamily } from "../ui/lib/assets";
-import { PERSONA_LIMITS, assignmentFor, parseCustomPersona, personasForFamily, resolvePersona } from "./personaModel";
+import { PERSONA_LIMITS, assignmentFor, parseCustomPersona, personasForFamily, resolvePersona, withResolvedUserTitle } from "./personaModel";
 import type { PersonaData } from "./personaModel";
 import type { Persona, PersonaAssignment, PersonaStrength } from "./types";
 import { PERSONA_LINE_KINDS } from "./types";
 
 /** The form that is stored and sent: text only, sample lines in their fixed order. */
-export function toSeatPersona(persona: Persona, strength: PersonaStrength): SeatPersona {
-  const { name, selfName, userTitle, voice, lines } = persona;
+export function toSeatPersona(persona: Persona, strength: PersonaStrength, preferredUserName?: string): SeatPersona {
+  const { name, selfName, userTitle, voice, lines } = withResolvedUserTitle(persona, preferredUserName);
   return {
     personaId: persona.id,
     strength,
@@ -89,7 +89,12 @@ export interface PersonaUpload {
  * What has to be sent: a seat that never had a persona, a new choice, or a persona whose text was edited.
  * An unknown custom persona this browser does not know is never overwritten on its own.
  */
-export function planPersonaUploads(data: PersonaData, snapshot: CampusSnapshot, pending: ReadonlySet<SeatId>): PersonaUpload[] {
+export function planPersonaUploads(
+  data: PersonaData,
+  snapshot: CampusSnapshot,
+  pending: ReadonlySet<SeatId>,
+  preferredUserName?: string,
+): PersonaUpload[] {
   if (!snapshot.seatPersonas) return [];
   const uploads: PersonaUpload[] = [];
   for (const seat of activeSeats(snapshot)) {
@@ -97,7 +102,7 @@ export function planPersonaUploads(data: PersonaData, snapshot: CampusSnapshot, 
     const persona = family ? resolvePersona(data, seat.seatId, seat.canonicalModelFamily) : null;
     if (!persona) continue;
     const record = Object.hasOwn(snapshot.seatPersonas, seat.seatId) ? snapshot.seatPersonas[seat.seatId] : undefined;
-    const wanted = toSeatPersona(persona, assignmentFor(data, seat.seatId).strength);
+    const wanted = toSeatPersona(persona, assignmentFor(data, seat.seatId).strength, preferredUserName);
     const chosen = pending.has(seat.seatId);
     if (record && !chosen && record.persona?.personaId !== wanted.personaId) continue;
     if (record?.persona && JSON.stringify(toCanonical(record.persona)) === JSON.stringify(toCanonical(wanted))) continue;

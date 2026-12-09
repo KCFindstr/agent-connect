@@ -319,20 +319,12 @@ impl DaemonHandle {
         ));
         let ws_registry = Arc::new(DeviceWsRegistry::new());
 
-        // Populate initial `/guild:*` command catalogs for every seeded/active seat.
+        // Populate initial command catalogs for every seeded/active seat (cached CLI catalog if
+        // trust/cwd matches, otherwise `/guild:*` plus baseline built-ins for the harness).
         let mut initial_catalogs = HashMap::new();
-        let guild_cmds = builtin_guild_commands();
         for seat in store.list_seats().await? {
             let mut native_trust = None;
-            let mut catalog = CommandCatalog {
-                seat_id: seat.seat_id.clone(),
-                catalog_revision: 1,
-                scope: None,
-                stale: false,
-                cached: true,
-                entries: guild_cmds.clone(),
-                updated_at: Utc::now(),
-            };
+            let mut catalog = baseline_command_catalog(&seat);
             if let Some((cached, trust, cwd)) = store.load_seat_cli_catalog(&seat.seat_id).await? {
                 let project = store.get_project(&seat.project_id).await?;
                 let trusted = crate::runtime_manager::launch_trust(
@@ -990,6 +982,24 @@ impl DaemonHandle {
         filter_and_insert_command_catalog(&mut guard, catalog);
     }
 
+    pub(crate) async fn ensure_seat_command_catalog(&self, seat: &acr_core::domain::SeatInstance) {
+        let revision = {
+            let mut guard = self.catalogs.write().await;
+            if guard.contains_key(&seat.seat_id) {
+                return;
+            }
+            let catalog = baseline_command_catalog(seat);
+            let rev = catalog.catalog_revision;
+            filter_and_insert_command_catalog(&mut guard, catalog);
+            rev
+        };
+        let _ = self.events_tx.send(DaemonEvent::CommandCatalogUpdated {
+            daemon_epoch: self.daemon_epoch(),
+            seat_id: seat.seat_id.clone(),
+            catalog_revision: revision,
+        });
+    }
+
     async fn catalog_trust(&self, seat_id: &str) -> CoreResult<acr_core::domain::TrustProfile> {
         let seat = self.store.get_seat(&seat_id.to_owned()).await?;
         let project = self.store.get_project(&seat.project_id).await?;
@@ -1007,27 +1017,35 @@ impl DaemonHandle {
                 .get(seat_id)
                 .map(|value| (value.visible.clone(), value.native_trust))
         };
-        if let Some((mut catalog, trust)) = catalog {
-            if catalog
-                .entries
-                .iter()
-                .any(|entry| acr_core::command_registry::skill_name(&entry.command_id).is_some())
-                && Some(self.catalog_trust(seat_id).await?) != trust
-            {
-                catalog.entries.retain(|entry| {
-                    !matches!(
-                        entry.source,
-                        acr_core::commands::CommandSource::Skill
-                            | acr_core::commands::CommandSource::Plugin
-                    )
+        let (mut catalog, trust) = match catalog {
+            Some(found) => found,
+            None => {
+                let seat = self.store.get_seat(&seat_id.to_owned()).await?;
+                let mut guard = self.catalogs.write().await;
+                let entry = guard.entry(seat.seat_id.clone()).or_insert_with(|| {
+                    let mut tmp = HashMap::new();
+                    filter_and_insert_command_catalog(&mut tmp, baseline_command_catalog(&seat));
+                    tmp.remove(&seat.seat_id)
+                        .expect("baseline catalog inserted")
                 });
+                (entry.visible.clone(), entry.native_trust)
             }
-            return Ok(catalog);
+        };
+        if catalog
+            .entries
+            .iter()
+            .any(|entry| acr_core::command_registry::skill_name(&entry.command_id).is_some())
+            && Some(self.catalog_trust(seat_id).await?) != trust
+        {
+            catalog.entries.retain(|entry| {
+                !matches!(
+                    entry.source,
+                    acr_core::commands::CommandSource::Skill
+                        | acr_core::commands::CommandSource::Plugin
+                )
+            });
         }
-        Err(CoreError::rejected(
-            RejectionCode::NotFound,
-            format!("no command catalog initialized for seat `{seat_id}`"),
-        ))
+        Ok(catalog)
     }
 
     pub async fn complete_command(
@@ -2648,6 +2666,40 @@ impl SeatCommandCatalog {
     }
 }
 
+/// Baseline command catalog for a seat before its first live CLI handshake completes.
+/// Includes `/guild:*` host commands plus the harness's guaranteed built-in commands so
+/// `/compact`, `/plan`, `/review`, etc. are discoverable immediately; live discovery replaces
+/// this with the CLI's full runtime list of built-ins, skills, and plugins.
+pub(crate) fn baseline_command_catalog(seat: &acr_core::domain::SeatInstance) -> CommandCatalog {
+    let mut entries = builtin_guild_commands();
+    match seat.harness {
+        acr_core::domain::HarnessKind::Codex => {
+            entries.extend(acr_drivers::codex::default_codex_commands());
+            entries.push(acr_core::command_registry::native_plan_command(false));
+        }
+        acr_core::domain::HarnessKind::ClaudeCode => {
+            entries.extend(acr_drivers::claude::wire::build_claude_command_catalog(
+                &["compact".to_string(), "model".to_string(), "stop".to_string()],
+                &[],
+                &[],
+            ));
+            entries.push(acr_core::command_registry::native_plan_command(false));
+        }
+        // ACP agents only gain `/plan` when their live handshake advertises a plan mode, so
+        // the baseline offers nothing native until discovery replaces it.
+        acr_core::domain::HarnessKind::Acp | acr_core::domain::HarnessKind::Byok => {}
+    }
+    CommandCatalog {
+        seat_id: seat.seat_id.clone(),
+        catalog_revision: 1,
+        scope: None,
+        stale: false,
+        cached: true,
+        entries,
+        updated_at: Utc::now(),
+    }
+}
+
 /// Shared reserved-namespace guard (`guild`, `acr`) applied to both explicit catalog updates
 /// and live `DriverEvent::CommandCatalogDiscovered` ingestion (#18).
 pub(crate) fn filter_and_insert_command_catalog(
@@ -2828,6 +2880,73 @@ mod command_catalog_tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn baseline_catalog_exposes_native_commands_and_new_seats_initialize_cleanly() {
+        let mut config = crate::DaemonConfig::for_testing();
+        config.seed_starter_campus = true;
+        let daemon = DaemonHandle::bootstrap(config).await.unwrap();
+
+        let claude = daemon.list_commands("seat-claude-lead").await.unwrap();
+        assert!(
+            claude.entries.iter().any(|entry| entry.command_id == "claude:compact"),
+            "Claude baseline catalog must include /compact"
+        );
+        let codex_seat_id = daemon
+            .store()
+            .list_seats()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|seat| seat.harness == acr_core::domain::HarnessKind::Codex)
+            .expect("starter campus includes a Codex seat")
+            .seat_id;
+        let codex = daemon.list_commands(&codex_seat_id).await.unwrap();
+        assert!(
+            codex.entries.iter().any(|entry| entry.command_id == "codex:compact"),
+            "Codex baseline catalog must include /compact"
+        );
+        assert!(
+            codex.entries.iter().any(|entry| entry.command_id == "codex:review"),
+            "Codex baseline catalog must include /review"
+        );
+
+        let project_id = daemon.store().list_projects().await.unwrap()[0].id.clone();
+        let created = daemon
+            .create_seat(
+                &Principal::Desktop,
+                acr_core::management::CreateSeatRequest {
+                    expected_daemon_epoch: daemon.daemon_epoch(),
+                    client_request_id: "fresh-claude-seat".into(),
+                    draft: acr_core::management::SeatDraft {
+                        project_id,
+                        display_name: "Fresh Claude".into(),
+                        seat_object_id: None,
+                        seat_role: acr_core::domain::SeatRole::Worker,
+                        source: acr_core::management::SeatSource::Custom {
+                            settings: acr_core::management::SeatSettingsDraft {
+                                harness: acr_core::domain::HarnessKind::ClaudeCode,
+                                family: "claude".into(),
+                                model_id: "claude-sonnet".into(),
+                                effort: None,
+                                approval_mode: None,
+                                autonomy_mode: None,
+                            },
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let fresh_catalog = daemon.list_commands(&created.seat_id).await.unwrap();
+        assert!(
+            fresh_catalog
+                .entries
+                .iter()
+                .any(|entry| entry.command_id == "claude:compact"),
+            "newly created seat must have an initialized command catalog"
+        );
     }
 
     #[cfg(windows)]

@@ -1,6 +1,7 @@
 /** One chat timeline entry: messages, collapsible tool calls & diffs, inter-agent cards, command results. */
 import { ArrowDownLeft, ArrowUpRight, ListChecks, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -177,8 +178,23 @@ function DiffView({ entry, actions, richContext }: { entry: ChatDiffEntry; actio
 
 function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; richContext?: MarkdownRichContext }): ReactElement {
   const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
   const outgoing = entry.direction === "to";
   const DirectionIcon = outgoing ? ArrowUpRight : ArrowDownLeft;
+  const bodyRef = useRef<HTMLDivElement>(null);
+  // Offer the toggle only when the 3-line clamp actually hides text at the current width.
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!body || expanded) return;
+    const measure = (): void => setOverflows(body.scrollHeight > body.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [entry.text, expanded]);
+  const collapsible = expanded || overflows;
   return (
     <div className={cx("rounded-xl border-2 border-lavender/60 bg-lavender/10 px-2.5 py-1.5", toneClass("lavender"))}>
       <div className="mb-1 flex items-center gap-1.5 text-[11.5px] leading-none font-extrabold text-lavender-deep">
@@ -188,7 +204,18 @@ function ExchangeView({ entry, richContext }: { entry: ChatAgentExchangeEntry; r
           {t(`projectTalk.mode.${entry.mode}`)}
         </GuildBadge>
       </div>
-      <MarkdownLite text={entry.text} richContext={richContext} />
+      <div ref={bodyRef} className={expanded ? undefined : "line-clamp-3"}>
+        <MarkdownLite text={entry.text} richContext={richContext} />
+      </div>
+      {collapsible ? (
+        <button
+          type="button"
+          className="mt-1 inline-flex cursor-pointer items-center gap-1 text-[11.5px] font-bold text-lavender-deep hover:underline"
+          onClick={() => setExpanded((open) => !open)}
+        >
+          {t(expanded ? "chat.exchange.collapse" : "chat.exchange.expand")}
+        </button>
+      ) : null}
     </div>
   );
 }

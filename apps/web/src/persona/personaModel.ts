@@ -131,14 +131,49 @@ const LINES_BY_STRENGTH: Readonly<Record<PersonaStrength, readonly PersonaLineKi
   full: PERSONA_LINE_KINDS,
 };
 
+/** Apply the global preferred user name (for built-in presets or blank titles) and substitute `{user}` tokens. */
+export function withResolvedUserTitle(persona: Persona, preferredUserName?: string): Persona {
+  const custom = cleanText(preferredUserName, PERSONA_LIMITS.address);
+  const enTitle = (custom && (persona.builtIn || !persona.userTitle.en)) ? custom : persona.userTitle.en || custom;
+  const zhTitle = (custom && (persona.builtIn || !persona.userTitle.zh)) ? custom : persona.userTitle.zh || custom;
+  const sub = (raw: string, title: string, fallback: string, max: number): string =>
+    raw.includes("{user}") ? limitText(raw.replaceAll("{user}", title || fallback), max) : raw;
+  const subText = (text: LocalizedText, max: number): LocalizedText => ({
+    en: sub(text.en, enTitle, "the user", max),
+    zh: sub(text.zh, zhTitle, "用户", max),
+  });
+  return {
+    ...persona,
+    userTitle: { en: enTitle, zh: zhTitle },
+    voice: subText(persona.voice, PERSONA_LIMITS.voice),
+    lines: {
+      greet: subText(persona.lines.greet, PERSONA_LIMITS.line),
+      start: subText(persona.lines.start, PERSONA_LIMITS.line),
+      approval: subText(persona.lines.approval, PERSONA_LIMITS.line),
+      done: subText(persona.lines.done, PERSONA_LIMITS.line),
+      error: subText(persona.lines.error, PERSONA_LIMITS.line),
+      sleep: subText(persona.lines.sleep, PERSONA_LIMITS.line),
+      idle: subText(persona.lines.idle, PERSONA_LIMITS.line),
+    },
+  };
+}
+
 /** The line for a moment, or `null` when this strength stays quiet or the line is blank. */
-export function lineFor(persona: Persona, strength: PersonaStrength, kind: PersonaLineKind, locale: Locale): string | null {
+export function lineFor(
+  persona: Persona,
+  strength: PersonaStrength,
+  kind: PersonaLineKind,
+  locale: Locale,
+  preferredUserName?: string,
+): string | null {
   if (!LINES_BY_STRENGTH[strength].includes(kind)) return null;
-  return pickText(persona.lines[kind], locale) || null;
+  const resolved = withResolvedUserTitle(persona, preferredUserName);
+  return pickText(resolved.lines[kind], locale) || null;
 }
 
 /** Editable copy of any persona. */
-export function duplicatePersona(source: Persona, id: string, suffix: LocalizedText): Persona {
+export function duplicatePersona(source: Persona, id: string, suffix: LocalizedText, preferredUserName?: string): Persona {
+  const resolved = withResolvedUserTitle(source, preferredUserName);
   const name = (text: string, tail: string): string => (text ? limitText(`${text}${tail}`, PERSONA_LIMITS.name) : "");
-  return { ...source, id, builtIn: false, name: { en: name(source.name.en, ` ${suffix.en}`), zh: name(source.name.zh, suffix.zh) } };
+  return { ...resolved, id, builtIn: false, name: { en: name(resolved.name.en, ` ${suffix.en}`), zh: name(resolved.name.zh, suffix.zh) } };
 }

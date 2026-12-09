@@ -25,7 +25,7 @@ export type ComposerToken =
   | { kind: "artifact"; query: string; start: number; end: number }
   | { kind: "none" };
 
-const MAX_COMMANDS = 8;
+const MAX_COMMANDS = 60;
 const MAX_MENTIONS = 6;
 const MAX_ARTIFACTS = 8;
 const MIN_ARTIFACT_MENTION_RESERVE_BYTES = 512;
@@ -67,11 +67,33 @@ function commandRank(entry: CommandEntry, query: string): number {
   return -1;
 }
 
+function commandSourcePriority(source: CommandEntry["source"]): number {
+  switch (source) {
+    case "claude":
+    case "codex":
+    case "acp":
+      return 0;
+    case "guild":
+      return 1;
+    case "skill":
+      return 2;
+    case "plugin":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
 export function filterCommands(entries: readonly CommandEntry[], query: string): CommandEntry[] {
   return entries
     .map((entry) => ({ entry, rank: query ? commandRank(entry, query) : 1 }))
     .filter((item) => item.rank >= 0)
-    .sort((a, b) => a.rank - b.rank || a.entry.nativeSpelling.localeCompare(b.entry.nativeSpelling))
+    .sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        (query ? 0 : commandSourcePriority(a.entry.source) - commandSourcePriority(b.entry.source)) ||
+        a.entry.nativeSpelling.localeCompare(b.entry.nativeSpelling),
+    )
     .slice(0, MAX_COMMANDS)
     .map((item) => item.entry);
 }

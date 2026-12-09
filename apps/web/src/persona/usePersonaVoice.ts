@@ -10,6 +10,7 @@ import type { Locale } from "../i18n";
 import { useI18n } from "../i18n";
 import type { SeatSpeech } from "../stores/agentPresenceStore";
 import { useAgentPresence } from "../stores/agentPresenceStore";
+import { useGuildStore } from "../stores";
 import { assignmentFor, effectiveStrength, lineFor, resolvePersona } from "./personaModel";
 import type { PersonaData } from "./personaModel";
 import { usePersonaStore } from "./personaStore";
@@ -48,7 +49,14 @@ export function mergeAgentSpeech(hints: Hints, speech: Readonly<Record<SeatId, S
 }
 
 /** Sample lines never hide real activity: they only fill an otherwise empty bubble. */
-export function mergeVoiceHints(hints: Hints, spoken: ReadonlyMap<SeatId, SpokenLine>, snapshot: CampusSnapshot | null, data: PersonaData, locale: Locale): Hints {
+export function mergeVoiceHints(
+  hints: Hints,
+  spoken: ReadonlyMap<SeatId, SpokenLine>,
+  snapshot: CampusSnapshot | null,
+  data: PersonaData,
+  locale: Locale,
+  preferredUserName?: string,
+): Hints {
   if (!snapshot || spoken.size === 0) return hints;
   let merged: Record<SeatId, SeatActivityHint> | null = null;
   for (const seat of snapshot.seats) {
@@ -58,7 +66,7 @@ export function mergeVoiceHints(hints: Hints, spoken: ReadonlyMap<SeatId, Spoken
     if (runtime?.derivedAnimation === "running_turn" && runtime.activeOperation?.summary) continue;
     const persona = resolvePersona(data, seat.seatId, seat.canonicalModelFamily);
     const strength = effectiveStrength(assignmentFor(data, seat.seatId).strength, seat.autonomyMode);
-    const text = persona ? lineFor(persona, strength, line.kind, locale) : null;
+    const text = persona ? lineFor(persona, strength, line.kind, locale, preferredUserName) : null;
     if (!persona || !text) continue;
     merged ??= { ...hints };
     merged[seat.seatId] = { text, speech: { accent: persona.accent } };
@@ -72,6 +80,7 @@ export function usePersonaVoice(snapshot: CampusSnapshot | null, hints: Hints, d
   const { locale } = useI18n();
   const customs = usePersonaStore((state) => state.customs);
   const seats = usePersonaStore((state) => state.seats);
+  const preferredUserName = useGuildStore((state) => state.settings?.preferredUserName ?? "");
   const speech = useAgentPresence((state) => state.speech);
   const deferredSpeech = useAgentPresence((state) => state.deferredSpeech);
   const tracker = useRef<VoiceTracker | null>(null);
@@ -114,8 +123,8 @@ export function usePersonaVoice(snapshot: CampusSnapshot | null, hints: Hints, d
 
   return useMemo(() => {
     const data = { customs, seats };
-    return mergeAgentSpeech(mergeVoiceHints(hints, spoken, snapshot, data, locale), speech, snapshot, data);
-  }, [hints, spoken, speech, snapshot, customs, seats, locale]);
+    return mergeAgentSpeech(mergeVoiceHints(hints, spoken, snapshot, data, locale, preferredUserName), speech, snapshot, data);
+  }, [hints, spoken, speech, snapshot, customs, seats, locale, preferredUserName]);
 }
 
 function sameLines(a: ReadonlyMap<SeatId, SpokenLine>, b: ReadonlyMap<SeatId, SpokenLine>): boolean {

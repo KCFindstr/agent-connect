@@ -1709,31 +1709,42 @@ impl DriverSession for ClaudeSession {
                 args,
                 client_request_id,
             } if command_id == "plan"
-                || acr_core::command_registry::skill_name(&command_id).is_some() =>
+                || acr_core::command_registry::skill_name(&command_id).is_some()
+                || (command_id.starts_with("claude:")
+                    && !matches!(command_id.as_str(), "claude:model" | "claude:stop")) =>
             {
                 plan = command_id == "plan";
+                // Skills and `claude:*` passthrough commands are real slash commands: send them
+                // raw so Claude runs them instead of reading a `[literal_message]` chat line.
                 native_skill = !plan;
                 let norm = self.normalizer.lock().await;
-                if !norm
+                let catalog_entry = norm
                     .command_entries
                     .iter()
-                    .any(|entry| entry.command_id == command_id)
-                {
+                    .find(|entry| entry.command_id == command_id)
+                    .cloned();
+                let Some(entry) = catalog_entry else {
                     return Err(DriverError::Unsupported(
                         "Command is absent from the current Claude catalog".into(),
                     ));
+                };
+                if !plan
+                    && entry.exec_class != acr_core::commands::CommandExecClass::Passthrough
+                {
+                    return Err(DriverError::Unsupported(format!(
+                        "unsupported Claude MappedRpc `{command_id}` (req {client_request_id})"
+                    )));
                 }
+                let trimmed_args = args.trim();
                 let prompt_text = if plan {
-                    if args.trim().is_empty() {
+                    if trimmed_args.is_empty() {
                         return Err(DriverError::Protocol("Plan mode requires a task".into()));
                     }
                     args
+                } else if trimmed_args.is_empty() {
+                    entry.native_spelling
                 } else {
-                    format!(
-                        "/{} {}",
-                        acr_core::command_registry::skill_name(&command_id).unwrap_or_default(),
-                        args
-                    )
+                    format!("{} {trimmed_args}", entry.native_spelling)
                 };
                 DriverRequest::StartTurn {
                     client_request_id,
@@ -3122,6 +3133,59 @@ mod attachment_frame_tests {
             "version mismatch must never abort a live Claude session, got: {mismatched_events:?}"
         );
     }
+
+    #[test]
+    fn claude_initial_commands_parses_builtin_flag_menu_description_and_user_skills() {
+        let init = serde_json::json!({
+            "commands": [
+                {
+                    "name": "compact",
+                    "description": "Long verbose description",
+                    "menuDescription": "Compact conversation history",
+                    "argumentHint": "[focus]",
+                    "builtin": true
+                },
+                {
+                    "name": "clear",
+                    "description": "Clear screen",
+                    "builtin": true
+                },
+                {
+                    "name": "__remote-workflow",
+                    "description": "Internal",
+                    "builtin": true
+                },
+                {
+                    "name": "unity:using-unity",
+                    "description": "Unity skill guide",
+                    "argumentHint": ""
+                }
+            ]
+        });
+        let entries = super::claude_initial_commands(&init, TrustProfile::UserTrusted);
+        let compact = entries
+            .iter()
+            .find(|entry| entry.command_id == "claude:compact")
+            .expect("compact must be included");
+        assert_eq!(
+            compact.description.as_deref(),
+            Some("Compact conversation history")
+        );
+        assert_eq!(compact.arg_hint.as_deref(), Some("[focus]"));
+        assert!(!compact.unverified);
+        assert!(!compact.has_shell_pre_exec);
+        assert!(!entries.iter().any(|entry| entry.native_spelling == "/clear"));
+        assert!(!entries
+            .iter()
+            .any(|entry| entry.native_spelling == "/__remote-workflow"));
+
+        let unity = entries
+            .iter()
+            .find(|entry| entry.command_id == "plugin:unity:using-unity")
+            .expect("plugin skill must be included");
+        assert!(!unity.unverified);
+        assert_eq!(unity.description.as_deref(), Some("Unity skill guide"));
+    }
 }
 
 fn expected_claude_version(verified_cli_version: &str) -> Option<String> {
@@ -3140,11 +3204,22 @@ fn expected_claude_version(verified_cli_version: &str) -> Option<String> {
         })
 }
 
+fn clean_command_text(text: &str) -> Option<String> {
+    let cleaned: String = acr_core::redaction::redact_sensitive_text(
+        &acr_core::redaction::strip_bidi_overrides(text.trim()),
+    )
+    .chars()
+    .take(300)
+    .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 fn claude_initial_commands(
     response: &Value,
     trust: TrustProfile,
 ) -> Vec<acr_core::commands::CommandEntry> {
     use acr_core::command_registry::{native_plan_command, skill_command};
+    use acr_core::commands::CommandArgSchema;
     let mut entries = vec![native_plan_command(false)];
     let mut seen = std::collections::HashSet::new();
     for row in response["commands"]
@@ -3157,26 +3232,44 @@ fn claude_initial_commands(
             continue;
         };
         if name == "plan"
+            || name == "clear"
+            || name.starts_with("__")
             || row["userInvocable"].as_bool() == Some(false)
             || row["user-invocable"].as_bool() == Some(false)
         {
             continue;
         }
         let source = row["source"].as_str().or_else(|| row["type"].as_str());
-        let native = matches!(source, Some("builtin" | "built-in"))
-            || matches!(name, "compact" | "model" | "stop" | "usage");
+        let is_builtin = row["builtin"].as_bool() == Some(true)
+            || matches!(source, Some("builtin" | "built-in"));
+        let native = is_builtin || matches!(name, "compact" | "model" | "stop" | "usage");
+        let description = row["menuDescription"]
+            .as_str()
+            .or_else(|| row["description"].as_str());
+        let arg_hint = row["argumentHint"]
+            .as_str()
+            .or_else(|| row["argHint"].as_str());
         let entry = if native {
-            self::wire::build_claude_command_catalog(&[name.to_owned()], &[], &[]).pop()
+            self::wire::build_claude_command_catalog(&[name.to_owned()], &[], &[])
+                .pop()
+                .map(|mut entry| {
+                    entry.description = description
+                        .and_then(clean_command_text)
+                        .or(entry.description);
+                    if let Some(hint) = arg_hint.and_then(clean_command_text) {
+                        entry.arg_hint = Some(hint.clone());
+                        entry.arg_schema = CommandArgSchema::Freeform { hint };
+                    }
+                    entry
+                })
         } else {
             let _ = trust;
             skill_command(
                 name,
-                row["description"].as_str(),
-                row["argumentHint"]
-                    .as_str()
-                    .or_else(|| row["argHint"].as_str()),
+                description,
+                arg_hint,
                 name.contains(':') || source == Some("plugin"),
-                source.is_none(),
+                false,
             )
         };
         if let Some(mut entry) = entry.filter(|entry| seen.insert(entry.command_id.clone())) {

@@ -160,14 +160,18 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       }
     },
 
-    refreshCommandCatalog: async (seatId) => {
+    refreshCommandCatalog: async (seatId, options) => {
       const origin = captureScopeOrigin(get);
       try {
         const catalog = await origin.client.listCommands(seatId);
         if (!isScopeOriginActive(get, origin)) return;
-        set((state) => ({ commandCatalogsBySeat: { ...state.commandCatalogsBySeat, [seatId]: catalog } }));
+        set((state) => {
+          const existing = state.commandCatalogsBySeat[seatId];
+          if (existing && existing.catalogRevision > catalog.catalogRevision) return state;
+          return { commandCatalogsBySeat: { ...state.commandCatalogsBySeat, [seatId]: catalog } };
+        });
       } catch (error) {
-        if (isScopeOriginActive(get, origin)) reportError(error);
+        if (!options?.silent && isScopeOriginActive(get, origin)) reportError(error);
       }
     },
 

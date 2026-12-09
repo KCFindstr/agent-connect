@@ -281,6 +281,8 @@ export const zhCNInspector = {
   "chat.plan.title": "计划",
   "chat.exchange.to": "发给 @{name} 的消息",
   "chat.exchange.from": "来自 @{name} 的消息",
+  "chat.exchange.expand": "展开全部",
+  "chat.exchange.collapse": "收起",
   "chat.delivery.sending": "发送中…",
   "chat.delivery.queued": "已排队",
   "chat.delivery.delivered": "已送达",

@@ -1827,7 +1827,7 @@ pub fn normalize_acp_frame(
                             .and_then(|input| input["hint"].as_str()),
                         command.name.contains(':')
                             || command.source.as_deref() == Some("plugin"),
-                        command.source.is_none(),
+                        false,
                     ) {
                         if state.native_commands.insert(entry.command_id.clone()) {
                             entries.push(entry);

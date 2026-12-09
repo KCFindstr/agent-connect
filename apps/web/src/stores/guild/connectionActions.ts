@@ -387,6 +387,14 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         }
         return;
       }
+      case "command_catalog_updated":
+        if (event.daemonEpoch === get().confirmedEpoch) {
+          const existing = get().commandCatalogsBySeat[event.seatId];
+          if (!existing || event.catalogRevision > existing.catalogRevision) {
+            void get().refreshCommandCatalog(event.seatId, { silent: true });
+          }
+        }
+        return;
       case "seat_task_list_updated":
         set((state) => {
           if (!state.snapshot?.runtimes.some((runtime) => runtime.seatId === event.seatId)) return state;
@@ -548,8 +556,9 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         const from = event.fromSeatId !== "human" ? findSeat(snapshot, event.fromSeatId) : null;
         const to = findSeat(snapshot, event.toSeatId);
         if (event.preview && to && !presence.speech[event.fromSeatId]) presence.speak(event.fromSeatId, `@${to.displayName} ${event.preview}`, null);
-        if (event.preview && to) {
+        if ((event.text || event.preview) && to) {
           const mode = event.mode === "ask" || event.mode === "handoff" || event.mode === "answer" ? event.mode : "notify";
+          const fullText = event.text && event.text.length > 0 ? event.text : event.preview;
           if (from) {
             applyClientEvent({
               kind: "chat_upsert",
@@ -560,7 +569,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
                 to.seatId,
                 to.displayName,
                 mode,
-                event.preview,
+                fullText,
                 undefined,
                 event.inboxId ? `xchg:${event.inboxId}:to` : undefined,
               ),
@@ -576,7 +585,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
               to.seatId,
               senderLabel,
               mode,
-              event.preview,
+              fullText,
               undefined,
               event.inboxId ? `xchg:${event.inboxId}:from` : undefined,
             ),
@@ -674,8 +683,15 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       const currentSeatIds = new Set((state.snapshot?.seats ?? []).map((seat) => seat.seatId));
       const currentProjectIds = new Set((state.snapshot?.projects ?? []).map((pod) => pod.id));
       const mergedCatalogs: Record<SeatId, CommandCatalog> = {};
+      for (const [seatId, existing] of Object.entries(state.commandCatalogsBySeat)) {
+        if (currentSeatIds.has(seatId)) mergedCatalogs[seatId] = existing;
+      }
       for (const [seatId, catalog] of Object.entries(fetchedCatalogs)) {
-        if (currentSeatIds.has(seatId)) mergedCatalogs[seatId] = catalog;
+        if (!currentSeatIds.has(seatId)) continue;
+        const existing = mergedCatalogs[seatId];
+        if (!existing || catalog.catalogRevision >= existing.catalogRevision) {
+          mergedCatalogs[seatId] = catalog;
+        }
       }
       const mergedWhiteboards: Record<ProjectId, WhiteboardSnapshot> = {};
       for (const [projectId, existingBoard] of Object.entries(state.whiteboardsByProject)) {

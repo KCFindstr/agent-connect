@@ -2136,6 +2136,7 @@ impl RuntimeManager {
                             &fence,
                             &seat.seat_id,
                             trust_profile,
+                            &cwd,
                         )
                         .await;
                         tracing::warn!(op_id = %op.op_id, reason = %fault_reason, "out-of-band session fault signaled");
@@ -2163,6 +2164,7 @@ impl RuntimeManager {
                                 &fence,
                                 &seat.seat_id,
                                 trust_profile,
+                                &cwd,
                             )
                             .await;
                             tracing::warn!(op_id = %op.op_id, error = %err, "send_fenced failed; marking Indeterminate");
@@ -3069,6 +3071,7 @@ impl RuntimeManager {
         fence: &SessionFence,
         seat_id: &SeatId,
         trust_profile: acr_core::domain::TrustProfile,
+        fallback_cwd: &str,
         deadline: tokio::time::Instant,
     ) {
         if buffered.fence.daemon_epoch != fence.daemon_epoch
@@ -3191,7 +3194,8 @@ impl RuntimeManager {
                         .await
                         .get(seat_id)
                         .map(|b| b.canonical_cwd.clone())
-                        .unwrap_or_default();
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or_else(|| fallback_cwd.to_owned());
                     self.update_cli_catalog(seat_id, trust_profile, &cwd, entries)
                         .await;
                 }
@@ -3210,6 +3214,7 @@ impl RuntimeManager {
         fence: &SessionFence,
         seat_id: &SeatId,
         trust_profile: acr_core::domain::TrustProfile,
+        fallback_cwd: &str,
         deadline: tokio::time::Instant,
     ) -> bool {
         if tokio::time::Instant::now() >= deadline {
@@ -3223,6 +3228,7 @@ impl RuntimeManager {
                 fence,
                 seat_id,
                 trust_profile,
+                fallback_cwd,
                 deadline,
             ) => true,
         }
@@ -3238,6 +3244,7 @@ impl RuntimeManager {
         fence: &SessionFence,
         seat_id: &SeatId,
         trust_profile: acr_core::domain::TrustProfile,
+        fallback_cwd: &str,
     ) {
         const MAX_STARTUP_DRAIN_EVENTS: usize = 512;
         const MAX_FINAL_SWEEP_EVENTS: usize = 256;
@@ -3264,6 +3271,7 @@ impl RuntimeManager {
                         fence,
                         seat_id,
                         trust_profile,
+                        fallback_cwd,
                         deadline,
                     )
                     .await
@@ -3289,6 +3297,7 @@ impl RuntimeManager {
                                 fence,
                                 seat_id,
                                 trust_profile,
+                                fallback_cwd,
                                 deadline,
                             )
                             .await
@@ -3325,6 +3334,7 @@ impl RuntimeManager {
                     fence,
                     seat_id,
                     trust_profile,
+                    fallback_cwd,
                     deadline,
                 )
                 .await

@@ -279,6 +279,8 @@ export const enInspector = {
   "chat.plan.title": "Plan",
   "chat.exchange.to": "Message to @{name}",
   "chat.exchange.from": "Message from @{name}",
+  "chat.exchange.expand": "Show full message",
+  "chat.exchange.collapse": "Show less",
   "chat.delivery.sending": "Sending…",
   "chat.delivery.queued": "Queued",
   "chat.delivery.delivered": "Delivered",

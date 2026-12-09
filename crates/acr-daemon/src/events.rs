@@ -109,6 +109,8 @@ pub enum DaemonEvent {
         mode: InboxKind,
         preview: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         inbox_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inbox_state: Option<acr_core::inbox::InboxState>,

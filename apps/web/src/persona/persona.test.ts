@@ -17,6 +17,7 @@ import {
   parsePersonaData,
   personasForFamily,
   resolvePersona,
+  withResolvedUserTitle,
 } from "./personaModel";
 import { DEFAULT_PERSONA_ID, PERSONA_PRESETS } from "./presets";
 import type { LocalizedText, Persona } from "./types";
@@ -100,9 +101,10 @@ function testResolutionAndStrength(): void {
     }
   }
   const p = PERSONA_PRESETS[0]!;
+  const resolvedP = withResolvedUserTitle(p, "");
   assert(PERSONA_LINE_KINDS.every((k) => lineFor(p, "off", k, "en") === null), "off never speaks");
-  assert(lineFor(p, "subtle", "greet", "en") === null && lineFor(p, "subtle", "approval", "zh-CN") === p.lines.approval.zh, "subtle is limited");
-  assert(lineFor(p, "normal", "idle", "en") === null && lineFor(p, "full", "idle", "en") === p.lines.idle.en, "idle remarks need full");
+  assert(lineFor(p, "subtle", "greet", "en") === null && lineFor(p, "subtle", "approval", "zh-CN") === resolvedP.lines.approval.zh, "subtle is limited");
+  assert(lineFor(p, "normal", "idle", "en") === null && lineFor(p, "full", "idle", "en") === resolvedP.lines.idle.en, "idle remarks need full");
 }
 
 function testVoiceTracker(): void {
@@ -128,7 +130,8 @@ function testMergeHints(): void {
   const spoken = new Map([["s", { kind: "done" as const, expiresAt: 1 }]]);
   const hints = {};
   const merged = mergeVoiceHints(hints, spoken, snapshot, EMPTY_PERSONA_DATA, "zh-CN");
-  assert(merged.s?.text === PERSONA_PRESETS.find((p) => p.id === DEFAULT_PERSONA_ID.claude)!.lines.done.zh, "the persona line fills an empty bubble");
+  const defaultClaude = withResolvedUserTitle(PERSONA_PRESETS.find((p) => p.id === DEFAULT_PERSONA_ID.claude)!, "");
+  assert(merged.s?.text === defaultClaude.lines.done.zh, "the persona line fills an empty bubble");
   const live = { s: { text: "Editing main.rs" } };
   assert(mergeVoiceHints(live, spoken, snapshot, EMPTY_PERSONA_DATA, "en") === live, "real activity always wins");
   const off = { customs: [], seats: { s: { personaId: null, strength: "off" as const } } };
@@ -198,8 +201,13 @@ function testAgentPresence(): void {
 
 function testPersonaSync(): void {
   for (const preset of PERSONA_PRESETS) {
+    const resolved = withResolvedUserTitle(preset, "");
     const worn = toSeatPersona(preset, "normal");
-    assert(worn.personaId === preset.id && worn.examples.en.length === 7 && worn.examples.en[3] === preset.lines.done.en, "sample lines keep their order");
+    assert(worn.personaId === preset.id && worn.examples.en.length === 7 && worn.examples.en[3] === resolved.lines.done.en, "sample lines keep their order");
+    assert(!worn.voice.en.includes("{user}") && !worn.voice.zh.includes("{user}"), "default userTitle fills {user} placeholders");
+    const customName = toSeatPersona(preset, "normal", "Commander");
+    assert(customName.userTitle.en === "Commander" && customName.userTitle.zh === "Commander", "preferredUserName overrides userTitle in both locales");
+    assert(!customName.voice.en.includes("{user}") && !customName.examples.en.some((line) => line.includes("{user}")), "preferredUserName replaces all {user} placeholders");
   }
   const mine = customFrom(PERSONA_PRESETS.find((p) => p.family === "claude")!, "custom.mine-0001");
   const wornMine = toSeatPersona(mine, "full");

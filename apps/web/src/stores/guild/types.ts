@@ -190,7 +190,7 @@ export interface GuildChatActions {
   ) => Promise<CommandInvokeResponse | null>;
   /** Typed argument completion (empty when the transport has none). */
   completeCommand: (seatId: SeatId, commandId: string, argText: string, cursor: number) => Promise<CompletionCandidate[]>;
-  refreshCommandCatalog: (seatId: SeatId) => Promise<void>;
+  refreshCommandCatalog: (seatId: SeatId, options?: { silent?: boolean }) => Promise<void>;
   setMentionTarget: (seatId: SeatId | null, origin?: MentionOrigin | null) => void;
   consumePaperAirplanes: () => PaperAirplaneRequest[];
   consumeCelebrations: () => SeatId[];

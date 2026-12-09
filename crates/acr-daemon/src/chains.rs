@@ -26,6 +26,7 @@ pub(crate) fn broadcast_inbox(
             to_seat_id: item.target_seat_id.clone(),
             mode: item.kind,
             preview,
+            text: Some(item.text.clone()),
             inbox_id: Some(item.id.clone()),
             inbox_state: Some(item.state),
             root_id: Some(item.root_id.clone()),

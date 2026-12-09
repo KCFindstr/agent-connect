@@ -295,7 +295,7 @@ export type DaemonEvent =
   | { kind: "seat_emote"; daemonEpoch: DaemonEpoch; seatId: SeatId; emote: string }
   /** `target` is `desk`, `object:<id>` or `seat:<id>`. */
   | { kind: "seat_move_requested"; daemonEpoch: DaemonEpoch; seatId: SeatId; target: string }
-  | { kind: "agent_message_sent"; daemonEpoch: DaemonEpoch; fromSeatId: SeatId | null; toSeatId: SeatId; mode: InboxKind; preview: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
+  | { kind: "agent_message_sent"; daemonEpoch: DaemonEpoch; fromSeatId: SeatId | null; toSeatId: SeatId; mode: InboxKind; preview: string; text?: string; inboxId?: string; inboxState?: InboxState; rootId?: string }
   | { kind: "project_actions_updated"; daemonEpoch: DaemonEpoch; projectId: ProjectId }
   | { kind: "project_action_run_updated"; daemonEpoch: DaemonEpoch; run: ActionRun }
   | { kind: "causal_chain_updated"; daemonEpoch: DaemonEpoch; chain: CausalChain }
@@ -353,6 +353,8 @@ export interface GuildSettings {
   usageRetentionDays: number;
   /** Starting model per CLI for new agents; a project's own choice wins. */
   defaultModels: ModelDefaults;
+  /** Optional global name/title agents use to address the user across default personas. */
+  preferredUserName?: string;
 }
 
 export interface CampusLayoutExport {

@@ -69,6 +69,8 @@ import { useAttachments } from "./useAttachments";
 import { useProjectFiles } from "./useProjectFiles";
 
 const COMPLETION_DEBOUNCE_MS = 140;
+/** Wait before asking again for a seat's command list after a silent fetch came back empty. */
+const CATALOG_RETRY_MS = 5000;
 const NO_ARTIFACTS: readonly WhiteboardArtifact[] = Object.freeze([]);
 
 function hasReviewContext(draft: Draft): boolean {
@@ -214,6 +216,8 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   useRegisterFocusScope("composer", focused);
 
   const catalog = useGuildStore((state) => (commandSeatId ? (state.commandCatalogsBySeat[commandSeatId] ?? null) : null));
+  const hydration = useGuildStore((state) => state.hydration);
+  const refreshCommandCatalog = useGuildStore((state) => state.refreshCommandCatalog);
   const canComplete = useGuildStore((state) => state.capabilities.commandCompletion);
   const snapshot = useGuildStore((state) => state.snapshot);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
@@ -243,6 +247,31 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const mentionsRef = useRef<(paths: readonly string[]) => void>(() => undefined);
   const onMentions = useCallback((paths: readonly string[]): void => mentionsRef.current(paths), []);
   const attachments = useAttachments(talks, draft, { target: filesTarget, onMentions });
+
+  const requestedCatalogSeatRef = useRef<SeatId | null>(null);
+  /** Bumped after a silent fetch leaves the seat without a catalog, so the fetch runs again. */
+  const [catalogRetry, setCatalogRetry] = useState(0);
+  useEffect(() => {
+    if (!commandSeatId || catalog !== null || hydration !== "ready") {
+      if (catalog !== null && requestedCatalogSeatRef.current === commandSeatId) {
+        requestedCatalogSeatRef.current = null;
+      }
+      return;
+    }
+    if (requestedCatalogSeatRef.current === commandSeatId) return;
+    requestedCatalogSeatRef.current = commandSeatId;
+    const seatId = commandSeatId;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    void refreshCommandCatalog(seatId, { silent: true }).then(() => {
+      if (requestedCatalogSeatRef.current !== seatId) return;
+      if (useGuildStore.getState().commandCatalogsBySeat[seatId]) return;
+      requestedCatalogSeatRef.current = null;
+      retryTimer = setTimeout(() => setCatalogRetry((count) => count + 1), CATALOG_RETRY_MS);
+    });
+    return () => {
+      if (retryTimer !== null) clearTimeout(retryTimer);
+    };
+  }, [commandSeatId, catalog, hydration, refreshCommandCatalog, catalogRetry]);
 
   const activeSelection = selectionStillApplies(value, selected) ? selected : null;
   // Commands that only work in the CLI's own terminal screen are not offered: run them there.

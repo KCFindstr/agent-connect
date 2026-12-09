@@ -5,8 +5,9 @@ import type { ReactElement } from "react";
 import { useEffect, useState } from "react";
 
 import { useI18n } from "../../i18n";
+import { PERSONA_LIMITS, cleanText, limitText } from "../../persona";
 import { useGuildStore, useHarnessHealth } from "../../stores";
-import { GuildSelect, GuildSlider, GuildToggle, useLatestRef } from "../../ui";
+import { GuildSelect, GuildSlider, GuildTextField, GuildToggle, useLatestRef } from "../../ui";
 import { AUTONOMY_CHOICES } from "../agents/agentDraft";
 import { ModelDefaultsFields } from "../agents/ModelDefaultsFields";
 import { approvalChoices, approvalEffectText, smartApprovalOf } from "../shared/approvalModes";
@@ -38,6 +39,14 @@ export function TeamworkTab(): ReactElement {
   const settings = useGuildStore((state) => state.settings);
   const updateSettings = useGuildStore((state) => state.updateSettings);
   const [debounce, setDebounce] = useDebouncedSetting(settings?.wakeDebounceSeconds ?? DEBOUNCE_DEFAULT_S, (next) => void updateSettings({ wakeDebounceSeconds: next }));
+  const savedUserName = settings?.preferredUserName ?? "";
+  const [userNameDraft, setUserNameDraft] = useState(savedUserName);
+  useEffect(() => setUserNameDraft(savedUserName), [savedUserName]);
+  const commitUserName = (): void => {
+    const cleaned = cleanText(userNameDraft, PERSONA_LIMITS.address);
+    setUserNameDraft(cleaned);
+    if (cleaned !== savedUserName) void updateSettings({ preferredUserName: cleaned });
+  };
   const health = useHarnessHealth((state) => state.health);
   const smart = health?.map(smartApprovalOf).find((offer) => offer?.available === true) ?? null;
   const disabled = settings === null;
@@ -78,6 +87,16 @@ export function TeamworkTab(): ReactElement {
           disabled={disabled}
           options={COLLABORATION_MODES.map((value) => ({ value, label: t(`collaborationMode.${value}`) }))}
           onChange={(defaultCollaborationMode) => void updateSettings({ defaultCollaborationMode })}
+        />
+        <GuildTextField
+          label={t("settings.defaults.userName.label")}
+          placeholder={t("settings.defaults.userName.placeholder")}
+          description={t("settings.defaults.userName.description")}
+          value={userNameDraft}
+          disabled={disabled}
+          maxLength={PERSONA_LIMITS.address}
+          onValueChange={(value) => setUserNameDraft(limitText(value, PERSONA_LIMITS.address))}
+          onBlur={commitUserName}
         />
       </SettingsSection>
       <SettingsSection title={t("settings.models.title")} description={t("settings.models.subtitle")} icon={<Cpu size={16} />}>
