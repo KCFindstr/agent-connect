@@ -45,7 +45,7 @@ use crate::process::{spawn_supervised_stdio, ProcessTreeGuard, StderrRing, Super
 use crate::protocol::{
     derive_launch_policy_revision, DriverError, DriverEvent, DriverLaunchRequest, DriverRequest,
     DriverResult, EventOrigin, FencedDriverEvent, ProcessTreeTerminationProof, ReconcileOutcome,
-    TurnOutcome, VerifiedLaunchPlan,
+    TurnActivity, TurnOutcome, VerifiedLaunchPlan,
 };
 use crate::trait_def::{AgentDriver, DriverDeltaSender, DriverEventChannels, DriverSession};
 use crate::transport::{
@@ -1414,6 +1414,8 @@ impl GenericAcpDriver {
                         },
                     })
                     .map_err(|_| DriverError::Closed)?;
+                // agy's plan mode is verified live; other ACP agents keep the badge.
+                let plan_unverified = self.vendor != AcpVendor::Antigravity;
                 if plan_supported {
                     control_tx
                         .try_send(FencedDriverEvent {
@@ -1423,7 +1425,7 @@ impl GenericAcpDriver {
                             emitted_at: Utc::now(),
                             event: DriverEvent::CommandCatalogDiscovered {
                                 entries: vec![acr_core::command_registry::native_plan_command(
-                                    true,
+                                    plan_unverified,
                                 )],
                             },
                         })
@@ -1437,7 +1439,9 @@ impl GenericAcpDriver {
                             if plan_supported
                                 && !entries.iter().any(|entry| entry.command_id == "plan")
                             {
-                                entries.push(acr_core::command_registry::native_plan_command(true));
+                                entries.push(acr_core::command_registry::native_plan_command(
+                                    plan_unverified,
+                                ));
                             }
                         }
                         (is_ctrl, ev)
@@ -1810,6 +1814,11 @@ impl AcpSession {
         files: &[crate::PromptFile],
         plan: bool,
     ) -> DriverResult<()> {
+        // agy runs `/compact` as a plain turn and reports nothing about it, so the driver
+        // reports the compaction itself (verified live: the next turn's context shrinks).
+        let compacting = !plan
+            && (text == "/compact" || text.starts_with("/compact "))
+            && self.normalizer.lock().await.is_antigravity;
         let mut blocks = self.prompt_blocks(text, mentions, files)?;
         let turn_id = client_request_id.clone();
         let rpc_id = self.next_rpc_id();
@@ -1915,6 +1924,19 @@ impl AcpSession {
             },
         })
         .await?;
+        if compacting {
+            self.emit_control_or_fence(FencedDriverEvent {
+                fence: self.fence.clone(),
+                thread_scope: ThreadScope::Lead,
+                origin: EventOrigin::LiveTurn,
+                emitted_at: Utc::now(),
+                event: DriverEvent::TurnActivity {
+                    turn_id: turn_id.clone(),
+                    activity: TurnActivity::Compacting,
+                },
+            })
+            .await?;
+        }
 
         let fence = self.fence.clone();
         let control_tx = self.control_tx.clone();
@@ -2024,6 +2046,12 @@ impl AcpSession {
                 norm.revoke_all_pending_permissions();
             }
             turn_settled.notify_waiters();
+            if compacting && outcome == TurnOutcome::Completed {
+                reported_events.push(DriverEvent::TurnActivity {
+                    turn_id: turn_id.clone(),
+                    activity: TurnActivity::Compacted,
+                });
+            }
             reported_events.push(DriverEvent::TurnTerminal { turn_id, outcome });
             for event in reported_events {
                 let result = emit_fenced_event(
@@ -3102,7 +3130,8 @@ fn acp_probe_details(
                     let mut model = model_option(choice, "value", "name", current, levels)?;
                     if model.default_effort.is_none() {
                         if let Some(default_effort) = &session_default_effort {
-                            if current || model.efforts.iter().any(|level| level == default_effort) {
+                            if current || model.efforts.iter().any(|level| level == default_effort)
+                            {
                                 model.default_effort = Some(default_effort.clone());
                             }
                         }
@@ -3207,7 +3236,10 @@ mod quota_probe_tests {
         use acr_core::harness_health::HarnessAuth;
 
         let opened = json!({"sessionId":"s1","configOptions":[]});
-        assert_eq!(acp_probe_details(&opened, None, None).auth, HarnessAuth::Unknown);
+        assert_eq!(
+            acp_probe_details(&opened, None, None).auth,
+            HarnessAuth::Unknown
+        );
         for usage in [
             json!({}),
             json!({"plan":"mystery"}),
@@ -3311,7 +3343,10 @@ mod quota_probe_tests {
             .iter()
             .find(|m| m.id == "gemini-4-hydrogen")
             .unwrap();
-        assert_eq!(fallback_hydrogen.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            fallback_hydrogen.efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
     }
 
     #[test]

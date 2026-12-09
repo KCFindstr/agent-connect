@@ -2530,7 +2530,10 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
         }),
         &json!({ "mcpServers": [{ "name": "acr_world" }] }),
     );
-    assert!(native_plugin_cmd.is_ok(), "plugin metadata does not gate launch");
+    assert!(
+        native_plugin_cmd.is_ok(),
+        "plugin metadata does not gate launch"
+    );
 
     // Protected verified snapshot for UserTrusted + `--safe-mode` for Untrusted:
     let snap_ws = std::env::temp_dir().join(format!("acr-r5-claude-snap-{}", uuid::Uuid::new_v4()));
@@ -2952,7 +2955,10 @@ async fn r6_regressions_shim_rejection_exact_agy_identity_and_acp_mid_cancel_fen
         let snap = prepare_verified_claude_trust_snapshot(&snap_ws, Some(&hash), None)
             .expect("Windows owner-only snapshot creation");
         let snap_file = snap.settings_path.as_ref().unwrap();
-        assert!(std::fs::metadata(snap_file).unwrap().permissions().readonly());
+        assert!(std::fs::metadata(snap_file)
+            .unwrap()
+            .permissions()
+            .readonly());
         drop(snap);
         let _ = std::fs::remove_dir_all(&snap_ws);
     }

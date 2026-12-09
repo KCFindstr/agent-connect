@@ -236,7 +236,8 @@ fn claude_seats_always_attach_acr_world_and_isolate_only_project_settings_when_u
         assert!(!args.iter().any(|arg| arg == "--safe-mode"));
         assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
         assert_eq!(
-            args.windows(2).any(|pair| pair == ["--setting-sources", "user"]),
+            args.windows(2)
+                .any(|pair| pair == ["--setting-sources", "user"]),
             profile == TrustProfile::Untrusted
         );
         assert!(args

@@ -72,10 +72,15 @@ pub fn builtin_driver(harness: HarnessKind, executable: Option<PathBuf>) -> Arc<
 /// `ClaudeCodeDriver`, `GenericAcpDriver` for Antigravity ACP, and fail-closed `ByokApiDriver`)
 /// into `registry` (`P2.2`).
 pub fn register_builtin_drivers(registry: &mut DriverRegistry) -> Result<(), CoreError> {
-    let drivers = [HarnessKind::Codex, HarnessKind::ClaudeCode, HarnessKind::Acp, HarnessKind::Byok]
-        .into_iter()
-        .map(|harness| builtin_driver(harness, None))
-        .collect();
+    let drivers = [
+        HarnessKind::Codex,
+        HarnessKind::ClaudeCode,
+        HarnessKind::Acp,
+        HarnessKind::Byok,
+    ]
+    .into_iter()
+    .map(|harness| builtin_driver(harness, None))
+    .collect();
     registry.register_batch(drivers).map_err(CoreError::from)
 }
 

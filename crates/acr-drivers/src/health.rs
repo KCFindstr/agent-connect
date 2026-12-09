@@ -709,7 +709,10 @@ mod tests {
             std::fs::write(&version, banner).unwrap();
             std::fs::write(&status, r#"{"auth":"signed_in"}"#).unwrap();
             assert!(
-                probe.qualify(&binary, || live(binary.clone())).await.is_ok(),
+                probe
+                    .qualify(&binary, || live(binary.clone()))
+                    .await
+                    .is_ok(),
                 "{banner} should qualify when handshake passes"
             );
         }

@@ -15,12 +15,16 @@ use std::time::Duration;
 
 use acr_core::redaction::redact_sensitive_text;
 use acr_core::review::{FileChangeKind, FILE_DIFF_LIMIT};
-use acr_core::runtime::{ApprovalRiskClass, SessionFence, TaskListItem, TaskListItemStatus, ThreadScope};
+use acr_core::runtime::{
+    ApprovalRiskClass, SessionFence, TaskListItem, TaskListItemStatus, ThreadScope,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::discovery::ResolvedBinary;
-use crate::protocol::{task_content, DriverEvent, EventOrigin, FencedDriverEvent, MAX_TASK_LIST_ITEMS};
+use crate::protocol::{
+    task_content, DriverEvent, EventOrigin, FencedDriverEvent, MAX_TASK_LIST_ITEMS,
+};
 
 use super::wire::{
     has_shell_like_input, is_path_contained_in_worktree, strip_windows_uri_leading_slash,
@@ -107,7 +111,9 @@ pub(crate) fn is_antigravity_update_steps(title: Option<&str>, kind: Option<&str
     title.is_some_and(matches_name) || kind.is_some_and(matches_name)
 }
 
-pub(crate) fn extract_antigravity_task_list(raw_input: Option<&Value>) -> Option<Vec<TaskListItem>> {
+pub(crate) fn extract_antigravity_task_list(
+    raw_input: Option<&Value>,
+) -> Option<Vec<TaskListItem>> {
     let steps = raw_input?.get("steps")?.as_array()?;
     let items: Vec<TaskListItem> = steps
         .iter()
@@ -609,11 +615,11 @@ claude-opus-5-5-low\tClaude Opus 5.5 (Low)
             parsed.get("gemini-4-carbon").unwrap(),
             &vec!["low", "medium", "high"]
         );
-        assert_eq!(parsed.get("gemini-pro-orchestrator-neon").unwrap(), &Vec::<String>::new());
         assert_eq!(
-            parsed.get("claude-opus-5-5").unwrap(),
-            &vec!["low", "high"]
+            parsed.get("gemini-pro-orchestrator-neon").unwrap(),
+            &Vec::<String>::new()
         );
+        assert_eq!(parsed.get("claude-opus-5-5").unwrap(), &vec!["low", "high"]);
     }
 
     #[test]
@@ -651,7 +657,10 @@ claude-opus-5-5-low\tClaude Opus 5.5 (Low)
             format_acp_permission_title(&read_call),
             "Read file C:/workspace/fixture/scratch area/hello sample.txt"
         );
-        assert_eq!(classify_acp_permission_risk(&read_call), ApprovalRiskClass::Low);
+        assert_eq!(
+            classify_acp_permission_risk(&read_call),
+            ApprovalRiskClass::Low
+        );
 
         let edit_call = json!({
             "kind": "edit",
@@ -662,13 +671,19 @@ claude-opus-5-5-low\tClaude Opus 5.5 (Low)
             format_acp_permission_title(&edit_call),
             "Edit file C:/workspace/fixture/notes.md"
         );
-        assert_eq!(classify_acp_permission_risk(&edit_call), ApprovalRiskClass::Medium);
+        assert_eq!(
+            classify_acp_permission_risk(&edit_call),
+            ApprovalRiskClass::Medium
+        );
 
         let shell_call = json!({
             "kind": "read",
             "title": "Run command",
             "rawInput": { "command": "rm -rf /tmp/x" }
         });
-        assert_eq!(classify_acp_permission_risk(&shell_call), ApprovalRiskClass::High);
+        assert_eq!(
+            classify_acp_permission_risk(&shell_call),
+            ApprovalRiskClass::High
+        );
     }
 }

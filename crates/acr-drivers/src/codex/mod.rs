@@ -332,12 +332,8 @@ impl CodexDriver {
                     rate_limits: None,
                     rate_limits_by_limit_id: HashMap::new(),
                 });
-            let mut details = codex_probe_details(
-                account.as_ref(),
-                &quota,
-                models.as_ref(),
-                config.as_ref(),
-            );
+            let mut details =
+                codex_probe_details(account.as_ref(), &quota, models.as_ref(), config.as_ref());
             details.smart_approval = codex_smart_approval(&init.user_agent);
             if cfg!(windows) {
                 let readiness = read(5, "windowsSandbox/readiness", json!({})).await;
@@ -4034,7 +4030,10 @@ mod probe_regressions {
         let fallback_defaults: Vec<_> = fallback.models.iter().filter(|m| m.is_default).collect();
         assert_eq!(fallback_defaults.len(), 1);
         assert_eq!(fallback_defaults[0].id, "gpt-6.2-sol");
-        assert_eq!(fallback_defaults[0].default_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            fallback_defaults[0].default_effort.as_deref(),
+            Some("medium")
+        );
     }
 
     #[test]
@@ -4401,7 +4400,10 @@ fn codex_skills(response: &Value, request: &DriverLaunchRequest) -> Vec<(Command
                 .as_str()
                 .is_some_and(|value| paths_match_cwd(std::path::Path::new(value), cwd))
         })
-        .or_else(|| data.filter(|rows| rows.len() == 1).and_then(|rows| rows.first()))
+        .or_else(|| {
+            data.filter(|rows| rows.len() == 1)
+                .and_then(|rows| rows.first())
+        })
     else {
         return Vec::new();
     };

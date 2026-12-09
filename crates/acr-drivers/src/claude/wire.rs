@@ -2975,11 +2975,7 @@ pub fn build_claude_command_catalog(
     let mut seen = HashSet::new();
     for cmd in slash_commands.iter().chain(terminal_slash_commands) {
         let clean = cmd.trim_start_matches('/');
-        if clean.is_empty()
-            || clean == "clear"
-            || clean.starts_with("__")
-            || !seen.insert(clean)
-        {
+        if clean.is_empty() || clean == "clear" || clean.starts_with("__") || !seen.insert(clean) {
             continue;
         }
         let exec_class = if term_set.contains(clean)

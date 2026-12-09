@@ -21,9 +21,7 @@ use acr_core::domain::{ApprovalMode, ChildAddressHandle, SubagentAction, Subagen
 use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::SessionContextMetrics;
 use acr_core::redaction::{redact_json_map, redact_sensitive_text};
-use acr_core::runtime::{
-    ApprovalChoice, OfferedApprovalChoice, SessionFence, ThreadScope,
-};
+use acr_core::runtime::{ApprovalChoice, OfferedApprovalChoice, SessionFence, ThreadScope};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1814,7 +1812,9 @@ pub fn normalize_acp_frame(
                 let mut entries = Vec::new();
                 state.native_commands.clear();
                 if state.review_plan_supported {
-                    entries.push(acr_core::command_registry::native_plan_command(true));
+                    entries.push(acr_core::command_registry::native_plan_command(
+                        !state.is_antigravity,
+                    ));
                 }
                 for command in available_commands.into_iter().take(500) {
                     if command.user_invocable == Some(false)
@@ -1829,8 +1829,7 @@ pub fn normalize_acp_frame(
                             .input
                             .as_ref()
                             .and_then(|input| input["hint"].as_str()),
-                        command.name.contains(':')
-                            || command.source.as_deref() == Some("plugin"),
+                        command.name.contains(':') || command.source.as_deref() == Some("plugin"),
                         false,
                     ) {
                         if state.native_commands.insert(entry.command_id.clone()) {
@@ -2400,7 +2399,11 @@ mod antigravity_wire_tests {
         });
         assert_eq!(
             edited,
-            Some((Some("line 1\n".into()), Some("line 1\nline 2\n".into()), true))
+            Some((
+                Some("line 1\n".into()),
+                Some("line 1\nline 2\n".into()),
+                true
+            ))
         );
     }
 
@@ -2433,7 +2436,10 @@ mod antigravity_wire_tests {
         assert_eq!(out.events.len(), 1);
         match &out.events[0].1.event {
             DriverEvent::ApprovalRequested { payload } => {
-                assert_eq!(payload.title, "Read file C:/workspace/fixture/hello sample.txt");
+                assert_eq!(
+                    payload.title,
+                    "Read file C:/workspace/fixture/hello sample.txt"
+                );
                 assert_eq!(payload.risk_class, ApprovalRiskClass::Low);
             }
             other => panic!("expected ApprovalRequested, got {other:?}"),
@@ -2529,14 +2535,17 @@ mod antigravity_wire_tests {
             error: None,
         };
         let create_out = normalize_acp_frame(&fence, &mut state, &create);
-        let created = create_out.events.iter().find_map(|(_, ev)| match &ev.event {
-            DriverEvent::FileEdited {
-                whole_file,
-                change_kind,
-                ..
-            } => Some((*whole_file, *change_kind)),
-            _ => None,
-        });
+        let created = create_out
+            .events
+            .iter()
+            .find_map(|(_, ev)| match &ev.event {
+                DriverEvent::FileEdited {
+                    whole_file,
+                    change_kind,
+                    ..
+                } => Some((*whole_file, *change_kind)),
+                _ => None,
+            });
         assert_eq!(
             created,
             Some((true, Some(acr_core::review::FileChangeKind::Added)))
@@ -2588,7 +2597,10 @@ mod antigravity_wire_tests {
                 Some("after\r\n".into())
             ))
         );
-        assert_eq!(strip_windows_uri_leading_slash("/etc/passwd"), "/etc/passwd");
+        assert_eq!(
+            strip_windows_uri_leading_slash("/etc/passwd"),
+            "/etc/passwd"
+        );
     }
 }
 

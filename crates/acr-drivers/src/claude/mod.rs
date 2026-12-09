@@ -1739,9 +1739,7 @@ impl DriverSession for ClaudeSession {
                         "Command is absent from the current Claude catalog".into(),
                     ));
                 };
-                if !plan
-                    && entry.exec_class != acr_core::commands::CommandExecClass::Passthrough
-                {
+                if !plan && entry.exec_class != acr_core::commands::CommandExecClass::Passthrough {
                     return Err(DriverError::Unsupported(format!(
                         "unsupported Claude MappedRpc `{command_id}` (req {client_request_id})"
                     )));
@@ -3189,7 +3187,9 @@ mod attachment_frame_tests {
         assert_eq!(compact.arg_hint.as_deref(), Some("[focus]"));
         assert!(!compact.unverified);
         assert!(!compact.has_shell_pre_exec);
-        assert!(!entries.iter().any(|entry| entry.native_spelling == "/clear"));
+        assert!(!entries
+            .iter()
+            .any(|entry| entry.native_spelling == "/clear"));
         assert!(!entries
             .iter()
             .any(|entry| entry.native_spelling == "/__remote-workflow"));

@@ -503,9 +503,7 @@ async fn read_capped_probe_stream<R: tokio::io::AsyncRead + Unpin>(
         .take((MAX_VERSION_PROBE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .await
-        .map_err(|err| {
-            DriverError::Transport(format!("failed reading --version output: {err}"))
-        })?;
+        .map_err(|err| DriverError::Transport(format!("failed reading --version output: {err}")))?;
     if buf.len() > MAX_VERSION_PROBE_BYTES {
         return Err(DriverError::BinaryUnavailable(format!(
             "version probe output exceeded hard cap of {MAX_VERSION_PROBE_BYTES} bytes"
@@ -736,7 +734,10 @@ mod tests {
 
         let current = env::current_exe().unwrap();
         let resolved = validate_executable(&current).expect("current test binary should validate");
-        assert_eq!(resolved.canonical_path, std::fs::canonicalize(&current).unwrap());
+        assert_eq!(
+            resolved.canonical_path,
+            std::fs::canonicalize(&current).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -764,7 +765,10 @@ mod tests {
         let err = run_bounded_probe(shell, hang_args, Duration::from_millis(250))
             .await
             .expect_err("hanging child tree must time out");
-        assert!(matches!(err, DriverError::Timeout(_)), "unexpected: {err:?}");
+        assert!(
+            matches!(err, DriverError::Timeout(_)),
+            "unexpected: {err:?}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(4),
             "process-tree kill should prevent waiting on orphaned grandchild"

@@ -168,12 +168,10 @@ impl DriverError {
                 RejectionCode::ServiceUnavailable,
                 "harness driver operation timed out",
             ),
-            Self::BinaryUnavailable(_) | Self::HarnessNotFound => {
-                CoreError::rejected(
-                    RejectionCode::ServiceUnavailable,
-                    "verified harness binary unavailable",
-                )
-            }
+            Self::BinaryUnavailable(_) | Self::HarnessNotFound => CoreError::rejected(
+                RejectionCode::ServiceUnavailable,
+                "verified harness binary unavailable",
+            ),
             Self::PostSpawnFailed {
                 rejection_code: Some(code),
                 ..
