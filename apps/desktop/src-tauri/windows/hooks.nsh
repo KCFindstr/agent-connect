@@ -1,4 +1,4 @@
-; Agent Connect! Re: Code - Windows NSIS installer/uninstaller hooks.
+﻿; Agent Connect! Re: Code - Windows NSIS installer/uninstaller hooks.
 ;
 ; When the user checks "Delete the application data" during an interactive uninstall
 ; (never during an in-place upgrade), remove all local Agent Connect data, caches,
@@ -7,7 +7,11 @@
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
     SetShellVarContext current
-    DetailPrint "Removing local Agent Connect data and caches..."
+    ${If} $LANGUAGE == ${LANG_SIMPCHINESE}
+      DetailPrint "正在移除本地 Agent Connect 数据与缓存..."
+    ${Else}
+      DetailPrint "Removing local Agent Connect data and caches..."
+    ${EndIf}
     RmDir /r "$PROFILE\.agent-connect"
     RmDir /r "$LOCALAPPDATA\agent-connect"
     RmDir /r "$LOCALAPPDATA\dev.agentconnect.recode"

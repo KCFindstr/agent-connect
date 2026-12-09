@@ -29,7 +29,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "dmg", "app", "appimage", "deb", "rpm"],
     "publisher": "KCFindstr",
     "copyright": "Copyright (c) 2026 KCFindstr",
     "category": "DeveloperTool",
@@ -45,18 +45,22 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "linux": {
+      "deb": {
+        "desktopTemplate": "linux/agent-connect.desktop.hbs"
+      },
+      "rpm": {
+        "desktopTemplate": "linux/agent-connect.desktop.hbs"
+      }
+    },
     "windows": {
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "headerImage": "windows/nsis-header.bmp",
         "sidebarImage": "windows/nsis-sidebar.bmp",
         "installerHooks": "windows/hooks.nsh",
-        "languages": ["English", "SimpChinese"]
-      },
-      "wix": {
-        "upgradeCode": "e7f4b2c8-9a3d-4e61-8b1f-2c5a7d9e4f12",
-        "bannerPath": "windows/wix-banner.bmp",
-        "dialogImagePath": "windows/wix-dialog.bmp"
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": true
       }
     }
   }

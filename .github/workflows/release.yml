@@ -186,15 +186,19 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: windows-x86_64
+            bundles: nsis
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact: macos-aarch64
+            bundles: dmg
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact: macos-x86_64
+            bundles: dmg
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             artifact: linux-x86_64
+            bundles: appimage,deb,rpm
     runs-on: ${{ matrix.os }}
     env:
       ACR_APP_VERSION: ${{ needs.prepare.outputs.version }}
@@ -202,6 +206,7 @@ jobs:
       ACR_GIT_COMMIT_FULL: ${{ needs.prepare.outputs.commit_full }}
       ACR_GIT_COMMIT_DATE: ${{ needs.prepare.outputs.commit_date }}
       TAURI_ENV_TARGET_TRIPLE: ${{ matrix.target }}
+      TAURI_BUNDLES: ${{ matrix.bundles }}
       APPIMAGE_EXTRACT_AND_RUN: "1"
     steps:
       - name: Checkout repository
@@ -273,6 +278,7 @@ jobs:
           set -euo pipefail
           pnpm dlx --package @tauri-apps/cli@2 tauri build \
             --target "$TAURI_ENV_TARGET_TRIPLE" \
+            --bundles "$TAURI_BUNDLES" \
             --config tauri.bundle.conf.json
 
       - name: Collect release bundles
@@ -306,7 +312,6 @@ jobs:
             COPIED=$((COPIED + 1))
           done < <(find "$BUNDLE_DIR" -type f \( \
             -name "*.exe" -o \
-            -name "*.msi" -o \
             -name "*.dmg" -o \
             -name "*.AppImage" -o \
             -name "*.deb" -o \
@@ -382,7 +387,7 @@ jobs:
 
           > **Alpha Notice:** This is an unstable alpha release. Testing and feedback are welcome, but please avoid running important or production workflows on it.
 
-          Cross-platform desktop installers for Windows (\`.exe\` / \`.msi\`), macOS (Apple Silicon and Intel \`.dmg\`), and Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`).
+          Cross-platform desktop installers for Windows (\`.exe\`), macOS (Apple Silicon and Intel \`.dmg\`), and Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`).
 
           ### Downloads & Verification
 
