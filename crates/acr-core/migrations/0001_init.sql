@@ -47,7 +47,7 @@ CREATE TABLE projects (
         CHECK (default_approval_mode IN ('manual', 'auto_workspace', 'smart', 'full_control')),
     agent_wakes INTEGER NOT NULL DEFAULT 1 CHECK (agent_wakes IN (0, 1)),
     agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
-    no_worktrees INTEGER NOT NULL DEFAULT 0 CHECK (no_worktrees IN (0, 1)),
+    no_worktrees INTEGER NOT NULL DEFAULT 1 CHECK (no_worktrees IN (0, 1)),
     default_models TEXT NOT NULL DEFAULT '{}',
     custom_instructions_md TEXT,
     worktree_base_branch TEXT,

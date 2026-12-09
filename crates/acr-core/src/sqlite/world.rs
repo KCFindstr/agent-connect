@@ -1420,7 +1420,7 @@ impl SqliteStore {
             max_concurrent_turns: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
-            no_worktrees: false,
+            no_worktrees: true,
             default_models: Default::default(),
             id: format!("pod-{}", uuid::Uuid::new_v4().simple()),
             name,

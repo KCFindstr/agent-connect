@@ -1489,7 +1489,8 @@ fn spawn_windows_suspended_in_job(
         CreateProcessW, InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
         EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, STARTUPINFOW,
     };
 
     let job = WindowsJobObject::create_strict()?;
@@ -1572,7 +1573,8 @@ fn spawn_windows_suspended_in_job(
 
         let mut si_base: STARTUPINFOW = unsafe { std::mem::zeroed() };
         si_base.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        si_base.dwFlags = STARTF_USESTDHANDLES;
+        si_base.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si_base.wShowWindow = 0; // SW_HIDE
         si_base.hStdInput = child_stdin.raw();
         si_base.hStdOutput = child_stdout.raw();
         si_base.hStdError = child_stderr.raw();

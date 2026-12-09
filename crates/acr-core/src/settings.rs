@@ -395,7 +395,7 @@ impl StarterCampusSeed {
             max_concurrent_turns: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
-            no_worktrees: false,
+            no_worktrees: true,
             default_models: Default::default(),
             id: starter_project_id.clone(),
             name: "Guild Starter Atelier".to_string(),

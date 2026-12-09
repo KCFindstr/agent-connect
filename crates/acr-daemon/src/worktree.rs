@@ -330,8 +330,12 @@ impl WorktreeManager {
         let Some(git_dir) = text.trim().strip_prefix("gitdir: ") else {
             return false;
         };
+        let resolved_git_dir = resolve(path, git_dir);
         let administrative = Path::new(&worktree.repo_common_dir).join("worktrees");
-        match (fs::canonicalize(git_dir), fs::canonicalize(administrative)) {
+        match (
+            fs::canonicalize(resolved_git_dir),
+            fs::canonicalize(administrative),
+        ) {
             (Ok(git_dir), Ok(administrative)) => git_dir.parent() == Some(&administrative),
             _ => false,
         }
@@ -425,6 +429,32 @@ impl WorktreeManager {
             };
         }
         if !self.is_intact(worktree) {
+            // An empty managed directory without `.git` holds no uncommitted files and can be cleaned safely.
+            let is_empty_dir = fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_dir() && !acr_core::artifact_fs::is_symlink_or_reparse(&meta))
+                && fs::read_dir(path)
+                    .ok()
+                    .and_then(|mut entries| entries.next().transpose().ok())
+                    .is_some_and(|first| first.is_none());
+            if is_empty_dir {
+                let unmerged_commits = match &tip {
+                    Some(oid) => self.unmerged(repo, oid, &worktree.branch_ref).await,
+                    None => Some(0),
+                };
+                return WorktreeContents {
+                    missing: true,
+                    head_oid: tip,
+                    dirty: Some(false),
+                    contents_token: Some(hex::encode(Sha256::digest([]))),
+                    unmerged_commits,
+                };
+            }
+            tracing::warn!(
+                worktree_id = %worktree.worktree_id,
+                branch = %worktree.branch_ref,
+                path = %worktree.worktree_path,
+                "worktree verification failed: directory is not an intact Git worktree"
+            );
             return WorktreeContents {
                 missing,
                 head_oid: None,
@@ -455,6 +485,17 @@ impl WorktreeManager {
         }
         let (dirty, contents_token) =
             crate::repository_inspection::inspect_worktree_status(&worktree.worktree_path).await;
+        if dirty.is_none() || unmerged_commits.is_none() {
+            tracing::warn!(
+                worktree_id = %worktree.worktree_id,
+                branch = %worktree.branch_ref,
+                path = %worktree.worktree_path,
+                head_oid = ?head_oid,
+                dirty = ?dirty,
+                unmerged_commits = ?unmerged_commits,
+                "worktree contents could not be verified"
+            );
+        }
         WorktreeContents {
             missing,
             head_oid,
@@ -494,6 +535,11 @@ impl WorktreeManager {
         }
         args.push(path.as_os_str());
         let removed = git(&repo, &args).await;
+        if removed.is_err() && expected.missing && path.exists() {
+            // An empty managed directory without `.git` won't be removed by `git worktree remove`.
+            let _ = fs::remove_dir(path);
+            let _ = git(&repo, &[arg("worktree"), arg("prune")]).await;
+        }
         if removed.is_err() && (!expected.missing || path.exists()) {
             return Err(failed("remove the worktree"));
         }
@@ -811,6 +857,7 @@ mod tests {
         let repo = acr_core::sqlite::world::canonical_repo_path(&repo).unwrap();
         let repo_path = repo.to_str().unwrap();
         project.repo_path = Some(repo_path.to_owned());
+        project.no_worktrees = false;
         let a = store.get_seat("seat-claude-lead").await.unwrap();
         let b = store.get_seat("seat-gpt-lead").await.unwrap();
         assert!(store

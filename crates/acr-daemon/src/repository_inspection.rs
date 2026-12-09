@@ -14,6 +14,8 @@ const STATUS_OUTPUT: u64 = 1024 * 1024;
 const STATUS_PATH_LIMIT: usize = 5000;
 /// Inside the 6 second limit of the whole inspection, so a slow status still leaves the rest.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(4);
+/// Worktree cleanup/status verification runs explicitly on demand and may scan larger Windows repos.
+const WORKTREE_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,6 +200,12 @@ fn git_command(exe: &Path, scratch: &Path) -> tokio::process::Command {
             "core.fsmonitor=false",
             "-c",
             "core.untrackedCache=false",
+            "-c",
+            "safe.directory=*",
+            #[cfg(windows)]
+            "-c",
+            #[cfg(windows)]
+            "core.longpaths=true",
         ])
         .arg("-c")
         .arg(format!(
@@ -338,9 +346,31 @@ pub async fn inspect_repository(input: &str) -> CoreResult<RepositoryInspection>
 }
 
 pub(crate) async fn inspect_worktree_status(input: &str) -> (Option<bool>, Option<String>) {
-    match inspect_bounded(input, STATUS_TIMEOUT, true).await {
-        Ok(status) if status.is_git => (status.dirty, status.contents_token),
-        _ => (None, None),
+    match inspect_bounded(input, WORKTREE_STATUS_TIMEOUT, true).await {
+        Ok(status) if status.is_git => {
+            if status.dirty.is_none() {
+                tracing::warn!(
+                    path = %input,
+                    "git worktree status inspection returned unknown dirty state"
+                );
+            }
+            (status.dirty, status.contents_token)
+        }
+        Ok(_) => {
+            tracing::warn!(
+                path = %input,
+                "git worktree status inspection did not recognize directory as a Git worktree"
+            );
+            (None, None)
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %input,
+                error = %err,
+                "git worktree status inspection failed"
+            );
+            (None, None)
+        }
     }
 }
 
@@ -353,7 +383,8 @@ async fn inspect_bounded(
         return Err(invalid());
     }
     let input = input.to_owned();
-    tokio::time::timeout(Duration::from_secs(6), async move {
+    let total_timeout = status_timeout.saturating_add(Duration::from_secs(5));
+    tokio::time::timeout(total_timeout, async move {
         let prepared = tokio::task::spawn_blocking(move || prepare(&input))
             .await
             .map_err(|_| unavailable())??;

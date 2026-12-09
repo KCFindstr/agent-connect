@@ -28,7 +28,7 @@ export function createDemoPod(world: DemoWorld, draft: ProjectPodDraft): Project
     defaultApprovalMode: null,
     agentWakes: true,
     agentTurnsPerMinute: 10,
-    noWorktrees: false,
+    noWorktrees: true,
     defaultModels: {},
     customInstructionsMd: null,
     worktreeBaseBranch: null,
