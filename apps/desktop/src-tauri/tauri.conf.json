@@ -46,8 +46,17 @@
       "icons/icon.ico"
     ],
     "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "windows/nsis-header.bmp",
+        "sidebarImage": "windows/nsis-sidebar.bmp",
+        "installerHooks": "windows/hooks.nsh",
+        "languages": ["English", "SimpChinese"]
+      },
       "wix": {
-        "upgradeCode": "e7f4b2c8-9a3d-4e61-8b1f-2c5a7d9e4f12"
+        "upgradeCode": "e7f4b2c8-9a3d-4e61-8b1f-2c5a7d9e4f12",
+        "bannerPath": "windows/wix-banner.bmp",
+        "dialogImagePath": "windows/wix-dialog.bmp"
       }
     }
   }

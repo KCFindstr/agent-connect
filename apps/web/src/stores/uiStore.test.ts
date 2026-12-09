@@ -1,6 +1,15 @@
+import type { CampusSnapshot } from "@acr/shared-types";
 import { createInitialWorkbenchState } from "../features/workbench/workbenchReducer";
 import { activeWorkbenchTab } from "../features/workbench/workbenchSelectors";
-import { loadPersistedUi, parsePersistedUi, UI_STORAGE_KEY, useUiStore } from "./uiStore";
+import {
+  loadPersistedUi,
+  loadPersistedWorkbench,
+  parsePersistedUi,
+  parsePersistedWorkbench,
+  UI_STORAGE_KEY,
+  useUiStore,
+  WORKBENCH_STORAGE_KEY,
+} from "./uiStore";
 
 function assertEqual(actual: unknown, expected: unknown): void {
   if (actual !== expected) throw new Error(`Expected ${String(expected)}, got ${String(actual)}`);
@@ -15,6 +24,13 @@ export function runUiStoreTests(): { passed: number } {
   }
   for (const tab of ["chat", "profile", "subagents", "artifacts", "reward"]) {
     assertEqual(parsePersistedUi(JSON.stringify({ defaultCharacterClickTab: tab })).defaultCharacterClickTab, tab);
+  }
+
+  // Corrupt or empty persisted workbench falls back to closed empty state.
+  for (const raw of [null, "not-json", "{}", JSON.stringify({ mode: "docked", groups: [] })]) {
+    const wb = parsePersistedWorkbench(raw, 480);
+    assertEqual(wb.mode, "closed");
+    assertEqual(wb.groups.length, 0);
   }
 
   const previousState = useUiStore.getState();
@@ -61,11 +77,29 @@ export function runUiStoreTests(): { passed: number } {
     assertEqual(chat?.kind, "seat_chat");
     assertEqual(chat?.childId, "child-a");
     assertEqual(useUiStore.getState().focusedApprovalId, "approval-a");
+
+    // Workbench tabs persist to localStorage and round-trip cleanly on relaunch.
+    useUiStore.getState().openWorkbenchTab({ kind: "project_talk", projectId: "pod-1", title: "QA Studio" }, { preview: false });
+    const rawSavedWb = saved.get(WORKBENCH_STORAGE_KEY) ?? null;
+    assertEqual(rawSavedWb !== null, true);
+    const reloaded = loadPersistedWorkbench(480);
+    assertEqual(reloaded.mode, "fullscreen");
+    assertEqual(reloaded.groups.length, 1);
+    assertEqual(reloaded.groups[0]?.tabs.some((tab) => tab.kind === "project_talk" && tab.projectId === "pod-1"), true);
+
+    // Pruning against a live snapshot drops missing seats/projects while retaining live tabs.
+    useUiStore.getState().pruneWorkbenchForSnapshot({
+      seats: [{ seatId: "seat-a", lifecycleState: "active" }],
+      projects: [],
+    } as unknown as CampusSnapshot);
+    const prunedTabs = useUiStore.getState().workbench.groups.flatMap((g) => g.tabs);
+    assertEqual(prunedTabs.some((tab) => tab.projectId === "pod-1"), false);
+    assertEqual(prunedTabs.some((tab) => tab.seatId === "seat-a"), true);
   } finally {
     useUiStore.setState(previousState);
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
     else Reflect.deleteProperty(globalThis, "window");
   }
 
-  return { passed: 4 };
+  return { passed: 6 };
 }

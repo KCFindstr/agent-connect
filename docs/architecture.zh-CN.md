@@ -89,15 +89,16 @@
 - **启动与传输**：直接启动原生 `codex` 可执行文件（绝不调用 `codex.cmd`），附带 `app-server --stdio -c thread_unload_delay_secs=0`，并在 Shell 环境变量策略中排除 `ACR_*`。传输格式为原始 stdio NDJSON（Codex 省略 `"jsonrpc"` 字段）。
 - **异步多路复用循环**：由于 `codex app-server` 会在请求与响应之间主动推送通知（`account/updated`、`configWarning` 等），并使用独立自增整数 ID 发起 `ServerRequest` 审批，stdout 读取循环采用非阻塞分流，将通知副作用派发到独立 Tokio 任务避免死锁。
 - **线程与轮次策略**：跟踪每线程写入锁及卸载完成事件（`thread/unsubscribe` -> `thread/closed`）。由于 `thread/resume` 不保留历史推理强度，每次 `turn/start` 均显式传入 `effort`、`approvalPolicy`、`approvalsReviewer`（`user` 或 `auto_review`）及 `sandboxPolicy`。
+- **工作区信任与用户配置保留**：未信任席位传入 `-c projects={<cwd 及祖先>={trust_level="untrusted"}}`，阻止仓库级 `.codex/config.toml`、仓库 MCP 与仓库 Hook 加载，同时保留用户自身的全局 Hook、插件与 MCP 服务器。健康检查同时调用 `config/read`，确保界面显示的默认模型与推理强度与用户实际配置一致。
 - **审批、子代理与撤回**：通过 `itemId` 将文件改动、命令执行与权限审批关联到缓存的 `ThreadItem`；追踪 `collabAgentToolCall` 子线程（`receiver_thread_ids`）以支持子代理直连引导与整条谱系中断；支持 `skills/list`、Plan 模式、`thread/revert` 会话撤回及只读用量/转录查询。
 
 ### 3.2 Claude Code 驱动（`stream-json`）
 
 - **启动与传输**：直接启动原生 `claude` 可执行文件，使用 `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --forward-subagent-text --replay-user-messages --permission-prompt-tool stdio`。
 - **乱序控制协议**：通过 stdio 发送 `control_request`（`initialize`、`get_usage`、`mcp_status`、`set_permission_mode`、`set_model`、`interrupt`、`rewind_files`），并按 `request_id` 严格匹配乱序返回的 `control_response`，附带宿主侧超时保护。
-- **工作区信任与首轮校验预言机**：
-  - 未信任席位以隔离配置（`--setting-sources user` 或空源）、仅含 `acr_world` 的属主权限 MCP 配置与 `manual` 模式启动，并检查祖先目录中是否存在未受信任的 `.claude/`、`.claude.json` 或 `.mcp.json`（跳过操作系统用户主目录本身）。
-  - 已信任席位在启动前校验项目配置文件哈希。驱动在 `system:init` 帧中检查工作目录、版本、权限模式和 MCP 连接。插件列表由 Claude Code 管理。
+- **工作区信任与用户配置保留**：
+  - 未信任席位以 `--setting-sources user`、仅含 `acr_world` 的属主权限 `--mcp-config` 与 `manual` 权限模式启动，隔离仓库级 `.claude/` 配置/Hook 与 `.mcp.json`，同时完整保留用户自身的全局 MCP 服务器、`claude.ai` 连接器、技能与插件。
+  - 已信任席位省略 `--setting-sources`，按 Claude Code 原生行为加载用户、项目与本地配置。驱动不对用户的 MCP、连接器、插件或技能施加额外白名单校验，CLI 版本差异也仅作为非阻塞的界面提示展示。
 - **消息关联、子代理与回滚**：每条外发用户消息均分配新 UUID；提前到达的子代理帧（`parent_tool_use_id`）会先缓存直至 `system:task_started` 抵达；支持后台子代理在父轮次结束后触发的 `system:task_notification` 自主唤醒；将进程累计 `result.total_cost_usd` 换算为每轮次增量；支持 `--resume-session-at` 会话撤回与 `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` 原生文件检查点回滚。
 
 ### 3.3 Antigravity 与通用 ACP 驱动（`GenericAcpDriver`）

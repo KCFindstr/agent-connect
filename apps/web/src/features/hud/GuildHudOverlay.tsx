@@ -151,7 +151,7 @@ export function GuildHudOverlay({
             </div>
           )}
           <div className="pointer-events-none absolute inset-x-0 flex justify-center px-3" style={{ bottom: EDGE_PX }}>
-            <div data-campus-hud-obstacle="true" className="inline-flex max-w-full">
+            <div data-campus-hud-obstacle="true" className="inline-flex min-w-0 max-w-full">
               {building ? <BuildModeDock campusReady={campusReady} /> : <BottomPartyAndPromptBar canvasRef={canvasRef} />}
             </div>
           </div>

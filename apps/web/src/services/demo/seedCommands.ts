@@ -110,9 +110,9 @@ function buildCommands(locale: Locale): Readonly<Record<HarnessKind, CommandEntr
 }
 
 const CLI_VERSIONS: Readonly<Record<HarnessKind, string>> = {
-  claude_code: "2.1.330",
-  codex: "0.167.0",
-  acp: "agy 1.5.15",
+  claude_code: "2.1.340",
+  codex: "0.167.0-alpha.3.2",
+  acp: "agy 1.5.26",
   byok: "byok",
 };
 

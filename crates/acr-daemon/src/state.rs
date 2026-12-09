@@ -172,6 +172,8 @@ pub struct DaemonHandle {
     retention_wake: Arc<tokio::sync::Notify>,
     pub(crate) provider_usage_cache: Arc<crate::history::ProviderUsageCache>,
     pub(crate) harness_health_cache: Arc<Mutex<crate::harness_health::HealthCache>>,
+    pub(crate) harness_sign_ins:
+        Arc<Mutex<HashMap<acr_core::domain::HarnessKind, crate::harness_health::ActiveHarnessSignIn>>>,
     background_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     shutdown_started: Arc<AtomicBool>,
     shutdown_done_tx: Arc<watch::Sender<bool>>,
@@ -400,6 +402,7 @@ impl DaemonHandle {
             retention_wake,
             provider_usage_cache: Default::default(),
             harness_health_cache: Default::default(),
+            harness_sign_ins: Arc::new(Mutex::new(HashMap::new())),
             background_tasks: Arc::new(Mutex::new(vec![retention_worker])),
             shutdown_started: Arc::new(AtomicBool::new(false)),
             shutdown_done_tx: Arc::new(shutdown_done_tx),
@@ -1702,8 +1705,10 @@ impl DaemonHandle {
             WorkspacePathMode::Reveal => {
                 #[cfg(windows)]
                 let command = {
+                    use std::os::windows::process::CommandExt;
+                    let raw_select = windows_explorer_select_raw_arg(&path)?;
                     let mut command = std::process::Command::new("explorer.exe");
-                    command.arg(format!("/select,{path}"));
+                    command.raw_arg(raw_select);
                     command
                 };
                 #[cfg(target_os = "macos")]
@@ -2824,4 +2829,34 @@ mod command_catalog_tests {
             .unwrap()
             .is_none());
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_explorer_select_raw_arg_quotes_paths_with_spaces_cleanly() {
+        let arg =
+            windows_explorer_select_raw_arg(r"\\?\C:/workspace/fixture/scratch area/hello sample.txt")
+                .unwrap();
+        assert_eq!(arg, r#"/select,"C:\workspace\fixture\scratch area\hello sample.txt""#);
+        assert!(windows_explorer_select_raw_arg(r#"D:\bad"quote.txt"#).is_err());
+    }
+}
+
+#[cfg(windows)]
+fn windows_explorer_select_raw_arg(path: &str) -> CoreResult<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('"')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            "workspace path cannot be revealed in Explorer",
+        ));
+    }
+    let normalized = trimmed
+        .strip_prefix(r"\\?\")
+        .unwrap_or(trimmed)
+        .replace('/', "\\");
+    Ok(format!("/select,\"{normalized}\""))
 }

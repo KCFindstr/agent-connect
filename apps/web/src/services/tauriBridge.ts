@@ -486,6 +486,18 @@ export function createTauriClient(): DaemonClient {
       return invokeFenced("set_setup_state", { patch, expectedDaemonEpoch }, expectedDaemonEpoch);
     },
     getHarnessSignInCommand: (harness) => invokeFenced("get_harness_sign_in_command", { harness }),
+    startHarnessSignIn: async (harness) => {
+      const expectedDaemonEpoch = await epoch();
+      return invokeFenced("start_harness_sign_in", { harness, expectedDaemonEpoch }, expectedDaemonEpoch);
+    },
+    cancelHarnessSignIn: async (harness) => {
+      const expectedDaemonEpoch = await epoch();
+      await invokeFenced("cancel_harness_sign_in", { harness, expectedDaemonEpoch }, expectedDaemonEpoch);
+    },
+    submitHarnessSignInInput: async (harness, input) => {
+      const expectedDaemonEpoch = await epoch();
+      await invokeFenced("submit_harness_sign_in_input", { harness, input, expectedDaemonEpoch }, expectedDaemonEpoch);
+    },
     changeHarnessExecutable: async (harness, autoDetect) => {
       const expectedDaemonEpoch = await epoch();
       return invokeFenced("change_harness_executable", { harness, autoDetect, expectedDaemonEpoch }, expectedDaemonEpoch);

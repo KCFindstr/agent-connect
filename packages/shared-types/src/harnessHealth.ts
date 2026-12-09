@@ -59,6 +59,16 @@ export interface HarnessHealth {
 
 export type CompanionHarnessHealth = Omit<HarnessHealth, "displayPath" | "executableOverride" | "quota">;
 export type HarnessSignInCommand = "codex login" | "claude auth login" | "agy acp --login";
+export type HarnessSignInPhase = "starting" | "waiting_for_browser" | "finished";
+export type HarnessSignInStatus = "succeeded" | "cancelled" | "failed" | "timed_out";
+
+export interface HarnessSignInResult {
+  harness: HarnessKind;
+  status: HarnessSignInStatus;
+  authUrl: string | null;
+  message: string | null;
+  health: HarnessHealth[];
+}
 
 export interface SetupState {
   completedAt: IsoTimestamp | null;

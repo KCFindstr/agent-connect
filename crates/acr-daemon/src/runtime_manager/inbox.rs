@@ -325,7 +325,9 @@ impl RuntimeManager {
         let now = Utc::now();
         let ready = matches!(
             health.state,
-            HarnessInstallState::Ready | HarnessInstallState::UntestedVersion
+            HarnessInstallState::Ready
+                | HarnessInstallState::UntestedVersion
+                | HarnessInstallState::Outdated
         ) && health.auth != HarnessAuth::SignedOut;
         {
             let mut states = self.inbox_readiness.lock().await;
@@ -362,7 +364,7 @@ impl RuntimeManager {
             Some(&seat.project_id),
             Some(&seat.seat_id),
             "Agent wake started",
-            Some(op.op_id.clone()),
+            activity_turn_detail(op.summary.as_deref()),
         )
         .await;
         self.notify_dispatch();

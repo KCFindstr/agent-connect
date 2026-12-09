@@ -354,6 +354,8 @@ export const isDaemonEvent: Guard<DaemonEvent> = (v): v is DaemonEvent => {
     case "turn_policy_interrupted": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isNeStr(v.connectionId) &&
       (v.reason === "workspace_untrusted" || v.reason === "APPROVAL_MODE_DOWNGRADED");
     case "harness_health_updated": return isPos(v.daemonEpoch) && Array.isArray(v.health);
+    case "harness_sign_in_updated":
+      return isPos(v.daemonEpoch) && isNeStr(v.harness) && (v.phase === "starting" || v.phase === "waiting_for_browser" || v.phase === "finished");
     case "harness_launch_rejected": return isPos(v.daemonEpoch) && isNeStr(v.seatId) && isRecord(v.rejection) && isStr(v.rejection.code) && isStr(v.rejection.message);
     case "daemon_draining": return true;
     default: return false;

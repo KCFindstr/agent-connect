@@ -262,7 +262,7 @@ export function ToolApprovalCard({
           />
         </>
       ) : payload === "" ? null : (
-        <OakConsole wrap maxHeightClassName="max-h-56" label={isLongPayload(payload) ? t("approvals.fullCommand", { size: declaredBytes }) : undefined}>
+        <OakConsole wrap maxHeightClassName="max-h-40" label={isLongPayload(payload) ? t("approvals.fullCommand", { size: declaredBytes }) : undefined}>
           <BidiSafeText text={payload} reveal="all" />
         </OakConsole>
       )}
@@ -283,7 +283,7 @@ export function ToolApprovalCard({
           {needsFetch ? t("approvals.choicesAfterLoad") : t("approvals.choicesDesktopOnly")}
         </p>
       ) : (
-        <div className="flex flex-wrap gap-1.5">
+        <div className="sticky bottom-0 z-10 -mx-3 -mb-3 mt-1 flex flex-wrap gap-1.5 rounded-b-[15px] border-t border-gold/30 bg-parchment-elevated/95 px-3 py-2 backdrop-blur-xs">
           {policyBlock !== null && options.some((option) => isAllow(option.normalizedChoice)) ? (
             <GuildButton size="sm" variant="ghost" leadingIcon={<Monitor />} disabled>
               {t(BLOCK_MESSAGE[policyBlock])}

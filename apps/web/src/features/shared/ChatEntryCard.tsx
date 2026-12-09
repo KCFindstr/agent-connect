@@ -2,6 +2,7 @@
 import { ArrowDownLeft, ArrowUpRight, ListChecks, Terminal, Wrench } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
 
+import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import type {
   ChatAgentExchangeEntry,
@@ -69,16 +70,64 @@ function MessageView({ entry, actions, richContext }: { entry: ChatMessageEntry;
   );
 }
 
+const WORLD_TOOL_LABELS: Readonly<Record<string, TranslationKey>> = {
+  world_get_self: "chat.tool.world.world_get_self",
+  world_speak: "chat.tool.world.world_speak",
+  world_emote: "chat.tool.world.world_emote",
+  world_move_to: "chat.tool.world.world_move_to",
+  world_look: "chat.tool.world.world_look",
+  world_list_agents: "chat.tool.world.world_list_agents",
+  world_recent_events: "chat.tool.world.world_recent_events",
+  world_message_agent: "chat.tool.world.world_message_agent",
+  world_ask_user: "chat.tool.world.world_ask_user",
+  board_read: "chat.tool.world.board_read",
+  board_post: "chat.tool.world.board_post",
+  board_claim_task: "chat.tool.world.board_claim_task",
+  board_update_task: "chat.tool.world.board_update_task",
+  board_pin_artifact: "chat.tool.world.board_pin_artifact",
+  board_list_artifacts: "chat.tool.world.board_list_artifacts",
+  board_read_artifact: "chat.tool.world.board_read_artifact",
+};
+
+function friendlyToolName(raw: string, t: (key: TranslationKey) => string): { label: string; isFriendly: boolean } {
+  const trimmed = raw.trim();
+  const normalized = trimmed
+    .replace(/^run\s+/i, "")
+    .replace(/^mcp\s+tool\s+/i, "")
+    .replace(/^mcp__acr_world__/i, "")
+    .replace(/^mcp_acr_world_/i, "")
+    .replace(/^acr_world[.:/]/i, "")
+    .replace(/\?$/, "")
+    .trim();
+  const key = WORLD_TOOL_LABELS[normalized];
+  if (key) return { label: t(key), isFriendly: true };
+  return { label: trimmed, isFriendly: false };
+}
+
 function ToolCallView({ entry }: { entry: ChatToolCallEntry }): ReactElement {
   const { t } = useI18n();
+  const tool = friendlyToolName(entry.toolName, t);
+  const showTitle = entry.title.trim() !== "" && entry.title.trim() !== entry.toolName.trim();
   return (
     <Collapsible
       header={
         <>
           <Wrench size={13} aria-hidden="true" className="flex-none text-oak" />
-          <code className="flex-none font-mono text-[11.5px] font-bold text-ink">{entry.toolName}</code>
-          <span className="min-w-0 truncate text-[12.5px] text-ink-soft">{entry.title}</span>
-          <GuildBadge size="sm" tone={TOOL_TONE[entry.status]} className={cx(entry.status === "running" && "animate-pulse")}>
+          {tool.isFriendly ? (
+            <span className="min-w-0 truncate text-[12px] font-bold text-ink" title={entry.toolName}>
+              {tool.label}
+            </span>
+          ) : (
+            <code className="min-w-0 max-w-[60%] truncate font-mono text-[11.5px] font-bold text-ink" title={entry.toolName}>
+              {tool.label}
+            </code>
+          )}
+          {showTitle ? (
+            <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft" title={entry.title}>
+              {entry.title}
+            </span>
+          ) : null}
+          <GuildBadge size="sm" tone={TOOL_TONE[entry.status]} className={cx("flex-none", entry.status === "running" && "animate-pulse")}>
             {t(`chat.tool.${entry.status}`)}
           </GuildBadge>
         </>

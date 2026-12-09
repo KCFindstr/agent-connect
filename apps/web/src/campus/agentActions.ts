@@ -76,13 +76,19 @@ export function resolveErrandTarget(
   const own = seats.find((seat) => seat.seatId === seatId);
   // The daemon's form: `object:<id>` or `seat:<id>`.
   if (raw.startsWith("object:")) return errandTo(objects.find((obj) => obj.id === raw.slice(7))?.id, own);
-  if (raw.startsWith("seat:")) return errandTo(seats.find((seat) => seat.seatId === raw.slice(5))?.seatObjectId, own);
+  if (raw.startsWith("seat:")) {
+    const peerId = raw.slice(5);
+    if (peerId === seatId) return { kind: "home" };
+    const peer = seats.find((seat) => seat.seatId === peerId);
+    if (!peer) return null;
+    return { kind: "seat", targetSeatId: peer.seatId, fallbackObjectId: peer.seatObjectId ?? null };
+  }
   const exact = objects.find((obj) => obj.id === raw);
   if (exact) return exact.id === own?.seatObjectId ? { kind: "home" } : { kind: "objects", objectIds: [exact.id] };
   const peer = seats.find((seat) => seat.seatId === raw) ?? seats.find((seat) => normalize(seat.displayName) === wanted);
   if (peer) {
     if (peer.seatId === seatId) return { kind: "home" };
-    return peer.seatObjectId ? { kind: "objects", objectIds: [peer.seatObjectId] } : null;
+    return { kind: "seat", targetSeatId: peer.seatId, fallbackObjectId: peer.seatObjectId ?? null };
   }
   const named = objects.filter((obj) => {
     if (obj.id === own?.seatObjectId || obj.kind === "rug_pod") return false;

@@ -1,17 +1,26 @@
 /** One row per coding CLI: does it work, who is signed in, how much quota is left, and what to do if it does not work. */
 import type { HarnessHealth, HarnessKind, HarnessSignInCommand } from "@acr/shared-types";
-import { ClipboardCopy, FolderOpen, RefreshCw, TriangleAlert } from "lucide-react";
+import { ClipboardCopy, ExternalLink, FolderOpen, LogIn, RefreshCw, TriangleAlert, X } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import { toDaemonClientError } from "../../services";
-import { healthFor, probeHarnesses, useGuildStore, useHarnessHealth } from "../../stores";
+import { openExternalUrl } from "../../services/externalLinks";
+import {
+  cancelHarnessSignIn,
+  healthFor,
+  probeHarnesses,
+  startHarnessSignIn,
+  submitHarnessSignInInput,
+  useGuildStore,
+  useHarnessHealth,
+} from "../../stores";
 import { captureScopeOrigin, getClient, isScopeOriginActive, settle } from "../../stores/guild/support";
-import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, cx, toneClass } from "../../ui";
+import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildGaugeBar, GuildTextField, cx, toneClass } from "../../ui";
 import { copyToClipboard } from "../shared/clipboard";
 import { useFormatters } from "../shared/format";
-import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, healthAdvice, quotaWindowLabel, signInCommand } from "./harnessModel";
+import { HARNESS_FAMILY, HEALTH_TONE, MANAGED_HARNESSES, healthAdvice, isUsable, quotaWindowLabel, signInCommand } from "./harnessModel";
 
 function SignInCommand({ harness, executable }: { harness: HarnessKind; executable?: string }): ReactElement | null {
   const { t } = useI18n();
@@ -34,6 +43,141 @@ function SignInCommand({ harness, executable }: { harness: HarnessKind; executab
         <ClipboardCopy />
       </GuildButton>
     </span>
+  );
+}
+
+/** One-click in-app CLI sign-in control (Claude, Codex, Antigravity) with auto-opened browser link, code paste, and cancel. */
+export function HarnessSignInControls({
+  harness,
+  prominent = true,
+  labelKey,
+}: {
+  harness: HarnessKind;
+  prominent?: boolean;
+  labelKey?: "harness.signIn.action" | "harness.signIn.again";
+}): ReactElement | null {
+  const { t } = useI18n();
+  const progress = useHarnessHealth((state) => state.signIns[harness] ?? null);
+  const canSignIn = useGuildStore((state) => state.transportMode === "tauri" || state.transportMode === "demo");
+  const [codeInput, setCodeInput] = useState("");
+  const busy = progress !== null && progress.phase !== "finished";
+
+  useEffect(() => {
+    if (!busy) setCodeInput("");
+  }, [busy]);
+
+  if (!canSignIn || harness === "byok" || typeof getClient().startHarnessSignIn !== "function") return null;
+
+  const openUrl = (url: string): void => {
+    void openExternalUrl(url);
+  };
+  const verifyingCode = Boolean(progress?.submittingInput || progress?.inputSubmitted);
+  const canSubmitCode =
+    busy &&
+    progress.phase === "waiting_for_browser" &&
+    progress.acceptsCodeInput &&
+    (progress.needsInput || verifyingCode) &&
+    typeof getClient().submitHarnessSignInInput === "function";
+
+  const handleSubmitCode = async (): Promise<void> => {
+    const trimmed = codeInput.trim();
+    if (!trimmed || verifyingCode) return;
+    const submitted = await submitHarnessSignInInput(harness, trimmed);
+    if (submitted) setCodeInput("");
+  };
+
+  return (
+    <div className="flex min-w-0 flex-col items-start gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {busy ? (
+          <>
+            <GuildButton size="xs" variant="sky" loading disabled>
+              {t(
+                verifyingCode
+                  ? "harness.signIn.verifying"
+                  : progress.phase === "starting"
+                    ? "harness.signIn.starting"
+                    : "harness.signIn.waiting",
+              )}
+            </GuildButton>
+            {progress.authUrl ? (
+              <GuildButton size="xs" variant="ghost" leadingIcon={<ExternalLink />} onClick={() => openUrl(progress.authUrl!)}>
+                {t("harness.signIn.openLink")}
+              </GuildButton>
+            ) : null}
+            <GuildButton size="xs" variant="ghost" leadingIcon={<X />} onClick={() => void cancelHarnessSignIn(harness)}>
+              {t("harness.signIn.cancel")}
+            </GuildButton>
+          </>
+        ) : (
+          <GuildButton
+            size="xs"
+            variant={prominent ? "gold" : "ghost"}
+            leadingIcon={<LogIn />}
+            onClick={() => void startHarnessSignIn(harness)}
+          >
+            {t(labelKey ?? (prominent ? "harness.signIn.action" : "harness.signIn.again"))}
+          </GuildButton>
+        )}
+      </div>
+      {busy && progress.userCode ? (
+        <span className="flex min-w-0 max-w-full items-center gap-1 rounded-xl bg-parchment-elevated py-0.5 pe-0.5 ps-2.5">
+          <code className="font-mono text-[12.5px] font-semibold text-ink">
+            {t("harness.signIn.userCode", { code: progress.userCode })}
+          </code>
+          <GuildButton
+            size="xs"
+            variant="ghost"
+            iconOnly
+            aria-label={t("harness.copyCommand")}
+            title={t("harness.copyCommand")}
+            onClick={() => copyToClipboard(progress.userCode!)}
+          >
+            <ClipboardCopy />
+          </GuildButton>
+        </span>
+      ) : null}
+      {canSubmitCode ? (
+        <form
+          className="flex w-full max-w-[46ch] flex-wrap items-center gap-1.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleSubmitCode();
+          }}
+        >
+          <GuildTextField
+            size="sm"
+            mono
+            className="min-w-[180px] flex-1"
+            value={codeInput}
+            onValueChange={setCodeInput}
+            onEnter={() => void handleSubmitCode()}
+            placeholder={t("harness.signIn.codePlaceholder")}
+            aria-label={t("harness.signIn.codeLabel")}
+            disabled={verifyingCode}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <GuildButton
+            size="xs"
+            variant="gold"
+            type="submit"
+            loading={verifyingCode}
+            disabled={verifyingCode || codeInput.trim().length === 0}
+          >
+            {t("harness.signIn.submitCode")}
+          </GuildButton>
+        </form>
+      ) : null}
+      {busy && progress.inputError ? (
+        <p role="alert" className="break-words text-[12px] text-rose-deep">{progress.inputError}</p>
+      ) : canSubmitCode && !verifyingCode ? (
+        <p className="break-words text-[12px] text-ink-soft">{t("harness.signIn.codeHint")}</p>
+      ) : null}
+      {progress?.phase === "finished" && progress.message ? (
+        <p role="alert" className="break-words text-[12px] text-rose-deep">{progress.message}</p>
+      ) : null}
+    </div>
   );
 }
 
@@ -62,7 +206,12 @@ function HarnessRow({ harness, health, footer }: { harness: HarnessKind; health:
         {harness === "codex" && health?.windowsSandbox === "missing" ? (
           <p className="text-[12.5px] font-bold leading-snug text-amber-deep">{t("harness.windowsSandbox.missing")}</p>
         ) : null}
-        {advice?.signIn ? <SignInCommand harness={harness} executable={health?.executableOverride} /> : null}
+        {advice?.signIn ? (
+          <div className="flex min-w-0 flex-wrap items-start gap-2">
+            <HarnessSignInControls harness={harness} prominent />
+            <SignInCommand harness={harness} executable={health?.executableOverride} />
+          </div>
+        ) : null}
         {path ? (
           <p dir="auto" className="truncate font-mono text-[11.5px] text-ink-muted" title={path}>
             {path}
@@ -107,12 +256,29 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
   const health = useHarnessHealth((state) => state.health);
   const checking = useHarnessHealth((state) => state.checking);
   const error = useHarnessHealth((state) => state.error);
+  const signIns = useHarnessHealth((state) => state.signIns);
   const [changing, setChanging] = useState<{ harness: HarnessKind; autoDetect: boolean } | null>(null);
   const [pathError, setPathError] = useState<{ harness: HarnessKind; message: string } | null>(null);
+  const prevHealthRef = useRef(health);
 
   useEffect(() => {
     if (useHarnessHealth.getState().health === null) void probeHarnesses(false);
   }, [supported]);
+
+  useEffect(() => {
+    if (pathError === null) return;
+    const activeSignIn = signIns[pathError.harness];
+    if (checking || (activeSignIn !== undefined && activeSignIn.phase !== "finished")) {
+      setPathError(null);
+    }
+  }, [checking, pathError, signIns]);
+
+  useEffect(() => {
+    if (prevHealthRef.current !== health) {
+      prevHealthRef.current = health;
+      setPathError(null);
+    }
+  }, [health]);
 
   async function changePath(harness: HarnessKind, autoDetect: boolean): Promise<void> {
     const get = useGuildStore.getState;
@@ -144,7 +310,10 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
             <HarnessRow key={harness} harness={harness} health={item} footer={(
               <>
                 {canChoose && harness !== "byok" ? (
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isUsable(item) ? (
+                      <HarnessSignInControls harness={harness} prominent={false} labelKey="harness.signIn.again" />
+                    ) : null}
                     <GuildButton size="xs" variant="ghost" leadingIcon={<FolderOpen />} disabled={checking || changing !== null}
                       loading={changing?.harness === harness && !changing.autoDetect} onClick={() => void changePath(harness, false)}>
                       {t(item?.executableOverride ? "harness.executable.change" : "harness.executable.choose")}
@@ -170,7 +339,17 @@ export function HarnessHealthList({ harnesses = MANAGED_HARNESSES, footerFor }: 
       </ul>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         {supported ? (
-          <GuildButton size="sm" variant="sky" leadingIcon={<RefreshCw />} loading={checking} disabled={changing !== null} onClick={() => void probeHarnesses(true)}>
+          <GuildButton
+            size="sm"
+            variant="sky"
+            leadingIcon={<RefreshCw />}
+            loading={checking}
+            disabled={changing !== null}
+            onClick={() => {
+              setPathError(null);
+              void probeHarnesses(true);
+            }}
+          >
             {t("harness.check")}
           </GuildButton>
         ) : null}

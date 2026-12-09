@@ -55,7 +55,7 @@ export function InlineApprovalsSection({
     if (!focusedApprovalId) return;
     listRef.current
       ?.querySelector(`[data-approval-id="${CSS.escape(focusedApprovalId)}"]`)
-      ?.scrollIntoView({ block: "nearest", behavior: reducedMotion ? "auto" : "smooth" });
+      ?.scrollIntoView({ block: "end", behavior: reducedMotion ? "auto" : "smooth" });
   }, [focusedApprovalId, focusedNonce, reducedMotion]);
 
   // Newly arriving inline request: follow using the pre-insertion near-bottom flag so a tall card (>88px) never defeats proximity.
@@ -66,8 +66,30 @@ export function InlineApprovalsSection({
     if (focusedApprovalId !== null || !wasNearBottom) return;
     listRef.current
       ?.querySelector(`[data-approval-id="${CSS.escape(newestId)}"]`)
-      ?.scrollIntoView({ block: "nearest", behavior: reducedMotion ? "auto" : "smooth" });
+      ?.scrollIntoView({ block: "end", behavior: reducedMotion ? "auto" : "smooth" });
   }, [newestId, focusedApprovalId, nearBottomRef, reducedMotion]);
+
+  // Keep approval actions visible when the pinned footer grows (e.g. a queued-prompt strip mounts in a narrow pane).
+  useEffect(() => {
+    const targetId = focusedApprovalId ?? newestId;
+    const list = listRef.current;
+    if (!targetId || !list || typeof ResizeObserver === "undefined") return;
+    const scroller = list.closest(".overflow-y-auto");
+    if (!(scroller instanceof HTMLElement)) return;
+    let lastHeight = scroller.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextHeight = scroller.clientHeight;
+      const shrank = nextHeight < lastHeight;
+      lastHeight = nextHeight;
+      if (!shrank) return;
+      if (focusedApprovalId === null && nearBottomRef && !nearBottomRef.current) return;
+      list
+        .querySelector(`[data-approval-id="${CSS.escape(targetId)}"]`)
+        ?.scrollIntoView({ block: "end", behavior: "auto" });
+    });
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [focusedApprovalId, newestId, nearBottomRef]);
 
   if (approvals.length === 0) return null;
   const seatName = seat?.displayName ?? seatId;

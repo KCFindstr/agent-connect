@@ -177,12 +177,16 @@ pub(crate) fn walk_target(
     {
         return Ok(format!("object:{}", object.id));
     }
-    if let Some(peer) = peers.iter().find(|peer| peer.seat_id == plain) {
+    if let Some(peer) = peers
+        .iter()
+        .find(|peer| peer.seat_id == plain || peer.display_name.eq_ignore_ascii_case(plain))
+    {
         return Ok(format!("seat:{}", peer.seat_id));
     }
     if plain != seat.seat_id
+        && !plain.eq_ignore_ascii_case(&seat.display_name)
         && seats.iter().any(|other| {
-            other.seat_id == plain
+            (other.seat_id == plain || other.display_name.eq_ignore_ascii_case(plain))
                 && other.project_id != seat.project_id
                 && other.lifecycle_state == SeatLifecycleState::Active
         })

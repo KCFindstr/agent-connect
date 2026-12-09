@@ -18,13 +18,14 @@ import { activePods, neighbourStep, stepIndex } from "./setupModel";
 function StepRail({ step, onStep }: { step: SetupStep; onStep: (step: SetupStep) => void }): ReactElement {
   const { t } = useI18n();
   const current = stepIndex(step);
+  const furthest = useSetupWizard((state) => state.furthestStepIndex);
   return (
     <nav aria-label={t("setup.title")} className="min-w-0">
       <p className="pcr-display mb-2 text-[13px] text-ink-soft md:hidden">{t("setup.progress", { current: current + 1, total: SETUP_STEPS.length })}</p>
       <ol className="flex min-w-0 gap-1 md:flex-col">
         {SETUP_STEPS.map((candidate, index) => {
           const active = candidate === step;
-          const done = index < current;
+          const done = !active && (index < current || index < furthest);
           return (
             <li key={candidate} className="min-w-0 flex-1 md:flex-none">
               <button

@@ -112,7 +112,7 @@ function WhiteboardPane({ projectId, wide }: { projectId: ProjectId; wide: boole
   const placeBoard = (): void => {
     const ui = useUiStore.getState();
     ui.setBuildMode(true);
-    ui.setBuildDraft({ assetId: "whiteboard", stationKind: "guild_whiteboard", rot: 0, movingObjectId: null });
+    ui.setBuildDraft({ assetId: "whiteboard", stationKind: "guild_whiteboard", rot: 0, movingObjectId: null, projectId });
   };
   return (
     <WorkbenchPaneLayout scroll={false}>

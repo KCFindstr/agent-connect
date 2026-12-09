@@ -496,8 +496,17 @@ export class CampusEngine {
       const onCanvasActivity = (): void => {
         this.markRenderDirty(true);
       };
+      let resizeRafId: number | null = null;
+      const onWindowResize = (): void => {
+        if (this.destroyed || resizeRafId !== null) return;
+        resizeRafId = requestAnimationFrame(() => {
+          resizeRafId = null;
+          if (!this.destroyed) this.handleResize();
+        });
+      };
       window.addEventListener("blur", onWindowBlur);
       window.addEventListener("focus", onWindowFocus);
+      window.addEventListener("resize", onWindowResize, { passive: true });
       document.addEventListener("visibilitychange", onVisibilityChange);
       canvas.addEventListener("pointerdown", onCanvasActivity, { passive: true });
       canvas.addEventListener("wheel", onCanvasActivity, { passive: true });
@@ -507,6 +516,13 @@ export class CampusEngine {
         this.attachDprWatcher(),
         () => window.removeEventListener("blur", onWindowBlur),
         () => window.removeEventListener("focus", onWindowFocus),
+        () => {
+          window.removeEventListener("resize", onWindowResize);
+          if (resizeRafId !== null) {
+            cancelAnimationFrame(resizeRafId);
+            resizeRafId = null;
+          }
+        },
         () => document.removeEventListener("visibilitychange", onVisibilityChange),
         () => canvas.removeEventListener("pointerdown", onCanvasActivity),
         () => canvas.removeEventListener("wheel", onCanvasActivity),
@@ -893,7 +909,7 @@ export class CampusEngine {
         return;
       case "move": {
         const target = this.index ? resolveErrandTarget(action.target, action.seatId, this.index.seats, this.index.objects) : null;
-        if (target?.kind === "objects") {
+        if (target?.kind === "objects" || target?.kind === "seat") {
           // Shared furniture may sit at the edge of another project's carpet: stand beside it, never on that carpet.
           const avoidCells = this.foreignCarpetCells(action.seatId);
           characters.requestErrand(action.seatId, avoidCells.size > 0 ? { ...target, avoidCells } : target);
@@ -1925,6 +1941,7 @@ export class CampusEngine {
       this.build.enabled ||
       this.podHover.hasWork ||
       this.seatHover.hasWork ||
+      layers.characters.hasActiveMotion() ||
       layers.fx.hasActiveFx() ||
       nowMonoMs < this.interactionBoostUntilMs;
     const targetFps = targetFpsFor({
@@ -1988,6 +2005,9 @@ export class CampusEngine {
         },
       });
       if (layers.characters.movedLastFrame) charactersMoved = true;
+      for (const arrivedSeatId of layers.characters.takeArrivedErrands()) {
+        this.callbacks.onSeatErrandArrived?.(arrivedSeatId);
+      }
     }
     if (visibleBounds) {
       this.applyViewportCulling(layers, visibleBounds);
@@ -2332,6 +2352,7 @@ export class CampusEngine {
     const host = this.host;
     const renderer = this.renderer;
     if (!host || !renderer) return;
+    if (host.clientWidth <= 0 || host.clientHeight <= 0) return;
     const width = Math.max(1, Math.floor(host.clientWidth));
     const height = Math.max(1, Math.floor(host.clientHeight));
     this.hudObstacleCache = null;
@@ -3228,8 +3249,34 @@ export class CampusEngine {
       draft.stationKind === "rug_pod"
         ? this.carpetOccupancy(pack.furniture, draft.movingObjectId)
         : this.furnitureOccupancy(pack.furniture, draft.movingObjectId);
-    const { valid, blockedReason } = validatePlacement(cells, occupancy, this.index.walkable);
-    const pod = this.podLayouts.find((p) => boundsContainTile(p.rug, tile.gx + 0.5, tile.gz + 0.5)) ?? null;
+    const basePlacement = validatePlacement(cells, occupancy, this.index.walkable);
+    const overlappingPod =
+      this.podLayouts.find((p) => cells.some((c) => boundsContainTile(p.rug, c.gx + 0.5, c.gz + 0.5))) ?? null;
+    const explicitPod = draft.projectId
+      ? (this.podLayouts.find((p) => p.projectId === draft.projectId) ?? null)
+      : null;
+    // When placing specifically for a project (e.g. "Place a whiteboard" from Project A), never
+    // silently rebind onto Project B's carpet: reject placements overlapping another project's carpet.
+    const conflictsForeignProject =
+      Boolean(draft.projectId) && overlappingPod !== null && overlappingPod.projectId !== draft.projectId;
+    const valid = basePlacement.valid && !conflictsForeignProject;
+    const blockedReason = conflictsForeignProject ? "occupied" : basePlacement.blockedReason;
+    const adjacentWhiteboardPod =
+      !draft.projectId && !overlappingPod && draft.stationKind === "guild_whiteboard"
+        ? (() => {
+            const nearby = this.podLayouts.filter((p) =>
+              cells.some(
+                (c) =>
+                  c.gx + 0.5 >= p.rug.minGx - 1 &&
+                  c.gx + 0.5 <= p.rug.maxGx + 1 &&
+                  c.gz + 0.5 >= p.rug.minGz - 1 &&
+                  c.gz + 0.5 <= p.rug.maxGz + 1,
+              ),
+            );
+            return nearby.length === 1 ? nearby[0] : null;
+          })()
+        : null;
+    const pod = draft.projectId ? explicitPod : (overlappingPod ?? adjacentWhiteboardPod);
     const preview: BuildPlacementPreview = {
       assetId: item?.id ?? draft.assetId,
       stationKind: draft.stationKind,
@@ -3239,7 +3286,7 @@ export class CampusEngine {
       cells,
       valid,
       blockedReason,
-      snappedProjectId: pod?.projectId ?? null,
+      snappedProjectId: draft.projectId ?? pod?.projectId ?? null,
       movingObjectId: draft.movingObjectId,
       ...(drawn ? { rugSize: { w: drawn.w, h: drawn.h } } : {}),
     };

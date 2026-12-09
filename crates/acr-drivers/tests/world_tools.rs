@@ -227,16 +227,22 @@ fn the_server_is_verified_by_its_command_and_not_by_its_name() {
 }
 
 #[test]
-fn an_untrusted_claude_seat_gets_no_config_that_safe_mode_would_drop() {
+fn claude_seats_always_attach_acr_world_and_isolate_only_project_settings_when_untrusted() {
     let mut launch = request(HarnessKind::ClaudeCode);
     launch.mcp_config_path = Some("C:/run/mcp_config.json".into());
-    let args = build_claude_launch_args(&launch);
-    assert!(args.iter().any(|arg| arg == "--safe-mode"));
-    assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
-    assert!(!args.iter().any(|arg| arg == "--mcp-config"));
-    launch.trust_profile = TrustProfile::UserTrusted;
-    let args = build_claude_launch_args(&launch);
-    assert!(args.iter().any(|arg| arg == "--mcp-config"));
+    for profile in [TrustProfile::Untrusted, TrustProfile::UserTrusted] {
+        launch.trust_profile = profile;
+        let args = build_claude_launch_args(&launch);
+        assert!(!args.iter().any(|arg| arg == "--safe-mode"));
+        assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["--setting-sources", "user"]),
+            profile == TrustProfile::Untrusted
+        );
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--mcp-config", "C:/run/mcp_config.json"]));
+    }
 }
 
 #[test]
@@ -470,6 +476,8 @@ async fn an_untrusted_claude_seat_gets_the_server_by_request_and_then_may_speak(
     let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         peer.control("initialize", init()).await;
+        peer.control("mcp_status", json!({ "mcpServers": [] }))
+            .await;
         let added = peer
             .control(
                 "mcp_set_servers",
@@ -530,6 +538,8 @@ async fn a_claude_that_refuses_the_server_still_starts_and_keeps_asking() {
     let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         peer.control("initialize", init()).await;
+        peer.control("mcp_status", json!({ "mcpServers": [] }))
+            .await;
         peer.control(
             "mcp_set_servers",
             json!({ "added": [], "removed": [], "errors": { "acr_world": "no" } }),

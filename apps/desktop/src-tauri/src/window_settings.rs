@@ -738,6 +738,13 @@ pub(crate) fn handle_main_window_event(window: &Window, event: &WindowEvent) {
     let Some(webview) = window.app_handle().get_webview_window("main") else {
         return;
     };
+    #[cfg(windows)]
+    if matches!(
+        event,
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(true)
+    ) {
+        crate::webview_recovery::sync_surface(&webview);
+    }
     if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
         let overhead = frame_overhead_logical(&webview);
         let (_, fallback) = collect_monitor_areas(&webview);

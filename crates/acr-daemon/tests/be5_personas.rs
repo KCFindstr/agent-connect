@@ -1512,7 +1512,7 @@ async fn changed_codex_settings_isolate_config_without_losing_the_session_or_mod
     assert_eq!(capsules.len(), 3);
     assert!(!capsules[0].isolated_project_config);
     for launch in &capsules[1..] {
-        assert!(launch.isolated_project_config);
+        assert!(!launch.isolated_project_config);
         assert!(launch.resumed);
         assert_eq!(launch.mode, ApprovalMode::AutoWorkspace);
         assert_eq!(launch.trust, TrustProfile::UserTrusted);
@@ -1579,7 +1579,7 @@ async fn claude_changes_isolate_each_turn_until_the_combined_hash_is_accepted() 
     )
     .unwrap();
     let hook_only = fixture.run("claude-hook-changed").await;
-    assert!(hook_only.isolated_project_config);
+    assert!(!hook_only.isolated_project_config);
     assert!(hook_only.resumed);
     assert_eq!(hook_only.mode, original.mode);
     assert_eq!(hook_only.instructions, original.instructions);
@@ -1591,7 +1591,7 @@ async fn claude_changes_isolate_each_turn_until_the_combined_hash_is_accepted() 
     .unwrap();
     for request in ["claude-mcp-changed", "claude-mcp-repeated"] {
         let launch = fixture.run(request).await;
-        assert!(launch.isolated_project_config);
+        assert!(!launch.isolated_project_config);
         assert!(launch.resumed);
         assert_eq!(launch.mode, ApprovalMode::AutoWorkspace);
         assert_eq!(launch.trust, TrustProfile::UserTrusted);

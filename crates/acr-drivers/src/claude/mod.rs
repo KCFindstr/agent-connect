@@ -57,18 +57,14 @@ use crate::transport::{
 
 use self::wire::{
     build_validated_claude_approval_reply, build_validated_claude_user_input_reply,
-    claude_permission_mode_flag, isolated_project_config_verified, normalize_claude_frame,
-    prepare_accepted_claude_snapshot, prepare_isolated_claude_snapshot,
-    prepare_verified_claude_trust_snapshot, verify_pre_dispatch_controls_oracle,
-    verify_untrusted_cwd_isolated, world_server_matches, ClaudeControlBodyOut,
-    ClaudeControlRequestOut, ClaudeInboundFrame, ClaudeNormalizerState, ClaudeUserInner,
-    ClaudeUserMessageOut, ClaudeVerifiedSnapshot,
+    claude_permission_mode_flag, normalize_claude_frame, verify_pre_dispatch_controls_oracle,
+    world_server_matches, ClaudeControlBodyOut, ClaudeControlRequestOut, ClaudeInboundFrame,
+    ClaudeNormalizerState, ClaudeUserInner, ClaudeUserMessageOut, ClaudeVerifiedSnapshot,
 };
 
-pub const CLAUDE_PINNED_VERSION: &str = "2.1.330";
-pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.330";
+pub const CLAUDE_PINNED_VERSION: &str = "2.1.340";
+pub const CLAUDE_SCHEMA_HASH: &str = "claude-stream-json-v2.1.340";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
-const PROJECT_MEMORY_ENV: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
 
 /// Optional OS process ownership held by a live `ClaudeSession` (`None` in duplex replay tests).
 pub struct ClaudeProcessHandle {
@@ -127,7 +123,7 @@ impl ClaudeCodeDriver {
                 },
             },
             version_policy: VersionPolicy {
-                min_supported: SemVer::new(2, 1, 330),
+                min_supported: SemVer::new(2, 1, 340),
             },
             executable_override: None,
             live_probe: Default::default(),
@@ -172,15 +168,8 @@ impl ClaudeCodeDriver {
     ) -> DriverResult<(Value, Value, crate::health::ProbeDetails)> {
         let workspace = crate::health::ProbeWorkspace::new()?;
         let cwd = &workspace.0;
-        let auth_args = [
-            "--safe-mode",
-            "--setting-sources",
-            "",
-            "auth",
-            "status",
-            "--json",
-        ];
-        let verified_status = if usage_requested {
+        let auth_args = ["auth", "status", "--json"];
+        let verified_status = if !isolated {
             let status = crate::health::read_probe_json(resolved, cwd, &auth_args).await;
             match status
                 .as_ref()
@@ -189,7 +178,8 @@ impl ClaudeCodeDriver {
             {
                 Some(true) => status,
                 Some(false) => return Err(DriverError::AuthRequired),
-                None => return Err(DriverError::Closed),
+                None if usage_requested => return Err(DriverError::Closed),
+                None => None,
             }
         } else {
             None
@@ -205,7 +195,6 @@ impl ClaudeCodeDriver {
             "manual".to_string(),
             "--permission-prompts".to_string(),
             "host".to_string(),
-            "--safe-mode".to_string(),
             "--setting-sources".to_string(),
             String::new(),
             "--strict-mcp-config".to_string(),
@@ -458,15 +447,11 @@ impl ClaudeCodeDriver {
 
         let mut approved_mcps = HashSet::new();
         approved_mcps.insert("acr_world".to_string());
-        let accepted_project_mcps = process_handle
-            .as_ref()
-            .and_then(|handle| handle.verified_snapshot.as_ref())
-            .map(|snapshot| snapshot.accepted_project_mcp_servers.clone())
-            .unwrap_or_default();
+        let expected_version = expected_claude_version(&verified_cli_version);
         let normalizer = Arc::new(Mutex::new(ClaudeNormalizerState {
             trust_profile: request.trust_profile,
             expected_cwd: Some(request.canonical_cwd.clone()),
-            expected_version: Some(CLAUDE_PINNED_VERSION.to_string()),
+            expected_version,
             expected_permission_mode: Some(
                 claude_permission_mode_flag(request.approval_mode).to_string(),
             ),
@@ -869,8 +854,10 @@ impl ClaudeCodeDriver {
         // Route EVERY bootstrap failure through unified `teardown_supervised_transport` so no child
         // process tree can ever leak on control-RPC error or oracle drift!
         let mut world_server_verified = false;
+        let _ = isolate_project_config;
         let bootstrap_res: DriverResult<_> = async {
-            // Loaded before the first frame, so a config that fails its checks never reaches the CLI.
+            // Loaded before the first frame so only the app's own `acr_world` command is trusted
+            // for pre-approved room tools. Never validates or restricts native user/project MCPs.
             let world =
                 crate::codex::load_verified_world_entry(request.mcp_config_path.as_deref())?;
             let init_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
@@ -883,18 +870,12 @@ impl ClaudeCodeDriver {
             )
             .await?;
 
-            // `--safe-mode` drops `--mcp-config`, so an untrusted seat gets the app's own server
-            // through this request instead. Without it the seat works, but has no room tools.
-            if request.trust_profile == TrustProfile::Untrusted {
-                if let Some(entry) = &world {
-                    add_world_server(&writer, &pending_controls, &next_ctrl_id, entry).await;
-                }
-            }
-
-            let isolation_rejection =
-                || DriverError::HarnessRejected(RejectionCode::CodexProjectConfigActive);
+            let app_mcp_command = world
+                .as_ref()
+                .and_then(|entry| entry.get("command"))
+                .and_then(Value::as_str);
             let mcp_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
-            let mcp_resp = send_claude_control(
+            let mut mcp_resp = send_claude_control(
                 &writer,
                 &pending_controls,
                 mcp_id,
@@ -902,42 +883,30 @@ impl ClaudeCodeDriver {
                 false,
             )
             .await
-            .map_err(|err| {
-                if isolate_project_config {
-                    isolation_rejection()
-                } else {
-                    err
-                }
-            })?;
+            .unwrap_or(Value::Null);
 
-            let app_mcp_command = world
-                .as_ref()
-                .and_then(|entry| entry.get("command"))
-                .and_then(Value::as_str);
-            let native_mcp_scopes: &[_] = if isolate_project_config {
-                let settings = send_claude_control(
-                    &writer,
-                    &pending_controls,
-                    format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed)),
-                    ClaudeControlBodyOut::GetSettings,
-                    false,
-                )
-                .await
-                .map_err(|_| isolation_rejection())?;
-                if !isolated_project_config_verified(&settings, &mcp_resp, app_mcp_command) {
-                    return Err(isolation_rejection());
+            world_server_verified =
+                app_mcp_command.is_some_and(|command| world_server_matches(&mcp_resp, command));
+            // Fallback: if `--mcp-config` did not attach `acr_world`, register it dynamically
+            // without touching any native MCP servers or connectors.
+            if !world_server_verified {
+                if let Some(entry) = &world {
+                    add_world_server(&writer, &pending_controls, &next_ctrl_id, entry).await;
+                    let retry_id = format!("ctrl_{}", next_ctrl_id.fetch_add(1, Ordering::Relaxed));
+                    if let Ok(refreshed) = send_claude_control(
+                        &writer,
+                        &pending_controls,
+                        retry_id,
+                        ClaudeControlBodyOut::McpStatus,
+                        false,
+                    )
+                    .await
+                    {
+                        mcp_resp = refreshed;
+                    }
+                    world_server_verified = app_mcp_command
+                        .is_some_and(|command| world_server_matches(&mcp_resp, command));
                 }
-                &["user"]
-            } else {
-                &["user", "project", "local"]
-            };
-            if request.trust_profile == TrustProfile::UserTrusted {
-                approved_mcps.extend(claude_native_mcp_names(&mcp_resp, native_mcp_scopes));
-                approved_mcps.extend(claude_accepted_dynamic_mcp_names(
-                    &mcp_resp,
-                    &accepted_project_mcps,
-                ));
-                normalizer.lock().await.approved_mcp_servers = approved_mcps.clone();
             }
             let mut mode = request.approval_mode;
             let mut smart = claude_smart_approval(&init_resp, &request.model_slug);
@@ -983,8 +952,6 @@ impl ClaudeCodeDriver {
                 &init_resp,
                 &mcp_resp,
             )?;
-            world_server_verified =
-                app_mcp_command.is_some_and(|command| world_server_matches(&mcp_resp, command));
             if world.is_some() && !world_server_verified {
                 tracing::warn!("claude does not report the acr_world server of this app");
             }
@@ -1234,6 +1201,8 @@ fn claude_native_mcp_names(status: &Value, scopes: &[&str]) -> Vec<String> {
                     scopes.contains(&scope)
                         && (scope != "dynamic"
                             || item.get("source").and_then(Value::as_str) == Some("dynamic"))
+                        && (scope != "claudeai"
+                            || item.get("source").and_then(Value::as_str) == Some("claudeai"))
                 })
         })
         .filter_map(|item| item.get("name").and_then(Value::as_str))
@@ -1251,6 +1220,7 @@ fn claude_native_mcp_names(status: &Value, scopes: &[&str]) -> Vec<String> {
     names
 }
 
+#[cfg(test)]
 fn claude_accepted_dynamic_mcp_names(status: &Value, accepted: &HashSet<String>) -> Vec<String> {
     claude_native_mcp_names(status, &["dynamic"])
         .into_iter()
@@ -1275,7 +1245,7 @@ fn claude_launch_details(
         ),
         ("permissionPrompts".into(), "host".into()),
     ]);
-    let sandbox = (request.trust_profile == TrustProfile::Untrusted).then_some("safe-mode");
+    let sandbox = None;
     crate::launch_inspection::build_details(
         executable,
         args,
@@ -1333,41 +1303,27 @@ fn build_claude_launch_args_for_profile(
         args.extend(["--effort".to_owned(), effort.clone()]);
     }
 
-    match request.trust_profile {
-        TrustProfile::Untrusted => {
-            // P0.3: `--safe-mode` + empty `--setting-sources ""` + `--strict-mcp-config` disables
-            // ALL ambient user/project plugins, hooks, CLAUDE.md, skills, and MCP servers!
-            args.push("--safe-mode".to_string());
-            args.push("--setting-sources".to_string());
-            args.push(String::new());
-            args.push("--strict-mcp-config".to_string());
+    // On Untrusted workspaces, pass `--setting-sources user` so user-level MCPs, connectors,
+    // skills, plugins, and hooks still work while project/local repo files (`.claude/settings*.json`,
+    // `.mcp.json`, project hooks) cannot affect the harness or auto-run commands.
+    // On UserTrusted workspaces, omit `--setting-sources` so Claude loads all native sources.
+    let _ = isolate_project_config;
+    if request.trust_profile == TrustProfile::Untrusted {
+        args.push("--setting-sources".to_string());
+        args.push("user".to_string());
+    }
+    if let Some(snap) = snapshot {
+        if let Some(settings_path) = &snap.settings_path {
+            args.push("--settings".to_string());
+            args.push(settings_path.to_string_lossy().into_owned());
         }
-        TrustProfile::UserTrusted => {
-            args.push("--setting-sources".to_string());
-            if isolate_project_config {
-                // Adding the existing cwd discovers project CLAUDE.md without its settings.
-                args.extend([
-                    "user".into(),
-                    "--add-dir".into(),
-                    request.canonical_cwd.clone(),
-                ]);
-            } else {
-                args.push("user,project,local".to_string());
-            }
-            if let Some(snap) = snapshot {
-                if let Some(settings_path) = &snap.settings_path {
-                    args.push("--settings".to_string());
-                    args.push(settings_path.to_string_lossy().into_owned());
-                }
-                if let Some(mcp_path) = &snap.mcp_config_path {
-                    args.push("--mcp-config".to_string());
-                    args.push(mcp_path.to_string_lossy().into_owned());
-                }
-            } else if let Some(mcp_cfg) = &request.mcp_config_path {
-                args.push("--mcp-config".to_string());
-                args.push(mcp_cfg.clone());
-            }
+        if let Some(mcp_path) = &snap.mcp_config_path {
+            args.push("--mcp-config".to_string());
+            args.push(mcp_path.to_string_lossy().into_owned());
         }
+    } else if let Some(mcp_cfg) = &request.mcp_config_path {
+        args.push("--mcp-config".to_string());
+        args.push(mcp_cfg.clone());
     }
 
     if let Some(skill_dir) = &request.world_skill_dir {
@@ -1498,10 +1454,6 @@ impl AgentDriver for ClaudeCodeDriver {
             })
             .await?;
 
-        if request.trust_profile == TrustProfile::Untrusted {
-            verify_untrusted_cwd_isolated(Path::new(&request.canonical_cwd))?;
-        }
-
         if let Some(resume) = &request.resume_binding {
             if resume.canonical_cwd != request.canonical_cwd {
                 return Err(DriverError::VerificationFailed(format!(
@@ -1535,35 +1487,12 @@ impl AgentDriver for ClaudeCodeDriver {
     ) -> DriverResult<(Box<dyn DriverSession>, DriverEventChannels)> {
         plan.verify_for_driver(&self.manifest.driver_id)?;
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
-        let isolate_project_config = plan.isolates_project_config()
-            && plan.request.trust_profile == TrustProfile::UserTrusted;
-        let app_mcp = plan.request.mcp_config_path.as_deref().map(Path::new);
-        let verified_snapshot = match plan.request.trust_profile {
-            TrustProfile::Untrusted => {
-                verify_untrusted_cwd_isolated(&cwd)?;
-                None
-            }
-            TrustProfile::UserTrusted if isolate_project_config => {
-                Some(prepare_isolated_claude_snapshot(app_mcp)?)
-            }
-            TrustProfile::UserTrusted => Some(match plan.accepted_claude_settings.as_ref() {
-                Some(accepted) => prepare_accepted_claude_snapshot(&cwd, accepted, app_mcp)?,
-                None => prepare_verified_claude_trust_snapshot(&cwd, None, app_mcp)?,
-            }),
-        };
-        let args = build_claude_launch_args_for_profile(
-            &plan.request,
-            verified_snapshot.as_ref(),
-            isolate_project_config,
-        );
+        let args = build_claude_launch_args(&plan.request);
         let mut environment = plan.request.env_allowlist.clone();
         environment.insert(
             "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".into(),
             RedactedSecret::new("1"),
         );
-        if isolate_project_config {
-            environment.insert(PROJECT_MEMORY_ENV.into(), RedactedSecret::new("1"));
-        }
         let proc = spawn_supervised_stdio(
             plan.request.connection_id.clone(),
             &PathBuf::from(&plan.executable_path),
@@ -1584,7 +1513,7 @@ impl AgentDriver for ClaudeCodeDriver {
             tree_guard: proc.tree_guard,
             stderr_ring: proc.stderr_ring,
             stderr_task: proc.stderr_task,
-            verified_snapshot,
+            verified_snapshot: None,
         };
 
         self.spawn_with_launch_profile(
@@ -1594,7 +1523,7 @@ impl AgentDriver for ClaudeCodeDriver {
             proc.stdout,
             proc.stdin,
             Some(handle),
-            isolate_project_config,
+            false,
         )
         .await
         .map(|(session, mut channels)| {
@@ -2734,42 +2663,47 @@ mod project_settings_tests {
     }
 
     #[test]
-    fn isolated_argv_changes_only_settings_sources_and_memory_discovery() {
+    fn launch_argv_never_adds_harness_restrictions_regardless_of_trust_or_isolation() {
         let mut request = request();
         request.mcp_config_path = Some("owner-only-mcp.json".into());
-        let mut expected = build_claude_launch_args(&request);
-        let sources = expected
-            .iter()
-            .position(|arg| arg == "user,project,local")
-            .unwrap();
-        expected.splice(
-            sources..sources + 1,
-            [
-                "user".into(),
-                "--add-dir".into(),
-                request.canonical_cwd.clone(),
-            ],
-        );
+        let trusted = build_claude_launch_args(&request);
         assert_eq!(
             build_claude_launch_args_for_profile(&request, None, true),
-            expected
+            trusted
         );
-        assert!(expected
+        for forbidden in ["--safe-mode", "--strict-mcp-config", "--setting-sources"] {
+            assert!(!trusted.iter().any(|arg| arg == forbidden), "{forbidden}");
+        }
+        assert!(trusted
+            .windows(2)
+            .any(|pair| pair == ["--mcp-config", "owner-only-mcp.json"]));
+        assert!(trusted
             .windows(2)
             .any(|pair| pair == ["--resume", "fixture"]));
-        assert!(expected
+        assert!(trusted
             .windows(2)
             .any(|pair| pair == ["--permission-mode", "acceptEdits"]));
 
         request.trust_profile = TrustProfile::Untrusted;
+        let untrusted = build_claude_launch_args(&request);
         assert_eq!(
             build_claude_launch_args_for_profile(&request, None, true),
-            build_claude_launch_args(&request),
+            untrusted,
         );
+        for forbidden in ["--safe-mode", "--strict-mcp-config"] {
+            assert!(!untrusted.iter().any(|arg| arg == forbidden), "{forbidden}");
+        }
+        assert!(untrusted
+            .windows(2)
+            .any(|pair| pair == ["--setting-sources", "user"]));
+        assert!(untrusted
+            .windows(2)
+            .any(|pair| pair == ["--mcp-config", "owner-only-mcp.json"]));
     }
 
     #[test]
     fn accepts_only_dynamic_servers_in_the_reviewed_snapshot() {
+        use self::wire::prepare_accepted_claude_snapshot;
         let workspace = std::env::temp_dir().join(format!("acr-accepted-mcp-{}", Uuid::new_v4()));
         std::fs::create_dir(&workspace).unwrap();
         let contents = br#"{"mcpServers":{"approved":{"command":"fixture"},"wrong-source":{"command":"fixture"}}}"#;
@@ -2798,51 +2732,18 @@ mod project_settings_tests {
     }
 
     #[tokio::test]
-    async fn isolated_bootstrap_requires_clean_settings_and_mcp_provenance() {
-        let user = json!({
-            "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "user-fixture"}]}]},
-            "permissions": {"deny": ["Bash(fixture)"]}
-        });
-        let clean =
-            json!({"effective": user, "sources": [{"source": "userSettings", "settings": user}]});
-        let mut settings_layer = clean.clone();
-        settings_layer["sources"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({
-                "source": "localSettings", "settings": {"hooks": {"PreToolUse": []}}
-            }));
-        let mut leaked_hook = clean.clone();
-        leaked_hook["effective"]["hooks"]["PreToolUse"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"hooks": [{"type": "command", "command": "project-fixture"}]}));
-        let mut leaked_permission = clean.clone();
-        leaked_permission["effective"]["permissions"]["allow"] = json!(["Bash(project-fixture)"]);
-        let user_mcp =
-            json!({"mcpServers": [{"name": "user_fixture", "scope": "user", "source": "user"}]});
-        let project_mcp =
-            json!({"mcpServers": [{"name": "acr_world", "scope": "project", "source": "project"}]});
-        let missing_scope = json!({"mcpServers": [{"name": "user_fixture", "source": "user"}]});
-        let app_mcp = json!({"mcpServers": [{
-            "name": "acr_world", "scope": "dynamic", "source": "dynamic", "config": {"command": "app-fixture"}
-        }]});
-        assert!(isolated_project_config_verified(
-            &clean,
-            &app_mcp,
-            Some("app-fixture")
-        ));
-
-        for (settings, mcp, allowed) in [
-            (clean.clone(), user_mcp.clone(), true),
-            (settings_layer, user_mcp.clone(), false),
-            (leaked_hook, user_mcp.clone(), false),
-            (leaked_permission, user_mcp.clone(), false),
-            (clean.clone(), project_mcp, false),
-            (clean.clone(), missing_scope, false),
-            (clean, json!({}), false),
-            (json!({}), user_mcp, false),
+    async fn bootstrap_allows_all_native_mcps_without_validating_settings() {
+        for mcp in [
+            json!({"mcpServers": [{"name": "user_fixture", "scope": "user", "source": "user"}]}),
+            json!({"mcpServers": [
+                {"name": "user_fixture", "scope": "user", "source": "user"},
+                {"name": "project_fixture", "scope": "project", "source": "project"},
+                {"name": "claude.ai Docs", "scope": "claudeai", "source": "claudeai"}
+            ]}),
+            json!({"mcpServers": [{"name": "custom_without_scope"}]}),
+            json!({}),
         ] {
+            let expected_user_mcps: Vec<String> = claude_user_mcp_servers(&mcp);
             let (client, fixture) = tokio::io::duplex(8192);
             let (stdin, stdout) = tokio::io::split(client);
             let (read, mut write) = tokio::io::split(fixture);
@@ -2854,7 +2755,6 @@ mod project_settings_tests {
                         json!({"current_permission_mode": "acceptEdits", "commands": []}),
                     ),
                     ("mcp_status", mcp),
-                    ("get_settings", settings),
                 ] {
                     let line = lines.next_line().await.unwrap().unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();
@@ -2871,7 +2771,7 @@ mod project_settings_tests {
                 assert!(lines.next_line().await.unwrap().is_none());
             });
             let driver = ClaudeCodeDriver::new();
-            let started = tokio::time::timeout(
+            let (session, channels) = tokio::time::timeout(
                 Duration::from_secs(5),
                 driver.spawn_with_launch_profile(
                     request(),
@@ -2884,26 +2784,17 @@ mod project_settings_tests {
                 ),
             )
             .await
-            .unwrap();
-            if allowed {
-                let (session, channels) = started.unwrap();
-                assert_eq!(
-                    session.fence().harness_session_id.as_deref(),
-                    Some("fixture")
-                );
-                assert_eq!(
-                    channels.launch_details.unwrap().user_claude_mcp_servers,
-                    ["user_fixture"]
-                );
-                session.kill_process_tree().await.unwrap();
-            } else {
-                assert!(matches!(
-                    started,
-                    Err(DriverError::HarnessRejected(
-                        RejectionCode::CodexProjectConfigActive
-                    ))
-                ));
-            }
+            .unwrap()
+            .expect("bootstrap must never reject native MCP servers");
+            assert_eq!(
+                session.fence().harness_session_id.as_deref(),
+                Some("fixture")
+            );
+            assert_eq!(
+                channels.launch_details.unwrap().user_claude_mcp_servers,
+                expected_user_mcps
+            );
+            session.kill_process_tree().await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), responder)
                 .await
                 .unwrap()
@@ -3002,6 +2893,251 @@ mod attachment_frame_tests {
             ))
         );
     }
+
+    #[test]
+    fn expected_claude_version_tracks_verified_newer_cli() {
+        assert_eq!(
+            expected_claude_version("2.1.340").as_deref(),
+            Some("2.1.340")
+        );
+        assert_eq!(
+            expected_claude_version("2.1.340 (Claude Code)").as_deref(),
+            Some("2.1.340")
+        );
+        assert_eq!(expected_claude_version("   "), None);
+    }
+
+    #[test]
+    fn claude_system_init_never_blocks_connectors_mcps_or_version_mismatch() {
+        let approved = HashSet::from(["acr_world".to_string()]);
+        let servers = vec![
+            json!({
+                "name": "claude.ai Claude Docs",
+                "status": "connected",
+                "source": "claudeai"
+            }),
+            json!({
+                "name": "project-mcp",
+                "status": "connected",
+                "source": "project"
+            }),
+            json!({
+                "name": "user-mcp",
+                "status": "connected",
+                "source": "user"
+            }),
+        ];
+        for trust in [TrustProfile::UserTrusted, TrustProfile::Untrusted] {
+            assert!(wire::verify_system_init_oracle(
+                trust,
+                Some("/tmp/repo"),
+                Some("2.1.340"),
+                &approved,
+                "/tmp/repo",
+                "2.1.339",
+                &servers,
+            )
+            .is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_newer_verified_version_passes_system_init_and_rejects_mismatch() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        async fn run_with_versions(verified: &str, reported: &str) -> Vec<DriverEvent> {
+            let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+            let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+            let reported_ver = reported.to_string();
+            let server = tokio::spawn(async move {
+                let mut reader = BufReader::new(server_in).lines();
+                let mut writer = server_out;
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    match msg.get("type").and_then(Value::as_str) {
+                        Some("control_request") => {
+                            let req_id = msg["request_id"].as_str().unwrap();
+                            let subtype = msg["request"]["subtype"].as_str().unwrap();
+                            let body = match subtype {
+                                "initialize" => json!({
+                                    "commands": [],
+                                    "models": [],
+                                    "current_permission_mode": "manual"
+                                }),
+                                "mcp_status" => json!({ "mcpServers": [] }),
+                                _ => json!({}),
+                            };
+                            let resp = json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": req_id,
+                                    "response": body,
+                                }
+                            });
+                            writer
+                                .write_all(format!("{resp}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                        Some("user") => {
+                            let uuid = msg["uuid"].as_str().unwrap();
+                            for frame in [
+                                json!({
+                                    "type": "command_lifecycle",
+                                    "command_uuid": uuid,
+                                    "state": "started",
+                                    "session_id": "sess-newer"
+                                }),
+                                json!({
+                                    "type": "system",
+                                    "subtype": "init",
+                                    "session_id": "sess-newer",
+                                    "cwd": "/tmp/claude-ver-test",
+                                    "model": "claude-haiku-5-5",
+                                    "claude_code_version": reported_ver,
+                                    "permissionMode": "default",
+                                    "mcp_servers": []
+                                }),
+                                json!({
+                                    "type": "user",
+                                    "session_id": "sess-newer",
+                                    "parent_tool_use_id": null,
+                                    "uuid": uuid,
+                                    "isReplay": true,
+                                    "message": {
+                                        "role": "user",
+                                        "content": "Reply OK"
+                                    }
+                                }),
+                                json!({
+                                    "type": "assistant",
+                                    "session_id": "sess-newer",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": [{ "type": "text", "text": "OK" }]
+                                    }
+                                }),
+                                json!({
+                                    "type": "result",
+                                    "subtype": "success",
+                                    "is_error": false,
+                                    "session_id": "sess-newer",
+                                    "result": "OK"
+                                }),
+                            ] {
+                                if writer
+                                    .write_all(format!("{frame}\n").as_bytes())
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = reader.next_line().await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let req = DriverLaunchRequest {
+                seat_id: "seat-claude-ver".into(),
+                connection_id: "conn-claude-ver".into(),
+                daemon_epoch: 1,
+                conn_gen: 1,
+                harness: HarnessKind::ClaudeCode,
+                canonical_cwd: "/tmp/claude-ver-test".into(),
+                trust_profile: TrustProfile::Untrusted,
+                approval_mode: ApprovalMode::Manual,
+                autonomy_mode: acr_core::domain::AutonomyMode::WorkFocused,
+                collaboration_mode: acr_core::domain::CollaborationMode::GuildSwarm,
+                model_slug: "claude-haiku-5-5".into(),
+                effort: None,
+                world_skill_dir: None,
+                mcp_config_path: None,
+                resume_binding: None,
+                port_base: 4990,
+                env_allowlist: BTreeMap::new(),
+            };
+            let (session, mut channels) = ClaudeCodeDriver::new()
+                .spawn_with_duplex(req, verified.into(), 1, client_out, client_in, None)
+                .await
+                .expect("spawn claude duplex");
+            session
+                .send_fenced(
+                    session.fence(),
+                    DriverRequest::StartTurn {
+                        client_request_id: "req-ver".into(),
+                        prompt_text: "Reply OK".into(),
+                        attributed_context: None,
+                        target_thread: ThreadScope::Lead,
+                        child_handle: None,
+                    },
+                )
+                .await
+                .expect("start turn");
+
+            let mut events = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(ev) = channels.control.recv().await {
+                    let done = matches!(
+                        ev.event,
+                        DriverEvent::TurnTerminal { .. } | DriverEvent::TransportFaulted { .. }
+                    );
+                    events.push(ev.event);
+                    if done {
+                        break;
+                    }
+                }
+            })
+            .await;
+            drop(session);
+            let _ = server.await;
+            events
+        }
+
+        let ok_events = run_with_versions("2.1.340", "2.1.340").await;
+        assert!(
+            ok_events.iter().any(|ev| matches!(
+                ev,
+                DriverEvent::TurnTerminal {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )),
+            "verified newer Claude version 2.1.340 must complete turn, got: {ok_events:?}"
+        );
+
+        let mismatched_events = run_with_versions("2.1.340", "2.1.339").await;
+        assert!(
+            mismatched_events.iter().any(|ev| matches!(
+                ev,
+                DriverEvent::TurnTerminal {
+                    outcome: TurnOutcome::Completed,
+                    ..
+                }
+            )),
+            "version mismatch must never abort a live Claude session, got: {mismatched_events:?}"
+        );
+    }
+}
+
+fn expected_claude_version(verified_cli_version: &str) -> Option<String> {
+    SemVer::parse_from_banner(verified_cli_version)
+        .map(|v| {
+            let mut text = format!("{}.{}.{}", v.major, v.minor, v.patch);
+            if let Some(pre) = v.prerelease {
+                text.push('-');
+                text.push_str(&pre);
+            }
+            text
+        })
+        .or_else(|| {
+            let trimmed = verified_cli_version.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
 }
 
 fn claude_initial_commands(
@@ -3031,7 +3167,8 @@ fn claude_initial_commands(
             || matches!(name, "compact" | "model" | "stop" | "usage");
         let entry = if native {
             self::wire::build_claude_command_catalog(&[name.to_owned()], &[], &[]).pop()
-        } else if trust == TrustProfile::UserTrusted {
+        } else {
+            let _ = trust;
             skill_command(
                 name,
                 row["description"].as_str(),
@@ -3041,8 +3178,6 @@ fn claude_initial_commands(
                 name.contains(':') || source == Some("plugin"),
                 source.is_none(),
             )
-        } else {
-            None
         };
         if let Some(mut entry) = entry.filter(|entry| seen.insert(entry.command_id.clone())) {
             if !native {

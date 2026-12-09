@@ -8,8 +8,8 @@
  * to it on `401` or revocation; on the desktop app and the sandbox the manual "preview" lock overlays.
  * `?design` shows the Phase A design-system preview.
  */
-import type { ReactElement, RefObject } from "react";
-import { Suspense, lazy, useEffect, useMemo, useRef } from "react";
+import type { ErrorInfo, ReactElement, ReactNode, RefObject } from "react";
+import { Component, Suspense, lazy, useEffect, useMemo, useRef } from "react";
 
 import { ModalLayer } from "./app/ModalLayer";
 import type { CampusCanvasHandle } from "./campus/CampusCanvas";
@@ -97,12 +97,74 @@ function GuildApp(): ReactElement {
   );
 }
 
+function reportFrontendLog(level: "info" | "warn" | "error", source: string, message: string): void {
+  const invoke = typeof window !== "undefined" ? window.__TAURI_INTERNALS__?.invoke : undefined;
+  if (typeof invoke !== "function") return;
+  void invoke("log_frontend_event", { level, source, message: message.slice(0, 1024) }).catch(() => undefined);
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, { crashed: boolean }> {
+  override state = { crashed: false };
+
+  static getDerivedStateFromError(): { crashed: boolean } {
+    return { crashed: true };
+  }
+
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error("[app] unexpected render error", error, info.componentStack);
+    reportFrontendLog("error", "react_boundary", `${error.name}: ${error.message}`);
+  }
+
+  override render(): ReactNode {
+    if (!this.state.crashed) return this.props.children;
+    const isZh = typeof document !== "undefined" && document.documentElement.lang.toLowerCase().startsWith("zh");
+    return (
+      <div className="grid h-dvh w-screen place-items-center bg-parchment p-6 text-ink">
+        <div className="flex max-w-md flex-col items-center gap-3 rounded-2xl border-2 border-gold/60 bg-parchment-elevated px-6 py-5 text-center shadow-lg">
+          <h1 className="font-display text-[18px] font-extrabold text-ink">
+            {isZh ? "公会视图需要重新加载" : "The Guildhouse view needs a reload"}
+          </h1>
+          <p className="text-[13px] leading-relaxed text-ink-muted">
+            {isZh
+              ? "窗口渲染遇到了意外错误。你的项目、聊天记录与设置都已安全保存。"
+              : "The window hit an unexpected display error. Your projects, chats, and settings are safe."}
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-1 cursor-pointer rounded-xl border border-gold bg-sky px-4 py-2 text-[13px] font-bold text-white shadow-xs hover:brightness-105"
+          >
+            {isZh ? "重新加载窗口" : "Reload window"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
+
 export function App(): ReactElement {
+  useEffect(() => {
+    const onError = (event: ErrorEvent): void => {
+      const detail = event.error instanceof Error ? `${event.error.name}: ${event.error.message}` : event.message;
+      if (detail) reportFrontendLog("error", "window_error", detail);
+    };
+    const onRejection = (event: PromiseRejectionEvent): void => {
+      const reason = event.reason instanceof Error ? `${event.reason.name}: ${event.reason.message}` : String(event.reason ?? "");
+      if (reason) reportFrontendLog("error", "unhandled_rejection", reason);
+    };
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    return () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }, []);
+
   return (
-    <>
+    <AppErrorBoundary>
       {SHOW_DESIGN_PREVIEW ? <DesignSystemPreview /> : <GuildApp />}
       <GuildToastStack />
       <RewardBurstOverlay />
-    </>
+    </AppErrorBoundary>
   );
 }

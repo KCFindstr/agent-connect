@@ -237,6 +237,76 @@ pub const fn harness_sign_in_command(harness: HarnessKind) -> Option<&'static st
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliSignInSpec {
+    pub args: &'static [&'static str],
+    /// Official hostnames (exact or subdomain) recognized as this CLI's sign-in URL.
+    /// Prevents docs, update, or troubleshooting links from auto-opening instead of the login page.
+    pub auth_url_hosts: &'static [&'static str],
+    /// Ask the app to open the detected sign-in URL in the default browser.
+    pub auto_open_url: bool,
+    /// Keep stdin open so the user can paste a callback/verification code from the browser.
+    pub accepts_code_input: bool,
+}
+
+pub const fn cli_sign_in_spec(harness: HarnessKind) -> Option<CliSignInSpec> {
+    match harness {
+        HarnessKind::Codex => Some(CliSignInSpec {
+            args: &["login"],
+            auth_url_hosts: &["auth.openai.com", "auth0.openai.com", "chatgpt.com"],
+            auto_open_url: false,
+            accepts_code_input: false,
+        }),
+        HarnessKind::ClaudeCode => Some(CliSignInSpec {
+            args: &["auth", "login"],
+            auth_url_hosts: &["claude.ai", "console.anthropic.com", "platform.claude.com"],
+            auto_open_url: true,
+            accepts_code_input: true,
+        }),
+        HarnessKind::Acp => Some(CliSignInSpec {
+            args: &["acp", "--login"],
+            auth_url_hosts: &["accounts.google.com", "antigravity.google"],
+            auto_open_url: true,
+            accepts_code_input: true,
+        }),
+        HarnessKind::Byok => None,
+    }
+}
+
+pub const fn harness_sign_in_args(harness: HarnessKind) -> Option<&'static [&'static str]> {
+    match cli_sign_in_spec(harness) {
+        Some(spec) => Some(spec.args),
+        None => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSignInPhase {
+    Starting,
+    WaitingForBrowser,
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSignInStatus {
+    Succeeded,
+    Cancelled,
+    Failed,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSignInResult {
+    pub harness: HarnessKind,
+    pub status: HarnessSignInStatus,
+    pub auth_url: Option<String>,
+    pub message: Option<String>,
+    pub health: Vec<HarnessHealth>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupState {

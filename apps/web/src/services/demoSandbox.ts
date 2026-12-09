@@ -495,8 +495,8 @@ function demoHarnessHealth(): HarnessHealth[] {
   const checkedAt = nowIso();
   const harnesses = [
     ["codex", "Codex", "0.167.0-alpha.3.2", "ChatGPT Pro"],
-    ["claude_code", "Claude Code", "2.1.330", "Claude Max"],
-    ["acp", "Antigravity (agy)", "1.5.23", "Google AI Pro"],
+    ["claude_code", "Claude Code", "2.1.340", "Claude Max"],
+    ["acp", "Antigravity (agy)", "1.5.26", "Google AI Pro"],
   ] as const;
   return harnesses.map(([harness, displayName, version, accountLabel]) => ({
     harness, displayName, version, testedVersion: version, minimumVersion: version,
@@ -1104,8 +1104,11 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     }),
     setSeatAwake: (seatId, awake) => respond(() => {
       requireManagedDemoSeat(world, seatId);
-      world.snapshot = patchSeat(world.snapshot, seatId, { userAsleep: !awake });
-      if (awake) wakeSeatIfSleeping(ctx, seatId);
+      world.snapshot = patchSeat(world.snapshot, seatId, { userAsleep: !awake, ...(awake ? { userPaused: false } : {}) });
+      if (awake) {
+        setStopped(seatId, false);
+        wakeSeatIfSleeping(ctx, seatId);
+      }
       scheduler.emitSnapshot();
     }),
     createSeat: (draft, requestId) => respond(() => {
@@ -1173,6 +1176,12 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         case "byok": return null;
       }
     }),
+    startHarnessSignIn: (harness) => respond(() => {
+      const health = demoHarnessHealth();
+      return { harness, status: "succeeded", authUrl: null, message: null, health: cloneOut(health) };
+    }),
+    cancelHarnessSignIn: () => respond(() => undefined),
+    submitHarnessSignInInput: () => respond(() => undefined),
     inspectRepository: (path) => respond(() => {
       const project = world.snapshot.projects.find((item) => item.repoPath === path);
       return { isGit: !!project, branch: project ? "main" : null, dirty: false, remoteHost: null,

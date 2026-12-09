@@ -76,8 +76,12 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
       }
       const optimistic = { ...humanMessage(trimmed, "sending"), clientRequestId, ...(attachments.length > 0 ? { attachments } : {}) };
       upsert(threadKey, optimistic);
+      const targetProjectId =
+        target.kind === "project_talk"
+          ? target.projectId
+          : (snapshot.seats.find((seat) => seat.seatId === originSeat)?.projectId ?? null);
       const directory = buildMentionDirectory(snapshot.seats, snapshot.projects);
-      const planes: PaperAirplaneRequest[] = parseMentions(trimmed, directory)
+      const planes: PaperAirplaneRequest[] = parseMentions(trimmed, directory, targetProjectId)
         .filter((seat) => originSeat !== null && seat.seatId !== originSeat)
         .map((seat) => ({ id: randomId("plane"), fromSeatId: originSeat ?? seat.seatId, toSeatId: seat.seatId }));
       if (planes.length > 0) {

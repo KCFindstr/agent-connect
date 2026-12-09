@@ -4,7 +4,16 @@ import type { ActivityPageQuery, ApprovalHistoryQuery, ApprovalHistoryWireRow, H
 import type { AppDiagnostics, SeatBriefing, TranscriptQuery, TurnTranscript } from "./inspection";
 import type { ActionRun, ProjectAction, ProjectActionRunsQuery, RunProjectAction, SaveProjectAction } from "./projectActions";
 import type { RestoreSeatRequest, CreateSeatPresetDraft, CreateSeatRequest, ProjectTrustInspection, SeatPreset, SeatPresetDraft, SeatRelocationRequest, UpdateSeatRequest } from "./management";
-import type { CompanionHarnessHealth, HarnessHealth, HarnessSignInCommand, RepositoryInspection, SetupState, SetupStatePatch } from "./harnessHealth";
+import type {
+  CompanionHarnessHealth,
+  HarnessHealth,
+  HarnessSignInCommand,
+  HarnessSignInPhase,
+  HarnessSignInResult,
+  RepositoryInspection,
+  SetupState,
+  SetupStatePatch,
+} from "./harnessHealth";
 import type { HarnessKind, ModelDefaults } from "./domain";
 import type { CompanionSeatPersona, HealthProblem, SeatPersonaRecord, SetSeatPersonaArgs } from "./persona";
 import type { ModelChange, PromptOptions } from "./runtime";
@@ -250,6 +259,19 @@ export type SeatNoticeCode = "smart_unavailable" | "project_settings_changed" | 
 export type DaemonEvent =
   | { kind: "harness_launch_rejected"; daemonEpoch: DaemonEpoch; seatId: SeatId; rejection: CoreRejection }
   | { kind: "harness_health_updated"; daemonEpoch: DaemonEpoch; health: HarnessHealth[] }
+  | {
+      kind: "harness_sign_in_updated";
+      daemonEpoch: DaemonEpoch;
+      harness: HarnessKind;
+      phase: HarnessSignInPhase;
+      authUrl?: string | null;
+      autoOpenUrl?: boolean;
+      acceptsCodeInput?: boolean;
+      needsInput?: boolean;
+      inputPrompt?: string | null;
+      userCode?: string | null;
+      message?: string | null;
+    }
   | { kind: "prompt_queue_updated"; daemonEpoch: DaemonEpoch; seatId: SeatId; prompts: QueuedPrompt[] }
   | { kind: "command_catalog_updated"; daemonEpoch: DaemonEpoch; seatId: SeatId; catalogRevision: CatalogRevision }
   | { kind: "turn_changes_updated"; daemonEpoch: DaemonEpoch; seatId: SeatId; turnId: string }
@@ -492,6 +514,9 @@ export interface TauriIpcContract {
   get_setup_state: { args: { expectedDaemonEpoch: DaemonEpoch }; result: SetupState };
   set_setup_state: { args: { patch: SetupStatePatch; expectedDaemonEpoch: DaemonEpoch }; result: SetupState };
   get_harness_sign_in_command: { args: { harness: HarnessKind }; result: HarnessSignInCommand | null };
+  start_harness_sign_in: { args: { harness: HarnessKind; expectedDaemonEpoch: DaemonEpoch }; result: HarnessSignInResult };
+  cancel_harness_sign_in: { args: { harness: HarnessKind; expectedDaemonEpoch: DaemonEpoch }; result: void };
+  submit_harness_sign_in_input: { args: { harness: HarnessKind; input: string; expectedDaemonEpoch: DaemonEpoch }; result: void };
   inspect_repository: { args: { path: string }; result: RepositoryInspection };
   list_project_worktrees: { args: { projectId: ProjectId }; result: ProjectWorktree[] };
   prune_project_worktrees: { args: { projectId: ProjectId }; result: PruneWorktreesResult };

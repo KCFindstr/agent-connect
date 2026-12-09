@@ -147,10 +147,10 @@ Additional teamwork tools:
 
 Every new repository folder starts **Untrusted**. While untrusted:
 
-- Project-level hooks, MCP servers, plugins, and custom permission files do not load automatically.
+- Project-level hooks, MCP servers, plugins, and custom permission files do not load automatically, while your own user-level MCP servers, connectors, skills, and plugins continue working normally.
 - Approval mode is restricted to **Manual**.
 
-Click **Review folder** (in Setup, Project Showcase, or **Settings -> Harnesses & Trust**) to inspect every hook, MCP server, command, permission file, plugin, skill, and instruction file found inside the repository. High-impact entries (hooks, MCP servers, commands, permissions) are highlighted before you click **Trust this folder**. Trust is hash-pinned: if `.codex/**`, `.claude/settings.json`, `.claude/settings.local.json`, or `.mcp.json` changes later, the daemon notifies you and isolates project settings until you review and accept the update. You can revoke trust at any time.
+Click **Review folder** (in Setup, Project Showcase, or **Settings -> Harnesses & Trust**) to inspect every hook, MCP server, command, permission file, plugin, skill, and instruction file found inside the repository. High-impact entries (hooks, MCP servers, commands, permissions) are highlighted before you click **Trust this folder**. If `.codex/**`, `.claude/settings.json`, `.claude/settings.local.json`, or `.mcp.json` changes later, the daemon surfaces a review notice so you can inspect the changes or revoke trust at any time.
 
 ### Approval Modes
 
@@ -338,6 +338,7 @@ Open **Settings -> Data & Health** to view your data directory, SQLite database 
 - **Activity retention:** Keeps the newest `20,000` entries by default (configurable).
 - **Token & cost usage retention:** Kept forever by default (`0`), or configurable in days.
 - **Account quota history:** Retained for `180` days.
+- **Clean uninstall (Windows):** Selecting **Delete the application data** in the Windows uninstaller removes local Agent Connect data (`~/.agent-connect`), WebView2 caches, and stored Windows Credential Manager entries without affecting in-place upgrades.
 
 ### CLI Maintenance (`acr`)
 
@@ -364,6 +365,7 @@ acr layout import guildhouse-layout.json
 - **Companion says "previous process may still be running" (`OWN_WRITER_LEASE_HELD`):** Stop the seat or restart the desktop app so the daemon can confirm the previous process tree exited and release the workspace writer lease.
 - **3D campus fails to render ("WebGL is unavailable"):** Update GPU drivers or enable hardware acceleration; on laptops with dual GPUs, switching **Graphics & GPU budget** to **Balanced** or **GPU Saver** reduces load.
 - **Window hides instead of quitting:** Closing the main window minimizes Agent Connect! Re: Code to the system tray so running turns can finish. Use the **system tray -> Quit** menu to trigger a clean graceful shutdown.
+- **Collecting debug logs (production builds):** Desktop runtime logs, Rust panics, and unhandled frontend errors are written to your OS temp directory under `agent-connect-logs/acr-desktop.log` (rotated to `acr-desktop.prev.log`, capped at 2 x 4 MiB). Set `RUST_LOG=acr_drivers=debug` before launching to increase verbosity.
 
 ## Future Enhancements
 

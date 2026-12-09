@@ -15,7 +15,7 @@
 - **Tauri v2 系统依赖**：
   - **Windows**：Visual Studio C++ Build Tools（MSVC）与 WebView2 Runtime（Windows 10/11 默认预装）。
   - **macOS**：Xcode Command Line Tools（`xcode-select --install`）。
-  - **Linux**：WebKitGTK（`libwebkit2gtk-4.1-dev`）、`libappindicator3-dev` 或 `libayatana-appindicator3-dev`、`librsvg2-dev`、`pkg-config` 及基础编译工具链。
+  - **Linux**：WebKitGTK（`libwebkit2gtk-4.1-dev`）、`libayatana-appindicator3-dev`、`libxdo-dev`、`librsvg2-dev`、`pkg-config` 及基础编译工具链。
 - **可选（桌面打包）**：`@tauri-apps/cli` 或 `cargo-tauri`。
 - **可选（视觉工具）**：Google Chrome 或 Chromium（可通过 `CHROME_PATH` 指定路径），用于运行 `tools/docs/capture-screenshots.mjs` 和 `tools/rig-film/render.mjs`。
 

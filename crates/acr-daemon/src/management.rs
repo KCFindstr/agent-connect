@@ -79,7 +79,7 @@ impl DaemonHandle {
         let _guard = self.desktop_management_lock.lock().await;
         let seat = self
             .store()
-            .set_managed_seat_availability(seat_id, None, Some(!awake))
+            .set_managed_seat_availability(seat_id, awake.then_some(false), Some(!awake))
             .await?;
         self.runtime().refresh_prompt_queue(&seat.seat_id).await;
         self.runtime().notify_dispatch();
@@ -533,6 +533,13 @@ impl DaemonHandle {
             self.runtime()
                 .interrupt_project_for_trust(project_id)
                 .await?;
+        } else if self
+            .store()
+            .requeue_untrusted_project_inbox(project_id)
+            .await?
+            > 0
+        {
+            self.runtime().notify_dispatch();
         }
         self.runtime()
             .invalidate_project_resume_bindings(project_id)

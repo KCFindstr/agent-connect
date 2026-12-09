@@ -516,7 +516,9 @@ async fn event_permitted_for_scope_live(
 ) -> bool {
     if matches!(
         event,
-        DaemonEvent::HarnessHealthUpdated { .. } | DaemonEvent::HarnessLaunchRejected { .. }
+        DaemonEvent::HarnessHealthUpdated { .. }
+            | DaemonEvent::HarnessSignInUpdated { .. }
+            | DaemonEvent::HarnessLaunchRejected { .. }
     ) {
         return false;
     }
@@ -656,6 +658,7 @@ async fn event_permitted_for_scope_live(
         DaemonEvent::TurnChangesUpdated { .. }
         | DaemonEvent::SeatRewound { .. }
         | DaemonEvent::HarnessHealthUpdated { .. }
+        | DaemonEvent::HarnessSignInUpdated { .. }
         | DaemonEvent::HarnessLaunchRejected { .. } => false,
     }
 }

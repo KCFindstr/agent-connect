@@ -317,6 +317,27 @@ impl SqliteStore {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Re-opens pending inbox messages in `project_id` that were parked solely because the project
+    /// was untrusted, clearing the stale `project_untrusted` reason once the project is trusted.
+    pub async fn requeue_untrusted_project_inbox(&self, project_id: &str) -> CoreResult<u64> {
+        let result = sqlx::query(
+            "UPDATE agent_inbox
+             SET wait_reason = 'debounce', next_start_ms = NULL, drop_reason = NULL
+             WHERE state = 'pending'
+               AND drop_reason = 'project_untrusted'
+               AND target_seat_id IN (SELECT seat_id FROM seat_instances WHERE project_id = ?)
+               AND EXISTS (
+                   SELECT 1 FROM causal_roots c
+                   WHERE c.root_id = agent_inbox.root_id AND c.stopped_at_ms IS NULL
+               )",
+        )
+        .bind(project_id)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(result.rows_affected())
+    }
+
     /// Admits a durable wake. Tokens are spent only when the prompt is ready to send.
     pub async fn enqueue_inbox_wake(
         &self,

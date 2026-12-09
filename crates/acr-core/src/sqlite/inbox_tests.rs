@@ -898,3 +898,40 @@ async fn a_stop_before_acceptance_and_a_retry_keep_the_first_request() {
         .await
         .unwrap());
 }
+
+#[tokio::test]
+async fn trusting_project_requeues_untrusted_waiting_inbox_and_clears_stale_reason() {
+    let store = store().await;
+    message(
+        &store,
+        Some(A),
+        &[B],
+        "notify-untrusted",
+        InboxKind::Notify,
+        "QA-PEER-8842",
+        0,
+    )
+    .await;
+    assert!(store
+        .inbox_wait(B, ChainWaitReason::NextTurn, None, Some("project_untrusted"))
+        .await
+        .unwrap());
+    assert!(store.inbox_seats().await.unwrap().is_empty());
+
+    let requeued = store.requeue_untrusted_project_inbox(POD).await.unwrap();
+    assert_eq!(requeued, 1);
+
+    let seats = store.inbox_seats().await.unwrap();
+    assert_eq!(seats.len(), 1);
+    assert_eq!(seats[0].seat_id, B);
+
+    let (wait_reason, drop_reason): (String, Option<String>) = sqlx::query_as(
+        "SELECT wait_reason, drop_reason FROM agent_inbox WHERE target_seat_id = ? LIMIT 1",
+    )
+    .bind(B)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(wait_reason, "debounce");
+    assert_eq!(drop_reason, None);
+}

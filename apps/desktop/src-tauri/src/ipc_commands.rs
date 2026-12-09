@@ -857,6 +857,49 @@ pub fn get_harness_sign_in_command(harness: acr_core::domain::HarnessKind) -> Op
 }
 
 #[tauri::command]
+pub async fn start_harness_sign_in(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    harness: acr_core::domain::HarnessKind,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<acr_core::harness_health::HarnessSignInResult, CoreRejection> {
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
+    daemon
+        .start_harness_sign_in(&Principal::Desktop, harness, expected_daemon_epoch)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn cancel_harness_sign_in(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    harness: acr_core::domain::HarnessKind,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
+    daemon
+        .cancel_harness_sign_in(&Principal::Desktop, harness, expected_daemon_epoch)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn submit_harness_sign_in_input(
+    window: tauri::WebviewWindow,
+    daemon: State<'_, DaemonHandle>,
+    harness: acr_core::domain::HarnessKind,
+    input: String,
+    expected_daemon_epoch: DaemonEpoch,
+) -> Result<(), CoreRejection> {
+    require_main_window(&window, &daemon, expected_daemon_epoch)?;
+    daemon
+        .submit_harness_sign_in_input(&Principal::Desktop, harness, &input, expected_daemon_epoch)
+        .await
+        .map_err(|err| err.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn inspect_repository(
     path: String,
 ) -> Result<acr_daemon::repository_inspection::RepositoryInspection, CoreRejection> {

@@ -40,22 +40,50 @@ export function buildMentionDirectory(
     });
 }
 
-/** Resolve one typed handle: exact `Name·Pod` first, then a unique bare `Name`. */
-export function resolveMention(token: string, directory: readonly MentionDirectoryEntry[]): MentionDirectoryEntry | null {
+/** Place seats from `preferredProjectId` first while keeping relative order within each group. */
+export function sortMentionDirectory(
+  directory: readonly MentionDirectoryEntry[],
+  preferredProjectId: string | null | undefined,
+): MentionDirectoryEntry[] {
+  if (!preferredProjectId) return [...directory];
+  const mine: MentionDirectoryEntry[] = [];
+  const rest: MentionDirectoryEntry[] = [];
+  for (const entry of directory) {
+    if (entry.seat.projectId === preferredProjectId) mine.push(entry);
+    else rest.push(entry);
+  }
+  return [...mine, ...rest];
+}
+
+/** Resolve one typed handle: exact `Name·Pod` first, then a unique bare `Name` in `preferredProjectId`, then globally. */
+export function resolveMention(
+  token: string,
+  directory: readonly MentionDirectoryEntry[],
+  preferredProjectId?: string | null,
+): MentionDirectoryEntry | null {
   const lower = token.toLowerCase();
   const exact = directory.find((entry) => entry.handle.toLowerCase() === lower);
   if (exact) return exact;
   const bare = directory.filter((entry) => entry.handle.split(MENTION_SEPARATOR)[0]?.toLowerCase() === lower);
-  return bare.length === 1 ? (bare[0] ?? null) : null;
+  if (bare.length === 1) return bare[0] ?? null;
+  if (preferredProjectId && bare.length > 1) {
+    const inProject = bare.filter((entry) => entry.seat.projectId === preferredProjectId);
+    if (inProject.length === 1) return inProject[0] ?? null;
+  }
+  return null;
 }
 
 /** Every distinct seat mentioned in `text`, in order of appearance. */
-export function parseMentions(text: string, directory: readonly MentionDirectoryEntry[]): SeatInstance[] {
+export function parseMentions(
+  text: string,
+  directory: readonly MentionDirectoryEntry[],
+  preferredProjectId?: string | null,
+): SeatInstance[] {
   const seen = new Set<SeatId>();
   const result: SeatInstance[] = [];
   for (const match of text.matchAll(MENTION_PATTERN)) {
     const token = (match[1] ?? "").replace(/[.,!?;:，。！？；：]+$/u, "");
-    const entry = resolveMention(token, directory);
+    const entry = resolveMention(token, directory, preferredProjectId);
     if (entry && !seen.has(entry.seat.seatId)) {
       seen.add(entry.seat.seatId);
       result.push(entry.seat);
@@ -65,7 +93,11 @@ export function parseMentions(text: string, directory: readonly MentionDirectory
 }
 
 /** Leading `@Target` for the composer mention chip. */
-export function leadingMention(text: string, directory: readonly MentionDirectoryEntry[]): MentionDirectoryEntry | null {
+export function leadingMention(
+  text: string,
+  directory: readonly MentionDirectoryEntry[],
+  preferredProjectId?: string | null,
+): MentionDirectoryEntry | null {
   const match = /^\s*@([^\s@]+)/u.exec(text);
-  return match ? resolveMention(match[1] ?? "", directory) : null;
+  return match ? resolveMention(match[1] ?? "", directory, preferredProjectId) : null;
 }

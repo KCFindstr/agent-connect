@@ -510,7 +510,11 @@ export function createCompanionClient(): DaemonClient {
         refreshChat("history");
         return;
       case "daemon_event":
-        if (frame.event.kind === "harness_health_updated" || frame.event.kind === "harness_launch_rejected") return;
+        if (
+          frame.event.kind === "harness_health_updated" ||
+          frame.event.kind === "harness_sign_in_updated" ||
+          frame.event.kind === "harness_launch_rejected"
+        ) return;
         {
           const fence = fencedEventEpoch(frame.event);
           if (fence !== null && fence !== acceptedEpochFloor) return;

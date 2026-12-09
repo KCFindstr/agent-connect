@@ -105,10 +105,8 @@ fn acp_commands_are_scoped_and_edits_wait_for_successful_completion() {
         if entries.len() == 2 && entries.iter().any(|entry| entry.command_id == "skill:report" && entry.arg_hint.as_deref() == Some("task")))));
     state.trusted_commands = false;
     let untrusted = update(&mut state, commands);
-    assert!(untrusted.iter().any(
-        |(_, f)| matches!(&f.event, DriverEvent::CommandCatalogDiscovered { entries }
-        if entries.len() == 1 && entries[0].command_id == "plan")
-    ));
+    assert!(untrusted.iter().any(|(_, f)| matches!(&f.event, DriverEvent::CommandCatalogDiscovered { entries }
+        if entries.len() == 2 && entries.iter().any(|entry| entry.command_id == "skill:report"))));
     let staged = update(
         &mut state,
         json!({"sessionUpdate":"tool_call_update","toolCallId":"tool",

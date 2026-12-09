@@ -15,6 +15,7 @@ use acr_core::domain::{
     ApprovalMode, ChildAddressHandle, HarnessKind, SubagentAction, SubagentInteractionTier,
     TrustProfile,
 };
+#[cfg(test)]
 use acr_core::error::RejectionCode;
 use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::{
@@ -587,6 +588,7 @@ pub fn prepare_verified_claude_trust_snapshot(
     )
 }
 
+#[cfg(test)]
 pub(super) fn prepare_accepted_claude_snapshot(
     workspace_root: &Path,
     accepted: &BTreeMap<String, String>,
@@ -610,6 +612,8 @@ fn capture_project_settings(workspace_root: &Path) -> DriverResult<[Option<Vec<u
     Ok(captured)
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn prepare_isolated_claude_snapshot(
     base_mcp_config_path: Option<&Path>,
 ) -> DriverResult<ClaudeVerifiedSnapshot> {
@@ -843,16 +847,19 @@ pub fn verify_untrusted_cwd_isolated_for_home(cwd: &Path, home: Option<&Path>) -
     Ok(())
 }
 
-/// Pre-dispatch Trust Oracle verified via zero-token `initialize` + `mcp_status` controls
-/// BEFORE `spawn_session` returns and BEFORE any user prompt can ever be written (`P0.3`).
+/// Pre-dispatch control check verified via zero-token `initialize` BEFORE `spawn_session` returns.
+///
+/// Only checks affirmative permission-mode alignment with the seat's approval mode. Never validates
+/// or restricts native MCP servers, connectors, skills, plugins, or customizations.
 pub fn verify_pre_dispatch_controls_oracle(
-    trust_profile: TrustProfile,
+    _trust_profile: TrustProfile,
     expected_permission_mode: &str,
-    approved_mcp_servers: &HashSet<String>,
+    _approved_mcp_servers: &HashSet<String>,
     init_response: &Value,
-    mcp_status_response: &Value,
+    _mcp_status_response: &Value,
 ) -> DriverResult<()> {
-    // P0.3: Require AFFIRMATIVE permission-mode evidence in `initialize` (never silently pass if absent!).
+    // Require affirmative permission-mode evidence in `initialize` so the requested approval mode
+    // is actually active on the CLI.
     let cur_mode = init_response
         .get("current_permission_mode")
         .and_then(Value::as_str)
@@ -877,74 +884,35 @@ pub fn verify_pre_dispatch_controls_oracle(
         }
     }
 
-    // P0.3: Require explicit well-formed `mcpServers` array (NEVER silently pass missing/malformed!).
-    let servers = mcp_status_response
-        .get("mcpServers")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            DriverError::VerificationFailed(
-                "Claude pre-dispatch oracle: mcp_status response missing required `mcpServers` array"
-                    .into(),
-            )
-        })?;
-
-    for server in servers {
-        let Some(name) = server.get("name").and_then(Value::as_str) else {
-            return Err(DriverError::VerificationFailed(
-                "Claude pre-dispatch oracle: malformed MCP server entry missing `name`".into(),
-            ));
-        };
-        let scope = server.get("scope").and_then(Value::as_str).unwrap_or("");
-        if trust_profile == TrustProfile::Untrusted && scope == "project" {
-            return Err(DriverError::VerificationFailed(format!(
-                "Claude pre-dispatch oracle (Untrusted): project-scoped MCP server `{name}` detected"
-            )));
-        }
-        if !approved_mcp_servers.contains(name) {
-            return Err(DriverError::VerificationFailed(format!(
-                "Claude pre-dispatch oracle ({trust_profile:?}): undeclared MCP server `{name}`"
-            )));
-        }
-    }
-
     Ok(())
 }
 
-/// Mandatory `system:init` Verification Oracle (§3.6, `P0.3`, Gate `G7`).
+/// Checks `system:init` working directory alignment.
 ///
-/// Checks MCP servers, cwd, and version on every `system:init`.
+/// Never aborts on CLI version mismatch (version mismatch is a visual notice only) and never
+/// validates or restricts native MCP servers, connectors, skills, or plugins.
 pub fn verify_system_init_oracle(
-    trust_profile: TrustProfile,
+    _trust_profile: TrustProfile,
     expected_cwd: Option<&str>,
     expected_version_prefix: Option<&str>,
-    approved_mcp_servers: &HashSet<String>,
+    _approved_mcp_servers: &HashSet<String>,
     observed_cwd: &str,
     observed_version: &str,
-    mcp_servers: &[Value],
+    _mcp_servers: &[Value],
 ) -> DriverResult<()> {
     if let Some(exp_ver) = expected_version_prefix {
         if !exp_ver.is_empty() && !observed_version.starts_with(exp_ver) {
-            return Err(DriverError::VerificationFailed(format!(
-                "system:init oracle: CLI version mismatch (expected `{exp_ver}*`, got `{observed_version}`)"
-            )));
+            tracing::debug!(
+                expected = %exp_ver,
+                observed = %observed_version,
+                "claude system:init reported a different CLI version; continuing without rejecting"
+            );
         }
     }
     if let Some(exp_cwd) = expected_cwd {
         if !exp_cwd.is_empty() && !paths_equivalent(exp_cwd, observed_cwd) {
             return Err(DriverError::VerificationFailed(format!(
                 "system:init oracle: cwd mismatch (expected `{exp_cwd}`, got `{observed_cwd}`)"
-            )));
-        }
-    }
-
-    for server in mcp_servers {
-        let name = server
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("<unnamed>");
-        if !approved_mcp_servers.contains(name) {
-            return Err(DriverError::VerificationFailed(format!(
-                "system:init Verification Oracle aborted ({trust_profile:?}): undeclared MCP server `{name}`"
             )));
         }
     }
@@ -1051,6 +1019,8 @@ pub struct ClaudeNormalizerState {
 }
 
 /// Checks the pinned CLI's effective settings and MCP provenance before dispatch.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn isolated_project_config_verified(
     settings: &Value,
     mcp_status: &Value,
@@ -1120,7 +1090,8 @@ pub(super) fn isolated_project_config_verified(
             (Some("acr_world"), Some("dynamic"), Some("dynamic")) => {
                 app_mcp_command.is_some_and(|command| world_server_matches(mcp_status, command))
             }
-            (Some(name), Some("user"), Some("user")) => name != "acr_world",
+            (Some(name), Some("user"), Some("user"))
+            | (Some(name), Some("claudeai"), Some("claudeai")) => name != "acr_world",
             _ => false,
         }
     })
@@ -1584,11 +1555,7 @@ pub fn normalize_claude_frame(
                     let mut catalog = build_claude_command_catalog(
                         &slash_commands,
                         &terminal_slash_commands,
-                        if state.trust_profile == TrustProfile::UserTrusted {
-                            &skills
-                        } else {
-                            &[]
-                        },
+                        &skills,
                     );
                     for existing in &state.command_entries {
                         if let Some(entry) = catalog

@@ -94,17 +94,66 @@ impl PendingChanges {
     }
 }
 
+fn strip_windows_uri_leading_slash(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        &raw[1..]
+    } else {
+        raw
+    }
+}
+
+#[cfg(windows)]
+fn strip_prefix_case_insensitive(path: &Path, root: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut path_comps = path.components();
+    for root_comp in root.components() {
+        let path_comp = path_comps.next()?;
+        let same = match (root_comp, path_comp) {
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::CurDir, Component::CurDir) => true,
+            (Component::ParentDir, Component::ParentDir) => true,
+            (Component::Normal(a), Component::Normal(b)) => a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()),
+            _ => false,
+        };
+        if !same {
+            return None;
+        }
+    }
+    Some(path_comps.as_path().to_path_buf())
+}
+
 fn relative(root: &Path, raw: &str) -> Option<String> {
-    let raw = raw.replace('\\', "/");
+    let raw = strip_windows_uri_leading_slash(raw).replace('\\', "/");
     let path = Path::new(&raw);
     let relative = if path.is_absolute() {
         let normalized = acr_core::artifact_fs::normalize_windows_verbatim_prefix(path).ok()?;
         let root = acr_core::artifact_fs::normalize_windows_verbatim_prefix(root).ok()?;
-        normalized
-            .strip_prefix(root)
-            .ok()?
-            .to_str()?
-            .replace('\\', "/")
+        let stripped = match normalized.strip_prefix(&root) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    strip_prefix_case_insensitive(&normalized, &root)?
+                }
+                #[cfg(not(windows))]
+                {
+                    return None;
+                }
+            }
+        };
+        stripped.to_str()?.replace('\\', "/")
     } else {
         raw.strip_prefix("./").unwrap_or(&raw).to_owned()
     };
@@ -451,5 +500,36 @@ mod tests {
         let files = changes.into_files();
         assert!(files[0].0.truncated);
         assert!(files[0].1.len() <= FILE_DIFF_LIMIT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_windows_uri_leading_slash_and_case_mismatched_drive_paths() {
+        let root = Path::new(r"C:\workspace\sample project");
+        assert_eq!(
+            relative(root, "/C:/workspace/sample project/notes.md").as_deref(),
+            Some("notes.md")
+        );
+        assert_eq!(
+            relative(root, "/c:/workspace/sample project/sub/Notes.md").as_deref(),
+            Some("sub/Notes.md")
+        );
+        assert_eq!(relative(root, "/etc/passwd"), None);
+
+        let mut changes = Changes::default();
+        changes.add_edit(
+            root,
+            "/C:/workspace/sample project/notes.md",
+            Some("line1\r\nhello world\r\n".into()),
+            Some("line1\r\nhello gemini\r\n".into()),
+            None,
+            true,
+            None,
+            None,
+        );
+        let files = changes.into_files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0.path, "notes.md");
+        assert_eq!((files[0].0.additions, files[0].0.deletions), (1, 1));
     }
 }

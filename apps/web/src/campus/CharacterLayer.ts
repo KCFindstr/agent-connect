@@ -336,7 +336,7 @@ export class CharacterLayer {
           seatId: seat.seatId,
           autonomyMode: seat.autonomyMode,
           lifecycleState: seat.lifecycleState,
-          userPaused: seat.userAsleep === true,
+          userPaused: seat.userAsleep === true || seat.userPaused === true,
           derivedAnimation: mood,
           hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
           hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
@@ -359,7 +359,12 @@ export class CharacterLayer {
           // Keep Build Mode & work/approval-preempted returns under LIVE per-tick validation inside IdleLifePlanner.
           this.idlePlanner.preemptSeatToReturn(seat.seatId);
         }
-      } else if (!this.idlePlanner.isActive(seat.seatId) && !this.idlePlanner.isReturningHome(seat.seatId) && lead.waypoints.length === 0) {
+      } else if (
+        !this.idlePlanner.isActive(seat.seatId) &&
+        !this.idlePlanner.isReturningHome(seat.seatId) &&
+        !this.idlePlanner.isWalkingToErrand(seat.seatId) &&
+        lead.waypoints.length === 0
+      ) {
         const homeSafe = this.isHomeSafeToSnap(seat.seatId, home);
         const curKey = cellKey(Math.floor(lead.pos.gx), Math.floor(lead.pos.gz));
         const otherOccupied = this.otherLeadOccupiedTiles(seat.seatId);
@@ -554,9 +559,29 @@ export class CharacterLayer {
     this.entities.get(seatId)?.rig.talkFor(seconds);
   }
 
-  /** Walk beside one of `objectIds` (or home), then come back. Ignored unless the seat is Living. */
+  /** Walk beside one of `objectIds`, beside another seat, or home, then come back. */
   requestErrand(seatId: SeatId, target: ErrandTarget): void {
     if (this.entities.has(seatId)) this.idlePlanner.requestErrand(seatId, target);
+  }
+
+  /** Seats that reached an errand destination on the last tick. */
+  takeArrivedErrands(): SeatId[] {
+    return this.idlePlanner.takeArrivedErrands();
+  }
+
+  /** True while any character has active waypoints or a queued/active errand trip. */
+  hasActiveMotion(): boolean {
+    if (this.pendingMoved || this.anyMoved) return true;
+    for (const entity of this.entities.values()) {
+      if (entity.waypoints.length > 0 || entity.air !== null) return true;
+      if (
+        entity.kind === "lead" &&
+        (this.idlePlanner.isWalkingToErrand(entity.seatId) || this.idlePlanner.isOnErrand(entity.seatId))
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // ── drag ──────────────────────────────────────────────────────────────────
@@ -1004,7 +1029,7 @@ export class CharacterLayer {
         seatId: seat.seatId,
         autonomyMode: seat.autonomyMode,
         lifecycleState: seat.lifecycleState,
-        userPaused: seat.userAsleep === true,
+        userPaused: seat.userAsleep === true || seat.userPaused === true,
         derivedAnimation: entity.mood,
         hasActiveTurn: runtime?.activeOperation !== null && runtime?.activeOperation !== undefined,
         hasPendingApproval: (runtime?.pendingApprovals.length ?? 0) > 0,
@@ -1233,7 +1258,12 @@ export class CharacterLayer {
       Math.min(pf.x, ph.x) > width + margin ||
       Math.max(pf.y, ph.y) < -margin ||
       Math.min(pf.y, ph.y) > vh + margin;
-    const frozenOffscreen = entity.offscreen && entity.mood === "idle_sleeping" && !moving && grounded;
+    const awakeForErrand =
+      entity.kind === "lead" &&
+      entity.mood === "idle_sleeping" &&
+      (moving || this.idlePlanner.isOnErrand(entity.seatId));
+    const effectiveMood: DerivedAnimationState = awakeForErrand ? "ready_hot" : entity.mood;
+    const frozenOffscreen = entity.offscreen && effectiveMood === "idle_sleeping" && !moving && grounded;
     if (ctx.sampleLight) rig.applyLighting(ctx.sampleLight(entity.feet, entity.lightSample));
     if (!frozenOffscreen) {
       const visit =
@@ -1246,10 +1276,10 @@ export class CharacterLayer {
         screenVx,
         screenSpeed,
         station: atStation && entity.placement ? { seatedPose: entity.placement.seatedPose, workStyle: entity.placement.workStyle } : null,
-        mood: entity.mood,
+        mood: effectiveMood,
         dragging: false,
         reduceMotion: ctx.reduceMotion,
-        freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: entity.mood }),
+        freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: effectiveMood }),
         visit,
       });
     }

@@ -27,7 +27,7 @@ import type { CompositionHandlers } from "../../../hooks";
 import { useImeGuard, useRegisterFocusScope } from "../../../hooks";
 import { useI18n } from "../../../i18n";
 import type { MentionDirectoryEntry } from "../../../services";
-import { leadingMention } from "../../../services";
+import { leadingMention, sortMentionDirectory } from "../../../services";
 import { originSeatForTarget, useGuildStore, useMentionDirectory, useRuntime, useUiStore } from "../../../stores";
 import type { ScopeOrigin } from "../../../stores/guild/support";
 import { captureScopeOrigin, isScopeOriginActive } from "../../../stores/guild/support";
@@ -222,7 +222,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const refreshWhiteboard = useGuildStore((state) => state.refreshWhiteboard);
   const setMentionTarget = useGuildStore((state) => state.setMentionTarget);
   const enterToSend = useUiStore((state) => state.enterToSend);
-  const directory = useMentionDirectory();
+  const rawDirectory = useMentionDirectory();
   const fileMentions = useGuildStore((state) => state.capabilities.fileMentions);
   // Kept with the draft, so a panel that closes or remounts still sends what was picked.
   const picked = draftState.mentions;
@@ -232,6 +232,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   const options = runtime?.promptOptions ?? null;
   const running = runtime?.activeOperation != null && talks;
   const projectId = target.kind === "project_talk" ? target.projectId : (snapshot?.seats.find(({ seatId }) => seatId === originSeatId)?.projectId ?? null);
+  const directory = useMemo(() => sortMentionDirectory(rawDirectory, projectId), [rawDirectory, projectId]);
   // The project's pinned artifacts, searched by `#` and `@` (loaded on first use).
   const pinned = useGuildStore((state) => (projectId === null ? undefined : state.whiteboardsByProject[projectId]?.artifacts));
   // Picked and dropped files inside this agent's project stay where they are, as mentions.
@@ -301,7 +302,7 @@ export function useComposer({ target, commandSeatId, surface, onSubmitted, onEsc
   }, [dismissed, ambiguous, token, commandSeatId, catalog, runnable, directory, files, truncated, pinned, completions]);
   const itemCount = suggestions === null ? 0 : suggestions.items.length + (suggestions.kind === "mention" ? suggestions.artifacts.length + suggestions.files.length : 0);
   const safeIndex = itemCount === 0 ? 0 : Math.min(activeIndex, itemCount - 1);
-  const leadingAgentMention = useMemo(() => leadingMention(value, directory), [value, directory]);
+  const leadingAgentMention = useMemo(() => leadingMention(value, directory, projectId), [value, directory, projectId]);
 
   // Live campus spotlight: hovered / highlighted pick first, then the leading @Target.
   const highlighted = suggestions?.kind === "mention" ? suggestions.items[safeIndex] : undefined;

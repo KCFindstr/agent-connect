@@ -22,6 +22,25 @@ pub enum DaemonEvent {
         daemon_epoch: DaemonEpoch,
         health: Vec<acr_core::harness_health::HarnessHealth>,
     },
+    HarnessSignInUpdated {
+        daemon_epoch: DaemonEpoch,
+        harness: acr_core::domain::HarnessKind,
+        phase: acr_core::harness_health::HarnessSignInPhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_url: Option<String>,
+        #[serde(default)]
+        auto_open_url: bool,
+        #[serde(default)]
+        accepts_code_input: bool,
+        #[serde(default)]
+        needs_input: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     PromptQueueUpdated {
         daemon_epoch: DaemonEpoch,
         seat_id: SeatId,

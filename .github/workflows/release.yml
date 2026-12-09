@@ -44,7 +44,7 @@ on:
         description: "Mark the GitHub Release as a prerelease"
         required: false
         type: boolean
-        default: false
+        default: true
       draft:
         description: "Create the GitHub Release as a draft"
         required: false
@@ -213,7 +213,7 @@ jobs:
             build-essential \
             curl \
             file \
-            libappindicator3-dev \
+            libayatana-appindicator3-dev \
             libdbus-1-dev \
             libgtk-3-dev \
             libjavascriptcoregtk-4.1-dev \
@@ -221,6 +221,7 @@ jobs:
             libsoup-3.0-dev \
             libssl-dev \
             libwebkit2gtk-4.1-dev \
+            libxdo-dev \
             patchelf \
             pkg-config \
             wget \
@@ -373,9 +374,11 @@ jobs:
           NOTES_FILE="$(mktemp)"
           trap 'rm -f "$NOTES_FILE"' EXIT
           cat > "$NOTES_FILE" <<EOF
-          ## Agent Connect: Re:Code ${TAG_NAME}
+          ## Agent Connect! Re: Code ${TAG_NAME}
 
-          Cross-platform desktop installers for Windows, macOS (Apple Silicon and Intel), and Linux.
+          > **Alpha Notice:** This is an unstable alpha release. Testing and feedback are welcome, but please avoid running important or production workflows on it.
+
+          Cross-platform desktop installers for Windows (\`.exe\` / \`.msi\`), macOS (Apple Silicon and Intel \`.dmg\`), and Linux (\`.AppImage\` / \`.deb\` / \`.rpm\`).
 
           ### Downloads & Verification
 
@@ -385,7 +388,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt --ignore-missing
           \`\`\`
 
-          To upgrade an existing installation, close Agent Connect: Re:Code and run the new installer for your platform. Your local projects, chat history, and settings are preserved.
+          To upgrade an existing installation, close Agent Connect! Re: Code and run the new installer for your platform. Your local projects, chat history, and settings are preserved.
           EOF
 
           # Re-verify right before publishing that an existing remote tag still resolves to TARGET_SHA.
@@ -404,7 +407,7 @@ jobs:
             echo "Updating existing release ${TAG_NAME}..."
             gh release upload "$TAG_NAME" release-assets/* --clobber
             gh release edit "$TAG_NAME" \
-              --title "Agent Connect: Re:Code ${TAG_NAME}" \
+              --title "Agent Connect! Re: Code ${TAG_NAME}" \
               --prerelease="$IS_PRERELEASE" \
               --draft="$IS_DRAFT"
           else
@@ -419,7 +422,7 @@ jobs:
             gh release create "$TAG_NAME" \
               release-assets/* \
               --target "$TARGET_SHA" \
-              --title "Agent Connect: Re:Code ${TAG_NAME}" \
+              --title "Agent Connect! Re: Code ${TAG_NAME}" \
               --notes-file "$NOTES_FILE" \
               --generate-notes \
               "${CREATE_FLAGS[@]}"

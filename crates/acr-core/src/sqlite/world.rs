@@ -210,13 +210,13 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
     if trimmed.is_empty() {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
-            "project repoPath must be a valid single-line directory path",
+            "Choose a valid folder path.",
         ));
     }
     if trimmed.len() > 4096 {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
-            "project repoPath exceeds 4096 bytes",
+            "That folder path is too long.",
         ));
     }
     let path = Path::new(trimmed);
@@ -224,26 +224,26 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
     if !path.is_absolute() {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
-            "project repoPath must be an absolute directory path",
+            "Enter a full folder path.",
         ));
     }
     let meta = std::fs::symlink_metadata(path).map_err(|_| {
         CoreError::rejected(
             RejectionCode::InvalidInput,
-            "project repoPath does not exist or is inaccessible",
+            "That folder does not exist or could not be opened.",
         )
     })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CoreError::rejected(
             RejectionCode::InvalidInput,
-            "project repoPath must reference an existing non-symlink directory",
+            "Choose an existing folder, not a file or symbolic link.",
         ));
     }
     crate::artifact_fs::reject_symlink_or_reparse_ancestors(path)?;
     let canonical = canonical_repo_path(path).map_err(|_| {
         CoreError::rejected(
             RejectionCode::InvalidInput,
-            "project repoPath could not be canonicalized",
+            "That folder path could not be resolved.",
         )
     })?;
     let plain = canonical
@@ -252,7 +252,7 @@ fn validate_local_repo_path(raw: &str) -> CoreResult<String> {
         .ok_or_else(|| {
             CoreError::rejected(
                 RejectionCode::InvalidInput,
-                "canonical project repoPath must be Unicode and at most 4096 bytes",
+                "That folder path is too long or invalid.",
             )
         })?;
     Ok(plain.to_owned())

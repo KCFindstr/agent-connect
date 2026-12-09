@@ -52,7 +52,7 @@ export function RosterPane({ onFocusSeat }: RosterPaneProps): ReactElement {
           return (
             <section key={pod.id} aria-labelledby={headingId} className="flex flex-col gap-2">
               <header className="flex flex-wrap items-center gap-2">
-                <h3 id={headingId} className="min-w-0 flex-1">
+                <h3 id={headingId} className="min-w-0 flex-1 basis-32">
                   <PodShapeGlyph pod={pod} size={22} showName />
                 </h3>
                 <CollaborationModeChip mode={pod.collaborationMode} size="sm" />

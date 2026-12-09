@@ -474,6 +474,20 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
       {expanded ? (
         <>
           {mode === "rendered" && !fullscreenOpen ? externalBar : null}
+          <div className="mb-1 flex min-h-6 items-center justify-end gap-1">
+            {pinnedChip}
+            <div
+              role="toolbar"
+              aria-label={title}
+              className={cx(
+                "flex items-center gap-0.5 rounded-lg bg-parchment-elevated/95 p-0.5 shadow-xs backdrop-blur-xs",
+                revealOnInteract,
+                hovered && "pointer-events-auto opacity-100",
+              )}
+            >
+              {tools}
+            </div>
+          </div>
           <div className="relative bg-transparent">
             {mode === "rendered" ? (
               <div ref={viewRef} className="bg-transparent" style={{ height }}>
@@ -484,18 +498,6 @@ export function InlineHtmlArtifact({ code, lang, autoExpand, projectId, seatId, 
                 <HighlightedPre code={code} lang={lang || "html"} className="max-h-80" />
               </div>
             )}
-            <div
-              role="toolbar"
-              aria-label={title}
-              className={cx(
-                "absolute end-0 top-0 flex items-center gap-0.5 rounded-lg bg-parchment-elevated/95 p-0.5 shadow-sm backdrop-blur-xs",
-                revealOnInteract,
-                hovered && "pointer-events-auto opacity-100",
-              )}
-            >
-              {pinnedChip}
-              {tools}
-            </div>
           </div>
         </>
       ) : (

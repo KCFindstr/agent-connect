@@ -533,7 +533,7 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       const origin = captureScopeOrigin(get);
       const mentions =
         mentionSeatIds ??
-        parseMentions(trimmed, buildMentionDirectory(snapshot?.seats ?? [], snapshot?.projects ?? [])).map((seat) => seat.seatId);
+        parseMentions(trimmed, buildMentionDirectory(snapshot?.seats ?? [], snapshot?.projects ?? []), projectId).map((seat) => seat.seatId);
       try {
         const post = await origin.client.postWhiteboardMessage({
           projectId,

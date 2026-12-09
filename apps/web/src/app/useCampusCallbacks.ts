@@ -11,7 +11,7 @@ import { nextRot, normalizeRot } from "../campus/IsoMath";
 import { ringQuestBell } from "../features/actions";
 import { handleCharacterDrop } from "../features/drag-guard";
 import { isProjectAnchorKind } from "../services";
-import { seatApprovals, useGuildStore, useUiStore } from "../stores";
+import { seatApprovals, useAgentPresence, useGuildStore, useUiStore } from "../stores";
 
 function placeFromBuildMode(preview: BuildPlacementPreview): void {
   const ui = useUiStore.getState();
@@ -56,6 +56,7 @@ export function useCampusCallbacks(): CampusActionCallbacks {
         else if (seat) ui().openInspector(seat.seatId, { childId: null });
       },
       onCharacterDrop: handleCharacterDrop,
+      onSeatErrandArrived: (seatId) => useAgentPresence.getState().flushDeferredSpeech(seatId),
       onBuildPlace: placeFromBuildMode,
       onBuildPickUp: (objectId) => {
         const object = guild().snapshot?.objects.find((candidate) => candidate.id === objectId);

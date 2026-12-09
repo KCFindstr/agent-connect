@@ -2,13 +2,14 @@
 import type { ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 import { CircleCheck, CircleDashed, LoaderCircle, MessageCircle, Send } from "lucide-react";
 import type { ReactElement, ReactNode } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useImeGuard } from "../../hooks";
 import { useI18n } from "../../i18n";
 import type { ChatEntry } from "../../services";
 import { newClientRequestId, seatThreadKey } from "../../services";
 import { findRuntime, healthFor, useGuildStore, useHarnessHealth, useUiStore } from "../../stores";
+import type { SetupTestRun } from "../../stores/setupWizardStore";
 import { useSetupWizard } from "../../stores/setupWizardStore";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildTextField, cx } from "../../ui";
 import { LaunchRejectionNote, MANAGED_HARNESSES, isUsable } from "../harness";
@@ -31,6 +32,23 @@ const TEST_PHASE_LABEL = {
   unconfirmed: "setup.test.unconfirmed",
 } as const satisfies Record<TestPhase, string>;
 
+function resolveRunProgress(
+  run: SetupTestRun,
+  thread: readonly ChatEntry[],
+  pending: boolean,
+  queued: boolean,
+  activeTurnId?: string | null,
+) {
+  const hasLivePrompt = thread.some(
+    (entry) => entry.kind === "message" && entry.author === "human" && entry.clientRequestId === run.clientRequestId,
+  );
+  if (!hasLivePrompt && !pending && !queued && activeTurnId === undefined && run.lastPhase !== undefined) {
+    return { phase: run.lastPhase, text: run.lastText ?? "" };
+  }
+  const accepted = run.admission === undefined ? null : run.admission?.accepted ?? false;
+  return testProgress(run.clientRequestId, accepted, thread, pending, queued, activeTurnId);
+}
+
 function useTestProgress(projectId: ProjectPod["id"] | undefined) {
   const run = useSetupWizard((state) => state.testRun?.projectId === projectId ? state.testRun : null);
   const thread = useGuildStore((state) => run ? state.chatByThread[seatThreadKey(run.seatId)] ?? NO_THREAD : NO_THREAD);
@@ -39,8 +57,19 @@ function useTestProgress(projectId: ProjectPod["id"] | undefined) {
   const pending = operation !== null && (runtime?.pendingApprovals.length ?? 0) > 0;
   const queue = useQueuedPrompts(run?.seatId ?? null);
   const queued = queue.some(({ operationId }) => operationId === run?.admission?.operationId);
-  const accepted = run?.admission === undefined ? null : run.admission?.accepted ?? false;
-  return { run, progress: run ? testProgress(run.clientRequestId, accepted, thread, pending, queued, operation?.harnessTurnId) : null };
+  const progress = run ? resolveRunProgress(run, thread, pending, queued, operation?.harnessTurnId) : null;
+  useEffect(() => {
+    if (!run || !progress) return;
+    if (
+      progress.phase === "answered" ||
+      progress.phase === "failed" ||
+      progress.phase === "interrupted" ||
+      progress.phase === "unconfirmed"
+    ) {
+      useSetupWizard.getState().recordTestRunOutcome(run.seatId, run.clientRequestId, progress.phase, progress.text);
+    }
+  }, [run, progress?.phase, progress?.text]);
+  return { run, progress };
 }
 
 export function TestStep({ pod }: AgentStepProps): ReactElement {
@@ -64,12 +93,14 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
     if (seat === null || busy || prompt.trim() === "") return;
     clearRejection(seat.seatId);
     const clientRequestId = newClientRequestId();
-    const started = { projectId: pod.id, seatId: seat.seatId, clientRequestId };
-    useSetupWizard.setState({ testRun: started });
+    const started: SetupTestRun = { projectId: pod.id, seatId: seat.seatId, clientRequestId };
+    useSetupWizard.getState().recordTestRun(started);
     const admission = await submitPrompt({ kind: "seat", seatId: seat.seatId }, prompt, { clientRequestId }).catch(() => null);
-    useSetupWizard.setState((state) =>
-      state.testRun?.clientRequestId === clientRequestId ? { testRun: { ...started, admission } } : state,
-    );
+    const current = useSetupWizard.getState();
+    const existing = current.testRunsBySeat[seat.seatId];
+    if (existing?.clientRequestId === clientRequestId) {
+      useSetupWizard.getState().recordTestRun({ ...existing, admission });
+    }
   };
 
   if (pod.repoPath === null || seat === null) {
@@ -154,12 +185,41 @@ function SummaryRow({ done, label, children }: { done: boolean; label: string; c
 export function FinishStep({ pod }: { pod: ProjectPod | null }): ReactElement {
   const { t } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
+  const chatByThread = useGuildStore((state) => state.chatByThread);
   const health = useHarnessHealth((state) => state.health);
+  const testRunsBySeat = useSetupWizard((state) => state.testRunsBySeat);
   const seats = podSeats(snapshot, pod?.id ?? null);
   const usable = MANAGED_HARNESSES.filter((harness) => isUsable(healthFor(health, harness)));
   const asleep = (seat: SeatInstance): boolean => health !== null && seat.harness !== "byok" && !isUsable(healthFor(health, seat.harness));
   const { progress } = useTestProgress(pod?.id);
-  const passed = progress?.phase === "answered";
+  const seatResults = pod
+    ? seats
+        .map((seat) => {
+          const run = testRunsBySeat[seat.seatId];
+          if (!run || run.projectId !== pod.id) return null;
+          const thread = chatByThread[seatThreadKey(run.seatId)] ?? NO_THREAD;
+          const runtime = findRuntime(snapshot, run.seatId);
+          const operation = runtime?.activeOperation?.clientRequestId === run.clientRequestId ? runtime.activeOperation : null;
+          const pending = operation !== null && (runtime?.pendingApprovals.length ?? 0) > 0;
+          const result = resolveRunProgress(run, thread, pending, false, operation?.harnessTurnId);
+          return { seat, run, result };
+        })
+        .filter((entry): entry is { seat: SeatInstance; run: SetupTestRun; result: NonNullable<typeof progress> } => entry !== null)
+    : [];
+  useEffect(() => {
+    for (const { seat, run, result } of seatResults) {
+      if (
+        result.phase === "answered" ||
+        result.phase === "failed" ||
+        result.phase === "interrupted" ||
+        result.phase === "unconfirmed"
+      ) {
+        useSetupWizard.getState().recordTestRunOutcome(seat.seatId, run.clientRequestId, result.phase, result.text);
+      }
+    }
+  }, [seatResults]);
+  const singleResult = seatResults[0]?.result ?? progress;
+  const passed = seatResults.length > 0 ? seatResults.some(({ result }) => result.phase === "answered") : singleResult?.phase === "answered";
   const configured = usable.length > 0 && pod !== null && pod.repoPath !== null && seats.length > 0 && !seats.some(asleep);
   return (
     <StepFrame heading={t(!configured ? "setup.finish.headingPartial" : passed ? "setup.finish.heading" : "setup.finish.summary")} body={t("setup.finish.again")}>
@@ -191,7 +251,20 @@ export function FinishStep({ pod }: { pod: ProjectPod | null }): ReactElement {
           )}
         </SummaryRow>
         <SummaryRow done={passed} label={t("setup.finish.test")}>
-          {t(passed ? "setup.finish.testPassed" : progress === null ? "setup.finish.testSkipped" : TEST_PHASE_LABEL[progress.phase])}
+          {seatResults.length > 1 ? (
+            <span className="flex min-w-0 flex-wrap gap-x-3 gap-y-1">
+              {seatResults.map(({ seat, result }) => (
+                <span key={seat.seatId} className="inline-flex items-center gap-1.5">
+                  <span className="font-bold text-ink">{seat.displayName}</span>
+                  <GuildBadge size="sm" tone={result.phase === "answered" ? "mint" : result.phase === "failed" || result.phase === "interrupted" ? "rose" : "sky"}>
+                    {t(result.phase === "answered" ? "setup.finish.testPassed" : TEST_PHASE_LABEL[result.phase])}
+                  </GuildBadge>
+                </span>
+              ))}
+            </span>
+          ) : (
+            t(passed ? "setup.finish.testPassed" : singleResult === null ? "setup.finish.testSkipped" : TEST_PHASE_LABEL[singleResult.phase])
+          )}
         </SummaryRow>
       </dl>
     </StepFrame>

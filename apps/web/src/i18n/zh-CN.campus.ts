@@ -289,9 +289,9 @@ export const zhCNCampus = {
   "whiteboard.quests.transitionsUnavailable": "当前连接暂不支持更改任务状态。",
 
   // ── showcase ──────────────────────────────────────────────
-  "showcase.projectSettings.changed": "项目设置已更改。代理运行时会停用这些设置。",
-  "showcase.projectSettings.unreadable": "无法读取项目设置。代理运行时会停用这些设置。",
-  "showcase.projectSettings.accept": "使用新设置",
+  "showcase.projectSettings.changed": "自上次检查以来，项目设置文件已更改。需要时可查看并确认。",
+  "showcase.projectSettings.unreadable": "无法读取项目设置文件以进行检查。",
+  "showcase.projectSettings.accept": "标记为已检查",
   "showcase.projectSettings.stale": "项目设置文件再次更改。",
   "showcase.subtitle": "每个公会项目与它的成员，一览无余",
   "showcase.operation": "项目编辑",
@@ -502,6 +502,9 @@ export const zhCNCampus = {
   "projectTalk.mode.notify": "通知",
   "projectTalk.mode.ask": "询问",
   "projectTalk.mode.handoff": "交接",
+  "projectTalk.mode.answer": "回复",
+  "projectTalk.coordinatorPaused": "{name} 已暂停，项目对话中的消息会等待其恢复后再处理。",
+  "projectTalk.resumeCoordinator": "恢复",
   "projectTalk.budgetExhausted": "唤醒额度已用完，已作为留言送达。",
   "projectTalk.crossProject": "跨项目消息：需要先获得授权",
   "projectTalk.repo": "代码仓库",

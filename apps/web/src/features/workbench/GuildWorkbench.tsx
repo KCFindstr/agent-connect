@@ -10,7 +10,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import { useViewport } from "../../hooks";
 import { useI18n } from "../../i18n";
-import { useUiStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 import { PanelResizeHandle, cx, useResizableWidth } from "../../ui";
 import { WorkbenchActivityRail } from "./WorkbenchActivityRail";
 import { WorkbenchColumnGroup } from "./WorkbenchColumnGroup";
@@ -253,6 +253,10 @@ export function GuildWorkbench({ onFocusSeat, onFocusCampusSeat, onFocusProject 
     [onFocusSeat, onFocusCampusSeat, onFocusProject],
   );
   useDockedColumnFit();
+  const hydratedSnapshot = useGuildStore((state) => (state.hydration === "ready" ? state.snapshot : null));
+  useEffect(() => {
+    if (hydratedSnapshot) useUiStore.getState().pruneWorkbenchForSnapshot(hydratedSnapshot);
+  }, [hydratedSnapshot]);
 
   if (!visible) return null;
   return (

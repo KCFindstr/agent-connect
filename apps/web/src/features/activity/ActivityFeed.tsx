@@ -24,6 +24,7 @@ import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
 import { useActivityStore } from "../../stores/activityStore";
 import { seatNoticeCode, seatNoticeText } from "../../services/seatNotices";
@@ -116,6 +117,48 @@ interface ActivityCardProps {
   onJump: (() => void) | null;
 }
 
+const WAKE_WAIT_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  project_untrusted: "activity.wakeDetail.project_untrusted",
+  stopped: "activity.wakeDetail.stopped",
+  asleep: "activity.wakeDetail.asleep",
+  wakes_off: "activity.wakeDetail.wakes_off",
+  busy: "activity.wakeDetail.busy",
+  debounce: "activity.wakeDetail.debounce",
+  rate: "activity.wakeDetail.rate",
+  silent: "activity.wakeDetail.silent",
+  retired: "activity.wakeDetail.retired",
+  project_orphaned: "activity.wakeDetail.project_orphaned",
+};
+
+const TURN_OUTCOME_DETAILS: Readonly<Record<string, TranslationKey>> = {
+  completed: "activity.turnOutcome.completed",
+  interrupted: "activity.turnOutcome.interrupted",
+  failed: "activity.turnOutcome.failed",
+  rejected: "activity.turnOutcome.rejected",
+  indeterminate: "activity.turnOutcome.indeterminate",
+};
+
+function formatActivityDetail(
+  entry: ActivityWireEntry,
+  pod: ProjectPod | null,
+  t: (key: TranslationKey) => string,
+): string | null {
+  const raw = entry.detail?.trim() ?? "";
+  if (!raw) return null;
+  if (entry.kind === "agent_wake_waiting") {
+    if (raw === "project_untrusted" && pod?.trusted) {
+      return t("activity.wakeDetail.project_untrusted_resolved");
+    }
+    const key = WAKE_WAIT_DETAILS[raw];
+    if (key) return t(key);
+  }
+  if (entry.kind === "turn_completed") {
+    const directOutcome = TURN_OUTCOME_DETAILS[raw.toLowerCase()];
+    if (directOutcome) return t(directOutcome);
+  }
+  return raw;
+}
+
 function ActivityCard({
   entry,
   seat,
@@ -127,6 +170,7 @@ function ActivityCard({
 }: ActivityCardProps): ReactElement {
   const { t } = useI18n();
   const notice = entry.kind === "seat_notice" ? seatNoticeCode(entry.title) : null;
+  const detailText = notice ? null : formatActivityDetail(entry, pod, t);
   const tone = activityToneOf(entry.kind);
   const cta = onJump && jump ? jump : null;
   // The CTA already names its target, so the metadata strip drops that name instead of truncating it twice.
@@ -159,9 +203,9 @@ function ActivityCard({
 
         <p className="text-[13px] leading-snug font-bold text-ink">{notice ? seatNoticeText(t, notice) : entry.title}</p>
 
-        {!notice && entry.detail ? (
-          <p className="truncate text-[12px] leading-snug text-ink-muted" title={entry.detail}>
-            {entry.detail}
+        {detailText ? (
+          <p className="truncate text-[12px] leading-snug text-ink-muted" title={detailText}>
+            {detailText}
           </p>
         ) : null}
 

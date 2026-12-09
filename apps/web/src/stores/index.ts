@@ -38,7 +38,7 @@ export { selectLocale } from "./localeActions";
 export { SOUND_EVENTS, SOUND_OPTIONS, chimeFor, getSoundChoices, parseSoundChoices, playBuildSound, playSound, setSoundChoice } from "./soundChoices";
 export type { SoundChoice, SoundChoices, SoundEvent, SoundOption } from "./soundChoices";
 
-export { probeHarnesses } from "./harnessHealthActions";
+export { cancelHarnessSignIn, probeHarnesses, startHarnessSignIn, submitHarnessSignInInput } from "./harnessHealthActions";
 export { healthFor, launchRejectionText, useHarnessHealth } from "./harnessHealthStore";
 
 export { useAgentPresence } from "./agentPresenceStore";

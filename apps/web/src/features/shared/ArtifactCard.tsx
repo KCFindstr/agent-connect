@@ -220,7 +220,10 @@ export function ArtifactCard({
         <span className="min-w-0 break-words font-mono">
           {producer !== null
             ? t("artifacts.generated", { producer })
-            : t("artifacts.repo", { branch: branch ?? "-", commit: (commit ?? "").slice(0, 8) || "-" })}
+            : t("artifacts.repo", {
+                branch: branch ?? "-",
+                commit: commit && /^[0-9a-f]{9,}$/i.test(commit) ? commit.slice(0, 8) : (commit || "-"),
+              })}
           {" · "}
           <BreakablePath path={relPath} />
         </span>

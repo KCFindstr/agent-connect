@@ -83,9 +83,9 @@ function CatalogThumbnail({ item, theme }: { item: BuildCatalogItem; theme: Guil
     return (
       <span
         aria-hidden="true"
-        className="grid size-12 place-items-center rounded-xl border border-gold/40 bg-vellum text-ink-soft"
+        className="grid size-10 place-items-center rounded-xl border border-gold/40 bg-vellum text-ink-soft"
       >
-        <Package size={22} strokeWidth={2.2} />
+        <Package size={20} strokeWidth={2.2} />
       </span>
     );
   }
@@ -97,7 +97,7 @@ function CatalogThumbnail({ item, theme }: { item: BuildCatalogItem; theme: Guil
       draggable={false}
       decoding="async"
       onError={onError}
-      className="size-14 object-contain"
+      className="size-11 object-contain"
     />
   );
 }
@@ -131,7 +131,7 @@ function CatalogButton({
         disabled={isDisabled}
         onClick={onPick}
         className={cx(
-          "pcr-catalog-tile relative grid size-16 flex-none place-items-center p-1",
+          "pcr-catalog-tile relative grid size-13 flex-none place-items-center p-1",
           isDisabled && "cursor-not-allowed opacity-55 grayscale",
         )}
       >
@@ -587,10 +587,10 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
       flourishes={false}
       role="toolbar"
       aria-label={t("build.title")}
-      className="pointer-events-auto max-w-full overflow-visible shadow-xl"
-      bodyClassName="flex flex-col gap-1.5 px-3 py-2"
+      className="pointer-events-auto min-w-0 max-w-full overflow-visible shadow-xl"
+      bodyClassName="flex min-w-0 flex-col gap-1 px-2.5 py-1.5"
     >
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <GuildAssetIcon name="build" size={20} />
         <span className="pcr-display text-[13px] text-ink">{t("build.title")}</span>
         <div
@@ -631,7 +631,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
           {t("build.unavailable")}
         </p>
       )}
-      <div role="group" aria-label={t("build.catalog")} className="pcr-no-scrollbar flex flex-none gap-2 overflow-x-auto px-1 pt-1.5 pb-1.5">
+      <div role="group" aria-label={t("build.catalog")} className="pcr-no-scrollbar flex min-w-0 flex-none gap-1.5 overflow-x-auto px-0.5 py-1">
         {visibleItems.map((item) => (
           <CatalogButton
             key={item.assetId}
@@ -644,9 +644,9 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
           />
         ))}
       </div>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-1">
         <GuildButton
-          size="sm"
+          size="xs"
           variant="ghost"
           leadingIcon={<RotateCw />}
           disabled={!draft || isTileBrush || !canMutate}
@@ -656,20 +656,20 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         >
           {t("build.rotate")}
           {draft && !isTileBrush ? (
-            <GuildBadge size="sm" tone="sky" variant="solid" aria-hidden="true" className="min-w-[2.25rem] justify-center font-mono">
+            <GuildBadge size="sm" tone="sky" variant="solid" aria-hidden="true" className="min-w-[2.1rem] justify-center font-mono">
               {t(facingLabelKey(draft.rot))}
             </GuildBadge>
           ) : null}
           <kbd className="font-mono text-[10px] opacity-70">R</kbd>
         </GuildButton>
-        <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("build.undo")} (Ctrl+Z)`} aria-keyshortcuts="Control+Z" disabled={!canUndo || !canMutate} onClick={undo}>
+        <GuildButton size="xs" variant="ghost" iconOnly aria-label={`${t("build.undo")} (Ctrl+Z)`} aria-keyshortcuts="Control+Z" disabled={!canUndo || !canMutate} onClick={undo}>
           <Undo2 />
         </GuildButton>
-        <GuildButton size="sm" variant="ghost" iconOnly aria-label={`${t("build.redo")} (Ctrl+Y)`} aria-keyshortcuts="Control+Y" disabled={!canRedo || !canMutate} onClick={redo}>
+        <GuildButton size="xs" variant="ghost" iconOnly aria-label={`${t("build.redo")} (Ctrl+Y)`} aria-keyshortcuts="Control+Y" disabled={!canRedo || !canMutate} onClick={redo}>
           <Redo2 />
         </GuildButton>
         {moving ? (
-          <GuildButton size="sm" variant="rose" leadingIcon={sendsToStorage ? <Archive /> : <Trash2 />} disabled={!canMutate} onClick={remove}>
+          <GuildButton size="xs" variant="rose" leadingIcon={sendsToStorage ? <Archive /> : <Trash2 />} disabled={!canMutate} onClick={remove}>
             {sendsToStorage ? t("build.sendToStorage") : t("build.remove")}
           </GuildButton>
         ) : null}
@@ -677,7 +677,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         <div ref={layoutsWrapRef}>
           <GuildButton
             ref={layoutsTriggerRef}
-            size="sm"
+            size="xs"
             variant="ghost"
             leadingIcon={<LayoutGrid />}
             trailingIcon={<ChevronDown size={13} className={cx("transition-transform duration-200", layoutsOpen && "rotate-180")} />}
@@ -774,7 +774,7 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
         <div ref={expandWrapRef}>
           <GuildButton
             ref={expandTriggerRef}
-            size="sm"
+            size="xs"
             variant="ghost"
             leadingIcon={<Expand />}
             trailingIcon={<ChevronDown size={13} className={cx("transition-transform duration-200", expandOpen && "rotate-180")} />}
@@ -865,17 +865,17 @@ export function BuildModeDock({ campusReady = true }: BuildModeDockProps): React
             </div>
           ) : null}
         </div>
-        <span className="mx-1 h-6 w-px bg-gold/50" aria-hidden="true" />
+        <span className="mx-0.5 h-5 w-px bg-gold/50" aria-hidden="true" />
         <GuildTooltip content={t("build.creativeHint")} side="top">
           <span>
             <GuildToggle size="sm" tone="lavender" checked={creative} disabled={!canMutate} onChange={setCreative} label={<span className="inline-flex items-center gap-1"><Sparkles size={13} aria-hidden="true" />{t("build.creative")}</span>} />
           </span>
         </GuildTooltip>
-        <GuildButton size="sm" variant="wood" leadingIcon={<Archive />} onClick={() => ui().setProjectStorageOpen(true)} className="relative overflow-visible">
+        <GuildButton size="xs" variant="wood" leadingIcon={<Archive />} onClick={() => ui().setProjectStorageOpen(true)} className="relative overflow-visible">
           {t("build.storage.title")}
           {orphanCount > 0 ? <CountBubble count={orphanCount} className="absolute -top-1.5 -right-1.5" /> : null}
         </GuildButton>
-        <GuildButton size="sm" variant="mint" leadingIcon={<Check />} onClick={() => ui().setBuildMode(false)} className="ms-auto">
+        <GuildButton size="xs" variant="mint" leadingIcon={<Check />} onClick={() => ui().setBuildMode(false)} className="ms-auto">
           {t("build.done")}
         </GuildButton>
       </div>

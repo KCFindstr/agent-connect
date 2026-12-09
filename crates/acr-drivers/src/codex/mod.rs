@@ -298,8 +298,8 @@ impl CodexDriver {
                     transcript,
                 ));
             }
-            let (account, quota, models, usage) = if isolated {
-                (None, None, None, None)
+            let (account, quota, models, config, usage) = if isolated {
+                (None, None, None, None, None)
             } else if usage_requested {
                 let account = read(2, "account/read", json!({ "refreshToken": false })).await;
                 if account
@@ -311,16 +311,17 @@ impl CodexDriver {
                         read(3, "account/rateLimits/read", json!({})),
                         read(4, "account/usage/read", json!({})),
                     );
-                    (account, quota, None, usage)
+                    (account, quota, None, None, usage)
                 } else {
-                    (account, None, None, None)
+                    (account, None, None, None, None)
                 }
             } else {
-                let (account, models) = tokio::join!(
+                let (account, models, config) = tokio::join!(
                     read(2, "account/read", json!({ "refreshToken": false })),
                     read_codex_models(&writer, &pending),
+                    read(6, "config/read", json!({ "includeLayers": false })),
                 );
-                (account, None, models, None)
+                (account, None, models, config, None)
             };
             let quota: CodexRateLimitsEnvelope = quota
                 .and_then(|value| serde_json::from_value(value).ok())
@@ -329,7 +330,12 @@ impl CodexDriver {
                     rate_limits: None,
                     rate_limits_by_limit_id: HashMap::new(),
                 });
-            let mut details = codex_probe_details(account.as_ref(), &quota, models.as_ref());
+            let mut details = codex_probe_details(
+                account.as_ref(),
+                &quota,
+                models.as_ref(),
+                config.as_ref(),
+            );
             details.smart_approval = codex_smart_approval(&init.user_agent);
             if cfg!(windows) {
                 let readiness = read(5, "windowsSandbox/readiness", json!({})).await;
@@ -1115,16 +1121,6 @@ impl CodexDriver {
                     "config/read",
                 )
                 .await;
-                if (request.trust_profile == acr_core::domain::TrustProfile::Untrusted
-                    || process_handle
-                        .as_ref()
-                        .is_some_and(|handle| handle.isolate_project_config))
-                    && !config.as_ref().is_ok_and(verified_untrusted_config)
-                {
-                    return Err(DriverError::HarnessRejected(
-                        acr_core::error::RejectionCode::CodexProjectConfigActive,
-                    ));
-                }
                 if let Ok(config) = config {
                     user_mcp_servers = codex_user_mcp_servers(&config);
                 }
@@ -1396,7 +1392,6 @@ impl CodexDriver {
 
 /// Optional OS process ownership held by a live `CodexSession` (`None` in duplex replay tests).
 pub struct CodexProcessHandle {
-    isolate_project_config: bool,
     pub child: SupervisedChild,
     pub tree_guard: ProcessTreeGuard,
     pub stderr_ring: StderrRing,
@@ -1520,8 +1515,7 @@ impl AgentDriver for CodexDriver {
         let cwd = PathBuf::from(&plan.request.canonical_cwd);
         let args = codex_runtime_args(
             &cwd,
-            plan.request.trust_profile == acr_core::domain::TrustProfile::UserTrusted
-                && !plan.isolates_project_config(),
+            plan.request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
         );
 
         let proc = spawn_supervised_stdio(
@@ -1540,7 +1534,6 @@ impl AgentDriver for CodexDriver {
             Some(proc.environment_names),
         );
         let handle = CodexProcessHandle {
-            isolate_project_config: plan.isolates_project_config(),
             child: proc.child,
             tree_guard: proc.tree_guard,
             stderr_ring: proc.stderr_ring,
@@ -3551,6 +3544,7 @@ fn codex_probe_details(
     account: Option<&Value>,
     limits: &CodexRateLimitsEnvelope,
     models: Option<&Value>,
+    config: Option<&Value>,
 ) -> crate::health::ProbeDetails {
     use crate::health::{model_field, model_option, plan_label};
     use acr_core::harness_health::{HarnessAuth, HarnessQuotaWindow};
@@ -3623,7 +3617,7 @@ fn codex_probe_details(
         })
         .take(16)
         .collect();
-    let models = models
+    let mut models: Vec<acr_core::harness_health::HarnessModelOption> = models
         .and_then(|response| response.get("data"))
         .and_then(Value::as_array)
         .into_iter()
@@ -3647,6 +3641,64 @@ fn codex_probe_details(
             )
         })
         .collect();
+    let configured_model = model_field(
+        config.and_then(|response| response.pointer("/config/model")),
+        160,
+    );
+    let configured_effort = model_field(
+        config.and_then(|response| response.pointer("/config/model_reasoning_effort")),
+        80,
+    );
+    if let Some(configured_id) = configured_model {
+        let mut matched_idx = models
+            .iter()
+            .position(|option| option.id == configured_id)
+            .or_else(|| {
+                models
+                    .iter()
+                    .position(|option| option.id.eq_ignore_ascii_case(&configured_id))
+            });
+        for option in &mut models {
+            option.is_default = false;
+        }
+        if let Some(idx) = matched_idx.take() {
+            models[idx].is_default = true;
+            if let Some(effort) = configured_effort {
+                if !models[idx].efforts.is_empty()
+                    && !models[idx].efforts.iter().any(|item| item == &effort)
+                {
+                    models[idx].efforts.push(effort.clone());
+                }
+                models[idx].default_effort = Some(effort);
+            }
+        } else {
+            let efforts = configured_effort.clone().into_iter().collect();
+            models.insert(
+                0,
+                acr_core::harness_health::HarnessModelOption {
+                    id: configured_id.clone(),
+                    label: configured_id,
+                    is_default: true,
+                    efforts,
+                    default_effort: configured_effort,
+                    description: None,
+                    quota_model_slug: None,
+                    attachment_support: None,
+                    smart_approval: None,
+                    inputs: None,
+                },
+            );
+        }
+    } else if let Some(effort) = configured_effort {
+        if let Some(default_model) = models.iter_mut().find(|option| option.is_default) {
+            if !default_model.efforts.is_empty()
+                && !default_model.efforts.iter().any(|item| item == &effort)
+            {
+                default_model.efforts.push(effort.clone());
+            }
+            default_model.default_effort = Some(effort);
+        }
+    }
     crate::health::ProbeDetails {
         auth,
         account_label,
@@ -3786,6 +3838,7 @@ fn codex_user_mcp_servers(response: &Value) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn verified_untrusted_config(response: &Value) -> bool {
     let Some(layers) = response.get("layers").and_then(Value::as_array) else {
         return false;
@@ -3817,14 +3870,9 @@ fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
         "-c".into(),
         "shell_environment_policy.exclude=[\"ACR_*\"]".into(),
     ];
-    if !trusted {
-        args.extend([
-            "-c".into(),
-            "features.hooks=false".into(),
-            "-c".into(),
-            "features.plugins=false".into(),
-        ]);
-    }
+    // Preserve user-level hooks, plugins, and MCPs, while applying Codex's native project trust
+    // level (`untrusted` for untrusted workspaces so repo `.codex/` configs cannot affect the
+    // harness, and `trusted` for trusted workspaces).
     let selected = if trusted { "trusted" } else { "untrusted" };
     let projects = cwd
         .ancestors()
@@ -3841,7 +3889,9 @@ fn codex_runtime_args(cwd: &std::path::Path, trusted: bool) -> Vec<String> {
         })
         .collect::<Vec<_>>()
         .join(",");
-    args.extend(["-c".into(), format!("projects={{{projects}}}")]);
+    if !projects.is_empty() {
+        args.extend(["-c".into(), format!("projects={{{projects}}}")]);
+    }
     args
 }
 
@@ -3883,6 +3933,7 @@ mod probe_regressions {
                 Some(&json!({"account":{"planType":"pro"}})),
                 &envelope,
                 None,
+                None,
             )
         };
         let idle = health(false);
@@ -3903,6 +3954,80 @@ mod probe_regressions {
     }
 
     #[test]
+    fn codex_probe_prefers_user_configured_default_model_and_effort() {
+        let empty_limits = CodexRateLimitsEnvelope {
+            ordinary_usage_allowed: None,
+            rate_limits: None,
+            rate_limits_by_limit_id: HashMap::new(),
+        };
+        let catalog = json!({
+            "data": [
+                {
+                    "model": "gpt-6.2-sol",
+                    "displayName": "GPT-6.2-Sol",
+                    "isDefault": true,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "medium"},
+                        {"reasoningEffort": "high"}
+                    ]
+                },
+                {
+                    "model": "gpt-6-luna",
+                    "displayName": "GPT-6-Luna",
+                    "isDefault": false,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "medium"},
+                        {"reasoningEffort": "high"}
+                    ]
+                }
+            ]
+        });
+
+        let configured = codex_probe_details(
+            None,
+            &empty_limits,
+            Some(&catalog),
+            Some(&json!({
+                "config": {
+                    "model": "gpt-6-luna",
+                    "model_reasoning_effort": "low"
+                }
+            })),
+        );
+        let defaults: Vec<_> = configured.models.iter().filter(|m| m.is_default).collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].id, "gpt-6-luna");
+        assert_eq!(defaults[0].label, "GPT-6-Luna");
+        assert_eq!(defaults[0].default_effort.as_deref(), Some("low"));
+
+        let custom = codex_probe_details(
+            None,
+            &empty_limits,
+            Some(&catalog),
+            Some(&json!({
+                "config": {
+                    "model": "custom-private-model",
+                    "model_reasoning_effort": "high"
+                }
+            })),
+        );
+        let custom_defaults: Vec<_> = custom.models.iter().filter(|m| m.is_default).collect();
+        assert_eq!(custom_defaults.len(), 1);
+        assert_eq!(custom_defaults[0].id, "custom-private-model");
+        assert_eq!(custom_defaults[0].default_effort.as_deref(), Some("high"));
+
+        let fallback = codex_probe_details(None, &empty_limits, Some(&catalog), None);
+        let fallback_defaults: Vec<_> = fallback.models.iter().filter(|m| m.is_default).collect();
+        assert_eq!(fallback_defaults.len(), 1);
+        assert_eq!(fallback_defaults[0].id, "gpt-6.2-sol");
+        assert_eq!(fallback_defaults[0].default_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
     fn codex_config_verification_distinguishes_disabled_projects_and_user_servers() {
         let mut config = json!({
             "config": {"mcp_servers": {"personal": {"enabled": true}}},
@@ -3920,27 +4045,35 @@ mod probe_regressions {
     }
 
     #[test]
-    fn codex_project_override_is_one_inline_table_with_escaped_keys() {
+    fn codex_project_override_uses_native_trust_level_without_disabling_hooks_or_plugins() {
         let cwd = std::path::Path::new(if cfg!(windows) {
             r"C:\temp\项目"
         } else {
             "/tmp/项目"
         });
-        let extract = |trusted| {
-            let args = codex_runtime_args(cwd, trusted);
-            let overrides = args
-                .iter()
-                .filter(|arg| arg.starts_with("projects="))
-                .collect::<Vec<_>>();
-            assert_eq!(overrides.len(), 1);
+        let trusted_args = codex_runtime_args(cwd, true);
+        let untrusted_args = codex_runtime_args(cwd, false);
+        for args in [&trusted_args, &untrusted_args] {
             assert!(!args.iter().any(|arg| arg == "mcp_servers={}"));
-            overrides[0].clone()
-        };
-        let trusted = extract(true);
-        let untrusted = extract(false);
-        assert_eq!(trusted.matches("trust_level").count(), 1);
-        assert_eq!(untrusted.matches("trust_level").count(), 3);
-        assert!(trusted.contains("项目"));
+            assert!(!args.iter().any(|arg| arg == "features.hooks=false"));
+            assert!(!args.iter().any(|arg| arg == "features.plugins=false"));
+        }
+        let trusted_overrides = trusted_args
+            .iter()
+            .filter(|arg| arg.starts_with("projects="))
+            .collect::<Vec<_>>();
+        assert_eq!(trusted_overrides.len(), 1);
+        assert_eq!(trusted_overrides[0].matches("trust_level").count(), 1);
+        assert!(trusted_overrides[0].contains("trusted"));
+        assert!(trusted_overrides[0].contains("项目"));
+
+        let untrusted_overrides = untrusted_args
+            .iter()
+            .filter(|arg| arg.starts_with("projects="))
+            .collect::<Vec<_>>();
+        assert_eq!(untrusted_overrides.len(), 1);
+        assert_eq!(untrusted_overrides[0].matches("trust_level").count(), 3);
+        assert!(untrusted_overrides[0].contains("untrusted"));
         assert_eq!(toml_basic_string("a\"\n中"), "\"a\\\"\\u000a中\"");
     }
 
@@ -4061,20 +4194,10 @@ mod probe_regressions {
             );
             assert_eq!(verified_untrusted_config(&config), !trusted);
             if !trusted {
-                let features = rpc(
-                    &mut stdin,
-                    &mut lines,
-                    4,
-                    "experimentalFeature/list",
-                    json!({"limit": 100}),
-                )
-                .await;
-                assert!(features["data"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|feature| feature["name"] == "hooks" && feature["enabled"] == false));
-                assert!(!hook_marker.exists());
+                assert!(
+                    !hook_marker.exists(),
+                    "untrusted Codex trust_level must not run project .codex/hooks.json"
+                );
             }
             assert!(!home.join("config.toml").exists());
             drop(stdin);
@@ -4265,16 +4388,12 @@ fn codex_skills(response: &Value, request: &DriverLaunchRequest) -> Vec<(Command
         .filter_map(|row| {
             let name = row["name"].as_str()?;
             let path = row["path"].as_str()?;
-            let scope = row["scope"].as_str()?;
             if row["enabled"].as_bool() != Some(true)
                 || row["userInvocable"].as_bool() == Some(false)
                 || row["user-invocable"].as_bool() == Some(false)
                 || path.len() > 4096
                 || !std::path::Path::new(path).is_absolute()
                 || path.chars().any(char::is_control)
-                || (request.trust_profile != acr_core::domain::TrustProfile::UserTrusted
-                    && (!matches!(scope, "user" | "system" | "admin")
-                        || std::path::Path::new(path).starts_with(cwd)))
             {
                 return None;
             }

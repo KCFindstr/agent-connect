@@ -85,6 +85,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "webview2-com",
  "windows",

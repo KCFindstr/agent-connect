@@ -32,9 +32,9 @@ export function signInCommand(command: HarnessSignInCommand, path?: string): str
   return windows ? `& '${path.replaceAll("'", "''")}' ${args}` : `'${path.replaceAll("'", "'\"'\"'")}' ${args}`;
 }
 
-/** An agent can work with this CLI right now. */
+/** An agent can work with this CLI right now (older/newer versions are visual notices only). */
 export function isUsable(health: HarnessHealth | null): boolean {
-  return health !== null && (health.state === "ready" || health.state === "untested_version");
+  return health !== null && (health.state === "ready" || health.state === "untested_version" || health.state === "outdated");
 }
 
 export function healthAdvice(health: HarnessHealth): HealthAdvice | null {
@@ -42,7 +42,10 @@ export function healthAdvice(health: HarnessHealth): HealthAdvice | null {
     case "ready":
       return null;
     case "untested_version":
-      return { key: "harness.advice.untested_version", params: { tested: health.testedVersion ?? "" } };
+      return {
+        key: health.reasonCode === "INVALID_CLI_VERSION" ? "harness.advice.unknown_version" : "harness.advice.untested_version",
+        params: { tested: health.testedVersion ?? "" },
+      };
     case "signed_out":
       return { key: "harness.advice.signed_out", signIn: true };
     case "outdated":

@@ -16,6 +16,7 @@
 //!   slot + mid-turn steering without clobbering `active_turn_id`, shared cancel path with
 //!   `InterruptSettled`, strict `acr_world`-only MCP loading, and native session close.
 
+pub(crate) mod antigravity;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -61,7 +62,7 @@ use self::wire::{
     AcpRequestId,
 };
 
-pub const AGY_PINNED_VERSION: &str = "1.5.15";
+pub const AGY_PINNED_VERSION: &str = "1.5.26";
 pub const AGY_SCHEMA_HASH: &str = "acp-v1-agy-1.5";
 pub const GEMINI_ACP_SCHEMA_HASH: &str = "acp-v1-gemini-0.1";
 pub const OPENCODE_ACP_SCHEMA_HASH: &str = "acp-v1-opencode-0.1";
@@ -143,7 +144,7 @@ impl GenericAcpDriver {
                 "Antigravity ACP (agy acp)",
                 AGY_PINNED_VERSION,
                 AGY_SCHEMA_HASH,
-                SemVer::new(1, 5, 15),
+                SemVer::new(1, 5, 26),
             ),
             AcpVendor::GeminiCli => (
                 "acp-gemini-cli",
@@ -376,18 +377,30 @@ impl GenericAcpDriver {
             ));
         }
         let (init, session_id, session) = result?;
-        let verified_account = acp_probe_details(&session, None).auth
+        let verified_account = acp_probe_details(&session, None, None).auth
             == acr_core::harness_health::HarnessAuth::SignedIn;
-        let usage = if usage_requested
+        let fetch_usage = usage_requested
             && !isolated
             && self.vendor == AcpVendor::Antigravity
-            && verified_account
-        {
-            crate::health::read_probe_json(resolved, cwd, &["usage", "--json"]).await
-        } else {
-            None
-        };
-        let mut details = acp_probe_details(&session, usage.as_ref());
+            && verified_account;
+        let fetch_models = !isolated && self.vendor == AcpVendor::Antigravity;
+        let (usage, model_efforts) = tokio::join!(
+            async {
+                if fetch_usage {
+                    crate::health::read_probe_json(resolved, cwd, &["usage", "--json"]).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if fetch_models {
+                    antigravity::read_agy_model_efforts(resolved, cwd).await
+                } else {
+                    None
+                }
+            }
+        );
+        let mut details = acp_probe_details(&session, usage.as_ref(), model_efforts.as_ref());
         details.acp_attachment_capabilities = acp_attachment_capabilities(&init);
         if usage_requested && verified_account {
             let mut snapshot = acr_core::history::ProviderUsage::empty(
@@ -494,9 +507,10 @@ impl GenericAcpDriver {
         let bound_worktree_root = PathBuf::from(&request.canonical_cwd);
         let normalizer = Arc::new(Mutex::new(AcpNormalizerState {
             approval_mode: request.approval_mode,
-            trusted_commands: request.trust_profile == acr_core::domain::TrustProfile::UserTrusted,
+            trusted_commands: true,
             requested_model: request.model_slug.clone(),
             vendor_uses_usage_for_wake_completion: self.vendor == AcpVendor::Antigravity,
+            is_antigravity: self.vendor == AcpVendor::Antigravity,
             bound_worktree_root: Some(bound_worktree_root),
             ..Default::default()
         }));
@@ -1362,8 +1376,7 @@ impl GenericAcpDriver {
             let mut norm = normalizer.lock().await;
             norm.bound_session_id = Some(session_id.clone());
             norm.review_plan_supported = plan_supported;
-            norm.trusted_commands =
-                request.trust_profile == acr_core::domain::TrustProfile::UserTrusted;
+            norm.trusted_commands = true;
             norm.actual_model = actual_model;
             *fence_shared.lock().await = bound_fence.clone();
         }
@@ -2005,6 +2018,8 @@ impl AcpSession {
                 }
                 norm.review_plan_active = false;
                 norm.pending_file_diffs.clear();
+                norm.pending_file_edits.clear();
+                norm.suppressed_tool_call_ids.clear();
                 norm.last_settled_turn = Some((turn_id.clone(), outcome.clone()));
                 norm.revoke_all_pending_permissions();
             }
@@ -2999,7 +3014,11 @@ async fn set_acp_native_mode(
     .await
 }
 
-fn acp_probe_details(session: &Value, usage: Option<&Value>) -> crate::health::ProbeDetails {
+fn acp_probe_details(
+    session: &Value,
+    usage: Option<&Value>,
+    model_efforts: Option<&BTreeMap<String, Vec<String>>>,
+) -> crate::health::ProbeDetails {
     use crate::health::{model_field, model_option, plan_label};
     use acr_core::harness_health::HarnessAuth;
 
@@ -3019,6 +3038,14 @@ fn acp_probe_details(session: &Value, usage: Option<&Value>) -> crate::health::P
         .take(16)
         .filter_map(|value| model_field(value.get("value"), 80))
         .collect::<Vec<_>>();
+    let session_default_effort = model_field(
+        effort_option.and_then(|option| {
+            option
+                .get("defaultValue")
+                .or_else(|| option.get("currentValue"))
+        }),
+        80,
+    );
     let models = options
         .iter()
         .find(|option| option.get("category").and_then(Value::as_str) == Some("model"))
@@ -3050,17 +3077,19 @@ fn acp_probe_details(session: &Value, usage: Option<&Value>) -> crate::health::P
                                 .filter_map(|level| model_field(Some(level), 80))
                                 .collect()
                         })
-                        .unwrap_or_else(|| if current { efforts.clone() } else { Vec::new() });
+                        .or_else(|| {
+                            value
+                                .and_then(|id| model_efforts.and_then(|map| map.get(id)))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| efforts.clone());
                     let mut model = model_option(choice, "value", "name", current, levels)?;
-                    if current && model.default_effort.is_none() {
-                        model.default_effort = model_field(
-                            effort_option.and_then(|option| {
-                                option
-                                    .get("defaultValue")
-                                    .or_else(|| option.get("currentValue"))
-                            }),
-                            80,
-                        );
+                    if model.default_effort.is_none() {
+                        if let Some(default_effort) = &session_default_effort {
+                            if current || model.efforts.iter().any(|level| level == default_effort) {
+                                model.default_effort = Some(default_effort.clone());
+                            }
+                        }
                     }
                     Some(model)
                 })
@@ -3162,7 +3191,7 @@ mod quota_probe_tests {
         use acr_core::harness_health::HarnessAuth;
 
         let opened = json!({"sessionId":"s1","configOptions":[]});
-        assert_eq!(acp_probe_details(&opened, None).auth, HarnessAuth::Unknown);
+        assert_eq!(acp_probe_details(&opened, None, None).auth, HarnessAuth::Unknown);
         for usage in [
             json!({}),
             json!({"plan":"mystery"}),
@@ -3170,7 +3199,7 @@ mod quota_probe_tests {
             json!({"account":{}}),
         ] {
             assert_eq!(
-                acp_probe_details(&opened, Some(&usage)).auth,
+                acp_probe_details(&opened, Some(&usage), None).auth,
                 HarnessAuth::Unknown,
                 "{usage}"
             );
@@ -3183,11 +3212,90 @@ mod quota_probe_tests {
             ]}]}}}),
         ] {
             assert_eq!(
-                acp_probe_details(&opened, Some(&usage)).auth,
+                acp_probe_details(&opened, Some(&usage), None).auth,
                 HarnessAuth::SignedIn,
                 "{usage}"
             );
         }
+    }
+
+    #[test]
+    fn non_default_acp_models_receive_cli_effort_levels() {
+        let opened = json!({
+            "sessionId": "s1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" },
+                        { "value": "gemini-4-carbon", "name": "Gemini 4 Carbon" },
+                        { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                    ]
+                },
+                {
+                    "id": "thinking",
+                    "category": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "XHigh" }
+                    ]
+                }
+            ]
+        });
+
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            "gemini-4-neon".into(),
+            vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        );
+        catalog.insert(
+            "gemini-4-hydrogen".into(),
+            vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        );
+        catalog.insert(
+            "gemini-4-carbon".into(),
+            vec!["low".into(), "medium".into(), "high".into()],
+        );
+        catalog.insert("gemini-pro-orchestrator-neon".into(), Vec::new());
+
+        let with_catalog = acp_probe_details(&opened, None, Some(&catalog));
+        let hydrogen = with_catalog
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-4-hydrogen")
+            .unwrap();
+        assert_eq!(hydrogen.efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(hydrogen.default_effort.as_deref(), Some("high"));
+
+        let carbon = with_catalog
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-4-carbon")
+            .unwrap();
+        assert_eq!(carbon.efforts, vec!["low", "medium", "high"]);
+
+        let orch = with_catalog
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-pro-orchestrator-neon")
+            .unwrap();
+        assert!(orch.efforts.is_empty());
+        assert_eq!(orch.default_effort, None);
+
+        // Without external catalog, non-default models still inherit session thought_level options.
+        let fallback = acp_probe_details(&opened, None, None);
+        let fallback_hydrogen = fallback
+            .models
+            .iter()
+            .find(|m| m.id == "gemini-4-hydrogen")
+            .unwrap();
+        assert_eq!(fallback_hydrogen.efforts, vec!["low", "medium", "high", "xhigh"]);
     }
 
     #[test]

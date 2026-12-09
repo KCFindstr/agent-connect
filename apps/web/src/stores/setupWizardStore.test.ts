@@ -111,6 +111,41 @@ export async function runSetupWizardTests(): Promise<{ passed: number }> {
     await offerFirstRunSetup();
     assert(!wizard().open, "only once");
     passed += 1;
+
+    // Persisting test run outcomes across simulated relaunch
+    {
+      const backing = new Map<string, string>();
+      const prevWindow = (globalThis as { window?: unknown }).window;
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: (k: string) => backing.get(k) ?? null,
+          setItem: (k: string, v: string) => { backing.set(k, v); },
+          removeItem: (k: string) => { backing.delete(k); },
+        },
+      };
+      try {
+        useGuildStore.setState({ snapshot: withProjects(pod("p1")) });
+        wizard().recordTestRun({ projectId: "p1", seatId: "seat-claude", clientRequestId: "req-1" });
+        wizard().recordTestRunOutcome("seat-claude", "req-1", "answered", "OK");
+        // Simulate relaunch: clear in-memory test state while storage keeps the outcome.
+        useSetupWizard.setState({ testRun: null, testRunsBySeat: {}, projectId: null });
+        saved = { completedAt: null, lastStep: "finish" };
+        await wizard().start();
+        assert(wizard().step === "finish", "resumes at finish step");
+        assert(
+          wizard().testRunsBySeat["seat-claude"]?.lastPhase === "answered",
+          "restores persisted setup test outcome across relaunch instead of reporting Skipped",
+        );
+        await wizard().finish();
+        assert(
+          Object.keys(wizard().testRunsBySeat).length === 0 && backing.size === 0,
+          "finish clears persisted setup test runs",
+        );
+      } finally {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      passed += 1;
+    }
   } finally {
     useSetupWizard.setState({ open: false, awaitingProject: null, step: "welcome", projectId: null });
     useUiStore.getState().setBuildMode(false);

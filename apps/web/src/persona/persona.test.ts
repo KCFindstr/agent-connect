@@ -161,16 +161,19 @@ function testAgentActions(): void {
   ];
   const go = (target: string): string => {
     const found = resolveErrandTarget(target, me.seatId, seats, objects);
-    return found === null ? "none" : found.kind === "home" ? "home" : found.objectIds.join(",");
+    if (found === null) return "none";
+    if (found.kind === "home") return "home";
+    if (found.kind === "seat") return `seat:${found.targetSeatId}`;
+    return found.objectIds.join(",");
   };
   assert(go("desk") === "home" && go(" ") === "home" && go("My Desk") === "home" && go(me.seatId) === "home" && go(me.seatObjectId!) === "home", "home words and herself");
   assert(go("guild_whiteboard") === "board-mine" && go("the Whiteboard") === "board-mine", "her own project's board first");
   assert(go("board-other") === "board-other", "an exact id wins");
   assert(go("coffee bar") === "bar" && go("prop_coffee_bar") === "bar", "loose names");
-  assert(go(peer.seatId) === peer.seatObjectId, "another seat");
+  assert(go(peer.seatId) === `seat:${peer.seatId}`, "another seat");
   assert(go("the moon") === "none", "unknown places");
   assert(go("object:bar") === "bar" && go(`object:${me.seatObjectId}`) === "home" && go("object:nowhere") === "none", "the daemon's object form");
-  assert(go(`seat:${peer.seatId}`) === peer.seatObjectId && go(`seat:${me.seatId}`) === "home" && go("seat:nobody") === "none", "the daemon's seat form");
+  assert(go(`seat:${peer.seatId}`) === `seat:${peer.seatId}` && go(`seat:${me.seatId}`) === "home" && go("seat:nobody") === "none", "the daemon's seat form");
 }
 
 function testAgentPresence(): void {

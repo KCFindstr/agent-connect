@@ -143,47 +143,72 @@ fn version_text(version: &SemVer) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum VersionAdmission {
+enum VersionRelation {
     Pinned,
-    NeedsHandshake,
+    Newer,
+    Older,
+    Unknown,
 }
 
-fn version_admission(
+fn classify_version(
     policy: &VersionPolicy,
     manifest: &DriverManifest,
-    banner: &str,
-) -> Result<VersionAdmission, RejectionCode> {
-    let version = SemVer::parse_from_banner(banner)
-        .filter(|value| {
-            version_text(value).len() <= 64
-                && value.prerelease.as_deref().is_none_or(|pre| {
-                    pre.split('.').all(|part| {
-                        !part.is_empty()
-                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    })
+    banner: Option<&str>,
+) -> VersionRelation {
+    let Some(banner) = banner else {
+        return VersionRelation::Unknown;
+    };
+    let Some(version) = SemVer::parse_from_banner(banner).filter(|value| {
+        version_text(value).len() <= 64
+            && value.prerelease.as_deref().is_none_or(|pre| {
+                pre.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 })
-        })
-        .ok_or(RejectionCode::InvalidCliVersion)?;
-    let pinned = SemVer::parse_from_banner(&manifest.pinned_cli_version)
-        .ok_or(RejectionCode::InvalidCliVersion)?;
+            })
+    }) else {
+        return VersionRelation::Unknown;
+    };
+    let Some(pinned) = SemVer::parse_from_banner(&manifest.pinned_cli_version) else {
+        return VersionRelation::Unknown;
+    };
     if version < policy.min_supported
         || (version.cmp(&pinned).is_eq()
             && version.prerelease.is_some()
             && pinned.prerelease.is_none())
     {
-        return Err(RejectionCode::BelowMinimum);
+        return VersionRelation::Older;
     }
     if version == pinned {
-        return Ok(VersionAdmission::Pinned);
+        return VersionRelation::Pinned;
     }
     if version.cmp(&pinned).is_eq() {
         if let (Some(current), Some(tested)) = (version.prerelease, pinned.prerelease) {
             if prerelease_cmp(&current, &tested).is_lt() {
-                return Err(RejectionCode::BelowMinimum);
+                return VersionRelation::Older;
             }
         }
     }
-    Ok(VersionAdmission::NeedsHandshake)
+    VersionRelation::Newer
+}
+
+fn cli_version_label(banner: Option<&str>) -> String {
+    let Some(banner) = banner else {
+        return "unknown".to_string();
+    };
+    if let Some(version) = SemVer::parse_from_banner(banner) {
+        return version_text(&version);
+    }
+    let sanitized: String = banner
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(64)
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_string()
+    } else {
+        sanitized
+    }
 }
 
 fn prerelease_cmp(current: &str, tested: &str) -> std::cmp::Ordering {
@@ -224,19 +249,20 @@ impl HarnessProbe<'_> {
     where
         F: Future<Output = DriverResult<ProbeDetails>>,
     {
-        let banner = self.version(binary).await;
+        let banner_opt = self.version(binary).await.ok();
+        let cache_banner = banner_opt.as_deref().unwrap_or("");
         self.cache
-            .discard_changed_identity(binary, banner.as_deref().ok())
+            .discard_changed_identity(binary, Some(cache_banner))
             .await;
-        let banner = banner?;
-        let admission = version_admission(self.policy, self.manifest, &banner)
-            .map_err(DriverError::HarnessRejected)?;
-        if admission == VersionAdmission::Pinned {
-            if let Some(error) = self.cache.recent_failure(binary, &banner).await {
+        let relation = classify_version(self.policy, self.manifest, banner_opt.as_deref());
+        if relation == VersionRelation::Pinned {
+            if let Some(error) = self.cache.recent_failure(binary, cache_banner).await {
                 return Err(error);
             }
         } else {
-            let (result, qualified) = self.cache.check(binary, &banner, false, probe).await;
+            // Version mismatches (older, newer, or unrecognized banners) are visual notices only:
+            // always try the live protocol handshake instead of rejecting by version string.
+            let (result, qualified) = self.cache.check(binary, cache_banner, false, probe).await;
             if matches!(result, ProbeResult::SignedOut)
                 || matches!(result, ProbeResult::Passed(ref details) if details.auth == HarnessAuth::SignedOut)
             {
@@ -246,8 +272,10 @@ impl HarnessProbe<'_> {
                 return Err(DriverError::HarnessRejected(RejectionCode::HandshakeFailed));
             }
         }
-        let version = SemVer::parse_from_banner(&banner).expect("admission parsed the version");
-        Ok((version_text(&version), self.manifest.schema_hash.clone()))
+        Ok((
+            cli_version_label(banner_opt.as_deref()),
+            self.manifest.schema_hash.clone(),
+        ))
     }
 
     pub async fn health<F>(
@@ -282,30 +310,24 @@ impl HarnessProbe<'_> {
             Err(_) => return finish(health, State::Blocked, Some("PATH_NOT_TRUSTED")),
         };
         health.display_path = Some(display_path(&binary.canonical_path));
-        let banner = self.version(&binary).await;
+        let banner_opt = self.version(&binary).await.ok();
+        let cache_banner = banner_opt.as_deref().unwrap_or("");
         self.cache
-            .discard_changed_identity(&binary, banner.as_deref().ok())
+            .discard_changed_identity(&binary, Some(cache_banner))
             .await;
-        let Ok(banner) = banner else {
-            return finish(health, State::Outdated, Some("INVALID_CLI_VERSION"));
-        };
-        health.version = SemVer::parse_from_banner(&banner).map(|_| {
-            banner
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(64)
-                .collect()
+        health.version = banner_opt.as_deref().and_then(|banner| {
+            SemVer::parse_from_banner(banner).map(|_| {
+                banner
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(64)
+                    .collect()
+            })
         });
-        let admission = match version_admission(self.policy, self.manifest, &banner) {
-            Ok(admission) => admission,
-            Err(RejectionCode::BelowMinimum) => {
-                return finish(health, State::Outdated, Some("BELOW_MINIMUM"))
-            }
-            Err(_) => return finish(health, State::Outdated, Some("INVALID_CLI_VERSION")),
-        };
+        let relation = classify_version(self.policy, self.manifest, banner_opt.as_deref());
         let (result, _) = self
             .cache
-            .check(&binary, &banner, true, || probe(binary.clone()))
+            .check(&binary, cache_banner, true, || probe(binary.clone()))
             .await;
         match result {
             ProbeResult::Passed(details) => {
@@ -323,10 +345,17 @@ impl HarnessProbe<'_> {
                 }
                 if health.auth == HarnessAuth::SignedOut {
                     finish(health, State::SignedOut, Some("HARNESS_SIGNED_OUT"))
-                } else if admission == VersionAdmission::Pinned {
-                    finish(health, State::Ready, None)
                 } else {
-                    finish(health, State::UntestedVersion, None)
+                    match relation {
+                        VersionRelation::Pinned => finish(health, State::Ready, None),
+                        VersionRelation::Newer => finish(health, State::UntestedVersion, None),
+                        VersionRelation::Older => {
+                            finish(health, State::Outdated, Some("BELOW_MINIMUM"))
+                        }
+                        VersionRelation::Unknown => {
+                            finish(health, State::UntestedVersion, Some("INVALID_CLI_VERSION"))
+                        }
+                    }
                 }
             }
             ProbeResult::SignedOut => {
@@ -353,11 +382,6 @@ fn finish(mut health: HarnessHealth, state: State, reason: Option<&str>) -> Harn
             }
         }
         model.attachment_support = Some(support);
-    }
-    if state == State::Outdated {
-        health.smart_approval = acr_core::approval_modes::SmartApproval::unavailable(
-            acr_core::approval_modes::SmartUnavailableReason::CliVersion,
-        );
     }
     health.reason_code = reason.map(str::to_owned);
     health.checked_at = chrono::Utc::now();
@@ -510,11 +534,12 @@ pub(crate) fn plan_label(vendor: &str, plan: &str) -> Option<String> {
     Some(format!("{vendor} {plan}"))
 }
 
-pub(crate) async fn read_probe_json(
+pub(crate) async fn read_probe_stdout(
     binary: &ResolvedBinary,
     cwd: &Path,
     args: &[&str],
-) -> Option<Value> {
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     const MAX_BYTES: u64 = 65536;
     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
@@ -531,7 +556,7 @@ pub(crate) async fn read_probe_json(
     drop(process.stdin);
     let mut bytes = Vec::new();
     let mut stdout = process.stdout.take(MAX_BYTES + 1);
-    let read = tokio::time::timeout(Duration::from_secs(3), stdout.read_to_end(&mut bytes)).await;
+    let read = tokio::time::timeout(timeout, stdout.read_to_end(&mut bytes)).await;
     let proof = process
         .tree_guard
         .terminate_and_verify(&mut process.child, None)
@@ -543,6 +568,15 @@ pub(crate) async fn read_probe_json(
     if size as u64 > MAX_BYTES {
         return None;
     }
+    Some(bytes)
+}
+
+pub(crate) async fn read_probe_json(
+    binary: &ResolvedBinary,
+    cwd: &Path,
+    args: &[&str],
+) -> Option<Value> {
+    let bytes = read_probe_stdout(binary, cwd, args, Duration::from_secs(3)).await?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -641,15 +675,21 @@ mod tests {
             ),
             (
                 "codex-cli 0.167.0-alpha.3.1",
-                "unused",
+                r#"{"auth":"signed_in"}"#,
                 State::Outdated,
                 Some("BELOW_MINIMUM"),
             ),
             (
                 "not-a-version",
-                "unused",
-                State::Outdated,
+                r#"{"auth":"signed_in"}"#,
+                State::UntestedVersion,
                 Some("INVALID_CLI_VERSION"),
+            ),
+            (
+                "codex-cli 0.167.0-alpha.3.0",
+                r#"{"changed":true}"#,
+                State::HandshakeFailed,
+                Some("HANDSHAKE_FAILED"),
             ),
             (
                 "codex-cli 0.170.0",
@@ -663,6 +703,15 @@ mod tests {
             let health = probe.health(Ok(binary.clone()), live).await;
             assert_eq!(health.state, state, "{banner}");
             assert_eq!(health.reason_code.as_deref(), reason);
+        }
+        // Older and unrecognized version banners still qualify when the live handshake passes.
+        for banner in ["codex-cli 0.166.0", "not-a-version"] {
+            std::fs::write(&version, banner).unwrap();
+            std::fs::write(&status, r#"{"auth":"signed_in"}"#).unwrap();
+            assert!(
+                probe.qualify(&binary, || live(binary.clone())).await.is_ok(),
+                "{banner} should qualify when handshake passes"
+            );
         }
         assert_eq!(
             probe

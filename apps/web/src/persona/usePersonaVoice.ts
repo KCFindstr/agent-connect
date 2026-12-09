@@ -73,16 +73,20 @@ export function usePersonaVoice(snapshot: CampusSnapshot | null, hints: Hints, d
   const customs = usePersonaStore((state) => state.customs);
   const seats = usePersonaStore((state) => state.seats);
   const speech = useAgentPresence((state) => state.speech);
+  const deferredSpeech = useAgentPresence((state) => state.deferredSpeech);
   const tracker = useRef<VoiceTracker | null>(null);
   const [spoken, setSpoken] = useState<ReadonlyMap<SeatId, SpokenLine>>(NO_LINES);
 
-  // Clear each agent line when its reading time is up.
+  // Clear each agent line when its reading time is up, and flush deferred post-move lines by their deadline.
   useEffect(() => {
-    const ends = Object.values(speech).map((line) => line.until);
+    const ends = [
+      ...Object.values(speech).map((line) => line.until),
+      ...Object.values(deferredSpeech).map((line) => line.deadline),
+    ];
     if (ends.length === 0) return undefined;
     const timer = setTimeout(() => useAgentPresence.getState().dropExpired(Date.now()), Math.max(0, Math.min(...ends) - Date.now()) + 20);
     return () => clearTimeout(timer);
-  }, [speech]);
+  }, [speech, deferredSpeech]);
 
   useEffect(() => {
     if (!demo) {

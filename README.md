@@ -8,6 +8,9 @@
 
 A cross-platform desktop **Guildhouse** for orchestrating **Claude Code**, **Codex**, and **Antigravity (`agy`) / ACP** coding companions side by side, powered by a local-first Rust daemon, isolated Git worktrees, inline tool approvals, and an interactive Three.js 3D room.
 
+> [!WARNING]
+> **Unstable Alpha:** Agent Connect! Re: Code is currently an unstable alpha release. You are welcome to install, test, and report issues, but please avoid running important or production workflows on it.
+
 ![Agent Connect! Re: Code Guildhouse Overview](./docs/images/en-guildhouse-overview.png)
 
 > Your agents run through the coding CLIs already installed and signed in on your computer. Nothing is uploaded to a third-party cloud service by Agent Connect! Re: Code.

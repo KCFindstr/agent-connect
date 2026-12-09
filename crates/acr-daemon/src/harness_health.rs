@@ -1,10 +1,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
 use acr_core::domain::HarnessKind;
 use acr_core::error::{CoreError, CoreResult, RejectionCode};
 use acr_core::harness_health::{
-    HarnessAuth, HarnessHealth, HarnessInstallState, HarnessQuotaWindow, SetupState,
+    cli_sign_in_spec, CliSignInSpec, HarnessAuth, HarnessHealth, HarnessInstallState,
+    HarnessQuotaWindow, HarnessSignInPhase, HarnessSignInResult, HarnessSignInStatus, SetupState,
     SetupStatePatch,
 };
 use acr_core::ids::DaemonEpoch;
@@ -25,6 +28,25 @@ const CACHE_INTERVAL: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(crate) struct HealthCache(Option<(Instant, Vec<HarnessHealth>)>);
+
+pub(crate) struct StdinSubmission {
+    pub(crate) line: String,
+    pub(crate) ack: oneshot::Sender<Result<(), String>>,
+}
+
+pub(crate) struct ActiveHarnessSignIn {
+    pub(crate) cancel_tx: Arc<watch::Sender<bool>>,
+    pub(crate) stdin_tx: Option<mpsc::Sender<StdinSubmission>>,
+}
+
+#[derive(Default)]
+struct SignInStreamState {
+    auth_url: Option<String>,
+    needs_input: bool,
+    input_prompt: Option<String>,
+    user_code: Option<String>,
+    tail: Option<String>,
+}
 
 pub(crate) fn local_auth_key(harness: HarnessKind) -> &'static str {
     match harness {
@@ -202,7 +224,10 @@ impl DaemonHandle {
                 let check = validate_executable(std::path::Path::new(path))
                     .and_then(|binary| verify_vendor_artifact_identity(harness, None, &binary));
                 check.map_err(|err| {
-                    CoreError::rejected(RejectionCode::InvalidInput, err.to_string())
+                    CoreError::rejected(
+                        RejectionCode::InvalidInput,
+                        friendly_executable_error(harness, &err),
+                    )
                 })?;
             }
             Ok::<_, CoreError>(path)
@@ -272,6 +297,788 @@ impl DaemonHandle {
         self.require_desktop(principal, Some(epoch))?;
         self.store().patch_setup_state(patch).await
     }
+
+    pub async fn cancel_harness_sign_in(
+        &self,
+        principal: &Principal,
+        harness: HarnessKind,
+        epoch: DaemonEpoch,
+    ) -> CoreResult<()> {
+        self.require_desktop(principal, Some(epoch))?;
+        let active = self.harness_sign_ins.lock().await.remove(&harness);
+        if let Some(entry) = active {
+            let _ = entry.cancel_tx.send(true);
+        }
+        Ok(())
+    }
+
+    pub async fn submit_harness_sign_in_input(
+        &self,
+        principal: &Principal,
+        harness: HarnessKind,
+        input: &str,
+        epoch: DaemonEpoch,
+    ) -> CoreResult<()> {
+        self.require_desktop(principal, Some(epoch))?;
+        let trimmed = input.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 4096
+            || trimmed.contains(['\0', '\r', '\n'])
+        {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "Paste a single-line sign-in code from your browser.",
+            ));
+        }
+        let stdin_tx = self
+            .harness_sign_ins
+            .lock()
+            .await
+            .get(&harness)
+            .and_then(|entry| entry.stdin_tx.clone());
+        let Some(stdin_tx) = stdin_tx else {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "No sign-in is waiting for a code.",
+            ));
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        stdin_tx
+            .send(StdinSubmission {
+                line: trimmed.to_owned(),
+                ack: ack_tx,
+            })
+            .await
+            .map_err(|_| {
+                CoreError::rejected(
+                    RejectionCode::InvalidInput,
+                    "The sign-in process is no longer accepting input.",
+                )
+            })?;
+        match ack_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(CoreError::rejected(RejectionCode::ServiceUnavailable, msg)),
+            Err(_) => Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "The sign-in process closed before receiving the code.",
+            )),
+        }
+    }
+
+    pub async fn start_harness_sign_in(
+        &self,
+        principal: &Principal,
+        harness: HarnessKind,
+        epoch: DaemonEpoch,
+    ) -> CoreResult<HarnessSignInResult> {
+        use tokio::io::AsyncReadExt;
+        use tokio::process::Command;
+
+        self.require_desktop(principal, Some(epoch))?;
+        let Some(spec) = cli_sign_in_spec(harness) else {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "this CLI does not support interactive sign-in",
+            ));
+        };
+
+        // Register the sticky cancellation + stdin handle BEFORE executable discovery so an early
+        // Cancel arriving while resolving the binary is never missed.
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let cancel_tx = Arc::new(cancel_tx);
+        let (stdin_tx, stdin_rx) = if spec.accepts_code_input {
+            let (tx, rx) = mpsc::channel::<StdinSubmission>(8);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        {
+            let mut active = self.harness_sign_ins.lock().await;
+            if let Some(prev) = active.insert(
+                harness,
+                ActiveHarnessSignIn {
+                    cancel_tx: Arc::clone(&cancel_tx),
+                    stdin_tx,
+                },
+            ) {
+                let _ = prev.cancel_tx.send(true);
+            }
+        }
+
+        let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+            daemon_epoch: self.daemon_epoch(),
+            harness,
+            phase: HarnessSignInPhase::Starting,
+            auth_url: None,
+            auto_open_url: spec.auto_open_url,
+            accepts_code_input: spec.accepts_code_input,
+            needs_input: false,
+            input_prompt: None,
+            user_code: None,
+            message: None,
+        });
+
+        let override_path = match self.store().harness_executable(harness).await {
+            Ok(path) => path,
+            Err(err) => {
+                self.remove_sign_in_handle(harness, &cancel_tx).await;
+                let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+                    daemon_epoch: self.daemon_epoch(),
+                    harness,
+                    phase: HarnessSignInPhase::Finished,
+                    auth_url: None,
+                    auto_open_url: spec.auto_open_url,
+                    accepts_code_input: spec.accepts_code_input,
+                    needs_input: false,
+                    input_prompt: None,
+                    user_code: None,
+                    message: Some(err.to_string()),
+                });
+                return Err(err);
+            }
+        };
+        let binary = match tokio::task::spawn_blocking(move || {
+            resolve_sign_in_binary(harness, override_path.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(binary)) => binary,
+            Ok(Err(err)) => {
+                self.remove_sign_in_handle(harness, &cancel_tx).await;
+                let msg = friendly_executable_error(harness, &err);
+                let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+                    daemon_epoch: self.daemon_epoch(),
+                    harness,
+                    phase: HarnessSignInPhase::Finished,
+                    auth_url: None,
+                    auto_open_url: spec.auto_open_url,
+                    accepts_code_input: spec.accepts_code_input,
+                    needs_input: false,
+                    input_prompt: None,
+                    user_code: None,
+                    message: Some(msg.clone()),
+                });
+                return Err(CoreError::rejected(RejectionCode::ServiceUnavailable, msg));
+            }
+            Err(err) => {
+                self.remove_sign_in_handle(harness, &cancel_tx).await;
+                let msg = err.to_string();
+                let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+                    daemon_epoch: self.daemon_epoch(),
+                    harness,
+                    phase: HarnessSignInPhase::Finished,
+                    auth_url: None,
+                    auto_open_url: spec.auto_open_url,
+                    accepts_code_input: spec.accepts_code_input,
+                    needs_input: false,
+                    input_prompt: None,
+                    user_code: None,
+                    message: Some(msg.clone()),
+                });
+                return Err(CoreError::Storage(msg));
+            }
+        };
+
+        // Sticky cancellation check: if Cancel arrived during discovery, abort cleanly without spawning.
+        if *cancel_rx.borrow() {
+            self.remove_sign_in_handle(harness, &cancel_tx).await;
+            let health = self.read_harness_health(false).await;
+            let message = Some("Sign-in cancelled.".into());
+            let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+                daemon_epoch: self.daemon_epoch(),
+                harness,
+                phase: HarnessSignInPhase::Finished,
+                auth_url: None,
+                auto_open_url: spec.auto_open_url,
+                accepts_code_input: spec.accepts_code_input,
+                needs_input: false,
+                input_prompt: None,
+                user_code: None,
+                message: message.clone(),
+            });
+            return Ok(HarnessSignInResult {
+                harness,
+                status: HarnessSignInStatus::Cancelled,
+                auth_url: None,
+                message,
+                health,
+            });
+        }
+
+        let mut command = Command::new(&binary.canonical_path);
+        command
+            .args(spec.args)
+            .stdin(if spec.accepts_code_input {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                self.remove_sign_in_handle(harness, &cancel_tx).await;
+                let msg = format!("Could not launch CLI sign-in: {err}");
+                let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+                    daemon_epoch: self.daemon_epoch(),
+                    harness,
+                    phase: HarnessSignInPhase::Finished,
+                    auth_url: None,
+                    auto_open_url: spec.auto_open_url,
+                    accepts_code_input: spec.accepts_code_input,
+                    needs_input: false,
+                    input_prompt: None,
+                    user_code: None,
+                    message: Some(msg.clone()),
+                });
+                return Err(CoreError::Storage(msg));
+            }
+        };
+
+        let shared_state = Arc::new(tokio::sync::Mutex::new(SignInStreamState::default()));
+        let stdin_task = match (child.stdin.take(), stdin_rx) {
+            (Some(mut child_stdin), Some(mut rx)) => {
+                let state_slot = Arc::clone(&shared_state);
+                Some(tokio::spawn(async move {
+                    while let Some(StdinSubmission { line, ack }) = rx.recv().await {
+                        let res = write_sign_in_stdin_line(&mut child_stdin, &line).await;
+                        let failed = res.is_err();
+                        if !failed {
+                            // Clear needs_input so if the CLI rejects the code and prompts again,
+                            // the new prompt emits a fresh needs_input=true update.
+                            let mut guard = state_slot.lock().await;
+                            guard.needs_input = false;
+                            guard.input_prompt = None;
+                        }
+                        let _ = ack.send(res);
+                        if failed {
+                            break;
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
+        let events_tx = self.events_tx.clone();
+        let daemon_epoch = self.daemon_epoch();
+
+        let spawn_reader = |mut stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                            state_slot: Arc<tokio::sync::Mutex<SignInStreamState>>,
+                            tx: broadcast::Sender<DaemonEvent>| {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let mut pending = String::new();
+                let mut total_bytes = 0usize;
+                const MAX_STREAM_BYTES: usize = 128 * 1024;
+                const MAX_PENDING_BYTES: usize = 8192;
+
+                while total_bytes < MAX_STREAM_BYTES {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(n);
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    pending.push_str(&chunk);
+                    if pending.len() > MAX_PENDING_BYTES {
+                        let keep_from = pending.len().saturating_sub(MAX_PENDING_BYTES);
+                        let boundary = pending
+                            .char_indices()
+                            .find(|(idx, _)| *idx >= keep_from)
+                            .map(|(idx, _)| idx)
+                            .unwrap_or(pending.len());
+                        pending.drain(..boundary);
+                    }
+
+                    let mut emit_snapshot: Option<(Option<String>, bool, Option<String>, Option<String>)> =
+                        None;
+                    {
+                        let mut guard = state_slot.lock().await;
+                        let mut changed = false;
+                        while let Some(pos) = pending.find(['\n', '\r']) {
+                            let line = pending[..pos].to_owned();
+                            pending.drain(..=pos);
+                            if ingest_sign_in_text(&mut guard, &line, true, spec) {
+                                changed = true;
+                            }
+                        }
+                        if !pending.is_empty()
+                            && ingest_sign_in_text(&mut guard, &pending, false, spec)
+                        {
+                            changed = true;
+                        }
+                        if changed {
+                            emit_snapshot = Some((
+                                guard.auth_url.clone(),
+                                guard.needs_input,
+                                guard.input_prompt.clone(),
+                                guard.user_code.clone(),
+                            ));
+                        }
+                    }
+
+                    if let Some((auth_url, needs_input, input_prompt, user_code)) = emit_snapshot {
+                        let _ = tx.send(DaemonEvent::HarnessSignInUpdated {
+                            daemon_epoch,
+                            harness,
+                            phase: HarnessSignInPhase::WaitingForBrowser,
+                            auth_url,
+                            auto_open_url: spec.auto_open_url,
+                            accepts_code_input: spec.accepts_code_input,
+                            needs_input,
+                            input_prompt,
+                            user_code,
+                            message: None,
+                        });
+                    }
+                }
+
+                if !pending.is_empty() {
+                    let mut guard = state_slot.lock().await;
+                    if ingest_sign_in_text(&mut guard, &pending, true, spec) {
+                        let _ = tx.send(DaemonEvent::HarnessSignInUpdated {
+                            daemon_epoch,
+                            harness,
+                            phase: HarnessSignInPhase::WaitingForBrowser,
+                            auth_url: guard.auth_url.clone(),
+                            auto_open_url: spec.auto_open_url,
+                            accepts_code_input: spec.accepts_code_input,
+                            needs_input: guard.needs_input,
+                            input_prompt: guard.input_prompt.clone(),
+                            user_code: guard.user_code.clone(),
+                            message: None,
+                        });
+                    }
+                }
+            })
+        };
+
+        let stdout_task = child.stdout.take().map(|stdout| {
+            spawn_reader(
+                Box::new(stdout),
+                Arc::clone(&shared_state),
+                events_tx.clone(),
+            )
+        });
+        let stderr_task = child.stderr.take().map(|stderr| {
+            spawn_reader(
+                Box::new(stderr),
+                Arc::clone(&shared_state),
+                events_tx.clone(),
+            )
+        });
+
+        let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+            daemon_epoch: self.daemon_epoch(),
+            harness,
+            phase: HarnessSignInPhase::WaitingForBrowser,
+            auth_url: None,
+            auto_open_url: spec.auto_open_url,
+            accepts_code_input: spec.accepts_code_input,
+            needs_input: false,
+            input_prompt: None,
+            user_code: None,
+            message: None,
+        });
+
+        const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+        let outcome = tokio::select! {
+            res = child.wait() => match res {
+                Ok(status) if status.success() => HarnessSignInStatus::Succeeded,
+                Ok(_) => HarnessSignInStatus::Failed,
+                Err(_) => HarnessSignInStatus::Failed,
+            },
+            _ = wait_cancelled(&mut cancel_rx) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                HarnessSignInStatus::Cancelled
+            }
+            _ = tokio::time::sleep(SIGN_IN_TIMEOUT) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                HarnessSignInStatus::TimedOut
+            }
+        };
+
+        self.remove_sign_in_handle(harness, &cancel_tx).await;
+        if let Some(task) = stdin_task {
+            task.abort();
+        }
+        if let Some(task) = stdout_task {
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+        }
+        if let Some(task) = stderr_task {
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+        }
+
+        let (auth_url, tail) = {
+            let guard = shared_state.lock().await;
+            (guard.auth_url.clone(), guard.tail.clone())
+        };
+        let message = match outcome {
+            HarnessSignInStatus::Succeeded => None,
+            HarnessSignInStatus::Cancelled => Some("Sign-in cancelled.".into()),
+            HarnessSignInStatus::TimedOut => Some("Sign-in timed out after 5 minutes.".into()),
+            HarnessSignInStatus::Failed => {
+                Some(tail.unwrap_or_else(|| "Sign-in did not complete.".into()))
+            }
+        };
+
+        let health = if outcome == HarnessSignInStatus::Succeeded {
+            let mut cache = self.harness_health_cache.lock().await;
+            cache.0 = None;
+            self.refresh_harness_health(&mut cache).await
+        } else {
+            self.read_harness_health(false).await
+        };
+
+        let _ = self.events_tx.send(DaemonEvent::HarnessSignInUpdated {
+            daemon_epoch: self.daemon_epoch(),
+            harness,
+            phase: HarnessSignInPhase::Finished,
+            auth_url: auth_url.clone(),
+            auto_open_url: spec.auto_open_url,
+            accepts_code_input: spec.accepts_code_input,
+            needs_input: false,
+            input_prompt: None,
+            user_code: None,
+            message: message.clone(),
+        });
+
+        Ok(HarnessSignInResult {
+            harness,
+            status: outcome,
+            auth_url,
+            message,
+            health,
+        })
+    }
+
+    async fn remove_sign_in_handle(&self, harness: HarnessKind, handle: &Arc<watch::Sender<bool>>) {
+        let mut active = self.harness_sign_ins.lock().await;
+        if active
+            .get(&harness)
+            .is_some_and(|existing| Arc::ptr_eq(&existing.cancel_tx, handle))
+        {
+            active.remove(&harness);
+        }
+    }
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn harness_expected_binary(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::ClaudeCode => "claude",
+        HarnessKind::Acp => "agy",
+        HarnessKind::Byok => "cli",
+    }
+}
+
+pub(crate) fn friendly_executable_error(
+    harness: HarnessKind,
+    err: &acr_drivers::DriverError,
+) -> String {
+    let expected = harness_expected_binary(harness);
+    match err {
+        acr_drivers::DriverError::VerificationFailed(_) => {
+            if cfg!(windows) {
+                format!(
+                    "That file is not the {expected} executable. Choose `{expected}.exe`."
+                )
+            } else {
+                format!("That file is not the {expected} executable. Choose `{expected}`.")
+            }
+        }
+        acr_drivers::DriverError::BinaryUnavailable(detail) => {
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("shim") {
+                format!(
+                    "Choose the native {expected} executable directly instead of a script shim (.cmd, .bat, or .ps1)."
+                )
+            } else if lower.contains("dacl")
+                || lower.contains("acl")
+                || lower.contains("writable")
+                || lower.contains("permission")
+            {
+                "That file's folder permissions are too open to run safely.".into()
+            } else {
+                format!(
+                    "Could not use that file as the {expected} CLI. Check that it exists and is executable."
+                )
+            }
+        }
+        acr_drivers::DriverError::HarnessNotFound => {
+            format!("Could not find the {expected} CLI on this machine.")
+        }
+        _ => format!("Could not verify that file as the {expected} CLI."),
+    }
+}
+
+fn resolve_sign_in_binary(
+    harness: HarnessKind,
+    override_path: Option<&str>,
+) -> acr_drivers::DriverResult<acr_drivers::discovery::ResolvedBinary> {
+    use acr_drivers::discovery::{
+        discover_acp_vendor_binary, discover_binary, validate_executable,
+        verify_vendor_artifact_identity,
+    };
+    let resolved = if let Some(path) = override_path {
+        validate_executable(std::path::Path::new(path))?
+    } else {
+        match harness {
+            HarnessKind::Acp => discover_acp_vendor_binary("agy")?,
+            other => discover_binary(other, &[])?,
+        }
+    };
+    verify_vendor_artifact_identity(harness, None, &resolved)?;
+    Ok(resolved)
+}
+
+fn strip_ansi_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+async fn write_sign_in_stdin_line<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    line: &str,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let payload = format!("{line}\n");
+    writer
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|err| format!("Could not deliver code to the CLI: {err}"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|err| format!("Could not deliver code to the CLI: {err}"))
+}
+
+fn is_allowed_auth_url(candidate: &str, allowed_hosts: &[&str]) -> bool {
+    let Some(after_scheme) = candidate.strip_prefix("https://") else {
+        return false;
+    };
+    let (authority, rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host_matches = allowed_hosts
+        .iter()
+        .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")));
+    if !host_matches {
+        return false;
+    }
+    if host.starts_with("auth.") || host.starts_with("accounts.") || host.starts_with("login.") {
+        return true;
+    }
+    let path = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    path.contains("/oauth")
+        || path.contains("/login")
+        || path.contains("/auth")
+        || path.contains("/signin")
+        || path.contains("/sign-in")
+        || path.contains("/device")
+        || path.contains("/authorize")
+        || path.contains("/sso")
+}
+
+fn extract_https_auth_url(line: &str, allowed_hosts: &[&str]) -> Option<String> {
+    let mut cursor = line;
+    while let Some(start) = cursor.find("https://") {
+        let rest = &cursor[start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+            .unwrap_or(rest.len());
+        let candidate = rest[..end].trim_end_matches(['.', ',', ';']);
+        if candidate.len() > "https://".len()
+            && candidate.len() <= 2048
+            && is_allowed_auth_url(candidate, allowed_hosts)
+        {
+            return Some(candidate.to_owned());
+        }
+        let advance = start + end.max("https://".len());
+        if advance >= cursor.len() {
+            break;
+        }
+        cursor = &cursor[advance..];
+    }
+    None
+}
+
+fn url_requires_manual_code(url: &str) -> bool {
+    let Some((_, query_and_frag)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query_and_frag.split('#').next().unwrap_or("");
+    for pair in query.split('&') {
+        let Some((key, raw_value)) = pair.split_once('=') else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("redirect_uri") {
+            continue;
+        }
+        let decoded = raw_value
+            .replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%2F", "/")
+            .replace("%2f", "/")
+            .to_ascii_lowercase();
+        if decoded == "urn:ietf:wg:oauth:2.0:oob"
+            || decoded.starts_with("urn:ietf:wg:oauth:2.0:oob:")
+        {
+            return true;
+        }
+        if decoded.starts_with("https://")
+            && (decoded.contains("/code/callback")
+                || decoded.contains("/oauth/code")
+                || decoded.contains("/auth/code"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_code_prompt(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 || trimmed.starts_with("https://") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let asks_for_code = lower.contains("paste code")
+        || lower.contains("paste the code")
+        || lower.contains("code here")
+        || lower.contains("enter code")
+        || lower.contains("enter the code")
+        || lower.contains("enter authorization code")
+        || lower.contains("callback code")
+        || ((lower.contains("authorization code")
+            || lower.contains("authentication code")
+            || lower.contains("verification code")
+            || lower.contains("auth code"))
+            && (lower.contains("enter")
+                || lower.contains("paste")
+                || trimmed.ends_with(':')
+                || trimmed.ends_with('>')));
+    asks_for_code.then(|| acr_core::redaction::redact_sensitive_text(trimmed))
+}
+
+fn extract_device_user_code(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("code") || lower.contains("https://") {
+        return None;
+    }
+    for token in line.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ':' | ',' | '.')) {
+        let Some((left, right)) = token.split_once('-') else {
+            continue;
+        };
+        if (3..=6).contains(&left.len())
+            && (3..=6).contains(&right.len())
+            && left.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && right.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && (left.chars().any(|c| c.is_ascii_digit()) || right.chars().any(|c| c.is_ascii_digit()))
+        {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+fn ingest_sign_in_text(
+    state: &mut SignInStreamState,
+    raw: &str,
+    is_complete_line: bool,
+    spec: CliSignInSpec,
+) -> bool {
+    let clean = strip_ansi_escapes(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    if is_complete_line {
+        if state.auth_url.is_none() {
+            if let Some(url) = extract_https_auth_url(trimmed, spec.auth_url_hosts) {
+                if spec.accepts_code_input && url_requires_manual_code(&url) && !state.needs_input {
+                    state.needs_input = true;
+                }
+                state.auth_url = Some(url);
+                changed = true;
+            }
+        }
+        if state.user_code.is_none() {
+            if let Some(code) = extract_device_user_code(trimmed) {
+                state.user_code = Some(code);
+                changed = true;
+            }
+        }
+    }
+
+    if spec.accepts_code_input {
+        if let Some(prompt) = detect_code_prompt(trimmed) {
+            if !state.needs_input || state.input_prompt.as_deref() != Some(prompt.as_str()) {
+                state.needs_input = true;
+                state.input_prompt = Some(prompt);
+                changed = true;
+            }
+        }
+    }
+
+    if is_complete_line && !trimmed.contains("https://") && trimmed.len() <= 240 {
+        state.tail = Some(acr_core::redaction::redact_sensitive_text(trimmed));
+    }
+
+    changed
 }
 
 #[cfg(test)]
@@ -306,6 +1113,133 @@ mod tests {
             bucket: bucket.into(),
             reset_at: None,
         }
+    }
+
+    #[test]
+    fn friendly_executable_error_hides_internal_oracle_jargon() {
+        let msg = friendly_executable_error(
+            HarnessKind::ClaudeCode,
+            &acr_drivers::DriverError::VerificationFailed(
+                "resolved executable stem `notepad` does not match expected vendor binary `claude`"
+                    .into(),
+            ),
+        );
+        assert!(!msg.contains("schema drift"));
+        assert!(!msg.contains("oracle"));
+        assert!(msg.contains("claude"));
+    }
+
+    #[test]
+    fn extracts_only_provider_login_urls_and_ignores_help_links() {
+        let acp_spec = cli_sign_in_spec(HarnessKind::Acp).unwrap();
+        let raw = "\x1b[36mOpen this link:\x1b[0m https://accounts.google.com/o/oauth2/auth?client_id=123&scope=openid.";
+        let clean = strip_ansi_escapes(raw);
+        assert_eq!(
+            extract_https_auth_url(&clean, acp_spec.auth_url_hosts).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?client_id=123&scope=openid")
+        );
+
+        let claude_spec = cli_sign_in_spec(HarnessKind::ClaudeCode).unwrap();
+        let mut state = SignInStreamState::default();
+        // Docs, GitHub, marketing, and spoofed userinfo URLs must be ignored.
+        assert!(!ingest_sign_in_text(
+            &mut state,
+            "Troubleshooting: https://docs.anthropic.com/en/docs/claude-code/login",
+            true,
+            claude_spec,
+        ));
+        assert!(!ingest_sign_in_text(
+            &mut state,
+            "See https://claude.ai/pricing or https://claude.ai@evil.example/oauth/authorize",
+            true,
+            claude_spec,
+        ));
+        assert_eq!(state.auth_url, None);
+
+        // Actual provider login URL printed later is captured.
+        assert!(ingest_sign_in_text(
+            &mut state,
+            "Help: https://github.com/anthropics/claude-code Login: https://claude.ai/oauth/authorize?client_id=1&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback",
+            true,
+            claude_spec,
+        ));
+        assert_eq!(
+            state.auth_url.as_deref(),
+            Some("https://claude.ai/oauth/authorize?client_id=1&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback")
+        );
+        // Manual code callback URL sets needs_input even before a TTY prompt arrives.
+        assert!(state.needs_input);
+
+        // Browser-only localhost callback (Codex) launches its own browser and never requests terminal code entry.
+        let codex_spec = cli_sign_in_spec(HarnessKind::Codex).unwrap();
+        assert!(!codex_spec.auto_open_url);
+        let mut codex_state = SignInStreamState::default();
+        assert!(ingest_sign_in_text(
+            &mut codex_state,
+            "https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback",
+            true,
+            codex_spec,
+        ));
+        assert!(codex_state.auth_url.is_some());
+        assert!(!codex_state.needs_input);
+    }
+
+    #[test]
+    fn detects_interactive_code_prompt_even_without_trailing_newline() {
+        let claude_spec = cli_sign_in_spec(HarnessKind::ClaudeCode).unwrap();
+        let mut state = SignInStreamState::default();
+        assert!(ingest_sign_in_text(
+            &mut state,
+            "\x1b[1mPaste code here if prompted > \x1b[0m",
+            false,
+            claude_spec,
+        ));
+        assert!(state.needs_input);
+        assert_eq!(
+            state.input_prompt.as_deref(),
+            Some("Paste code here if prompted >")
+        );
+        // Partial chunks must never capture a truncated URL before newline.
+        assert!(!ingest_sign_in_text(
+            &mut state,
+            "https://claude.ai/oauth/authorize?code_challenge=partial",
+            false,
+            claude_spec,
+        ));
+        assert_eq!(state.auth_url, None);
+        assert!(ingest_sign_in_text(
+            &mut state,
+            "https://claude.ai/oauth/authorize?code_challenge=complete",
+            true,
+            claude_spec,
+        ));
+        assert_eq!(
+            state.auth_url.as_deref(),
+            Some("https://claude.ai/oauth/authorize?code_challenge=complete")
+        );
+    }
+
+    #[tokio::test]
+    async fn stdin_line_delivery_reports_write_errors() {
+        let mut ok_sink = Vec::new();
+        assert!(write_sign_in_stdin_line(&mut ok_sink, "abc#xyz").await.is_ok());
+        assert_eq!(ok_sink, b"abc#xyz\n");
+
+        let (mut writer, reader) = tokio::io::duplex(8);
+        drop(reader);
+        assert!(write_sign_in_stdin_line(&mut writer, "abc#xyz").await.is_err());
+    }
+
+    #[test]
+    fn extracts_device_user_code_from_prompt_line() {
+        assert_eq!(
+            extract_device_user_code("Enter one-time code ABCD-1234 in your browser.").as_deref(),
+            Some("ABCD-1234")
+        );
+        assert_eq!(
+            extract_device_user_code("Visit https://auth.example.com/device?code=ABCD-1234"),
+            None
+        );
     }
 
     #[test]

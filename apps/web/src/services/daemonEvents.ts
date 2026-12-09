@@ -29,6 +29,7 @@ export function dispatchDaemonEvent(event: DaemonEvent, emitter: ClientEventEmit
     case "turn_policy_interrupted":
     case "harness_launch_rejected":
     case "harness_health_updated":
+    case "harness_sign_in_updated":
     case "prompt_queue_updated":
     case "seat_task_list_updated":
       emitter.emit(event);
@@ -101,6 +102,7 @@ export function fencedEventEpoch(event: DaemonEvent): number | null {
     case "seat_notice":
     case "turn_policy_interrupted":
     case "harness_health_updated":
+    case "harness_sign_in_updated":
     case "harness_launch_rejected":
     case "seat_speech_bubble":
     case "seat_emote":

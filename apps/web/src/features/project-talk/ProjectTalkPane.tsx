@@ -3,13 +3,14 @@
  * same-family toggle, the pod coordination feed, the Pod Integrator queue, and the high-level goal composer.
  */
 import type { ProjectId } from "@acr/shared-types";
+import { PauseCircle, Play } from "lucide-react";
 import type { ReactElement } from "react";
 import { useMemo } from "react";
 
 import { useI18n } from "../../i18n";
 import { podThreadKey } from "../../services";
 import { useChatThread, usePod, projectCoordinator, useGuildStore } from "../../stores";
-import { GuildBadge } from "../../ui";
+import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { ChatTimeline } from "../shared/ChatTimeline";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
@@ -21,16 +22,29 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
   const { t } = useI18n();
   const pod = usePod(projectId);
   const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, projectId));
+  const setSeatAwake = useGuildStore((state) => state.setSeatAwake);
   const feed = useChatThread(pod ? podThreadKey(pod.id) : null);
   const target = useMemo(() => (pod ? { kind: "project_talk" as const, projectId: pod.id } : null), [pod]);
   const richContext = useMemo(() => ({ projectId }), [projectId]);
 
   if (!pod || !target) return <p className="p-4 text-center text-[13px] text-ink-muted">{t("campus.noPods")}</p>;
+  const coordinatorPaused = coordinator ? (coordinator.userPaused || coordinator.userAsleep === true) : false;
 
   return (
     <WorkbenchPaneLayout
       footer={
-        <div className="flex w-full min-w-0 flex-col gap-1">
+        <div className="flex w-full min-w-0 flex-col gap-1.5">
+          {coordinator && coordinatorPaused ? (
+            <div role="status" className="flex flex-wrap items-center gap-2 rounded-xl border border-gold/65 bg-gold/12 px-2.5 py-1.5 text-[12px] text-ink">
+              <PauseCircle size={14} aria-hidden="true" className="flex-none text-gold-deep" />
+              <span className="min-w-0 flex-1 leading-snug">
+                {t("projectTalk.coordinatorPaused", { name: coordinator.displayName })}
+              </span>
+              <GuildButton size="xs" variant="gold" leadingIcon={<Play />} onClick={() => void setSeatAwake(coordinator.seatId, true)}>
+                {t("projectTalk.resumeCoordinator")}
+              </GuildButton>
+            </div>
+          ) : null}
           <span className="pcr-display text-[12.5px] text-ink-soft">{t("projectTalk.goal")}</span>
           <ComposerBar
             key={target.projectId}

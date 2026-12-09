@@ -22,7 +22,7 @@ export function WhiteboardModal(): ReactElement {
     const ui = useUiStore.getState();
     ui.closeWhiteboard();
     ui.setBuildMode(true);
-    ui.setBuildDraft({ assetId: "whiteboard", stationKind: "guild_whiteboard", rot: 0, movingObjectId: null });
+    ui.setBuildDraft({ assetId: "whiteboard", stationKind: "guild_whiteboard", rot: 0, movingObjectId: null, projectId: podId });
   };
 
   return (

@@ -2,12 +2,15 @@ mod artifact_protocol;
 mod companion_setup;
 mod folder_picker;
 mod ipc_commands;
+mod logging;
 mod path_completion;
 mod preview;
 #[cfg(windows)]
 mod prompt_drop;
 mod tray;
 mod updater;
+#[cfg(windows)]
+mod webview_recovery;
 mod window_settings;
 
 use acr_daemon::{DaemonConfig, DaemonHandle};
@@ -15,6 +18,7 @@ use tauri::{Emitter, Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    logging::init();
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -65,6 +69,8 @@ pub fn run() {
                     let inbox = prompt_drop::DropInbox::default();
                     app.manage(inbox.clone());
                     prompt_drop::install(&window, inbox)?;
+                    webview_recovery::install(&window)?;
+                    webview_recovery::sync_surface(&window);
                 }
             }
 
@@ -163,6 +169,9 @@ pub fn run() {
             ipc_commands::get_setup_state,
             ipc_commands::set_setup_state,
             ipc_commands::get_harness_sign_in_command,
+            ipc_commands::start_harness_sign_in,
+            ipc_commands::cancel_harness_sign_in,
+            ipc_commands::submit_harness_sign_in_input,
             ipc_commands::inspect_repository,
             ipc_commands::list_project_worktrees,
             ipc_commands::remove_worktree,
@@ -193,6 +202,7 @@ pub fn run() {
             window_settings::get_window_fullscreen,
             window_settings::set_window_fullscreen,
             window_settings::open_external_url,
+            logging::log_frontend_event,
             ipc_commands::get_settings,
             ipc_commands::update_settings,
             companion_setup::get_companion_setup,

@@ -67,13 +67,14 @@ export function exchangeEntry(
   fromSeatId: SeatId,
   toSeatId: SeatId,
   peerLabel: string,
-  mode: MessageMode,
+  mode: MessageMode | "answer",
   text: string,
   createdAt?: string,
+  id?: string,
 ): ChatAgentExchangeEntry {
   return {
     kind: "agent_exchange",
-    id: randomId("xchg"),
+    id: id ?? randomId("xchg"),
     createdAt: at(createdAt),
     direction,
     fromSeatId,

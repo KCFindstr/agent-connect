@@ -99,7 +99,7 @@ export function reportError(error: unknown, agent?: string): void {
   const typed = toDaemonClientError(error);
   pushToast({
     tone: typed.code === "SERVICE_UNAVAILABLE" ? "warning" : "danger",
-    title: translateCurrent("errors.title", { code: typed.code }),
+    title: translateCurrent("errors.title"),
     message: rejectionMessage(typed, agent),
   });
   playSound("error");

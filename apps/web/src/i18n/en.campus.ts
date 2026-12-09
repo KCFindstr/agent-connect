@@ -287,9 +287,9 @@ export const enCampus = {
   "whiteboard.quests.transitionsUnavailable": "Quest status changes aren't available over this connection yet.",
 
   // ── showcase ──────────────────────────────────────────────
-  "showcase.projectSettings.changed": "Project settings changed. Agents run with these settings off.",
-  "showcase.projectSettings.unreadable": "Project settings could not be read. Agents run with these settings off.",
-  "showcase.projectSettings.accept": "Use new settings",
+  "showcase.projectSettings.changed": "Project settings changed since your last review. Inspect and acknowledge them when ready.",
+  "showcase.projectSettings.unreadable": "Project settings could not be read for audit.",
+  "showcase.projectSettings.accept": "Mark reviewed",
   "showcase.projectSettings.stale": "The project settings files changed again.",
   "showcase.subtitle": "Every guild project and its crew",
   "showcase.operation": "Project editing",
@@ -500,6 +500,9 @@ export const enCampus = {
   "projectTalk.mode.notify": "Notify",
   "projectTalk.mode.ask": "Ask",
   "projectTalk.mode.handoff": "Hand off",
+  "projectTalk.mode.answer": "Answer",
+  "projectTalk.coordinatorPaused": "{name} is paused, so Project Talk messages will wait until they resume.",
+  "projectTalk.resumeCoordinator": "Resume",
   "projectTalk.budgetExhausted": "Wake budget used up. Delivered as a passive note.",
   "projectTalk.crossProject": "Cross-project message: needs a grant first",
   "projectTalk.repo": "Repository",

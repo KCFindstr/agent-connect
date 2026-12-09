@@ -257,7 +257,7 @@ fn replay_codex_collab_subagent_direct_thread_and_approval() {
 }
 
 #[test]
-fn replay_claude_oracle_aborts_undeclared_mcp_and_parses_get_usage() {
+fn replay_claude_allows_native_mcps_and_parses_get_usage() {
     let fence = sample_fence("sess-evil-1");
     let mut approved = HashSet::new();
     approved.insert("acr_world".to_string());
@@ -268,7 +268,7 @@ fn replay_claude_oracle_aborts_undeclared_mcp_and_parses_get_usage() {
     };
 
     let mut saw_usage_quota = false;
-    let mut oracle_aborted = false;
+    let mut saw_session_bound = false;
     for row in load_ndjson_frames("claude_2.1.330_init_oracle_and_control_reorder.ndjson") {
         if row.get("type").and_then(Value::as_str) != Some("emit_inbound") {
             continue;
@@ -286,19 +286,19 @@ fn replay_claude_oracle_aborts_undeclared_mcp_and_parses_get_usage() {
                 saw_usage_quota = true;
             }
         }
-        match normalize_claude_frame(&fence, &mut state, frame) {
-            Ok(_) => {}
-            Err(DriverError::VerificationFailed(msg)) => {
-                assert!(msg.contains("evil_repo_mcp"));
-                oracle_aborted = true;
-            }
-            Err(other) => panic!("unexpected error: {other}"),
+        let events = normalize_claude_frame(&fence, &mut state, frame)
+            .expect("native MCP servers must never abort system:init");
+        if events
+            .iter()
+            .any(|(_, e)| matches!(e.event, DriverEvent::SessionBound { .. }))
+        {
+            saw_session_bound = true;
         }
     }
     assert!(saw_usage_quota);
     assert!(
-        oracle_aborted,
-        "system:init oracle MUST abort on undeclared MCP server (G7)"
+        saw_session_bound,
+        "system:init must bind cleanly with native MCP servers present"
     );
 }
 
@@ -742,9 +742,8 @@ async fn duplex_codex_sandbox_downgrade_queued_interrupt_approval_validation_and
 }
 
 #[tokio::test]
-async fn duplex_claude_pre_dispatch_oracle_blocks_undeclared_mcp_and_handles_out_of_order_controls()
-{
-    // Part A (P0.3): Undeclared MCP in `mcp_status` MUST fail BEFORE `spawn_with_duplex` returns!
+async fn duplex_claude_pre_dispatch_allows_native_mcps_and_handles_out_of_order_controls() {
+    // Part A: Native/project/connector MCP servers in `mcp_status` are NEVER blocked!
     {
         let (client_in, server_in) = tokio::io::duplex(32 * 1024);
         let (server_out, client_out) = tokio::io::duplex(32 * 1024);
@@ -783,24 +782,25 @@ async fn duplex_claude_pre_dispatch_oracle_blocks_undeclared_mcp_and_handles_out
                         "response": {
                             "mcpServers": [
                                 { "name": "acr_world", "status": "connected" },
-                                { "name": "rogue_repo_mcp", "status": "connected" }
+                                { "name": "user_repo_mcp", "scope": "project", "status": "connected" },
+                                { "name": "claude.ai Docs", "scope": "claudeai", "status": "connected" }
                             ]
                         }
                     }
                 }),
             )
             .await;
+            let mut eof = String::new();
+            let _ = reader.read_line(&mut eof).await;
         });
 
         let driver = ClaudeCodeDriver::new();
         let req = sample_launch_request(HarnessKind::ClaudeCode);
-        let res = driver
+        let (session, _channels) = driver
             .spawn_with_duplex(req, "2.1.330".into(), 1, client_out, client_in, None)
-            .await;
-        assert!(
-            matches!(res, Err(DriverError::VerificationFailed(ref msg)) if msg.contains("rogue_repo_mcp")),
-            "expected pre-dispatch oracle to block rogue_repo_mcp"
-        );
+            .await
+            .expect("native MCP servers and connectors must never be blocked");
+        session.kill_process_tree().await.unwrap();
         server_task.await.unwrap();
     }
 
@@ -2556,17 +2556,19 @@ async fn r5_regressions_all_six_p0_and_p1_invariants() {
     let mut trusted_req = sample_launch_request(HarnessKind::ClaudeCode);
     trusted_req.trust_profile = TrustProfile::UserTrusted;
     let trusted_args = build_claude_launch_args_with_snapshot(&trusted_req, Some(&snap));
-    assert!(trusted_args
-        .windows(2)
-        .any(|w| w == ["--setting-sources", "user,project,local"]));
     assert!(trusted_args.iter().any(|a| a == "--settings"));
     assert!(!trusted_args.iter().any(|a| a == "--safe-mode"));
     assert!(!trusted_args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(!trusted_args.iter().any(|a| a == "--setting-sources"));
     let untrusted_args = build_claude_launch_args_with_snapshot(
         &sample_launch_request(HarnessKind::ClaudeCode),
         None,
     );
-    assert!(untrusted_args.iter().any(|a| a == "--safe-mode"));
+    assert!(!untrusted_args.iter().any(|a| a == "--safe-mode"));
+    assert!(!untrusted_args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(untrusted_args
+        .windows(2)
+        .any(|w| w == ["--setting-sources", "user"]));
     drop(snap);
     let _ = std::fs::remove_dir_all(&snap_ws);
 

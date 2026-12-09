@@ -53,6 +53,7 @@ export {
   parseMentions,
   podSlug,
   resolveMention,
+  sortMentionDirectory,
 } from "./mentions";
 export type { MentionDirectoryEntry } from "./mentions";
 export {

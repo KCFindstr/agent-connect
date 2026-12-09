@@ -15,7 +15,7 @@ See also: [Architecture & Driver Protocols](./architecture.md) | [Wire Contracts
 - **Tauri v2 OS dependencies:**
   - **Windows:** Visual Studio C++ Build Tools (MSVC) and WebView2 Runtime (pre-installed on Windows 10/11).
   - **macOS:** Xcode Command Line Tools (`xcode-select --install`).
-  - **Linux:** WebKitGTK (`libwebkit2gtk-4.1-dev`), `libappindicator3-dev` / `libayatana-appindicator3-dev`, `librsvg2-dev`, `pkg-config`, and standard build essentials.
+  - **Linux:** WebKitGTK (`libwebkit2gtk-4.1-dev`), `libayatana-appindicator3-dev`, `libxdo-dev`, `librsvg2-dev`, `pkg-config`, and standard build essentials.
 - **Optional (Packaging):** `@tauri-apps/cli` or `cargo-tauri` for building installers.
 - **Optional (Visual tools):** Google Chrome (or Chromium, override via `CHROME_PATH`) for `tools/docs/capture-screenshots.mjs` and `tools/rig-film/render.mjs`.
 

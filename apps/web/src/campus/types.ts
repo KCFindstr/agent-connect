@@ -564,6 +564,8 @@ export interface BuildPlacementDraft {
   rot: AxialRotation;
   /** Set when relocating an existing object instead of placing a new one. */
   movingObjectId: ObjectId | null;
+  /** Optional target project to bind when placing (e.g. "Place a whiteboard" from a project's tab). */
+  projectId?: ProjectId | null;
   /** `"object"` (default) places/moves furniture or carpets; `"tile"` paints walkable floor tiles. */
   mode?: BuildDraftMode;
 }
@@ -896,6 +898,8 @@ export interface CampusActionCallbacks {
   onProjectContextMenu?: (projectId: ProjectId, clientX: number, clientY: number) => void;
   onOpenProjectShowcase?: (projectId: ProjectId) => void;
   onCharacterDrop?: (drop: CharacterDropResult) => void;
+  /** Invoked when a seat reaches its requested `world_move_to` errand destination. */
+  onSeatErrandArrived?: (seatId: SeatId) => void;
   onBuildPreviewChange?: (preview: BuildPlacementPreview | null) => void;
   onBuildPlace?: (preview: BuildPlacementPreview) => void;
   /** Build Mode: an existing object was clicked to be picked up / moved. */

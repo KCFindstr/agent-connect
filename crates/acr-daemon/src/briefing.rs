@@ -104,20 +104,12 @@ pub(crate) fn instruction_files(
             bytes: file.bytes,
             loaded: match harness {
                 HarnessKind::ClaudeCode => {
+                    let _ = isolate_project_config;
                     trust_profile == TrustProfile::UserTrusted
-                        && (matches!(path.as_str(), "CLAUDE.md" | ".claude/CLAUDE.md")
-                            || !isolate_project_config
-                                && matches!(
-                                    path.as_str(),
-                                    ".claude/settings.json"
-                                        | ".claude/settings.local.json"
-                                        | ".mcp.json"
-                                        | "CLAUDE.local.md"
-                                ))
                 }
                 HarnessKind::Codex => {
-                    path.ends_with(".md")
-                        || trust_profile == TrustProfile::UserTrusted && !isolate_project_config
+                    let _ = isolate_project_config;
+                    path.ends_with(".md") || trust_profile == TrustProfile::UserTrusted
                 }
                 HarnessKind::Acp => true,
                 HarnessKind::Byok => false,

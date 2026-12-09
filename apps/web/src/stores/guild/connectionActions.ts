@@ -17,6 +17,7 @@ import type {
 } from "../../services";
 import {
   connectDaemonClient,
+  exchangeEntry,
   nextResourceGen,
   randomId,
   seatThreadKey,
@@ -29,7 +30,7 @@ import { pushToast } from "../../ui";
 import { useActivityStore } from "../activityStore";
 import { useAgentPresence } from "../agentPresenceStore";
 import { flushPendingLocale } from "../localeActions";
-import { launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
+import { autoOpenSignInUrl, launchRejectionText, useHarnessHealth } from "../harnessHealthStore";
 import { clearAllQuestionDrafts } from "../questionDraftStore";
 import { collectPendingApprovals, countPendingApprovals, findSeat } from "../selectors";
 import type { BuildOverlay } from "./buildOverlay";
@@ -399,7 +400,51 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         void settle(get().hydration === "ready" ? refetchSnapshot() : Promise.resolve(), undefined);
         return;
       case "harness_health_updated":
-        if (event.daemonEpoch === get().confirmedEpoch) useHarnessHealth.getState().apply(event.health);
+        if (event.daemonEpoch === get().confirmedEpoch) {
+          useHarnessHealth.getState().apply(event.health);
+          const seats = get().snapshot?.seats ?? [];
+          for (const item of event.health) {
+            if (item.state === "ready" || item.state === "untested_version" || item.state === "outdated") {
+              useHarnessHealth.getState().clearSignedOutRejections(item.harness, seats);
+            }
+          }
+        }
+        return;
+      case "harness_sign_in_updated":
+        if (event.daemonEpoch === get().confirmedEpoch) {
+          const prev = useHarnessHealth.getState().signIns[event.harness];
+          const authUrl = event.authUrl ?? prev?.authUrl ?? null;
+          if (event.phase === "finished") {
+            if (event.message) {
+              useHarnessHealth.getState().updateSignIn(event.harness, {
+                phase: "finished",
+                authUrl,
+                acceptsCodeInput: false,
+                needsInput: false,
+                inputPrompt: null,
+                userCode: null,
+                message: event.message,
+              });
+            }
+          } else {
+            const reprompted = Boolean(prev?.inputSubmitted && event.needsInput);
+            useHarnessHealth.getState().updateSignIn(event.harness, {
+              phase: event.phase,
+              authUrl,
+              acceptsCodeInput: event.acceptsCodeInput ?? prev?.acceptsCodeInput ?? false,
+              needsInput: event.needsInput ?? prev?.needsInput ?? false,
+              inputPrompt: event.inputPrompt ?? prev?.inputPrompt ?? null,
+              userCode: event.userCode ?? prev?.userCode ?? null,
+              message: event.message ?? null,
+              submittingInput: prev?.submittingInput ?? false,
+              inputSubmitted: reprompted ? false : (prev?.inputSubmitted ?? false),
+              inputError: prev?.inputError ?? null,
+            });
+            if (event.authUrl && event.autoOpenUrl !== false) {
+              autoOpenSignInUrl(event.harness, event.authUrl);
+            }
+          }
+        }
         return;
       case "seat_notice":
         if (event.daemonEpoch !== get().confirmedEpoch) return;
@@ -499,8 +544,44 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       case "agent_message": {
         if (event.inboxState !== undefined && event.inboxState !== "pending") return;
         const presence = useAgentPresence.getState();
-        const to = findSeat(get().snapshot, event.toSeatId);
+        const snapshot = get().snapshot;
+        const from = event.fromSeatId !== "human" ? findSeat(snapshot, event.fromSeatId) : null;
+        const to = findSeat(snapshot, event.toSeatId);
         if (event.preview && to && !presence.speech[event.fromSeatId]) presence.speak(event.fromSeatId, `@${to.displayName} ${event.preview}`, null);
+        if (event.preview && to) {
+          const mode = event.mode === "ask" || event.mode === "handoff" || event.mode === "answer" ? event.mode : "notify";
+          if (from) {
+            applyClientEvent({
+              kind: "chat_upsert",
+              threadKey: seatThreadKey(from.seatId),
+              entry: exchangeEntry(
+                "to",
+                from.seatId,
+                to.seatId,
+                to.displayName,
+                mode,
+                event.preview,
+                undefined,
+                event.inboxId ? `xchg:${event.inboxId}:to` : undefined,
+              ),
+            });
+          }
+          const senderLabel = from?.displayName ?? translateCurrent("chat.guildMaster");
+          applyClientEvent({
+            kind: "chat_upsert",
+            threadKey: seatThreadKey(to.seatId),
+            entry: exchangeEntry(
+              "from",
+              event.fromSeatId,
+              to.seatId,
+              senderLabel,
+              mode,
+              event.preview,
+              undefined,
+              event.inboxId ? `xchg:${event.inboxId}:from` : undefined,
+            ),
+          });
+        }
         applyClientEvent({ kind: "agent_exchange", fromSeatId: event.fromSeatId, toSeatId: event.toSeatId });
         return;
       }
@@ -521,6 +602,17 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
           return;
         }
         useActivityStore.getState().pushEntry(event.entry, { silent: event.silent });
+        if (!event.silent && event.entry.kind === "agent_wake_waiting" && event.entry.detail === "project_untrusted") {
+          const seat = event.entry.seatId ? findSeat(state.snapshot, event.entry.seatId) : null;
+          const pod = event.entry.projectId ? state.snapshot?.projects.find((p) => p.id === event.entry.projectId) : null;
+          pushToast({
+            tone: "warning",
+            title: translateCurrent("activity.wakeWaiting.projectUntrustedTitle", {
+              name: seat?.displayName ?? pod?.name ?? "",
+            }),
+            message: translateCurrent("activity.wakeWaiting.projectUntrustedBody"),
+          });
+        }
         return;
       }
     }

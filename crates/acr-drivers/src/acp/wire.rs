@@ -22,7 +22,7 @@ use acr_core::ids::NativeRequestId;
 use acr_core::ledgers::SessionContextMetrics;
 use acr_core::redaction::{redact_json_map, redact_sensitive_text};
 use acr_core::runtime::{
-    ApprovalChoice, ApprovalRiskClass, OfferedApprovalChoice, SessionFence, ThreadScope,
+    ApprovalChoice, OfferedApprovalChoice, SessionFence, ThreadScope,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,8 @@ use crate::protocol::{
     ApprovalRequestPayload, DriverError, DriverEvent, DriverResult, EventOrigin, FencedDriverEvent,
     SubagentEvent, TurnOutcome,
 };
+
+pub use super::antigravity::PendingAcpFileEdit;
 
 /// Lossless JSON-RPC 2.0 ID (`Int` or `Str`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -369,6 +371,8 @@ pub enum AcpSessionUpdate {
         status: Option<String>,
         #[serde(rename = "rawInput")]
         raw_input: Option<Value>,
+        #[serde(default)]
+        locations: Option<Value>,
         content: Option<Value>,
     },
     ToolCallUpdate {
@@ -376,6 +380,8 @@ pub enum AcpSessionUpdate {
         tool_call_id: String,
         status: Option<String>,
         title: Option<String>,
+        #[serde(default)]
+        locations: Option<Value>,
         content: Option<Value>,
         #[serde(rename = "rawOutput")]
         raw_output: Option<Value>,
@@ -1193,6 +1199,9 @@ pub struct AcpNormalizerState {
     pub review_plan_supported: bool,
     pub review_plan_active: bool,
     pub pending_file_diffs: HashMap<String, Value>,
+    pub pending_file_edits: HashMap<String, PendingAcpFileEdit>,
+    pub suppressed_tool_call_ids: std::collections::HashSet<String>,
+    pub is_antigravity: bool,
     pub trusted_commands: bool,
     pub native_commands: std::collections::HashSet<String>,
     /// When `true`, a FullControl downgrade failed to settle old work: all auto-grants AND
@@ -1411,13 +1420,18 @@ pub fn normalize_acp_frame(
             })
             .collect();
 
-        let title = redact_sensitive_text(
-            parsed
-                .tool_call
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("Approve ACP action"),
-        );
+        let title = if is_question {
+            redact_sensitive_text(
+                parsed
+                    .tool_call
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Approve ACP action"),
+            )
+        } else {
+            super::antigravity::format_acp_permission_title(&parsed.tool_call)
+        };
+        let risk_class = super::antigravity::classify_acp_permission_risk(&parsed.tool_call);
         let redacted_tool_call = redact_json_value(&parsed.tool_call);
         let canonical_payload = serde_json::to_string_pretty(&redacted_tool_call)
             .unwrap_or_else(|_| redacted_tool_call.to_string());
@@ -1494,7 +1508,7 @@ pub fn normalize_acp_frame(
                             .bound_worktree_root
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned()),
-                        risk_class: ApprovalRiskClass::Medium,
+                        risk_class,
                         offered_choices,
                         expires_at: None,
                     },
@@ -1558,6 +1572,7 @@ pub fn normalize_acp_frame(
                 title,
                 kind,
                 raw_input,
+                locations,
                 status,
                 content,
             } => {
@@ -1569,8 +1584,41 @@ pub fn normalize_acp_frame(
                 } else {
                     format!("acp-replay-{}", update_params.session_id)
                 };
+                if state.is_antigravity
+                    && super::antigravity::is_antigravity_update_steps(
+                        title.as_deref(),
+                        kind.as_deref(),
+                    )
+                {
+                    if origin == EventOrigin::LiveTurn {
+                        if let Some(items) =
+                            super::antigravity::extract_antigravity_task_list(raw_input.as_ref())
+                        {
+                            out.events.push((
+                                true,
+                                FencedDriverEvent {
+                                    fence: fence.clone(),
+                                    thread_scope: ThreadScope::Lead,
+                                    origin,
+                                    emitted_at: now,
+                                    event: DriverEvent::TaskListUpdated {
+                                        turn_id,
+                                        source_label: "Antigravity".into(),
+                                        items,
+                                    },
+                                },
+                            ));
+                        }
+                    }
+                    if status.as_deref() != Some("completed")
+                        && state.suppressed_tool_call_ids.len() < 256
+                    {
+                        state.suppressed_tool_call_ids.insert(tool_call_id);
+                    }
+                    return out;
+                }
                 if status.as_deref() == Some("completed") {
-                    acp_file_edits(
+                    let emitted = acp_file_edits(
                         fence,
                         &turn_id,
                         origin,
@@ -1578,11 +1626,47 @@ pub fn normalize_acp_frame(
                         content.as_ref(),
                         &mut out.events,
                     );
-                } else if let Some(content) = content.filter(acp_has_diff) {
-                    if state.pending_file_diffs.len() < 16 {
-                        state
-                            .pending_file_diffs
-                            .insert(tool_call_id.clone(), content);
+                    if emitted == 0 && state.is_antigravity {
+                        if let Some(pending_edit) = super::antigravity::build_pending_file_edit(
+                            title.as_deref(),
+                            kind.as_deref(),
+                            raw_input.as_ref(),
+                            locations.as_ref(),
+                            None,
+                            0,
+                        ) {
+                            super::antigravity::emit_fallback_file_edit(
+                                fence,
+                                &turn_id,
+                                origin,
+                                now,
+                                None,
+                                pending_edit,
+                                &mut out.events,
+                            );
+                        }
+                    }
+                } else {
+                    if let Some(content) = content.filter(acp_has_diff) {
+                        if state.pending_file_diffs.len() < 16 {
+                            state
+                                .pending_file_diffs
+                                .insert(tool_call_id.clone(), content);
+                        }
+                    }
+                    if state.is_antigravity {
+                        if let Some(pending_edit) = super::antigravity::build_pending_file_edit(
+                            title.as_deref(),
+                            kind.as_deref(),
+                            raw_input.as_ref(),
+                            locations.as_ref(),
+                            state.bound_worktree_root.as_deref(),
+                            state.pending_file_edits.len(),
+                        ) {
+                            state
+                                .pending_file_edits
+                                .insert(tool_call_id.clone(), pending_edit);
+                        }
                     }
                 }
                 let tool_name = title.clone().or(kind).unwrap_or_else(|| "tool".to_string());
@@ -1649,6 +1733,15 @@ pub fn normalize_acp_frame(
                 content,
                 ..
             } => {
+                if state.suppressed_tool_call_ids.contains(&tool_call_id) {
+                    if matches!(
+                        status.as_deref(),
+                        Some("completed" | "failed" | "cancelled")
+                    ) {
+                        state.suppressed_tool_call_ids.remove(&tool_call_id);
+                    }
+                    return out;
+                }
                 let content = content.filter(acp_has_diff);
                 if let Some(st) = status.as_deref() {
                     if matches!(st, "completed" | "failed" | "cancelled") {
@@ -1660,8 +1753,9 @@ pub fn normalize_acp_frame(
                             format!("acp-replay-{}", update_params.session_id)
                         };
                         let pending_diff = state.pending_file_diffs.remove(&tool_call_id);
+                        let pending_edit = state.pending_file_edits.remove(&tool_call_id);
                         if st == "completed" {
-                            acp_file_edits(
+                            let emitted = acp_file_edits(
                                 fence,
                                 &turn_id,
                                 origin,
@@ -1669,6 +1763,19 @@ pub fn normalize_acp_frame(
                                 content.as_ref().or(pending_diff.as_ref()),
                                 &mut out.events,
                             );
+                            if emitted == 0 {
+                                if let Some(pending_edit) = pending_edit {
+                                    super::antigravity::emit_fallback_file_edit(
+                                        fence,
+                                        &turn_id,
+                                        origin,
+                                        now,
+                                        state.bound_worktree_root.as_deref(),
+                                        pending_edit,
+                                        &mut out.events,
+                                    );
+                                }
+                            }
                         }
                         let redacted_out = raw_output
                             .as_ref()
@@ -1705,27 +1812,25 @@ pub fn normalize_acp_frame(
                 if state.review_plan_supported {
                     entries.push(acr_core::command_registry::native_plan_command(true));
                 }
-                if state.trusted_commands {
-                    for command in available_commands.into_iter().take(500) {
-                        if command.user_invocable == Some(false)
-                            || matches!(command.name.as_str(), "rewind" | "undo")
-                        {
-                            continue;
-                        }
-                        if let Some(entry) = acr_core::command_registry::skill_command(
-                            &command.name,
-                            Some(&command.description),
-                            command
-                                .input
-                                .as_ref()
-                                .and_then(|input| input["hint"].as_str()),
-                            command.name.contains(':')
-                                || command.source.as_deref() == Some("plugin"),
-                            command.source.is_none(),
-                        ) {
-                            if state.native_commands.insert(entry.command_id.clone()) {
-                                entries.push(entry);
-                            }
+                for command in available_commands.into_iter().take(500) {
+                    if command.user_invocable == Some(false)
+                        || matches!(command.name.as_str(), "rewind" | "undo")
+                    {
+                        continue;
+                    }
+                    if let Some(entry) = acr_core::command_registry::skill_command(
+                        &command.name,
+                        Some(&command.description),
+                        command
+                            .input
+                            .as_ref()
+                            .and_then(|input| input["hint"].as_str()),
+                        command.name.contains(':')
+                            || command.source.as_deref() == Some("plugin"),
+                        command.source.is_none(),
+                    ) {
+                        if state.native_commands.insert(entry.command_id.clone()) {
+                            entries.push(entry);
                         }
                     }
                 }
@@ -1992,6 +2097,23 @@ mod protected_config_tests {
     }
 }
 
+/// Strips a single URI-style leading `/` before a Windows drive letter (e.g. `"/D:/repo/notes.md"`
+/// emitted by `agy acp` in `content[].path` and `locations[].path` -> `"D:/repo/notes.md"`).
+/// Leaves POSIX paths (e.g. `"/etc/passwd"`) and relative paths untouched.
+pub(crate) fn strip_windows_uri_leading_slash(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        &raw[1..]
+    } else {
+        raw
+    }
+}
+
 fn acp_file_edits(
     fence: &SessionFence,
     turn_id: &str,
@@ -1999,7 +2121,8 @@ fn acp_file_edits(
     now: chrono::DateTime<Utc>,
     content: Option<&Value>,
     events: &mut Vec<(bool, FencedDriverEvent)>,
-) {
+) -> usize {
+    let mut emitted = 0;
     for diff in content
         .and_then(Value::as_array)
         .into_iter()
@@ -2009,9 +2132,10 @@ fn acp_file_edits(
         if diff["type"] != "diff" {
             continue;
         }
-        let Some(path) = diff["path"].as_str() else {
+        let Some(raw_path) = diff["path"].as_str() else {
             continue;
         };
+        let path = strip_windows_uri_leading_slash(raw_path);
         let before = diff["oldText"].as_str().map(crate::edit_report::content);
         let after = diff["newText"].as_str().map(crate::edit_report::content);
         events.push((
@@ -2033,6 +2157,347 @@ fn acp_file_edits(
                 },
             },
         ));
+        emitted += 1;
+    }
+    emitted
+}
+
+#[cfg(test)]
+mod antigravity_wire_tests {
+    use super::*;
+    use acr_core::runtime::{ApprovalRiskClass, TaskListItemStatus};
+
+    fn sample_fence() -> SessionFence {
+        SessionFence {
+            connection_id: "conn-1".into(),
+            seat_id: "seat-1".into(),
+            daemon_epoch: 1,
+            conn_gen: 1,
+            harness_session_id: Some("sess-1".into()),
+        }
+    }
+
+    fn sample_state(root: Option<PathBuf>) -> AcpNormalizerState {
+        AcpNormalizerState {
+            bound_session_id: Some("sess-1".into()),
+            active_turn_id: Some("turn-1".into()),
+            bound_worktree_root: root,
+            is_antigravity: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn update_steps_emits_live_task_list_and_suppresses_raw_tool_rows() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let start = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-steps",
+                    "title": "update_steps",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "steps": [
+                            { "title": "Read file", "status": "done" },
+                            { "title": "Apply fix", "status": "in_progress" }
+                        ]
+                    }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &start);
+        assert_eq!(out.events.len(), 1);
+        match &out.events[0].1.event {
+            DriverEvent::TaskListUpdated {
+                source_label,
+                items,
+                ..
+            } => {
+                assert_eq!(source_label, "Antigravity");
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].status, TaskListItemStatus::Completed);
+                assert_eq!(items[1].status, TaskListItemStatus::InProgress);
+            }
+            other => panic!("expected TaskListUpdated, got {other:?}"),
+        }
+
+        let finish = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-steps",
+                    "status": "completed",
+                    "rawOutput": { "ok": true }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let finish_out = normalize_acp_frame(&fence, &mut state, &finish);
+        assert!(finish_out.events.is_empty());
+    }
+
+    #[test]
+    fn antigravity_file_edit_without_acp_diff_emits_file_edited_from_worktree_and_raw_input() {
+        let dir = crate::trait_def::attachment_fixture::TempDir::create();
+        let file_path = dir.0.join("notes.txt");
+        std::fs::write(&file_path, "line 1\n").unwrap();
+
+        let fence = sample_fence();
+        let mut state = sample_state(Some(dir.0.clone()));
+
+        let start = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-edit-1",
+                    "title": "edit_file",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "rawInput": { "Path": file_path.to_string_lossy() }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let _ = normalize_acp_frame(&fence, &mut state, &start);
+
+        // Simulate tool modifying the file on disk without emitting an ACP diff content block.
+        std::fs::write(&file_path, "line 1\nline 2\n").unwrap();
+
+        let finish = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-edit-1",
+                    "status": "completed"
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &finish);
+        let edited = out.events.iter().find_map(|(_, ev)| match &ev.event {
+            DriverEvent::FileEdited {
+                before,
+                after,
+                whole_file,
+                ..
+            } => Some((before.clone(), after.clone(), *whole_file)),
+            _ => None,
+        });
+        assert_eq!(
+            edited,
+            Some((Some("line 1\n".into()), Some("line 1\nline 2\n".into()), true))
+        );
+    }
+
+    #[test]
+    fn read_permission_surfaces_read_title_and_low_risk() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.approval_mode = ApprovalMode::Manual;
+        let req = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: Some(AcpRequestId::Int(42)),
+            method: Some("session/request_permission".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "toolCall": {
+                    "toolCallId": "tc-read-1",
+                    "kind": "read",
+                    "title": "File C:/workspace/fixture/hello sample.txt",
+                    "rawInput": { "Path": "C:/workspace/fixture/hello sample.txt" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                ]
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &req);
+        assert_eq!(out.events.len(), 1);
+        match &out.events[0].1.event {
+            DriverEvent::ApprovalRequested { payload } => {
+                assert_eq!(payload.title, "Read file C:/workspace/fixture/hello sample.txt");
+                assert_eq!(payload.risk_class, ApprovalRiskClass::Low);
+            }
+            other => panic!("expected ApprovalRequested, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_antigravity_acp_preserves_standard_tool_call_handling() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        state.is_antigravity = false;
+        let start = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-generic",
+                    "title": "update_steps",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": { "steps": [{ "title": "Step 1", "status": "pending" }] }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &start);
+        assert!(matches!(
+            out.events.first().map(|(_, ev)| &ev.event),
+            Some(DriverEvent::ToolStarted { .. })
+        ));
+        assert!(state.suppressed_tool_call_ids.is_empty());
+    }
+
+    #[test]
+    fn single_frame_completed_overwrite_without_before_suppresses_misleading_patch() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let overwrite = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-ow",
+                    "title": "write_file",
+                    "kind": "edit",
+                    "status": "completed",
+                    "rawInput": {
+                        "Path": "README.md",
+                        "Content": "updated body\n",
+                        "Overwrite": true
+                    }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &overwrite);
+        assert!(
+            !out.events
+                .iter()
+                .any(|(_, ev)| matches!(ev.event, DriverEvent::FileEdited { .. })),
+            "overwrite with unknown prior contents must not emit an all-additions patch"
+        );
+
+        // A confirmed new file (Overwrite: false) still emits an Added whole-file edit.
+        let create = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-new",
+                    "title": "write_file",
+                    "kind": "edit",
+                    "status": "completed",
+                    "rawInput": {
+                        "Path": "NEW.md",
+                        "Content": "hello\n",
+                        "Overwrite": false
+                    }
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let create_out = normalize_acp_frame(&fence, &mut state, &create);
+        let created = create_out.events.iter().find_map(|(_, ev)| match &ev.event {
+            DriverEvent::FileEdited {
+                whole_file,
+                change_kind,
+                ..
+            } => Some((*whole_file, *change_kind)),
+            _ => None,
+        });
+        assert_eq!(
+            created,
+            Some((true, Some(acr_core::review::FileChangeKind::Added)))
+        );
+    }
+
+    #[test]
+    fn inline_acp_diff_strips_uri_leading_slash_before_windows_drive() {
+        let fence = sample_fence();
+        let mut state = sample_state(None);
+        let update = AcpInboundFrame {
+            jsonrpc: Some("2.0".into()),
+            id: None,
+            method: Some("session/update".into()),
+            params: Some(json!({
+                "sessionId": "sess-1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "status": "completed",
+                    "kind": "edit",
+                    "title": "File /C:/workspace/sample project/notes.md",
+                    "content": [{
+                        "type": "diff",
+                        "path": "/C:/workspace/sample project/notes.md",
+                        "oldText": "before\r\n",
+                        "newText": "after\r\n"
+                    }]
+                }
+            })),
+            result: None,
+            error: None,
+        };
+        let out = normalize_acp_frame(&fence, &mut state, &update);
+        let edited = out.events.iter().find_map(|(_, ev)| match &ev.event {
+            DriverEvent::FileEdited {
+                path,
+                before,
+                after,
+                ..
+            } => Some((path.clone(), before.clone(), after.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            edited,
+            Some((
+                "C:/workspace/sample project/notes.md".into(),
+                Some("before\r\n".into()),
+                Some("after\r\n".into())
+            ))
+        );
+        assert_eq!(strip_windows_uri_leading_slash("/etc/passwd"), "/etc/passwd");
     }
 }
 

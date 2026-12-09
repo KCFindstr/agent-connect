@@ -209,6 +209,8 @@ async fn accepted_files(store: &SqliteStore, project_id: &str) -> FileHashes {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn accepted_claude_files(store: &SqliteStore, project_id: &str) -> FileHashes {
     let mut files = accepted_files(store, project_id).await;
     files.retain(|name, _| name.starts_with(".claude/") || name == CLAUDE_MCP);
@@ -394,7 +396,7 @@ mod tests {
         ] {
             assert!(files
                 .iter()
-                .any(|file| file.relative_path == path && !file.loaded));
+                .any(|file| file.relative_path == path && file.loaded));
         }
 
         let worktree = root.join("worktree");

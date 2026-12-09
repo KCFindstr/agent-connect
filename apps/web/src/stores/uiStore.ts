@@ -2,7 +2,7 @@
  * UI shell store: which drawers / modals are open, the Inspector selection, Build Mode draft, and
  * ambient presentation (lighting mood + motion override, mirrored onto `<html>` via `ui/lib/theme`).
  */
-import type { ApprovalId, ObjectId, ProjectId, SeatId } from "@acr/shared-types";
+import type { ApprovalId, CampusSnapshot, ObjectId, ProjectId, SeatId } from "@acr/shared-types";
 import { create } from "zustand";
 
 import { DEFAULT_HOVER_TIP_DELAY_MS, clampHoverTipDelayMs } from "../campus/hoverTiming";
@@ -32,11 +32,16 @@ import {
 import { isWorkbenchVisible } from "../features/workbench/workbenchChrome";
 import { activeWorkbenchTab, closeSeatTabs } from "../features/workbench/workbenchSelectors";
 import {
+  isWorkbenchMode,
+  isWorkbenchTabKind,
+  MAX_WORKBENCH_GROUPS,
   WORKBENCH_DEFAULT_DOCKED_WIDTH_PX,
   WORKBENCH_MIN_DOCKED_WIDTH_PX,
   type ActiveConversationTarget,
+  type WorkbenchGroup,
   type WorkbenchMode,
   type WorkbenchState,
+  type WorkbenchTab,
   type WorkbenchTabKind,
 } from "../features/workbench/workbenchTypes";
 import { prefersReducedMotion } from "../hooks/useReducedMotion";
@@ -80,6 +85,8 @@ const clampInterfaceScale = (percent: number): number => Math.round(Math.min(Mat
 export const PROJECT_TALK_DRAWER_WIDTH_PX = 480;
 /** Single JSON `localStorage` key holding durable UI shell preferences. */
 export const UI_STORAGE_KEY = "acr.ui";
+/** Dedicated JSON `localStorage` key holding open workbench tabs and split layout across relaunches. */
+export const WORKBENCH_STORAGE_KEY = "acr.workbench.v1";
 
 export interface PersistedUi {
   guildTheme: GuildTheme;
@@ -246,6 +253,7 @@ export interface UiActions {
   resizeWorkbenchGroups: (leftIndex: number, deltaPx: number, availableWidthPx: number) => void;
   toggleWorkbenchSoloGroup: (groupId?: string) => void;
   setActiveWorkbenchGroup: (groupId: string) => void;
+  pruneWorkbenchForSnapshot: (snapshot: CampusSnapshot) => void;
   getActiveConversationTarget: () => ActiveConversationTarget | null;
 }
 
@@ -369,6 +377,182 @@ function savePersistedUi(state: PersistedUi): void {
   }
 }
 
+const MAX_PERSISTED_TABS_PER_GROUP = 24;
+
+function boundedOptStr(value: unknown, max = 256): string | undefined {
+  return typeof value === "string" && value.length > 0 && value.length <= max ? value : undefined;
+}
+
+function sanitizePersistedTab(raw: unknown): WorkbenchTab | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const id = boundedOptStr(record.id, 160);
+  const kind = record.kind;
+  const title = typeof record.title === "string" && record.title.length <= 200 ? record.title : "";
+  if (!id || !isWorkbenchTabKind(kind)) return null;
+  const seatId = boundedOptStr(record.seatId, 160);
+  const childId = boundedOptStr(record.childId, 160);
+  const projectId = boundedOptStr(record.projectId, 160);
+  const artifactId = boundedOptStr(record.artifactId, 160);
+  const relPath = boundedOptStr(record.relPath, 512);
+  const duplicateOf = boundedOptStr(record.duplicateOf, 160);
+  if (
+    (kind === "seat_chat" || kind === "seat_profile" || kind === "seat_reward" || kind === "changes" || kind === "subagents") &&
+    !seatId
+  ) {
+    return null;
+  }
+  if ((kind === "project_talk" || kind === "whiteboard" || kind === "project_changes") && !projectId) return null;
+  if (kind === "artifact" && !artifactId) return null;
+  if (kind === "file" && !relPath) return null;
+  const focusLine = typeof record.focusLine === "number" && Number.isFinite(record.focusLine) && record.focusLine >= 1 ? Math.floor(record.focusLine) : undefined;
+  const focusEndLine = typeof record.focusEndLine === "number" && Number.isFinite(record.focusEndLine) && record.focusEndLine >= 1 ? Math.floor(record.focusEndLine) : undefined;
+  return {
+    id,
+    kind,
+    title: title || id,
+    ...(duplicateOf ? { duplicateOf } : {}),
+    ...(seatId ? { seatId } : {}),
+    ...(childId ? { childId } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(artifactId ? { artifactId } : {}),
+    ...(relPath ? { relPath } : {}),
+    ...(focusLine !== undefined ? { focusLine } : {}),
+    ...(focusEndLine !== undefined ? { focusEndLine } : {}),
+    ...(record.preview === true ? { preview: true } : {}),
+  };
+}
+
+export function parsePersistedWorkbench(raw: string | null, dockedWidthPx: number): WorkbenchState {
+  const fallback = createInitialWorkbenchState(dockedWidthPx);
+  if (!raw) return fallback;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
+    const record = parsed as Record<string, unknown>;
+    const rawGroups = Array.isArray(record.groups) ? record.groups : [];
+    const seenGroupIds = new Set<string>();
+    const seenTabIds = new Set<string>();
+    const groups: WorkbenchGroup[] = [];
+    for (const rawGroup of rawGroups.slice(0, MAX_WORKBENCH_GROUPS)) {
+      if (!rawGroup || typeof rawGroup !== "object" || Array.isArray(rawGroup)) continue;
+      const g = rawGroup as Record<string, unknown>;
+      const groupId = boundedOptStr(g.id, 120);
+      if (!groupId || seenGroupIds.has(groupId)) continue;
+      const rawTabs = Array.isArray(g.tabs) ? g.tabs : [];
+      const tabs: WorkbenchTab[] = [];
+      for (const rawTab of rawTabs.slice(0, MAX_PERSISTED_TABS_PER_GROUP)) {
+        const tab = sanitizePersistedTab(rawTab);
+        if (!tab || seenTabIds.has(tab.id)) continue;
+        seenTabIds.add(tab.id);
+        tabs.push(tab);
+      }
+      if (tabs.length === 0) continue;
+      seenGroupIds.add(groupId);
+      const rawActive = boundedOptStr(g.activeTabId, 160);
+      const activeTabId = rawActive && tabs.some((tab) => tab.id === rawActive) ? rawActive : tabs[0]!.id;
+      const weight = typeof g.weight === "number" && Number.isFinite(g.weight) && g.weight > 0 ? g.weight : 1;
+      groups.push({ id: groupId, tabs, activeTabId, weight });
+    }
+    if (groups.length === 0) return fallback;
+    const mode: WorkbenchMode = isWorkbenchMode(record.mode) ? record.mode : "docked";
+    const rawActiveGroup = boundedOptStr(record.activeGroupId, 120);
+    const activeGroupId = rawActiveGroup && groups.some((g) => g.id === rawActiveGroup) ? rawActiveGroup : groups[0]!.id;
+    const rawSoloGroup = boundedOptStr(record.soloGroupId, 120);
+    const soloGroupId = rawSoloGroup && groups.some((g) => g.id === rawSoloGroup) ? rawSoloGroup : null;
+    return {
+      mode,
+      dockedWidthPx: fallback.dockedWidthPx,
+      groups,
+      activeGroupId,
+      soloGroupId,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function loadPersistedWorkbench(dockedWidthPx: number): WorkbenchState {
+  try {
+    if (typeof window === "undefined") return createInitialWorkbenchState(dockedWidthPx);
+    return parsePersistedWorkbench(window.localStorage.getItem(WORKBENCH_STORAGE_KEY), dockedWidthPx);
+  } catch {
+    return createInitialWorkbenchState(dockedWidthPx);
+  }
+}
+
+function savePersistedWorkbench(workbench: WorkbenchState): void {
+  try {
+    if (typeof window === "undefined") return;
+    const payload = {
+      mode: workbench.mode,
+      groups: workbench.groups.map((group) => ({
+        id: group.id,
+        activeTabId: group.activeTabId,
+        weight: group.weight,
+        tabs: group.tabs.map((tab) => ({
+          id: tab.id,
+          kind: tab.kind,
+          title: tab.title,
+          ...(tab.duplicateOf ? { duplicateOf: tab.duplicateOf } : {}),
+          ...(tab.seatId ? { seatId: tab.seatId } : {}),
+          ...(tab.childId ? { childId: tab.childId } : {}),
+          ...(tab.projectId ? { projectId: tab.projectId } : {}),
+          ...(tab.artifactId ? { artifactId: tab.artifactId } : {}),
+          ...(tab.relPath ? { relPath: tab.relPath } : {}),
+          ...(tab.focusLine !== undefined ? { focusLine: tab.focusLine } : {}),
+          ...(tab.focusEndLine !== undefined ? { focusEndLine: tab.focusEndLine } : {}),
+          ...(tab.preview === true ? { preview: true } : {}),
+        })),
+      })),
+      activeGroupId: workbench.activeGroupId,
+      soloGroupId: workbench.soloGroupId,
+    };
+    window.localStorage.setItem(WORKBENCH_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Storage unavailable or write-denied: keep workbench state in memory.
+  }
+}
+
+function pruneWorkbenchBySnapshot(workbench: WorkbenchState, snapshot: CampusSnapshot): WorkbenchState {
+  if (workbench.groups.length === 0) return workbench;
+  const activeSeatIds = new Set(snapshot.seats.filter((seat) => seat.lifecycleState !== "retired").map((seat) => seat.seatId));
+  const projectIds = new Set(snapshot.projects.map((pod) => pod.id));
+  let changed = false;
+  const nextGroups: WorkbenchGroup[] = [];
+  for (const group of workbench.groups) {
+    const nextTabs = group.tabs.filter((tab) => {
+      if (tab.seatId && !activeSeatIds.has(tab.seatId)) return false;
+      if (tab.projectId && !projectIds.has(tab.projectId)) return false;
+      return true;
+    });
+    if (nextTabs.length !== group.tabs.length) changed = true;
+    if (nextTabs.length === 0) {
+      changed = true;
+      continue;
+    }
+    const activeTabId =
+      group.activeTabId && nextTabs.some((tab) => tab.id === group.activeTabId)
+        ? group.activeTabId
+        : nextTabs[0]!.id;
+    if (activeTabId !== group.activeTabId) changed = true;
+    nextGroups.push(nextTabs.length === group.tabs.length && activeTabId === group.activeTabId ? group : { ...group, tabs: nextTabs, activeTabId });
+  }
+  if (!changed) return workbench;
+  if (nextGroups.length === 0) {
+    return { ...workbench, mode: "closed", groups: [], activeGroupId: null, soloGroupId: null };
+  }
+  const activeGroupId =
+    workbench.activeGroupId && nextGroups.some((g) => g.id === workbench.activeGroupId)
+      ? workbench.activeGroupId
+      : nextGroups[0]!.id;
+  const soloGroupId =
+    workbench.soloGroupId && nextGroups.some((g) => g.id === workbench.soloGroupId)
+      ? workbench.soloGroupId
+      : null;
+  return { ...workbench, groups: nextGroups, activeGroupId, soloGroupId };
+}
+
 export function motionPreferenceOf(override: boolean | null): MotionPreference {
   if (override === null) return "system";
   return override ? "reduce" : "full";
@@ -466,7 +650,7 @@ export const useUiStore = create<UiStore>()((set, get) => {
   mobileTab: "squad",
   companionUnlocked: false,
   companionLockPreview: false,
-  workbench: createInitialWorkbenchState(persisted.workbenchDockedWidthPx),
+  workbench: loadPersistedWorkbench(persisted.workbenchDockedWidthPx),
   workbenchHosted: false,
 
   openInspector: (seatId, options = {}) => {
@@ -786,6 +970,11 @@ export const useUiStore = create<UiStore>()((set, get) => {
       const next = setActiveGroup(state.workbench, groupId);
       return next === state.workbench ? {} : { workbench: next };
     }),
+  pruneWorkbenchForSnapshot: (snapshot) =>
+    set((state) => {
+      const next = pruneWorkbenchBySnapshot(state.workbench, snapshot);
+      return next === state.workbench ? {} : { workbench: next };
+    }),
   getActiveConversationTarget: () => resolveActiveConversationTarget(get().workbench),
   };
 });
@@ -811,6 +1000,14 @@ useUiStore.subscribe((state, previous) => {
   }
   if (state.graphicsQuality !== previous.graphicsQuality) {
     applyGraphicsQuality(state.graphicsQuality);
+  }
+  if (
+    state.workbench.mode !== previous.workbench.mode ||
+    state.workbench.groups !== previous.workbench.groups ||
+    state.workbench.activeGroupId !== previous.workbench.activeGroupId ||
+    state.workbench.soloGroupId !== previous.workbench.soloGroupId
+  ) {
+    savePersistedWorkbench(state.workbench);
   }
 });
 

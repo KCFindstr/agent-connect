@@ -197,7 +197,10 @@ export function ArtifactViewerPane({ artifact }: { artifact: WhiteboardArtifact 
         <span title={relPath} className="min-w-0 flex-1 truncate font-mono">
           {producer !== null
             ? t("artifacts.generated", { producer })
-            : t("artifacts.repo", { branch: branch ?? "-", commit: (commit ?? "").slice(0, 8) || "-" })}
+            : t("artifacts.repo", {
+                branch: branch ?? "-",
+                commit: commit && /^[0-9a-f]{9,}$/i.test(commit) ? commit.slice(0, 8) : (commit || "-"),
+              })}
           {" · "}
           {relPath}
         </span>

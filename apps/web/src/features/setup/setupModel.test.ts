@@ -45,8 +45,18 @@ export function runSetupTests(): { passed: number } {
   passed += 1;
 
   // Health wording: every state and every known reason has advice in both languages
-  assert(healthAdvice(health({})) === null && isUsable(health({})) && isUsable(health({ state: "untested_version" })), "ready and newer CLIs can be used");
-  for (const state of ["signed_out", "outdated", "handshake_failed", "blocked", "missing"] as const) {
+  assert(
+    healthAdvice(health({})) === null && isUsable(health({})) && isUsable(health({ state: "untested_version" })) && isUsable(health({ state: "outdated" })),
+    "ready, newer, and older CLIs can all be used",
+  );
+  for (const state of ["untested_version", "outdated"] as const) {
+    for (const reasonCode of [null, "BELOW_MINIMUM", "INVALID_CLI_VERSION"]) {
+      const advice = healthAdvice(health({ state, reasonCode }));
+      assert(advice !== null && advice.key in en && advice.key in zhCN, `${state}/${reasonCode} has advice`);
+    }
+    assert(isUsable(health({ state })), `${state} remains usable with a visual notice`);
+  }
+  for (const state of ["signed_out", "handshake_failed", "blocked", "missing"] as const) {
     for (const reasonCode of [null, "NOT_FOUND", "DACL_UNSAFE", "PATH_NOT_TRUSTED", "PROBE_TIMEOUT", "DRIVER_UNAVAILABLE", "SOMETHING_NEW"]) {
       const advice = healthAdvice(health({ state, reasonCode }));
       assert(advice !== null && advice.key in en && advice.key in zhCN, `${state}/${reasonCode} has advice`);

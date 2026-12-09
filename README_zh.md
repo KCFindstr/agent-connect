@@ -8,6 +8,9 @@
 
 让 **Claude Code**、**Codex** 与 **Antigravity（`agy`）/ ACP** 编程伙伴并肩协作的跨平台桌面 **公会小屋**。由纯 Rust 本地守护进程、隔离的 Git Worktree、内联审批卡片与 Three.js 实时 3D 房间驱动。
 
+> [!WARNING]
+> **不稳定 Alpha 版本提示**：Agent Connect! Re: Code 目前仍处于早期不稳定 Alpha 阶段。欢迎下载测试并反馈问题，但请避免将其用于重要或生产环境工作流。
+
 ![Agent Connect! Re: Code 公会小屋总览](./docs/images/zh-guildhouse-overview.png)
 
 > 每位代理都直接运行在你本机已安装并登录个人账户的编程 CLI 上。Agent Connect! Re: Code 不会将你的代码或对话上传至任何第三方云服务。

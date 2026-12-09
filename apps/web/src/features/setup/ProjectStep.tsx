@@ -22,28 +22,38 @@ const INSPECT_DELAY_MS = 350;
 
 type Inspection = { path: string; result: RepositoryInspection | null };
 
-function RepositoryLine({ path }: { path: string }): ReactElement | null {
+function RepositoryLine({ path, onUnreadableChange }: { path: string; onUnreadableChange: (unreadable: boolean) => void }): ReactElement | null {
   const { t } = useI18n();
   const [inspection, setInspection] = useState<Inspection | null>(null);
 
   useEffect(() => {
-    if (path === "") return;
+    if (path === "") {
+      onUnreadableChange(false);
+      return;
+    }
+    onUnreadableChange(false);
     let cancelled = false;
     const timer = window.setTimeout(() => {
       getClient()
         .inspectRepository(path)
         .then((result) => {
-          if (!cancelled) setInspection({ path, result });
+          if (!cancelled) {
+            setInspection({ path, result });
+            onUnreadableChange(false);
+          }
         })
         .catch(() => {
-          if (!cancelled) setInspection({ path, result: null });
+          if (!cancelled) {
+            setInspection({ path, result: null });
+            onUnreadableChange(true);
+          }
         });
     }, INSPECT_DELAY_MS);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [path]);
+  }, [path, onUnreadableChange]);
 
   if (path === "" || inspection?.path !== path) return null;
   if (inspection.result === null) return <p role="status" className="text-[13px] font-bold leading-snug text-rose-deep">{t("setup.project.unreadable")}</p>;
@@ -67,10 +77,12 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
   const demo = useGuildStore((state) => state.transportMode === "demo");
   const [name, setName] = useState(pod.name);
   const [path, setPath] = useState(pod.repoPath ?? "");
+  const [pathUnreadable, setPathUnreadable] = useState(false);
   const [busy, setBusy] = useState(false);
   const nextPath = path.trim() === "" ? null : path.trim();
   const nameOk = name.trim() !== "" && isValidProjectName(name);
   const dirty = name.trim() !== pod.name || nextPath !== pod.repoPath;
+  const canSave = dirty && nameOk && !pathUnreadable && !busy;
 
   useEffect(() => {
     onDirty(dirty);
@@ -78,7 +90,7 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
   }, [dirty, onDirty]);
 
   const save = async (): Promise<void> => {
-    if (!dirty || !nameOk || busy) return;
+    if (!canSave) return;
     setBusy(true);
     const updated = await updateProject({
       projectId: pod.id,
@@ -95,8 +107,8 @@ function ProjectForm({ pod, onDirty }: { pod: ProjectPod; onDirty: (dirty: boole
     <form className="flex min-w-0 flex-col gap-3" {...ime.compositionHandlers} onSubmit={ime.guardSubmit(() => void save())}>
       <GuildTextField label={t("setup.project.name")} value={name} maxLength={POD_NAME_MAX_LENGTH} onValueChange={setName} error={nameOk ? null : t("showcase.identity.nameInvalid")} />
       <RepoPathInput label={t("setup.project.folder")} value={path} onChange={setPath} disabled={!canEditPath || busy} />
-      <RepositoryLine path={path.trim()} />
-      <GuildButton type="submit" size="sm" variant="gold" leadingIcon={<Check />} className="self-start" loading={busy} disabled={!dirty || !nameOk || busy}>
+      <RepositoryLine path={path.trim()} onUnreadableChange={setPathUnreadable} />
+      <GuildButton type="submit" size="sm" variant="gold" leadingIcon={<Check />} className="self-start" loading={busy} disabled={!canSave}>
         {t("setup.project.save")}
       </GuildButton>
     </form>

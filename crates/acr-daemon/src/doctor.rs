@@ -101,14 +101,42 @@ impl DoctorReport {
                     HarnessInstallState::Ready if harness.auth == HarnessAuth::SignedIn => {
                         DoctorStatus::Ok
                     }
-                    HarnessInstallState::Ready => DoctorStatus::Warning,
+                    HarnessInstallState::Ready
+                    | HarnessInstallState::UntestedVersion
+                    | HarnessInstallState::Outdated => DoctorStatus::Warning,
                     HarnessInstallState::Missing => DoctorStatus::Unavailable,
                     _ => DoctorStatus::Failed,
                 },
-                detail: harness
-                    .reason_code
-                    .clone()
-                    .or_else(|| harness.version.clone()),
+                detail: match (
+                    &harness.state,
+                    &harness.version,
+                    &harness.tested_version,
+                    &harness.minimum_version,
+                ) {
+                    (HarnessInstallState::Outdated, Some(ver), _, Some(min)) => {
+                        Some(format!("{ver} (older than tested {min})"))
+                    }
+                    (HarnessInstallState::Outdated, Some(ver), _, None) => {
+                        Some(format!("{ver} (older version)"))
+                    }
+                    (HarnessInstallState::UntestedVersion, Some(ver), Some(tested), _) => {
+                        Some(format!("{ver} (newer than tested {tested})"))
+                    }
+                    (HarnessInstallState::UntestedVersion, Some(ver), None, _) => {
+                        Some(format!("{ver} (newer version)"))
+                    }
+                    (HarnessInstallState::UntestedVersion, None, Some(tested), _) => {
+                        Some(format!("unrecognized version (tested {tested})"))
+                    }
+                    (HarnessInstallState::SignedOut, Some(ver), _, _) => {
+                        Some(format!("{ver} (signed out)"))
+                    }
+                    (HarnessInstallState::SignedOut, None, _, _) => Some("signed out".into()),
+                    _ => harness
+                        .reason_code
+                        .clone()
+                        .or_else(|| harness.version.clone()),
+                },
             }
         }));
         checks

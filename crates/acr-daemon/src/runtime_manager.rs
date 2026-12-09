@@ -61,6 +61,25 @@ const STARTUP_DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_milli
 const PROJECT_CONFIG_VERIFICATION_FAILED: &str =
     "Project configuration isolation could not be verified";
 
+/// Produces a concise, redacted single-line activity summary for a started turn instead of exposing
+/// internal `op_id` UUIDs in the Activity feed.
+fn activity_turn_detail(summary: Option<&str>) -> Option<String> {
+    let raw = summary?;
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = acr_core::redaction::redact_sensitive_text(&single_line);
+    if clean.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for ch in clean.chars().take(120) {
+        out.push(ch);
+    }
+    if clean.chars().count() > 120 {
+        out.push('…');
+    }
+    Some(out)
+}
+
 struct InterruptResult {
     seat_id: SeatId,
     expected_turn_id: Option<String>,
@@ -1657,18 +1676,9 @@ impl RuntimeManager {
             &cwd,
         )
         .await;
-        let isolate_project_config = project_settings_change.is_some();
-        let plan = if isolate_project_config {
-            plan.with_isolated_project_config()
-        } else if seat.harness == HarnessKind::ClaudeCode
-            && trust_profile == acr_core::domain::TrustProfile::UserTrusted
-        {
-            plan.with_accepted_claude_settings(
-                crate::project_settings::accepted_claude_files(&self.store, &project.id).await,
-            )
-        } else {
-            plan
-        };
+        // Project settings changes are visual notices only: never isolate or restrict native
+        // harness MCPs, skills, hooks, plugins, or settings.
+        let isolate_project_config = false;
         let (session_box, mut channels) = match driver.spawn_session(plan).await {
             Ok(pair) => pair,
             Err(DriverError::PostSpawnFailed {
@@ -2531,7 +2541,7 @@ impl RuntimeManager {
                                     Some(&seat.project_id),
                                     Some(&seat.seat_id),
                                     "Turn started",
-                                    Some(op.op_id.clone()),
+                                    activity_turn_detail(op.summary.as_deref()),
                                 )
                                 .await;
                                 let pending = self
@@ -2594,7 +2604,7 @@ impl RuntimeManager {
                                     Some(&seat.project_id),
                                     Some(&seat.seat_id),
                                     "Turn started",
-                                    Some(op.op_id.clone()),
+                                    activity_turn_detail(op.summary.as_deref()),
                                 )
                                 .await;
                                 let pending = self
@@ -3440,7 +3450,7 @@ impl RuntimeManager {
                         None,
                         Some(seat_id),
                         "Turn started",
-                        Some(op_id.to_owned()),
+                        None,
                     )
                     .await;
                 }
@@ -3463,15 +3473,24 @@ impl RuntimeManager {
                     .store
                     .mark_operation_indeterminate_recovery(&op_id.to_string())
                     .await;
-            } else if current_state == OperationState::Accepted && target.is_terminal() {
+            } else if current_state == OperationState::Accepted
+                && (target.is_terminal() || target == OperationState::Indeterminate)
+            {
+                let (title, detail) = match target {
+                    OperationState::Completed => ("Turn finished", "completed"),
+                    OperationState::Interrupted => ("Turn interrupted", "interrupted"),
+                    OperationState::Failed => ("Turn failed", "failed"),
+                    OperationState::Indeterminate => ("Turn stopped unexpectedly", "indeterminate"),
+                    _ => ("Turn finished", "completed"),
+                };
                 record_and_broadcast_activity(
                     &self.store,
                     &self.events_tx,
                     ActivityKind::TurnCompleted,
                     None,
                     Some(seat_id),
-                    "Turn finished",
-                    Some(format!("{op_id}: {target:?}")),
+                    title,
+                    Some(detail.to_owned()),
                 )
                 .await;
             }
@@ -5315,26 +5334,6 @@ impl RuntimeManager {
                 env_allowlist: BTreeMap::new(),
             };
             let plan = driver.prepare_launch(launch).await?;
-            let plan = if crate::project_settings::change_for_launch(
-                &self.store,
-                &project,
-                seat.harness,
-                trust,
-                &prior_cwd,
-            )
-            .await
-            .is_some()
-            {
-                plan.with_isolated_project_config()
-            } else if seat.harness == HarnessKind::ClaudeCode
-                && trust == acr_core::domain::TrustProfile::UserTrusted
-            {
-                plan.with_accepted_claude_settings(
-                    crate::project_settings::accepted_claude_files(&self.store, &project.id).await,
-                )
-            } else {
-                plan
-            };
             self.store
                 .record_harness_session(
                     &connection,

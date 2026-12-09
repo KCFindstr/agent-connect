@@ -10,6 +10,7 @@
 import type { TownObject } from "@acr/shared-types";
 
 import { cellKey } from "./IsoMath";
+import { resolveErrandTarget } from "./agentActions";
 import { hasStationChairForHome, resolveBuildPauseTransition, resolveSyncRestingTarget } from "./CharacterLayer";
 import type { GridPoint } from "./types";
 import { getFurnitureManifest } from "./assetPacks";
@@ -1249,6 +1250,140 @@ export function runIdleLifeTests(): { passed: number } {
     const lost = new IdleLifePlanner();
     lost.requestErrand("seat-gemini", { kind: "objects", objectIds: ["nowhere"] });
     assert(lost.update(0.1, [working], world, { reduceMotion: false }).get("seat-gemini")?.kind === "none", "unknown places do nothing");
+
+    // Chained errands play sequentially: visit board first, dwell briefly, then walk to a carpet-bound peer (seatObjectId = null).
+    const peerSeat: IdleSeatInput = {
+      ...baseSeat(),
+      seatId: "seat-claude",
+      pos: { gx: 6.5, gz: 6.5 },
+      homePoint: { gx: 6.5, gz: 6.5 },
+    };
+    const chained = new IdleLifePlanner();
+    chained.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+    chained.requestErrand("seat-gemini", { kind: "seat", targetSeatId: "seat-claude", fallbackObjectId: null });
+    const leg1 = chained.update(0.1, [working, peerSeat], world, { reduceMotion: false }).get("seat-gemini");
+    assert(leg1?.kind === "stroll" && leg1.objectId === "board", "first queued errand visits the board instead of being clobbered");
+    const arrivedBoard = { ...working, pos: { gx: 6.5, gz: 2.5 } };
+    const dwell1 = chained.update(0.5, [arrivedBoard, peerSeat], world, { reduceMotion: false }).get("seat-gemini");
+    assert(dwell1?.kind === "stroll" && dwell1.objectId === "board", "stays at the board during brief dwell");
+    assert(chained.takeArrivedErrands().includes("seat-gemini"), "emits errand arrival signal");
+    const leg2 = chained.update(2.1, [arrivedBoard, peerSeat], world, { reduceMotion: false }).get("seat-gemini");
+    assert(leg2?.kind === "stroll" && leg2.objectId === "__seat__:seat-claude", "then chains straight to the carpet-bound peer");
+    assert(Math.abs(leg2.point.gx - peerSeat.pos.gx) + Math.abs(leg2.point.gz - peerSeat.pos.gz) <= 2, "stands beside the peer");
+
+    // Real daemon turn-end lifecycle: turn finishes immediately after world_move_to and transport stops
+    // (`derivedAnimation: "idle_sleeping"`, `hasActiveTurn: false`, `userPaused: false`).
+    // The errand MUST still start, reach the destination, dwell, and return home cleanly!
+    const coldIdle = baseSeat({ derivedAnimation: "idle_sleeping", hasActiveTurn: false, userPaused: false });
+    const postTurnStart = new IdleLifePlanner();
+    postTurnStart.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+    const startedAfterTurn = postTurnStart.update(0.1, [coldIdle], world, { reduceMotion: false }).get("seat-gemini");
+    assert(
+      startedAfterTurn?.kind === "stroll" && startedAfterTurn.objectId === "board",
+      "errand queued just before turn ends still starts once seat settles to cold idle_sleeping",
+    );
+
+    const midWalkStop = new IdleLifePlanner();
+    midWalkStop.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+    const mid1 = midWalkStop.update(0.1, [working], world, { reduceMotion: false }).get("seat-gemini");
+    assert(mid1?.kind === "stroll" && mid1.objectId === "board", "errand starts during turn");
+    const midCold = { ...coldIdle, pos: { gx: 4.5, gz: 2.5 } };
+    const mid2 = midWalkStop.update(0.1, [midCold], world, { reduceMotion: false }).get("seat-gemini");
+    assert(
+      mid2?.kind === "stroll" && mid2.objectId === "board",
+      "turn completion to cold idle_sleeping must NOT preempt an in-flight errand back to desk",
+    );
+    const arrivedCold = { ...coldIdle, pos: { gx: 6.5, gz: 2.5 } };
+    assert(
+      midWalkStop.update(ERRAND_PAUSE_S - 1, [arrivedCold], world, { reduceMotion: false }).get("seat-gemini")?.kind === "stroll",
+      "stays at errand destination while cold idle",
+    );
+    assert(
+      midWalkStop.update(1.5, [arrivedCold], world, { reduceMotion: false }).get("seat-gemini")?.kind === "return_home",
+      "returns home after errand pause completes",
+    );
+    // Explicitly paused/asleep seat still preempts the errand back to desk.
+    const asleepPreempt = new IdleLifePlanner();
+    asleepPreempt.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+    asleepPreempt.update(0.1, [working], world, { reduceMotion: false });
+    assert(
+      asleepPreempt.update(0.1, [{ ...midCold, userPaused: true }], world, { reduceMotion: false }).get("seat-gemini")?.kind === "preempt_home",
+      "user-paused/user-asleep seat still preempts errand back to desk",
+    );
+
+    // End-to-end 60-FPS StarterCampusSeed simulation reproducing the exact QA retest #6 scenario:
+    // GPT Plain on a second project (with QA Studio's rug in avoidCells) calls world_move_to("obj-cafe-1")
+    // during running_turn, finishes her turn 0.4s later (derivedAnimation -> idle_sleeping), and MUST
+    // walk all the way from her desk to an adjacent tile beside obj-cafe-1 (7,7) and stay there!
+    const starterObjects: TownObject[] = [
+      { id: "obj-rug-starter-guild", kind: "rug_pod", assetId: "rug_pod", gx: 2, gz: 2, rot: 0, projectId: "proj-starter", metadata: { w: 4, h: 4 } },
+      { id: "obj-desk-claude", kind: "coding_desk", assetId: "coding_desk", gx: 2, gz: 3, rot: 0, projectId: "proj-starter", metadata: {} },
+      { id: "obj-desk-gpt", kind: "coding_desk", assetId: "coding_desk", gx: 4, gz: 3, rot: 0, projectId: "proj-starter", metadata: {} },
+      { id: "obj-desk-gemini", kind: "coding_desk", assetId: "coding_desk", gx: 3, gz: 5, rot: 1, projectId: "proj-starter", metadata: {} },
+      { id: "obj-whiteboard-1", kind: "guild_whiteboard", assetId: "whiteboard", gx: 3, gz: 1, rot: 0, projectId: "proj-starter", metadata: {} },
+      { id: "obj-browser-bay-1", kind: "browser_bay", assetId: "browser_bay", gx: 6, gz: 2, rot: 0, projectId: "proj-starter", metadata: {} },
+      { id: "obj-drawing-corner-1", kind: "drawing_corner", assetId: "drawing_corner", gx: 7, gz: 4, rot: 0, projectId: null, metadata: {} },
+      { id: "obj-research-nook-1", kind: "research_nook", assetId: "research_nook", gx: 1, gz: 6, rot: 0, projectId: null, metadata: {} },
+      { id: "obj-quest-bell-1", kind: "quest_bell", assetId: "quest_bell", gx: 5, gz: 2, rot: 0, projectId: null, metadata: {} },
+      { id: "obj-cafe-1", kind: "decor", assetId: "prop_cafe", gx: 7, gz: 7, rot: 0, projectId: null, metadata: {} },
+      { id: "obj-plant-1", kind: "decor", assetId: "prop_plant", gx: 1, gz: 1, rot: 0, projectId: null, metadata: {} },
+      { id: "obj-lantern-1", kind: "decor", assetId: "prop_lantern", gx: 8, gz: 2, rot: 0, projectId: null, metadata: {} },
+      { id: "obj-rug-plain", kind: "rug_pod", assetId: "rug_pod", gx: 7, gz: 3, rot: 0, projectId: "proj-plain", metadata: { w: 2, h: 2 } },
+      { id: "obj-desk-gpt-plain", kind: "coding_desk", assetId: "coding_desk", gx: 8, gz: 4, rot: 0, projectId: "proj-plain", metadata: {} },
+    ];
+    const starterWorld = makeWorld(starterObjects, 10, 10);
+    const foreignRugCells = new Set<string>();
+    for (let gx = 2; gx <= 5; gx += 1) {
+      for (let gz = 2; gz <= 5; gz += 1) foreignRugCells.add(cellKey(gx, gz));
+    }
+    const resolvedTarget = resolveErrandTarget(
+      "object:obj-cafe-1",
+      "seat-gpt-plain",
+      [{ seatId: "seat-gpt-plain", projectId: "proj-plain", displayName: "GPT Plain", seatObjectId: "obj-desk-gpt-plain" } as never],
+      starterObjects,
+    );
+    assert(resolvedTarget?.kind === "objects" && resolvedTarget.objectIds[0] === "obj-cafe-1", "resolves daemon object:obj-cafe-1 target");
+    const simPlanner = new IdleLifePlanner();
+    simPlanner.requestErrand("seat-gpt-plain", { ...resolvedTarget, avoidCells: foreignRugCells });
+    let pos: GridPoint = { gx: 8.5, gz: 4.5 };
+    const homePoint: GridPoint = { gx: 8.5, gz: 4.5 };
+    let arrivedAtCafe = false;
+    const dt = 1 / 60;
+    const walkSpeed = 2.6;
+    for (let frame = 0; frame < 60 * 10; frame += 1) {
+      const elapsedS = frame * dt;
+      // Turn completes 0.4s after world_move_to and daemon closes session -> idle_sleeping!
+      const turnActive = elapsedS < 0.4;
+      const seatFrame: IdleSeatInput = {
+        seatId: "seat-gpt-plain",
+        autonomyMode: "living",
+        lifecycleState: "active",
+        userPaused: false,
+        derivedAnimation: turnActive ? "running_turn" : "idle_sleeping",
+        hasActiveTurn: turnActive,
+        hasPendingApproval: false,
+        hasManualFloorOverride: false,
+        isDragging: false,
+        hasStationChair: true,
+        pos,
+        homePoint,
+      };
+      const directive = simPlanner.update(dt, [seatFrame], starterWorld, { reduceMotion: false }).get("seat-gpt-plain");
+      assert(directive !== undefined, "planner emits a directive every frame");
+      if (directive.kind === "stroll") {
+        const wps = [...directive.waypoints];
+        const stepped = stepIdleWaypointsFrame(pos, wps, walkSpeed * directive.speedMultiplier, dt);
+        pos = stepped.pos;
+        if (simPlanner.takeArrivedErrands().includes("seat-gpt-plain")) {
+          arrivedAtCafe = true;
+        }
+      }
+      if (arrivedAtCafe && elapsedS >= 5) break;
+    }
+    assert(arrivedAtCafe, "GPT Plain MUST arrive at obj-cafe-1 after turn settles to idle_sleeping");
+    const tileDistToCafe = Math.abs(Math.floor(pos.gx) - 7) + Math.abs(Math.floor(pos.gz) - 7);
+    assert(tileDistToCafe === 1, `GPT Plain must stand directly beside obj-cafe-1 (7,7), ended at (${pos.gx.toFixed(2)}, ${pos.gz.toFixed(2)})`);
+    assert(!foreignRugCells.has(cellKey(Math.floor(pos.gx), Math.floor(pos.gz))), "GPT Plain never steps onto QA Studio's carpet");
     passed += 1;
   }
 

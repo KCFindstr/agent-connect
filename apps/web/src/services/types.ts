@@ -18,6 +18,7 @@ import type {
   HarnessKind,
   HarnessHealth,
   HarnessSignInCommand,
+  HarnessSignInResult,
   ProjectWorktree,
   RemoveWorktreeOutcome,
   RemoveWorktreeRequest,
@@ -292,7 +293,7 @@ export interface ChatAgentExchangeEntry extends ChatEntryBase {
   fromSeatId: SeatId;
   toSeatId: SeatId;
   peerLabel: string;
-  mode: MessageMode;
+  mode: MessageMode | "answer";
   text: string;
 }
 
@@ -325,6 +326,7 @@ export type DaemonClientEvent =
   | Extract<DaemonEvent, { kind: "prompt_queue_updated" | "project_actions_updated" | "project_action_run_updated" }>
   | { kind: "harness_launch_rejected"; daemonEpoch: number; seatId: SeatId; rejection: CoreRejection }
   | { kind: "harness_health_updated"; daemonEpoch: number; health: HarnessHealth[] }
+  | Extract<DaemonEvent, { kind: "harness_sign_in_updated" }>
   | {
       kind: "snapshot";
       snapshot: CampusSnapshot;
@@ -416,6 +418,9 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   getSetupState(): Promise<SetupState>;
   setSetupState(patch: SetupStatePatch): Promise<SetupState>;
   getHarnessSignInCommand(harness: HarnessKind): Promise<HarnessSignInCommand | null>;
+  startHarnessSignIn?(harness: HarnessKind): Promise<HarnessSignInResult>;
+  cancelHarnessSignIn?(harness: HarnessKind): Promise<void>;
+  submitHarnessSignInInput?(harness: HarnessKind, input: string): Promise<void>;
   changeHarnessExecutable?(harness: HarnessKind, autoDetect: boolean): Promise<HarnessHealth[] | null>;
   inspectRepository(path: string): Promise<RepositoryInspection>;
   listProjectWorktrees(projectId: ProjectId): Promise<ProjectWorktree[]>;
