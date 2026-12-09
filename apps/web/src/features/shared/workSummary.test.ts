@@ -2,7 +2,7 @@ import { translate } from "../../i18n/translate";
 import type { TranslationKey, TranslationParams } from "../../i18n";
 import type { ChatEntry, ChatToolCallEntry } from "../../services";
 import { chatEntryForUi } from "../../services/chatHistory";
-import { describeWork, liveStatus, liveStatusText, thinkingHeading, timelineItems, toolCategory } from "./workSummary";
+import { describeWork, liveBubble, liveStatus, liveStatusText, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
 
 const t = (key: TranslationKey, params?: TranslationParams): string => translate("en", key, params);
 const zh = (key: TranslationKey, params?: TranslationParams): string => translate("zh-CN", key, params);
@@ -57,7 +57,10 @@ export function runWorkSummaryTests(): { passed: number } {
   expect(describeWork(counts, true, t, "command") === "Running 2 commands, reading 3 files, editing 1 file", "live summary leads with the active work");
   expect(describeWork({ search: 1 }, true, zh) === "正在搜索 1 个模式", "zh-CN live summary");
   expect(thinkingHeading("**Inspecting the parser**\n\nIt reads...\n\n**Planning the fix**\nThen") === "Planning the fix", "latest bold heading");
-  expect(thinkingHeading("plain words") === null, "no heading");
+  // Antigravity streams plain summary paragraphs: use the first sentence of the latest one.
+  expect(thinkingHeading("plain words") === "plain words", "a plain paragraph is its own summary");
+  expect(thinkingHeading("Evaluating the range. Then more.\n\nComputing the overlap via LCM. Subtracting it.") === "Computing the overlap via LCM.", "latest paragraph, first sentence");
+  expect(thinkingHeading("") === null, "hidden thinking has no summary");
 
   // The live status follows the tail of a running turn.
   expect(liveStatus([thinking("**Reading code**", 1)])?.kind === "thinking", "thinking tail");
@@ -99,5 +102,21 @@ export function runWorkSummaryTests(): { passed: number } {
   expect(tail?.kind === "work" && tail.live && tail.endedAt === null, "running tail is live");
   const thinkingOnly = timelineItems([thinking("a", 1), reply("b", 3)], (entry) => entry.id);
   expect(thinkingOnly[0]?.kind === "entry" && thinkingOnly[0].endedAt === at(3), "lone thinking keeps its own row and end time");
-  return { passed: 5 };
+
+  // The overhead bubble: a running tool first, then the latest thinking summary, for every CLI.
+  expect(toolTarget('{"command":"cargo test -p acr-drivers"}') === "cargo test -p acr-drivers", "command target");
+  expect(toolTarget('{"file_path":"a.txt"}') === "a.txt" && toolTarget("{}") === null, "file target, none");
+  const bubbleTurn = [
+    thinking("**Listing the text files**", 1), tool("Glob", 2, "succeeded", '{"pattern":"*.txt"}'),
+    tool("Read", 3, "running", '{"file_path":"a.txt"}'),
+  ];
+  const toolBubble = liveBubble(bubbleTurn, t);
+  expect(toolBubble?.toolLabel === "Read" && toolBubble.text === "a.txt", "running tool wins");
+  const thoughtBubble = liveBubble([...bubbleTurn.slice(0, 2), thinking("Checking which file has an o.", 4)], t);
+  expect(thoughtBubble?.toolLabel === "Thinking" && thoughtBubble.text === "Checking which file has an o.", "otherwise the latest thinking summary");
+  const afterTools = liveBubble(bubbleTurn.slice(0, 2), t);
+  expect(afterTools?.text === "Listing the text files", "the summary stays while no tool runs");
+  expect(liveBubble([thinking("", 1), status("Finding *.txt", 1)], t)?.text === "Finding *.txt", "hidden thinking falls back to the native summary");
+  expect(liveBubble([{ ...tool("Read", 1), turnStatus: "completed" as const }], t) === null, "no bubble once the turn ends");
+  return { passed: 6 };
 }

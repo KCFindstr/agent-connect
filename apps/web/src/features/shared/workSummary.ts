@@ -2,8 +2,12 @@
  * Groups an agent's tool calls, thinking and turn phases into compact "work" rows and derives the
  * short live status of a running turn ("Reading 3 files, running 2 commands").
  */
+import type { CampusSnapshot, SeatId } from "@acr/shared-types";
+
+import type { SeatActivityHint } from "../../campus/types";
 import type { TranslationKey, TranslationParams } from "../../i18n";
-import type { ChatActivityEntry, ChatEntry, ChatThinkingEntry, ChatToolCallEntry } from "../../services";
+import type { ChatActivityEntry, ChatEntry, ChatThinkingEntry, ChatToolCallEntry, ChatThreads } from "../../services";
+import { podThreadKey, seatThreadKey } from "../../services/threadKeys";
 
 export type WorkCategory = "read" | "search" | "edit" | "command" | "web" | "agent" | "plan" | "tool";
 export type WorkCounts = Partial<Record<WorkCategory, number>>;
@@ -98,12 +102,22 @@ export function describeWork(counts: WorkCounts, live: boolean, t: Translate, le
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/** The latest Markdown heading or bold lead line of streamed reasoning, like "**Planning the fix**". */
+const HEADING_MAX = 90;
+
+/**
+ * The latest Markdown heading or bold lead line of streamed reasoning, like "**Planning the fix**".
+ * Reasoning without headings (Antigravity streams plain summary paragraphs) gives the first sentence
+ * of its latest paragraph.
+ */
 export function thinkingHeading(text: string): string | null {
   const headings = [...text.matchAll(/^\s*(?:#{1,6}\s+(.+?)|\*\*(.+?)\*\*)\s*$/gm)];
   const last = headings.at(-1);
   const heading = (last?.[1] ?? last?.[2] ?? "").trim();
-  return heading === "" ? null : heading;
+  if (heading !== "") return heading;
+  const paragraph = text.split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean).at(-1);
+  if (!paragraph) return null;
+  const sentence = (paragraph.match(/^.+?[.!?\u3002\uff01\uff1f](?=\s|$)/s)?.[0] ?? paragraph).replace(/\s+/g, " ").trim();
+  return sentence.length > HEADING_MAX ? sentence.slice(0, HEADING_MAX - 1).trimEnd() + "\u2026" : sentence;
 }
 
 /** The CLI's own live summary of `turnId` (Claude's task summary), when it sent one. */
@@ -179,6 +193,89 @@ export function liveStatusText(status: LiveStatus, t: Translate): string {
     case "writing":
       return t("chat.live.writing");
   }
+}
+
+/** What `seatId`'s running turn is doing now, from its own thread or (Project Talk) the pod thread. */
+export function seatLiveStatus(own: readonly ChatEntry[], pod: readonly ChatEntry[], seatId: SeatId): LiveStatus | null {
+  return liveStatus(own) ?? liveStatus(pod.filter((entry) => !("seatId" in entry) || entry.seatId === seatId));
+}
+
+/** The overhead bubble for a live status: what the agent is thinking about, or doing. */
+const TARGET_KEYS = ["command", "cmd", "file_path", "filePath", "path", "notebook_path", "pattern", "query", "url", "description", "prompt"];
+const TARGET_MAX = 80;
+
+/** The short target of a tool call (its command, file, pattern, query or URL) from its JSON input. */
+export function toolTarget(input: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const record = parsed as Record<string, unknown>;
+  for (const key of TARGET_KEYS) {
+    const value = record[key];
+    const text = typeof value === "string" ? value : Array.isArray(value) && value.every((part) => typeof part === "string") ? value.join(" ") : "";
+    const line = text.replace(/\s+/g, " ").trim();
+    if (line !== "") return line.length > TARGET_MAX ? line.slice(0, TARGET_MAX - 1).trimEnd() + "\u2026" : line;
+  }
+  return null;
+}
+
+/**
+ * The overhead bubble for a seat's running turn: the tool it is running now, otherwise its latest
+ * thinking summary, otherwise the CLI's own summary or the derived live line. Compaction and API
+ * retries, which the CLIs report themselves, come first.
+ */
+export function liveBubble(all: readonly ChatEntry[], t: Translate): SeatActivityHint | null {
+  const status = liveStatus(all);
+  if (!status) return null;
+  if (status.kind === "compacting" || status.kind === "retrying") return { text: liveStatusText(status, t) };
+  const entries = all.filter((entry) => entry.kind !== "status");
+  const turnId = entries.at(-1)?.turnId;
+  const turn = entries.filter((entry) => entry.turnId === turnId);
+  const tool = turn.filter((entry): entry is ChatToolCallEntry => entry.kind === "tool_call" && entry.status === "running").at(-1);
+  if (tool) {
+    const target = toolTarget(tool.input);
+    return target ? { text: target, toolLabel: tool.toolName } : { text: tool.toolName };
+  }
+  const heading = turn
+    .filter((entry): entry is ChatThinkingEntry => entry.kind === "thinking")
+    .map((entry) => thinkingHeading(entry.text))
+    .filter((text): text is string => text !== null)
+    .at(-1);
+  if (heading) return { text: heading, toolLabel: t("chat.live.thinking") };
+  return { text: liveStatusText(status, t) };
+}
+
+/** `liveBubble` for one seat, from its own thread or (Project Talk) its entries in the pod thread. */
+export function seatLiveBubble(own: readonly ChatEntry[], pod: readonly ChatEntry[], seatId: SeatId, t: Translate): SeatActivityHint | null {
+  return liveBubble(own, t) ?? liveBubble(pod.filter((entry) => !("seatId" in entry) || entry.seatId === seatId), t);
+}
+
+/**
+ * Adds a `liveBubble` for every running seat. Hints already set (demo scripts)
+ * win; agents' own spoken lines are merged on top later. Returns `hints` itself when nothing changes.
+ */
+export function withLiveStatusHints(
+  hints: Readonly<Record<SeatId, SeatActivityHint>>,
+  snapshot: CampusSnapshot | null,
+  threads: ChatThreads,
+  t: Translate,
+): Readonly<Record<SeatId, SeatActivityHint>> {
+  if (!snapshot) return hints;
+  let merged: Record<SeatId, SeatActivityHint> | null = null;
+  for (const runtime of snapshot.runtimes) {
+    if (runtime.derivedAnimation !== "running_turn" || Object.hasOwn(hints, runtime.seatId)) continue;
+    const seat = snapshot.seats.find((candidate) => candidate.seatId === runtime.seatId);
+    if (!seat) continue;
+    const bubble = seatLiveBubble(threads[seatThreadKey(seat.seatId)] ?? [], threads[podThreadKey(seat.projectId)] ?? [], seat.seatId, t);
+    if (!bubble) continue;
+    merged ??= { ...hints };
+    merged[seat.seatId] = bubble;
+  }
+  return merged ?? hints;
 }
 
 /** Seconds as "8s", "1m 05s" or "1h 02m". */
