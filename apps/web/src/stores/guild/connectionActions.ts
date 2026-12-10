@@ -7,6 +7,7 @@
  */
 import type { CampusSnapshot, CommandCatalog, GuildSettings, ProjectId, SeatId } from "@acr/shared-types";
 
+import type { Locale } from "../../i18n";
 import { isLocale, translateCurrent, useLocaleStore } from "../../i18n";
 import type {
   DaemonClient,
@@ -60,9 +61,21 @@ let inflightHydration: Promise<void> | null = null;
  * First run on this device (nothing stored, nothing picked yet): adopt the live daemon's saved
  * language over the browser guess. The demo sandbox mirrors the UI locale, so it never applies.
  */
-function adoptDaemonLocale(mode: TransportMode, settings: GuildSettings | null): void {
+function adoptDaemonLocale(
+  mode: TransportMode,
+  settings: GuildSettings | null,
+  pushLocale: (locale: Locale) => void,
+): void {
   const localeStore = useLocaleStore.getState();
-  if (mode === "demo" || localeStore.userChosen || !isLocale(settings?.locale)) return;
+  if (mode === "demo") return;
+  if (localeStore.userChosen) {
+    // Only seed a fresh daemon still on the default `"en"` locale; never revert a non-default choice set elsewhere.
+    if (mode === "tauri" && settings !== null && settings.locale === "en" && localeStore.locale !== "en") {
+      pushLocale(localeStore.locale);
+    }
+    return;
+  }
+  if (!isLocale(settings?.locale)) return;
   localeStore.setLocale(settings.locale);
 }
 
@@ -73,9 +86,87 @@ async function settleEach<K extends string, V>(keys: readonly K[], load: (key: K
   return record;
 }
 
+const WORK_ERRAND_MIN_GAP_MS = 4_000;
+const WORK_ERRAND_DEDUP_MS = 12_000;
+
+function classifyWorkToolTarget(toolName: string): string | null {
+  const name = toolName.trim().toLowerCase().replace(/^mcp__acr_world__/, "");
+  if (!name) return null;
+  if (name === "world_message_agent" || name === "world_move_to" || name === "world_speak" || name === "world_emote") {
+    return null;
+  }
+  if (
+    name.includes("image") ||
+    name.includes("draw") ||
+    name.includes("sketch") ||
+    name.includes("diagram") ||
+    name.includes("mermaid") ||
+    name.includes("canvas") ||
+    name.includes("chart") ||
+    name.includes("paint")
+  ) {
+    return "drawing_corner";
+  }
+  if (name.startsWith("board_")) {
+    return "whiteboard";
+  }
+  if (
+    name.includes("browser") ||
+    name.includes("search_web") ||
+    name.includes("websearch") ||
+    name.includes("web_search") ||
+    name.includes("webfetch") ||
+    name.includes("web_fetch") ||
+    name.includes("fetch_url") ||
+    name.includes("read_url") ||
+    name.includes("playwright")
+  ) {
+    return "browser_bay";
+  }
+  if (
+    name === "grep" ||
+    name === "glob" ||
+    name.includes("grep_search") ||
+    name.includes("find_by_name") ||
+    name.includes("codebase_search") ||
+    name.includes("search_files")
+  ) {
+    return "research_nook";
+  }
+  if (
+    name === "edit" ||
+    name === "write" ||
+    name === "bash" ||
+    name.includes("edit_file") ||
+    name.includes("write_file") ||
+    name.includes("replace_file") ||
+    name.includes("apply_patch") ||
+    name.includes("run_command") ||
+    name.includes("terminal") ||
+    name.includes("shell")
+  ) {
+    return "desk";
+  }
+  return null;
+}
+
 export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverlay: BuildOverlay): GuildConnectionActions {
   /** Highest confirmed `policyRevision` per project for the active `(clientSession, transport, daemonEpoch)` (P1 #1). */
   const highestProjectRevision = new Map<ProjectId, number>();
+  /** Per-seat throttle/dedup for automatic work-driven campus walks. */
+  const lastWorkErrandBySeat = new Map<SeatId, { target: string; at: number }>();
+  const maybeTriggerWorkErrand = (seatId: SeatId, target: string, force = false): void => {
+    const seat = findSeat(get().snapshot, seatId);
+    if (!seat || seat.lifecycleState === "retired") return;
+    const now = Date.now();
+    const prev = lastWorkErrandBySeat.get(seatId);
+    if (prev) {
+      if (prev.target === target && now - prev.at < WORK_ERRAND_DEDUP_MS) return;
+      if (!force && now - prev.at < WORK_ERRAND_MIN_GAP_MS) return;
+    }
+    lastWorkErrandBySeat.set(seatId, { target, at: now });
+    useAgentPresence.getState().act({ kind: "move", seatId, target });
+  };
   let activeSessionGen = 0;
   let trackedSessionGen = -1;
   let trackedTransport: TransportMode | null = null;
@@ -138,6 +229,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       redoStack: [],
       buildSfx: null,
       savingProjectCounts: {},
+      pendingSubmitByThread: {},
     };
   };
 
@@ -234,6 +326,37 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
     set((state) => {
       const approvalPayloads = scopeChanged || epochChanged ? {} : { ...state.approvalPayloads };
       for (const approvalId of Object.keys(approvalPayloads)) if (!pendingIds.has(approvalId)) delete approvalPayloads[approvalId];
+      let pendingSubmitByThread = scopeChanged || epochChanged ? {} : state.pendingSubmitByThread;
+      if (!scopeChanged && !epochChanged && Object.keys(pendingSubmitByThread).length > 0) {
+        const nextPending: Record<string, (typeof pendingSubmitByThread)[string]> = {};
+        let changed = false;
+        for (const [threadKey, rec] of Object.entries(pendingSubmitByThread)) {
+          const rt = rec.seatId ? snapshot.runtimes.find((r) => r.seatId === rec.seatId) : undefined;
+          if (!rt || rt.pendingApprovals.length > 0) {
+            changed = true;
+            continue;
+          }
+          const opState = rt.activeOperation?.state ?? null;
+          if (opState === "failed" || opState === "interrupted" || opState === "indeterminate") {
+            changed = true;
+            continue;
+          }
+          const isRunning = opState === "dispatching" || opState === "accepted" || rt.derivedAnimation === "running_turn";
+          if (isRunning) {
+            if (!rec.sawActiveOp) {
+              changed = true;
+              nextPending[threadKey] = { ...rec, sawActiveOp: true };
+            } else {
+              nextPending[threadKey] = rec;
+            }
+          } else if (rec.sawActiveOp) {
+            changed = true;
+          } else {
+            nextPending[threadKey] = rec;
+          }
+        }
+        if (changed) pendingSubmitByThread = nextPending;
+      }
       // Publish remote policy atomically with the accepted snapshot (P1 #2).
       const policyPatch =
         meta?.remotePolicy !== undefined
@@ -249,6 +372,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         snapshot: shown,
         confirmedEpoch: snapshot.daemonEpoch,
         approvalPayloads,
+        pendingSubmitByThread,
         ...(scopeChanged || epochChanged
           ? {
               whiteboardsByProject: {},
@@ -474,6 +598,12 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         return;
       case "harness_launch_rejected": {
         if (event.daemonEpoch !== get().confirmedEpoch) return;
+        set((state) => {
+          const entries = Object.entries(state.pendingSubmitByThread).filter(([, rec]) => rec.seatId !== event.seatId);
+          return entries.length === Object.keys(state.pendingSubmitByThread).length
+            ? state
+            : { pendingSubmitByThread: Object.fromEntries(entries) };
+        });
         const agent = findSeat(get().snapshot, event.seatId)?.displayName ?? event.seatId;
         const message = launchRejectionText(event.rejection, agent);
         useHarnessHealth.getState().reject(event.seatId, event.rejection);
@@ -489,6 +619,12 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
       }
       case "turn_policy_interrupted":
         if (event.daemonEpoch !== get().confirmedEpoch) return;
+        set((state) => {
+          const entries = Object.entries(state.pendingSubmitByThread).filter(([, rec]) => rec.seatId !== event.seatId);
+          return entries.length === Object.keys(state.pendingSubmitByThread).length
+            ? state
+            : { pendingSubmitByThread: Object.fromEntries(entries) };
+        });
         pushToast({
           tone: "warning",
           title: translateCurrent("approvalMode.turnStopped", { name: findSeat(get().snapshot, event.seatId)?.displayName ?? event.seatId }),
@@ -513,9 +649,27 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         }
         set({ connectionState: event.state });
         return;
-      case "chat_upsert":
-        set((state) => ({ chatByThread: upsertThreadEntry(state.chatByThread, event.threadKey, event.entry) }));
+      case "chat_upsert": {
+        const clearsPending =
+          event.entry.kind !== "status" && !(event.entry.kind === "message" && event.entry.author === "human");
+        set((state) => {
+          const chatByThread = upsertThreadEntry(state.chatByThread, event.threadKey, event.entry);
+          if (!clearsPending || !(event.threadKey in state.pendingSubmitByThread)) {
+            return { chatByThread };
+          }
+          const next = { ...state.pendingSubmitByThread };
+          delete next[event.threadKey];
+          return { chatByThread, pendingSubmitByThread: next };
+        });
+        if (event.threadKey.startsWith("seat:") && event.entry.kind === "tool_call" && event.entry.turnStatus === "streaming") {
+          const seatId = event.threadKey.slice(5);
+          const workTarget = classifyWorkToolTarget(event.entry.toolName);
+          if (workTarget) {
+            maybeTriggerWorkErrand(seatId, workTarget);
+          }
+        }
         return;
+      }
       case "whiteboard": {
         const dispatchGen = event.dispatchGen ?? nextResourceGen();
         if (!tryClaimWhiteboardApply(event.snapshot.projectId, dispatchGen)) return;
@@ -558,6 +712,7 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         useAgentPresence.getState().act({ kind: "emote", seatId: event.seatId, emote: event.emote });
         return;
       case "agent_move":
+        lastWorkErrandBySeat.set(event.seatId, { target: event.target, at: Date.now() });
         useAgentPresence.getState().act({ kind: "move", seatId: event.seatId, target: event.target });
         return;
       case "agent_message": {
@@ -566,6 +721,9 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
         const snapshot = get().snapshot;
         const from = event.fromSeatId !== "human" ? findSeat(snapshot, event.fromSeatId) : null;
         const to = findSeat(snapshot, event.toSeatId);
+        if (from && to && from.projectId === to.projectId) {
+          maybeTriggerWorkErrand(from.seatId, `seat:${to.seatId}`, true);
+        }
         if (event.preview && to && !presence.speech[event.fromSeatId]) presence.speak(event.fromSeatId, `@${to.displayName} ${event.preview}`, null);
         if ((event.text || event.preview) && to) {
           const mode = event.mode === "ask" || event.mode === "handoff" || event.mode === "answer" ? event.mode : "notify";
@@ -742,7 +900,11 @@ export function createConnectionActions(set: GuildSet, get: GuildGet, buildOverl
           state.connectionState === "unauthorized" ? (client.mode === "companion" ? "reconnecting" : "connected") : state.connectionState,
       };
     });
-    if (!flushPendingLocale()) adoptDaemonLocale(client.mode, settings);
+    if (!flushPendingLocale()) {
+      adoptDaemonLocale(client.mode, settings, (locale) => {
+        void get().updateSettings({ locale });
+      });
+    }
     const countNewAsUnread = countNewActivityUnreadKey === key;
     if (countNewAsUnread) countNewActivityUnreadKey = null;
     void useActivityStore.getState().reconcile(client, { scopeKey: key, countNewAsUnread });

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-whiteboard-task"
+description = "Enables the update_whiteboard_task command without any pre-configured scope."
+commands.allow = ["update_whiteboard_task"]
+
+[[permission]]
+identifier = "deny-update-whiteboard-task"
+description = "Denies the update_whiteboard_task command without any pre-configured scope."
+commands.deny = ["update_whiteboard_task"]

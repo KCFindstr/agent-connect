@@ -1,8 +1,8 @@
 import { translate } from "../../i18n/translate";
 import type { TranslationKey, TranslationParams } from "../../i18n";
-import type { ChatEntry, ChatToolCallEntry } from "../../services";
+import type { ChatEntry, ChatMessageEntry, ChatToolCallEntry } from "../../services";
 import { chatEntryForUi } from "../../services/chatHistory";
-import { describeWork, liveBubble, liveStatus, liveStatusText, seatLiveBubble, seatLiveStatus, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
+import { describeWork, liveBubble, liveStatus, liveStatusText, pendingTurnSince, seatLiveBubble, seatLiveStatus, thinkingHeading, timelineItems, toolCategory, toolTarget } from "./workSummary";
 
 const t = (key: TranslationKey, params?: TranslationParams): string => translate("en", key, params);
 const zh = (key: TranslationKey, params?: TranslationParams): string => translate("zh-CN", key, params);
@@ -128,5 +128,48 @@ export function runWorkSummaryTests(): { passed: number } {
   expect(seatLiveStatus([], [tool("Read", 2, "running"), podExchange], "seat")?.kind === "working", "pod exchange without seatId does not hide seat live status");
   expect(seatLiveBubble([], [tool("Read", 2, "running", '{"file_path":"a.txt"}'), podExchange], "seat", t)?.toolLabel === "Read", "pod exchange does not hide seat bubble");
   expect(liveBubble([{ ...tool("Read", 1), turnStatus: "completed" as const }], t) === null, "no bubble once the turn ends");
-  return { passed: 6 };
+
+  // Pending-turn indicator fills the quiet gap between delivery and first streaming output.
+  const humanSent: ChatMessageEntry = {
+    id: "h1", createdAt: at(10), kind: "message", author: "human", authorLabel: "You", seatId: "seat", text: "hi", delivery: "delivered",
+  };
+  const runningRuntime = {
+    activeOperation: {
+      opId: "op1", seatId: "seat", clientRequestId: "cr1", kind: "user_prompt" as const, state: "accepted" as const,
+      harnessTurnId: null, daemonEpoch: 1, summary: null, createdAt: at(11), terminalAt: null,
+    },
+    derivedAnimation: "running_turn" as const,
+    pendingApprovals: [],
+    updatedAt: at(11),
+    userPaused: false,
+  };
+  expect(pendingTurnSince([humanSent], runningRuntime) === at(11), "shows running dots right after delivery before first chunk");
+  expect(pendingTurnSince([humanSent, thinking("planning", 12)], runningRuntime) === null, "hides running dots once thinking streams");
+  expect(pendingTurnSince([humanSent, reply("hi", 12)], runningRuntime) === null, "hides running dots once reply streams");
+  expect(pendingTurnSince([humanSent], { ...runningRuntime, pendingApprovals: [{} as never] }) === null, "hides running dots while an approval card is pending");
+  expect(pendingTurnSince([{ ...humanSent, delivery: "sending" }], null) === at(10), "shows running dots while sending before runtime arrives");
+  expect(pendingTurnSince([{ ...humanSent, delivery: "sending" }], { ...runningRuntime, activeOperation: null, derivedAnimation: "idle_sleeping", userPaused: true }) === null, "does not flash running dots while sending to a paused/asleep seat");
+  expect(pendingTurnSince([{ ...humanSent, delivery: "sending" }], runningRuntime) === null, "does not flash running dots while sending to a seat already busy with another turn");
+  expect(pendingTurnSince([{ ...humanSent, delivery: "queued" }], runningRuntime) === null, "queued prompt never shows running dots");
+  expect(pendingTurnSince([{ ...humanSent, delivery: "queued" }], null, { kind: "seat" }, at(10)) === null, "queued prompt ignores pendingSubmittedAt");
+  expect(pendingTurnSince([humanSent], null, { kind: "seat" }, at(10)) === at(10), "shows running dots from deterministic pendingSubmittedAt after started ack");
+  expect(pendingTurnSince([humanSent], { ...runningRuntime, activeOperation: { ...runningRuntime.activeOperation, state: "failed" as const }, derivedAnimation: "ready_hot" as const }, { kind: "seat" }, at(10)) === null, "hides running dots when active operation failed");
+  expect(pendingTurnSince([humanSent], null) === null, "no running dots when idle");
+  const projectTalkRuntime = {
+    ...runningRuntime,
+    activeOperation: { ...runningRuntime.activeOperation, kind: "project_talk" as const },
+  };
+  expect(pendingTurnSince([humanSent], projectTalkRuntime, { kind: "seat" }) === null, "project_talk op does not trigger pending dots in direct seat chat");
+  expect(pendingTurnSince([humanSent], projectTalkRuntime, { kind: "pod", projectId: "pod-1" }) === at(11), "project_talk op triggers pending dots in project talk");
+  const childRuntime = {
+    ...runningRuntime,
+    activeOperation: {
+      ...runningRuntime.activeOperation,
+      kind: "subagent_direct_turn" as const,
+      targetThread: { kind: "child" as const, childId: "c1", nativeThreadId: null },
+    },
+  };
+  expect(pendingTurnSince([humanSent], childRuntime, { kind: "seat" }) === null, "subagent op does not trigger pending dots in lead chat");
+  expect(pendingTurnSince([humanSent], childRuntime, { kind: "child", childId: "c1" }) === at(11), "subagent op triggers pending dots in its own thread");
+  return { passed: 8 };
 }

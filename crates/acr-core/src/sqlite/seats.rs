@@ -783,22 +783,6 @@ impl SqliteStore {
             ));
         }
 
-        // Cleanly reclaim any prior unheld, verified-dead direct-checkout binding for the same
-        // path owned by another seat so a 2nd seat can lease the checkout after clean release,
-        // while STILL blocking any live holder or unverified-dead holder via UNIQUE(worktree_path) (P0-03).
-        sqlx::query(
-            "DELETE FROM worktree_bindings
-             WHERE worktree_path = ?
-               AND seat_id != ?
-               AND lease_holder_connection_id IS NULL
-               AND process_tree_verified_dead = 1",
-        )
-        .bind(worktree_path)
-        .bind(seat_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(e.to_string()))?;
-
         sqlx::query(
             "INSERT INTO worktree_bindings (seat_id, repo_common_dir, worktree_path, branch_ref, base_oid, state, lease_holder_connection_id, writer_lease_epoch, process_tree_id, process_tree_verified_dead, released_at)
              VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, 0, NULL)
@@ -824,17 +808,7 @@ impl SqliteStore {
         .bind(tree_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            match e.as_database_error() {
-                Some(db) if db.is_unique_violation()
-                    && db.message() == "UNIQUE constraint failed: worktree_bindings.worktree_path" =>
-                {
-                    CoreError::rejected(RejectionCode::WriterLeaseHeld, msg)
-                }
-                _ => CoreError::Storage(msg),
-            }
-        })?;
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         tx.commit()
             .await

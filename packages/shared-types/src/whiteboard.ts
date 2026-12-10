@@ -34,12 +34,31 @@ export interface GuildBoardDeltaPage {
   posts: WhiteboardPost[];
 }
 
+export interface WhiteboardPostsPage {
+  projectId: ProjectId;
+  channel: WhiteboardChannel | null;
+  items: WhiteboardPost[];
+  nextBeforeSeq: number | null;
+  hasMore: boolean;
+}
+
 export type WhiteboardTaskStatus =
   | "todo"
   | "in_progress"
   | "review"
   | "blocked"
-  | "done";
+  | "done"
+  | "archived";
+
+export interface UpdateWhiteboardTaskRequest {
+  taskId: TaskId;
+  expectedVersion: number;
+  title?: string;
+  descriptionMd?: string;
+  status?: WhiteboardTaskStatus;
+  /** Omitted keeps the current assignee; `null` unassigns; `SeatId` assigns. */
+  claimedBySeatId?: SeatId | null;
+}
 
 export interface WhiteboardTask {
   taskId: TaskId;
@@ -49,8 +68,17 @@ export interface WhiteboardTask {
   status: WhiteboardTaskStatus;
   version: number;
   claimedBySeatId: SeatId | null;
+  /** Task `version` last seen by the current assignee (`0` when unseen or newly reassigned). */
+  assigneeSeenVersion: number;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
+}
+
+export interface SendWhiteboardTasksResult {
+  sentTaskCount: number;
+  sentSeatIds: SeatId[];
+  skippedUnassigned: number;
+  undeliveredSeatIds: SeatId[];
 }
 
 export type ArtifactProvenance =

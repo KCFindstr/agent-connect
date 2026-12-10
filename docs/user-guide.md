@@ -84,10 +84,10 @@ A **Project Pod** pairs an area of the Guildhouse (its **Project Carpet** and as
 
 ### How Workspaces Are Assigned
 
-- **Single active companion on a Git repository:** Works directly in the bound project folder so you see edits immediately in your editor.
-- **Multiple companions on the same Git repository:** The first companion takes the main repository checkout; each additional companion automatically receives an isolated **Git Worktree** under `<data-dir>/worktrees/<repo-hash>/` branching from the project's configured base branch and prefix (default `acr/<seat>`, up to 16 worktrees per project). Your main branch and uncommitted edits are never overwritten by parallel companions.
+- **Shared project folder (default):** With **Use worktrees** turned off, companions work directly in the bound project folder at the same time so you see edits immediately in your editor.
+- **Separate Git Worktrees (opt-in):** Enable **Use worktrees** in **Project Showcase -> Workspace & Git** when you want parallel companions isolated from each other. The first companion keeps the main repository checkout; each additional companion receives an isolated **Git Worktree** under `<data-dir>/worktrees/<repo-hash>/` branching from the project's configured base branch and prefix (default `acr/<seat>`, up to 16 worktrees per project).
 - **Projects without a repository folder:** Receive an owner-only app folder under `<data-dir>/workspaces/<project-id>` (never the OS temp folder).
-- **Non-Git folders or serialized repositories:** If a folder is not a Git repository, has no initial commit, or uses Git settings that cannot be safely split (such as external filters or custom `core.worktree`), companions automatically take turns in a safe FIFO workspace queue (up to 32 waiting prompts per seat). You can also disable automatic worktrees per project in **Project Showcase -> Workspace & Git**.
+- **Non-Git folders or unsplit repositories:** If a folder is not a Git repository, has no initial commit, or uses Git settings that cannot be safely split (such as external filters or custom `core.worktree`), companions share the bound folder directly.
 
 ### Managing & Removing Worktrees
 

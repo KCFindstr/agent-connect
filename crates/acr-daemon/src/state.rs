@@ -38,9 +38,9 @@ use acr_core::settings::{BuildEditRequest, BuildUndoEntry, CampusLayoutExport, G
 use acr_core::sqlite::{SeatWorkspaceLookup, SqliteStore};
 use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot};
 use acr_core::whiteboard::{
-    ArtifactProvenance, WhiteboardArtifact, WhiteboardChannel, WhiteboardPost, WhiteboardTask,
-    WhiteboardTaskStatus, WorkspaceFileView, DEFAULT_WORKSPACE_FILE_BYTES,
-    MAX_CHECK_WORKSPACE_PATHS, MAX_GENERATED_ARTIFACT_BYTES,
+    ArtifactProvenance, UpdateWhiteboardTaskRequest, WhiteboardArtifact, WhiteboardChannel,
+    WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus, WorkspaceFileView,
+    DEFAULT_WORKSPACE_FILE_BYTES, MAX_CHECK_WORKSPACE_PATHS, MAX_GENERATED_ARTIFACT_BYTES,
 };
 use base64::Engine as _;
 use chrono::Utc;
@@ -824,7 +824,6 @@ impl DaemonHandle {
                     .map(|view| acr_core::store::CompanionSeatWorkspace {
                         kind: view.kind,
                         branch: view.branch,
-                        queue_position: view.queue_position,
                     });
         }
         Ok(())
@@ -1575,6 +1574,19 @@ impl DaemonHandle {
         })
     }
 
+    pub async fn get_whiteboard_posts_page(
+        &self,
+        project_id: &ProjectId,
+        channel: Option<WhiteboardChannel>,
+        before_seq: Option<i64>,
+        limit: Option<u32>,
+    ) -> CoreResult<acr_core::whiteboard::WhiteboardPostsPage> {
+        let _ = self.store.get_project(project_id).await?;
+        self.store
+            .list_whiteboard_posts_page(project_id, channel, before_seq, limit.unwrap_or(50))
+            .await
+    }
+
     /// A pinned artifact's MIME type and bytes, read from its blob and checked against its digest.
     pub async fn read_whiteboard_artifact(
         &self,
@@ -2167,9 +2179,33 @@ impl DaemonHandle {
         title: &str,
         description_md: &str,
     ) -> CoreResult<WhiteboardTask> {
+        self.create_whiteboard_task_with_assignee_authorized(
+            principal,
+            project_id,
+            title,
+            description_md,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_whiteboard_task_with_assignee_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        title: &str,
+        description_md: &str,
+        claimed_by_seat_id: Option<&SeatId>,
+    ) -> CoreResult<WhiteboardTask> {
         let task = self
             .store
-            .create_whiteboard_task_authorized(principal, project_id, title, description_md)
+            .create_whiteboard_task_with_assignee_authorized(
+                principal,
+                project_id,
+                title,
+                description_md,
+                claimed_by_seat_id,
+            )
             .await?;
         let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
             project_id: project_id.clone(),
@@ -2179,12 +2215,229 @@ impl DaemonHandle {
             &self.events_tx,
             ActivityKind::WhiteboardUpdated,
             Some(project_id),
-            None,
+            claimed_by_seat_id.map(String::as_str),
             "Created whiteboard task",
             None,
         )
         .await;
         Ok(task)
+    }
+
+    pub async fn update_whiteboard_task_authorized(
+        &self,
+        principal: &Principal,
+        request: &UpdateWhiteboardTaskRequest,
+    ) -> CoreResult<WhiteboardTask> {
+        let task = self
+            .store
+            .update_whiteboard_task_authorized(principal, request)
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+            project_id: task.project_id.clone(),
+        });
+        let status_label = enum_label(&task.status);
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::WhiteboardUpdated,
+            Some(&task.project_id),
+            task.claimed_by_seat_id.as_deref(),
+            "Whiteboard task updated",
+            Some(format!("Updated whiteboard task ({status_label})")),
+        )
+        .await;
+        Ok(task)
+    }
+
+    pub async fn delete_whiteboard_task_authorized(
+        &self,
+        principal: &Principal,
+        task_id: &String,
+        expected_version: i64,
+    ) -> CoreResult<()> {
+        let project_id = self
+            .store
+            .delete_whiteboard_task_authorized(principal, task_id, expected_version)
+            .await?;
+        let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+            project_id: project_id.clone(),
+        });
+        record_and_broadcast_activity(
+            &self.store,
+            &self.events_tx,
+            ActivityKind::WhiteboardUpdated,
+            Some(&project_id),
+            None,
+            "Whiteboard task deleted",
+            None,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Groups selected Whiteboard tasks by assignee and sends one inbox message per owner through
+    /// the standard board-mention inbox pipeline (obeying project wake switch, rate limit & trust).
+    /// Unassigned tasks are skipped and counted; only delivered owners' tasks are marked seen.
+    pub async fn send_whiteboard_tasks_to_owners_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        task_ids: &[acr_core::ids::TaskId],
+        author_label: &str,
+    ) -> CoreResult<acr_core::whiteboard::SendWhiteboardTasksResult> {
+        let project = self.store.get_project(project_id).await?;
+        if project.collaboration_mode == acr_core::domain::CollaborationMode::NativeTeam {
+            return Err(CoreError::rejected(
+                RejectionCode::PolicyDenied,
+                "cannot send Guild Whiteboard tasks in Native Team mode",
+            ));
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        let requested: Vec<&str> = task_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.trim().is_empty() && seen_ids.insert(*id))
+            .collect();
+        let all_tasks = self.store.list_whiteboard_tasks(project_id).await?;
+        let by_id: std::collections::HashMap<&str, &WhiteboardTask> = all_tasks
+            .iter()
+            .map(|task| (task.task_id.as_str(), task))
+            .collect();
+
+        let mut skipped_unassigned: u32 = 0;
+        let mut grouped: std::collections::BTreeMap<SeatId, Vec<&WhiteboardTask>> =
+            std::collections::BTreeMap::new();
+        for id in requested {
+            let Some(task) = by_id.get(id).copied() else {
+                continue;
+            };
+            if task.status == WhiteboardTaskStatus::Archived {
+                continue;
+            }
+            match &task.claimed_by_seat_id {
+                Some(owner) => grouped.entry(owner.clone()).or_default().push(task),
+                None => skipped_unassigned = skipped_unassigned.saturating_add(1),
+            }
+        }
+
+        let locale = self
+            .store
+            .load_guild_settings()
+            .await
+            .map(|s| s.locale)
+            .unwrap_or_else(|_| "en".to_owned());
+        let is_zh = acr_core::prompt_templates::normalize_locale(&locale) == "zh-CN";
+        let active_seat_names: std::collections::HashMap<SeatId, String> = self
+            .store
+            .list_seats()
+            .await?
+            .into_iter()
+            .filter(|seat| {
+                seat.project_id == *project_id
+                    && seat.lifecycle_state == acr_core::domain::SeatLifecycleState::Active
+            })
+            .map(|seat| (seat.seat_id, seat.display_name))
+            .collect();
+
+        let mut sent_task_count: u32 = 0;
+        let mut sent_seat_ids: Vec<SeatId> = Vec::new();
+        let mut undelivered_seat_ids: Vec<SeatId> = Vec::new();
+
+        for (owner_seat_id, owner_tasks) in grouped {
+            let Some(owner_name) = active_seat_names.get(&owner_seat_id).map(String::as_str) else {
+                undelivered_seat_ids.push(owner_seat_id);
+                continue;
+            };
+            let mut body = if is_zh {
+                format!(
+                    "[{}](acr://agent/{}) 以下白板任务已指派给你（共 {} 项）：",
+                    owner_name,
+                    owner_seat_id,
+                    owner_tasks.len()
+                )
+            } else {
+                format!(
+                    "[{}](acr://agent/{}) Assigned whiteboard tasks ({}):",
+                    owner_name,
+                    owner_seat_id,
+                    owner_tasks.len()
+                )
+            };
+            for task in &owner_tasks {
+                body.push_str(&format!("\n- **{}** (`{}`)", task.title, task.task_id));
+                let desc = task.description_md.trim();
+                if !desc.is_empty() {
+                    let snippet: String = desc.chars().take(400).collect();
+                    body.push_str(&format!("\n  {}", snippet.replace('\n', "\n  ")));
+                }
+            }
+            let targets = [owner_seat_id.clone()];
+            let delivered = match self
+                .store
+                .post_inbox_board_message(
+                    principal,
+                    project_id,
+                    author_label,
+                    &body,
+                    &targets,
+                    acr_core::inbox::InboxKind::Handoff,
+                )
+                .await
+            {
+                Ok(posted) => posted.as_ref().is_some_and(|(_, items)| {
+                    items.iter().any(|item| item.target_seat_id == owner_seat_id)
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        project_id = %project_id,
+                        seat_id = %owner_seat_id,
+                        error = %err,
+                        "failed delivering whiteboard task batch to owner"
+                    );
+                    false
+                }
+            };
+            if delivered {
+                let ids: Vec<acr_core::ids::TaskId> =
+                    owner_tasks.iter().map(|t| t.task_id.clone()).collect();
+                let _ = self
+                    .store
+                    .mark_whiteboard_tasks_seen_by_assignee(project_id, &owner_seat_id, &ids)
+                    .await;
+                sent_task_count =
+                    sent_task_count.saturating_add(u32::try_from(ids.len()).unwrap_or(u32::MAX));
+                sent_seat_ids.push(owner_seat_id);
+            } else {
+                undelivered_seat_ids.push(owner_seat_id);
+            }
+        }
+
+        if !sent_seat_ids.is_empty() {
+            self.runtime.notify_dispatch();
+            let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+                project_id: project_id.clone(),
+            });
+            record_and_broadcast_activity(
+                &self.store,
+                &self.events_tx,
+                ActivityKind::WhiteboardUpdated,
+                Some(project_id),
+                None,
+                "Whiteboard tasks sent to owners",
+                Some(format!(
+                    "Sent {sent_task_count} task(s) to {} owner(s)",
+                    sent_seat_ids.len()
+                )),
+            )
+            .await;
+        }
+
+        Ok(acr_core::whiteboard::SendWhiteboardTasksResult {
+            sent_task_count,
+            sent_seat_ids,
+            skipped_unassigned,
+            undelivered_seat_ids,
+        })
     }
 
     pub async fn transition_whiteboard_task(

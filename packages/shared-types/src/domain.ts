@@ -138,7 +138,7 @@ export interface ProjectPod {
   collaborationMode: CollaborationMode;
   agentWakes: boolean;
   agentTurnsPerMinute: number | null;
-  /** Agents share the project folder and take turns instead of each getting a worktree. */
+  /** Off by default: agents share the project folder directly. When on, each agent after the first gets its own worktree. */
   useWorktrees: boolean;
   /** Starting model per CLI for agents added to this project, over the guild's. */
   defaultModels: ModelDefaults;

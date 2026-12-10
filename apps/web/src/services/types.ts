@@ -80,6 +80,7 @@ import type {
   PromptFilesTarget,
   SearchProjectFilesRequest,
   SearchProjectFilesResult,
+  SendWhiteboardTasksResult,
   SteerQueuedPromptResult,
   UpdateQueuedPrompt,
   UpdateQueuedPromptResult,
@@ -88,7 +89,9 @@ import type {
   UpdateDownloadProgress,
   UpdateProjectRequest,
   WhiteboardArtifact,
+  WhiteboardChannel,
   WhiteboardPost,
+  WhiteboardPostsPage,
   WhiteboardPostResult,
   WhiteboardSnapshot as WireWhiteboardSnapshot,
   WhiteboardTask,
@@ -235,6 +238,9 @@ export type TauriResult<K extends TauriCommandName> = TauriIpcContract[K]["resul
 export type CompleteCommandArgs = TauriArgs<"complete_command">;
 export type PostWhiteboardMessageArgs = TauriArgs<"post_whiteboard_message">;
 export type CreateWhiteboardTaskArgs = TauriArgs<"create_whiteboard_task">;
+export type UpdateWhiteboardTaskArgs = TauriArgs<"update_whiteboard_task">["request"];
+export type DeleteWhiteboardTaskArgs = TauriArgs<"delete_whiteboard_task">;
+export type SendWhiteboardTasksArgs = TauriArgs<"send_whiteboard_tasks_to_owners">;
 export type TransitionWhiteboardTaskArgs = TauriArgs<"transition_whiteboard_task">;
 export type AwardRewardArgs = TauriArgs<"award_reward">;
 
@@ -492,6 +498,10 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   /** Suggest local directory paths matching a typed prefix (optional; host transports only). */
   completeLocalPath?(prefix: string): Promise<string[]>;
   getWhiteboardSnapshot(projectId: ProjectId): Promise<WhiteboardSnapshot>;
+  getWhiteboardPostsPage(
+    projectId: ProjectId,
+    options?: { channel?: WhiteboardChannel | null; beforeSeq?: number | null; limit?: number },
+  ): Promise<WhiteboardPostsPage>;
   /** A pinned artifact's bytes, checked against its digest. */
   readWhiteboardArtifact(projectId: ProjectId, artifactId: string): Promise<{ mime: string; bytes: Uint8Array }>;
   /** Containment-verified read of a workspace file (text or bounded binary). */
@@ -510,6 +520,9 @@ export interface DaemonClient extends SearchCalls, PromptCalls, ActionCalls {
   allowArtifactExternalAssets(projectId: ProjectId, artifactId: string): Promise<void>;
   postWhiteboardMessage(args: PostWhiteboardMessageArgs): Promise<WhiteboardPostResult>;
   createWhiteboardTask(args: CreateWhiteboardTaskArgs): Promise<WhiteboardTask>;
+  updateWhiteboardTask(args: UpdateWhiteboardTaskArgs): Promise<WhiteboardTask>;
+  deleteWhiteboardTask(args: DeleteWhiteboardTaskArgs): Promise<void>;
+  sendWhiteboardTasksToOwners(args: SendWhiteboardTasksArgs): Promise<SendWhiteboardTasksResult>;
   transitionWhiteboardTask(args: TransitionWhiteboardTaskArgs): Promise<WhiteboardTask>;
   awardReward(args: AwardRewardArgs): Promise<RewardEvent>;
   getFourLedgers(): Promise<FourLedgersSnapshot>;

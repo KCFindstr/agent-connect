@@ -805,3 +805,543 @@ async fn update_project_coordinator_seat_id_sets_clears_and_rejects_cross_projec
 
     daemon.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn board_list_tasks_and_task_management_lifecycle() {
+    let (daemon, _dir) = boot_starter().await;
+    create_second_project_and_seat(&daemon, None).await;
+    let project_id = "proj-starter-guild".to_string();
+    let gemini = "seat-gemini-lead".to_string();
+    let claude = "seat-claude-lead".to_string();
+
+    // Starter project defaults to use_worktrees = false.
+    let starter = daemon.store().get_project(&project_id).await.unwrap();
+    assert!(!starter.use_worktrees);
+
+    // Create task with initial assignee.
+    let task = daemon
+        .create_whiteboard_task_with_assignee_authorized(
+            &Principal::Desktop,
+            &project_id,
+            "Ship board_list_tasks",
+            "Expose quest cards to agents",
+            Some(&claude),
+        )
+        .await
+        .unwrap();
+    assert_eq!(task.claimed_by_seat_id.as_deref(), Some("seat-claude-lead"));
+    assert_eq!(
+        task.status,
+        acr_core::whiteboard::WhiteboardTaskStatus::Todo
+    );
+
+    // Rename Claude and confirm board_list_tasks reflects the live display name.
+    daemon
+        .store()
+        .update_managed_seat(&acr_core::management::UpdateSeatRequest {
+            expected_daemon_epoch: daemon.daemon_epoch(),
+            seat_id: claude.clone(),
+            display_name: Some("Starry Claude".into()),
+            model_id: None,
+            effort: None,
+            approval_mode: None,
+            autonomy_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let list_out = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "board_list_tasks", &Map::new())
+        .await
+        .unwrap();
+    assert!(!list_out.denied);
+    assert_eq!(list_out.structured_content["count"], json!(1));
+    assert_eq!(
+        list_out.structured_content["tasks"][0]["claimedByDisplayName"],
+        json!("Starry Claude")
+    );
+
+    // Human update: edit title, description, status, and unassign cleanly.
+    let updated = daemon
+        .update_whiteboard_task_authorized(
+            &Principal::Desktop,
+            &acr_core::whiteboard::UpdateWhiteboardTaskRequest {
+                task_id: task.task_id.clone(),
+                expected_version: task.version,
+                title: Some("Ship full whiteboard tasks".into()),
+                description_md: Some("Updated details".into()),
+                status: Some(acr_core::whiteboard::WhiteboardTaskStatus::Blocked),
+                claimed_by_seat_id: Some(None),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.title, "Ship full whiteboard tasks");
+    assert_eq!(updated.description_md, "Updated details");
+    assert_eq!(
+        updated.status,
+        acr_core::whiteboard::WhiteboardTaskStatus::Blocked
+    );
+    assert_eq!(updated.claimed_by_seat_id, None);
+    assert_eq!(updated.version, 2);
+
+    // Stale version conflicts; cross-project seat is denied; SeatMcp cannot call human update/delete.
+    let stale_err = daemon
+        .update_whiteboard_task_authorized(
+            &Principal::Desktop,
+            &acr_core::whiteboard::UpdateWhiteboardTaskRequest {
+                task_id: task.task_id.clone(),
+                expected_version: 1,
+                title: None,
+                description_md: None,
+                status: Some(acr_core::whiteboard::WhiteboardTaskStatus::Done),
+                claimed_by_seat_id: None,
+            },
+        )
+        .await
+        .expect_err("stale version must conflict");
+    assert_eq!(stale_err.to_wire_rejection().code, RejectionCode::Conflict);
+
+    let cross_err = daemon
+        .update_whiteboard_task_authorized(
+            &Principal::Desktop,
+            &acr_core::whiteboard::UpdateWhiteboardTaskRequest {
+                task_id: task.task_id.clone(),
+                expected_version: updated.version,
+                title: None,
+                description_md: None,
+                status: None,
+                claimed_by_seat_id: Some(Some("seat-beta-lead".into())),
+            },
+        )
+        .await
+        .expect_err("cross-project assignee must be denied");
+    assert_eq!(
+        cross_err.to_wire_rejection().code,
+        RejectionCode::CrossProjectDenied
+    );
+
+    let mcp_principal = Principal::SeatMcp {
+        seat_id: gemini.clone(),
+        connection_id: "conn-g".into(),
+    };
+    let mcp_delete_err = daemon
+        .delete_whiteboard_task_authorized(&mcp_principal, &task.task_id, updated.version)
+        .await
+        .expect_err("SeatMcp must not delete tasks");
+    assert_eq!(
+        mcp_delete_err.to_wire_rejection().code,
+        RejectionCode::Forbidden
+    );
+
+    // Archive hides the task from default board_list_tasks unless include_archived or status=archived.
+    let archived = daemon
+        .update_whiteboard_task_authorized(
+            &Principal::Desktop,
+            &acr_core::whiteboard::UpdateWhiteboardTaskRequest {
+                task_id: task.task_id.clone(),
+                expected_version: updated.version,
+                title: None,
+                description_md: None,
+                status: Some(acr_core::whiteboard::WhiteboardTaskStatus::Archived),
+                claimed_by_seat_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let default_list = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "board_list_tasks", &Map::new())
+        .await
+        .unwrap();
+    assert_eq!(default_list.structured_content["count"], json!(0));
+
+    let mut include_args = Map::new();
+    include_args.insert("include_archived".into(), json!(true));
+    let archived_list = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "board_list_tasks", &include_args)
+        .await
+        .unwrap();
+    assert_eq!(archived_list.structured_content["count"], json!(1));
+
+    // Delete permanently removes the task.
+    daemon
+        .delete_whiteboard_task_authorized(&Principal::Desktop, &task.task_id, archived.version)
+        .await
+        .unwrap();
+    let after_delete = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "board_list_tasks", &include_args)
+        .await
+        .unwrap();
+    assert_eq!(after_delete.structured_content["count"], json!(0));
+
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn partner_rename_uses_live_names_and_stable_seat_mentions() {
+    let (daemon, _dir) = boot_starter().await;
+    let project_id = "proj-starter-guild".to_string();
+    let claude = "seat-claude-lead".to_string();
+    let gemini = "seat-gemini-lead".to_string();
+
+    // Speak before rename, then rename Claude and verify world_recent_events & board_read show live name.
+    let mut speak_args = Map::new();
+    speak_args.insert("text".into(), json!("Hello guild"));
+    let _ = daemon
+        .tools()
+        .handle_call(&claude, "conn-c", "world_speak", &speak_args)
+        .await
+        .unwrap();
+
+    daemon
+        .store()
+        .update_managed_seat(&acr_core::management::UpdateSeatRequest {
+            expected_daemon_epoch: daemon.daemon_epoch(),
+            seat_id: claude.clone(),
+            display_name: Some("哈基米".into()),
+            model_id: None,
+            effort: None,
+            approval_mode: None,
+            autonomy_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let self_out = daemon
+        .tools()
+        .handle_call(&claude, "conn-c", "world_get_self", &Map::new())
+        .await
+        .unwrap();
+    assert_eq!(self_out.structured_content["displayName"], json!("哈基米"));
+
+    let events_out = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "world_recent_events", &Map::new())
+        .await
+        .unwrap();
+    let events = events_out.structured_content["events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["seatId"] == json!("seat-claude-lead") && e["displayName"] == json!("哈基米")));
+
+    // Mentioning by stable acr://agent/<seatId> still resolves the renamed seat even with an old label.
+    let posted = daemon
+        .post_human_whiteboard_message(
+            &project_id,
+            "Guild Master",
+            "Please check this [OldClaude](acr://agent/seat-claude-lead)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(posted
+        .post
+        .mention_seat_ids
+        .contains(&"seat-claude-lead".to_string()));
+
+    daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn whiteboard_task_seen_tracking_batch_send_and_mcp_errors() {
+    let (daemon, _dir) = boot_starter().await;
+    let project_id = "proj-starter-guild".to_string();
+    let gemini = "seat-gemini-lead".to_string();
+    let claude = "seat-claude-lead".to_string();
+
+    // 1. Human creates two tasks for Claude and one unassigned task. All start unseen (0).
+    let t1 = daemon
+        .create_whiteboard_task_with_assignee_authorized(
+            &Principal::Desktop,
+            &project_id,
+            "Audit quota cache",
+            "Check deduplicated refresh",
+            Some(&claude),
+        )
+        .await
+        .unwrap();
+    let t2 = daemon
+        .create_whiteboard_task_with_assignee_authorized(
+            &Principal::Desktop,
+            &project_id,
+            "Polish quest card",
+            "Use AgentChip and BadgeMenu",
+            Some(&claude),
+        )
+        .await
+        .unwrap();
+    let t_unassigned = daemon
+        .create_whiteboard_task_with_assignee_authorized(
+            &Principal::Desktop,
+            &project_id,
+            "Backlog item",
+            "Unassigned for now",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1.assignee_seen_version, 0);
+    assert_eq!(t2.assignee_seen_version, 0);
+    assert_eq!(t_unassigned.assignee_seen_version, 0);
+
+    // 2. Another agent calling board_list_tasks does NOT mark Claude's tasks as seen.
+    let _ = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "board_list_tasks", &Map::new())
+        .await
+        .unwrap();
+    let snap = daemon.get_whiteboard_snapshot(&project_id).await.unwrap();
+    assert_eq!(
+        snap.tasks
+            .iter()
+            .find(|t| t.task_id == t1.task_id)
+            .unwrap()
+            .assignee_seen_version,
+        0
+    );
+
+    // 3. Claude calling board_list_tasks marks Claude's tasks as seen.
+    let _ = daemon
+        .tools()
+        .handle_call(&claude, "conn-c", "board_list_tasks", &Map::new())
+        .await
+        .unwrap();
+    let snap = daemon.get_whiteboard_snapshot(&project_id).await.unwrap();
+    assert_eq!(
+        snap.tasks
+            .iter()
+            .find(|t| t.task_id == t1.task_id)
+            .unwrap()
+            .assignee_seen_version,
+        t1.version
+    );
+
+    // 4. Editing title/description makes t1 unread again (seen stays at 1 while version becomes 2).
+    let t1_edited = daemon
+        .update_whiteboard_task_authorized(
+            &Principal::Desktop,
+            &acr_core::whiteboard::UpdateWhiteboardTaskRequest {
+                task_id: t1.task_id.clone(),
+                expected_version: t1.version,
+                title: Some("Audit quota cache thoroughly".into()),
+                description_md: None,
+                status: None,
+                claimed_by_seat_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1_edited.version, 2);
+    assert!(t1_edited.assignee_seen_version < t1_edited.version);
+
+    // 5. MCP board_update_task: unknown assignee returns distinct `assignee_not_found`, NOT `task_not_found`.
+    let mut bad_assignee = Map::new();
+    bad_assignee.insert("task_id".into(), json!(t1_edited.task_id));
+    bad_assignee.insert("expected_version".into(), json!(t1_edited.version));
+    bad_assignee.insert("assigned_seat_id".into(), json!("seat-does-not-exist"));
+    let bad_out = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "board_update_task", &bad_assignee)
+        .await
+        .unwrap();
+    assert!(bad_out.denied);
+    assert_eq!(bad_out.reason.as_deref(), Some("assignee_not_found"));
+
+    // Empty string unassigns cleanly via MCP board_update_task (plain string schema).
+    let mut unassign_args = Map::new();
+    unassign_args.insert("task_id".into(), json!(t2.task_id));
+    unassign_args.insert("expected_version".into(), json!(t2.version));
+    unassign_args.insert("assigned_seat_id".into(), json!(""));
+    let unassign_out = daemon
+        .tools()
+        .handle_call(&claude, "conn-c", "board_update_task", &unassign_args)
+        .await
+        .unwrap();
+    assert!(!unassign_out.denied);
+    assert!(unassign_out.structured_content["claimedBySeatId"].is_null());
+
+    // Reassign t2 to Gemini so we can test batch send across 2 owners + 1 unassigned skipped.
+    let t2_v2 = daemon
+        .get_whiteboard_snapshot(&project_id)
+        .await
+        .unwrap()
+        .tasks
+        .into_iter()
+        .find(|t| t.task_id == t2.task_id)
+        .unwrap();
+    let t2_gemini = daemon
+        .update_whiteboard_task_authorized(
+            &Principal::Desktop,
+            &acr_core::whiteboard::UpdateWhiteboardTaskRequest {
+                task_id: t2_v2.task_id.clone(),
+                expected_version: t2_v2.version,
+                title: None,
+                description_md: None,
+                status: None,
+                claimed_by_seat_id: Some(Some(gemini.clone())),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t2_gemini.assignee_seen_version, 0);
+
+    // 6. Batch send t1_edited (Claude), t2_gemini (Gemini), and t_unassigned (skipped).
+    let send_res = daemon
+        .send_whiteboard_tasks_to_owners_authorized(
+            &Principal::Desktop,
+            &project_id,
+            &[
+                t1_edited.task_id.clone(),
+                t2_gemini.task_id.clone(),
+                t_unassigned.task_id.clone(),
+            ],
+            "Guild Master",
+        )
+        .await
+        .unwrap();
+    assert_eq!(send_res.sent_task_count, 2);
+    assert_eq!(send_res.skipped_unassigned, 1);
+    assert!(send_res.sent_seat_ids.contains(&claude));
+    assert!(send_res.sent_seat_ids.contains(&gemini));
+    assert!(send_res.undelivered_seat_ids.is_empty());
+
+    // Sending marks delivered tasks as seen by their assignees.
+    let after_send = daemon.get_whiteboard_snapshot(&project_id).await.unwrap();
+    let after_t1 = after_send
+        .tasks
+        .iter()
+        .find(|t| t.task_id == t1_edited.task_id)
+        .unwrap();
+    let after_t2 = after_send
+        .tasks
+        .iter()
+        .find(|t| t.task_id == t2_gemini.task_id)
+        .unwrap();
+    assert_eq!(after_t1.assignee_seen_version, after_t1.version);
+    assert_eq!(after_t2.assignee_seen_version, after_t2.version);
+
+    // Each owner received one handoff inbox message listing their task.
+    let inbox_rows = daemon.store().inbox_updates().await.unwrap();
+    let claude_inbox: Vec<_> = inbox_rows
+        .iter()
+        .filter(|item| item.target_seat_id == claude)
+        .collect();
+    let gemini_inbox: Vec<_> = inbox_rows
+        .iter()
+        .filter(|item| item.target_seat_id == gemini)
+        .collect();
+    assert_eq!(claude_inbox.len(), 1);
+    assert!(claude_inbox[0].text.contains("Audit quota cache thoroughly"));
+    assert_eq!(gemini_inbox.len(), 1);
+    assert!(gemini_inbox[0].text.contains("Polish quest card"));
+
+    // 7. Partial failure in a batch must not abort delivery to remaining healthy owners.
+    let t_claude_retired = daemon
+        .create_whiteboard_task_with_assignee_authorized(
+            &Principal::Desktop,
+            &project_id,
+            "Task for retiring owner",
+            "Owner retires before send",
+            Some(&claude),
+        )
+        .await
+        .unwrap();
+    let t_gemini_ok = daemon
+        .create_whiteboard_task_with_assignee_authorized(
+            &Principal::Desktop,
+            &project_id,
+            "Task for healthy owner",
+            "Should still deliver",
+            Some(&gemini),
+        )
+        .await
+        .unwrap();
+    daemon.store().retire_seat(&claude).await.unwrap();
+    let mut events_rx = daemon.subscribe_events();
+    let partial = daemon
+        .send_whiteboard_tasks_to_owners_authorized(
+            &Principal::Desktop,
+            &project_id,
+            &[t_claude_retired.task_id.clone(), t_gemini_ok.task_id.clone()],
+            "Guild Master",
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial.sent_task_count, 1);
+    assert_eq!(partial.sent_seat_ids, vec![gemini.clone()]);
+    assert_eq!(partial.undelivered_seat_ids, vec![claude.clone()]);
+
+    let after_partial = daemon.get_whiteboard_snapshot(&project_id).await.unwrap();
+    let retired_task = after_partial
+        .tasks
+        .iter()
+        .find(|t| t.task_id == t_claude_retired.task_id)
+        .unwrap();
+    let healthy_task = after_partial
+        .tasks
+        .iter()
+        .find(|t| t.task_id == t_gemini_ok.task_id)
+        .unwrap();
+    assert_eq!(retired_task.assignee_seen_version, 0);
+    assert_eq!(healthy_task.assignee_seen_version, healthy_task.version);
+
+    // WhiteboardUpdated must still have been broadcast for the partial delivery.
+    let mut saw_wb_updated = false;
+    while let Ok(evt) = events_rx.try_recv() {
+        if matches!(evt, acr_daemon::events::DaemonEvent::WhiteboardUpdated { ref project_id } if project_id == "proj-starter-guild") {
+            saw_wb_updated = true;
+        }
+    }
+    assert!(saw_wb_updated, "WhiteboardUpdated must be emitted on partial delivery");
+
+    // 8. Work-Focused seat emits SeatMoveRequested("whiteboard") on board tools while world_move_to stays Living-only.
+    daemon
+        .store()
+        .update_managed_seat(&acr_core::management::UpdateSeatRequest {
+            expected_daemon_epoch: daemon.daemon_epoch(),
+            seat_id: gemini.clone(),
+            display_name: None,
+            model_id: None,
+            effort: None,
+            approval_mode: None,
+            autonomy_mode: Some(acr_core::domain::AutonomyMode::WorkFocused),
+        })
+        .await
+        .unwrap();
+    let mut move_rx = daemon.subscribe_events();
+    let list_out = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "board_list_tasks", &Map::new())
+        .await
+        .unwrap();
+    assert!(!list_out.denied);
+    let mut saw_wb_walk = false;
+    while let Ok(evt) = move_rx.try_recv() {
+        if matches!(
+            evt,
+            acr_daemon::events::DaemonEvent::SeatMoveRequested { ref seat_id, ref target, .. }
+            if seat_id == &gemini && target == "whiteboard"
+        ) {
+            saw_wb_walk = true;
+        }
+    }
+    assert!(
+        saw_wb_walk,
+        "Work-Focused seat must emit SeatMoveRequested(whiteboard) on board_list_tasks"
+    );
+    let mut move_args = Map::new();
+    move_args.insert("target".into(), json!("whiteboard"));
+    let move_out = daemon
+        .tools()
+        .handle_call(&gemini, "conn-g", "world_move_to", &move_args)
+        .await
+        .unwrap();
+    assert!(move_out.denied);
+    assert_eq!(move_out.reason.as_deref(), Some("work_focused_mode"));
+
+    daemon.graceful_shutdown().await.unwrap();
+}

@@ -4,7 +4,7 @@
  * as static labels otherwise (for example on the Remote Companion), so a click never goes nowhere.
  */
 import { Bot, ExternalLink, FileCode2, Layers, User } from "lucide-react";
-import type { MouseEvent, ReactElement, ReactNode } from "react";
+import type { MouseEvent, ReactElement, ReactNode, Ref } from "react";
 
 import { cx, familyAccentColor, resolvePortraitFamily } from "../../ui";
 import { openRichTarget } from "../workbench/openRichTarget";
@@ -15,19 +15,42 @@ interface ChipShellProps {
   interactive: boolean;
   onOpen?: ChipOpenHandler;
   title?: string;
+  ariaLabel?: string;
+  ariaExpanded?: boolean;
+  ariaHasPopup?: "dialog" | "listbox" | "menu";
+  buttonRef?: Ref<HTMLButtonElement>;
   className: string;
   children: ReactNode;
 }
 
-function ChipShell({ interactive, onOpen, title, className, children }: ChipShellProps): ReactElement {
+function ChipShell({
+  interactive,
+  onOpen,
+  title,
+  ariaLabel,
+  ariaExpanded,
+  ariaHasPopup,
+  buttonRef,
+  className,
+  children,
+}: ChipShellProps): ReactElement {
   if (interactive && onOpen) {
     return (
-      <button type="button" title={title} onClick={onOpen} className={cx("rc-chip cursor-pointer", className)}>
+      <button
+        ref={buttonRef}
+        type="button"
+        title={title}
+        aria-label={ariaLabel}
+        aria-expanded={ariaExpanded}
+        aria-haspopup={ariaHasPopup}
+        onClick={onOpen}
+        className={cx("rc-chip cursor-pointer", className)}
+      >
         {children}
       </button>
     );
   }
-  return <span className={cx("rc-chip", className)}>{children}</span>;
+  return <span title={title} className={cx("rc-chip", className)}>{children}</span>;
 }
 
 export interface AgentChipProps {
@@ -37,21 +60,44 @@ export interface AgentChipProps {
   interactive: boolean;
   onOpen?: ChipOpenHandler;
   title?: string;
+  ariaLabel?: string;
+  ariaExpanded?: boolean;
+  ariaHasPopup?: "dialog" | "listbox" | "menu";
+  buttonRef?: Ref<HTMLButtonElement>;
+  trailing?: ReactNode;
+  className?: string;
 }
 
 /** Agent chip: model-family colour dot, agent icon, and the seat's display name. */
-export function AgentChip({ label, modelFamily, interactive, onOpen, title }: AgentChipProps): ReactElement {
+export function AgentChip({
+  label,
+  modelFamily,
+  interactive,
+  onOpen,
+  title,
+  ariaLabel,
+  ariaExpanded,
+  ariaHasPopup,
+  buttonRef,
+  trailing,
+  className,
+}: AgentChipProps): ReactElement {
   const family = modelFamily !== null ? resolvePortraitFamily(modelFamily) : null;
   return (
     <ChipShell
       interactive={interactive}
       onOpen={onOpen}
       title={title}
-      className="border-lavender/45 bg-lavender/12 text-lavender-deep hover:border-lavender/70 hover:bg-lavender/22"
+      ariaLabel={ariaLabel}
+      ariaExpanded={ariaExpanded}
+      ariaHasPopup={ariaHasPopup}
+      buttonRef={buttonRef}
+      className={cx("border-lavender/45 bg-lavender/12 text-lavender-deep hover:border-lavender/70 hover:bg-lavender/22", className)}
     >
       <span aria-hidden="true" className="size-[0.5em] flex-none rounded-full" style={{ background: familyAccentColor(family) }} />
       {modelFamily !== null ? <Bot aria-hidden="true" /> : <User aria-hidden="true" />}
       <bdi className="min-w-0 truncate">{label}</bdi>
+      {trailing}
     </ChipShell>
   );
 }

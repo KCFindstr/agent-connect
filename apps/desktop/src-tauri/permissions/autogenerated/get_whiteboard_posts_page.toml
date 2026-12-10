@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-whiteboard-posts-page"
+description = "Enables the get_whiteboard_posts_page command without any pre-configured scope."
+commands.allow = ["get_whiteboard_posts_page"]
+
+[[permission]]
+identifier = "deny-get-whiteboard-posts-page"
+description = "Denies the get_whiteboard_posts_page command without any pre-configured scope."
+commands.deny = ["get_whiteboard_posts_page"]

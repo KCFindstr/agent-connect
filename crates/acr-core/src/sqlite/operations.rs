@@ -66,15 +66,6 @@ macro_rules! ready_queued_operations {
                   AND s.user_paused = 0
                   AND s.user_asleep = 0
                   AND NOT EXISTS (
-                      SELECT 1 FROM workspace_waits waiting
-                      JOIN worktree_bindings held
-                        ON held.worktree_path = waiting.workspace_path
-                       AND held.seat_id != waiting.seat_id
-                      WHERE waiting.seat_id = o.seat_id
-                        AND (held.lease_holder_connection_id IS NOT NULL
-                             OR held.process_tree_verified_dead = 0)
-                  )
-                  AND NOT EXISTS (
                       SELECT 1 FROM operations active
                       WHERE active.seat_id = o.seat_id
                         AND (active.state IN ('dispatching', 'accepted', 'cancelling')
@@ -321,36 +312,17 @@ impl SqliteStore {
 
         // 2c. A seat that waits for a shared folder takes a bounded number of prompts.
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM operations o
-             JOIN seat_instances s ON s.seat_id = o.seat_id
-             JOIN projects p ON p.id = s.project_id
-             WHERE o.seat_id = ? AND o.state = 'queued'
-               AND (EXISTS (SELECT 1 FROM workspace_waits w WHERE w.seat_id = s.seat_id)
-                    OR EXISTS (
-                        SELECT 1 FROM worktree_bindings held
-                        JOIN seat_instances owner ON owner.seat_id = held.seat_id
-                        WHERE held.seat_id != s.seat_id
-                          AND (held.lease_holder_connection_id IS NOT NULL
-                               OR held.process_tree_verified_dead = 0)
-                          AND held.worktree_path = COALESCE(
-                              (SELECT own.worktree_path FROM managed_worktrees own
-                               JOIN worktree_bindings binding ON binding.worktree_path = own.worktree_path
-                               WHERE binding.seat_id = s.seat_id AND own.seat_id = s.seat_id
-                                 AND own.removed_at IS NULL AND own.repo_path = p.repo_path),
-                              p.repo_path,
-                              CASE WHEN p.repo_path IS NULL AND owner.project_id = s.project_id
-                                        AND held.branch_ref = 'HEAD' THEN held.worktree_path END
-                          )
-                    ))",
+            "SELECT COUNT(*) FROM operations
+             WHERE seat_id = ? AND state = 'queued'",
         )
         .bind(&seat_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if waiting >= super::workspaces::MAX_WAITING_PROMPTS {
+        if waiting >= super::workspaces::MAX_QUEUED_PROMPTS_PER_SEAT {
             return Err(CoreError::rejected(
                 RejectionCode::QueueFull,
-                "this seat already has the most prompts it can queue while it waits for its folder",
+                "this seat already has the most prompts it can queue",
             ));
         }
 

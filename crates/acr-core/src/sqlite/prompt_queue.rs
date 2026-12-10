@@ -35,7 +35,6 @@ impl SqliteStore {
         let sql = format!(
             "SELECT {ATTACHMENTS_JSON_SQL} AS attachments, o.op_id, o.principal_id, o.input_ref, o.created_at, o.queue_revision,
                     s.user_paused, s.user_asleep,
-                    EXISTS (SELECT 1 FROM workspace_waits WHERE seat_id = o.seat_id) AS folder_wait,
                     EXISTS (SELECT 1 FROM approvals a WHERE a.seat_id = o.seat_id AND a.decision_state = 'pending') AS approval
              FROM operations o JOIN seat_instances s ON s.seat_id = o.seat_id
              WHERE o.seat_id = ? AND o.kind = 'user_prompt' AND o.state = 'queued'
@@ -57,8 +56,6 @@ impl SqliteStore {
                     Some(PromptHold::Stopped)
                 } else if row.get("user_asleep") {
                     Some(PromptHold::Asleep)
-                } else if row.get("folder_wait") {
-                    Some(PromptHold::WorkspaceBusy)
                 } else if row.get("approval") {
                     Some(PromptHold::Approval)
                 } else {
@@ -221,15 +218,6 @@ impl SqliteStore {
             return Ok((seat, Outcome::AlreadyStarted));
         }
         finish_queue_operation(&mut tx, operation_id, "interrupted", None).await?;
-        sqlx::query(
-            "DELETE FROM workspace_waits WHERE seat_id = ? AND NOT EXISTS
-                    (SELECT 1 FROM operations WHERE seat_id = ? AND state = 'queued')",
-        )
-        .bind(&seat)
-        .bind(&seat)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
         tx.commit().await.map_err(storage)?;
         Ok((seat, Outcome::Cancelled))
     }
@@ -318,9 +306,6 @@ impl SqliteStore {
             }
             let blocked = externally_held || live.is_some() || sqlx::query_scalar::<_, bool>(
                 "SELECT s.user_asleep OR s.lifecycle_state != 'active'
-                    OR EXISTS (SELECT 1 FROM workspace_waits w JOIN worktree_bindings b ON b.worktree_path = w.workspace_path
-                               WHERE w.seat_id = s.seat_id AND b.seat_id != s.seat_id
-                                 AND (b.lease_holder_connection_id IS NOT NULL OR b.process_tree_verified_dead = 0))
                     OR EXISTS (SELECT 1 FROM operations WHERE seat_id = s.seat_id AND
                             state IN ('dispatching','accepted','cancelling','indeterminate') AND process_ended = 0)
                  FROM seat_instances s WHERE seat_id = ?",

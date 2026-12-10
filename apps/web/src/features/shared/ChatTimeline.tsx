@@ -10,6 +10,7 @@ import { chatEntryKey } from "../../services/chatHistory";
 import { cx } from "../../ui";
 import { ChatEntryCard, WorkGroupCard } from "./ChatEntryCard";
 import type { MarkdownRichContext } from "./MarkdownLite";
+import { LiveElapsed, LiveLabel } from "./WorkViews";
 import { timelineItems } from "./workSummary";
 
 export interface ChatTimelineProps {
@@ -29,6 +30,8 @@ export interface ChatTimelineProps {
   onLoadOlder?: () => void;
   onRetryMessage?: (entry: ChatMessageEntry) => void;
   onEditResendMessage?: (entry: ChatMessageEntry) => void;
+  /** ISO timestamp when a turn is running but has not yet produced thinking/tool/reply output. */
+  pendingSince?: string | null;
 }
 
 export function findScrollContainer(node: HTMLElement | null): HTMLElement | null {
@@ -86,6 +89,7 @@ export function ChatTimeline({
   onLoadOlder,
   onRetryMessage,
   onEditResendMessage,
+  pendingSince = null,
 }: ChatTimelineProps): ReactElement {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
@@ -311,6 +315,13 @@ export function ChatTimeline({
     }
   }, [lastId, holdScroll, reducedMotion, nearBottomRef]);
 
+  useEffect(() => {
+    if (!pendingSince || holdScroll || !nearBottomRef.current) return;
+    const scroller = findScrollContainer(logRef.current);
+    if (!scroller) return;
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: reducedMotion ? "auto" : "smooth" });
+  }, [pendingSince, holdScroll, reducedMotion, nearBottomRef]);
+
   const handleJumpToBottom = useCallback(() => {
     const scroller = findScrollContainer(logRef.current);
     setUnreadWhileAway(0);
@@ -372,6 +383,17 @@ export function ChatTimeline({
             ),
           )
         )}
+        {pendingSince ? (
+          <div role="status" aria-live="polite" className="flex min-w-0 items-center gap-1.5 px-1 py-0.5 text-[12px] leading-tight text-ink-soft">
+            <span aria-hidden="true" className="inline-flex items-center gap-0.5">
+              <span className={cx("size-1.5 rounded-full bg-lavender-deep/80", !reducedMotion && "animate-bounce [animation-delay:0ms]")} />
+              <span className={cx("size-1.5 rounded-full bg-lavender-deep/80", !reducedMotion && "animate-bounce [animation-delay:150ms]")} />
+              <span className={cx("size-1.5 rounded-full bg-lavender-deep/80", !reducedMotion && "animate-bounce [animation-delay:300ms]")} />
+            </span>
+            <LiveLabel live className="font-bold text-ink-soft">{t("chat.live.running")}</LiveLabel>
+            <LiveElapsed since={pendingSince} />
+          </div>
+        ) : null}
       </div>
       {isAwayFromBottom ? (
         <div className="pointer-events-none sticky bottom-2.5 z-20 h-0 overflow-visible">

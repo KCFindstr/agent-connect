@@ -377,12 +377,7 @@ impl GenericAcpDriver {
             ));
         }
         let (init, session_id, session) = result?;
-        let verified_account = acp_probe_details(&session, None, None).auth
-            == acr_core::harness_health::HarnessAuth::SignedIn;
-        let fetch_usage = usage_requested
-            && !isolated
-            && self.vendor == AcpVendor::Antigravity
-            && verified_account;
+        let fetch_usage = usage_requested && !isolated && self.vendor == AcpVendor::Antigravity;
         let fetch_models = !isolated && self.vendor == AcpVendor::Antigravity;
         let (usage, model_efforts) = tokio::join!(
             async {
@@ -402,25 +397,8 @@ impl GenericAcpDriver {
         );
         let mut details = acp_probe_details(&session, usage.as_ref(), model_efforts.as_ref());
         details.acp_attachment_capabilities = acp_attachment_capabilities(&init);
-        if usage_requested && verified_account {
-            let mut snapshot = acr_core::history::ProviderUsage::empty(
-                HarnessKind::Acp,
-                Some("TOKEN_HISTORY_UNAVAILABLE".into()),
-            );
-            snapshot.windows = details
-                .quota
-                .iter()
-                .filter(|window| crate::provider_usage::safe_name(&window.label))
-                .take(64)
-                .map(|window| acr_core::history::ProviderUsageWindow {
-                    bucket: window.label.clone(),
-                    utilization: window.used_percent.map(|used| (used / 100.0).min(1.0)),
-                    resets_at: window.resets_at,
-                    window_minutes: window.window_minutes,
-                    confidence: acr_core::ledgers::QuotaConfidence::Authoritative,
-                })
-                .collect();
-            details.provider_usage = Some(snapshot);
+        if usage_requested && !details.quota.is_empty() {
+            details.provider_usage = Some(provider_usage_from_agy_quota(&details.quota));
         }
         Ok((init, session_id, details))
     }
@@ -1685,9 +1663,10 @@ impl AgentDriver for GenericAcpDriver {
     }
 
     async fn probe_health(&self) -> acr_core::harness_health::HarnessHealth {
+        let fetch_usage = self.vendor == AcpVendor::Antigravity;
         self.probe()
             .health(self.resolve_executable(), |resolved| async move {
-                Ok(self.probe_at(&resolved, false, false).await?.2)
+                Ok(self.probe_at(&resolved, false, fetch_usage).await?.2)
             })
             .await
     }
@@ -1701,13 +1680,17 @@ impl AgentDriver for GenericAcpDriver {
         let Ok(binary) = self.resolve_executable() else {
             return unavailable("DRIVER_UNAVAILABLE");
         };
-        match self.probe_at(&binary, false, true).await {
-            Ok((_, _, details)) => details
-                .provider_usage
-                .unwrap_or_else(|| unavailable("ACCOUNT_NOT_VERIFIED")),
-            Err(DriverError::AuthRequired) => unavailable("HARNESS_SIGNED_OUT"),
-            Err(_) => unavailable("PROVIDER_USAGE_UNAVAILABLE"),
+        let cwd = std::env::temp_dir();
+        let Some(usage) =
+            crate::health::read_probe_json(&binary, &cwd, &["usage", "--json"]).await
+        else {
+            return unavailable("PROVIDER_USAGE_UNAVAILABLE");
+        };
+        let quota = agy_quota(Some(&usage));
+        if quota.is_empty() {
+            return unavailable("ACCOUNT_NOT_VERIFIED");
         }
+        provider_usage_from_agy_quota(&quota)
     }
 
     fn preview_launch(
@@ -3262,6 +3245,30 @@ fn acp_probe_details(
         provider_usage: None,
         ..Default::default()
     }
+}
+
+fn provider_usage_from_agy_quota(
+    quota: &[acr_core::harness_health::HarnessQuotaWindow],
+) -> acr_core::history::ProviderUsage {
+    let mut snapshot = acr_core::history::ProviderUsage::empty(
+        HarnessKind::Acp,
+        Some("TOKEN_HISTORY_UNAVAILABLE".into()),
+    );
+    snapshot.windows = quota
+        .iter()
+        .filter(|window| crate::provider_usage::safe_name(&window.label))
+        .take(64)
+        .map(|window| acr_core::history::ProviderUsageWindow {
+            bucket: window.label.clone(),
+            utilization: window
+                .used_percent
+                .map(|used| (used / 100.0).clamp(0.0, 1.0)),
+            resets_at: window.resets_at,
+            window_minutes: window.window_minutes,
+            confidence: acr_core::ledgers::QuotaConfidence::Authoritative,
+        })
+        .collect();
+    snapshot
 }
 
 fn agy_quota(usage: Option<&Value>) -> Vec<acr_core::harness_health::HarnessQuotaWindow> {

@@ -137,6 +137,7 @@ export const enCore = {
   "activity.count": "{shown} of {total}",
   "activity.older": "Show older activity",
   "activity.older.filtered": "Look through older activity",
+  "activity.jumpToLatest": "Jump to latest",
   "activity.wakeWaiting.projectUntrustedTitle": "{name} could not wake yet",
   "activity.wakeWaiting.projectUntrustedBody": "Trust this project in Project Settings before agents can wake automatically from mentions.",
   "activity.wakeDetail.project_untrusted": "Waiting until this project is trusted",

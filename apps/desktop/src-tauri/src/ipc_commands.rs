@@ -22,7 +22,9 @@ use acr_core::review::*;
 use acr_core::runtime::{SeatRuntimeSnapshot, ThreadScope};
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
 use acr_core::store::CampusSnapshot;
-use acr_core::whiteboard::{WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus};
+use acr_core::whiteboard::{
+    UpdateWhiteboardTaskRequest, WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus,
+};
 use acr_daemon::{DaemonHandle, FourLedgersSnapshot, WhiteboardSnapshot};
 use serde::Serialize;
 use tauri::State;
@@ -300,14 +302,76 @@ pub async fn post_whiteboard_message(
 }
 
 #[tauri::command]
+pub async fn get_whiteboard_posts_page(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    channel: Option<acr_core::whiteboard::WhiteboardChannel>,
+    before_seq: Option<i64>,
+    limit: Option<u32>,
+) -> Result<acr_core::whiteboard::WhiteboardPostsPage, CoreRejection> {
+    daemon
+        .get_whiteboard_posts_page(&project_id, channel, before_seq, limit)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
 pub async fn create_whiteboard_task(
     daemon: State<'_, DaemonHandle>,
     project_id: ProjectId,
     title: String,
     description_md: String,
+    claimed_by_seat_id: Option<SeatId>,
 ) -> Result<WhiteboardTask, CoreRejection> {
     daemon
-        .create_whiteboard_task(&project_id, &title, &description_md)
+        .create_whiteboard_task_with_assignee_authorized(
+            &Principal::Desktop,
+            &project_id,
+            &title,
+            &description_md,
+            claimed_by_seat_id.as_ref(),
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn update_whiteboard_task(
+    daemon: State<'_, DaemonHandle>,
+    request: UpdateWhiteboardTaskRequest,
+) -> Result<WhiteboardTask, CoreRejection> {
+    daemon
+        .update_whiteboard_task_authorized(&Principal::Desktop, &request)
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn send_whiteboard_tasks_to_owners(
+    daemon: State<'_, DaemonHandle>,
+    project_id: ProjectId,
+    task_ids: Vec<TaskId>,
+    author_label: Option<String>,
+) -> Result<acr_core::whiteboard::SendWhiteboardTasksResult, CoreRejection> {
+    daemon
+        .send_whiteboard_tasks_to_owners_authorized(
+            &Principal::Desktop,
+            &project_id,
+            &task_ids,
+            author_label.as_deref().unwrap_or("Guild Master"),
+        )
+        .await
+        .map_err(|e| e.to_wire_rejection())
+}
+
+#[tauri::command]
+pub async fn delete_whiteboard_task(
+    daemon: State<'_, DaemonHandle>,
+    task_id: TaskId,
+    expected_version: i64,
+) -> Result<(), CoreRejection> {
+    daemon
+        .delete_whiteboard_task_authorized(&Principal::Desktop, &task_id, expected_version)
         .await
         .map_err(|e| e.to_wire_rejection())
 }

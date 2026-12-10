@@ -46,7 +46,7 @@ import { translate, translateCurrent, useLocaleStore } from "../i18n";
 import { pushToast } from "../ui";
 import { humanMessage, systemMessage } from "./chatFactory";
 import { queryDemoActivity, recordDemoActivity, type RecordDemoActivityInput } from "./demo/activity";
-import { awardDemoReward, createDemoTask, demoWhiteboard, postDemoWhiteboard, transitionDemoTask } from "./demo/boards";
+import { awardDemoReward, createDemoTask, deleteDemoTask, demoWhiteboard, postDemoWhiteboard, sendDemoTasksToOwners, transitionDemoTask, updateDemoTask } from "./demo/boards";
 import { applyDemoBuildEdit } from "./demo/buildEdits";
 import { POD_CORE, SEAT_GEMINI, SEAT_GPT, nowIso, pseudoSha256 } from "./demo/constants";
 import { requireSeat, wakeSeatIfSleeping, type SandboxContext } from "./demo/context";
@@ -659,7 +659,6 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
     if (seat?.userPaused) return "stopped";
     if (seat?.userAsleep) return "asleep";
     if (runtime?.authState.kind === "rate_limited" || runtime?.authState.kind === "quota_exhausted") return "usage_limit";
-    if (runtime?.workspace?.waitingForSeatId) return "workspace_busy";
     if (runtime?.pendingApprovals.length) return "approval";
     return null;
   };
@@ -1366,6 +1365,31 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         return buildLocalPathSuggestions(prefix, seeded, [], 6);
       }),
     getWhiteboardSnapshot: (projectId) => respond(() => demoWhiteboard(ctx, projectId)),
+    getWhiteboardPostsPage: (projectId, options) =>
+      respond(() => {
+        const board = demoWhiteboard(ctx, projectId);
+        const channel = options?.channel ?? null;
+        const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+        const pool =
+          channel === "guild"
+            ? board.guildPosts
+            : channel === "native_projection"
+              ? board.nativeProjectionPosts
+              : [...board.guildPosts, ...board.nativeProjectionPosts].sort((a, b) => a.seq - b.seq);
+        const filtered =
+          options?.beforeSeq != null
+            ? pool.filter((post) => post.seq < options.beforeSeq!)
+            : pool;
+        const hasMore = filtered.length > limit;
+        const items = filtered.slice(Math.max(0, filtered.length - limit));
+        return {
+          projectId,
+          channel,
+          items,
+          nextBeforeSeq: hasMore ? (items[0]?.seq ?? null) : null,
+          hasMore,
+        };
+      }),
     readWhiteboardArtifact: (projectId, artifactId) => {
       const generated = generatedArtifacts.get(artifactId);
       if (generated) {
@@ -1534,11 +1558,55 @@ export function createDemoSandboxClient(options: { harnessHealth?: readonly Harn
         logActivity({
           kind: "whiteboard_updated",
           projectId: args.projectId,
-          seatId: null,
+          seatId: task.claimedBySeatId,
           title: isZh ? `新增白板任务：${task.title}` : `Created whiteboard quest: ${task.title}`,
           detail: task.descriptionMd.trim().slice(0, 72) || null,
         });
         return task;
+      }),
+    updateWhiteboardTask: (args) =>
+      respond(() => {
+        const task = updateDemoTask(ctx, args);
+        scheduler.emitSnapshot();
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "whiteboard_updated",
+          projectId: task.projectId,
+          seatId: task.claimedBySeatId,
+          title: isZh ? `更新白板任务：${task.title}` : `Updated quest: ${task.title}`,
+          detail: task.status,
+        });
+        return task;
+      }),
+    deleteWhiteboardTask: (args) =>
+      respond(() => {
+        const projectId = deleteDemoTask(ctx, args);
+        scheduler.emitSnapshot();
+        const isZh = useLocaleStore.getState().locale === "zh-CN";
+        logActivity({
+          kind: "whiteboard_updated",
+          projectId,
+          seatId: null,
+          title: isZh ? "删除白板任务" : "Deleted whiteboard quest",
+          detail: null,
+        });
+      }),
+    sendWhiteboardTasksToOwners: (args) =>
+      respond(() => {
+        const result = sendDemoTasksToOwners(ctx, args);
+        if (result.sentTaskCount > 0) {
+          const isZh = useLocaleStore.getState().locale === "zh-CN";
+          logActivity({
+            kind: "whiteboard_updated",
+            projectId: args.projectId,
+            seatId: result.sentSeatIds.length === 1 ? (result.sentSeatIds[0] ?? null) : null,
+            title: isZh
+              ? `已将 ${result.sentTaskCount} 项白板任务发送给 ${result.sentSeatIds.length} 位负责人`
+              : `Sent ${result.sentTaskCount} whiteboard task(s) to ${result.sentSeatIds.length} owner(s)`,
+            detail: null,
+          });
+        }
+        return result;
       }),
     transitionWhiteboardTask: (args) =>
       respond(() => {

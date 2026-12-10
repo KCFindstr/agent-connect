@@ -2,7 +2,7 @@
  * Groups an agent's tool calls, thinking and turn phases into compact "work" rows and derives the
  * short live status of a running turn ("Reading 3 files, running 2 commands").
  */
-import type { CampusSnapshot, SeatId } from "@acr/shared-types";
+import type { CampusSnapshot, SeatId, SeatRuntimeSnapshot } from "@acr/shared-types";
 
 import type { SeatActivityHint } from "../../campus/types";
 import type { TranslationKey, TranslationParams } from "../../i18n";
@@ -279,6 +279,87 @@ export function withLiveStatusHints(
     merged[seat.seatId] = bubble;
   }
   return merged ?? hints;
+}
+
+export type PendingTurnTarget =
+  | { kind: "seat" }
+  | { kind: "child"; childId: string }
+  | { kind: "pod"; projectId: string };
+
+function operationMatchesTarget(
+  op: NonNullable<SeatRuntimeSnapshot["activeOperation"]>,
+  target: PendingTurnTarget | undefined,
+): boolean {
+  if (!target) return true;
+  const thread = op.targetThread;
+  if (target.kind === "child") {
+    return thread?.kind === "child" && thread.childId === target.childId;
+  }
+  if (target.kind === "pod") {
+    return op.kind === "project_talk";
+  }
+  if (op.kind === "project_talk" || op.kind === "subagent_direct_turn" || op.kind === "subagent_relay_steer") {
+    return false;
+  }
+  return thread === undefined || thread.kind === "lead";
+}
+
+/**
+ * Start timestamp of an active turn that has not yet emitted a streaming thinking, tool, or reply
+ * row (the quiet gap right after a prompt is delivered). `null` once streaming output appears, when
+ * a prompt is queued (agent asleep/stopped/busy), or when an inline approval card is already waiting.
+ */
+export function pendingTurnSince(
+  all: readonly ChatEntry[],
+  runtime: Pick<SeatRuntimeSnapshot, "activeOperation" | "derivedAnimation" | "pendingApprovals" | "updatedAt" | "userPaused"> | null,
+  target?: PendingTurnTarget,
+  pendingSubmittedAt?: string | null,
+): string | null {
+  if (runtime && runtime.pendingApprovals.length > 0) return null;
+  let last: ChatEntry | undefined;
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    const candidate = all[i];
+    if (candidate && candidate.kind !== "status") {
+      last = candidate;
+      break;
+    }
+  }
+  if (last && last.turnStatus === "streaming" && !(last.kind === "message" && last.author === "human")) {
+    return null;
+  }
+  const op = runtime?.activeOperation ?? null;
+  const opActive = op !== null && (op.state === "dispatching" || op.state === "accepted");
+  if (last?.kind === "message" && last.author === "human") {
+    if (last.delivery === "queued" || last.delivery === "failed" || last.delivery === "canceled") {
+      return null;
+    }
+    if (last.delivery === "sending") {
+      // Do not flash "Working..." while sending if the seat is paused/asleep or already busy with another turn.
+      const seatBusyOrPaused =
+        runtime?.userPaused === true ||
+        opActive ||
+        runtime?.derivedAnimation === "running_turn" ||
+        runtime?.derivedAnimation === "awaiting_approval";
+      return seatBusyOrPaused ? null : last.createdAt;
+    }
+  }
+  if (op && opActive && operationMatchesTarget(op, target)) {
+    return op.createdAt;
+  }
+  if ((!target || target.kind === "seat") && !op && runtime?.derivedAnimation === "running_turn") {
+    return runtime.updatedAt;
+  }
+  // Bridge the gap between `admitOperation` returning `"started"` and `SeatRuntimeUpdated` arriving.
+  if (
+    pendingSubmittedAt &&
+    last?.kind === "message" &&
+    last.author === "human" &&
+    last.delivery === "delivered" &&
+    !(op && (op.state === "failed" || op.state === "interrupted" || op.state === "indeterminate"))
+  ) {
+    return pendingSubmittedAt;
+  }
+  return null;
 }
 
 /** Seconds as "8s", "1m 05s" or "1h 02m". */

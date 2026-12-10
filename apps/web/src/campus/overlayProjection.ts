@@ -85,8 +85,8 @@ function projectTagItem(index: SceneIndex, projectId: ProjectId): ProjectTagOver
 }
 
 function formatQuotaBucket(bucket: string): string {
-  if (bucket === "five_hour" || bucket.endsWith(":five_hour")) return "5h";
-  if (bucket === "seven_day" || bucket.endsWith(":seven_day")) return "7d";
+  if (bucket === "5h" || bucket === "five_hour" || bucket.endsWith(":five_hour") || bucket.endsWith(":5h") || bucket.endsWith("-5h")) return "5h";
+  if (bucket === "7d" || bucket === "seven_day" || bucket === "weekly" || bucket.endsWith(":seven_day") || bucket.endsWith("-weekly") || bucket.endsWith("-7d")) return "7d";
   return bucket;
 }
 

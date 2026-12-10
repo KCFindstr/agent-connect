@@ -40,6 +40,8 @@ export interface GuildPopoverProps {
   open: boolean;
   onClose: () => void;
   anchorRef: RefObject<HTMLElement | null>;
+  /** Optional element inside the popover to focus when opened instead of the panel container. */
+  initialFocusRef?: RefObject<HTMLElement | null>;
   label: string;
   prefer?: "above" | "below";
   className?: string;
@@ -47,7 +49,7 @@ export interface GuildPopoverProps {
 }
 
 /** Small parchment panel next to its trigger. Closes on Escape, on a press outside, and when focus leaves it. */
-export function GuildPopover({ open, onClose, anchorRef, label, prefer = "below", className, children }: GuildPopoverProps): ReactElement | null {
+export function GuildPopover({ open, onClose, anchorRef, initialFocusRef, label, prefer = "below", className, children }: GuildPopoverProps): ReactElement | null {
   const panelRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const closeRef = useLatestRef(onClose);
@@ -82,7 +84,7 @@ export function GuildPopover({ open, onClose, anchorRef, label, prefer = "below"
   useEffect(() => {
     if (!open) return undefined;
     const anchor = anchorRef.current;
-    panelRef.current?.focus({ preventScroll: true });
+    (initialFocusRef?.current ?? panelRef.current)?.focus({ preventScroll: true });
     const onPointerDown = (event: PointerEvent): void => {
       const target = event.target;
       if (target instanceof Node && (panelRef.current?.contains(target) || anchor?.contains(target))) return;

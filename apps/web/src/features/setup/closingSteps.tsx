@@ -49,10 +49,18 @@ function resolveRunProgress(
   return testProgress(run.clientRequestId, accepted, thread, pending, queued, activeTurnId);
 }
 
-function useTestProgress(projectId: ProjectPod["id"] | undefined) {
-  const run = useSetupWizard((state) => state.testRun?.projectId === projectId ? state.testRun : null);
-  const thread = useGuildStore((state) => run ? state.chatByThread[seatThreadKey(run.seatId)] ?? NO_THREAD : NO_THREAD);
-  const runtime = useGuildStore((state) => run ? findRuntime(state.snapshot, run.seatId) : null);
+function useTestProgress(projectId: ProjectPod["id"] | undefined, seatId?: SeatId | null) {
+  const run = useSetupWizard((state) => {
+    if (projectId === undefined) return null;
+    if (seatId !== undefined) {
+      if (seatId === null) return null;
+      const seatRun = state.testRunsBySeat[seatId];
+      return seatRun?.projectId === projectId ? seatRun : null;
+    }
+    return state.testRun?.projectId === projectId ? state.testRun : null;
+  });
+  const thread = useGuildStore((state) => (run ? state.chatByThread[seatThreadKey(run.seatId)] ?? NO_THREAD : NO_THREAD));
+  const runtime = useGuildStore((state) => (run ? findRuntime(state.snapshot, run.seatId) : null));
   const operation = run && runtime?.activeOperation?.clientRequestId === run.clientRequestId ? runtime.activeOperation : null;
   const pending = operation !== null && (runtime?.pendingApprovals.length ?? 0) > 0;
   const queue = useQueuedPrompts(run?.seatId ?? null);
@@ -76,18 +84,54 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
   const { t } = useI18n();
   const ime = useImeGuard();
   const snapshot = useGuildStore((state) => state.snapshot);
+  const chatByThread = useGuildStore((state) => state.chatByThread);
   const submitPrompt = useGuildStore((state) => state.submitPrompt);
   const demo = useGuildStore((state) => state.transportMode === "demo");
   const health = useHarnessHealth((state) => state.health);
   const clearRejection = useHarnessHealth((state) => state.clearRejection);
+  const testRunsBySeat = useSetupWizard((state) => state.testRunsBySeat);
+  const lastRunSeatId = useSetupWizard((state) => (state.testRun?.projectId === pod.id ? state.testRun.seatId : null));
   const seats = podSeats(snapshot, pod.id);
   const firstReady = seats.find((seat) => isUsable(healthFor(health, seat.harness))) ?? seats[0];
-  const { run, progress: testStatus } = useTestProgress(pod.id);
-  const [chosen, setChosen] = useState<SeatId | null>(run?.seatId ?? null);
-  const [prompt, setPrompt] = useState(() => t("setup.test.prompt"));
+  const [chosen, setChosen] = useState<SeatId | null>(lastRunSeatId);
+  const [promptsBySeat, setPromptsBySeat] = useState<Record<SeatId, string>>({});
+  const defaultPrompt = t("setup.test.prompt");
   const seat = seats.find(({ seatId }) => seatId === chosen) ?? firstReady ?? null;
-  const progress = run?.seatId === seat?.seatId ? testStatus : null;
+  const prompt = seat ? (promptsBySeat[seat.seatId] ?? defaultPrompt) : defaultPrompt;
+  const { progress } = useTestProgress(pod.id, seat?.seatId ?? null);
   const busy = progress !== null && (progress.phase === "sending" || progress.phase === "queued" || progress.phase === "working" || progress.phase === "approval");
+
+  // Keep outcomes in sync for all tested seats in this project even when another CLI tab is selected.
+  const perSeatPhase = seats.map((candidate) => {
+    const candidateRun = testRunsBySeat[candidate.seatId];
+    if (!candidateRun || candidateRun.projectId !== pod.id) return { seatId: candidate.seatId, run: null, result: null };
+    const thread = chatByThread[seatThreadKey(candidate.seatId)] ?? NO_THREAD;
+    const runtime = findRuntime(snapshot, candidate.seatId);
+    const operation = runtime?.activeOperation?.clientRequestId === candidateRun.clientRequestId ? runtime.activeOperation : null;
+    const pending = operation !== null && (runtime?.pendingApprovals.length ?? 0) > 0;
+    const result = resolveRunProgress(candidateRun, thread, pending, false, operation?.harnessTurnId);
+    return { seatId: candidate.seatId, run: candidateRun, result };
+  });
+  const phaseBySeat = new Map(perSeatPhase.map(({ seatId, result }) => [seatId, result?.phase ?? null]));
+
+  useEffect(() => {
+    for (const { seatId, run, result } of perSeatPhase) {
+      if (!run || !result) continue;
+      if (
+        result.phase === "answered" ||
+        result.phase === "failed" ||
+        result.phase === "interrupted" ||
+        result.phase === "unconfirmed"
+      ) {
+        useSetupWizard.getState().recordTestRunOutcome(seatId, run.clientRequestId, result.phase, result.text);
+      }
+    }
+  });
+
+  const setPrompt = (next: string): void => {
+    if (!seat) return;
+    setPromptsBySeat((prev) => ({ ...prev, [seat.seatId]: next }));
+  };
 
   const send = async (): Promise<void> => {
     if (seat === null || busy || prompt.trim() === "") return;
@@ -116,21 +160,27 @@ export function TestStep({ pod }: AgentStepProps): ReactElement {
       <div role="radiogroup" aria-label={t("setup.test.who")} className="flex min-w-0 flex-wrap gap-2">
         {seats.map((candidate) => {
           const selected = candidate.seatId === seat.seatId;
+          const seatPhase = phaseBySeat.get(candidate.seatId) ?? null;
+          const seatBusy = seatPhase === "sending" || seatPhase === "queued" || seatPhase === "working" || seatPhase === "approval";
           return (
             <button
               key={candidate.seatId}
               type="button"
               role="radio"
               aria-checked={selected}
-              disabled={busy}
               onClick={() => setChosen(candidate.seatId)}
               className={cx(
-                "flex min-w-0 items-center gap-2.5 rounded-2xl border-2 px-2.5 py-1.5 text-start outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40 disabled:opacity-60",
+                "flex min-w-0 cursor-pointer items-center gap-2.5 rounded-2xl border-2 px-2.5 py-1.5 text-start outline-none focus-visible:ring-[3px] focus-visible:ring-sky/40",
                 selected ? "border-sky bg-parchment-elevated shadow-md" : "border-gold/40 bg-vellum/50 hover:border-gold",
               )}
             >
               <CharacterPortraitFrame family={candidate.canonicalModelFamily} name={candidate.displayName} size={40} showCrown={false} />
               <span className="pcr-display truncate text-[14px] text-ink">{candidate.displayName}</span>
+              {seatPhase === "answered" ? (
+                <CircleCheck size={15} aria-hidden="true" className="flex-none text-mint-deep" />
+              ) : seatBusy ? (
+                <LoaderCircle size={15} aria-hidden="true" className="pcr-spin flex-none text-sky-deep" />
+              ) : null}
             </button>
           );
         })}

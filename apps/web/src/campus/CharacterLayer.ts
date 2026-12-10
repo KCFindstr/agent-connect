@@ -30,7 +30,7 @@ import type { AssetPackLoader } from "./AssetPackLoader";
 import type { ScreenPoint } from "./CameraController";
 import { LEAD_WALK_SPEED_TILES, MAX_VISIBLE_SUBAGENTS, SUBAGENT_WALK_SPEED_TILES } from "./constants";
 import type { DragLanding } from "./dragLanding";
-import { crewSlotPoint, type SeatPlacement } from "./furnitureGeometry";
+import { crewSlotPoint, type SeatPlacement, type WorkStyle } from "./furnitureGeometry";
 import {
   IdleLifePlanner,
   findNearestSafeWalkableCell,
@@ -146,6 +146,21 @@ interface PendingHome {
   baselineObjectId: ObjectId | null;
   expiresAtS: number | null;
   mode: "direct" | "walk";
+}
+
+const ERRAND_WORK_STYLE_BY_ASSET: Readonly<Record<string, WorkStyle>> = {
+  whiteboard: "writing",
+  guild_whiteboard: "writing",
+  drawing_corner: "sketching",
+  research_nook: "reading",
+  browser_bay: "typing",
+  coding_desk: "typing",
+};
+
+function errandWorkStyleForAsset(assetId: string | null): WorkStyle | null {
+  if (!assetId) return null;
+  const style = ERRAND_WORK_STYLE_BY_ASSET[assetId];
+  return style && style !== "none" ? style : null;
 }
 
 export interface CharacterAnchor {
@@ -566,7 +581,15 @@ export class CharacterLayer {
 
   /** Seats that reached an errand destination on the last tick. */
   takeArrivedErrands(): SeatId[] {
-    return this.idlePlanner.takeArrivedErrands();
+    const arrived = this.idlePlanner.takeArrivedErrands();
+    for (const seatId of arrived) {
+      const entity = this.entities.get(seatId);
+      if (entity?.idleVisitAssetId === "peer_visit") {
+        entity.rig.playEmote("wave");
+        entity.rig.talkFor(2.4);
+      }
+    }
+    return arrived;
   }
 
   /** True while any character has active waypoints or a queued/active errand trip. */
@@ -1057,7 +1080,8 @@ export class CharacterLayer {
           entity.speed = LEAD_WALK_SPEED_TILES * directive.speedMultiplier;
           entity.idleFaceDir = directive.faceDir;
           const spot = this.idleWorld.spots.find((s) => s.objectId === directive.objectId) ?? this.idleWorld.errandSpots?.find((s) => s.objectId === directive.objectId);
-          entity.idleVisitAssetId = spot?.assetId ?? null;
+          entity.idleVisitAssetId =
+            spot?.assetId ?? (directive.objectId.startsWith("__seat__:") ? "peer_visit" : null);
           break;
         }
         case "return_home":
@@ -1266,20 +1290,34 @@ export class CharacterLayer {
     const frozenOffscreen = entity.offscreen && effectiveMood === "idle_sleeping" && !moving && grounded;
     if (ctx.sampleLight) rig.applyLighting(ctx.sampleLight(entity.feet, entity.lightSample));
     if (!frozenOffscreen) {
+      const errandWorkStyle =
+        arrived && !atStation && entity.kind === "lead"
+          ? errandWorkStyleForAsset(entity.idleVisitAssetId)
+          : null;
+      const stationPose =
+        atStation && entity.placement
+          ? { seatedPose: entity.placement.seatedPose, workStyle: entity.placement.workStyle }
+          : errandWorkStyle !== null
+            ? { seatedPose: false, workStyle: errandWorkStyle }
+            : null;
       const visit =
-        arrived && !atStation && entity.kind === "lead" && entity.idleVisitAssetId !== null
+        arrived && !atStation && errandWorkStyle === null && entity.kind === "lead" && entity.idleVisitAssetId !== null && entity.idleVisitAssetId !== "peer_visit"
           ? visitKindForAsset(entity.idleVisitAssetId)
           : null;
+      const rigMood: DerivedAnimationState =
+        errandWorkStyle !== null && this.idlePlanner.isOnErrand(entity.seatId)
+          ? "running_turn"
+          : effectiveMood;
       rig.update({
         dt,
         moving,
         screenVx,
         screenSpeed,
-        station: atStation && entity.placement ? { seatedPose: entity.placement.seatedPose, workStyle: entity.placement.workStyle } : null,
-        mood: effectiveMood,
+        station: stationPose,
+        mood: rigMood,
         dragging: false,
         reduceMotion: ctx.reduceMotion,
-        freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: effectiveMood }),
+        freezeSprings: shouldFreezeSprings({ reduceMotion: ctx.reduceMotion, offscreen: entity.offscreen, state: rigMood }),
         visit,
       });
     }

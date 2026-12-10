@@ -50,7 +50,7 @@ export const DEMO_SETTINGS: GuildSettings = {
   creativeUnlockAll: false,
   keepAwakeOnAc: true,
   defaultApprovalMode: "manual",
-  defaultAutonomyMode: "work_focused",
+  defaultAutonomyMode: "living",
   defaultCollaborationMode: "guild_swarm",
   remoteApprovalPolicy: "low_and_medium_only",
   allowWorldLookScreenshots: false,
@@ -73,6 +73,9 @@ const DEFAULT_BRANCH = "main";
  */
 function demoRepoFacts(world: DemoWorld, pod: ProjectPod): WorkspaceRepoFacts {
   if (pod.repoPath === null) return { gitBranch: null, activeWorktreeCount: 0 };
+  if (!pod.useWorktrees) {
+    return { gitBranch: DEMO_GIT_BRANCHES[pod.id] ?? DEFAULT_BRANCH, activeWorktreeCount: 0 };
+  }
   const seats = world.snapshot.seats.filter((seat) => seat.projectId === pod.id && seat.lifecycleState !== "retired");
   const busy = seats.filter((seat) => world.snapshot.runtimes.some((runtime) => runtime.seatId === seat.seatId && runtime.activeOperation !== null));
   const activeWorktreeCount =

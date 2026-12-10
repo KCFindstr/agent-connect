@@ -139,6 +139,7 @@ export const zhCNCore = {
   "activity.count": "{shown} / {total} 条",
   "activity.older": "显示更早的动态",
   "activity.older.filtered": "在更早的动态中查找",
+  "activity.jumpToLatest": "回到最新",
   "activity.wakeWaiting.projectUntrustedTitle": "{name} 暂未自动唤醒",
   "activity.wakeWaiting.projectUntrustedBody": "请先在项目设置中信任该项目，代理才能响应提及并自动唤醒。",
   "activity.wakeDetail.project_untrusted": "等待信任此项目后唤醒",

@@ -134,7 +134,6 @@ pub enum PromptOrigin {
 pub enum PromptHold {
     Stopped,
     Asleep,
-    WorkspaceBusy,
     UsageLimit,
     Approval,
 }

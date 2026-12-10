@@ -102,10 +102,36 @@ export function createChatActions(set: GuildSet, get: GuildGet): GuildChatAction
         // Reconcile within the exact scope OR for a surviving entry across a same-credential reset (R10 P2 #4).
         if (!isScopeOriginActive(get, origin) && !canReconcileSurvivingEntry()) return null;
         upsert(threadKey, { ...optimistic, delivery: !ack.accepted ? "failed" : ack.delivery === "queued" ? "queued" : "delivered" });
+        set((state) => {
+          const next = { ...state.pendingSubmitByThread };
+          if (ack.accepted && ack.delivery === "started") {
+            const thread = state.chatByThread[threadKey] ?? [];
+            const optimisticIdx = thread.findIndex((entry) => entry.id === optimistic.id);
+            const hasResponseAfter =
+              optimisticIdx >= 0 &&
+              thread
+                .slice(optimisticIdx + 1)
+                .some((entry) => entry.kind !== "status" && !(entry.kind === "message" && entry.author === "human"));
+            if (!hasResponseAfter) {
+              next[threadKey] = { startedAt: optimistic.createdAt, seatId: originSeat, sawActiveOp: false };
+            } else {
+              delete next[threadKey];
+            }
+          } else {
+            delete next[threadKey];
+          }
+          return { pendingSubmitByThread: next };
+        });
         return ack;
       } catch (error) {
         if (isScopeOriginActive(get, origin)) {
           upsert(threadKey, { ...optimistic, delivery: "failed" });
+          set((state) => {
+            if (!(threadKey in state.pendingSubmitByThread)) return state;
+            const next = { ...state.pendingSubmitByThread };
+            delete next[threadKey];
+            return { pendingSubmitByThread: next };
+          });
           reportError(error, agent);
           return null;
         }

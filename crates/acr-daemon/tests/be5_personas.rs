@@ -624,6 +624,10 @@ async fn what_an_agent_says_and_does_reaches_the_room() {
         json!({ "to_seat_id": GPT, "message": "word ".repeat(60), "mode": "ask", "root_id": "forged" }).as_object().unwrap(),
     ).await.unwrap();
     assert!(!sent.denied);
+    let move_event = next(&mut events).await;
+    assert_eq!(move_event["kind"], "seat_move_requested");
+    assert_eq!(move_event["seatId"], CLAUDE);
+    assert_eq!(move_event["target"], format!("seat:{GPT}"));
     let event = next(&mut events).await;
     assert_eq!(event["kind"], "agent_message_sent");
     assert_eq!(event["fromSeatId"], CLAUDE);

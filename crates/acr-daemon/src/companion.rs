@@ -12,7 +12,7 @@ use acr_core::commands::{CommandCatalog, CommandInvokeRequest, CommandInvokeResp
 use acr_core::domain::{CollaborationMode, ProjectPod, UpdateProjectRequest};
 use acr_core::error::{CoreError, CoreRejection, CoreResult, RejectionCode};
 use acr_core::history::*;
-use acr_core::ids::{DeviceId, ProjectId, SeatId};
+use acr_core::ids::{DeviceId, ProjectId, SeatId, TaskId};
 use acr_core::ledgers::{RewardEvent, SnackType};
 use acr_core::policy::{
     ApprovalDecisionRequest, ApprovalFullPayloadView, CompanionTransportMode, DeviceGrant,
@@ -21,7 +21,9 @@ use acr_core::policy::{
 use acr_core::runtime::ThreadScope;
 use acr_core::settings::{BuildEditRequest, BuildUndoEntry, GuildSettings};
 use acr_core::store::{CampusSnapshot, CompanionCampusSnapshot, CompanionProjectSummary};
-use acr_core::whiteboard::{WhiteboardPostResult, WhiteboardTask};
+use acr_core::whiteboard::{
+    UpdateWhiteboardTaskRequest, WhiteboardPostResult, WhiteboardTask, WhiteboardTaskStatus,
+};
 use async_trait::async_trait;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -310,6 +312,39 @@ pub struct CreateTaskRequest {
     pub title: String,
     #[serde(default)]
     pub description_md: String,
+    #[serde(default)]
+    pub claimed_by_seat_id: Option<SeatId>,
+}
+
+/// Request body for updating a Whiteboard Quest task.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTaskBody {
+    pub expected_version: i64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description_md: Option<String>,
+    #[serde(default)]
+    pub status: Option<WhiteboardTaskStatus>,
+    #[serde(default, deserialize_with = "deserialize_double_option_companion")]
+    pub claimed_by_seat_id: Option<Option<SeatId>>,
+}
+
+/// Request body for deleting a Whiteboard Quest task.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteTaskBody {
+    pub expected_version: i64,
+}
+
+/// Request body for batch-sending Whiteboard Quest tasks to their assigned owners.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendTasksBody {
+    pub task_ids: Vec<acr_core::ids::TaskId>,
+    #[serde(default)]
+    pub author_label: Option<String>,
 }
 
 /// Request body for `POST /api/v1/projects/{project_id}` (`update_project`).
@@ -1794,11 +1829,23 @@ pub fn build_companion_router(
         )
         .route(
             "/api/v1/projects/{project_id}/whiteboard/posts",
-            post(post_whiteboard_handler),
+            get(get_whiteboard_posts_page_handler).post(post_whiteboard_handler),
         )
         .route(
             "/api/v1/projects/{project_id}/whiteboard/tasks",
             post(create_task_handler),
+        )
+        .route(
+            "/api/v1/projects/{project_id}/whiteboard/tasks/send",
+            post(send_tasks_handler),
+        )
+        .route(
+            "/api/v1/whiteboard/tasks/{task_id}/update",
+            post(update_task_handler),
+        )
+        .route(
+            "/api/v1/whiteboard/tasks/{task_id}/delete",
+            post(delete_task_handler),
         )
         .route("/api/v1/rewards", post(award_reward_handler))
         .route("/api/v1/ledgers", get(get_ledgers_handler))
@@ -3473,6 +3520,40 @@ async fn get_whiteboard_handler(
         .map_err(map_error_response)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WhiteboardPostsQuery {
+    #[serde(default)]
+    channel: Option<acr_core::whiteboard::WhiteboardChannel>,
+    #[serde(default)]
+    before_seq: Option<i64>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+async fn get_whiteboard_posts_page_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Query(query): Query<WhiteboardPostsQuery>,
+) -> Result<Json<acr_core::whiteboard::WhiteboardPostsPage>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:read").map_err(map_error_response)?;
+    require_project_scope_live(&state.daemon, &principal, &project_id)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .get_whiteboard_posts_page(&project_id, query.channel, query.before_seq, query.limit)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
 async fn post_whiteboard_handler(
     State(state): State<CompanionState>,
     headers: HeaderMap,
@@ -3534,15 +3615,101 @@ async fn create_task_handler(
         .map_err(map_error_response)?;
     let task = state
         .daemon
-        .create_whiteboard_task_authorized(
+        .create_whiteboard_task_with_assignee_authorized(
             &principal,
             &project_id,
             &body.title,
             &body.description_md,
+            body.claimed_by_seat_id.as_ref(),
         )
         .await
         .map_err(map_error_response)?;
     Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn send_tasks_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(project_id): Path<ProjectId>,
+    Json(body): Json<SendTasksBody>,
+) -> Result<
+    Json<acr_core::whiteboard::SendWhiteboardTasksResult>,
+    (StatusCode, Json<CoreRejection>),
+> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    require_project_scope_live(&state.daemon, &principal, &project_id)
+        .await
+        .map_err(map_error_response)?;
+    let author = body.author_label.as_deref().unwrap_or("Guild Master");
+    state
+        .daemon
+        .send_whiteboard_tasks_to_owners_authorized(&principal, &project_id, &body.task_ids, author)
+        .await
+        .map(Json)
+        .map_err(map_error_response)
+}
+
+async fn update_task_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(task_id): Path<TaskId>,
+    Json(body): Json<UpdateTaskBody>,
+) -> Result<Json<WhiteboardTask>, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    let request = UpdateWhiteboardTaskRequest {
+        task_id,
+        expected_version: body.expected_version,
+        title: body.title,
+        description_md: body.description_md,
+        status: body.status,
+        claimed_by_seat_id: body.claimed_by_seat_id,
+    };
+    let task = state
+        .daemon
+        .update_whiteboard_task_authorized(&principal, &request)
+        .await
+        .map_err(map_error_response)?;
+    Ok(Json(task))
+}
+
+async fn delete_task_handler(
+    State(state): State<CompanionState>,
+    headers: HeaderMap,
+    Path(task_id): Path<TaskId>,
+    Json(body): Json<DeleteTaskBody>,
+) -> Result<StatusCode, (StatusCode, Json<CoreRejection>)> {
+    let principal = state
+        .auth
+        .authenticate_device(&headers)
+        .await
+        .map_err(map_error_response)?;
+    require_scope(&principal, "companion:write").map_err(map_error_response)?;
+    state
+        .auth
+        .verify_mutation_origin_and_csrf(&headers, &state.allowed_origin)
+        .await
+        .map_err(map_error_response)?;
+    state
+        .daemon
+        .delete_whiteboard_task_authorized(&principal, &task_id, body.expected_version)
+        .await
+        .map_err(map_error_response)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn award_reward_handler(

@@ -577,6 +577,13 @@ export function createTauriClient(): DaemonClient {
       return invokeFenced("accept_project_settings_change", args, expectedEpoch);
     },
     getWhiteboardSnapshot: readWhiteboard,
+    getWhiteboardPostsPage: (projectId, options) =>
+      tauriInvoke("get_whiteboard_posts_page", {
+        projectId,
+        channel: options?.channel ?? null,
+        beforeSeq: options?.beforeSeq ?? null,
+        limit: options?.limit ?? null,
+      }),
     readWhiteboardArtifact: async (projectId, artifactId) =>
       splitMimePayload(new Uint8Array(await tauriInvoke("read_whiteboard_artifact", { projectId, artifactId }))),
     readWorkspaceFile: async (projectId, relPath, options) => {
@@ -643,6 +650,9 @@ export function createTauriClient(): DaemonClient {
       invokeFenced("allow_artifact_external_assets", { projectId, artifactId }),
     postWhiteboardMessage: (args) => invokeFenced("post_whiteboard_message", args),
     createWhiteboardTask: (args) => tauriInvoke("create_whiteboard_task", args),
+    updateWhiteboardTask: (request) => tauriInvoke("update_whiteboard_task", { request }),
+    deleteWhiteboardTask: (args) => tauriInvoke("delete_whiteboard_task", args),
+    sendWhiteboardTasksToOwners: (args) => invokeFenced("send_whiteboard_tasks_to_owners", args),
     transitionWhiteboardTask: (args) => tauriInvoke("transition_whiteboard_task", args),
     awardReward: (args) => tauriInvoke("award_reward", args),
     getFourLedgers: () => tauriInvoke("get_four_ledgers", NO_ARGS),

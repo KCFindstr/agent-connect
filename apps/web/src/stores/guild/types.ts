@@ -33,6 +33,9 @@ import type {
   SeatPersona,
   SeatPreset,
   SeatPresetDraft,
+  SendWhiteboardTasksResult,
+  WhiteboardChannel,
+  WhiteboardPostsPage,
   SnackType,
   UpdateProjectRequest,
   UpdateSeatPatch,
@@ -120,6 +123,12 @@ export type BuildHistoryEntry = BuildHistoryStep[];
 /** The Build Mode sound a room edit makes when it shows. */
 export type BuildSfxKind = "build_place" | "build_rotate";
 
+export interface PendingSubmitRecord {
+  startedAt: string;
+  seatId: SeatId | null;
+  sawActiveOp: boolean;
+}
+
 export interface GuildDataState {
   hydration: HydrationState;
   transportMode: TransportMode;
@@ -137,6 +146,8 @@ export interface GuildDataState {
   chatCursorByThread: Record<string, number | null>;
   /** Threads currently fetching an older page of chat history. */
   loadingOlderByThread: Record<string, boolean>;
+  /** Threads whose submitted prompt was admitted as `"started"` and has not yet streamed output or settled. */
+  pendingSubmitByThread: Readonly<Record<string, PendingSubmitRecord>>;
   whiteboardsByProject: Record<ProjectId, WhiteboardSnapshot>;
   /** Four strictly separated ledgers + the Ledger-4a reward tail. */
   ledgers: GuildLedgers | null;
@@ -261,8 +272,18 @@ export interface GuildPodActions {
   /** Suggest local directory paths matching a typed prefix (empty when unsupported). */
   completeLocalPath: (prefix: string) => Promise<string[]>;
   refreshWhiteboard: (projectId: ProjectId) => Promise<void>;
+  loadWhiteboardPostsPage: (
+    projectId: ProjectId,
+    options?: { channel?: WhiteboardChannel | null; beforeSeq?: number | null; limit?: number },
+  ) => Promise<WhiteboardPostsPage | null>;
   postWhiteboardMessage: (projectId: ProjectId, contentMd: string, mentionSeatIds?: SeatId[]) => Promise<boolean>;
-  createWhiteboardTask: (projectId: ProjectId, title: string, descriptionMd?: string) => Promise<boolean>;
+  createWhiteboardTask: (projectId: ProjectId, title: string, descriptionMd?: string, claimedBySeatId?: SeatId | null) => Promise<boolean>;
+  updateWhiteboardTask: (
+    task: WhiteboardTask,
+    patch: { title?: string; descriptionMd?: string; status?: WhiteboardTaskStatus; claimedBySeatId?: SeatId | null },
+  ) => Promise<boolean>;
+  deleteWhiteboardTask: (task: WhiteboardTask) => Promise<boolean>;
+  sendWhiteboardTasksToOwners: (projectId: ProjectId, taskIds: readonly string[]) => Promise<SendWhiteboardTasksResult | null>;
   transitionWhiteboardTask: (task: WhiteboardTask, status: WhiteboardTaskStatus, claimSeatId?: SeatId | null) => Promise<boolean>;
 }
 

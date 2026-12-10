@@ -178,7 +178,28 @@ function seatScopedOwner(accountId: string): string | null {
 }
 
 function isFiveHourBucket(bucket: string): boolean {
-  return bucket === "5h" || bucket === "five_hour" || bucket.endsWith(":five_hour");
+  return (
+    bucket === "5h" ||
+    bucket === "five_hour" ||
+    bucket.endsWith(":five_hour") ||
+    bucket.endsWith(":5h") ||
+    bucket.endsWith("-5h") ||
+    bucket.endsWith("-five_hour")
+  );
+}
+
+const AGY_THIRD_PARTY_MODEL_RE = /(claude|sonnet|opus|haiku|gpt|codex|\bo[134]\b)/i;
+
+function agyGroupPreference(bucket: string, seat: SeatInstance): number {
+  if (seat.harness !== "acp") return 0;
+  const lower = bucket.toLowerCase();
+  const is3pBucket = lower.startsWith("3p-") || lower.startsWith("3p:");
+  const isGeminiBucket = lower.startsWith("gemini-") || lower.startsWith("gemini:");
+  if (!is3pBucket && !isGeminiBucket) return 0;
+  const model = `${seat.modelSlug} ${seat.canonicalModelFamily}`;
+  const wants3p = AGY_THIRD_PARTY_MODEL_RE.test(model);
+  if (wants3p) return is3pBucket ? 2 : 1;
+  return isGeminiBucket ? 2 : 1;
 }
 
 /**
@@ -206,6 +227,8 @@ export function quotaForSeat(
 
   const pickWindow = (pool: readonly AccountQuotaRecord[]): SeatQuotaMatch => {
     const sorted = [...pool].sort((a, b) => {
+      const groupDiff = agyGroupPreference(b.limitBucket, seat) - agyGroupPreference(a.limitBucket, seat);
+      if (groupDiff !== 0) return groupDiff;
       const fiveHourDiff = Number(isFiveHourBucket(b.limitBucket)) - Number(isFiveHourBucket(a.limitBucket));
       if (fiveHourDiff !== 0) return fiveHourDiff;
       const aTime = Date.parse(a.observedAt);

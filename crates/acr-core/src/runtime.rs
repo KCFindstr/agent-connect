@@ -446,10 +446,6 @@ pub struct SeatWorkspaceView {
     pub kind: WorkspaceKind,
     pub display_path: Option<String>,
     pub branch: Option<String>,
-    /// 1 for the prompt that starts next once the folder is free, `None` when nothing waits.
-    pub queue_position: Option<u32>,
-    /// The seat that works in the folder now, while this one waits.
-    pub waiting_for_seat_id: Option<SeatId>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

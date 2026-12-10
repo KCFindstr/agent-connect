@@ -278,14 +278,11 @@ export interface SeatRuntimeSnapshot {
 
 export type WorkspaceKind = "repository" | "worktree" | "app_folder";
 
-/** Where a seat works. A Companion never receives `displayPath` or `waitingForSeatId`. */
+/** Where a seat works. A Companion never receives `displayPath`. */
 export interface SeatWorkspaceView {
   kind: WorkspaceKind;
   displayPath: string | null;
   branch: string | null;
-  /** 1 for the prompt that starts next once the folder is free, null when nothing waits. */
-  queuePosition: number | null;
-  waitingForSeatId: SeatId | null;
 }
 
 /** A worktree this app made for a seat. */

@@ -159,8 +159,6 @@ export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
         kind: "worktree",
         displayPath: `${DEMO_REPO_PATH}/.worktrees/gemini`,
         branch: "acr/gemini",
-        queuePosition: null,
-        waitingForSeatId: null,
       },
     }),
     runtime(SEAT_CLAUDE, {
@@ -171,8 +169,6 @@ export function seedRuntimes(locale: Locale = "en"): SeatRuntimeSnapshot[] {
         kind: "repository",
         displayPath: DEMO_REPO_PATH,
         branch: "main",
-        queuePosition: null,
-        waitingForSeatId: null,
       },
       subagents: [seedExploreScout(locale)],
       authState: { kind: "rate_limited", bucket: "anthropic:5h", resetAt: isoIn(46 * MINUTE_MS) },

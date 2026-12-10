@@ -6,7 +6,7 @@
  */
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { mentionHandle } from "../../services";
+import { buildMentionDirectory, mentionHandle, resolveMention } from "../../services";
 import { createDemoSandboxClient } from "../../services/demoSandbox";
 import { ArtifactView, ExternalAssetsBar } from "./artifactPreview";
 import { CodeLinesView, countCodeLines } from "./HighlightedCode";
@@ -131,6 +131,11 @@ export async function runRichOutputTests(): Promise<{ passed: number }> {
       assert(inert.includes("rc-chip") && !inert.includes("<button"), "chip is a static label without a workbench");
       const unresolved = renderToStaticMarkup(<MarkdownLite text="Ask @nobody_here now" />);
       assert(unresolved.includes("@nobody_here") && !unresolved.includes("rc-chip"), "unknown mention stays plain text");
+
+      // Stable seatId mentions resolve even when display names change.
+      const dir = buildMentionDirectory(snapshot.seats, snapshot.projects);
+      const bySeatId = resolveMention(seat.seatId, dir, seat.projectId);
+      assert(bySeatId?.seat.seatId === seat.seatId, "resolveMention matches stable seatId directly");
     } finally {
       demo.dispose();
     }

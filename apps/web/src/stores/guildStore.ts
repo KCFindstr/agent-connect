@@ -27,6 +27,7 @@ export const INITIAL_GUILD_DATA: GuildDataState = {
   chatByThread: {},
   chatCursorByThread: {},
   loadingOlderByThread: {},
+  pendingSubmitByThread: {},
   whiteboardsByProject: {},
   ledgers: null,
   localRewardEvents: [],

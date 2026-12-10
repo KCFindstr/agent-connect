@@ -1018,7 +1018,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_creations_cannot_both_take_the_last_project_slot() {
-        use crate::workspaces::{choose_workspace, WorkspaceChoice};
+        use crate::workspaces::choose_workspace;
         use acr_core::sqlite::{workspaces::MAX_PROJECT_WORKTREES, SqliteStore};
 
         let temp = Scratch::new().unwrap();
@@ -1067,10 +1067,7 @@ mod tests {
             MAX_PROJECT_WORKTREES
         );
         assert_eq!(
-            [&a, &b]
-                .into_iter()
-                .filter(|result| matches!(result, Ok(WorkspaceChoice::Ready(_))))
-                .count(),
+            [&a, &b].into_iter().filter(|result| result.is_ok()).count(),
             1
         );
         let err = a.err().or_else(|| b.err()).unwrap();

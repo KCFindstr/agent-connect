@@ -134,21 +134,6 @@ impl Fixture {
             .workspace
     }
 
-    async fn wait_until_queued(&self, seat: &str, position: u32) -> SeatWorkspaceView {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(view) = self.view(seat).await {
-                    if view.queue_position == Some(position) {
-                        break view;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the prompt is shown as waiting")
-    }
-
     async fn stop(&self, seat: &str) -> bool {
         self.daemon
             .interrupt_turn(&LOCAL, &seat.to_owned(), ThreadScope::Lead, None, None)
@@ -389,37 +374,26 @@ async fn two_first_prompts_at_once_never_share_a_repository() {
 }
 
 #[tokio::test]
-async fn a_folder_that_is_no_repository_is_shared_in_turns() {
+async fn a_folder_that_is_no_repository_allows_concurrent_seats() {
     let fx = boot(true).await;
-    fx.bind(&fx.root.join("plain")).await;
+    let plain = fx.root.join("plain");
+    fx.bind(&plain).await;
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
     fx.reach(&a, OperationState::Accepted).await;
     let b = fx.prompt(GPT, "b").await.unwrap();
-    let waiting = fx.wait_until_queued(GPT, 1).await;
-    assert_eq!(waiting.kind, WorkspaceKind::Repository);
-    assert_eq!(waiting.waiting_for_seat_id.as_deref(), Some(CLAUDE));
-    fx.reach(&b, OperationState::Queued).await;
+    fx.reach(&b, OperationState::Accepted).await;
+    assert_eq!(Path::new(&fx.cwd(&a).await), plain);
+    assert_eq!(Path::new(&fx.cwd(&b).await), plain);
     // The same request again is the same prompt.
     assert_eq!(fx.prompt(GPT, "b").await.unwrap(), b);
 
-    // A Companion sees that it waits, but no path.
+    // Companion sees the workspace kind without exposing host paths.
     let snapshot = serde_json::to_value(fx.daemon.companion_snapshot().await.unwrap()).unwrap();
-    let seat = snapshot["seats"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|seat| seat["seatId"] == GPT)
-        .unwrap();
-    assert_eq!(
-        seat["workspace"],
-        serde_json::json!({ "kind": "repository", "branch": null, "queuePosition": 1 })
-    );
     assert!(!snapshot.to_string().contains("plain"));
 
     assert!(fx.stop(CLAUDE).await);
-    fx.reach(&b, OperationState::Accepted).await;
-    assert_eq!(fx.view(GPT).await.unwrap().queue_position, None);
     assert!(fx.stop(GPT).await);
+    fx.reach(&a, OperationState::Interrupted).await;
     fx.reach(&b, OperationState::Interrupted).await;
     fx.daemon.graceful_shutdown().await.unwrap();
 }
@@ -430,9 +404,13 @@ async fn a_waiting_prompt_can_be_cancelled_and_ends_with_its_seat() {
     fx.bind(&fx.root.join("plain")).await;
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
     fx.reach(&a, OperationState::Accepted).await;
+    fx.daemon
+        .set_seat_awake(&LOCAL, GPT, false, fx.daemon.daemon_epoch())
+        .await
+        .unwrap();
     let b = fx.prompt(GPT, "b").await.unwrap();
     let c = fx.prompt(GPT, "c").await.unwrap();
-    fx.wait_until_queued(GPT, 1).await;
+    fx.reach(&b, OperationState::Queued).await;
 
     assert!(!fx.stop(GPT).await);
     assert_eq!(
@@ -444,7 +422,6 @@ async fn a_waiting_prompt_can_be_cancelled_and_ends_with_its_seat() {
     );
     fx.reach(&b, OperationState::Interrupted).await;
     fx.reach(&c, OperationState::Queued).await;
-    fx.wait_until_queued(GPT, 1).await;
 
     fx.daemon
         .retire_seat(&LOCAL, GPT, fx.daemon.daemon_epoch())
@@ -458,11 +435,6 @@ async fn a_waiting_prompt_can_be_cancelled_and_ends_with_its_seat() {
         .unwrap()
         .state
         .is_terminal());
-    let waits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspace_waits")
-        .fetch_one(fx.daemon.db_pool())
-        .await
-        .unwrap();
-    assert_eq!(waits, 0);
     // The seat that works is not disturbed.
     fx.reach(&a, OperationState::Accepted).await;
     fx.stop(CLAUDE).await;
@@ -473,15 +445,13 @@ async fn a_waiting_prompt_can_be_cancelled_and_ends_with_its_seat() {
 async fn the_queue_of_a_waiting_seat_is_bounded() {
     let fx = boot(true).await;
     fx.bind(&fx.root.join("plain")).await;
-    let a = fx.prompt(CLAUDE, "a").await.unwrap();
-    fx.reach(&a, OperationState::Accepted).await;
-    fx.prompt(GPT, "q0").await.unwrap();
-    fx.wait_until_queued(GPT, 1).await;
-    for n in 1..32 {
+    let active = fx.prompt(GPT, "active").await.unwrap();
+    fx.reach(&active, OperationState::Accepted).await;
+    for n in 0..32 {
         fx.prompt(GPT, &format!("q{n}")).await.unwrap();
     }
     assert_eq!(code(fx.prompt(GPT, "q32").await), RejectionCode::QueueFull);
-    fx.stop(CLAUDE).await;
+    fx.stop(GPT).await;
     fx.daemon.graceful_shutdown().await.unwrap();
 }
 
@@ -501,11 +471,6 @@ async fn the_queue_is_bounded_before_the_first_workspace_wait() {
         for n in 0..32 {
             fx.prompt(GPT, &format!("burst-{n}")).await.unwrap();
         }
-        let waits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspace_waits")
-            .fetch_one(fx.daemon.db_pool())
-            .await
-            .unwrap();
-        assert_eq!(waits, 0);
         assert_eq!(
             code(fx.prompt(GPT, "overflow").await),
             RejectionCode::QueueFull
@@ -519,10 +484,10 @@ async fn the_queue_is_bounded_before_the_first_workspace_wait() {
 async fn concurrent_retries_cancel_only_one_waiting_prompt() {
     let fx = boot(true).await;
     fx.bind(&fx.root.join("plain")).await;
-    let holder = fx.prompt(CLAUDE, "holder").await.unwrap();
+    let holder = fx.prompt(GPT, "holder").await.unwrap();
     fx.reach(&holder, OperationState::Accepted).await;
     let first = fx.prompt(GPT, "first").await.unwrap();
-    fx.wait_until_queued(GPT, 1).await;
+    fx.reach(&first, OperationState::Queued).await;
     let next = fx.prompt(GPT, "next").await.unwrap();
     let epoch = fx.daemon.daemon_epoch();
     let cancel = || fx.daemon.cancel_queued_prompt(&LOCAL, &first, epoch);
@@ -535,7 +500,7 @@ async fn concurrent_retries_cancel_only_one_waiting_prompt() {
         fx.daemon.store().get_operation(&next).await.unwrap().state,
         OperationState::Queued
     );
-    fx.stop(CLAUDE).await;
+    fx.stop(GPT).await;
     fx.daemon.graceful_shutdown().await.unwrap();
 }
 
@@ -628,10 +593,11 @@ async fn a_repository_that_names_programs_is_not_split() {
     git(&repo, &["commit", "--quiet", "-m", "filter"]);
     let _ = std::fs::remove_file(&marker);
     fx.bind(&repo).await;
+    fx.set_use_worktrees(true).await;
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
     fx.reach(&a, OperationState::Accepted).await;
-    fx.prompt(GPT, "b").await.unwrap();
-    fx.wait_until_queued(GPT, 1).await;
+    let b = fx.prompt(GPT, "b").await.unwrap();
+    fx.reach(&b, OperationState::Accepted).await;
     assert!(fx.worktrees().await.is_empty());
     assert!(!marker.exists(), "a repository filter ran");
     fx.stop(GPT).await;
@@ -658,7 +624,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn without_worktrees_seats_share_the_repository_in_turns() {
+async fn without_worktrees_seats_share_the_repository_concurrently() {
     let fx = boot(true).await;
     let repo = fx.repo();
     make_repo(&repo);
@@ -669,22 +635,45 @@ async fn without_worktrees_seats_share_the_repository_in_turns() {
         .get_project(&PROJECT.into())
         .await
         .unwrap();
-    assert!(project.use_worktrees, "new projects use worktrees");
-    fx.set_use_worktrees(false).await;
+    assert!(
+        !project.use_worktrees,
+        "new projects do not use worktrees by default"
+    );
 
     let a = fx.prompt(CLAUDE, "a").await.unwrap();
     fx.reach(&a, OperationState::Accepted).await;
     let b = fx.prompt(GPT, "b").await.unwrap();
-    let waiting = fx.wait_until_queued(GPT, 1).await;
-    assert_eq!(waiting.kind, WorkspaceKind::Repository);
-    assert_eq!(waiting.waiting_for_seat_id.as_deref(), Some(CLAUDE));
+    fx.reach(&b, OperationState::Accepted).await;
+    assert_eq!(Path::new(&fx.cwd(&a).await), repo);
+    assert_eq!(Path::new(&fx.cwd(&b).await), repo);
     assert!(fx.worktrees().await.is_empty());
 
     assert!(fx.stop(CLAUDE).await);
-    fx.reach(&b, OperationState::Accepted).await;
-    assert_eq!(Path::new(&fx.cwd(&b).await), repo);
-    assert!(fx.worktrees().await.is_empty());
     assert!(fx.stop(GPT).await);
+    fx.daemon.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn enabling_worktrees_later_keeps_main_folder_for_first_runner() {
+    let fx = boot(false).await;
+    let repo = fx.repo();
+    make_repo(&repo);
+    fx.bind(&repo).await;
+
+    // Both seats run in the shared folder while worktrees are off.
+    let first = fx.run(CLAUDE, "shared-a").await;
+    let second = fx.run(GPT, "shared-b").await;
+    assert_eq!(Path::new(&fx.cwd(&first).await), repo);
+    assert_eq!(Path::new(&fx.cwd(&second).await), repo);
+    assert!(fx.worktrees().await.is_empty());
+
+    // Turn worktrees ON: the first seat to run next keeps the main folder, and the second gets a worktree.
+    fx.set_use_worktrees(true).await;
+    let after_a = fx.run(CLAUDE, "after-a").await;
+    let after_b = fx.run(GPT, "after-b").await;
+    assert_eq!(Path::new(&fx.cwd(&after_a).await), repo);
+    assert_ne!(Path::new(&fx.cwd(&after_b).await), repo);
+    assert_eq!(fx.worktrees().await.len(), 1);
     fx.daemon.graceful_shutdown().await.unwrap();
 }
 
@@ -983,14 +972,14 @@ async fn a_cut_off_turn_frees_its_seat_only_with_proof() {
         .ack
         .operation_id;
     assert!(store.claim_next_queued_operation().await.unwrap().is_none());
-    assert_eq!(
-        store
-            .workspace_holder("C:/work", GPT)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(CLAUDE)
-    );
+    let held: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM worktree_bindings WHERE seat_id = ? AND (lease_holder_connection_id IS NOT NULL OR process_tree_verified_dead = 0)",
+    )
+    .bind(CLAUDE)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(held, 1);
     assert!(store
         .release_ended_epoch(store.daemon_epoch(), OsReapMechanism::WindowsJobObject)
         .await
@@ -1005,11 +994,14 @@ async fn a_cut_off_turn_frees_its_seat_only_with_proof() {
             .unwrap(),
         (1, 1)
     );
-    assert!(store
-        .workspace_holder("C:/work", GPT)
-        .await
-        .unwrap()
-        .is_none());
+    let held_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM worktree_bindings WHERE seat_id = ? AND (lease_holder_connection_id IS NOT NULL OR process_tree_verified_dead = 0)",
+    )
+    .bind(CLAUDE)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(held_after, 0);
     let (claimed, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
     assert_eq!(claimed.op_id, next);
     // The cut-off turn is settled as interrupted and never sent again.
@@ -1022,7 +1014,7 @@ async fn a_cut_off_turn_frees_its_seat_only_with_proof() {
 }
 
 #[tokio::test]
-async fn a_prompt_that_waits_survives_a_restart() {
+async fn a_queued_prompt_survives_a_restart() {
     let root = std::env::temp_dir().join(format!("acr-be3-store-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("guild.sqlite");
@@ -1050,11 +1042,6 @@ async fn a_prompt_that_waits_survives_a_restart() {
         .unwrap()
         .ack
         .operation_id;
-    store.claim_next_queued_operation().await.unwrap().unwrap();
-    store
-        .requeue_for_workspace(&op, GPT, "C:/work")
-        .await
-        .unwrap();
     store.close().await;
     let store = SqliteStore::open(&database, false).await.unwrap();
     let (claimed, intent) = store.claim_next_queued_operation().await.unwrap().unwrap();

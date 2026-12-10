@@ -214,8 +214,6 @@ function toRuntime(seat: CompanionSeatSummary, approvals: readonly ApprovalRecor
       kind: seat.workspace.kind,
       displayPath: null,
       branch: seat.workspace.branch,
-      queuePosition: seat.workspace.queuePosition,
-      waitingForSeatId: null,
     } : null,
   };
 }

@@ -211,7 +211,7 @@ function renderLink(node: Extract<MarkdownInlineNode, { kind: "link" }>, env: Re
       return (
         <AgentChip
           key={key}
-          label={label.length > 0 ? label : name}
+          label={seat ? seat.displayName : label.length > 0 ? label : name}
           modelFamily={seat?.modelFamily ?? null}
           interactive={env.interactive}
           onOpen={openTarget(env, target, seat?.displayName)}

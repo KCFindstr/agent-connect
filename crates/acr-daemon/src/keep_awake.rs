@@ -308,13 +308,11 @@ mod readiness_tests {
     }
 
     #[tokio::test]
-    async fn workspace_wait_blocks_on_a_lease_or_an_unverified_process() {
+    async fn shared_folder_lease_from_another_seat_does_not_block_runnable_work() {
         let store = fixture().await;
         apply(
             &store,
-            "INSERT INTO workspace_waits (seat_id, workspace_path, since)
-             VALUES ('seat-claude-lead', 'fixture', '2026-12-02T00:00:00Z');
-             INSERT INTO harness_sessions
+            "INSERT INTO harness_sessions
                 (connection_id, seat_id, harness, cli_version, schema_hash, canonical_cwd,
                  trust_profile, daemon_epoch, conn_gen, created_at, created_at_ms)
              VALUES ('holder', 'seat-gpt-lead', 'codex', '0', 'schema', 'fixture',
@@ -323,22 +321,6 @@ mod readiness_tests {
                 (seat_id, repo_common_dir, worktree_path, branch_ref, base_oid,
                  state, lease_holder_connection_id, process_tree_id, process_tree_verified_dead, writer_lease_epoch)
              VALUES ('seat-gpt-lead', 'git', 'fixture', 'branch', 'oid', 'active', 'holder', 'tree', 0, 1);",
-        )
-        .await;
-        assert_blocked(&store).await;
-        apply(
-            &store,
-            "UPDATE worktree_bindings SET process_tree_verified_dead = 1",
-        )
-        .await;
-        assert_blocked(&store).await;
-        apply(&store,
-            "UPDATE worktree_bindings SET lease_holder_connection_id = NULL, process_tree_verified_dead = 0",
-        ).await;
-        assert_blocked(&store).await;
-        apply(
-            &store,
-            "UPDATE worktree_bindings SET process_tree_verified_dead = 1",
         )
         .await;
         assert!(store.has_runnable_work(&[]).await.unwrap());

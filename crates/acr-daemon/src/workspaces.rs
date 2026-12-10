@@ -48,19 +48,13 @@ impl Workspace {
     }
 }
 
-pub(crate) enum WorkspaceChoice {
-    Ready(Workspace),
-    /// Another seat works in this folder, which cannot be split.
-    Wait(String),
-}
-
 /// Decides where a seat's next turn runs. The caller holds the seat's supervisor lock.
 pub(crate) async fn choose_workspace(
     store: &SqliteStore,
     worktrees: &WorktreeManager,
     seat: &SeatInstance,
     project: &ProjectPod,
-) -> CoreResult<WorkspaceChoice> {
+) -> CoreResult<Workspace> {
     let bound = match store.lookup_seat_workspace(&seat.seat_id).await? {
         SeatWorkspaceLookup::ActiveWorktree(path) => Some(path),
         SeatWorkspaceLookup::NoBinding => None,
@@ -74,30 +68,27 @@ pub(crate) async fn choose_workspace(
     let Some(repo) = project.repo_path.clone() else {
         let path = worktrees.ensure_app_folder(&project.id).await?;
         let path = path.to_string_lossy().into_owned();
-        return shared_folder(store, seat, WorkspaceKind::AppFolder, path).await;
+        return shared_folder(WorkspaceKind::AppFolder, path).await;
     };
     if let Some(path) = &bound {
         let own = store.seat_managed_worktree(&seat.seat_id, path).await?;
         if let Some(worktree) = own.filter(|worktree| worktree.repo_path == repo) {
             if let Some(ready) = existing_worktree(store, worktrees, worktree).await? {
-                return Ok(WorkspaceChoice::Ready(ready));
+                return Ok(ready);
             }
         }
     }
     check_shared_folder(&repo).await?;
-    if store.reserve_workspace(&seat.seat_id, &repo).await? {
-        return Ok(WorkspaceChoice::Ready(Workspace::folder(
-            WorkspaceKind::Repository,
-            repo,
-        )));
-    }
-    // "No worktrees": seats share the project folder and take turns. A seat that already has its
-    // own worktree keeps it above, since its conversation and edits live there.
+    // "No worktrees": seats share the project folder directly without occupation blocking.
+    // A seat that already has its own worktree keeps it above, since its edits live there.
     if !project.use_worktrees {
-        return shared_folder(store, seat, WorkspaceKind::Repository, repo).await;
+        return shared_folder(WorkspaceKind::Repository, repo).await;
+    }
+    if store.reserve_workspace(&seat.seat_id, &repo).await? {
+        return Ok(Workspace::folder(WorkspaceKind::Repository, repo));
     }
     let Some(split) = worktrees.split_repo(&repo).await else {
-        return shared_folder(store, seat, WorkspaceKind::Repository, repo).await;
+        return shared_folder(WorkspaceKind::Repository, repo).await;
     };
     let _project_guard = worktrees.lock_project(&project.id).await;
     if store.count_project_worktrees(&project.id).await? >= MAX_PROJECT_WORKTREES {
@@ -124,12 +115,12 @@ pub(crate) async fn choose_workspace(
             return Err(err)
         }
         Err(err) => {
-            tracing::warn!(seat_id = %seat.seat_id, error = %err, "no worktree; using the shared folder in turns");
-            return shared_folder(store, seat, WorkspaceKind::Repository, repo).await;
+            tracing::warn!(seat_id = %seat.seat_id, error = %err, "no worktree; sharing the project folder directly");
+            return shared_folder(WorkspaceKind::Repository, repo).await;
         }
     };
     store.record_managed_worktree(&worktree).await?;
-    Ok(WorkspaceChoice::Ready(Workspace::worktree(worktree)))
+    Ok(Workspace::worktree(worktree))
 }
 
 /// Gives a forked seat its own worktree holding the source seat's current files (its commit plus
@@ -181,17 +172,9 @@ pub(crate) async fn prepare_fork_worktree(
     Ok(true)
 }
 
-async fn shared_folder(
-    store: &SqliteStore,
-    seat: &SeatInstance,
-    kind: WorkspaceKind,
-    path: String,
-) -> CoreResult<WorkspaceChoice> {
+async fn shared_folder(kind: WorkspaceKind, path: String) -> CoreResult<Workspace> {
     check_shared_folder(&path).await?;
-    Ok(match store.workspace_holder(&path, &seat.seat_id).await? {
-        Some(_) => WorkspaceChoice::Wait(path),
-        None => WorkspaceChoice::Ready(Workspace::folder(kind, path)),
-    })
+    Ok(Workspace::folder(kind, path))
 }
 
 pub(crate) fn verify_shared_folder(path: &Path) -> CoreResult<()> {
@@ -259,8 +242,7 @@ pub(crate) async fn workspace_views(
         let (kind, path) = match (&row.worktree_path, &row.repo_path) {
             (Some(path), _) => (WorkspaceKind::Worktree, path.clone()),
             (None, Some(repo)) => {
-                let own = row.bound_path.as_ref() == Some(repo)
-                    || row.waiting_path.as_ref() == Some(repo);
+                let own = row.bound_path.as_ref() == Some(repo);
                 let taken = rows.iter().any(|other| {
                     other.seat_id != row.seat_id && other.bound_path.as_ref() == Some(repo)
                 });
@@ -283,8 +265,6 @@ pub(crate) async fn workspace_views(
                 kind,
                 display_path: Some(path),
                 branch: None,
-                queue_position: row.queue_position,
-                waiting_for_seat_id: row.waiting_for_seat_id.clone(),
             },
         );
     }

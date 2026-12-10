@@ -204,7 +204,7 @@ export function seedSeats(locale: Locale = "en"): SeatInstance[] {
       roleMonogram: "QA",
       seatObjectId: OBJ_DESK_GPT,
       approvalMode: "manual",
-      autonomyMode: "work_focused",
+      autonomyMode: "living",
       trustProfile: "user_trusted",
       userPaused: false,
     },

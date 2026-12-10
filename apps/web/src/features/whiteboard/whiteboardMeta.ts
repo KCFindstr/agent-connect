@@ -4,7 +4,10 @@ import type { WhiteboardTaskStatus } from "@acr/shared-types";
 import type { TranslationKey } from "../../i18n";
 import type { ShapeKind, ToneName } from "../../ui";
 
+/** Active (non-archived) status lanes shown in the default Quest Checklist view. */
 export const TASK_STATUSES: readonly WhiteboardTaskStatus[] = ["todo", "in_progress", "review", "blocked", "done"];
+
+export const ALL_TASK_STATUSES: readonly WhiteboardTaskStatus[] = [...TASK_STATUSES, "archived"];
 
 export interface TaskStatusVisual {
   tone: ToneName;
@@ -18,12 +21,12 @@ export const TASK_STATUS_VISUALS: Readonly<Record<WhiteboardTaskStatus, TaskStat
   review: { tone: "lavender", shape: "hexagon", labelKey: "whiteboard.task.review" },
   blocked: { tone: "rose", shape: "triangle", labelKey: "whiteboard.task.blocked" },
   done: { tone: "mint", shape: "star", labelKey: "whiteboard.task.done" },
+  archived: { tone: "wood", shape: "square", labelKey: "whiteboard.task.archived" },
 };
 
 /**
- * Only human-owned transitions appear on the Whiteboard UI:
- * - Agents claim `todo` quests and submit `in_progress` quests for review.
- * - Humans review submitted quests (`approve` / `requestChanges`) and reopen `blocked` or `done` quests.
+ * Primary one-click human shortcuts on Quest cards (in addition to full status selection,
+ * assignment, editing, archiving, and deletion).
  */
 export type TaskAction = "approve" | "requestChanges" | "reopen";
 
@@ -41,6 +44,7 @@ const HUMAN_TRANSITIONS: Readonly<Record<WhiteboardTaskStatus, readonly TaskTran
   ],
   blocked: [{ action: "reopen", to: "todo" }],
   done: [{ action: "reopen", to: "todo" }],
+  archived: [{ action: "reopen", to: "todo" }],
 };
 
 export function transitionsFor(status: WhiteboardTaskStatus): readonly TaskTransition[] {

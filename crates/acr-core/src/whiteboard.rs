@@ -64,6 +64,36 @@ pub enum WhiteboardTaskStatus {
     Review,
     Blocked,
     Done,
+    Archived,
+}
+
+fn deserialize_optional_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+/// Optimistically locked patch for a Whiteboard Quest card (Desktop / Companion human edits).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateWhiteboardTaskRequest {
+    pub task_id: TaskId,
+    pub expected_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<WhiteboardTaskStatus>,
+    /// Omitted (`None`) keeps the current assignee; `Some(None)` unassigns; `Some(Some(id))` assigns.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub claimed_by_seat_id: Option<Option<SeatId>>,
 }
 
 /// Optimistically locked Quest card (`whiteboard_tasks`).
@@ -77,8 +107,21 @@ pub struct WhiteboardTask {
     pub status: WhiteboardTaskStatus,
     pub version: i64,
     pub claimed_by_seat_id: Option<SeatId>,
+    /// Task `version` last seen by the current assignee (`0` when never seen / newly reassigned).
+    #[serde(default)]
+    pub assignee_seen_version: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Batch delivery result for sending selected Whiteboard tasks to their assigned owners.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendWhiteboardTasksResult {
+    pub sent_task_count: u32,
+    pub sent_seat_ids: Vec<SeatId>,
+    pub skipped_unassigned: u32,
+    pub undelivered_seat_ids: Vec<SeatId>,
 }
 
 /// Explicit provenance for an immutable pinned artifact (P1-9).
@@ -141,6 +184,17 @@ pub struct WorkspaceFileView {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
+}
+
+/// Cursor-paginated Whiteboard communications page (`before_seq` -> older posts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhiteboardPostsPage {
+    pub project_id: ProjectId,
+    pub channel: Option<WhiteboardChannel>,
+    pub items: Vec<WhiteboardPost>,
+    pub next_before_seq: Option<i64>,
+    pub has_more: bool,
 }
 
 /// Inter-agent communication mode (`world_message_agent`) (§6.3).

@@ -97,8 +97,12 @@ import type {
 } from "./runtime";
 import type {
   InlineHtmlPreviewHandle,
+  SendWhiteboardTasksResult,
+  UpdateWhiteboardTaskRequest,
   WhiteboardArtifact,
+  WhiteboardChannel,
   WhiteboardPost,
+  WhiteboardPostsPage,
   WhiteboardPostResult,
   WhiteboardTask,
   WhiteboardTaskStatus,
@@ -169,7 +173,7 @@ export interface CompanionSeatSummary extends SeatInstance {
   backgroundTasks?: BackgroundTaskSummary[];
   promptOptions?: PromptOptions | null;
   modelChange?: ModelChange;
-  workspace?: { kind: WorkspaceKind; branch: string | null; queuePosition: number | null } | null;
+  workspace?: { kind: WorkspaceKind; branch: string | null } | null;
   persona?: CompanionSeatPersona | null;
 }
 
@@ -430,6 +434,21 @@ export interface WhiteboardPostRequest {
 export interface CreateTaskRequest {
   title: string;
   descriptionMd?: string;
+  claimedBySeatId?: SeatId | null;
+}
+
+/** Request body for updating a Whiteboard Quest task via Companion HTTP. */
+export interface UpdateTaskHttpRequest {
+  expectedVersion: number;
+  title?: string;
+  descriptionMd?: string;
+  status?: WhiteboardTaskStatus;
+  claimedBySeatId?: SeatId | null;
+}
+
+/** Request body for deleting a Whiteboard Quest task via Companion HTTP. */
+export interface DeleteTaskHttpRequest {
+  expectedVersion: number;
 }
 
 /** Request body for awarding Guild Coins / Mana Snacks via Companion HTTP. */
@@ -643,6 +662,15 @@ export interface TauriIpcContract {
     args: { projectId: ProjectId };
     result: WhiteboardSnapshot;
   };
+  get_whiteboard_posts_page: {
+    args: {
+      projectId: ProjectId;
+      channel?: WhiteboardChannel | null;
+      beforeSeq?: number | null;
+      limit?: number | null;
+    };
+    result: WhiteboardPostsPage;
+  };
   post_whiteboard_message: {
     args: {
       projectId: ProjectId;
@@ -657,8 +685,29 @@ export interface TauriIpcContract {
       projectId: ProjectId;
       title: string;
       descriptionMd: string;
+      claimedBySeatId?: SeatId | null;
     };
     result: WhiteboardTask;
+  };
+  update_whiteboard_task: {
+    args: {
+      request: UpdateWhiteboardTaskRequest;
+    };
+    result: WhiteboardTask;
+  };
+  delete_whiteboard_task: {
+    args: {
+      taskId: TaskId;
+      expectedVersion: number;
+    };
+    result: void;
+  };
+  send_whiteboard_tasks_to_owners: {
+    args: {
+      projectId: ProjectId;
+      taskIds: TaskId[];
+    };
+    result: SendWhiteboardTasksResult;
   };
   transition_whiteboard_task: {
     args: {
@@ -844,6 +893,9 @@ export interface CompanionHttpContract {
   "GET /api/v1/projects/:projectId/whiteboard": {
     response: WhiteboardSnapshot;
   };
+  "GET /api/v1/projects/:projectId/whiteboard/posts": {
+    response: WhiteboardPostsPage;
+  };
   "POST /api/v1/projects/:projectId/whiteboard/posts": {
     request: WhiteboardPostRequest;
     response: WhiteboardPostResult;
@@ -851,6 +903,18 @@ export interface CompanionHttpContract {
   "POST /api/v1/projects/:projectId/whiteboard/tasks": {
     request: CreateTaskRequest;
     response: WhiteboardTask;
+  };
+  "POST /api/v1/whiteboard/tasks/:taskId/update": {
+    request: UpdateTaskHttpRequest;
+    response: WhiteboardTask;
+  };
+  "POST /api/v1/whiteboard/tasks/:taskId/delete": {
+    request: DeleteTaskHttpRequest;
+    response: void;
+  };
+  "POST /api/v1/projects/:projectId/whiteboard/tasks/send": {
+    request: { taskIds: TaskId[] };
+    response: SendWhiteboardTasksResult;
   };
   "POST /api/v1/rewards": {
     request: AwardRewardRequest;

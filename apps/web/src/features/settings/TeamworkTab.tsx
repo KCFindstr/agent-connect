@@ -55,7 +55,7 @@ export function TeamworkTab(): ReactElement {
     const text = approvalEffectText(cli, approval, t, locale);
     return text ? [`${t(`settings.harness.name.${cli.harness}`)} · ${text}`] : [];
   });
-  const autonomy = settings?.defaultAutonomyMode ?? "work_focused";
+  const autonomy = settings?.defaultAutonomyMode ?? "living";
   const collaboration = settings?.defaultCollaborationMode ?? "guild_swarm";
   const scoped = settings?.scopeAgentsToProjects ?? true;
 

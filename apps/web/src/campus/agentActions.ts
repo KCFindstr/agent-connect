@@ -94,7 +94,13 @@ export function resolveErrandTarget(
     if (obj.id === own?.seatObjectId || obj.kind === "rug_pod") return false;
     return normalize(obj.kind).includes(wanted) || normalize(obj.assetId).includes(wanted);
   });
-  if (named.length === 0) return null;
+  if (named.length === 0) {
+    // Graceful fallback: if a room has no drawing corner placed, share visual work at the whiteboard.
+    if (wanted === "drawing corner" || wanted === "easel") {
+      return resolveErrandTarget("whiteboard", seatId, seats, objects);
+    }
+    return null;
+  }
   // Prefer this project's own things (her whiteboard, not the neighbours').
   const mine = named.filter((obj) => obj.projectId !== null && obj.projectId === own?.projectId);
   return { kind: "objects", objectIds: (mine.length > 0 ? mine : named).map((obj) => obj.id) };

@@ -15,6 +15,7 @@ import { dispatchTargetFor, useChatThread, useGuildStore, useRuntime, useSeatApp
 import { GuildBadge, GuildButton } from "../../ui";
 import { LaunchRejectionNote } from "../harness";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
+import { pendingTurnSince } from "../shared/workSummary";
 import { ComposerBar } from "./ComposerBar";
 import { draftKey, readDraft, restoreDraftText } from "./composer/drafts";
 import { stashDraft } from "./composer/promptHistory";
@@ -33,6 +34,12 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
   const threadKey = childId ? childThreadKey(seat.seatId, childId) : seatThreadKey(seat.seatId);
   const { nearBottomRef, attachRef } = useScrollerNearBottom();
   const entries = useChatThread(threadKey);
+  const runtime = useRuntime(seat.seatId);
+  const pendingSubmittedAt = useGuildStore((state) => state.pendingSubmitByThread[threadKey]?.startedAt ?? null);
+  const pendingSince = useMemo(
+    () => pendingTurnSince(entries, runtime, childId ? { kind: "child", childId } : { kind: "seat" }, pendingSubmittedAt),
+    [childId, entries, runtime, pendingSubmittedAt],
+  );
   const hasOlder = useGuildStore((state) => (state.chatCursorByThread[threadKey] ?? null) !== null);
   const loadingOlder = useGuildStore((state) => state.loadingOlderByThread[threadKey] === true);
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
@@ -115,6 +122,7 @@ export function QuestChatTab({ seat, child }: QuestChatProps): ReactElement {
         onLoadOlder={handleLoadOlder}
         onRetryMessage={target ? handleRetryMessage : undefined}
         onEditResendMessage={target ? handleEditResendMessage : undefined}
+        pendingSince={pendingSince}
       />
       <InlineApprovalsSection
         seatId={seat.seatId}

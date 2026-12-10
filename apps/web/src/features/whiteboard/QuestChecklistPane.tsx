@@ -1,24 +1,26 @@
 /**
- * Quest checklist: status filter, "+ New Quest" inline form, and cards grouped by status lane.
- * Guild quests cannot be created in `native_team` pods (read-only Native Board View), and status
- * transitions follow `capabilities.whiteboardTaskTransition` (P1-10).
+ * Quest checklist: status & assignee filters, search, "+ New Quest" inline form, multi-select
+ * batch "Send to owners", bulk archive-done, and cards grouped by status lane. Guild quests cannot
+ * be modified in `native_team` pods.
  */
 import type { ProjectPod, WhiteboardTask, WhiteboardTaskStatus } from "@acr/shared-types";
-import { Plus } from "lucide-react";
+import { Archive, Plus, Search, Send, X } from "lucide-react";
 import type { ReactElement } from "react";
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
 import { seatsInPod, useGuildStore } from "../../stores";
-import { GuildButton, ShapeGlyph, toneClass } from "../../ui";
+import { GuildButton, ShapeGlyph, pushToast, toneClass } from "../../ui";
+import { AgentPicker } from "../shared/AgentPicker";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
 import { NewQuestForm } from "./NewQuestForm";
 import { QuestTaskCard } from "./QuestTaskCard";
-import { TASK_STATUSES, TASK_STATUS_VISUALS } from "./whiteboardMeta";
+import { ALL_TASK_STATUSES, TASK_STATUSES, TASK_STATUS_VISUALS } from "./whiteboardMeta";
 
 type StatusFilter = "all" | WhiteboardTaskStatus;
+type AssigneeFilter = "all" | "unassigned" | string;
 
 export interface QuestChecklistPaneProps {
   pod: ProjectPod;
@@ -26,23 +28,164 @@ export interface QuestChecklistPaneProps {
 }
 
 export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): ReactElement {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const snapshot = useGuildStore((state) => state.snapshot);
+  const updateWhiteboardTask = useGuildStore((state) => state.updateWhiteboardTask);
+  const sendWhiteboardTasksToOwners = useGuildStore((state) => state.sendWhiteboardTasksToOwners);
+  const canEdit = useGuildStore((state) => state.capabilities.whiteboardTaskTransition);
   const [filter, setFilter] = useState<StatusFilter>("all");
+  const [assigneeFilter, setAssigneeFilter] = useState<AssigneeFilter>("all");
+  const [query, setQuery] = useState("");
   const [composing, setComposing] = useState(false);
+  const [archivingDone, setArchivingDone] = useState(false);
+  const [sendingToOwners, setSendingToOwners] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const selectAllRef = useRef<HTMLInputElement>(null);
   const nativeTeam = pod.collaborationMode === "native_team";
   const podSeats = useMemo(() => seatsInPod(snapshot, pod.id), [snapshot, pod.id]);
+  const seatsById = useMemo(() => new Map((snapshot?.seats ?? []).map((seat) => [seat.seatId, seat])), [snapshot?.seats]);
   const tasks = board?.tasks ?? [];
 
-  const byStatus = useMemo(() => {
-    const lanes = new Map<WhiteboardTaskStatus, WhiteboardTask[]>(TASK_STATUSES.map((status) => [status, []]));
-    for (const task of tasks) lanes.get(task.status)?.push(task);
-    for (const lane of lanes.values()) lane.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return lanes;
+  // Reset selection when switching projects and prune deleted or archived tasks.
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [pod.id]);
+
+  useEffect(() => {
+    const validIds = new Set(tasks.filter((task) => task.status !== "archived").map((task) => task.taskId));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
   }, [tasks]);
 
+  const filteredTasks = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return tasks.filter((task) => {
+      if (assigneeFilter === "unassigned" && task.claimedBySeatId !== null) return false;
+      if (assigneeFilter !== "all" && assigneeFilter !== "unassigned" && task.claimedBySeatId !== assigneeFilter) return false;
+      if (q && !task.title.toLowerCase().includes(q) && !task.descriptionMd.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [tasks, assigneeFilter, query]);
+
+  const byStatus = useMemo(() => {
+    const lanes = new Map<WhiteboardTaskStatus, WhiteboardTask[]>(ALL_TASK_STATUSES.map((status) => [status, []]));
+    for (const task of filteredTasks) lanes.get(task.status)?.push(task);
+    for (const lane of lanes.values()) lane.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return lanes;
+  }, [filteredTasks]);
+
+  const activeCount = useMemo(
+    () => filteredTasks.filter((task) => task.status !== "archived").length,
+    [filteredTasks],
+  );
+  const archivedCount = byStatus.get("archived")?.length ?? 0;
+  const doneTasks = useMemo(() => filteredTasks.filter((task) => task.status === "done"), [filteredTasks]);
+
+  const lanes: readonly WhiteboardTaskStatus[] = filter === "all" ? TASK_STATUSES : [filter];
+  const visibleSelectableTasks = useMemo(
+    () => lanes.flatMap((status) => (status === "archived" ? [] : (byStatus.get(status) ?? []))),
+    [byStatus, lanes],
+  );
+  const selectedInView = useMemo(
+    () => visibleSelectableTasks.filter((task) => selectedIds.has(task.taskId)),
+    [selectedIds, visibleSelectableTasks],
+  );
+  const allVisibleSelected = visibleSelectableTasks.length > 0 && selectedInView.length === visibleSelectableTasks.length;
+  const someVisibleSelected = selectedInView.length > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const toggleSelectTask = useCallback((taskId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  }, []);
+
+  const toggleSelectAllVisible = useCallback(() => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const task of visibleSelectableTasks) next.delete(task.taskId);
+      } else {
+        for (const task of visibleSelectableTasks) next.add(task.taskId);
+      }
+      return next;
+    });
+  }, [allVisibleSelected, visibleSelectableTasks]);
+
+  const handleSendToOwners = async (): Promise<void> => {
+    const ids = selectedInView.map((task) => task.taskId);
+    if (sendingToOwners || ids.length === 0) return;
+    setSendingToOwners(true);
+    const result = await sendWhiteboardTasksToOwners(pod.id, ids);
+    setSendingToOwners(false);
+    if (!result) return;
+
+    if (result.sentTaskCount > 0) {
+      pushToast({
+        tone: result.undeliveredSeatIds.length > 0 || result.skippedUnassigned > 0 ? "info" : "success",
+        title: t(
+          result.skippedUnassigned > 0 ? "whiteboard.quests.sentSummarySkipped" : "whiteboard.quests.sentSummary",
+          {
+            tasks: result.sentTaskCount,
+            owners: result.sentSeatIds.length,
+            skipped: result.skippedUnassigned,
+          },
+        ),
+        ...(result.undeliveredSeatIds.length > 0
+          ? {
+              message: t("whiteboard.quests.sentUndelivered", {
+                agents: new Intl.ListFormat(locale).format(
+                  result.undeliveredSeatIds.map((id) => seatsById.get(id)?.displayName ?? id),
+                ),
+              }),
+            }
+          : {}),
+      });
+      const undeliveredSet = new Set(result.undeliveredSeatIds);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const task of selectedInView) {
+          if (!task.claimedBySeatId || !undeliveredSet.has(task.claimedBySeatId)) {
+            next.delete(task.taskId);
+          }
+        }
+        return next;
+      });
+    } else if (result.undeliveredSeatIds.length > 0) {
+      pushToast({
+        tone: "warning",
+        title: t("whiteboard.quests.sentUndelivered", {
+          agents: new Intl.ListFormat(locale).format(
+            result.undeliveredSeatIds.map((id) => seatsById.get(id)?.displayName ?? id),
+          ),
+        }),
+      });
+    } else if (result.skippedUnassigned > 0) {
+      pushToast({
+        tone: "warning",
+        title: t("whiteboard.quests.sentNoneUnassigned", { skipped: result.skippedUnassigned }),
+      });
+    }
+  };
+
   const filters: FilterPillItem<StatusFilter>[] = [
-    { id: "all", label: t("whiteboard.quests.all"), count: tasks.length },
+    { id: "all", label: t("whiteboard.quests.all"), count: activeCount },
     ...TASK_STATUSES.map((status) => ({
       id: status,
       label: t(TASK_STATUS_VISUALS[status].labelKey),
@@ -50,24 +193,160 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
       tone: TASK_STATUS_VISUALS[status].tone,
       shape: TASK_STATUS_VISUALS[status].shape,
     })),
+    ...(archivedCount > 0 || filter === "archived"
+      ? [
+          {
+            id: "archived" as const,
+            label: t(TASK_STATUS_VISUALS.archived.labelKey),
+            count: archivedCount,
+            tone: TASK_STATUS_VISUALS.archived.tone,
+            shape: TASK_STATUS_VISUALS.archived.shape,
+          },
+        ]
+      : []),
   ];
-  const lanes = filter === "all" ? TASK_STATUSES : [filter];
+  const hasSearchOrAssigneeFilter = query.trim().length > 0 || assigneeFilter !== "all";
+  const selectedFilterSeat =
+    assigneeFilter !== "all" && assigneeFilter !== "unassigned"
+      ? (podSeats.find((seat) => seat.seatId === assigneeFilter) ?? null)
+      : null;
+
+  const archiveAllDone = async (): Promise<void> => {
+    if (archivingDone || doneTasks.length === 0) return;
+    setArchivingDone(true);
+    for (const task of doneTasks) {
+      await updateWhiteboardTask(task, { status: "archived" });
+    }
+    setArchivingDone(false);
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2.5">
       <div className="flex items-start gap-2">
         <FilterPills items={filters} value={filter} onChange={setFilter} aria-label={t("whiteboard.quests.filter")} className="min-w-0 flex-1" />
-        {composing || nativeTeam ? null : (
+        {composing || nativeTeam || !canEdit ? null : (
           <GuildButton size="xs" variant="sky" leadingIcon={<Plus />} onClick={() => setComposing(true)} className="flex-none">
             {t("whiteboard.quests.new")}
           </GuildButton>
         )}
       </div>
+      {tasks.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex min-w-[10rem] flex-1 items-center">
+            <Search size={13} aria-hidden="true" className="pointer-events-none absolute start-2.5 text-ink-muted" />
+            <input
+              type="text"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={t("whiteboard.quests.searchPlaceholder")}
+              aria-label={t("whiteboard.quests.searchPlaceholder")}
+              className="w-full rounded-xl border border-gold/55 bg-parchment-elevated py-1 ps-7 pe-7 text-[12px] text-ink outline-none placeholder:text-ink-muted focus:border-sky"
+            />
+            {query ? (
+              <button
+                type="button"
+                aria-label={t("common.close")}
+                onClick={() => setQuery("")}
+                className="absolute end-1.5 inline-flex size-5 cursor-pointer items-center justify-center rounded-md text-ink-muted hover:text-ink"
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+          {podSeats.length > 0 ? (
+            <AgentPicker
+              seats={podSeats}
+              pod={pod}
+              selectedSeat={selectedFilterSeat}
+              placeholder={
+                assigneeFilter === "unassigned"
+                  ? t("whiteboard.quests.unassigned")
+                  : t("whiteboard.quests.allAssignees")
+              }
+              ariaLabel={t("whiteboard.quests.filterAssignee")}
+              menuTitle={t("whiteboard.quests.filterAssignee")}
+              onSelectSeat={(seatId) => setAssigneeFilter(seatId)}
+              extraOptions={[
+                {
+                  key: "all",
+                  label: t("whiteboard.quests.allAssignees"),
+                  iconKind: "all",
+                  active: assigneeFilter === "all",
+                  onSelect: () => setAssigneeFilter("all"),
+                },
+                {
+                  key: "unassigned",
+                  label: t("whiteboard.quests.unassigned"),
+                  iconKind: "unassigned",
+                  active: assigneeFilter === "unassigned",
+                  onSelect: () => setAssigneeFilter("unassigned"),
+                },
+              ]}
+            />
+          ) : null}
+          {canEdit && !nativeTeam && doneTasks.length > 0 && filter !== "archived" ? (
+            <GuildButton
+              size="xs"
+              variant="ghost"
+              leadingIcon={<Archive />}
+              loading={archivingDone}
+              onClick={() => void archiveAllDone()}
+              className="flex-none"
+            >
+              {t("whiteboard.quests.archiveDone", { count: doneTasks.length })}
+            </GuildButton>
+          ) : null}
+        </div>
+      ) : null}
+      {canEdit && !nativeTeam && visibleSelectableTasks.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-gold/45 bg-parchment-elevated/80 px-2.5 py-1.5">
+          <label className="flex cursor-pointer items-center gap-1.5 text-[12px] font-bold text-ink-soft select-none">
+            <input
+              ref={selectAllRef}
+              type="checkbox"
+              checked={allVisibleSelected}
+              onChange={toggleSelectAllVisible}
+              className="size-4 cursor-pointer rounded accent-sky focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+            />
+            <span>
+              {selectedInView.length > 0
+                ? t("whiteboard.quests.selectedCount", { count: selectedInView.length })
+                : t("whiteboard.quests.selectAll", { count: visibleSelectableTasks.length })}
+            </span>
+          </label>
+          {selectedInView.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11.5px] font-semibold text-ink-muted transition-colors hover:bg-vellum hover:text-ink"
+            >
+              {t("whiteboard.quests.clearSelection")}
+            </button>
+          ) : null}
+          <GuildButton
+            size="xs"
+            variant={selectedInView.length > 0 ? "sky" : "ghost"}
+            leadingIcon={<Send />}
+            loading={sendingToOwners}
+            disabled={selectedInView.length === 0}
+            onClick={() => void handleSendToOwners()}
+            className="ms-auto flex-none"
+          >
+            {selectedInView.length > 0
+              ? t("whiteboard.quests.sendToOwnersCount", { count: selectedInView.length })
+              : t("whiteboard.quests.sendToOwners")}
+          </GuildButton>
+        </div>
+      ) : null}
       {nativeTeam ? <p role="note" className="text-[12px] text-ink-muted">{t("whiteboard.nativeBanner.readOnly")}</p> : null}
-      {composing && !nativeTeam ? <NewQuestForm projectId={pod.id} onDone={() => setComposing(false)} /> : null}
+      {composing && !nativeTeam ? <NewQuestForm pod={pod} podSeats={podSeats} onDone={() => setComposing(false)} /> : null}
       <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
         {tasks.length === 0 ? (
           <p className="py-10 text-center text-[13px] text-ink-muted">{t("whiteboard.quests.empty")}</p>
+        ) : (filter === "all" ? activeCount === 0 : (byStatus.get(filter)?.length ?? 0) === 0) ? (
+          <p className="py-10 text-center text-[13px] text-ink-muted">
+            {hasSearchOrAssigneeFilter ? t("whiteboard.quests.noMatches") : t("whiteboard.quests.laneEmpty")}
+          </p>
         ) : (
           <div className="flex flex-col gap-3">
             {lanes.map((status) => {
@@ -86,7 +365,15 @@ export function QuestChecklistPane({ pod, board }: QuestChecklistPaneProps): Rea
                   ) : (
                     <ul className="flex flex-col gap-2">
                       {lane.map((task) => (
-                        <QuestTaskCard key={task.taskId} task={task} podSeats={podSeats} />
+                        <QuestTaskCard
+                          key={task.taskId}
+                          task={task}
+                          pod={pod}
+                          podSeats={podSeats}
+                          readOnly={nativeTeam}
+                          selected={selectedIds.has(task.taskId)}
+                          onToggleSelect={toggleSelectTask}
+                        />
                       ))}
                     </ul>
                   )}

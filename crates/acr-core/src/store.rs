@@ -151,7 +151,6 @@ pub struct CompanionSeatSummary {
 pub struct CompanionSeatWorkspace {
     pub kind: crate::runtime::WorkspaceKind,
     pub branch: Option<String>,
-    pub queue_position: Option<u32>,
 }
 
 /// Scope-filtered Remote Companion snapshot omitting host paths & raw approval payloads (P1-13).

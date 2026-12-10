@@ -2,13 +2,14 @@
 import type { AccountQuotaRecord, FourLedgersSnapshot, SeatInstance } from "@acr/shared-types";
 
 import { quotaForSeat } from "./selectors";
+import { windowName } from "../features/stats/quotaMath";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(`quotaForSeat: ${message}`);
 }
 
-const seat = (seatId: string, harness: SeatInstance["harness"]): SeatInstance =>
-  ({ seatId, harness, lifecycleState: "active" }) as SeatInstance;
+const seat = (seatId: string, harness: SeatInstance["harness"], modelSlug = "", canonicalModelFamily = ""): SeatInstance =>
+  ({ seatId, harness, modelSlug, canonicalModelFamily, lifecycleState: "active" }) as SeatInstance;
 const quota = (provider: string, accountId: string, limitBucket: string, utilization: number, at = "2026-12-03T10:00:00.000Z"): AccountQuotaRecord =>
   ({ provider, accountId, limitBucket, utilization, observedAt: at }) as AccountQuotaRecord;
 const ledgers = (...accountQuotas: AccountQuotaRecord[]): FourLedgersSnapshot => ({ accountQuotas }) as unknown as FourLedgersSnapshot;
@@ -44,6 +45,25 @@ export function runQuotaForSeatTests(): { passed: number } {
   assert(quotaForSeat(ledgers(quota("openai-codex", "x", "five_hour", 0.1)), a, seats).kind === "unmatched", "one named account, two agents");
   assert(quotaForSeat(ledgers(quota("openai-codex", "x", "five_hour", 0.1)), a, [a, c]).kind === "matched", "one named account, one agent");
   assert(quotaForSeat(null, a, seats).kind === "unmatched", "nothing known yet");
+  passed += 1;
+
+  // Antigravity (ACP) matches model group (gemini-* vs 3p-*) and parses hyphenated 5h/weekly windows.
+  const gemSeat = seat("gem", "acp", "gemini-4-neon", "gemini");
+  const thirdPartyAgySeat = seat("gem3p", "acp", "claude-opus-5-5", "claude");
+  const agyLedgers = ledgers(
+    quota("google", "local", "3p-weekly", 0.01),
+    quota("google", "local", "3p-5h", 0.02),
+    quota("google", "local", "gemini-weekly", 0.74),
+    quota("google", "local", "gemini-5h", 0.05),
+  );
+  const gemMatch = quotaForSeat(agyLedgers, gemSeat, [gemSeat, thirdPartyAgySeat]);
+  assert(gemMatch.kind === "matched" && gemMatch.record.limitBucket === "gemini-5h", "Gemini model on Agy picks gemini-5h");
+  const thirdMatch = quotaForSeat(agyLedgers, thirdPartyAgySeat, [gemSeat, thirdPartyAgySeat]);
+  assert(thirdMatch.kind === "matched" && thirdMatch.record.limitBucket === "3p-5h", "3p model on Agy picks 3p-5h");
+  const parsed5h = windowName("gemini-5h");
+  const parsedWeekly = windowName("3p-weekly");
+  assert(parsed5h.span === "5h" && parsed5h.limit === "gemini", "parses gemini-5h window");
+  assert(parsedWeekly.span === "7d" && parsedWeekly.limit === "3p", "parses 3p-weekly window");
   passed += 1;
   return { passed };
 }

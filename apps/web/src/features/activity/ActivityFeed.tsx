@@ -5,6 +5,7 @@
  */
 import type { ActivityWireEntry, ActivityWireKind, ProjectId, ProjectPod, SeatId, SeatInstance } from "@acr/shared-types";
 import {
+  ArrowUp,
   CheckCircle2,
   ClipboardList,
   Crosshair,
@@ -22,7 +23,8 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ReactElement } from "react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useReducedMotion } from "../../hooks";
 
 import type { TranslationKey } from "../../i18n";
 import { useI18n } from "../../i18n";
@@ -326,6 +328,52 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
   );
 
   const hasActiveFilter = filterKind !== "all" || effectiveProjectId !== "all" || query.trim() !== "";
+  const reducedMotion = useReducedMotion();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const olderRef = useRef({ available: older.available, loading: older.loading, showOlder: older.showOlder });
+  olderRef.current = { available: older.available, loading: older.loading, showOlder: older.showOlder };
+  const [isAwayFromTop, setIsAwayFromTop] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const node = rootRef.current;
+    if (!node) return;
+    let scroller: HTMLElement | null = node.parentElement;
+    while (scroller) {
+      const style = getComputedStyle(scroller);
+      if (style.overflowY === "auto" || style.overflowY === "scroll") break;
+      scroller = scroller.parentElement;
+    }
+    if (!scroller) return;
+    setIsAwayFromTop(scroller.scrollTop > 160);
+    const onScroll = (): void => {
+      setIsAwayFromTop(scroller.scrollTop > 160);
+      const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      const canPage =
+        scroller.scrollTop > 0 &&
+        scroller.scrollHeight > scroller.clientHeight &&
+        distanceFromBottom <= 100 &&
+        olderRef.current.available &&
+        !olderRef.current.loading;
+      if (canPage) {
+        olderRef.current.showOlder();
+      }
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, [open]);
+
+  const handleJumpToLatest = useCallback((): void => {
+    const node = rootRef.current;
+    if (!node) return;
+    let scroller: HTMLElement | null = node.parentElement;
+    while (scroller) {
+      const style = getComputedStyle(scroller);
+      if (style.overflowY === "auto" || style.overflowY === "scroll") break;
+      scroller = scroller.parentElement;
+    }
+    scroller?.scrollTo({ top: 0, behavior: reducedMotion ? "auto" : "smooth" });
+  }, [reducedMotion]);
 
   const handleJump = useCallback(
     (entry: ActivityWireEntry): void => {
@@ -367,7 +415,7 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
   );
 
   return (
-    <>
+    <div ref={rootRef} className="relative flex flex-col gap-3">
       <GuildPanel
         as="section"
         variant="vellum"
@@ -516,6 +564,19 @@ export function ActivityFeed({ active: open, onFocusSeat, onFocusProject }: Acti
           {t(hasActiveFilter ? "activity.older.filtered" : "activity.older")}
         </GuildButton>
       ) : null}
-    </>
+      {isAwayFromTop ? (
+        <div className="pointer-events-none sticky bottom-2.5 z-20 h-0 overflow-visible">
+          <button
+            type="button"
+            onClick={handleJumpToLatest}
+            aria-label={t("activity.jumpToLatest")}
+            title={t("activity.jumpToLatest")}
+            className="pointer-events-auto absolute bottom-0 left-1/2 inline-flex size-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border border-gold/55 bg-parchment-elevated/90 text-oak shadow-sm backdrop-blur-xs transition-colors hover:border-gold hover:bg-vellum hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+          >
+            <ArrowUp size={15} strokeWidth={2.4} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 }

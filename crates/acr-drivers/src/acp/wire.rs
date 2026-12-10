@@ -990,9 +990,18 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
         "world_list_agents" => &["scope"],
         "world_recent_events" => &["scope", "after_seq", "limit"],
         "board_read" => &["cursor"],
+        "board_list_tasks" => &["status", "include_archived"],
         "board_post" => &["message", "mention_seat_ids", "root_id"],
+        "board_create_task" => &["title", "description_md", "assigned_seat_id"],
         "board_claim_task" => &["task_id", "expected_version"],
-        "board_update_task" => &["task_id", "status", "expected_version"],
+        "board_update_task" => &[
+            "task_id",
+            "status",
+            "title",
+            "description_md",
+            "assigned_seat_id",
+            "expected_version",
+        ],
         "board_pin_artifact" => &["title", "rel_path", "content", "filename", "mime_type"],
         "board_list_artifacts" => &["limit"],
         "board_read_artifact" => &["artifact_id", "start_line", "end_line", "max_bytes"],
@@ -1007,7 +1016,9 @@ pub fn preapproved_world_option(params: &AcpRequestPermissionParams) -> Option<S
             match key {
                 "toolAction" | "toolSummary" => value.is_string(),
                 _ if !known.contains(&key) => false,
-                "include_screenshot" | "multiSelect" | "allowFreeform" => value.is_boolean(),
+                "include_screenshot" | "include_archived" | "multiSelect" | "allowFreeform" => {
+                    value.is_boolean()
+                }
                 "cursor" | "expected_version" | "after_seq" | "limit" | "start_line"
                 | "end_line" | "max_bytes" => value.as_i64().is_some(),
                 "mention_seat_ids" | "options" => value

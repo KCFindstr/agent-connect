@@ -21,6 +21,7 @@ import { InlineApprovalsSection } from "../inspector/InlineApprovalsSection";
 import { BackgroundTasksBar } from "../inspector/BackgroundTasksBar";
 import { LiveTaskListBar } from "../inspector/LiveTaskListBar";
 import { ChatTimeline, useScrollerNearBottom } from "../shared/ChatTimeline";
+import { pendingTurnSince } from "../shared/workSummary";
 import type { PocketChatTarget } from "./pocketStore";
 import { chatTargetKey, usePocketStore } from "./pocketStore";
 
@@ -131,6 +132,18 @@ export function MobileChatTab(): ReactElement {
     [dispatchTarget],
   );
 
+  const podCoordinator = target?.kind === "pod" ? projectCoordinator(snapshot, target.projectId) : null;
+  const activeRuntime = useRuntime(
+    target?.kind === "pod" ? (podCoordinator?.seatId ?? null) : (target?.seatId ?? null),
+  );
+  const pendingSubmittedAt = useGuildStore((state) => (threadKey ? (state.pendingSubmitByThread[threadKey]?.startedAt ?? null) : null));
+  const pendingSince = useMemo(() => {
+    if (!target) return null;
+    if (target.kind === "seat") return pendingTurnSince(entries, activeRuntime, { kind: "seat" }, pendingSubmittedAt);
+    if (target.kind === "child") return pendingTurnSince(entries, activeRuntime, { kind: "child", childId: target.childId }, pendingSubmittedAt);
+    return pendingTurnSince(entries, activeRuntime, { kind: "pod", projectId: target.projectId }, pendingSubmittedAt);
+  }, [target, entries, activeRuntime, pendingSubmittedAt]);
+
   if (!target || !composer) return <p className="py-12 text-center text-[13px] text-ink-muted">{t("chat.empty")}</p>;
   const richContext = target.kind === "pod" ? { projectId: target.projectId } : { projectId: findSeat(snapshot, target.seatId)?.projectId, seatId: target.seatId };
 
@@ -152,6 +165,7 @@ export function MobileChatTab(): ReactElement {
         onLoadOlder={handleLoadOlder}
         onRetryMessage={dispatchTarget ? handleRetryMessage : undefined}
         onEditResendMessage={dispatchTarget ? handleEditResendMessage : undefined}
+        pendingSince={pendingSince}
         className="flex-1"
       />
       {approvalSeatId ? (

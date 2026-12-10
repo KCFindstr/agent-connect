@@ -8,7 +8,7 @@ import { estimateColdWakeTokens, findRuntime, useGuildStore } from "../../stores
 import { CharacterPortraitFrame, GuildBadge, PodShapeGlyph, cx } from "../../ui";
 import { useFormatters } from "./format";
 
-interface TargetSuggestion {
+export interface TargetSuggestion {
   key: string;
   label: string;
   seat: SeatInstance | null;
@@ -21,6 +21,10 @@ interface TargetSuggestionsProps<T extends TargetSuggestion> {
   items: readonly T[];
   /** Heading above `items` when `children` adds more groups (agents, then artifacts, then files). */
   sectionLabel?: string;
+  /** Render inline inside an existing popover container instead of an absolute above-composer menu. */
+  inline?: boolean;
+  /** Hide the title header bar when an outer popover already frames the picker. */
+  hideHeader?: boolean;
   activeIndex: number;
   onHover: (index: number, item: T | null) => void;
   onPick: (item: T) => void;
@@ -42,6 +46,8 @@ export function TargetSuggestions<T extends TargetSuggestion>({
   title,
   items,
   sectionLabel,
+  inline = false,
+  hideHeader = false,
   activeIndex,
   onHover,
   onPick,
@@ -65,11 +71,19 @@ export function TargetSuggestions<T extends TargetSuggestion>({
   }, [activeIndex, activeKey, listId]);
 
   return (
-    <div className="pcr-target-menu pcr-panel pcr-panel--glass absolute inset-x-0 bottom-full z-10 mb-2 overflow-hidden">
-      <div className="pcr-panel-body border-b-2 border-gold/40 px-3 py-1.5">
-        <span className="pcr-display text-[12px] text-ink-soft">{title}</span>
-      </div>
-      <ul ref={listRef} id={listId} role="listbox" aria-label={title} className="pcr-panel-body pcr-scroll max-h-[min(15rem,calc(100dvh-11rem))] overflow-y-auto p-1">
+    <div
+      className={
+        inline
+          ? "overflow-hidden"
+          : "pcr-target-menu pcr-panel pcr-panel--glass absolute inset-x-0 bottom-full z-10 mb-2 overflow-hidden"
+      }
+    >
+      {!hideHeader ? (
+        <div className="pcr-panel-body border-b-2 border-gold/40 px-3 py-1.5">
+          <span className="pcr-display text-[12px] text-ink-soft">{title}</span>
+        </div>
+      ) : null}
+      <ul ref={listRef} id={listId} role="listbox" aria-label={title} className={cx(!inline && "pcr-panel-body", "pcr-scroll max-h-[min(15rem,calc(100dvh-11rem))] overflow-y-auto p-1")}>
         {sectionLabel && items.length > 0 ? <SuggestionSectionLabel>{sectionLabel}</SuggestionSectionLabel> : null}
         {items.map((item, index) => {
           const { seat, pod, key, label } = item;

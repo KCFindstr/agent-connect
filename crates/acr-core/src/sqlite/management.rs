@@ -572,11 +572,6 @@ async fn retire_tx(
         .bind(now.to_rfc3339()).bind(now.timestamp_millis()).bind(seat_id).execute(&mut *conn).await.map_err(storage)?;
     sqlx::query("UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ? WHERE seat_id = ? AND state = 'indeterminate' AND process_ended = 1")
         .bind(now.to_rfc3339()).bind(now.timestamp_millis()).bind(seat_id).execute(&mut *conn).await.map_err(storage)?;
-    sqlx::query("DELETE FROM workspace_waits WHERE seat_id = ?")
-        .bind(seat_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(storage)?;
     sqlx::query("UPDATE seat_instances SET lifecycle_state = 'retired', seat_object_id = NULL, user_paused = 1 WHERE seat_id = ?")
         .bind(seat_id).execute(&mut *conn).await.map_err(storage)?;
     promote_worker_after_departure(conn, seat).await

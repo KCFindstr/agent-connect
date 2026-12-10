@@ -49,7 +49,7 @@ export function createDemoSeatManagement(world: DemoWorld, withSmartAvailability
   const runtimeTemplate = world.snapshot.runtimes[0];
   const requests = new Map<string, { key: string; seatId: string }>();
   const presets = new Map<string, SeatPreset>(defaults.map(([id, name, harness, family, modelId]) => [id, {
-    id, name, builtIn: true, settings: { harness, family, modelId, effort: null, approvalMode: "manual", autonomyMode: "work_focused" },
+    id, name, builtIn: true, settings: { harness, family, modelId, effort: null, approvalMode: "manual", autonomyMode: "living" },
   }]));
   const getPreset = (id: string) => {
     const preset = presets.get(id);

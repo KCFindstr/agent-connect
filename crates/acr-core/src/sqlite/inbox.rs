@@ -791,8 +791,13 @@ async fn deliver(
 ) -> CoreResult<Vec<InboxItem>> {
     let steer = state == InboxState::Steered;
     let rows = sqlx::query(
-        "SELECT i.* FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
+        "SELECT i.id, i.target_seat_id, i.from_seat_id,
+                COALESCE(sender.display_name, i.sender_name) AS sender_name,
+                i.kind, i.text, i.post_id, i.root_id, i.depth, i.created_at_ms,
+                i.state, i.delivered_at_ms, i.delivered_op_id, i.drop_reason
+         FROM agent_inbox i JOIN causal_roots c ON c.root_id = i.root_id
          JOIN seat_instances s ON s.seat_id = i.target_seat_id AND s.project_id = c.project_id
+         LEFT JOIN seat_instances sender ON sender.seat_id = i.from_seat_id
          WHERE i.target_seat_id = ? AND i.state = 'pending'
            AND (NOT ? OR (i.kind != 'notify' AND i.steer_rejected = 0 AND i.wait_reason != 'next_turn' AND c.stopped_at_ms IS NULL))
          ORDER BY (i.root_id IS ?) DESC, i.created_at_ms, i.rowid LIMIT ?",
@@ -984,7 +989,7 @@ pub(super) async fn mention_targets(
     project: &str,
     text: &str,
 ) -> CoreResult<Vec<String>> {
-    if !text.contains('@') {
+    if !text.contains('@') && !text.contains("acr://agent/") {
         return Ok(Vec::new());
     }
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
@@ -1051,6 +1056,19 @@ pub(super) async fn mention_targets(
                 targets.push(id.clone());
             }
         }
+    }
+    // Also recognize stable `acr://agent/<seatId>` links so mentions survive partner renames.
+    let mut rest = text;
+    while let Some(idx) = rest.find("acr://agent/") {
+        let after = &rest[idx + "acr://agent/".len()..];
+        let seat_token: String = after
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .collect();
+        if let Some((id, ..)) = seats.iter().find(|(id, ..)| id == &seat_token) {
+            targets.push(id.clone());
+        }
+        rest = after;
     }
     targets.sort_unstable();
     targets.dedup();

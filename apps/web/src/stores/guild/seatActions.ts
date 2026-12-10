@@ -331,6 +331,12 @@ export function createSeatActions(set: GuildSet, get: GuildGet): GuildSeatAction
           clientRequestId,
         });
         retryIds.delete(retryKey);
+        set((state) => {
+          const entries = Object.entries(state.pendingSubmitByThread).filter(([, rec]) => rec.seatId !== seatId);
+          return entries.length === Object.keys(state.pendingSubmitByThread).length
+            ? state
+            : { pendingSubmitByThread: Object.fromEntries(entries) };
+        });
         if (!interrupted) pushToast({ tone: "info", title: translateCurrent("inspector.interrupt.nothing") });
         void refreshAuthoritative();
       } catch (error) {

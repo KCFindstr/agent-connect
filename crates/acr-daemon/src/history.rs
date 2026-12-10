@@ -126,34 +126,63 @@ impl DaemonHandle {
         if read.quota_recorded {
             return Ok(snapshot.clone());
         }
-        let (provider, source) = match harness {
-            HarnessKind::Codex => ("openai-codex", "codex.account.rate_limits"),
-            HarnessKind::ClaudeCode => ("anthropic", "claude.control.get_usage"),
-            HarnessKind::Acp => ("google", "agy.usage"),
-            HarnessKind::Byok => return Ok(snapshot.clone()),
-        };
-        for window in &snapshot.windows {
-            self.store()
-                .upsert_account_quota(&AccountQuotaRecord {
-                    provider: provider.to_owned(),
-                    account_id: "local".into(),
-                    limit_bucket: window.bucket.clone(),
-                    utilization: window.utilization,
-                    resets_at: window.resets_at,
-                    source: source.to_owned(),
-                    observed_at: snapshot.read_at,
-                    confidence: window.confidence,
-                })
-                .await?;
-        }
-        if !snapshot.windows.is_empty() {
-            let _ = self.events_tx.send(crate::DaemonEvent::LedgerUpdated {
-                ledger: "account_quotas".into(),
-            });
-        }
+        record_provider_usage_windows(self.store(), &self.events_tx, harness, snapshot).await?;
         read.quota_recorded = true;
         Ok(snapshot.clone())
     }
+}
+
+fn safe_quota_bucket_name(bucket: &str) -> bool {
+    let trimmed = bucket.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 80
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_:.".contains(&byte))
+}
+
+/// Persists bounded, validated provider usage windows into `account_quotas` and broadcasts
+/// `LedgerUpdated` when at least one row is written. Shared by manual usage reads, startup health
+/// probes, and post-turn Agy refreshes.
+pub(crate) async fn record_provider_usage_windows(
+    store: &acr_core::sqlite::SqliteStore,
+    events_tx: &tokio::sync::broadcast::Sender<crate::DaemonEvent>,
+    harness: HarnessKind,
+    snapshot: &ProviderUsage,
+) -> CoreResult<bool> {
+    let (provider, source) = match harness {
+        HarnessKind::Codex => ("openai-codex", "codex.account.rate_limits"),
+        HarnessKind::ClaudeCode => ("anthropic", "claude.control.get_usage"),
+        HarnessKind::Acp => ("google", "agy.usage"),
+        HarnessKind::Byok => return Ok(false),
+    };
+    let mut wrote_any = false;
+    for window in snapshot
+        .windows
+        .iter()
+        .filter(|window| safe_quota_bucket_name(&window.bucket))
+        .take(64)
+    {
+        store
+            .upsert_account_quota(&AccountQuotaRecord {
+                provider: provider.to_owned(),
+                account_id: "local".into(),
+                limit_bucket: window.bucket.clone(),
+                utilization: window.utilization,
+                resets_at: window.resets_at,
+                source: source.to_owned(),
+                observed_at: snapshot.read_at,
+                confidence: window.confidence,
+            })
+            .await?;
+        wrote_any = true;
+    }
+    if wrote_any {
+        let _ = events_tx.send(crate::DaemonEvent::LedgerUpdated {
+            ledger: "account_quotas".into(),
+        });
+    }
+    Ok(wrote_any)
 }
 
 pub(crate) struct CachedProviderUsage {

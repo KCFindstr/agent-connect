@@ -190,10 +190,10 @@ export function nextIdlePauseS(seatId: SeatId, step: number): number {
   return IDLE_MIN_PAUSE_S + unitInterval(seatId, step + 97) * (IDLE_MAX_PAUSE_S - IDLE_MIN_PAUSE_S);
 }
 
-/** Strict eligibility gate for cozy idle strolling. An errand may also run during the agent's own turn or after the turn settles to cold idle. */
+/** Strict eligibility gate for cozy idle strolling (Living-only) and work errands (any autonomy mode). */
 export function isSeatIdleEligible(seat: IdleSeatInput, reduceMotion: boolean, errand = false): boolean {
   if (reduceMotion) return false;
-  if (seat.autonomyMode !== "living") return false;
+  if (!errand && seat.autonomyMode !== "living") return false;
   if (seat.lifecycleState === "retired" || seat.userPaused) return false;
   if (
     seat.derivedAnimation !== "ready_hot" &&
@@ -1466,6 +1466,8 @@ export class IdleLifePlanner {
         state.spot = null;
         state.path = [];
         state.visitsThisTrip = 0;
+        state.errand = false;
+        state.errandArrived = false;
         state.step += 1;
         state.timerS = nextIdleWaitS(seat.seatId, state.step);
         directives.set(seat.seatId, { kind: "none" });
@@ -1478,6 +1480,8 @@ export class IdleLifePlanner {
         state.spot = null;
         state.path = [];
         state.visitsThisTrip = 0;
+        state.errand = false;
+        state.errandArrived = false;
         state.step += 1;
         state.timerS = nextIdleWaitS(seat.seatId, state.step);
       }

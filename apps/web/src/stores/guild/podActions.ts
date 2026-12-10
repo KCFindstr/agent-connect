@@ -526,6 +526,18 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       }
     },
 
+    loadWhiteboardPostsPage: async (projectId, options) => {
+      const origin = captureScopeOrigin(get);
+      try {
+        const page = await origin.client.getWhiteboardPostsPage(projectId, options);
+        if (!isScopeOriginActive(get, origin)) return null;
+        return page;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) reportError(error);
+        return null;
+      }
+    },
+
     postWhiteboardMessage: async (projectId, contentMd, mentionSeatIds) => {
       const trimmed = contentMd.trim();
       if (!trimmed || !guildBoardWritable(projectId)) return false;
@@ -550,17 +562,93 @@ export function createPodActions(set: GuildSet, get: GuildGet): GuildPodActions 
       }
     },
 
-    createWhiteboardTask: async (projectId, title, descriptionMd = "") => {
+    createWhiteboardTask: async (projectId, title, descriptionMd = "", claimedBySeatId = null) => {
       if (!title.trim() || !guildBoardWritable(projectId)) return false;
       const origin = captureScopeOrigin(get);
       try {
-        const task = await origin.client.createWhiteboardTask({ projectId, title: title.trim(), descriptionMd });
+        const task = await origin.client.createWhiteboardTask({
+          projectId,
+          title: title.trim(),
+          descriptionMd,
+          ...(claimedBySeatId ? { claimedBySeatId } : {}),
+        });
         if (!isScopeOriginActive(get, origin)) return false;
         updateBoard(projectId, (board) => withTask(board, task));
         return true;
       } catch (error) {
         if (isScopeOriginActive(get, origin)) reportError(error);
         return false;
+      }
+    },
+
+    updateWhiteboardTask: async (task, patch) => {
+      if (!get().capabilities.whiteboardTaskTransition) {
+        reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("errors.unsupported", { operation: translateCurrent("whiteboard.pane.quests") })));
+        return false;
+      }
+      if (!guildBoardWritable(task.projectId)) return false;
+      const origin = captureScopeOrigin(get);
+      try {
+        const next = await origin.client.updateWhiteboardTask({
+          taskId: task.taskId,
+          expectedVersion: task.version,
+          ...patch,
+        });
+        if (!isScopeOriginActive(get, origin)) return false;
+        updateBoard(task.projectId, (board) => withTask(board, next));
+        return true;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) {
+          reportError(error);
+          void get().refreshWhiteboard(task.projectId);
+        }
+        return false;
+      }
+    },
+
+    deleteWhiteboardTask: async (task) => {
+      if (!get().capabilities.whiteboardTaskTransition) {
+        reportError(new DaemonClientError("SERVICE_UNAVAILABLE", translateCurrent("errors.unsupported", { operation: translateCurrent("whiteboard.pane.quests") })));
+        return false;
+      }
+      if (!guildBoardWritable(task.projectId)) return false;
+      const origin = captureScopeOrigin(get);
+      try {
+        await origin.client.deleteWhiteboardTask({
+          taskId: task.taskId,
+          expectedVersion: task.version,
+        });
+        if (!isScopeOriginActive(get, origin)) return false;
+        updateBoard(task.projectId, (board) => ({
+          ...board,
+          tasks: board.tasks.filter((candidate) => candidate.taskId !== task.taskId),
+        }));
+        return true;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) {
+          reportError(error);
+          void get().refreshWhiteboard(task.projectId);
+        }
+        return false;
+      }
+    },
+
+    sendWhiteboardTasksToOwners: async (projectId, taskIds) => {
+      if (!taskIds.length || !guildBoardWritable(projectId)) return null;
+      const origin = captureScopeOrigin(get);
+      try {
+        const result = await origin.client.sendWhiteboardTasksToOwners({
+          projectId,
+          taskIds: [...taskIds],
+        });
+        if (!isScopeOriginActive(get, origin)) return null;
+        if (result.sentTaskCount > 0) {
+          void get().refreshWhiteboard(projectId);
+        }
+        return result;
+      } catch (error) {
+        if (isScopeOriginActive(get, origin)) reportError(error);
+        return null;
       }
     },
 

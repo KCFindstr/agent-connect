@@ -12,8 +12,8 @@ import type {
   CompanionProjectSummary, CompanionWsEvent, DaemonEvent, LiveTaskList, TaskListItemStatus, BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskSummary, AutonomyMode, DeviceGrant, EnrollDeviceResponse, FourLedgersSnapshot,
   GuildSettings, HistoryPage, InlineHtmlPreviewHandle, InterruptTurnResponse, OperationAdmissionAck, PendingRequestPayload, ProjectAction,
   ProjectApprovalModeOutcome, PromptAttachment, QueuedPrompt, RemoteApprovalPolicy, RewardEvent,
-  SearchHit, SearchPage, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
-  WhiteboardArtifact, WhiteboardPost, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
+  SearchHit, SearchPage, SendWhiteboardTasksResult, SteerQueuedPromptResult, StoppedChains, UpdateQueuedPromptResult, UsageRow,
+  WhiteboardArtifact, WhiteboardPost, WhiteboardPostsPage, WhiteboardPostResult, WhiteboardSnapshot, WhiteboardTask, WorkspaceFileView,
 } from "@acr/shared-types";
 
 import { isRejectionCode } from "./errors";
@@ -212,7 +212,12 @@ export const isWhiteboardPostResult: Guard<WhiteboardPostResult> = (v): v is Whi
 
 export const isWhiteboardTask: Guard<WhiteboardTask> = (v): v is WhiteboardTask =>
   isRecord(v) && isNeStr(v.taskId) && isNeStr(v.projectId) && isStr(v.title) &&
-  isStr(v.descriptionMd) && isStr(v.status) && isCount(v.version) && isStr(v.updatedAt);
+  isStr(v.descriptionMd) && isStr(v.status) && isCount(v.version) &&
+  (v.assigneeSeenVersion === undefined || isCount(v.assigneeSeenVersion)) && isStr(v.updatedAt);
+
+export const isSendWhiteboardTasksResult: Guard<SendWhiteboardTasksResult> = (v): v is SendWhiteboardTasksResult =>
+  isRecord(v) && isCount(v.sentTaskCount) && arrayOf(isNeStr)(v.sentSeatIds) &&
+  isCount(v.skippedUnassigned) && arrayOf(isNeStr)(v.undeliveredSeatIds);
 
 export const isWhiteboardArtifact: Guard<WhiteboardArtifact> = (v): v is WhiteboardArtifact =>
   isRecord(v) && isNeStr(v.artifactId) && isNeStr(v.projectId) && isStr(v.title) &&
@@ -247,6 +252,13 @@ export function detectExternalHtmlUrls(html: string): boolean {
   const scrubbed = html.replace(XMLNS_W3_RE, "");
   return EXTERNAL_SCHEME_RE.test(scrubbed) || EXTERNAL_PROTO_REL_ATTR_RE.test(scrubbed) || EXTERNAL_PROTO_REL_CSS_RE.test(scrubbed);
 }
+
+export const isWhiteboardPostsPage: Guard<WhiteboardPostsPage> = (v): v is WhiteboardPostsPage =>
+  isRecord(v) && isNeStr(v.projectId) &&
+  (v.channel === null || v.channel === undefined || v.channel === "guild" || v.channel === "native_projection") &&
+  arrayOf(isWhiteboardPost)(v.items) &&
+  (v.nextBeforeSeq === null || isCount(v.nextBeforeSeq)) &&
+  isBool(v.hasMore);
 
 export const isWhiteboardSnapshot: Guard<WhiteboardSnapshot> = (v): v is WhiteboardSnapshot =>
   isRecord(v) && isNeStr(v.projectId) && isBool(v.hasPhysicalWhiteboard) &&

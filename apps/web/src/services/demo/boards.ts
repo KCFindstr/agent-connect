@@ -1,5 +1,5 @@
 /** Sandbox Whiteboard quests/posts and Guild Master rewards (Ledger 4). */
-import type { ModelCareerView, RewardEvent, SeatId, WhiteboardPost, WhiteboardPostResult, WhiteboardTask } from "@acr/shared-types";
+import type { ModelCareerView, RewardEvent, SeatId, SendWhiteboardTasksResult, WhiteboardPost, WhiteboardPostResult, WhiteboardTask } from "@acr/shared-types";
 
 import { translateCurrent } from "../../i18n";
 import { agentMessage } from "../chatFactory";
@@ -9,8 +9,11 @@ import { seatThreadKey } from "../threadKeys";
 import type {
   AwardRewardArgs,
   CreateWhiteboardTaskArgs,
+  DeleteWhiteboardTaskArgs,
   PostWhiteboardMessageArgs,
+  SendWhiteboardTasksArgs,
   TransitionWhiteboardTaskArgs,
+  UpdateWhiteboardTaskArgs,
   WhiteboardSnapshot,
 } from "../types";
 import { POD_CORE, SEAT_GPT, nowIso } from "./constants";
@@ -84,14 +87,23 @@ export function postDemoWhiteboard(ctx: SandboxContext, args: PostWhiteboardMess
 
 export function createDemoTask(ctx: SandboxContext, args: CreateWhiteboardTaskArgs): WhiteboardTask {
   const board = demoWhiteboard(ctx, args.projectId);
+  const title = args.title.trim();
+  if (!title) throw new DaemonClientError("INVALID_INPUT", "Quest title is required");
+  if (args.claimedBySeatId) {
+    const seat = requireSeat(ctx, args.claimedBySeatId);
+    if (seat.projectId !== args.projectId || seat.lifecycleState !== "active") {
+      throw new DaemonClientError("INVALID_INPUT", "Assignee must be an active seat in this project");
+    }
+  }
   const task: WhiteboardTask = {
     taskId: randomId("task"),
     projectId: args.projectId,
-    title: args.title,
+    title,
     descriptionMd: args.descriptionMd,
     status: "todo",
     version: 1,
-    claimedBySeatId: null,
+    claimedBySeatId: args.claimedBySeatId ?? null,
+    assigneeSeenVersion: 0,
     createdAt: nowIso(),
     updatedAt: nowIso(),
   };
@@ -128,11 +140,23 @@ export function transitionDemoTask(ctx: SandboxContext, args: TransitionWhiteboa
     if (task.version !== args.expectedVersion) {
       throw new DaemonClientError("CONFLICT", `Quest moved to version ${task.version}: refresh and retry`);
     }
+    const nextVersion = task.version + 1;
+    const nextAssignee = args.status === "todo" ? null : args.claimSeatId ?? task.claimedBySeatId;
     const next: WhiteboardTask = {
       ...task,
       status: args.status,
-      version: task.version + 1,
-      claimedBySeatId: args.status === "todo" ? null : args.claimSeatId ?? task.claimedBySeatId,
+      version: nextVersion,
+      claimedBySeatId: nextAssignee,
+      assigneeSeenVersion:
+        nextAssignee === null
+          ? 0
+          : args.claimSeatId && args.claimSeatId === nextAssignee
+            ? nextVersion
+            : nextAssignee !== task.claimedBySeatId
+              ? 0
+              : task.assigneeSeenVersion >= task.version
+                ? nextVersion
+                : task.assigneeSeenVersion,
       updatedAt: nowIso(),
     };
     emitBoard(ctx, { ...board, tasks: board.tasks.map((candidate) => (candidate.taskId === task.taskId ? next : candidate)) });
@@ -140,6 +164,114 @@ export function transitionDemoTask(ctx: SandboxContext, args: TransitionWhiteboa
     return next;
   }
   throw new DaemonClientError("NOT_FOUND", `Unknown quest ${args.taskId}`);
+}
+
+export function updateDemoTask(ctx: SandboxContext, args: UpdateWhiteboardTaskArgs): WhiteboardTask {
+  for (const board of Object.values(ctx.world.whiteboards)) {
+    const task = board.tasks.find((candidate) => candidate.taskId === args.taskId);
+    if (!task) continue;
+    if (task.version !== args.expectedVersion) {
+      throw new DaemonClientError("CONFLICT", `Quest moved to version ${task.version}: refresh and retry`);
+    }
+    const nextTitle = args.title === undefined ? task.title : args.title.trim();
+    if (!nextTitle) throw new DaemonClientError("INVALID_INPUT", "Quest title is required");
+    let nextAssignee = task.claimedBySeatId;
+    if (args.claimedBySeatId !== undefined) {
+      if (args.claimedBySeatId === null) {
+        nextAssignee = null;
+      } else {
+        const seat = requireSeat(ctx, args.claimedBySeatId);
+        if (seat.projectId !== task.projectId || seat.lifecycleState !== "active") {
+          throw new DaemonClientError("INVALID_INPUT", "Assignee must be an active seat in this project");
+        }
+        nextAssignee = seat.seatId;
+      }
+    }
+    const nextDesc = args.descriptionMd === undefined ? task.descriptionMd : args.descriptionMd;
+    const nextVersion = task.version + 1;
+    const assigneeChanged = nextAssignee !== task.claimedBySeatId;
+    const contentChanged = nextTitle !== task.title || nextDesc !== task.descriptionMd;
+    const nextSeen =
+      nextAssignee === null || assigneeChanged
+        ? 0
+        : contentChanged
+          ? task.assigneeSeenVersion
+          : task.assigneeSeenVersion >= task.version
+            ? nextVersion
+            : task.assigneeSeenVersion;
+    const next: WhiteboardTask = {
+      ...task,
+      title: nextTitle,
+      descriptionMd: nextDesc,
+      status: args.status ?? task.status,
+      claimedBySeatId: nextAssignee,
+      assigneeSeenVersion: nextSeen,
+      version: nextVersion,
+      updatedAt: nowIso(),
+    };
+    emitBoard(ctx, { ...board, tasks: board.tasks.map((candidate) => (candidate.taskId === task.taskId ? next : candidate)) });
+    return next;
+  }
+  throw new DaemonClientError("NOT_FOUND", `Unknown quest ${args.taskId}`);
+}
+
+export function deleteDemoTask(ctx: SandboxContext, args: DeleteWhiteboardTaskArgs): string {
+  for (const board of Object.values(ctx.world.whiteboards)) {
+    const task = board.tasks.find((candidate) => candidate.taskId === args.taskId);
+    if (!task) continue;
+    if (task.version !== args.expectedVersion) {
+      throw new DaemonClientError("CONFLICT", `Quest moved to version ${task.version}: refresh and retry`);
+    }
+    emitBoard(ctx, { ...board, tasks: board.tasks.filter((candidate) => candidate.taskId !== task.taskId) });
+    return task.projectId;
+  }
+  throw new DaemonClientError("NOT_FOUND", `Unknown quest ${args.taskId}`);
+}
+
+export function sendDemoTasksToOwners(ctx: SandboxContext, args: SendWhiteboardTasksArgs): SendWhiteboardTasksResult {
+  const board = demoWhiteboard(ctx, args.projectId);
+  const requested = new Set(args.taskIds);
+  if (requested.size === 0) {
+    throw new DaemonClientError("INVALID_INPUT", "Select at least one quest to send");
+  }
+  let skippedUnassigned = 0;
+  const byOwner = new Map<SeatId, WhiteboardTask[]>();
+  for (const task of board.tasks) {
+    if (!requested.has(task.taskId) || task.status === "archived") continue;
+    if (!task.claimedBySeatId) {
+      skippedUnassigned += 1;
+      continue;
+    }
+    const list = byOwner.get(task.claimedBySeatId) ?? [];
+    list.push(task);
+    byOwner.set(task.claimedBySeatId, list);
+  }
+  const sentSeatIds: SeatId[] = [];
+  const seenIds = new Set<string>();
+  let sentTaskCount = 0;
+  for (const [seatId, tasks] of byOwner) {
+    const seat = requireSeat(ctx, seatId);
+    wakeSeatIfSleeping(ctx, seatId);
+    sentSeatIds.push(seatId);
+    sentTaskCount += tasks.length;
+    for (const task of tasks) seenIds.add(task.taskId);
+    const summary = tasks.map((task) => `- ${task.title} (${task.taskId})`).join("\n");
+    ctx.scheduler.after(900, () => {
+      ctx.scheduler.upsertChat(
+        seatThreadKey(seatId),
+        agentMessage(seatId, seat.displayName, `Received ${tasks.length} whiteboard task(s):\n${summary}`),
+      );
+    });
+  }
+  if (seenIds.size > 0) {
+    emitBoard(ctx, {
+      ...board,
+      tasks: board.tasks.map((task) =>
+        seenIds.has(task.taskId) ? { ...task, assigneeSeenVersion: task.version } : task,
+      ),
+    });
+  }
+  return { sentTaskCount, sentSeatIds, skippedUnassigned, undeliveredSeatIds: [] };
 }
 
 function updateCareer(careers: ModelCareerView[], event: RewardEvent): ModelCareerView[] {

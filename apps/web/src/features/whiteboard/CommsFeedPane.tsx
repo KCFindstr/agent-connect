@@ -3,31 +3,67 @@
  * filter, and the human post composer. In `native_team` mode the pane is the read-only Native Board
  * View: the banner explains it and the Guild composer is not offered (P1-10).
  */
-import type { ProjectPod, SeatInstance } from "@acr/shared-types";
-import { LockKeyhole, Radio } from "lucide-react";
-import type { ReactElement } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import type { CampusSnapshot, ProjectPod, SeatInstance } from "@acr/shared-types";
+import { ArrowDown, Loader2, LockKeyhole, Radio } from "lucide-react";
+import type { MouseEvent, ReactElement } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { useReducedMotion } from "../../hooks";
 import type { WhiteboardFeedPost } from "../../services/types";
 import { useI18n } from "../../i18n";
 import type { WhiteboardSnapshot } from "../../services";
-import { useGuildStore } from "../../stores";
+import { useGuildStore, useUiStore } from "../../stores";
 import { CharacterPortraitFrame, GuildAssetIcon, GuildBadge, cx } from "../../ui";
 import type { FilterPillItem } from "../shared/FilterPills";
 import { FilterPills } from "../shared/FilterPills";
 import { useFormatters } from "../shared/format";
 import { IsolatedLabel } from "../shared/bidiSafe";
 import { MarkdownLite } from "../shared/MarkdownLite";
+import { parseMarkdown } from "../shared/markdownParser";
+import { collectMarkdownRefs, resolveMarkdownRefs } from "../shared/markdownRefs";
+import { AgentChip } from "../shared/RichChips";
+import { openRichTarget } from "../workbench/openRichTarget";
 import { WhiteboardComposer } from "./WhiteboardComposer";
 
 type ChannelFilter = "all" | "guild" | "native";
 
-function PostCard({ post, author, seatsById }: { post: WhiteboardFeedPost; author: SeatInstance | null; seatsById: ReadonlyMap<string, SeatInstance> }): ReactElement {
+function PostCard({
+  post,
+  author,
+  seatsById,
+  snapshot,
+  interactive,
+}: {
+  post: WhiteboardFeedPost;
+  author: SeatInstance | null;
+  seatsById: ReadonlyMap<string, SeatInstance>;
+  snapshot: CampusSnapshot | null;
+  interactive: boolean;
+}): ReactElement {
   const { t, locale } = useI18n();
   const { relative } = useFormatters();
   const undelivered = post.undelivered?.map((id) => seatsById.get(id)?.displayName ?? id) ?? [];
   const native = post.channel === "native_projection";
+  const extraMentionSeatIds = useMemo(() => {
+    if (post.mentionSeatIds.length === 0) return [];
+    const doc = parseMarkdown(post.contentMd);
+    const refs = collectMarkdownRefs(doc.blocks);
+    if (refs.mentions.length === 0 && refs.agentSeatIds.length === 0) return post.mentionSeatIds;
+    const resolved = resolveMarkdownRefs(refs, snapshot, {}, post.projectId);
+    const shown = new Set<string>(refs.agentSeatIds);
+    for (const ref of resolved.mentions.values()) shown.add(ref.seatId);
+    for (const ref of resolved.agents.values()) shown.add(ref.seatId);
+    return post.mentionSeatIds.filter((seatId) => !shown.has(seatId));
+  }, [post.contentMd, post.mentionSeatIds, post.projectId, snapshot]);
+  const openMentionedAgent = useCallback(
+    (seatId: string, name: string) => (event: MouseEvent<HTMLElement>) => {
+      void openRichTarget(
+        { kind: "agent", seatId },
+        { openBeside: event.shiftKey, projectId: post.projectId, title: name },
+      );
+    },
+    [post.projectId],
+  );
   return (
     <li
       className={cx(
@@ -69,15 +105,23 @@ function PostCard({ post, author, seatsById }: { post: WhiteboardFeedPost; autho
             {t("whiteboard.undelivered", { agents: new Intl.ListFormat(locale).format(undelivered) })}
           </p>
         ) : null}
-        {post.mentionSeatIds.length > 0 ? (
+        {extraMentionSeatIds.length > 0 ? (
           <ul aria-label={t("whiteboard.mentions")} className="flex flex-wrap gap-1">
-            {post.mentionSeatIds.map((seatId) => (
-              <li key={seatId} className="max-w-full">
-                <GuildBadge size="sm" tone="sky" variant="outline" className="max-w-full">
-                  <span className="min-w-0 truncate">@{seatsById.get(seatId)?.displayName ?? seatId}</span>
-                </GuildBadge>
-              </li>
-            ))}
+            {extraMentionSeatIds.map((seatId) => {
+              const seat = seatsById.get(seatId) ?? null;
+              const name = seat?.displayName ?? seatId;
+              return (
+                <li key={seatId} className="max-w-full">
+                  <AgentChip
+                    label={name}
+                    modelFamily={seat?.canonicalModelFamily ?? null}
+                    interactive={interactive}
+                    onOpen={openMentionedAgent(seatId, name)}
+                    title={`${t("richOutput.link.openAgent", { name })}\n${t("richOutput.link.shiftClickBeside")}`}
+                  />
+                </li>
+              );
+            })}
           </ul>
         ) : null}
       </div>
@@ -90,26 +134,173 @@ export interface CommsFeedPaneProps {
   board: WhiteboardSnapshot | undefined;
 }
 
+const SNAPSHOT_POST_CAP = 100;
+const PAGE_SIZE = 40;
+const AWAY_THRESHOLD_PX = 120;
+const TOP_LOAD_THRESHOLD_PX = 80;
+
 export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement {
   const { t } = useI18n();
   const reducedMotion = useReducedMotion();
-  const seats = useGuildStore((state) => state.snapshot?.seats);
+  const snapshot = useGuildStore((state) => state.snapshot);
+  const interactive = useUiStore((state) => state.workbenchHosted);
+  const loadWhiteboardPostsPage = useGuildStore((state) => state.loadWhiteboardPostsPage);
   const nativeTeam = pod.collaborationMode === "native_team";
   const [filter, setFilter] = useState<ChannelFilter>(nativeTeam ? "native" : "all");
+  // Track older history and exhaustion per channel so an older native post in "All" never skips unpaged guild posts.
+  const [olderGuildPosts, setOlderGuildPosts] = useState<WhiteboardFeedPost[]>([]);
+  const [olderNativePosts, setOlderNativePosts] = useState<WhiteboardFeedPost[]>([]);
+  const [exhaustedGuild, setExhaustedGuild] = useState(false);
+  const [exhaustedNative, setExhaustedNative] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [isAwayFromBottom, setIsAwayFromBottom] = useState(false);
+  const [unreadWhileAway, setUnreadWhileAway] = useState(0);
+  const scrollerRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
-  const seatsById = useMemo(() => new Map((seats ?? []).map((seat) => [seat.seatId, seat])), [seats]);
+  const nearBottomRef = useRef(true);
+  const lastNewestSeqRef = useRef<number | null>(null);
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const seatsById = useMemo(() => new Map((snapshot?.seats ?? []).map((seat) => [seat.seatId, seat])), [snapshot?.seats]);
   const guildPosts = board?.guildPosts ?? [];
   const nativePosts = board?.nativeProjectionPosts ?? [];
 
-  const posts = useMemo(() => {
-    const pool = filter === "guild" ? guildPosts : filter === "native" ? nativePosts : [...guildPosts, ...nativePosts];
-    return [...pool].sort((a, b) => a.seq - b.seq);
-  }, [filter, guildPosts, nativePosts]);
-  const lastId = posts.at(-1)?.postId;
+  useEffect(() => {
+    setOlderGuildPosts([]);
+    setOlderNativePosts([]);
+    setExhaustedGuild(false);
+    setExhaustedNative(false);
+    setLoadingOlder(false);
+    setIsAwayFromBottom(false);
+    setUnreadWhileAway(0);
+    nearBottomRef.current = true;
+    lastNewestSeqRef.current = null;
+  }, [pod.id]);
 
   useEffect(() => {
+    setIsAwayFromBottom(false);
+    setUnreadWhileAway(0);
+    nearBottomRef.current = true;
+    lastNewestSeqRef.current = null;
+  }, [filter]);
+
+  const mergedGuildPosts = useMemo(() => {
+    const byId = new Map<string, WhiteboardFeedPost>();
+    for (const post of olderGuildPosts) byId.set(post.postId, post);
+    for (const post of guildPosts) byId.set(post.postId, post);
+    return [...byId.values()].sort((a, b) => a.seq - b.seq);
+  }, [guildPosts, olderGuildPosts]);
+
+  const mergedNativePosts = useMemo(() => {
+    const byId = new Map<string, WhiteboardFeedPost>();
+    for (const post of olderNativePosts) byId.set(post.postId, post);
+    for (const post of nativePosts) byId.set(post.postId, post);
+    return [...byId.values()].sort((a, b) => a.seq - b.seq);
+  }, [nativePosts, olderNativePosts]);
+
+  const oldestGuildSeq = mergedGuildPosts[0]?.seq ?? null;
+  const oldestNativeSeq = mergedNativePosts[0]?.seq ?? null;
+  const hasMoreGuild = !exhaustedGuild && guildPosts.length >= SNAPSHOT_POST_CAP && oldestGuildSeq !== null;
+  const hasMoreNative = !exhaustedNative && nativePosts.length >= SNAPSHOT_POST_CAP && oldestNativeSeq !== null;
+  const hasMoreOlder = filter === "guild" ? hasMoreGuild : filter === "native" ? hasMoreNative : hasMoreGuild || hasMoreNative;
+
+  // In "All" view, hold back older posts from a non-lagging channel until the lagging channel pages past them so no gap appears.
+  const allViewFloor = useMemo(() => {
+    const gFloor = hasMoreGuild ? oldestGuildSeq : null;
+    const nFloor = hasMoreNative ? oldestNativeSeq : null;
+    if (gFloor !== null && nFloor !== null) return Math.max(gFloor, nFloor);
+    return gFloor ?? nFloor;
+  }, [hasMoreGuild, hasMoreNative, oldestGuildSeq, oldestNativeSeq]);
+
+  const posts = useMemo(() => {
+    if (filter === "guild") return mergedGuildPosts;
+    if (filter === "native") return mergedNativePosts;
+    const combined = [...mergedGuildPosts, ...mergedNativePosts];
+    const contiguous = allViewFloor !== null ? combined.filter((post) => post.seq >= allViewFloor) : combined;
+    return contiguous.sort((a, b) => a.seq - b.seq);
+  }, [allViewFloor, filter, mergedGuildPosts, mergedNativePosts]);
+
+  const newestSeq = posts.at(-1)?.seq ?? null;
+
+  const handleLoadOlder = useCallback(async (): Promise<void> => {
+    const fetchGuild =
+      hasMoreGuild &&
+      oldestGuildSeq !== null &&
+      (filter === "guild" ||
+        (filter === "all" && (!hasMoreNative || oldestNativeSeq === null || oldestGuildSeq >= oldestNativeSeq)));
+    const fetchNative =
+      hasMoreNative &&
+      oldestNativeSeq !== null &&
+      (filter === "native" ||
+        (filter === "all" && (!hasMoreGuild || oldestGuildSeq === null || oldestNativeSeq >= oldestGuildSeq)));
+    if (loadingOlder || (!fetchGuild && !fetchNative)) return;
+    const scroller = scrollerRef.current;
+    if (scroller) {
+      prependAnchorRef.current = { scrollHeight: scroller.scrollHeight, scrollTop: scroller.scrollTop };
+    }
+    setLoadingOlder(true);
+    const [guildPage, nativePage] = await Promise.all([
+      fetchGuild ? loadWhiteboardPostsPage(pod.id, { channel: "guild", beforeSeq: oldestGuildSeq, limit: PAGE_SIZE }) : Promise.resolve(null),
+      fetchNative ? loadWhiteboardPostsPage(pod.id, { channel: "native_projection", beforeSeq: oldestNativeSeq, limit: PAGE_SIZE }) : Promise.resolve(null),
+    ]);
+    setLoadingOlder(false);
+    if (!guildPage && !nativePage) {
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (guildPage) {
+      if (guildPage.items.length > 0) setOlderGuildPosts((prev) => [...guildPage.items, ...prev]);
+      if (!guildPage.hasMore) setExhaustedGuild(true);
+    }
+    if (nativePage) {
+      if (nativePage.items.length > 0) setOlderNativePosts((prev) => [...nativePage.items, ...prev]);
+      if (!nativePage.hasMore) setExhaustedNative(true);
+    }
+  }, [filter, hasMoreGuild, hasMoreNative, loadWhiteboardPostsPage, loadingOlder, oldestGuildSeq, oldestNativeSeq, pod.id]);
+
+  // Preserve viewport position when older posts are prepended at the top.
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const scroller = scrollerRef.current;
+    if (!anchor || !scroller) return;
+    prependAnchorRef.current = null;
+    const delta = scroller.scrollHeight - anchor.scrollHeight;
+    if (delta > 0) {
+      scroller.scrollTop = anchor.scrollTop + delta;
+    }
+  }, [olderGuildPosts, olderNativePosts]);
+
+  useEffect(() => {
+    if (newestSeq === null) return;
+    const prev = lastNewestSeqRef.current;
+    lastNewestSeqRef.current = newestSeq;
+    if (prev === null || nearBottomRef.current) {
+      endRef.current?.scrollIntoView({ block: "end", behavior: prev === null || reducedMotion ? "auto" : "smooth" });
+      setUnreadWhileAway(0);
+    } else if (newestSeq > prev) {
+      const added = posts.filter((post) => post.seq > prev).length;
+      if (added > 0) setUnreadWhileAway((count) => count + added);
+    }
+  }, [newestSeq, posts, reducedMotion]);
+
+  const handleScroll = useCallback((): void => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    const away = distanceFromBottom > AWAY_THRESHOLD_PX;
+    nearBottomRef.current = !away;
+    setIsAwayFromBottom(away);
+    if (!away) setUnreadWhileAway(0);
+    if (scroller.scrollTop <= TOP_LOAD_THRESHOLD_PX && hasMoreOlder && !loadingOlder) {
+      void handleLoadOlder();
+    }
+  }, [handleLoadOlder, hasMoreOlder, loadingOlder]);
+
+  const handleJumpToBottom = useCallback((): void => {
+    nearBottomRef.current = true;
+    setIsAwayFromBottom(false);
+    setUnreadWhileAway(0);
     endRef.current?.scrollIntoView({ block: "end", behavior: reducedMotion ? "auto" : "smooth" });
-  }, [lastId, reducedMotion]);
+  }, [reducedMotion]);
 
   const filters: FilterPillItem<ChannelFilter>[] = [
     { id: "all", label: t("whiteboard.filter.all"), count: guildPosts.length + nativePosts.length },
@@ -130,17 +321,73 @@ export function CommsFeedPane({ pod, board }: CommsFeedPaneProps): ReactElement 
           </div>
         </div>
       ) : null}
-      <div className="pcr-scroll min-h-[10rem] flex-1 overflow-y-auto px-1">
-        {posts.length === 0 ? (
-          <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : t("whiteboard.empty")}</p>
-        ) : (
-          <ol aria-label={t("whiteboard.pane.comms")} className="flex flex-col gap-2">
-            {posts.map((post) => (
-              <PostCard key={post.postId} post={post} author={post.authorSeatId ? (seatsById.get(post.authorSeatId) ?? null) : null} seatsById={seatsById} />
-            ))}
-          </ol>
-        )}
-        <div ref={endRef} aria-hidden="true" />
+      <div className="relative flex min-h-[10rem] flex-1 flex-col overflow-hidden">
+        <div ref={scrollerRef} onScroll={handleScroll} className="pcr-scroll min-h-0 flex-1 overflow-y-auto px-1">
+          {hasMoreOlder || loadingOlder ? (
+            <div className="flex justify-center py-1.5">
+              {loadingOlder ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-gold/35 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-muted">
+                  <Loader2 size={12} aria-hidden="true" className="animate-spin text-oak" />
+                  <span>{t("chat.timeline.loadingOlder")}</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleLoadOlder()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-gold/50 bg-parchment-elevated px-3 py-1 text-[11px] font-bold text-ink-soft transition-colors hover:border-gold hover:bg-vellum hover:text-ink"
+                >
+                  <span>{t("chat.timeline.loadOlder")}</span>
+                </button>
+              )}
+            </div>
+          ) : null}
+          {posts.length === 0 ? (
+            <p className="py-10 text-center text-[13px] text-ink-muted">{filter === "native" ? t("whiteboard.feedEmptyNative") : t("whiteboard.empty")}</p>
+          ) : (
+            <ol aria-label={t("whiteboard.pane.comms")} className="flex flex-col gap-2">
+              {posts.map((post) => (
+                <PostCard
+                  key={post.postId}
+                  post={post}
+                  author={post.authorSeatId ? (seatsById.get(post.authorSeatId) ?? null) : null}
+                  seatsById={seatsById}
+                  snapshot={snapshot}
+                  interactive={interactive}
+                />
+              ))}
+            </ol>
+          )}
+          <div ref={endRef} aria-hidden="true" />
+        </div>
+        {isAwayFromBottom ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-2.5 z-20 flex justify-center">
+            <button
+              type="button"
+              onClick={handleJumpToBottom}
+              aria-label={
+                unreadWhileAway > 0
+                  ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
+                  : t("chat.timeline.jumpToBottom")
+              }
+              title={
+                unreadWhileAway > 0
+                  ? t("chat.timeline.jumpToBottomUnread", { count: unreadWhileAway })
+                  : t("chat.timeline.jumpToBottom")
+              }
+              className="pointer-events-auto relative inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-gold/55 bg-parchment-elevated/90 text-oak shadow-sm backdrop-blur-xs transition-colors hover:border-gold hover:bg-vellum hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky/50"
+            >
+              <ArrowDown size={15} strokeWidth={2.4} aria-hidden="true" />
+              {unreadWhileAway > 0 ? (
+                <span
+                  aria-hidden="true"
+                  className="pcr-pill-sky pointer-events-none absolute -end-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9.5px] leading-none font-extrabold ring-1 ring-parchment-elevated"
+                >
+                  {unreadWhileAway > 9 ? "9+" : unreadWhileAway}
+                </span>
+              ) : null}
+            </button>
+          </div>
+        ) : null}
       </div>
       {nativeTeam ? null : <WhiteboardComposer projectId={pod.id} />}
     </div>

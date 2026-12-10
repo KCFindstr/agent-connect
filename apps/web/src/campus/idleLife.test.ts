@@ -95,6 +95,8 @@ export function runIdleLifeTests(): { passed: number } {
     assert(!isSeatIdleEligible(baseSeat(), true), "reduceMotion blocks strolling");
     assert(!isSeatIdleEligible(baseSeat({ autonomyMode: "work_focused" }), false), "work_focused never strolls");
     assert(!isSeatIdleEligible(baseSeat({ autonomyMode: "silent" }), false), "silent never strolls");
+    assert(isSeatIdleEligible(baseSeat({ autonomyMode: "work_focused", derivedAnimation: "running_turn", hasActiveTurn: true }), false, true), "work_focused is eligible for work errands");
+    assert(isSeatIdleEligible(baseSeat({ autonomyMode: "silent", derivedAnimation: "running_turn", hasActiveTurn: true }), false, true), "silent is eligible for work errands");
     assert(!isSeatIdleEligible(baseSeat({ lifecycleState: "retired" }), false), "retired seat never strolls");
     assert(!isSeatIdleEligible(baseSeat({ userPaused: true }), false), "paused seat never strolls");
     assert(!isSeatIdleEligible(baseSeat({ derivedAnimation: "running_turn" }), false), "running_turn never strolls");
@@ -1224,7 +1226,6 @@ export function runIdleLifeTests(): { passed: number } {
 
     for (const [label, seat, options] of [
       ["an open approval", { ...working, hasPendingApproval: true }, { reduceMotion: false }],
-      ["work-focused mode", { ...working, autonomyMode: "work_focused" as const }, { reduceMotion: false }],
       ["a pause", { ...working, userPaused: true }, { reduceMotion: false }],
       ["reduced motion", working, { reduceMotion: true }],
       ["wandering turned off", working, { reduceMotion: false, wanderingEnabled: false }],
@@ -1235,6 +1236,32 @@ export function runIdleLifeTests(): { passed: number } {
       assert(p.update(0.1, [seat], world, options).get("seat-gemini")?.kind !== "stroll", `${label} blocks an errand`);
       p.update(ERRAND_REQUEST_TTL_S, [seat], world, options);
       assert(p.update(0.1, [working], world, { reduceMotion: false }).get("seat-gemini")?.kind === "none", `${label}: a blocked errand is dropped, not played late`);
+    }
+
+    // Work-Focused and Silent seats take work errands (e.g. board tool -> whiteboard) while idle strolls stay off.
+    const loungeWorld: IdleWorldContext = {
+      walkable: makeWorld([]).walkable,
+      blocked: new Set(),
+      spots: [{ objectId: "obj-sofa", assetId: "prop_sofa", tile: { gx: 2, gz: 6 }, point: { gx: 2.5, gz: 6.5 }, faceDir: { gx: 0, gz: 1 } }],
+      errandSpots: [board],
+    };
+    for (const mode of ["work_focused", "silent"] as const) {
+      const wfIdle = baseSeat({ autonomyMode: mode });
+      const wfWorking = { ...working, autonomyMode: mode };
+      const wfPlanner = new IdleLifePlanner();
+      for (let t = 0; t < 40; t += 1) {
+        assert(wfPlanner.update(1, [wfIdle], loungeWorld, { reduceMotion: false }).get("seat-gemini")?.kind === "none", `${mode} seat never starts idle strolls before work`);
+      }
+      wfPlanner.requestErrand("seat-gemini", { kind: "objects", objectIds: ["board"] });
+      const wfGo = wfPlanner.update(0.1, [wfWorking], loungeWorld, { reduceMotion: false }).get("seat-gemini");
+      assert(wfGo?.kind === "stroll" && wfGo.objectId === "board" && wfGo.speedMultiplier === 1, `${mode} seat walks to whiteboard for a work errand`);
+      const wfThere = { ...wfWorking, pos: { gx: 6.5, gz: 2.5 } };
+      assert(wfPlanner.update(ERRAND_PAUSE_S + 1, [wfThere], loungeWorld, { reduceMotion: false }).get("seat-gemini")?.kind === "return_home", `${mode} seat returns straight home after work errand`);
+      wfPlanner.update(0.1, [wfIdle], loungeWorld, { reduceMotion: false });
+      assert(!wfPlanner.isOnErrand("seat-gemini"), `${mode} seat clears errand state upon reaching home`);
+      for (let t = 0; t < 40; t += 1) {
+        assert(wfPlanner.update(1, [wfIdle], loungeWorld, { reduceMotion: false }).get("seat-gemini")?.kind === "none", `${mode} seat stays off idle strolls after work errand`);
+      }
     }
 
     const called = new IdleLifePlanner();

@@ -12,7 +12,7 @@ import { childThreadKey, seatThreadKey } from "../../services";
 import { findPod, useChatThread, useGuildStore, useUiStore, type InspectorTab } from "../../stores";
 import { INSPECTOR_TAB_KIND } from "../../stores/uiStore";
 import { CharacterPortraitFrame, GuildBadge, GuildButton, GuildModal, GuildPopover, cx, pushToast } from "../../ui";
-import { useSeatModelLabel } from "../agents";
+import { SeatModelButton } from "../agents";
 import { buildExportFilename, downloadMarkdownFile, formatConversationMarkdown } from "../shared/exportConversation";
 import { SEAT_LIVE_STATE_DOT, SEAT_LIVE_STATE_LABEL, seatLiveState } from "../shared/seatLiveState";
 import type { WorkbenchTabKind } from "../workbench/workbenchTypes";
@@ -36,7 +36,6 @@ export function InspectorChromeTitle({
   const fullDetail = useGuildStore((state) => state.capabilities.runtimeDetail === "full");
   const state = seatLiveState(seat, runtime, child, fullDetail);
   const stateLabel = t(SEAT_LIVE_STATE_LABEL[state]);
-  const modelLabel = useSeatModelLabel(seat);
   const chipTitle = child ? t("inspector.childOf", { name: seat.displayName }) : `${t(`seat.role.${seat.seatRole}`)} · ${t(`harness.${seat.harness}`)}`;
 
   const name = child?.nickname ?? seat.displayName;
@@ -63,14 +62,22 @@ export function InspectorChromeTitle({
         title={stateLabel}
         className={cx("size-2 flex-none rounded-full ring-[1.5px] ring-parchment-elevated/85", SEAT_LIVE_STATE_DOT[state])}
       />
-      <GuildBadge
-        size="sm"
-        tone={child ? "lavender" : seat.seatRole === "lead" ? "gold" : "sky"}
-        title={chipTitle}
-        className="min-w-0 max-w-[10rem] shrink @max-md:hidden"
-      >
-        <span className="min-w-0 truncate">{child ? child.roleLabel : modelLabel}</span>
-      </GuildBadge>
+      {child ? (
+        <GuildBadge size="sm" tone="lavender" title={chipTitle} className="min-w-0 max-w-[10rem] shrink @max-md:hidden">
+          <span className="min-w-0 truncate">{child.roleLabel}</span>
+        </GuildBadge>
+      ) : (
+        <SeatModelButton
+          key={seat.seatId}
+          seat={seat}
+          size="sm"
+          tone={seat.seatRole === "lead" ? "gold" : "sky"}
+          variant="soft"
+          showIcon={false}
+          title={chipTitle}
+          className="max-w-[10rem] shrink @max-md:hidden"
+        />
+      )}
     </span>
   );
 }

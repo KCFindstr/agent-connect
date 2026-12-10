@@ -14,7 +14,6 @@ import {
   INSPECTOR_MAX_WIDTH_PX,
   INSPECTOR_MIN_WIDTH_PX,
   findRuntime,
-  liveSessionContextFor,
   quotaForSeat,
   useGuildStore,
   useLiveSeats,
@@ -23,6 +22,7 @@ import {
 import { CharacterPortraitFrame, GuildButton, GuildPanel, GuildTooltip, cssVars, cx } from "../../ui";
 import { clampRightDrawerWidth } from "../../ui/lib/drawerBounds";
 import { AddAgentModal } from "../agents";
+import { windowName } from "../stats/quotaMath";
 
 const DRAG_THRESHOLD_PX = 6;
 const LEAD_SIZE = 44;
@@ -38,23 +38,26 @@ interface PartyMemberProps {
 function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): ReactElement {
   const { locale, t } = useI18n();
   const ledgers = useGuildStore((state) => state.ledgers);
-  const context = liveSessionContextFor(ledgers, seat.seatId, runtime);
   const quotaMatch = quotaForSeat(ledgers, seat, allSeats);
   const quota = quotaMatch.kind === "matched" ? quotaMatch.record : null;
   const percent = useMemo(() => new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 6 }), [locale]);
-  const contextUsage = (ratio: number | undefined, fromParent = false): { ratio: number | null; label: string } =>
-    ratio === undefined || !Number.isFinite(ratio)
-      ? { ratio: null, label: t("hud.party.usage.unreported") }
-      : { ratio, label: t(fromParent ? "hud.party.usage.parentContext" : "hud.party.usage.context", { percent: percent.format(ratio) }) };
-  let usage = contextUsage(context?.fillRatio);
+  let usage: { ratio: number | null; label: string } = { ratio: null, label: t("hud.party.usage.unreported") };
   if (quota?.utilization != null && Number.isFinite(quota.utilization)) {
     const bucket = quota.limitBucket;
+    const parsed = windowName(bucket);
     const bucketWindow = /^(\d+)(h|d)$/.exec(bucket);
-    const localizedBucket = bucket === "five_hour" || bucket.endsWith(":five_hour")
-      ? t("hud.party.usage.hours", { count: 5 })
-      : bucketWindow
-        ? t(bucketWindow[2] === "h" ? "hud.party.usage.hours" : "hud.party.usage.days", { count: Number(bucketWindow[1]) })
-        : bucket;
+    const localizedBucket =
+      parsed.span === "5h"
+        ? t("hud.party.usage.hours", { count: 5 })
+        : parsed.span === "7d"
+          ? t("hud.party.usage.days", { count: 7 })
+          : typeof parsed.span === "number"
+            ? parsed.span % 1440 === 0
+              ? t("hud.party.usage.days", { count: parsed.span / 1440 })
+              : t("hud.party.usage.hours", { count: Math.max(1, Math.round(parsed.span / 60)) })
+            : bucketWindow
+              ? t(bucketWindow[2] === "h" ? "hud.party.usage.hours" : "hud.party.usage.days", { count: Number(bucketWindow[1]) })
+              : bucket;
     usage = {
       ratio: quota.utilization,
       label: t("hud.party.usage.quota", { percent: percent.format(quota.utilization), bucket: localizedBucket }),
@@ -193,36 +196,26 @@ function PartyMember({ seat, runtime, allSeats, canvasRef }: PartyMemberProps): 
           />
         </button>
       </GuildTooltip>
-      {children.map((child) => {
-        const childContext = child.nativeThreadId && runtime
-          ? liveSessionContextFor(ledgers, seat.seatId, {
-              ...runtime,
-              fence: { ...runtime.fence, harnessSessionId: child.nativeThreadId },
-            })
-          : null;
-        const childUsage = childContext ? contextUsage(childContext.fillRatio) : contextUsage(context?.fillRatio, true);
-        return (
-          <GuildTooltip key={child.childId} content={t("campus.overlay.subagent", { nickname: child.nickname, role: child.roleLabel }) + " · " + childUsage.label} side="top">
-            <button
-              type="button"
-              aria-label={t("campus.overlay.inspect", { name: child.nickname }) + " · " + childUsage.label}
-              aria-pressed={selectedChildId === child.childId}
-              onClick={() => inspect(child.childId)}
-              className="rounded-full transition-transform hover:-translate-y-0.5"
-            >
-              <CharacterPortraitFrame
-                family={seat.canonicalModelFamily}
-                name={child.nickname}
-                seatRole="worker"
-                animationState={child.pendingApprovalCount > 0 ? "awaiting_approval" : null}
-                size={CHILD_SIZE}
-                utilization={childUsage}
-                showCrown={false}
-              />
-            </button>
-          </GuildTooltip>
-        );
-      })}
+      {children.map((child) => (
+        <GuildTooltip key={child.childId} content={t("campus.overlay.subagent", { nickname: child.nickname, role: child.roleLabel })} side="top">
+          <button
+            type="button"
+            aria-label={t("campus.overlay.inspect", { name: child.nickname })}
+            aria-pressed={selectedChildId === child.childId}
+            onClick={() => inspect(child.childId)}
+            className="rounded-full transition-transform hover:-translate-y-0.5"
+          >
+            <CharacterPortraitFrame
+              family={seat.canonicalModelFamily}
+              name={child.nickname}
+              seatRole="worker"
+              animationState={child.pendingApprovalCount > 0 ? "awaiting_approval" : null}
+              size={CHILD_SIZE}
+              showCrown={false}
+            />
+          </button>
+        </GuildTooltip>
+      ))}
     </li>
   );
 }

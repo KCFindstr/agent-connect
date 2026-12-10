@@ -61,15 +61,18 @@ function task(
   status: WhiteboardTaskStatus,
   claimedBySeatId: SeatId | null,
   descriptionMd: string,
+  seenByAssignee = status !== "todo",
 ): WhiteboardTask {
+  const version = status === "todo" ? 1 : 3;
   return {
     taskId: `task-${projectId}-${index}`,
     projectId,
     title,
     descriptionMd,
     status,
-    version: status === "todo" ? 1 : 3,
+    version,
     claimedBySeatId,
+    assigneeSeenVersion: claimedBySeatId && seenByAssignee ? version : 0,
     createdAt: isoAgo((10 - index) * HOUR_MS),
     updatedAt: isoAgo(index * 7 * MINUTE_MS),
   };
@@ -134,13 +137,13 @@ function coreWhiteboard(locale: Locale): WhiteboardSnapshot {
       post(POD_CORE, 5, "native_projection", SEAT_CLAUDE, t("demo.wb.author.claudeTodo"), t("demo.wb.core.native2"), 4 * MINUTE_MS),
     ],
     tasks: [
-      task(POD_CORE, 1, t("demo.wb.core.task1.title"), "todo", null, t("demo.wb.core.task1.desc")),
-      task(POD_CORE, 2, t("demo.wb.core.task2.title"), "todo", null, t("demo.wb.core.task2.desc")),
-      task(POD_CORE, 3, t("demo.wb.core.task3.title"), "in_progress", SEAT_GEMINI, t("demo.wb.core.task3.desc")),
-      task(POD_CORE, 4, t("demo.wb.core.task4.title"), "in_progress", SEAT_GPT, t("demo.wb.core.task4.desc")),
-      task(POD_CORE, 5, t("demo.wb.core.task5.title"), "review", SEAT_CLAUDE, t("demo.wb.core.task5.desc")),
-      task(POD_CORE, 6, t("demo.wb.core.task6.title"), "blocked", null, t("demo.wb.core.task6.desc")),
-      task(POD_CORE, 7, t("demo.wb.core.task7.title"), "done", SEAT_GEMINI, t("demo.wb.core.task7.desc")),
+      task(POD_CORE, 1, t("demo.wb.core.task1.title"), "todo", SEAT_CLAUDE, t("demo.wb.core.task1.desc"), false),
+      task(POD_CORE, 2, t("demo.wb.core.task2.title"), "todo", null, t("demo.wb.core.task2.desc"), false),
+      task(POD_CORE, 3, t("demo.wb.core.task3.title"), "in_progress", SEAT_GEMINI, t("demo.wb.core.task3.desc"), true),
+      task(POD_CORE, 4, t("demo.wb.core.task4.title"), "in_progress", SEAT_GPT, t("demo.wb.core.task4.desc"), false),
+      task(POD_CORE, 5, t("demo.wb.core.task5.title"), "review", SEAT_CLAUDE, t("demo.wb.core.task5.desc"), true),
+      task(POD_CORE, 6, t("demo.wb.core.task6.title"), "blocked", null, t("demo.wb.core.task6.desc"), false),
+      task(POD_CORE, 7, t("demo.wb.core.task7.title"), "done", SEAT_GEMINI, t("demo.wb.core.task7.desc"), true),
     ],
     artifacts: [
       artifact(DEMO_ARTIFACTS.telemetryReport, t("demo.wb.core.art4"), SEAT_GEMINI, 2 * MINUTE_MS),

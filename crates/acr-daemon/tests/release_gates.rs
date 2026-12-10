@@ -654,6 +654,11 @@ async fn g5_injection_corpus_and_anti_gaming() {
     assert_eq!(strip_bidi_overrides("a\u{2066}b\u{2069}c"), "abc");
 
     // 4. Anti-gaming: WorkFocused seat is strictly denied reward stats & leaderboard.
+    daemon
+        .store()
+        .set_seat_autonomy_mode(&"seat-claude-lead".into(), AutonomyMode::WorkFocused)
+        .await
+        .unwrap();
     let stats_res = daemon
         .tools()
         .handle_call(
@@ -3754,7 +3759,7 @@ async fn r5_direct_checkout_reuse_port_cas_interrupt_fence_and_shutdown_watch() 
             "second seat MUST cleanly lease an unheld direct checkout after clean release (P0-03)",
         );
 
-    // While Seat B still holds it, Seat C MUST be rejected with WriterLeaseHeld!
+    // While Seat B holds the shared checkout, Seat C can also share the same folder concurrently.
     daemon
         .store()
         .record_harness_session(
@@ -3771,7 +3776,7 @@ async fn r5_direct_checkout_reuse_port_cas_interrupt_fence_and_shutdown_watch() 
         )
         .await
         .unwrap();
-    let conflict = daemon
+    daemon
         .store()
         .acquire_worktree_lease(
             &"seat-gemini-lead".into(),
@@ -3783,11 +3788,7 @@ async fn r5_direct_checkout_reuse_port_cas_interrupt_fence_and_shutdown_watch() 
             Some("pre-spawn:conn-r5-c"),
         )
         .await
-        .expect_err("active direct checkout lease MUST reject concurrent second writer (P0-03)");
-    assert_eq!(
-        conflict.to_wire_rejection().code,
-        RejectionCode::WriterLeaseHeld
-    );
+        .expect("different seats may share the same working folder concurrently");
 
     // 2. P0-01: Port allocator CAS loop saturates cleanly without wrapping around to 0!
     let mut seen_ports = std::collections::HashSet::new();

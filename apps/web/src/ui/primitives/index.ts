@@ -29,6 +29,9 @@ export type {
   PodShapeGlyphProps,
 } from "./GuildBadge";
 
+export { GuildBadgeMenu } from "./GuildBadgeMenu";
+export type { GuildBadgeMenuItem, GuildBadgeMenuProps } from "./GuildBadgeMenu";
+
 export { GuildButton } from "./GuildButton";
 export type { GuildButtonProps, GuildButtonSize, GuildButtonVariant } from "./GuildButton";
 

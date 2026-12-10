@@ -10,12 +10,13 @@ import { useCallback, useMemo } from "react";
 import { useI18n } from "../../i18n";
 import type { ChatMessageEntry } from "../../services";
 import { podThreadKey } from "../../services";
-import { useChatThread, usePod, projectCoordinator, useGuildStore } from "../../stores";
+import { useChatThread, usePod, useRuntime, projectCoordinator, useGuildStore } from "../../stores";
 import { GuildBadge, GuildButton } from "../../ui";
 import { ComposerBar } from "../inspector/ComposerBar";
 import { draftKey, readDraft, restoreDraftText } from "../inspector/composer/drafts";
 import { stashDraft } from "../inspector/composer/promptHistory";
 import { ChatTimeline } from "../shared/ChatTimeline";
+import { pendingTurnSince } from "../shared/workSummary";
 import { WorkbenchPaneLayout } from "../workbench/WorkbenchPaneLayout";
 import { CollaborationModeSwitcher } from "./CollaborationModeSwitcher";
 import { IntegratorQueueCard } from "./IntegratorQueueCard";
@@ -25,9 +26,15 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
   const { t } = useI18n();
   const pod = usePod(projectId);
   const coordinator = useGuildStore((state) => projectCoordinator(state.snapshot, projectId));
+  const coordinatorRuntime = useRuntime(coordinator?.seatId ?? null);
   const setSeatAwake = useGuildStore((state) => state.setSeatAwake);
   const threadKey = pod ? podThreadKey(pod.id) : null;
   const feed = useChatThread(threadKey);
+  const pendingSubmittedAt = useGuildStore((state) => (threadKey ? (state.pendingSubmitByThread[threadKey]?.startedAt ?? null) : null));
+  const pendingSince = useMemo(
+    () => (pod ? pendingTurnSince(feed, coordinatorRuntime, { kind: "pod", projectId: pod.id }, pendingSubmittedAt) : null),
+    [pod, feed, coordinatorRuntime, pendingSubmittedAt],
+  );
   const hasOlder = useGuildStore((state) => (threadKey ? (state.chatCursorByThread[threadKey] ?? null) !== null : false));
   const loadingOlder = useGuildStore((state) => (threadKey ? state.loadingOlderByThread[threadKey] === true : false));
   const loadOlderChatHistory = useGuildStore((state) => state.loadOlderChatHistory);
@@ -109,6 +116,7 @@ export function ProjectTalkPane({ projectId }: { projectId: ProjectId }): ReactE
           onLoadOlder={handleLoadOlder}
           onRetryMessage={handleRetryMessage}
           onEditResendMessage={handleEditResendMessage}
+          pendingSince={pendingSince}
         />
       </section>
     </WorkbenchPaneLayout>

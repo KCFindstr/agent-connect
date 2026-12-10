@@ -73,8 +73,8 @@ impl ApprovalMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AutonomyMode {
-    Living,
     #[default]
+    Living,
     WorkFocused,
     Silent,
 }
@@ -253,7 +253,7 @@ pub struct ProjectPod {
     pub agent_wakes: bool,
     #[serde(default = "default_agent_turn_rate")]
     pub agent_turns_per_minute: Option<u32>,
-    /// Each agent after the first gets its own worktree; off, agents share the folder in turns.
+    /// Off by default: agents share the project folder directly. When on, each agent after the first gets its own worktree.
     pub use_worktrees: bool,
     /// Starting model per CLI for agents added to this project, over the guild's.
     #[serde(default)]

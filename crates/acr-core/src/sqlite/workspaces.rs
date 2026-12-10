@@ -1,17 +1,17 @@
-//! Workspaces of seats: worktrees this app created, seats waiting for a shared folder, and recovery
-//! of turns whose process is proven to be gone.
+//! Workspaces of seats: worktrees this app created and recovery of turns whose process is proven
+//! to be gone.
 
 use chrono::Utc;
 use sqlx::Row;
 
 use crate::error::{CoreError, CoreResult, RejectionCode};
-use crate::ids::{DaemonEpoch, OperationId, SeatId};
+use crate::ids::{DaemonEpoch, SeatId};
 use crate::sqlite::{OsReapMechanism, SqliteStore, VerifiedProcessTreeDeath};
 
 /// Worktrees one project may have at a time.
 pub const MAX_PROJECT_WORKTREES: i64 = 16;
-/// Prompts one seat may have queued while it waits for a folder.
-pub const MAX_WAITING_PROMPTS: i64 = 32;
+/// Prompts one seat may have queued at a time.
+pub const MAX_QUEUED_PROMPTS_PER_SEAT: i64 = 32;
 
 const LEASED: &str = "(lease_holder_connection_id IS NOT NULL OR process_tree_verified_dead = 0)";
 
@@ -56,9 +56,6 @@ pub struct SeatWorkspaceRow {
     pub worktree_path: Option<String>,
     /// The folder this seat used last.
     pub bound_path: Option<String>,
-    pub waiting_path: Option<String>,
-    pub waiting_for_seat_id: Option<SeatId>,
-    pub queue_position: Option<u32>,
 }
 
 /// A process of an earlier daemon, with what is needed to recognise it.
@@ -70,34 +67,65 @@ pub struct DaemonRun {
 }
 
 impl SqliteStore {
-    /// Gives a folder to a seat. Returns false while another active seat, or one whose process may
-    /// still run, has it. The seat's own lease must be free.
+    /// Gives a folder to a seat when worktrees are enabled. Returns false while another active seat,
+    /// or one whose process may still run, holds exclusive use of it. If multiple seats shared the
+    /// folder unleased from an earlier non-worktree run, the first seat to claim it reclaims the
+    /// folder and clears the stale unleased bindings so subsequent seats get worktrees.
     pub async fn reserve_workspace(&self, seat_id: &str, workspace_path: &str) -> CoreResult<bool> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage)?;
-        let taken: bool = sqlx::query_scalar(&format!(
-            "SELECT EXISTS(SELECT 1 FROM worktree_bindings w
-             JOIN seat_instances s ON s.seat_id = w.seat_id
-             WHERE w.worktree_path = ? AND w.seat_id != ?
-               AND (s.lifecycle_state = 'active' OR {LEASED}))"
+        let leased_by_other: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM worktree_bindings
+             WHERE worktree_path = ? AND seat_id != ? AND {LEASED})"
         ))
         .bind(workspace_path)
         .bind(seat_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(storage)?;
-        if taken {
+        if leased_by_other {
             return Ok(false);
         }
-        sqlx::query("DELETE FROM worktree_bindings WHERE worktree_path = ? AND seat_id != ?")
+        let active_holders: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM worktree_bindings w
+             JOIN seat_instances s ON s.seat_id = w.seat_id
+             WHERE w.worktree_path = ? AND s.lifecycle_state = 'active'",
+        )
+        .bind(workspace_path)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if active_holders > 1 {
+            // Multiple seats shared this folder while worktrees were off; let the first runner keep it.
+            sqlx::query(
+                "DELETE FROM worktree_bindings
+                 WHERE worktree_path = ? AND seat_id != ?
+                   AND lease_holder_connection_id IS NULL
+                   AND process_tree_verified_dead = 1",
+            )
             .bind(workspace_path)
             .bind(seat_id)
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
+        } else {
+            let taken_by_other: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM worktree_bindings w
+                 JOIN seat_instances s ON s.seat_id = w.seat_id
+                 WHERE w.worktree_path = ? AND w.seat_id != ? AND s.lifecycle_state = 'active')",
+            )
+            .bind(workspace_path)
+            .bind(seat_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(storage)?;
+            if taken_by_other {
+                return Ok(false);
+            }
+        }
         sqlx::query(
             "INSERT INTO worktree_bindings (seat_id, repo_common_dir, worktree_path, branch_ref,
                 base_oid, state, writer_lease_epoch, process_tree_verified_dead)
@@ -121,174 +149,31 @@ impl SqliteStore {
         Ok(true)
     }
 
-    /// The seat whose process may still be working in a folder, other than `seat_id`.
-    pub async fn workspace_holder(
-        &self,
-        workspace_path: &str,
-        seat_id: &str,
-    ) -> CoreResult<Option<SeatId>> {
-        sqlx::query_scalar(&format!(
-            "SELECT seat_id FROM worktree_bindings
-             WHERE worktree_path = ? AND seat_id != ? AND {LEASED}"
-        ))
-        .bind(workspace_path)
-        .bind(seat_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage)
-    }
-
-    /// Puts a claimed, unsent prompt back in the queue until the folder is free. It keeps its place,
-    /// its idempotency key and its text.
-    pub async fn requeue_for_workspace(
-        &self,
-        op_id: &OperationId,
-        seat_id: &str,
-        workspace_path: &str,
-    ) -> CoreResult<()> {
-        let mut tx = self.pool.begin().await.map_err(storage)?;
-        let moved = sqlx::query(
-            "UPDATE operations SET state = 'queued'
-             WHERE op_id = ? AND seat_id = ? AND state = 'dispatching' AND connection_id IS NULL",
-        )
-        .bind(op_id)
-        .bind(seat_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
-        if moved.rows_affected() != 1 {
-            return Err(CoreError::rejected(
-                RejectionCode::Conflict,
-                format!("operation `{op_id}` is not an unbound dispatching operation"),
-            ));
-        }
-        sqlx::query(
-            "INSERT INTO workspace_waits (seat_id, workspace_path, since) VALUES (?, ?, ?)
-             ON CONFLICT(seat_id) DO UPDATE SET workspace_path = excluded.workspace_path",
-        )
-        .bind(seat_id)
-        .bind(workspace_path)
-        .bind(Utc::now().to_rfc3339())
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
-        tx.commit().await.map_err(storage)
-    }
-
-    pub async fn clear_workspace_wait(&self, seat_id: &str) -> CoreResult<bool> {
-        let removed = sqlx::query("DELETE FROM workspace_waits WHERE seat_id = ?")
-            .bind(seat_id)
-            .execute(&self.pool)
-            .await
-            .map_err(storage)?;
-        Ok(removed.rows_affected() > 0)
-    }
-
-    /// Stops the prompt a waiting seat would start next. It was never sent.
-    pub async fn cancel_waiting_prompt(&self, seat_id: &str) -> CoreResult<Option<OperationId>> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
-        let op_id: Option<OperationId> = sqlx::query_scalar(
-            "SELECT o.op_id FROM operations o
-             JOIN workspace_waits w ON w.seat_id = o.seat_id
-             WHERE o.seat_id = ? AND o.state = 'queued'
-             ORDER BY o.created_at_ms, o.rowid LIMIT 1",
-        )
-        .bind(seat_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage)?;
-        let Some(op_id) = op_id else {
-            return Ok(None);
-        };
-        let now = Utc::now();
-        sqlx::query(
-            "UPDATE operations SET state = 'interrupted', terminal_at = ?, terminal_at_ms = ?
-             WHERE op_id = ? AND state = 'queued'",
-        )
-        .bind(now.to_rfc3339())
-        .bind(now.timestamp_millis())
-        .bind(&op_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
-        sqlx::query(
-            "DELETE FROM workspace_waits WHERE seat_id = ?
-             AND NOT EXISTS (SELECT 1 FROM operations WHERE seat_id = ? AND state = 'queued')",
-        )
-        .bind(seat_id)
-        .bind(seat_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
-        tx.commit().await.map_err(storage)?;
-        Ok(Some(op_id))
-    }
-
     pub async fn seat_workspace_rows(&self) -> CoreResult<Vec<SeatWorkspaceRow>> {
         let rows = sqlx::query(
             "SELECT s.seat_id, s.project_id, p.repo_path,
-                    m.worktree_path AS worktree_path, b.worktree_path AS bound_path,
-                    w.workspace_path AS waiting_path,
-                    (SELECT MIN(o.created_at_ms) FROM operations o
-                     WHERE o.seat_id = s.seat_id AND o.state = 'queued') AS first_queued
+                    m.worktree_path AS worktree_path, b.worktree_path AS bound_path
              FROM seat_instances s
              JOIN projects p ON p.id = s.project_id
              LEFT JOIN worktree_bindings b ON b.seat_id = s.seat_id
              LEFT JOIN managed_worktrees m
                     ON m.worktree_path = b.worktree_path AND m.removed_at IS NULL
-             LEFT JOIN workspace_waits w ON w.seat_id = s.seat_id
              WHERE s.lifecycle_state = 'active'
              ORDER BY s.seat_id",
         )
         .fetch_all(&self.pool)
         .await
         .map_err(storage)?;
-        let waiting: Vec<(SeatId, String, i64)> = rows
-            .iter()
-            .filter_map(|row| {
-                Some((
-                    row.get("seat_id"),
-                    row.get::<Option<String>, _>("waiting_path")?,
-                    row.get::<Option<i64>, _>("first_queued")?,
-                ))
-            })
-            .collect();
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let seat_id: SeatId = row.get("seat_id");
-            let own = waiting.iter().find(|(id, _, _)| *id == seat_id);
-            let (waiting_path, waiting_for_seat_id, queue_position) = match own {
-                Some((_, path, since)) => {
-                    let ahead = waiting
-                        .iter()
-                        .filter(|(id, other, at)| {
-                            other == path && (*at, id.as_str()) < (*since, seat_id.as_str())
-                        })
-                        .count();
-                    (
-                        Some(path.clone()),
-                        self.workspace_holder(path, &seat_id).await?,
-                        Some(u32::try_from(ahead).unwrap_or(u32::MAX).saturating_add(1)),
-                    )
-                }
-                None => (None, None, None),
-            };
-            out.push(SeatWorkspaceRow {
-                seat_id,
+        Ok(rows
+            .into_iter()
+            .map(|row| SeatWorkspaceRow {
+                seat_id: row.get("seat_id"),
                 project_id: row.get("project_id"),
                 repo_path: row.get("repo_path"),
                 worktree_path: row.get("worktree_path"),
                 bound_path: row.get("bound_path"),
-                waiting_path,
-                waiting_for_seat_id,
-                queue_position,
-            });
-        }
-        Ok(out)
+            })
+            .collect())
     }
 
     /// Records a worktree and binds it to its seat. The folder must exist already.

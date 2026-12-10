@@ -10,8 +10,8 @@ use crate::ids::{ProjectId, RootCausalId, SeatId, TaskId};
 use crate::inbox::InboxKind;
 use crate::policy::Principal;
 use crate::whiteboard::{
-    ArtifactProvenance, GuildBoardDeltaPage, WhiteboardArtifact, WhiteboardChannel, WhiteboardPost,
-    WhiteboardTask, WhiteboardTaskStatus,
+    ArtifactProvenance, GuildBoardDeltaPage, UpdateWhiteboardTaskRequest, WhiteboardArtifact,
+    WhiteboardChannel, WhiteboardPost, WhiteboardTask, WhiteboardTaskStatus,
 };
 
 use super::{enum_str, parse_enum, parse_rfc3339, SqliteStore};
@@ -570,10 +570,13 @@ impl SqliteStore {
 
         let clamped_limit = i64::from(limit.clamp(1, 50));
         let rows = sqlx::query(
-            "SELECT post_id, seq, project_id, channel, source_instance_id, native_object_id, native_watermark, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at
-             FROM whiteboard_posts
-             WHERE project_id = ? AND channel = 'guild' AND seq > ?
-             ORDER BY seq ASC
+            "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
+                    p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                    p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+             FROM whiteboard_posts p
+             LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
+             WHERE p.project_id = ? AND p.channel = 'guild' AND p.seq > ?
+             ORDER BY p.seq ASC
              LIMIT ?",
         )
         .bind(project_id)
@@ -711,6 +714,106 @@ impl SqliteStore {
         })
     }
 
+    /// Cursor-paginated read of Whiteboard communications (`before_seq` loads strictly older posts).
+    /// Returns items in ascending `seq` order (oldest to newest within the page).
+    pub async fn list_whiteboard_posts_page(
+        &self,
+        project_id: &ProjectId,
+        channel: Option<WhiteboardChannel>,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> CoreResult<crate::whiteboard::WhiteboardPostsPage> {
+        let lim = i64::from(limit.clamp(1, 200));
+        let fetch_limit = lim + 1;
+        let rows = match (channel, before_seq) {
+            (Some(ch), Some(before)) => {
+                sqlx::query(
+                    "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                     FROM whiteboard_posts p
+                     LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
+                     WHERE p.project_id = ? AND p.channel = ? AND p.seq < ?
+                     ORDER BY p.seq DESC LIMIT ?",
+                )
+                .bind(project_id)
+                .bind(enum_str(&ch)?)
+                .bind(before)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+            (Some(ch), None) => {
+                sqlx::query(
+                    "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                     FROM whiteboard_posts p
+                     LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
+                     WHERE p.project_id = ? AND p.channel = ?
+                     ORDER BY p.seq DESC LIMIT ?",
+                )
+                .bind(project_id)
+                .bind(enum_str(&ch)?)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+            (None, Some(before)) => {
+                sqlx::query(
+                    "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                     FROM whiteboard_posts p
+                     LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
+                     WHERE p.project_id = ? AND p.seq < ?
+                     ORDER BY p.seq DESC LIMIT ?",
+                )
+                .bind(project_id)
+                .bind(before)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+            (None, None) => {
+                sqlx::query(
+                    "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
+                            p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                            p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                     FROM whiteboard_posts p
+                     LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
+                     WHERE p.project_id = ?
+                     ORDER BY p.seq DESC LIMIT ?",
+                )
+                .bind(project_id)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let has_more = (rows.len() as i64) > lim;
+        let mut items: Vec<WhiteboardPost> = rows
+            .into_iter()
+            .take(lim as usize)
+            .map(row_to_whiteboard_post)
+            .collect::<CoreResult<Vec<_>>>()?;
+        items.reverse();
+        let next_before_seq = if has_more {
+            items.first().map(|p| p.seq)
+        } else {
+            None
+        };
+        Ok(crate::whiteboard::WhiteboardPostsPage {
+            project_id: project_id.clone(),
+            channel,
+            items,
+            next_before_seq,
+            has_more,
+        })
+    }
+
     /// UI-only read of `[Guild]` or `native_projection` posts for the full-screen Whiteboard modal.
     pub async fn list_whiteboard_posts_for_ui(
         &self,
@@ -721,8 +824,12 @@ impl SqliteStore {
         let lim = i64::from(limit.clamp(1, 200));
         let rows = if let Some(ch) = channel {
             sqlx::query(
-                "SELECT post_id, seq, project_id, channel, source_instance_id, native_object_id, native_watermark, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at
-                 FROM whiteboard_posts WHERE project_id = ? AND channel = ? ORDER BY seq DESC LIMIT ?",
+                "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
+                        p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                        p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                 FROM whiteboard_posts p
+                 LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
+                 WHERE p.project_id = ? AND p.channel = ? ORDER BY p.seq DESC LIMIT ?",
             )
             .bind(project_id)
             .bind(enum_str(&ch)?)
@@ -731,8 +838,12 @@ impl SqliteStore {
             .await
         } else {
             sqlx::query(
-                "SELECT post_id, seq, project_id, channel, source_instance_id, native_object_id, native_watermark, author_seat_id, author_label, content_md, mention_seat_ids_json, root_causal_id, created_at
-                 FROM whiteboard_posts WHERE project_id = ? ORDER BY seq DESC LIMIT ?",
+                "SELECT p.post_id, p.seq, p.project_id, p.channel, p.source_instance_id, p.native_object_id, p.native_watermark,
+                        p.author_seat_id, COALESCE(s.display_name, p.author_label) AS author_label,
+                        p.content_md, p.mention_seat_ids_json, p.root_causal_id, p.created_at
+                 FROM whiteboard_posts p
+                 LEFT JOIN seat_instances s ON s.seat_id = p.author_seat_id
+                 WHERE p.project_id = ? ORDER BY p.seq DESC LIMIT ?",
             )
             .bind(project_id)
             .bind(lim)
@@ -772,6 +883,28 @@ impl SqliteStore {
         title: &str,
         description_md: &str,
     ) -> CoreResult<WhiteboardTask> {
+        self.create_whiteboard_task_with_assignee_authorized(
+            principal,
+            project_id,
+            title,
+            description_md,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a Whiteboard Quest task with an optional initial assignee (`claimed_by_seat_id`),
+    /// verifying remote grant/scope and same-project active seat INSIDE the write transaction.
+    pub async fn create_whiteboard_task_with_assignee_authorized(
+        &self,
+        principal: &Principal,
+        project_id: &ProjectId,
+        title: &str,
+        description_md: &str,
+        claimed_by_seat_id: Option<&SeatId>,
+    ) -> CoreResult<WhiteboardTask> {
+        let title = validate_task_title(title)?;
+        let description_md = validate_task_description(description_md)?;
         let mut tx = self
             .pool
             .begin()
@@ -786,6 +919,14 @@ impl SqliteStore {
         )
         .await?;
 
+        if let Some(seat_id) = claimed_by_seat_id {
+            validate_task_assignee_tx(&mut tx, project_id, seat_id).await?;
+        }
+
+        let initial_seen_version = match (principal, claimed_by_seat_id) {
+            (Principal::SeatMcp { seat_id, .. }, Some(assignee)) if seat_id == assignee => 1,
+            _ => 0,
+        };
         let now = Utc::now();
         let task = WhiteboardTask {
             task_id: Uuid::new_v4().to_string(),
@@ -794,18 +935,21 @@ impl SqliteStore {
             description_md: description_md.to_string(),
             status: WhiteboardTaskStatus::Todo,
             version: 1,
-            claimed_by_seat_id: None,
+            claimed_by_seat_id: claimed_by_seat_id.cloned(),
+            assignee_seen_version: initial_seen_version,
             created_at: now,
             updated_at: now,
         };
         sqlx::query(
-            "INSERT INTO whiteboard_tasks (task_id, project_id, title, description_md, status, version, created_at, created_at_ms, updated_at, updated_at_ms)
-             VALUES (?, ?, ?, ?, 'todo', 1, ?, ?, ?, ?)",
+            "INSERT INTO whiteboard_tasks (task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, created_at_ms, updated_at, updated_at_ms)
+             VALUES (?, ?, ?, ?, 'todo', 1, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&task.task_id)
         .bind(&task.project_id)
         .bind(&task.title)
         .bind(&task.description_md)
+        .bind(&task.claimed_by_seat_id)
+        .bind(task.assignee_seen_version)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(now.to_rfc3339())
@@ -824,7 +968,7 @@ impl SqliteStore {
         project_id: &ProjectId,
     ) -> CoreResult<Vec<WhiteboardTask>> {
         let rows = sqlx::query(
-            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, created_at, updated_at
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, updated_at
              FROM whiteboard_tasks WHERE project_id = ? ORDER BY created_at_ms ASC",
         )
         .bind(project_id)
@@ -832,6 +976,44 @@ impl SqliteStore {
         .await
         .map_err(|e| CoreError::Storage(e.to_string()))?;
         rows.into_iter().map(row_to_task).collect()
+    }
+
+    /// Marks the given tasks as seen at their current version by `seat_id` (only when `seat_id` is
+    /// the current assignee and `assignee_seen_version < version`). Returns number of rows updated.
+    pub async fn mark_whiteboard_tasks_seen_by_assignee(
+        &self,
+        project_id: &ProjectId,
+        seat_id: &SeatId,
+        task_ids: &[TaskId],
+    ) -> CoreResult<u64> {
+        if task_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut updated = 0u64;
+        for task_id in task_ids {
+            let res = sqlx::query(
+                "UPDATE whiteboard_tasks
+                 SET assignee_seen_version = version
+                 WHERE project_id = ? AND task_id = ? AND claimed_by_seat_id = ?
+                   AND assignee_seen_version < version",
+            )
+            .bind(project_id)
+            .bind(task_id)
+            .bind(seat_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+            updated += res.rows_affected();
+        }
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(updated)
     }
 
     /// Optimistically locked task claim/transition scoped strictly to `project_id` & claim owner (P0-10, §6.3):
@@ -848,7 +1030,11 @@ impl SqliteStore {
         claim_seat_id: Option<&SeatId>,
     ) -> CoreResult<WhiteboardTask> {
         let is_seat_mcp = matches!(principal, Principal::SeatMcp { .. });
-        let effective_status = if is_seat_mcp && requested_status == WhiteboardTaskStatus::Done {
+        let effective_status = if is_seat_mcp
+            && matches!(
+                requested_status,
+                WhiteboardTaskStatus::Done | WhiteboardTaskStatus::Archived
+            ) {
             WhiteboardTaskStatus::Review
         } else {
             requested_status
@@ -861,7 +1047,7 @@ impl SqliteStore {
             .map_err(|e| CoreError::Storage(e.to_string()))?;
 
         let existing = sqlx::query(
-            "SELECT project_id, claimed_by_seat_id, version FROM whiteboard_tasks WHERE task_id = ?",
+            "SELECT project_id, status, claimed_by_seat_id, version, assignee_seen_version FROM whiteboard_tasks WHERE task_id = ?",
         )
         .bind(task_id)
         .fetch_optional(&mut *tx)
@@ -870,6 +1056,9 @@ impl SqliteStore {
         .ok_or_else(|| CoreError::NotFound(format!("whiteboard task `{task_id}`")))?;
 
         let task_project_id: String = existing.get("project_id");
+        let existing_owner: Option<String> = existing.get("claimed_by_seat_id");
+        let existing_version: i64 = existing.get("version");
+        let existing_seen: i64 = existing.get("assignee_seen_version");
         if let Some(pid) = scoped_project_id {
             if &task_project_id != pid {
                 return Err(CoreError::rejected(
@@ -879,8 +1068,14 @@ impl SqliteStore {
             }
         }
         if is_seat_mcp {
-            let current_owner: Option<String> = existing.get("claimed_by_seat_id");
-            if let (Some(owner), Some(caller)) = (current_owner.as_deref(), claim_seat_id) {
+            let current_status: String = existing.get("status");
+            if current_status == "archived" {
+                return Err(CoreError::rejected(
+                    RejectionCode::Forbidden,
+                    format!("task `{task_id}` is archived and cannot be modified by agents"),
+                ));
+            }
+            if let (Some(owner), Some(caller)) = (existing_owner.as_deref(), claim_seat_id) {
                 if owner != caller.as_str() {
                     return Err(CoreError::rejected(
                         RejectionCode::Forbidden,
@@ -890,18 +1085,32 @@ impl SqliteStore {
             }
         }
 
+        let next_owner = claim_seat_id
+            .map(String::as_str)
+            .or(existing_owner.as_deref());
+        let next_seen_version = match (principal, next_owner) {
+            (Principal::SeatMcp { seat_id, .. }, Some(owner)) if seat_id == owner => {
+                existing_version + 1
+            }
+            (_, owner) if owner != existing_owner.as_deref() => 0,
+            _ if existing_seen >= existing_version => existing_version + 1,
+            _ => existing_seen,
+        };
+
         let now = Utc::now();
         let res = sqlx::query(
             "UPDATE whiteboard_tasks
              SET status = ?,
                  version = version + 1,
                  claimed_by_seat_id = COALESCE(?, claimed_by_seat_id),
+                 assignee_seen_version = ?,
                  updated_at = ?,
                  updated_at_ms = ?
              WHERE task_id = ? AND project_id = ? AND version = ?",
         )
         .bind(enum_str(&effective_status)?)
         .bind(claim_seat_id)
+        .bind(next_seen_version)
         .bind(now.to_rfc3339())
         .bind(now.timestamp_millis())
         .bind(task_id)
@@ -921,7 +1130,7 @@ impl SqliteStore {
         }
 
         let row = sqlx::query(
-            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, created_at, updated_at
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, updated_at
              FROM whiteboard_tasks WHERE task_id = ?",
         )
         .bind(task_id)
@@ -933,6 +1142,350 @@ impl SqliteStore {
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         row_to_task(row)
+    }
+
+    /// Human-scoped (Desktop / authorized Companion) Whiteboard task update: edits title,
+    /// description, status (including archive/unarchive), and explicit assignee (`Some(Some(id))`
+    /// to assign, `Some(None)` to unassign) under optimistic locking.
+    pub async fn update_whiteboard_task_authorized(
+        &self,
+        principal: &Principal,
+        request: &UpdateWhiteboardTaskRequest,
+    ) -> CoreResult<WhiteboardTask> {
+        if matches!(principal, Principal::SeatMcp { .. }) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "agents must use board_claim_task or board_update_task",
+            ));
+        }
+        let next_title = request
+            .title
+            .as_deref()
+            .map(validate_task_title)
+            .transpose()?;
+        let next_desc = request
+            .description_md
+            .as_deref()
+            .map(validate_task_description)
+            .transpose()?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let existing_row = sqlx::query(
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, updated_at
+             FROM whiteboard_tasks WHERE task_id = ?",
+        )
+        .bind(&request.task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("whiteboard task `{}`", request.task_id)))?;
+        let existing = row_to_task(existing_row)?;
+
+        super::devices::verify_remote_grant_and_scope_tx(
+            &mut tx,
+            principal,
+            "companion:write",
+            Some(&existing.project_id),
+            None,
+        )
+        .await?;
+
+        let next_assignee: Option<SeatId> = match &request.claimed_by_seat_id {
+            None => existing.claimed_by_seat_id.clone(),
+            Some(None) => None,
+            Some(Some(seat_id)) => {
+                validate_task_assignee_tx(&mut tx, &existing.project_id, seat_id).await?;
+                Some(seat_id.clone())
+            }
+        };
+
+        let title = next_title.as_deref().unwrap_or(&existing.title);
+        let description_md = next_desc.as_deref().unwrap_or(&existing.description_md);
+        let status = request.status.unwrap_or(existing.status);
+        let assignee_changed = next_assignee != existing.claimed_by_seat_id;
+        let content_changed = title != existing.title || description_md != existing.description_md;
+        let next_seen_version = if assignee_changed {
+            0
+        } else if content_changed {
+            existing.assignee_seen_version
+        } else if existing.assignee_seen_version >= existing.version {
+            existing.version + 1
+        } else {
+            existing.assignee_seen_version
+        };
+        let now = Utc::now();
+
+        let res = sqlx::query(
+            "UPDATE whiteboard_tasks
+             SET title = ?,
+                 description_md = ?,
+                 status = ?,
+                 claimed_by_seat_id = ?,
+                 assignee_seen_version = ?,
+                 version = version + 1,
+                 updated_at = ?,
+                 updated_at_ms = ?
+             WHERE task_id = ? AND project_id = ? AND version = ?",
+        )
+        .bind(title)
+        .bind(description_md)
+        .bind(enum_str(&status)?)
+        .bind(&next_assignee)
+        .bind(next_seen_version)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .bind(&request.task_id)
+        .bind(&existing.project_id)
+        .bind(request.expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if res.rows_affected() != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                format!(
+                    "whiteboard task `{}` version mismatch (expected {})",
+                    request.task_id, request.expected_version
+                ),
+            ));
+        }
+
+        let row = sqlx::query(
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, updated_at
+             FROM whiteboard_tasks WHERE task_id = ?",
+        )
+        .bind(&request.task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        row_to_task(row)
+    }
+
+    /// Agent MCP Whiteboard task update: edits status (downgrading `done` to `review`), title,
+    /// description, and optional assignment (`Some(Some(id))` / `Some(None)`) under optimistic locking.
+    pub async fn update_whiteboard_task_for_seat_mcp(
+        &self,
+        scoped_project_id: &ProjectId,
+        caller_seat_id: &SeatId,
+        request: &UpdateWhiteboardTaskRequest,
+    ) -> CoreResult<WhiteboardTask> {
+        let next_title = request
+            .title
+            .as_deref()
+            .map(validate_task_title)
+            .transpose()?;
+        let next_desc = request
+            .description_md
+            .as_deref()
+            .map(validate_task_description)
+            .transpose()?;
+        if request.status == Some(WhiteboardTaskStatus::Archived) {
+            return Err(CoreError::rejected(
+                RejectionCode::InvalidInput,
+                "agents cannot archive whiteboard tasks",
+            ));
+        }
+        let next_status = request.status.map(|status| {
+            if status == WhiteboardTaskStatus::Done {
+                WhiteboardTaskStatus::Review
+            } else {
+                status
+            }
+        });
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let existing_row = sqlx::query(
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, updated_at
+             FROM whiteboard_tasks WHERE task_id = ?",
+        )
+        .bind(&request.task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?
+        .ok_or_else(|| CoreError::NotFound(format!("whiteboard task `{}`", request.task_id)))?;
+        let existing = row_to_task(existing_row)?;
+
+        if &existing.project_id != scoped_project_id {
+            return Err(CoreError::rejected(
+                RejectionCode::CrossProjectDenied,
+                format!(
+                    "task `{}` does not belong to project `{scoped_project_id}`",
+                    request.task_id
+                ),
+            ));
+        }
+        if existing.status == WhiteboardTaskStatus::Archived {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                format!(
+                    "task `{}` is archived and cannot be modified by agents",
+                    request.task_id
+                ),
+            ));
+        }
+        if request.claimed_by_seat_id.is_none() {
+            if let Some(owner) = existing.claimed_by_seat_id.as_deref() {
+                if owner != caller_seat_id.as_str() {
+                    return Err(CoreError::rejected(
+                        RejectionCode::Forbidden,
+                        format!(
+                            "task `{}` is already claimed by seat `{owner}`",
+                            request.task_id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let next_assignee: Option<SeatId> = match &request.claimed_by_seat_id {
+            None => existing.claimed_by_seat_id.clone(),
+            Some(None) => None,
+            Some(Some(seat_id)) => {
+                validate_task_assignee_tx(&mut tx, &existing.project_id, seat_id).await?;
+                Some(seat_id.clone())
+            }
+        };
+
+        let title = next_title.as_deref().unwrap_or(&existing.title);
+        let description_md = next_desc.as_deref().unwrap_or(&existing.description_md);
+        let status = next_status.unwrap_or(existing.status);
+        let assignee_changed = next_assignee != existing.claimed_by_seat_id;
+        let content_changed = title != existing.title || description_md != existing.description_md;
+        let next_seen_version = if next_assignee.as_ref() == Some(caller_seat_id) {
+            existing.version + 1
+        } else if assignee_changed {
+            0
+        } else if content_changed {
+            existing.assignee_seen_version
+        } else if existing.assignee_seen_version >= existing.version {
+            existing.version + 1
+        } else {
+            existing.assignee_seen_version
+        };
+        let now = Utc::now();
+
+        let res = sqlx::query(
+            "UPDATE whiteboard_tasks
+             SET title = ?,
+                 description_md = ?,
+                 status = ?,
+                 claimed_by_seat_id = ?,
+                 assignee_seen_version = ?,
+                 version = version + 1,
+                 updated_at = ?,
+                 updated_at_ms = ?
+             WHERE task_id = ? AND project_id = ? AND version = ?",
+        )
+        .bind(title)
+        .bind(description_md)
+        .bind(enum_str(&status)?)
+        .bind(&next_assignee)
+        .bind(next_seen_version)
+        .bind(now.to_rfc3339())
+        .bind(now.timestamp_millis())
+        .bind(&request.task_id)
+        .bind(&existing.project_id)
+        .bind(request.expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        if res.rows_affected() != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                format!(
+                    "whiteboard task `{}` version mismatch (expected {})",
+                    request.task_id, request.expected_version
+                ),
+            ));
+        }
+
+        let row = sqlx::query(
+            "SELECT task_id, project_id, title, description_md, status, version, claimed_by_seat_id, assignee_seen_version, created_at, updated_at
+             FROM whiteboard_tasks WHERE task_id = ?",
+        )
+        .bind(&request.task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        row_to_task(row)
+    }
+
+    /// Permanently deletes a Whiteboard task under optimistic locking (Desktop / authorized Companion).
+    pub async fn delete_whiteboard_task_authorized(
+        &self,
+        principal: &Principal,
+        task_id: &TaskId,
+        expected_version: i64,
+    ) -> CoreResult<ProjectId> {
+        if matches!(principal, Principal::SeatMcp { .. }) {
+            return Err(CoreError::rejected(
+                RejectionCode::Forbidden,
+                "agents cannot delete whiteboard tasks",
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let existing = sqlx::query("SELECT project_id FROM whiteboard_tasks WHERE task_id = ?")
+            .bind(task_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?
+            .ok_or_else(|| CoreError::NotFound(format!("whiteboard task `{task_id}`")))?;
+        let project_id: ProjectId = existing.get("project_id");
+
+        super::devices::verify_remote_grant_and_scope_tx(
+            &mut tx,
+            principal,
+            "companion:write",
+            Some(&project_id),
+            None,
+        )
+        .await?;
+
+        let res = sqlx::query(
+            "DELETE FROM whiteboard_tasks WHERE task_id = ? AND project_id = ? AND version = ?",
+        )
+        .bind(task_id)
+        .bind(&project_id)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if res.rows_affected() != 1 {
+            return Err(CoreError::rejected(
+                RejectionCode::Conflict,
+                format!(
+                    "whiteboard task `{task_id}` version mismatch (expected {expected_version})"
+                ),
+            ));
+        }
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(project_id)
     }
 
     /// Persists an immutable SHA-256 content-addressed artifact record (omitting internal `blob_path` from DTO, P1-9).
@@ -1167,6 +1720,7 @@ fn row_to_task(r: sqlx::sqlite::SqliteRow) -> CoreResult<WhiteboardTask> {
         status: parse_enum(&st_raw)?,
         version: r.get("version"),
         claimed_by_seat_id: r.get("claimed_by_seat_id"),
+        assignee_seen_version: r.get("assignee_seen_version"),
         created_at: parse_rfc3339(&created_raw)?,
         updated_at: parse_rfc3339(&updated_raw)?,
     })
@@ -1194,4 +1748,62 @@ async fn allocate_next_whiteboard_seq_tx(
     .await
     .map_err(|e| CoreError::Storage(e.to_string()))?;
     Ok(next_seq)
+}
+
+const MAX_TASK_TITLE_CHARS: usize = 200;
+const MAX_TASK_DESCRIPTION_CHARS: usize = 8000;
+
+fn validate_task_title(raw: &str) -> CoreResult<String> {
+    let stripped = crate::redaction::strip_bidi_overrides(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_TASK_TITLE_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("task title must be 1..={MAX_TASK_TITLE_CHARS} non-control characters"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_task_description(raw: &str) -> CoreResult<String> {
+    let stripped = crate::redaction::strip_bidi_overrides(raw);
+    if stripped.chars().count() > MAX_TASK_DESCRIPTION_CHARS {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("task description exceeds {MAX_TASK_DESCRIPTION_CHARS} characters"),
+        ));
+    }
+    Ok(stripped)
+}
+
+async fn validate_task_assignee_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    project_id: &ProjectId,
+    seat_id: &SeatId,
+) -> CoreResult<()> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT project_id, lifecycle_state FROM seat_instances WHERE seat_id = ?")
+            .bind(seat_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+    let Some((seat_project_id, lifecycle_state)) = row else {
+        return Err(CoreError::NotFound(format!("seat `{seat_id}`")));
+    };
+    if &seat_project_id != project_id {
+        return Err(CoreError::rejected(
+            RejectionCode::CrossProjectDenied,
+            format!("seat `{seat_id}` does not belong to project `{project_id}`"),
+        ));
+    }
+    if lifecycle_state != "active" {
+        return Err(CoreError::rejected(
+            RejectionCode::InvalidInput,
+            format!("seat `{seat_id}` is not active"),
+        ));
+    }
+    Ok(())
 }

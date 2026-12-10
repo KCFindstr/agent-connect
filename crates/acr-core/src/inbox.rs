@@ -145,13 +145,24 @@ pub fn quote_inbox(items: &[InboxItem], locale: &str) -> String {
                 .replace(']', "\\u005d")
         };
         let kind = serde_json::to_value(item.kind).unwrap_or_default();
-        let _ = writeln!(
-            output,
-            "> {} ({}): {}",
-            quote(&item.sender_name),
-            kind.as_str().unwrap_or_default(),
-            quote(&item.text)
-        );
+        if let Some(sender_id) = item.from_seat_id.as_deref() {
+            let _ = writeln!(
+                output,
+                "> {} (seat_id={}, {}): {}",
+                quote(&item.sender_name),
+                quote(sender_id),
+                kind.as_str().unwrap_or_default(),
+                quote(&item.text)
+            );
+        } else {
+            let _ = writeln!(
+                output,
+                "> {} ({}): {}",
+                quote(&item.sender_name),
+                kind.as_str().unwrap_or_default(),
+                quote(&item.text)
+            );
+        }
         if let (InboxKind::Ask, Some(sender)) = (item.kind, item.from_seat_id.as_deref()) {
             let sender = quote(sender);
             if chinese {

@@ -35,16 +35,34 @@ export interface WindowName {
 
 export function windowName(bucket: string): WindowName {
   const raw = bucket.replace(/^by_id:/, "");
-  const cut = raw.lastIndexOf(":");
-  const tail = cut >= 0 ? raw.slice(cut + 1) : raw;
-  const head = cut >= 0 ? raw.slice(0, cut) : "";
-  const limit = head === "" || head === "codex" ? null : head;
-  if (tail === "5h" || tail === "five_hour" || tail === "300m") return { limit, span: "5h" };
-  if (tail === "7d" || tail === "seven_day" || tail === "10080m") return { limit, span: "7d" };
-  const weekly = /^seven_day_(.+)$/.exec(tail);
-  if (weekly) return { limit: weekly[1] ?? limit, span: "7d" };
-  const minutes = /^(\d{1,7})m$/.exec(tail);
-  return minutes ? { limit, span: Number(minutes[1]) } : { limit, span: tail };
+  const colonCut = raw.lastIndexOf(":");
+  if (colonCut >= 0) {
+    const tail = raw.slice(colonCut + 1);
+    const head = raw.slice(0, colonCut);
+    const limit = head === "" || head === "codex" ? null : head;
+    if (tail === "5h" || tail === "five_hour" || tail === "300m") return { limit, span: "5h" };
+    if (tail === "7d" || tail === "seven_day" || tail === "weekly" || tail === "10080m") return { limit, span: "7d" };
+    const weekly = /^seven_day_(.+)$/.exec(tail);
+    if (weekly) return { limit: weekly[1] ?? limit, span: "7d" };
+    const minutes = /^(\d{1,7})m$/.exec(tail);
+    return minutes ? { limit, span: Number(minutes[1]) } : { limit, span: tail };
+  }
+  if (raw === "5h" || raw === "five_hour" || raw === "300m") return { limit: null, span: "5h" };
+  if (raw === "7d" || raw === "seven_day" || raw === "weekly" || raw === "10080m") return { limit: null, span: "7d" };
+  const hyphenWindow = /^(.+)-(5h|five_hour|300m|7d|seven_day|weekly|10080m|\d{1,7}m)$/.exec(raw);
+  if (hyphenWindow) {
+    const head = hyphenWindow[1] ?? "";
+    const tail = hyphenWindow[2] ?? "";
+    const limit = head === "" || head === "codex" ? null : head;
+    if (tail === "5h" || tail === "five_hour" || tail === "300m") return { limit, span: "5h" };
+    if (tail === "7d" || tail === "seven_day" || tail === "weekly" || tail === "10080m") return { limit, span: "7d" };
+    const minutes = /^(\d{1,7})m$/.exec(tail);
+    if (minutes) return { limit, span: Number(minutes[1]) };
+  }
+  const weekly = /^seven_day_(.+)$/.exec(raw);
+  if (weekly) return { limit: weekly[1] ?? null, span: "7d" };
+  const minutes = /^(\d{1,7})m$/.exec(raw);
+  return minutes ? { limit: null, span: Number(minutes[1]) } : { limit: null, span: raw };
 }
 
 export function windowLabel(t: TranslateFn, bucket: string): string {

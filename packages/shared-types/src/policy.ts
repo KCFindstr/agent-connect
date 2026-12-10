@@ -89,7 +89,7 @@ export interface PickedPromptFiles {
   refused: RefusedPromptFile[];
 }
 
-export type PromptHold = "stopped" | "asleep" | "workspace_busy" | "usage_limit" | "approval";
+export type PromptHold = "stopped" | "asleep" | "usage_limit" | "approval";
 export interface QueuedPrompt {
   operationId: OperationId;
   seatId: SeatId;

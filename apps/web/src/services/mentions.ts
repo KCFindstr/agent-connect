@@ -55,15 +55,24 @@ export function sortMentionDirectory(
   return [...mine, ...rest];
 }
 
-/** Resolve one typed handle: exact `Name·Pod` first, then a unique bare `Name` in `preferredProjectId`, then globally. */
+/** Resolve one typed handle: exact `seatId` first, then exact `Name·Pod`, then a unique bare `Name` in `preferredProjectId`, then globally. */
 export function resolveMention(
   token: string,
   directory: readonly MentionDirectoryEntry[],
   preferredProjectId?: string | null,
 ): MentionDirectoryEntry | null {
+  const byId = directory.find((entry) => entry.seat.seatId === token);
+  if (byId) return byId;
   const lower = token.toLowerCase();
-  const exact = directory.find((entry) => entry.handle.toLowerCase() === lower);
-  if (exact) return exact;
+  const exactMatches = directory.filter((entry) => entry.handle.toLowerCase() === lower);
+  if (exactMatches.length === 1) return exactMatches[0] ?? null;
+  if (exactMatches.length > 1) {
+    if (preferredProjectId) {
+      const inProject = exactMatches.filter((entry) => entry.seat.projectId === preferredProjectId);
+      if (inProject.length === 1) return inProject[0] ?? null;
+    }
+    return exactMatches[0] ?? null;
+  }
   const bare = directory.filter((entry) => entry.handle.split(MENTION_SEPARATOR)[0]?.toLowerCase() === lower);
   if (bare.length === 1) return bare[0] ?? null;
   if (preferredProjectId && bare.length > 1) {

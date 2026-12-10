@@ -222,6 +222,17 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
             }),
         ),
         tool_def(
+            "board_list_tasks",
+            "List Quest cards on this Pod's physical Whiteboard (excludes archived tasks by default). Use taskId and version with board_claim_task or board_update_task.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["todo", "in_progress", "review", "blocked", "done", "archived"] },
+                    "include_archived": { "type": "boolean" }
+                }
+            }),
+        ),
+        tool_def(
             "board_post",
             "Post an update on this Pod's physical Guild Whiteboard.",
             json!({
@@ -232,6 +243,19 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
                     "root_id": { "type": "string" }
                 },
                 "required": ["message"]
+            }),
+        ),
+        tool_def(
+            "board_create_task",
+            "Create a new Quest card on this Pod's physical Whiteboard, optionally assigned to an active teammate in this project.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "description_md": { "type": "string" },
+                    "assigned_seat_id": { "type": "string" }
+                },
+                "required": ["title"]
             }),
         ),
         tool_def(
@@ -248,15 +272,18 @@ pub fn frozen_world_tool_manifest() -> Vec<Value> {
         ),
         tool_def(
             "board_update_task",
-            "Update a Quest card status (agent completion transitions to REVIEW for Guild Master verification).",
+            "Update a Quest card's status, title, description, or assigned teammate (pass empty string \"\" to unassign; agent completion transitions to review for user verification).",
             json!({
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string" },
                     "status": { "type": "string", "enum": ["todo", "in_progress", "review", "blocked", "done"] },
+                    "title": { "type": "string" },
+                    "description_md": { "type": "string" },
+                    "assigned_seat_id": { "type": "string", "description": "Active seat ID to assign, or empty string \"\" to unassign." },
                     "expected_version": { "type": "integer" }
                 },
-                "required": ["task_id", "status", "expected_version"]
+                "required": ["task_id", "expected_version"]
             }),
         ),
         tool_def(
@@ -758,6 +785,13 @@ impl WorldToolHandler {
                 } else {
                     HashMap::new()
                 };
+                let seat_names: HashMap<String, String> = self
+                    .store
+                    .list_seats()
+                    .await?
+                    .into_iter()
+                    .map(|s| (s.seat_id, s.display_name))
+                    .collect();
                 let events: Vec<Value> = events
                     .into_iter()
                     .map(|event| {
@@ -768,6 +802,9 @@ impl WorldToolHandler {
                             map.insert("self".into(), Value::Bool(event.seat_id == seat.seat_id));
                             if same {
                                 map.remove("projectId");
+                                if let Some(live_name) = seat_names.get(&event.seat_id) {
+                                    map.insert("displayName".into(), live_name.clone().into());
+                                }
                             } else if scoped {
                                 // Another pod while agents are scoped to projects: that something
                                 // happened, never who, what was said or where they went.
@@ -775,8 +812,13 @@ impl WorldToolHandler {
                                 map.remove("text");
                                 map.remove("target");
                                 map.insert("displayName".into(), OTHER_POD_PEER.into());
-                            } else if let Some(name) = names.get(&event.project_id) {
-                                map.insert("projectName".into(), name.clone().into());
+                            } else {
+                                if let Some(live_name) = seat_names.get(&event.seat_id) {
+                                    map.insert("displayName".into(), live_name.clone().into());
+                                }
+                                if let Some(name) = names.get(&event.project_id) {
+                                    map.insert("projectName".into(), name.clone().into());
+                                }
                             }
                         }
                         entry
@@ -943,6 +985,13 @@ impl WorldToolHandler {
                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                     project_id: post.project_id.clone(),
                 });
+                if !cross_project {
+                    let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
+                        daemon_epoch: self.store.daemon_epoch(),
+                        seat_id: seat.seat_id.clone(),
+                        target: format!("seat:{}", target.seat_id),
+                    });
+                }
                 Ok(McpToolOutcome::ok(json!({
                     "delivered": false,
                     "deliveryPostId": post.post_id,
@@ -1310,6 +1359,29 @@ impl WorldToolHandler {
                 let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
                     project_id: project.id.clone(),
                 });
+                let lower_mime = art.mime_type.to_ascii_lowercase();
+                let lower_path = art.source_rel_path.to_ascii_lowercase();
+                let is_visual = lower_mime.starts_with("image/")
+                    || lower_mime.contains("svg")
+                    || lower_mime.contains("html")
+                    || lower_path.ends_with(".mmd")
+                    || lower_path.ends_with(".mermaid")
+                    || lower_path.ends_with(".svg")
+                    || lower_path.ends_with(".png")
+                    || lower_path.ends_with(".jpg")
+                    || lower_path.ends_with(".jpeg")
+                    || lower_path.ends_with(".webp")
+                    || lower_path.ends_with(".html")
+                    || lower_path.ends_with(".htm");
+                let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
+                    daemon_epoch: self.store.daemon_epoch(),
+                    seat_id: seat.seat_id.clone(),
+                    target: if is_visual {
+                        "drawing_corner".to_owned()
+                    } else {
+                        "whiteboard".to_owned()
+                    },
+                });
                 record_and_broadcast_activity(
                     &self.store,
                     &self.events_tx,
@@ -1331,7 +1403,8 @@ impl WorldToolHandler {
                 }
                 Ok(McpToolOutcome::ok(payload))
             }
-            "board_read" | "board_post" | "board_claim_task" | "board_update_task" => {
+            "board_read" | "board_list_tasks" | "board_post" | "board_create_task"
+            | "board_claim_task" | "board_update_task" => {
                 // Call-time physical Whiteboard gate (§6.3, §7.1).
                 if !self
                     .store
@@ -1344,7 +1417,7 @@ impl WorldToolHandler {
                     ));
                 }
 
-                let is_write = tool_name != "board_read";
+                let is_write = !matches!(tool_name, "board_read" | "board_list_tasks");
                 if is_write {
                     // Collaboration Mode enforcement (§3.2, P1-8):
                     if project.collaboration_mode == CollaborationMode::NativeTeam {
@@ -1363,6 +1436,12 @@ impl WorldToolHandler {
                     }
                 }
 
+                let _ = self.events_tx.send(DaemonEvent::SeatMoveRequested {
+                    daemon_epoch: self.store.daemon_epoch(),
+                    seat_id: seat.seat_id.clone(),
+                    target: "whiteboard".to_owned(),
+                });
+
                 match tool_name {
                     "board_read" => {
                         let cursor = args.get("cursor").and_then(Value::as_i64);
@@ -1372,6 +1451,94 @@ impl WorldToolHandler {
                             .await?;
                         self.notify_inbox();
                         Ok(McpToolOutcome::ok(serde_json::to_value(page)?))
+                    }
+                    "board_list_tasks" => {
+                        let status_filter = match args.get("status").and_then(Value::as_str) {
+                            None => None,
+                            Some("todo") => Some(WhiteboardTaskStatus::Todo),
+                            Some("in_progress") => Some(WhiteboardTaskStatus::InProgress),
+                            Some("review") => Some(WhiteboardTaskStatus::Review),
+                            Some("blocked") => Some(WhiteboardTaskStatus::Blocked),
+                            Some("done") => Some(WhiteboardTaskStatus::Done),
+                            Some("archived") => Some(WhiteboardTaskStatus::Archived),
+                            Some(_) => {
+                                return Ok(McpToolOutcome::denied(
+                                    "invalid_arguments",
+                                    "status must be todo, in_progress, review, blocked, done, or archived",
+                                ));
+                            }
+                        };
+                        let include_archived = args
+                            .get("include_archived")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || status_filter == Some(WhiteboardTaskStatus::Archived);
+                        let seat_names: HashMap<String, String> = self
+                            .store
+                            .list_seats()
+                            .await?
+                            .into_iter()
+                            .filter(|s| s.project_id == project.id)
+                            .map(|s| (s.seat_id, s.display_name))
+                            .collect();
+                        let filtered_tasks: Vec<acr_core::whiteboard::WhiteboardTask> = self
+                            .store
+                            .list_whiteboard_tasks(&project.id)
+                            .await?
+                            .into_iter()
+                            .filter(|t| {
+                                if let Some(want) = status_filter {
+                                    t.status == want
+                                } else {
+                                    include_archived || t.status != WhiteboardTaskStatus::Archived
+                                }
+                            })
+                            .collect();
+                        let own_task_ids: Vec<acr_core::ids::TaskId> = filtered_tasks
+                            .iter()
+                            .filter(|t| t.claimed_by_seat_id.as_deref() == Some(seat.seat_id.as_str()))
+                            .map(|t| t.task_id.clone())
+                            .collect();
+                        let marked_seen = self
+                            .store
+                            .mark_whiteboard_tasks_seen_by_assignee(
+                                &project.id,
+                                &seat.seat_id,
+                                &own_task_ids,
+                            )
+                            .await
+                            .unwrap_or(0);
+                        if marked_seen > 0 {
+                            let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+                                project_id: project.id.clone(),
+                            });
+                        }
+                        let tasks: Vec<Value> = filtered_tasks
+                            .into_iter()
+                            .map(|mut t| {
+                                if t.claimed_by_seat_id.as_deref() == Some(seat.seat_id.as_str()) {
+                                    t.assignee_seen_version = t.version;
+                                }
+                                let claimed_name = t
+                                    .claimed_by_seat_id
+                                    .as_deref()
+                                    .and_then(|id| seat_names.get(id))
+                                    .cloned();
+                                let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                                if let Value::Object(map) = &mut v {
+                                    map.insert(
+                                        "claimedByDisplayName".into(),
+                                        claimed_name.map(Value::String).unwrap_or(Value::Null),
+                                    );
+                                }
+                                v
+                            })
+                            .collect();
+                        Ok(McpToolOutcome::ok(json!({
+                            "projectId": project.id,
+                            "count": tasks.len(),
+                            "tasks": tasks,
+                        })))
                     }
                     "board_post" => {
                         let msg = args
@@ -1418,6 +1585,65 @@ impl WorldToolHandler {
                         )
                         .await;
                         Ok(McpToolOutcome::ok(serde_json::to_value(post)?))
+                    }
+                    "board_create_task" => {
+                        let title = args
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let description_md = args
+                            .get("description_md")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let assigned_seat_id = args
+                            .get("assigned_seat_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(SeatId::from);
+                        match self
+                            .store
+                            .create_whiteboard_task_with_assignee_authorized(
+                                &principal,
+                                &project.id,
+                                title,
+                                description_md,
+                                assigned_seat_id.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(task) => {
+                                let _ = self.events_tx.send(DaemonEvent::WhiteboardUpdated {
+                                    project_id: project.id.clone(),
+                                });
+                                record_and_broadcast_activity(
+                                    &self.store,
+                                    &self.events_tx,
+                                    ActivityKind::WhiteboardUpdated,
+                                    Some(&project.id),
+                                    Some(&seat.seat_id),
+                                    "Whiteboard task created",
+                                    None,
+                                )
+                                .await;
+                                Ok(McpToolOutcome::ok(serde_json::to_value(task)?))
+                            }
+                            Err(acr_core::error::CoreError::NotFound(_)) => Ok(
+                                McpToolOutcome::denied(
+                                    "assignee_not_found",
+                                    "call_world_list_agents_for_valid_seat_id",
+                                ),
+                            ),
+                            Err(acr_core::error::CoreError::Rejected { code, message })
+                                if code == acr_core::error::RejectionCode::CrossProjectDenied =>
+                            {
+                                Ok(McpToolOutcome::denied("cross_project_denied", &message))
+                            }
+                            Err(acr_core::error::CoreError::Rejected { message, .. }) => {
+                                Ok(McpToolOutcome::denied("invalid_arguments", &message))
+                            }
+                            Err(error) => Err(error),
+                        }
                     }
                     "board_claim_task" => {
                         let task_id = args
@@ -1473,6 +1699,20 @@ impl WorldToolHandler {
                                     "coordinate_with_current_assignee",
                                 ))
                             }
+                            Err(acr_core::error::CoreError::NotFound(msg))
+                                if msg.starts_with("seat ") =>
+                            {
+                                Ok(McpToolOutcome::denied(
+                                    "assignee_not_found",
+                                    "call_world_list_agents_for_valid_seat_id",
+                                ))
+                            }
+                            Err(acr_core::error::CoreError::NotFound(_)) => Ok(
+                                McpToolOutcome::denied(
+                                    "task_not_found",
+                                    "call_board_list_tasks_for_valid_task_id",
+                                ),
+                            ),
                             Err(_) => Ok(McpToolOutcome::denied(
                                 "version_conflict",
                                 "re_read_board_tasks_and_retry",
@@ -1489,27 +1729,86 @@ impl WorldToolHandler {
                             .get("expected_version")
                             .and_then(Value::as_i64)
                             .unwrap_or(0);
-                        let status_str = args
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("review");
-                        let requested_status: WhiteboardTaskStatus = match status_str {
-                            "todo" => WhiteboardTaskStatus::Todo,
-                            "in_progress" => WhiteboardTaskStatus::InProgress,
-                            "blocked" => WhiteboardTaskStatus::Blocked,
-                            "done" => WhiteboardTaskStatus::Done,
-                            _ => WhiteboardTaskStatus::Review,
+                        let status = match args.get("status") {
+                            None => None,
+                            Some(Value::String(raw)) => match raw.as_str() {
+                                "todo" => Some(WhiteboardTaskStatus::Todo),
+                                "in_progress" => Some(WhiteboardTaskStatus::InProgress),
+                                "review" => Some(WhiteboardTaskStatus::Review),
+                                "blocked" => Some(WhiteboardTaskStatus::Blocked),
+                                "done" => Some(WhiteboardTaskStatus::Done),
+                                _ => {
+                                    return Ok(McpToolOutcome::denied(
+                                        "invalid_arguments",
+                                        "status must be todo, in_progress, review, blocked, or done",
+                                    ));
+                                }
+                            },
+                            Some(_) => {
+                                return Ok(McpToolOutcome::denied(
+                                    "invalid_arguments",
+                                    "status must be a string",
+                                ));
+                            }
+                        };
+                        let title = match args.get("title") {
+                            None => None,
+                            Some(Value::String(raw)) => Some(raw.clone()),
+                            Some(_) => {
+                                return Ok(McpToolOutcome::denied(
+                                    "invalid_arguments",
+                                    "title must be a string",
+                                ));
+                            }
+                        };
+                        let description_md = match args.get("description_md") {
+                            None => None,
+                            Some(Value::String(raw)) => Some(raw.clone()),
+                            Some(_) => {
+                                return Ok(McpToolOutcome::denied(
+                                    "invalid_arguments",
+                                    "description_md must be a string",
+                                ));
+                            }
+                        };
+                        let claimed_by_seat_id = match args.get("assigned_seat_id") {
+                            None => None,
+                            Some(Value::String(raw)) => {
+                                let trimmed = raw.trim();
+                                if trimmed.is_empty() {
+                                    Some(None)
+                                } else {
+                                    Some(Some(SeatId::from(trimmed)))
+                                }
+                            }
+                            Some(_) => {
+                                return Ok(McpToolOutcome::denied(
+                                    "invalid_arguments",
+                                    "assigned_seat_id must be a seat id string (or empty string \"\" to unassign)",
+                                ));
+                            }
+                        };
+                        if status.is_none()
+                            && title.is_none()
+                            && description_md.is_none()
+                            && claimed_by_seat_id.is_none()
+                        {
+                            return Ok(McpToolOutcome::denied(
+                                "invalid_arguments",
+                                "provide at least one of status, title, description_md, or assigned_seat_id",
+                            ));
+                        }
+                        let req = acr_core::whiteboard::UpdateWhiteboardTaskRequest {
+                            task_id,
+                            expected_version,
+                            title,
+                            description_md,
+                            status,
+                            claimed_by_seat_id,
                         };
                         match self
                             .store
-                            .transition_whiteboard_task(
-                                &principal,
-                                Some(&project.id),
-                                &task_id,
-                                expected_version,
-                                requested_status,
-                                Some(&seat.seat_id),
-                            )
+                            .update_whiteboard_task_for_seat_mcp(&project.id, &seat.seat_id, &req)
                             .await
                         {
                             Ok(task) => {
@@ -1528,6 +1827,20 @@ impl WorldToolHandler {
                                 .await;
                                 Ok(McpToolOutcome::ok(serde_json::to_value(task)?))
                             }
+                            Err(acr_core::error::CoreError::NotFound(msg))
+                                if msg.starts_with("seat ") =>
+                            {
+                                Ok(McpToolOutcome::denied(
+                                    "assignee_not_found",
+                                    "call_world_list_agents_for_valid_seat_id",
+                                ))
+                            }
+                            Err(acr_core::error::CoreError::NotFound(_)) => Ok(
+                                McpToolOutcome::denied(
+                                    "task_not_found",
+                                    "call_board_list_tasks_for_valid_task_id",
+                                ),
+                            ),
                             Err(acr_core::error::CoreError::Rejected { code, .. })
                                 if code == acr_core::error::RejectionCode::CrossProjectDenied =>
                             {
@@ -1536,13 +1849,18 @@ impl WorldToolHandler {
                                     "task_belongs_to_another_project",
                                 ))
                             }
-                            Err(acr_core::error::CoreError::Rejected { code, .. })
+                            Err(acr_core::error::CoreError::Rejected { code, message })
                                 if code == acr_core::error::RejectionCode::Forbidden =>
                             {
                                 Ok(McpToolOutcome::denied(
                                     "task_claimed_by_another_seat",
-                                    "coordinate_with_current_assignee",
+                                    &message,
                                 ))
+                            }
+                            Err(acr_core::error::CoreError::Rejected { code, message })
+                                if code == acr_core::error::RejectionCode::InvalidInput =>
+                            {
+                                Ok(McpToolOutcome::denied("invalid_arguments", &message))
                             }
                             Err(_) => Ok(McpToolOutcome::denied(
                                 "version_conflict",

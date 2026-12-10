@@ -73,8 +73,10 @@ import {
   isNoContent,
   isRewardEvent,
   isSearchPage,
+  isSendWhiteboardTasksResult,
   isUsagePage,
   isWhiteboardPostResult,
+  isWhiteboardPostsPage,
   isWhiteboardSnapshot,
   isWhiteboardTask,
 } from "./wireGuards";
@@ -142,7 +144,7 @@ const CAPABILITIES: Readonly<TransportCapabilities> = Object.freeze({
   promptDropPaths: false,
   directoryCompletion: false,
   seatRelocation: false,
-  whiteboardTaskTransition: false,
+  whiteboardTaskTransition: true,
   companionAdmin: false,
   deviceRevocation: false,
   liveEvents: true,
@@ -893,6 +895,13 @@ export function createCompanionClient(): DaemonClient {
     setProjectTrust: () => unsupported(TRANSPORT, "Workspace trust"),
     acceptProjectSettingsChange: () => unsupported(TRANSPORT, "project settings acceptance"),
     getWhiteboardSnapshot: (projectId) => send("GET /api/v1/projects/:projectId/whiteboard", { params: { projectId } }, isWhiteboardSnapshot),
+    getWhiteboardPostsPage: (projectId, options) => {
+      const query = new URLSearchParams();
+      if (options?.channel) query.set("channel", options.channel);
+      if (options?.beforeSeq != null) query.set("beforeSeq", String(options.beforeSeq));
+      if (options?.limit != null) query.set("limit", String(options.limit));
+      return send("GET /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, query }, isWhiteboardPostsPage);
+    },
     readWhiteboardArtifact: () => unsupported(TRANSPORT, "Artifact preview"),
     readWorkspaceFile: () =>
       Promise.reject(new DaemonClientError("UNAVAILABLE_ON_REMOTE", "Workspace file reading is not available on the Remote Companion")),
@@ -921,7 +930,22 @@ export function createCompanionClient(): DaemonClient {
       send("POST /api/v1/projects/:projectId/whiteboard/posts", { params: { projectId }, body }, isWhiteboardPostResult),
     createWhiteboardTask: ({ projectId, ...body }) =>
       send("POST /api/v1/projects/:projectId/whiteboard/tasks", { params: { projectId }, body }, isWhiteboardTask),
-    transitionWhiteboardTask: () => unsupported(TRANSPORT, "Quest transitions"),
+    updateWhiteboardTask: ({ taskId, ...body }) =>
+      send("POST /api/v1/whiteboard/tasks/:taskId/update", { params: { taskId }, body }, isWhiteboardTask),
+    deleteWhiteboardTask: ({ taskId, expectedVersion }) =>
+      send("POST /api/v1/whiteboard/tasks/:taskId/delete", { params: { taskId }, body: { expectedVersion } }, isNoContent),
+    sendWhiteboardTasksToOwners: ({ projectId, taskIds }) =>
+      send(
+        "POST /api/v1/projects/:projectId/whiteboard/tasks/send",
+        { params: { projectId }, body: { taskIds } },
+        isSendWhiteboardTasksResult,
+      ),
+    transitionWhiteboardTask: ({ taskId, expectedVersion, status, claimSeatId }) =>
+      send(
+        "POST /api/v1/whiteboard/tasks/:taskId/update",
+        { params: { taskId }, body: { expectedVersion, status, ...(claimSeatId !== null ? { claimedBySeatId: claimSeatId } : {}) } },
+        isWhiteboardTask,
+      ),
     awardReward: (args) => send("POST /api/v1/rewards", { body: args }, isRewardEvent),
     getFourLedgers: () => send("GET /api/v1/ledgers", {}, isFourLedgers),
     listRewardEvents: () => Promise.resolve([]),

@@ -42,7 +42,6 @@ use crate::activity::record_and_broadcast_activity;
 use crate::chat::{broadcast_entry, ChatCapture};
 use crate::events::DaemonEvent;
 use crate::ipc::LocalIpcAuthStore;
-use crate::workspaces::WorkspaceChoice;
 
 mod inbox;
 mod pinned;
@@ -129,6 +128,26 @@ pub struct RuntimeManager {
     seat_user_asleep: RwLock<HashMap<SeatId, bool>>,
     /// Live CLI sessions kept parked between turns while timers, schedules, or background tasks run.
     pinned_sessions: Mutex<HashMap<SeatId, pinned::PinnedSessionHandle>>,
+    /// Single-flight + cooldown gate preventing burst `agy usage --json` requests.
+    agy_quota_refresh: Arc<std::sync::Mutex<AgyQuotaRefreshState>>,
+}
+
+#[derive(Default)]
+struct AgyQuotaRefreshState {
+    in_flight: bool,
+    last_attempt: Option<std::time::Instant>,
+    consecutive_failures: u32,
+}
+
+const AGY_QUOTA_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn agy_quota_cooldown(consecutive_failures: u32) -> std::time::Duration {
+    if consecutive_failures == 0 {
+        return AGY_QUOTA_REFRESH_COOLDOWN;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(3);
+    let secs = 120u64.saturating_mul(1u64 << shift).min(900);
+    std::time::Duration::from_secs(secs)
 }
 
 fn quota_holds(state: &AuthState) -> bool {
@@ -177,6 +196,7 @@ impl RuntimeManager {
             stay_awake_minutes: RwLock::new(Some(acr_core::settings::DEFAULT_STAY_AWAKE_MINUTES)),
             seat_user_asleep: RwLock::new(HashMap::new()),
             pinned_sessions: Mutex::new(HashMap::new()),
+            agy_quota_refresh: Arc::new(std::sync::Mutex::new(AgyQuotaRefreshState::default())),
         }
     }
 
@@ -1373,51 +1393,14 @@ impl RuntimeManager {
         }
     }
 
-    /// Puts a prompt back until its folder is free, and tells the screens.
-    async fn wait_for_workspace(&self, op: &OperationRecord, path: &str) {
-        if let Err(err) = self
-            .store
-            .requeue_for_workspace(&op.op_id, &op.seat_id, path)
-            .await
-        {
-            self.settle_pre_send_failure(&op.op_id, &format!("workspace queue failed: {err}"))
-                .await;
-            return;
-        }
-        if let Ok(Some(entry)) = self.store.chat_user_entry(&op.op_id).await {
-            broadcast_entry(&self.events_tx, self.store.daemon_epoch(), entry);
-        }
-        self.announce_waiting_seats(Some(&op.seat_id)).await;
-        self.refresh_prompt_queue(&op.seat_id).await;
-    }
-
-    async fn handle_lease_acquisition_failure(
-        &self,
-        op: &OperationRecord,
-        path: &str,
-        err: CoreError,
-    ) {
+    async fn handle_lease_acquisition_failure(&self, op: &OperationRecord, err: CoreError) {
         if matches!(
-            err,
-            CoreError::Rejected {
-                code: RejectionCode::WriterLeaseHeld,
-                ..
-            }
-        ) {
-            // Keep this operation claimed during the cooldown. Even a release concurrent
-            // with requeue cannot make the coordinator claim it again immediately.
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            self.wait_for_workspace(op, path).await;
-        } else if matches!(
             err,
             CoreError::Rejected {
                 code: RejectionCode::OwnWriterLeaseHeld,
                 ..
             }
         ) {
-            if let Ok(true) = self.store.clear_workspace_wait(&op.seat_id).await {
-                self.announce_waiting_seats(Some(&op.seat_id)).await;
-            }
             self.refuse_launch(op, err).await;
         } else {
             self.settle_pre_send_failure(
@@ -1425,30 +1408,6 @@ impl RuntimeManager {
                 &format!("failed acquiring workspace writer lease before spawn: {err}"),
             )
             .await;
-        }
-    }
-
-    /// Queue positions changed: every waiting seat, and `also`, is read again by the screens.
-    async fn announce_waiting_seats(&self, also: Option<&SeatId>) {
-        let mut seats: Vec<SeatId> = match self.store.seat_workspace_rows().await {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|row| row.waiting_path.is_some())
-                .map(|row| row.seat_id)
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        if let Some(also) = also.filter(|also| !seats.contains(also)) {
-            seats.push(also.clone());
-        }
-        let known = self.seats.read().await;
-        for seat_id in seats {
-            if let Some(snapshot) = known.get(&seat_id) {
-                let _ = self.events_tx.send(DaemonEvent::SeatRuntimeUpdated {
-                    derived_animation: snapshot.derived_animation,
-                    seat_id,
-                });
-            }
         }
     }
 
@@ -1736,8 +1695,6 @@ impl RuntimeManager {
                 resumed,
             )
         } else {
-            // Every workspace is leased before a child process starts, so two seats can never write to
-            // one folder at the same time (P0-03, P0-09).
             let workspace = match crate::workspaces::choose_workspace(
                 &self.store,
                 &self.worktrees,
@@ -1746,11 +1703,7 @@ impl RuntimeManager {
             )
             .await
             {
-                Ok(WorkspaceChoice::Ready(workspace)) => workspace,
-                Ok(WorkspaceChoice::Wait(path)) => {
-                    self.wait_for_workspace(&op, &path).await;
-                    return;
-                }
+                Ok(workspace) => workspace,
                 Err(err) => {
                     self.refuse_launch(&op, err).await;
                     return;
@@ -2044,12 +1997,8 @@ impl RuntimeManager {
                     let _ = self.store.close_harness_session(&connection_id).await;
                     cleanup_temp_mcp_config(mcp_config_path.as_deref());
                     cleanup_temp_world_skill_dir(world_skill_dir.as_deref());
-                    self.handle_lease_acquisition_failure(&op, wt_path, err)
-                        .await;
+                    self.handle_lease_acquisition_failure(&op, err).await;
                     return;
-                }
-                if let Ok(true) = self.store.clear_workspace_wait(&seat.seat_id).await {
-                    self.announce_waiting_seats(None).await;
                 }
                 true
             } else {
@@ -4423,7 +4372,6 @@ impl RuntimeManager {
             managed_path
         } else {
             match project.repo_path.as_ref() {
-                Some(path) if self.store.workspace_holder(path, seat_id).await?.is_some() => None,
                 Some(path) => Some(path.clone()),
                 None => Some(
                     self.worktrees
@@ -4561,13 +4509,66 @@ impl RuntimeManager {
         &self,
         harness: HarnessKind,
     ) -> acr_core::history::ProviderUsage {
+        use acr_core::harness_health::HarnessAuth;
         let driver = self.drivers.read().await.get(harness);
-        match driver {
-            Some(driver) => driver.read_provider_usage().await,
-            None => {
-                acr_core::history::ProviderUsage::empty(harness, Some("DRIVER_UNAVAILABLE".into()))
+        let Some(driver) = driver else {
+            return acr_core::history::ProviderUsage::empty(
+                harness,
+                Some("DRIVER_UNAVAILABLE".into()),
+            );
+        };
+        if harness == HarnessKind::Acp {
+            // Never invoke `agy usage --json` unless auth is confirmed SignedIn.
+            let cached_auth = self
+                .provider_smart_health
+                .read()
+                .await
+                .get(&HarnessKind::Acp)
+                .map(|health| health.auth);
+            match cached_auth {
+                Some(HarnessAuth::SignedOut) => {
+                    return acr_core::history::ProviderUsage::empty(
+                        harness,
+                        Some("HARNESS_SIGNED_OUT".into()),
+                    );
+                }
+                None | Some(HarnessAuth::Unknown) => {
+                    // `probe_health` verifies `session/new` first and only reads usage when signed in.
+                    let probed = driver.probe_health().await;
+                    self.update_inbox_readiness(&probed).await;
+                    if probed.auth == HarnessAuth::SignedOut {
+                        return acr_core::history::ProviderUsage::empty(
+                            harness,
+                            Some("HARNESS_SIGNED_OUT".into()),
+                        );
+                    }
+                    if probed.quota.is_empty() {
+                        return acr_core::history::ProviderUsage::empty(
+                            harness,
+                            Some("PROVIDER_USAGE_UNAVAILABLE".into()),
+                        );
+                    }
+                    let mut usage = acr_core::history::ProviderUsage::empty(harness, None);
+                    usage.read_at = probed.checked_at;
+                    usage.windows = probed
+                        .quota
+                        .iter()
+                        .map(|window| acr_core::history::ProviderUsageWindow {
+                            bucket: window.label.clone(),
+                            utilization: window
+                                .used_percent
+                                .map(|used| (used / 100.0).clamp(0.0, 1.0)),
+                            resets_at: window.resets_at,
+                            window_minutes: window.window_minutes,
+                            confidence: acr_core::ledgers::QuotaConfidence::Authoritative,
+                        })
+                        .collect();
+                    return usage;
+                }
+                Some(HarnessAuth::SignedIn) => {}
             }
         }
+        driver.read_provider_usage().await
     }
 
     pub(crate) async fn probe_harness_health(
@@ -4582,6 +4583,37 @@ impl RuntimeManager {
         let seats = self.store.list_seats().await.unwrap_or_default();
         for item in &health {
             self.update_inbox_readiness(item).await;
+            if item.harness == HarnessKind::Acp && !item.quota.is_empty() {
+                let mut usage = acr_core::history::ProviderUsage::empty(HarnessKind::Acp, None);
+                usage.read_at = item.checked_at;
+                usage.windows = item
+                    .quota
+                    .iter()
+                    .map(|window| acr_core::history::ProviderUsageWindow {
+                        bucket: window.label.clone(),
+                        utilization: window
+                            .used_percent
+                            .map(|used| (used / 100.0).clamp(0.0, 1.0)),
+                        resets_at: window.resets_at,
+                        window_minutes: window.window_minutes,
+                        confidence: acr_core::ledgers::QuotaConfidence::Authoritative,
+                    })
+                    .collect();
+                if crate::history::record_provider_usage_windows(
+                    &self.store,
+                    &self.events_tx,
+                    HarnessKind::Acp,
+                    &usage,
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    if let Ok(mut gate) = self.agy_quota_refresh.lock() {
+                        gate.last_attempt = Some(std::time::Instant::now());
+                        gate.consecutive_failures = 0;
+                    }
+                }
+            }
             let key = (
                 "local_cli".to_owned(),
                 local_auth_key(item.harness).to_owned(),
@@ -4633,9 +4665,77 @@ impl RuntimeManager {
             .unwrap_or_default()
     }
 
+    /// Schedules at most one background `agy usage --json` refresh per cooldown window so rapid
+    /// turns never trigger request bursts while keeping Agy's quota ring up to date.
+    async fn schedule_agy_quota_refresh(&self) {
+        if self
+            .provider_smart_health
+            .read()
+            .await
+            .get(&HarnessKind::Acp)
+            .is_some_and(|health| {
+                health.auth == acr_core::harness_health::HarnessAuth::SignedOut
+            })
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        {
+            let Ok(mut gate) = self.agy_quota_refresh.lock() else {
+                return;
+            };
+            if gate.in_flight {
+                return;
+            }
+            if let Some(last) = gate.last_attempt {
+                if now.saturating_duration_since(last) < agy_quota_cooldown(gate.consecutive_failures)
+                {
+                    return;
+                }
+            }
+            gate.in_flight = true;
+            gate.last_attempt = Some(now);
+        }
+
+        let driver = self.drivers.read().await.get(HarnessKind::Acp);
+        let Some(driver) = driver else {
+            if let Ok(mut gate) = self.agy_quota_refresh.lock() {
+                gate.in_flight = false;
+            }
+            return;
+        };
+
+        let store = self.store.clone();
+        let events_tx = self.events_tx.clone();
+        let gate = Arc::clone(&self.agy_quota_refresh);
+        tokio::spawn(async move {
+            let snapshot = driver.read_provider_usage().await;
+            let wrote_any = crate::history::record_provider_usage_windows(
+                &store,
+                &events_tx,
+                HarnessKind::Acp,
+                &snapshot,
+            )
+            .await
+            .unwrap_or(false);
+            if let Ok(mut state) = gate.lock() {
+                state.in_flight = false;
+                state.last_attempt = Some(std::time::Instant::now());
+                if wrote_any {
+                    state.consecutive_failures = 0;
+                } else {
+                    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+                }
+            }
+        });
+    }
+
     /// A finished turn proves the CLI is signed in, also when the next probe cannot tell. It clears
     /// the sign-out on this CLI's account and on each of its seats, and no other state.
     async fn record_cli_turn_completed(&self, seat: &SeatInstance) {
+        if seat.harness == HarnessKind::Acp {
+            self.schedule_agy_quota_refresh().await;
+        }
         self.inbox_launch_retry.lock().await.remove(&seat.seat_id);
         if let Some(probe) = self.inbox_readiness.lock().await.get_mut(&seat.harness) {
             probe.turn_succeeded();
@@ -5689,7 +5789,7 @@ mod health_tests {
         );
         daemon
             .runtime()
-            .handle_lease_acquisition_failure(&op, WORKSPACE, err)
+            .handle_lease_acquisition_failure(&op, err)
             .await;
         let settled = store.get_operation(&op.op_id).await.unwrap();
         assert_eq!(settled.state, OperationState::Failed);
@@ -5702,51 +5802,15 @@ mod health_tests {
     }
 
     #[tokio::test]
-    async fn a_contended_prompt_retries_once_after_the_folder_is_free() {
-        use acr_core::sqlite::{OsReapMechanism, VerifiedProcessTreeDeath};
-
-        for released_before_recheck in [false, true] {
-            let (daemon, op) = claimed_prompt().await;
-            let runtime = daemon.runtime();
-            let store = daemon.store();
-            let other = "seat-claude-lead".to_owned();
-            let holder: ConnectionId = "holder".into();
-            reserve(store, &other, &holder, 1).await.unwrap();
-            let err = reserve(store, &op.seat_id, &"raced".into(), 1)
-                .await
-                .unwrap_err();
-            assert_eq!(err.to_wire_rejection().code, RejectionCode::WriterLeaseHeld);
-            store.close_harness_session(&"raced".into()).await.unwrap();
-            let proof = VerifiedProcessTreeDeath::from_verified_reap(
-                holder,
-                1,
-                "pre-spawn:holder",
-                OsReapMechanism::PreSpawnNoProcess,
-            )
-            .unwrap();
-            if released_before_recheck {
-                store.release_worktree_lease(&other, &proof).await.unwrap();
-            }
-            let started = std::time::Instant::now();
-            runtime
-                .handle_lease_acquisition_failure(&op, WORKSPACE, err)
-                .await;
-            assert!(started.elapsed() >= std::time::Duration::from_millis(250));
-            assert_eq!(
-                store.get_operation(&op.op_id).await.unwrap().state,
-                OperationState::Queued
-            );
-            if !released_before_recheck {
-                assert!(store.claim_next_queued_operation().await.unwrap().is_none());
-                store.release_worktree_lease(&other, &proof).await.unwrap();
-            }
-            let (retry, _) = store.claim_next_queued_operation().await.unwrap().unwrap();
-            assert_eq!(retry.op_id, op.op_id);
-            reserve(store, &op.seat_id, &"retry".into(), 2)
-                .await
-                .unwrap();
-            assert!(store.claim_next_queued_operation().await.unwrap().is_none());
-        }
+    async fn different_seats_may_lease_same_shared_folder_concurrently() {
+        let (daemon, op) = claimed_prompt().await;
+        let store = daemon.store();
+        let other = "seat-claude-lead".to_owned();
+        let holder: ConnectionId = "holder".into();
+        reserve(store, &other, &holder, 1).await.unwrap();
+        reserve(store, &op.seat_id, &"second".into(), 1)
+            .await
+            .expect("second seat should concurrently lease the shared folder");
     }
 
     struct StopRaceSession {
@@ -6194,18 +6258,16 @@ impl RuntimeManager {
             return empty(RewindOutcome::Unsupported);
         }
         if checkpoint.is_some() || seat.harness == HarnessKind::Codex {
-            let workspace = match crate::workspaces::choose_workspace(
+            let workspace = crate::workspaces::choose_workspace(
                 &self.store,
                 &self.worktrees,
                 &seat,
                 &project,
             )
-            .await?
-            {
-                WorkspaceChoice::Ready(workspace) if workspace.path == prior_cwd => workspace,
-                WorkspaceChoice::Ready(_) => return empty(RewindOutcome::Stale),
-                WorkspaceChoice::Wait(_) => return empty(RewindOutcome::Busy),
-            };
+            .await?;
+            if workspace.path != prior_cwd {
+                return empty(RewindOutcome::Stale);
+            }
             let connection = format!("rewind-{}", Uuid::new_v4().simple());
             let generation = self.next_conn_gen.fetch_add(1, Ordering::SeqCst);
             let launch = DriverLaunchRequest {

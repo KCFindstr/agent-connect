@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-send-whiteboard-tasks-to-owners"
+description = "Enables the send_whiteboard_tasks_to_owners command without any pre-configured scope."
+commands.allow = ["send_whiteboard_tasks_to_owners"]
+
+[[permission]]
+identifier = "deny-send-whiteboard-tasks-to-owners"
+description = "Denies the send_whiteboard_tasks_to_owners command without any pre-configured scope."
+commands.deny = ["send_whiteboard_tasks_to_owners"]

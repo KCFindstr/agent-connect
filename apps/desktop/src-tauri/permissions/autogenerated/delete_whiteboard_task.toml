@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-delete-whiteboard-task"
+description = "Enables the delete_whiteboard_task command without any pre-configured scope."
+commands.allow = ["delete_whiteboard_task"]
+
+[[permission]]
+identifier = "deny-delete-whiteboard-task"
+description = "Denies the delete_whiteboard_task command without any pre-configured scope."
+commands.deny = ["delete_whiteboard_task"]

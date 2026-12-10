@@ -1138,7 +1138,7 @@ async fn collect_workspace_counters_tx(
     for row in sqlx::query(
         "SELECT project_id, COUNT(*) AS cnt
          FROM whiteboard_tasks
-         WHERE status != 'done'
+         WHERE status NOT IN ('done', 'archived')
          GROUP BY project_id",
     )
     .fetch_all(&mut *conn)
@@ -1420,7 +1420,7 @@ impl SqliteStore {
             max_concurrent_turns: None,
             agent_wakes: true,
             agent_turns_per_minute: Some(10),
-            use_worktrees: true,
+            use_worktrees: false,
             default_models: Default::default(),
             id: format!("pod-{}", uuid::Uuid::new_v4().simple()),
             name,
@@ -1781,8 +1781,6 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-            sqlx::query("DELETE FROM workspace_waits WHERE seat_id IN (SELECT seat_id FROM seat_instances WHERE project_id = ?)")
-                .bind(&req.project_id).execute(&mut *tx).await.map_err(storage_error)?;
             Self::deny_project_approvals(&mut tx, &req.project_id).await?;
             sqlx::query("UPDATE projects SET repo_trust_identity = NULL, default_approval_mode = NULL WHERE id = ?")
                 .bind(&req.project_id)
@@ -1795,6 +1793,25 @@ impl SqliteStore {
         } else {
             existing.repo_trust_hash.clone()
         };
+
+        if !existing.use_worktrees && next_use_worktrees {
+            // Turning worktrees on after agents shared the main folder: clear stale unleased
+            // direct-checkout bindings so the first seat to run claims the main folder while
+            // preserving any actively leased folder or existing managed worktree bindings.
+            sqlx::query(
+                "DELETE FROM worktree_bindings
+                 WHERE seat_id IN (SELECT seat_id FROM seat_instances WHERE project_id = ?)
+                   AND lease_holder_connection_id IS NULL
+                   AND process_tree_verified_dead = 1
+                   AND worktree_path NOT IN (
+                       SELECT worktree_path FROM managed_worktrees WHERE removed_at IS NULL
+                   )",
+            )
+            .bind(&req.project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage_error)?;
+        }
 
         if !any_field_changed {
             let rug_bounds = load_project_rug_bounds_tx(&mut *tx, &[req.project_id.as_str()])

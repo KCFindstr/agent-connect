@@ -47,7 +47,7 @@ CREATE TABLE projects (
         CHECK (default_approval_mode IS NULL OR length(trim(default_approval_mode)) > 0),
     agent_wakes INTEGER NOT NULL DEFAULT 1 CHECK (agent_wakes IN (0, 1)),
     agent_turns_per_minute INTEGER DEFAULT 10 CHECK (agent_turns_per_minute BETWEEN 1 AND 120),
-    use_worktrees INTEGER NOT NULL DEFAULT 1 CHECK (use_worktrees IN (0, 1)),
+    use_worktrees INTEGER NOT NULL DEFAULT 0 CHECK (use_worktrees IN (0, 1)),
     default_models TEXT NOT NULL DEFAULT '{}',
     custom_instructions_md TEXT,
     worktree_base_branch TEXT,
@@ -104,7 +104,7 @@ CREATE TABLE agent_presets (
     model_slug TEXT NOT NULL,
     default_approval_mode TEXT NOT NULL DEFAULT 'manual'
         CHECK (length(trim(default_approval_mode)) > 0),
-    default_autonomy_mode TEXT NOT NULL DEFAULT 'work_focused'
+    default_autonomy_mode TEXT NOT NULL DEFAULT 'living'
         CHECK (length(trim(default_autonomy_mode)) > 0),
     character_skin_id TEXT NOT NULL,
     system_prompt_override TEXT,
@@ -132,7 +132,7 @@ CREATE TABLE seat_instances (
     seat_object_id TEXT REFERENCES town_objects(id) ON DELETE SET NULL,
     approval_mode TEXT NOT NULL DEFAULT 'manual'
         CHECK (length(trim(approval_mode)) > 0),
-    autonomy_mode TEXT NOT NULL DEFAULT 'work_focused'
+    autonomy_mode TEXT NOT NULL DEFAULT 'living'
         CHECK (length(trim(autonomy_mode)) > 0),
     trust_profile TEXT NOT NULL DEFAULT 'untrusted'
         CHECK (length(trim(trust_profile)) > 0),
@@ -212,7 +212,7 @@ CREATE TABLE managed_worktrees (
 CREATE TABLE worktree_bindings (
     seat_id TEXT PRIMARY KEY NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
     repo_common_dir TEXT NOT NULL,
-    worktree_path TEXT NOT NULL UNIQUE,
+    worktree_path TEXT NOT NULL,
     branch_ref TEXT NOT NULL,
     base_oid TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('active', 'quarantined', 'orphaned', 'removing')),
@@ -223,12 +223,6 @@ CREATE TABLE worktree_bindings (
     process_tree_verified_dead INTEGER NOT NULL DEFAULT 1
         CHECK (process_tree_verified_dead IN (0, 1)),
     released_at TEXT
-);
-
-CREATE TABLE workspace_waits (
-    seat_id TEXT PRIMARY KEY NOT NULL REFERENCES seat_instances(seat_id) ON DELETE CASCADE,
-    workspace_path TEXT NOT NULL,
-    since TEXT NOT NULL
 );
 
 CREATE TABLE workspace_trust_files (
@@ -599,6 +593,8 @@ CREATE TABLE whiteboard_tasks (
         CHECK (length(trim(status)) > 0),
     version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1 AND version <= 9007199254740991),
     claimed_by_seat_id TEXT REFERENCES seat_instances(seat_id) ON DELETE SET NULL,
+    assignee_seen_version INTEGER NOT NULL DEFAULT 0
+        CHECK (assignee_seen_version >= 0 AND assignee_seen_version <= 9007199254740991),
     created_at TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
     updated_at TEXT NOT NULL,

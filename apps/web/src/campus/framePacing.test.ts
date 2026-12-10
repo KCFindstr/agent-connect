@@ -405,6 +405,39 @@ export async function runFramePacingTests(): Promise<{ passed: number }> {
       assert(reclaimed.status === "in_progress" && reclaimed.version === 8 && reclaimed.claimedBySeatId, "Agent claims the reopened quest");
       const reopenedReview = await runNext();
       assert(reopenedReview.status === "review" && reopenedReview.version === 9, "Reopened quest returns to review");
+
+      // Direct assignment, editing, status changes, archiving, and deletion on Whiteboard tasks.
+      const seats = snapshot.seats.filter((seat) => seat.projectId === projectId && seat.lifecycleState === "active");
+      const targetSeat = seats[0];
+      assert(targetSeat, "Project has at least one active seat for assignment");
+      const assigned = await client.createWhiteboardTask({
+        projectId,
+        title: "Assigned quest",
+        descriptionMd: "Initial details",
+        claimedBySeatId: targetSeat.seatId,
+      });
+      assert(assigned.claimedBySeatId === targetSeat.seatId && assigned.status === "todo", "New quest can start assigned");
+      const edited = await client.updateWhiteboardTask({
+        taskId: assigned.taskId,
+        expectedVersion: assigned.version,
+        title: "Renamed quest",
+        descriptionMd: "Updated details",
+        status: "blocked",
+        claimedBySeatId: null,
+      });
+      assert(
+        edited.title === "Renamed quest" && edited.descriptionMd === "Updated details" && edited.status === "blocked" && edited.claimedBySeatId === null && edited.version === 2,
+        "updateWhiteboardTask edits title, description, status, and unassigns cleanly",
+      );
+      const archived = await client.updateWhiteboardTask({
+        taskId: assigned.taskId,
+        expectedVersion: edited.version,
+        status: "archived",
+      });
+      assert(archived.status === "archived" && archived.version === 3, "Quest can be archived");
+      await client.deleteWhiteboardTask({ taskId: assigned.taskId, expectedVersion: archived.version });
+      const afterDelete = await client.getWhiteboardSnapshot(projectId);
+      assert(!afterDelete.tasks.some((item) => item.taskId === assigned.taskId), "Deleted quest is removed from whiteboard");
     } finally {
       DemoScheduler.prototype.after = originalAfter;
       client.dispose();
